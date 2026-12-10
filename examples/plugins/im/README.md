@@ -35,8 +35,15 @@ bot. For a standalone bridge or manual configuration, see the
 ## Selecting a native adapter through an ordinary plugin
 
 The [package manifest](telegram/package/plugin.json) declares the adapter
-executable in `resources.imAdapter` and the `im_channel` permission. Installing
-this ordinary plugin does not launch the adapter; a channel opts in explicitly.
+executable in `resources.imAdapter` and the `im_channel` permission. It also
+declares a `resources.imSetupGuides` note, which `/im telegram --guide
+vanora-telegram-adapter` shows on the setup panel's **Create bot** step.
+Installing this ordinary plugin does not launch the adapter, and the guide only
+reads the verified manifest without starting anything; a channel opts in to
+launching explicitly. The example note is a bot-creation tip that still applies
+after the wizard saves `"adapter": "telegram"`; the packaged-adapter switch
+below is a separate, manual edit.
+
 From the repository root on Linux or macOS:
 
 ```sh
@@ -53,5 +60,6 @@ copied manifest. Set `"adapter": "plugin:vanora-telegram-adapter"` on the
 selected channel in `im.json`, provide the bot's credentials in that channel's
 `env`, and restart the bridge. `--agent-dir` must match for install and launch.
 See [packaged adapters](../../../docs/im.md#packaged-adapters) for the trust
-and environment rules. `"adapter": "telegram"` and `/im telegram` still
+and environment rules, and [package setup guides](../../../docs/im.md#package-setup-guides)
+for the guide text rules. `"adapter": "telegram"` and `/im telegram` still
 work with the legacy binary installation.

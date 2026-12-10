@@ -32,6 +32,11 @@ static NEXT_PANEL: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 pub(crate) struct Catalog {
+    /// The user configuration directory Wasm discovery read, when plugins are enabled.
+    ///
+    /// `/im --guide` needs it to read an installed package's verified manifest, even
+    /// though that path never loads a Wasm plugin. `--no-plugins` leaves it unset.
+    user_config_dir: Option<PathBuf>,
     scripts: Vec<Script>,
     commands: HashMap<String, (usize, usize)>,
 }
@@ -58,7 +63,10 @@ impl Catalog {
             trust_project,
         });
         let mut diagnostics: Vec<_> = errors.into_iter().map(|error| error.to_string()).collect();
-        let mut catalog = Self::default();
+        let mut catalog = Self {
+            user_config_dir: Some(user_config_dir.to_path_buf()),
+            ..Self::default()
+        };
         for entry in entries {
             let plugin = entry.plugin.to_string();
             let script = match Script::load(entry) {
@@ -101,12 +109,30 @@ impl Catalog {
 
 #[derive(Default)]
 pub(crate) struct TabPlugins {
+    /// The user configuration directory `/im --guide` reads installed packages from.
+    ///
+    /// [`bind`] copies it from the catalog whether or not any Wasm command was found.
+    /// `--no-plugins` builds `Catalog::default()`, so the guide stays unavailable then.
+    user_config_dir: Option<PathBuf>,
     catalog: Option<Arc<Catalog>>,
     context: SessionCtx,
     panel: Option<OpenPanel>,
 }
 
+/// The user configuration directory `/im --guide` reads installed packages from.
+pub(crate) fn user_config_dir(app: &App) -> Option<&Path> {
+    app.tui_plugins.user_config_dir.as_deref()
+}
+
+/// Set the directory `/im --guide` reads installed packages from, without loading plugins.
+#[cfg(test)]
+pub(crate) fn set_user_config_dir(app: &mut App, directory: Option<PathBuf>) {
+    app.tui_plugins.user_config_dir = directory;
+}
+
 pub(crate) fn bind(tab: &mut Tab, catalog: &Arc<Catalog>) {
+    // `/im --guide` reads an installed package's manifest; it never runs a plugin.
+    tab.app.tui_plugins.user_config_dir = catalog.user_config_dir.clone();
     if catalog.is_empty() {
         return;
     }

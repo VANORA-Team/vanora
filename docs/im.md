@@ -23,7 +23,9 @@ Build and install the adapter binary for your platform first (see
 ## Guided setup
 
 Run `/im` in the TUI (or `/im telegram`, `/im discord`, `/im feishu`,
-`/im lark`, `/im wecom`) to walk through six steps:
+`/im lark`, `/im wecom`; add `--guide <plugin-id>` to show an installed
+package's setup note, see [Package setup guides](#package-setup-guides)) to walk
+through six steps:
 
 1. **Platform:** pick the chat app (existing `~/.vanora/im.json` channels are marked).
 2. **Create bot:** platform-specific bot creation steps.
@@ -34,6 +36,50 @@ Run `/im` in the TUI (or `/im telegram`, `/im discord`, `/im feishu`,
 
 Stop any running bridge for the same bot before pairing so update readers and
 callback ports do not collide.
+
+### Package setup guides
+
+An installed plugin package can contribute one short note to the **Create bot**
+step. Run `/im <platform> --guide <plugin-id>` to opt in for that platform only:
+
+```sh
+/im telegram --guide vanora-telegram-adapter
+```
+
+The panel reads `resources.imSetupGuides[<platform>]` from that package's
+manifest and shows it as a note, labeled with the package ID, below the built-in
+steps. The entry is read when the panel opens and again if you go back and pick
+another platform, so only the platform on screen is ever displayed. Plain `/im`
+and `/im <platform>` show only the built-in steps. The guide path never starts
+the adapter or any plugin runtime, never marks files executable, and receives
+no credentials, settings, or actions; it only reads the manifest.
+
+| Manifest field | Meaning |
+| --- | --- |
+| `resources.imSetupGuides` | Optional object mapping a built-in platform key (`telegram`, `discord`, `feishu`, `lark`, `wecom`) to one plain-text line. Keys for other platforms are ignored. |
+
+The text must be a single line of printable text of at most 512 UTF-8 bytes. A
+newline, tab, control character, line or paragraph separator, zero-width or
+bidirectional character, or an empty entry fails that platform's guide, so
+unsafe text is never partially drawn. The panel does not parse links or
+commands from it. Only the requested platform's entry is decoded: an entry that
+is `null`, a non-string, or otherwise unusable for a platform you did not ask
+for never stops that package's adapter from launching. See
+[the Telegram package manifest](../examples/plugins/im/telegram/package/plugin.json)
+for an example.
+
+Only an enabled package in the user agent directory (`--agent-dir`) whose bytes
+still match `plugins.lock` is read, with the same digest and optional signature
+checks used before launching a packaged adapter. A package that is missing,
+disabled, modified, or malformed, or a profile started with `--no-plugins`,
+keeps the built-in steps and, where there is room, explains why the note is
+unavailable. The guide adds no discovery of
+its own: it reuses the directory that the TUI plugin catalog already bound, so
+`--no-plugins` never reads a package and the `--agent-dir` filter still
+applies.
+
+On a short terminal the package note is shortened or hidden rather than
+pushing the native steps or controls out of the panel.
 
 ## Quick start
 

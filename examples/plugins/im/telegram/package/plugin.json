@@ -5,7 +5,10 @@
   "version": "0.1.0",
   "description": "Selects the native vanora-channel-telegram IM adapter as an ordinary plugin resource.",
   "resources": {
-    "imAdapter": "vanora-channel-telegram"
+    "imAdapter": "vanora-channel-telegram",
+    "imSetupGuides": {
+      "telegram": "BotFather tip: send /setjoingroups to disable groups and /setprivacy to keep the bot from reading group messages."
+    }
   },
   "permissions": {
     "seams": ["im_channel"]

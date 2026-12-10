@@ -12,6 +12,7 @@ use crate::im::setup::{
     self, Existing, Field, FieldKind, PLATFORMS, Platform, Probe, ProbeEvent, Saved, SecretStorage,
     SetupPlan, Verified,
 };
+use crate::runtime::plugins::ImSetupGuide;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{style::Modifier, text::Line};
 use tokio::sync::oneshot;
@@ -52,6 +53,8 @@ pub(crate) struct ImSetupUi {
     saved: Option<Saved>,
     /// Text a key asked to copy; the event loop owns the clipboard.
     copy_request: Option<(String, &'static str)>,
+    /// The opted-in package setup guide for the "Create bot" step.
+    guide: GuideState,
     opened: Instant,
 }
 
@@ -146,8 +149,12 @@ struct PairedOwner {
     name: Option<String>,
 }
 
-/// Parse `/im [platform]` and open the panel. Returns false when `prompt` is
-/// not this command.
+/// Parse `/im [platform] [--guide <plugin-id>]` and open the panel. Returns false when
+/// `prompt` is not this command.
+///
+/// The optional `--guide` names an installed plugin package whose manifest declares a
+/// setup guide for the chosen platform. Without it, or when the platform is omitted,
+/// the panel keeps its native instructions and reads no package.
 pub(super) fn handle_command(app: &mut App, prompt: &str) -> bool {
     let trimmed = prompt.trim();
     let Some(argument) = trimmed.strip_prefix("/im") else {
@@ -165,24 +172,83 @@ pub(super) fn handle_command(app: &mut App, prompt: &str) -> bool {
         app.status = "The IM setup is already open".to_owned();
         return true;
     }
-    let argument = argument.trim();
-    let platform = if argument.is_empty() {
-        None
-    } else {
-        match setup::platform(argument) {
+    let ImArguments { platform, guide } = match parse_im_arguments(argument.trim()) {
+        Ok(arguments) => arguments,
+        Err(message) => {
+            app.status = message;
+            return true;
+        }
+    };
+    let platform = match platform.as_deref() {
+        None => None,
+        Some(key) => match setup::platform(key) {
             Some(platform) => Some(platform),
             None => {
                 app.status = format!(
                     "Unknown chat app {:?}. Choose one of: {}",
-                    sanitize_single_line(argument),
+                    sanitize_single_line(key),
                     platform_keys()
                 );
                 return true;
             }
-        }
+        },
     };
-    open(app, crate::im::ImConfig::default_path(), platform);
+    if let (Some(plugin), None) = (&guide, platform) {
+        app.status = format!(
+            "Name the chat app for the guide of plugin {plugin}: /im <platform> --guide {plugin}"
+        );
+        return true;
+    }
+    open(app, crate::im::ImConfig::default_path(), platform, guide);
     true
+}
+
+/// What `/im` was asked to open.
+struct ImArguments {
+    platform: Option<String>,
+    /// The plugin package whose `resources.imSetupGuides` text the panel shows.
+    guide: Option<String>,
+}
+
+/// Split `/im` arguments into an optional platform and an optional `--guide <plugin-id>`.
+///
+/// The grammar is literal: `/im`, `/im <platform>`, or `/im <platform> --guide
+/// <plugin-id>`. Anything else is rejected, so nothing in the prompt can turn an
+/// ordinary `/im` into a package read.
+fn parse_im_arguments(argument: &str) -> Result<ImArguments, String> {
+    let usage = "Use /im [platform] or /im <platform> --guide <plugin-id>";
+    let words: Vec<&str> = argument.split_whitespace().collect();
+    match words.as_slice() {
+        [] => {}
+        [platform] if !platform.starts_with("--") => {
+            return Ok(ImArguments {
+                platform: Some((*platform).to_owned()),
+                guide: None,
+            });
+        }
+        [platform, "--guide", id] if !platform.starts_with("--") => {
+            if crate::runtime::plugins::validate_package_id(id).is_err() {
+                return Err(format!(
+                    "Invalid plugin id {:?}: use the id shown by `vanora plugin list`",
+                    sanitize_single_line(id)
+                ));
+            }
+            return Ok(ImArguments {
+                platform: Some((*platform).to_owned()),
+                guide: Some((*id).to_owned()),
+            });
+        }
+        [id, "--guide"] if !id.starts_with("--") => {
+            return Err(format!(
+                "Name the chat app first: /im <platform> --guide {id}"
+            ));
+        }
+        _ => return Err(usage.to_owned()),
+    }
+    Ok(ImArguments {
+        platform: None,
+        guide: None,
+    })
 }
 
 fn platform_keys() -> String {
@@ -193,7 +259,12 @@ fn platform_keys() -> String {
         .join(", ")
 }
 
-fn open(app: &mut App, config_path: PathBuf, platform: Option<&'static Platform>) {
+fn open(
+    app: &mut App,
+    config_path: PathBuf,
+    platform: Option<&'static Platform>,
+    guide_plugin: Option<String>,
+) {
     let existing = setup::inspect(&config_path);
     let selected = platform
         .and_then(|platform| PLATFORMS.iter().position(|p| std::ptr::eq(p, platform)))
@@ -212,10 +283,17 @@ fn open(app: &mut App, config_path: PathBuf, platform: Option<&'static Platform>
         storage: SecretStorage::ConfigFile,
         saved: None,
         copy_request: None,
+        guide: GuideState::default(),
         opened: Instant::now(),
     };
     if let Some(platform) = platform {
         ui.choose(platform);
+    }
+    if let (Some(plugin), Some(platform)) = (guide_plugin, ui.platform) {
+        // Fetch once, now, for the platform this panel opened on: never per render or key.
+        let user_config_dir =
+            super::tui_plugins::user_config_dir(app).map(std::path::Path::to_path_buf);
+        ui.start_guide(user_config_dir, plugin, platform.key);
     }
     app.status = ui.status_hint().to_owned();
     app.im_setup = Some(ui);
@@ -223,7 +301,119 @@ fn open(app: &mut App, config_path: PathBuf, platform: Option<&'static Platform>
     app.scroll_from_bottom = 0;
 }
 
+/// The result of loading a package's setup guide for one platform.
+enum GuideResult {
+    Ready(ImSetupGuide),
+    Unavailable(String),
+}
+
+/// The optional package setup guide shown on the "Create bot" step.
+#[derive(Default)]
+struct GuideState {
+    /// The package `/im --guide` named, kept so a later platform can be fetched too.
+    plugin: Option<String>,
+    /// The user configuration directory the load reads, taken once when the panel opens.
+    user_config_dir: Option<PathBuf>,
+    /// The platform key the guide was requested for, so a later change of
+    /// platform never shows another platform's text.
+    platform: Option<&'static str>,
+    loading: Option<oneshot::Receiver<GuideResult>>,
+    guide: Option<ImSetupGuide>,
+    /// Why the opted-in guide is not shown; the native instructions stay.
+    note: Option<String>,
+}
+
+impl GuideState {
+    fn is_loading(&self) -> bool {
+        self.loading.is_some()
+    }
+
+    /// The guide text for the platform currently shown, exactly as authenticated.
+    fn for_platform(&self, platform: &str) -> Option<&ImSetupGuide> {
+        self.guide
+            .as_ref()
+            .filter(|_| self.platform == Some(platform))
+    }
+
+    /// A short, platform-scoped line about the guide for the platform currently
+    /// shown, or `None` when a guide is shown. It is painted in the panel, so the
+    /// explanation is visible without the shared feedback control.
+    fn status_banner(&self, platform: &str) -> Option<GuideBanner<'_>> {
+        if self.is_loading() {
+            return Some(GuideBanner::Loading);
+        }
+        self.note
+            .as_deref()
+            .filter(|_| self.platform.is_some_and(|shown| shown == platform))
+            .map(GuideBanner::Unavailable)
+    }
+}
+
+/// The guide banner state painted above the "Create bot" steps.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GuideBanner<'a> {
+    Loading,
+    Unavailable(&'a str),
+}
+
 impl ImSetupUi {
+    /// Remember the opted-in package and show its guide for `platform`.
+    ///
+    /// Only the verified package manifest is read; no plugin runtime, credential, or
+    /// native adapter is involved. The result arrives through [`poll`].
+    fn start_guide(
+        &mut self,
+        user_config_dir: Option<PathBuf>,
+        plugin: String,
+        platform: &'static str,
+    ) {
+        self.guide = GuideState {
+            plugin: Some(plugin),
+            user_config_dir,
+            ..GuideState::default()
+        };
+        self.load_guide(platform);
+    }
+
+    /// Start the opted-in guide read for `platform`, replacing any earlier one.
+    fn load_guide(&mut self, platform: &'static str) {
+        let Some(plugin) = self.guide.plugin.clone() else {
+            return;
+        };
+        self.guide.platform = Some(platform);
+        self.guide.loading = None;
+        self.guide.guide = None;
+        self.guide.note = None;
+        let Some(user_config_dir) = self.guide.user_config_dir.clone() else {
+            // The reason has to survive one dock row: name the cause, not the fix.
+            self.guide.note = Some("Plugins are disabled for this profile.".to_owned());
+            return;
+        };
+        let (sender, result) = oneshot::channel();
+        // The TUI opens the panel from inside its runtime; a test that opens it without
+        // one still gets the file work done and delivered through the same channel.
+        let load = move || {
+            let outcome = match crate::runtime::plugins::read_installed_im_setup_guide(
+                &user_config_dir,
+                &plugin,
+                platform,
+            ) {
+                Ok(guide) => GuideResult::Ready(guide),
+                Err(error) => GuideResult::Unavailable(format!(
+                    "Setup guide from {plugin} for {platform} is unavailable: {error}."
+                )),
+            };
+            let _ = sender.send(outcome);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                handle.spawn_blocking(load);
+            }
+            Err(_) => load(),
+        }
+        self.guide.loading = Some(result);
+    }
+
     fn choose(&mut self, platform: &'static Platform) {
         if self
             .platform
@@ -262,6 +452,16 @@ impl ImSetupUi {
         self.platform = Some(platform);
         self.form_error = None;
         self.step = Step::Guide;
+        // The opted-in guide belongs to the platform it was fetched for. Picking
+        // another platform drops the old text at once and fetches that platform's
+        // entry, while a matching choice keeps an in-flight result.
+        if self
+            .guide
+            .platform
+            .is_some_and(|selected| selected != platform.key)
+        {
+            self.load_guide(platform.key);
+        }
     }
 
     fn platform(&self) -> &'static Platform {
@@ -477,10 +677,42 @@ pub(super) fn poll(app: &mut App) -> bool {
     if matches!(ui.step, Step::Pair) {
         changed |= poll_probe(ui);
     }
+    changed |= poll_guide(ui);
     if changed {
         app.status = ui.status_hint().to_owned();
     }
     changed
+}
+
+/// Collect the opted-in package setup guide. Called once per TUI loop iteration; returns
+/// whether anything changed.
+fn poll_guide(ui: &mut ImSetupUi) -> bool {
+    let Some(result) = ui.guide.loading.as_mut() else {
+        return false;
+    };
+    match result.try_recv() {
+        Ok(GuideResult::Ready(guide)) => {
+            ui.guide.loading = None;
+            ui.guide.guide = Some(guide);
+            ui.guide.note = None;
+            true
+        }
+        Ok(GuideResult::Unavailable(note)) => {
+            ui.guide.loading = None;
+            ui.guide.guide = None;
+            ui.guide.note = Some(sanitize_terminal_text(&note));
+            true
+        }
+        Err(oneshot::error::TryRecvError::Empty) => false,
+        Err(oneshot::error::TryRecvError::Closed) => {
+            let platform = ui.guide.platform.unwrap_or_default();
+            ui.guide.loading = None;
+            ui.guide.note = Some(format!(
+                "The package setup guide for {platform} could not be read."
+            ));
+            true
+        }
+    }
 }
 
 fn poll_probe(ui: &mut ImSetupUi) -> bool {
@@ -939,6 +1171,7 @@ impl ImSetupUi {}
 
 fn is_animating_ui(ui: &ImSetupUi) -> bool {
     matches!(ui.step, Step::Checking { .. })
+        || ui.guide.is_loading()
         || (matches!(ui.step, Step::Pair)
             && ui.pairing.as_ref().is_some_and(|pairing| {
                 matches!(pairing.state, PairState::Starting | PairState::Waiting)
@@ -971,7 +1204,7 @@ pub(super) fn render_panel(app: &App, width: u16, max_rows: usize) -> Option<Vec
             let visible = max_rows.saturating_sub(rows.lines.len()).max(1);
             render_platforms(ui, *selected, visible, &mut rows);
         }
-        Step::Guide => render_guide(ui, &mut rows),
+        Step::Guide => render_guide(ui, max_rows, &mut rows),
         Step::Credentials => render_credentials(ui, &mut rows),
         Step::Checking { .. } => {
             rows.text(&format!(
@@ -1049,7 +1282,9 @@ fn render_platforms(ui: &ImSetupUi, selected: usize, visible: usize, rows: &mut 
     rows.hint("↑/↓ or 1-5 choose · Enter continue · Esc close");
 }
 
-fn render_guide(ui: &ImSetupUi, rows: &mut Rows) {
+/// Keep the native instructions and controls intact. The package note can use
+/// only the rows left after those instructions and the panel's final blank row.
+fn render_guide(ui: &ImSetupUi, max_rows: usize, rows: &mut Rows) {
     let platform = ui.platform();
     rows.text(&format!(
         "Create a {} bot and gather its credentials:",
@@ -1077,6 +1312,21 @@ fn render_guide(ui: &ImSetupUi, rows: &mut Rows) {
     }
     rows.blank();
     rows.hint("Enter I have the credentials · Esc back");
+
+    let room = max_rows.saturating_sub(rows.lines.len() + 1);
+    if room == 0 {
+        return;
+    }
+    if let Some(guide) = ui.guide.for_platform(platform.key) {
+        let note = format!("Setup guide from package {}: {}", guide.plugin, guide.text);
+        rows.clipped_note(theme::fg("muted"), &note, room);
+    } else if let Some(banner) = ui.guide.status_banner(platform.key) {
+        let note = match banner {
+            GuideBanner::Loading => "Looking for the package setup guide…".to_owned(),
+            GuideBanner::Unavailable(reason) => format!("No package guide. {reason}"),
+        };
+        rows.clipped_note(theme::fg("warning"), &note, 1);
+    }
 }
 
 fn render_credentials(ui: &ImSetupUi, rows: &mut Rows) {
@@ -1543,6 +1793,20 @@ impl Rows {
         }
     }
 
+    /// Ellipsize the optional note rather than letting it displace native guide rows.
+    fn clipped_note(&mut self, style: ratatui::style::Style, content: &str, max_lines: usize) {
+        let mut rows = wrap_words(&sanitize_terminal_text(content), self.width);
+        if rows.len() > max_lines {
+            rows.truncate(max_lines);
+            if let Some(last) = rows.last_mut() {
+                *last = format!("{}…", text::clip_text(last, self.width.saturating_sub(1)));
+            }
+        }
+        for row in rows {
+            self.lines.push(text::line(vec![text::span(style, row)]));
+        }
+    }
+
     fn numbered(&mut self, number: usize, content: &str) {
         let prefix = format!("  {number}. ");
         let indent = display_width(&prefix);
@@ -1664,7 +1928,7 @@ fn wrap_words(content: &str, width: usize) -> Vec<String> {
 /// Open the panel on a configuration path of a test's choosing.
 #[cfg(test)]
 pub(super) fn open_for_test(app: &mut App, config_path: PathBuf) {
-    open(app, config_path, None);
+    open(app, config_path, None, None);
 }
 
 #[cfg(test)]
@@ -1745,6 +2009,75 @@ mod tests {
         app
     }
 
+    /// Install a guide-only package into `directory`, the way `vanora plugin add`
+    /// leaves it: package files plus a lockfile entry that pins their digest.
+    ///
+    /// Installation itself settles both records; this fixture only stages that
+    /// state, so the test does not depend on the installer command.
+    fn install_guide_package(directory: &tempfile::TempDir, id: &str, manifest: &str) -> PathBuf {
+        use crate::runtime::plugins::{LockedPluginEntry, PluginsLockFile, write_plugins_lock};
+        let root = directory.path().join("plugins").join(id);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("plugin.json"), manifest).unwrap();
+        let sha256 = package_digest(manifest);
+        let mut lock = PluginsLockFile {
+            lock_version: 1,
+            plugins: BTreeMap::new(),
+        };
+        lock.plugins.insert(
+            id.to_owned(),
+            LockedPluginEntry {
+                version: "0.1.0".to_owned(),
+                source: "local".to_owned(),
+                sha256,
+                approved_permissions_hash: "sha256:test".to_owned(),
+                enabled: true,
+                config: None,
+            },
+        );
+        write_plugins_lock(directory.path(), &lock).unwrap();
+        root
+    }
+
+    /// The `plugins.lock` digest of a one-file package, computed the way the
+    /// installer does: a SHA-256 over the sorted relative paths and their bytes.
+    fn package_digest(manifest: &str) -> String {
+        use sha2::{Digest as _, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(1u64.to_le_bytes());
+        hasher.update(11u64.to_le_bytes());
+        hasher.update(b"plugin.json");
+        hasher.update((manifest.len() as u64).to_le_bytes());
+        hasher.update(manifest.as_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(7 + 64);
+        hex.push_str("sha256:");
+        for byte in digest {
+            use std::fmt::Write as _;
+            write!(hex, "{byte:02x}").unwrap();
+        }
+        hex
+    }
+
+    fn guide_manifest(id: &str, guides: &str) -> String {
+        format!(
+            r#"{{"apiVersion":2,"id":"{id}","version":"0.1.0","description":"guide fixture",
+                "resources":{{"imSetupGuides":{guides}}}}}"#
+        )
+    }
+
+    /// A panel whose plugin catalog would provide `directory` as the user config dir,
+    /// without loading any Wasm plugin.
+    fn guide_app(directory: &tempfile::TempDir) -> App {
+        init_theme();
+        let mut app = new_app();
+        crate::tui::tui_plugins::set_user_config_dir(
+            &mut app,
+            Some(directory.path().to_path_buf()),
+        );
+        app
+    }
+
     #[test]
     fn the_command_parses_an_optional_platform() {
         init_theme();
@@ -1757,6 +2090,340 @@ mod tests {
         let ui = ui(&app);
         assert!(matches!(ui.step, Step::Guide));
         assert_eq!(ui.platform().key, "discord");
+    }
+
+    /// Settle a guide fetch. The loader starts a blocking task when a runtime is
+    /// available; here the test polls the panel until it settles either way.
+    fn settle_guide(app: &mut App) {
+        for _ in 0..2000 {
+            if !is_animating(app) {
+                return;
+            }
+            poll(app);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the guide fetch never finished");
+    }
+
+    /// The painted dock at a terminal size, the way the TUI draws it.
+    fn frame_text(app: &App, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let mut frame = terminal.get_frame();
+        crate::tui::draw(app, &[], 0, &mut frame, crate::tui::ImageProtocol::Off);
+        let buffer = frame.buffer_mut().clone();
+        (0..height)
+            .map(|row| {
+                (0..width)
+                    .map(|column| buffer[(column, row)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The panel rows at the level budget a terminal of `height` rows leaves.
+    fn bounded_panel_text(app: &App, width: u16, height: u16) -> String {
+        let max_rows = usize::from(height);
+        render_panel(app, width, max_rows)
+            .expect("panel")
+            .into_iter()
+            .take(max_rows)
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_named_platform_opens_its_guide_on_a_fresh_app() {
+        let directory = tempfile::tempdir().unwrap();
+        install_guide_package(
+            &directory,
+            "guide-pack",
+            &guide_manifest("guide-pack", r#"{"telegram":"Package Telegram steps."}"#),
+        );
+        // A fresh app with a guide-only package installed and no picker open.
+        let mut app = guide_app(&directory);
+        assert!(app.im_setup.is_none());
+        assert!(handle_command(&mut app, "/im telegram"));
+        let ui = ui(&app);
+        assert!(matches!(ui.step, Step::Guide));
+        assert_eq!(ui.platform().key, "telegram");
+        // `/im telegram` never reads the package: only `--guide` does.
+        assert!(!is_animating(&app));
+        assert!(ui.guide.loading.is_none());
+        let text = frame_text(&app, 100, 30);
+        assert!(text.contains("Create a Telegram bot"), "{text}");
+        assert!(!text.contains("Package Telegram steps."), "{text}");
+    }
+
+    #[test]
+    fn only_the_guide_flag_reads_a_package() {
+        let directory = tempfile::tempdir().unwrap();
+        install_guide_package(
+            &directory,
+            "guide-pack",
+            &guide_manifest("guide-pack", r#"{"telegram":"Package Telegram steps."}"#),
+        );
+        let mut app = guide_app(&directory);
+
+        // Native `/im` and `/im <platform>` never opt in: no fetch is scheduled.
+        assert!(handle_command(&mut app, "/im"));
+        assert!(!is_animating(&app));
+        assert!(ui(&app).guide.loading.is_none());
+        assert!(handle_command(&mut app, "/im telegram"));
+        assert!(!is_animating(&app));
+        assert!(ui(&app).guide.loading.is_none());
+
+        // A guide needs a named platform.
+        let mut app = guide_app(&directory);
+        assert!(handle_command(&mut app, "/im --guide guide-pack"));
+        assert!(app.im_setup.is_none());
+        assert!(app.status.contains("--guide"), "{}", app.status);
+        let mut app = guide_app(&directory);
+        assert!(handle_command(&mut app, "/im telegram --guide"));
+        assert!(app.im_setup.is_none());
+        // The order is literal: the platform comes first.
+        let mut app = guide_app(&directory);
+        assert!(handle_command(&mut app, "/im --guide guide-pack telegram"));
+        assert!(app.im_setup.is_none());
+        assert!(app.status.contains("platform"), "{}", app.status);
+        let mut app = guide_app(&directory);
+        assert!(handle_command(&mut app, "/im telegram --guide ../escape"));
+        assert!(app.im_setup.is_none());
+        assert!(app.status.contains("Invalid plugin id"), "{}", app.status);
+
+        // The explicit opt-in schedules one fetch for the selected platform.
+        let mut app = guide_app(&directory);
+        assert!(handle_command(&mut app, "/im telegram --guide guide-pack"));
+        assert!(is_animating(&app));
+        assert!(ui(&app).guide.is_loading());
+        assert_eq!(ui(&app).platform().key, "telegram");
+    }
+
+    #[test]
+    fn the_poll_shows_the_verified_guide_for_the_selected_platform() {
+        let directory = tempfile::tempdir().unwrap();
+        install_guide_package(
+            &directory,
+            "guide-pack",
+            &guide_manifest(
+                "guide-pack",
+                r#"{"telegram":"Install the example adapter first.","discord":"Discord package steps."}"#,
+            ),
+        );
+        let mut app = guide_app(&directory);
+        assert!(handle_command(&mut app, "/im telegram --guide guide-pack"));
+        settle_guide(&mut app);
+
+        let text = frame_text(&app, 100, 30);
+        assert!(text.contains("Setup guide from package"), "{text}");
+        assert!(
+            text.contains("Install the example adapter first."),
+            "{text}"
+        );
+        // The built-in instructions stay below the package text.
+        assert!(text.contains("Create a Telegram bot"), "{text}");
+        assert!(!text.contains("Discord package steps."), "{text}");
+        assert!(diagnostics(&app).next().is_none());
+    }
+
+    #[test]
+    fn a_missing_package_guide_is_painted_in_the_create_bot_step() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = guide_app(&directory);
+        assert!(handle_command(&mut app, "/im telegram --guide guide-pack"));
+        settle_guide(&mut app);
+
+        // With feedback unfocused the shared renderer draws only a generic
+        // "focus message" control, so the explanation must be a panel row.
+        assert!(
+            !app.feedback_focused,
+            "the default frame has no focused feedback"
+        );
+        let frame = frame_text(&app, 100, 30);
+        assert!(frame.contains("No package guide."), "{frame}");
+        assert!(frame.contains("guide-pack"), "{frame}");
+        assert!(frame.contains("Create a Telegram bot"), "{frame}");
+        // The note is platform-scoped and never names another platform.
+        assert!(!frame.contains("Discord"), "{frame}");
+        // The dock clips from the bottom, so nothing the step adds may sit below.
+        assert!(frame.contains("Enter I have the credentials"), "{frame}");
+    }
+
+    #[test]
+    fn backing_out_and_choosing_another_platform_never_shows_the_first_guide() {
+        let directory = tempfile::tempdir().unwrap();
+        install_guide_package(
+            &directory,
+            "guide-pack",
+            &guide_manifest(
+                "guide-pack",
+                r#"{"telegram":"Telegram package steps.","discord":"Discord package steps."}"#,
+            ),
+        );
+        let mut app = guide_app(&directory);
+        assert!(handle_command(&mut app, "/im telegram --guide guide-pack"));
+        settle_guide(&mut app);
+        assert!(frame_text(&app, 100, 30).contains("Telegram package steps."));
+
+        // Back to the list and on to Discord: only Discord's entry is shown.
+        handle_key(&mut app, key(KeyCode::Esc));
+        assert!(matches!(ui(&app).step, Step::Platform { .. }));
+        handle_key(&mut app, key(KeyCode::Down));
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(ui(&app).platform().key, "discord");
+        settle_guide(&mut app);
+        let text = frame_text(&app, 100, 30);
+        assert!(!text.contains("Telegram package steps."), "{text}");
+        assert!(text.contains("Discord package steps."), "{text}");
+        assert!(text.contains("Create a Discord bot"), "{text}");
+    }
+
+    #[test]
+    fn leaving_a_loaded_guide_for_another_platform_drops_it_at_once() {
+        let directory = tempfile::tempdir().unwrap();
+        // Only Telegram declares a guide; Discord must fall back to its own steps.
+        install_guide_package(
+            &directory,
+            "guide-pack",
+            &guide_manifest("guide-pack", r#"{"telegram":"Telegram package steps."}"#),
+        );
+        let mut app = guide_app(&directory);
+        assert!(handle_command(&mut app, "/im telegram --guide guide-pack"));
+        settle_guide(&mut app);
+        assert!(ui(&app).guide.for_platform("telegram").is_some());
+
+        handle_key(&mut app, key(KeyCode::Esc));
+        handle_key(&mut app, key(KeyCode::Down));
+        handle_key(&mut app, key(KeyCode::Enter));
+        // Before the second fetch settles the first platform's text is already gone.
+        assert!(ui(&app).guide.for_platform("discord").is_none());
+        assert!(ui(&app).guide.for_platform("telegram").is_none());
+        settle_guide(&mut app);
+        let text = frame_text(&app, 100, 30);
+        assert!(!text.contains("Telegram package steps."), "{text}");
+        assert!(text.contains("No package guide."), "{text}");
+        assert!(text.contains("Create a Discord bot"), "{text}");
+    }
+
+    #[test]
+    fn unsafe_guide_text_is_never_drawn() {
+        let directory = tempfile::tempdir().unwrap();
+        install_guide_package(
+            &directory,
+            "guide-pack",
+            &guide_manifest(
+                "guide-pack",
+                r#"{"telegram":"Create a bot.\nThen paste \u001b]52;c;YQ==\u0007."}"#,
+            ),
+        );
+        let mut app = guide_app(&directory);
+        assert!(handle_command(&mut app, "/im telegram --guide guide-pack"));
+        settle_guide(&mut app);
+        let text = frame_text(&app, 100, 30);
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(!text.contains('\u{7}'), "{text:?}");
+        assert!(!text.contains("]52;"), "{text:?}");
+        assert!(text.contains("No package guide."), "{text}");
+        assert!(text.contains("Create a Telegram bot"), "{text}");
+    }
+
+    #[test]
+    fn disabled_or_changed_packages_fall_back_to_the_built_in_steps() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = install_guide_package(
+            &directory,
+            "guide-pack",
+            &guide_manifest("guide-pack", r#"{"telegram":"Package Telegram steps."}"#),
+        );
+        // Changed bytes after installation: the guide must not be read.
+        std::fs::write(
+            root.join("plugin.json"),
+            guide_manifest("guide-pack", r#"{"telegram":"Tampered steps."}"#),
+        )
+        .unwrap();
+        let mut app = guide_app(&directory);
+        assert!(handle_command(&mut app, "/im telegram --guide guide-pack"));
+        settle_guide(&mut app);
+        let text = frame_text(&app, 100, 30);
+        assert!(!text.contains("Tampered steps."), "{text}");
+        assert!(!text.contains("Package Telegram steps."), "{text}");
+        assert!(text.contains("No package guide."), "{text}");
+        assert!(text.contains("Create a Telegram bot"), "{text}");
+
+        // A disabled package is equally unavailable.
+        {
+            use crate::runtime::plugins::{read_plugins_lock, write_plugins_lock};
+            let mut lock = read_plugins_lock(directory.path()).unwrap();
+            lock.plugins.get_mut("guide-pack").unwrap().enabled = false;
+            write_plugins_lock(directory.path(), &lock).unwrap();
+        }
+        let mut app = guide_app(&directory);
+        assert!(handle_command(&mut app, "/im telegram --guide guide-pack"));
+        settle_guide(&mut app);
+        let text = frame_text(&app, 100, 30);
+        assert!(text.contains("No package guide."), "{text}");
+        assert!(text.contains("Create a Telegram bot"), "{text}");
+    }
+
+    #[test]
+    fn no_plugins_keeps_native_instructions_and_says_why() {
+        let mut app = new_app();
+        init_theme();
+        assert!(crate::tui::tui_plugins::user_config_dir(&app).is_none());
+        assert!(handle_command(&mut app, "/im telegram --guide guide-pack"));
+        assert!(!is_animating(&app));
+        let frame = frame_text(&app, 100, 30);
+        assert!(frame.contains("No package guide."), "{frame}");
+        assert!(frame.contains("Plugins are disabled"), "{frame}");
+        assert!(frame.contains("Create a Telegram bot"), "{frame}");
+    }
+
+    #[test]
+    fn a_maximum_guide_keeps_the_built_in_steps_on_a_narrow_frame() {
+        use crate::runtime::plugins::{MAX_IM_SETUP_GUIDE_BYTES, sanitize_im_setup_guide};
+        let directory = tempfile::tempdir().unwrap();
+        // A valid guide at the 512-byte limit, long enough to fill the dock.
+        let guide = "abcd ".repeat(MAX_IM_SETUP_GUIDE_BYTES / 5);
+        let guide = format!("{guide}xy");
+        assert_eq!(guide.len(), MAX_IM_SETUP_GUIDE_BYTES);
+        assert!(sanitize_im_setup_guide(&guide).is_ok());
+        let manifest = guide_manifest(
+            "guide-pack",
+            &serde_json::json!({ "telegram": guide }).to_string(),
+        );
+        install_guide_package(&directory, "guide-pack", &manifest);
+        let mut app = guide_app(&directory);
+        assert!(handle_command(&mut app, "/im telegram --guide guide-pack"));
+        settle_guide(&mut app);
+        assert!(ui(&app).guide.for_platform("telegram").is_some());
+
+        // 40 columns × 24 rows: the dock clips from the bottom, so the built-in
+        // steps and the controls must still be painted.
+        let text = bounded_panel_text(&app, 40, 24);
+        assert!(text.lines().count() <= 24, "{text}");
+        assert!(text.contains("Create a Telegram bot"), "{text}");
+        for step in setup::platform("telegram").unwrap().steps {
+            let first_words = step
+                .split_whitespace()
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                text.contains(&first_words),
+                "{first_words:?} missing from\n{text}"
+            );
+        }
+        assert!(text.contains("Enter I have the credentials"), "{text}");
+        // The untruncated guide still fits below the steps on a taller terminal.
+        let tall = bounded_panel_text(&app, 100, 60);
+        assert!(tall.contains("xy"), "the guide is shown in full:\n{tall}");
     }
 
     #[test]
@@ -2071,7 +2738,7 @@ mod tests {
     #[test]
     fn editing_or_pasting_credentials_clears_stale_verification_and_owners() {
         let mut app = App::new("openai", None, "gpt-4o", String::new(), None);
-        open(&mut app, PathBuf::from("/tmp/im.toml"), None);
+        open(&mut app, PathBuf::from("/tmp/im.toml"), None, None);
         {
             let ui = app.im_setup.as_mut().expect("panel");
             ui.choose(setup::platform("telegram").expect("telegram"));

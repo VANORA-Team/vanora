@@ -643,7 +643,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     Command::new(
         "im",
         "Connect Telegram, Discord, Feishu, Lark, or WeCom step by step",
-        "[platform]",
+        "[platform] [--guide <plugin-id>]",
         AppHandler(im_setup::handle_command),
     )
     .arguments(Dynamic(|prefix, _| im_setup::argument_suggestions(prefix)))

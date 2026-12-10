@@ -29,7 +29,12 @@ mod wasm_driver;
 pub(crate) use actions::{PluginActions, SamplingCallback, SubagentCallback};
 pub use discovery::project_plugin_hashes;
 pub(crate) use hooks::HookBus;
-pub(crate) use im_adapter::{InstalledImAdapter, mark_executable, resolve_installed_im_adapter};
+pub(crate) use im_adapter::{
+    ImSetupGuide, InstalledImAdapter, mark_executable, read_installed_im_setup_guide,
+    resolve_installed_im_adapter,
+};
+#[cfg(test)]
+pub(crate) use im_adapter::{MAX_IM_SETUP_GUIDE_BYTES, sanitize_im_setup_guide};
 pub(crate) use package_paths::{MAX_PACKAGE_BYTES, validate_package_id, validate_package_path};
 pub use seams::{
     PluginAutoReviewer, PluginCommandExecutor, PluginProviderAdapter, PluginToolFileSystem,
@@ -416,6 +421,15 @@ pub struct PluginResources {
     /// plugin package. It is launched only for enabled user-installed plugins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub im_adapter: Option<PathBuf>,
+    /// Short, inline setup text per built-in chat platform, keyed by the
+    /// platform's `/im` name. `/im <platform> --guide <id>` shows the selected
+    /// platform's entry from the verified package manifest. It is plain text:
+    /// no file, executable, or plugin runtime is involved.
+    ///
+    /// Keep the optional JSON undecoded so even a malformed guide table cannot
+    /// stop the package's adapter from launching. Validate only the entry requested.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub im_setup_guides: Value,
 }
 
 /// Workspace filesystem access granted to a plugin (`false`/`"none"`, `"read"`, or `true`/`"workspace-read-write"`).
