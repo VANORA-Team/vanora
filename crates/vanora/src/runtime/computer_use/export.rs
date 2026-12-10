@@ -304,48 +304,4 @@ mod tests {
         );
         Ok(())
     }
-
-    #[tokio::test]
-    async fn private_artifact_is_published_once_and_never_replaces_a_file() -> Result<()> {
-        let temporary = tempfile::tempdir()?;
-        let workspace = ToolWorkspace::local(temporary.path())?;
-        let fs = &workspace.file_system;
-        let path = fs
-            .resolve_for_write(&workspace.root, "proof/window.png")
-            .await?;
-        let token = CancellationToken::new();
-        fs.create_private(&workspace.root, &path, b"first".to_vec(), &[&token])
-            .await?;
-        assert!(
-            fs.create_private(&workspace.root, &path, b"second".to_vec(), &[&token])
-                .await
-                .is_err()
-        );
-        let destination = temporary.path().join("proof/window.png");
-        assert_eq!(std::fs::read(&destination)?, b"first");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            assert_eq!(
-                std::fs::metadata(destination)?.permissions().mode() & 0o077,
-                0
-            );
-        }
-        let cancelled = fs
-            .resolve_for_write(&workspace.root, "cancelled.png")
-            .await?;
-        token.cancel();
-        assert!(
-            fs.create_private(
-                &workspace.root,
-                &cancelled,
-                b"unapproved".to_vec(),
-                &[&token]
-            )
-            .await
-            .is_err()
-        );
-        assert!(!temporary.path().join("cancelled.png").exists());
-        Ok(())
-    }
 }

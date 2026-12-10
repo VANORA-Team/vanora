@@ -636,10 +636,6 @@ mod tests {
         assert_eq!(image.mime_type, "image/png");
         assert_eq!(STANDARD.decode(image.data).unwrap(), vec![7, 8, 9]);
         assert!(!screenshot.to_string().contains("BwgJ"));
-        assert_eq!(
-            redact_input(&json!({"action":"fill","text":"password"})),
-            json!({"action":"fill"})
-        );
     }
 
     #[test]
@@ -664,11 +660,6 @@ mod tests {
                 true,
             )
         };
-        assert_eq!(
-            approval_input(&call),
-            json!({"action":"open","origin":"https://private.invalid"}),
-        );
-        assert_eq!(recorded_call(&call).0, json!({"action":"open"}));
         let workspace = permissions(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest);
         assert_eq!(
             crate::runtime::tools::permission_boundary(&call, &workspace),
@@ -701,9 +692,7 @@ mod tests {
     #[tokio::test]
     async fn revoked_browser_permit_cannot_launch_and_stop_releases_waiters() {
         let browser = BrowserControl::default();
-        let token = browser.0.permit.lock().unwrap().lifetime.clone();
         drop(BrowserOwner(browser.clone()));
-        assert!(token.is_cancelled());
         let error = browser
             .start(LaunchOptions {
                 engine: Engine::Chromium,

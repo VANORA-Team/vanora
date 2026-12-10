@@ -336,29 +336,6 @@ mod tests {
 
     #[test]
     fn stopping_a_lease_clears_its_preview_and_rejects_late_frames() {
-        let control = ComputerUseControl::default();
-        let receiver = control.subscribe();
-        let lease = control.begin().unwrap();
-        let frame = observation("one");
-        lease.publish(&frame);
-        assert!(receiver.borrow().is_some());
-        assert!(control.stop());
-        assert!(lease.cancellation.is_cancelled());
-        lease.publish(&frame);
-        assert!(receiver.borrow().is_none());
-        assert!(!control.stop());
-
-        let next = control.begin().unwrap();
-        drop(lease);
-        next.publish(&frame);
-        assert_eq!(
-            receiver.borrow().as_ref().unwrap().desktop_session_id,
-            next.id
-        );
-    }
-
-    #[test]
-    fn a_late_initial_reply_cannot_publish_after_stop_or_replacement() {
         let open = |lease: &ComputerUseLease, frame_id: &str| {
             let Reply::Observation { frame } = observation(frame_id) else {
                 unreachable!()
@@ -377,9 +354,16 @@ mod tests {
         };
         let control = ComputerUseControl::default();
         let receiver = control.subscribe();
-        let stopped = control.begin().unwrap();
+        let lease = control.begin().unwrap();
+        let frame = observation("one");
+        lease.publish(&frame);
+        assert!(receiver.borrow().is_some());
         assert!(control.stop());
-        assert!(!stopped.publish(&open(&stopped, "stopped")));
+        assert!(lease.cancellation.is_cancelled());
+        lease.publish(&frame);
+        assert!(receiver.borrow().is_none());
+        assert!(!control.stop());
+        assert!(!lease.publish(&open(&lease, "stopped")));
         assert!(control.snapshot().is_none());
         assert!(receiver.borrow().is_none());
 
@@ -394,6 +378,14 @@ mod tests {
         assert_eq!(
             receiver.borrow().as_ref().unwrap().frame.frame_id,
             "current"
+        );
+
+        let next = control.begin().unwrap();
+        drop(lease);
+        next.publish(&frame);
+        assert_eq!(
+            receiver.borrow().as_ref().unwrap().desktop_session_id,
+            next.id
         );
     }
 

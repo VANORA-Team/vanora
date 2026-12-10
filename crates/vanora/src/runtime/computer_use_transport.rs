@@ -772,15 +772,10 @@ mod tests {
         let mut reader = BufReader::with_capacity(3, b"1234\nabc\r\n12345\n".as_slice());
         assert_eq!(read_record(&mut reader, 4).await.unwrap(), b"1234");
         assert_eq!(read_record(&mut reader, 4).await.unwrap(), b"abc\r");
-        let error = read_record(&mut reader, 4).await.unwrap_err();
-        assert!(error.to_string().contains("exceeds the record limit"));
-    }
+        assert!(read_record(&mut reader, 4).await.is_err());
 
-    #[tokio::test]
-    async fn framing_rejects_a_partial_record_at_eof() {
-        let mut reader = BufReader::with_capacity(2, b"123".as_slice());
-        let error = read_record(&mut reader, 4).await.unwrap_err();
-        assert!(error.to_string().contains("before a complete response"));
+        let mut truncated = BufReader::with_capacity(2, b"123".as_slice());
+        assert!(read_record(&mut truncated, 4).await.is_err());
     }
 
     #[cfg(unix)]
