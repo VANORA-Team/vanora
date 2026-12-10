@@ -188,7 +188,6 @@ pub(crate) fn subagent_sidebar_visible(app: &App, width: u16) -> bool {
             || app.sidebar_focused
             || app.agent_view.is_some()
             || app.has_active_workflows()
-            || app.has_active_processes()
             || app
                 .subagent_runs
                 .iter()

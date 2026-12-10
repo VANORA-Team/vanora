@@ -332,20 +332,6 @@ pub(crate) fn workflow_child_runs<'a>(
         .collect()
 }
 
-/// The background shell processes in sidebar order, newest first.
-pub(crate) fn ordered_processes(
-    processes: &[BackgroundProcessSnapshot],
-) -> Vec<&BackgroundProcessSnapshot> {
-    let mut ordered = processes.iter().collect::<Vec<_>>();
-    ordered.sort_by(|left, right| {
-        right
-            .started_at_ms
-            .cmp(&left.started_at_ms)
-            .then_with(|| right.session_id.cmp(&left.session_id))
-    });
-    ordered
-}
-
 /// A background shell process's human-readable label.
 pub(crate) fn process_title(process: &BackgroundProcessSnapshot) -> String {
     let label = crate::tui::task_label(&process.command);
@@ -356,12 +342,11 @@ pub(crate) fn process_title(process: &BackgroundProcessSnapshot) -> String {
     }
 }
 
-/// One entry of the sidebar's menu: a run on its own, a workflow run with the runs its script
-/// started, or a background shell process.
+/// One entry of the sidebar's menu: a run on its own, or a workflow run with the runs its script
+/// started. Background shell processes are not agents, so the menu leaves them out.
 pub(crate) enum MenuItem<'a> {
     Run(&'a BackgroundSubagentSnapshot),
     Workflow(&'a WorkflowRunSnapshot, Vec<&'a BackgroundSubagentSnapshot>),
-    Process(&'a BackgroundProcessSnapshot),
 }
 
 /// What the sidebar lists, by section: the work still going, then the team, then what finished.
@@ -400,14 +385,6 @@ pub(crate) fn sidebar_menu(app: &App) -> SidebarMenu<'_> {
             menu.finished.push(item);
         }
     }
-    for process in ordered_processes(&app.background_processes) {
-        let item = MenuItem::Process(process);
-        if process.is_running() {
-            menu.running.push(item);
-        } else {
-            menu.finished.push(item);
-        }
-    }
     menu
 }
 
@@ -431,7 +408,6 @@ fn push_item_keys(keys: &mut Vec<AgentKey>, item: &MenuItem<'_>) {
                 push_run(keys, run);
             }
         }
-        MenuItem::Process(process) => keys.push(AgentKey::Process(process.session_id.clone())),
     }
 }
 
@@ -555,7 +531,7 @@ const TEAM_HISTORY_POLL: Duration = Duration::from_secs(3);
 /// How often the sidebar lists the workflow runs again while one of them runs.
 const WORKFLOW_POLL: Duration = Duration::from_secs(1);
 
-/// How often the sidebar lists background shell processes while one of them runs.
+/// How often the tab reads background shell processes again while one of them runs.
 const PROCESS_POLL: Duration = Duration::from_secs(1);
 
 /// How often the sidebar refreshes team sessions and board tasks while joined to a team.
@@ -692,8 +668,8 @@ impl App {
         self.sidebar_selection = Some(key);
     }
 
-    /// Give the sidebar the keys, opening it when it was closed, and refresh the workflow runs,
-    /// background processes, and team sessions it lists.
+    /// Give the sidebar the keys, opening it when it was closed, and refresh the workflows and
+    /// team sessions it lists, and the background processes it tracks.
     pub(crate) fn focus_agents(&mut self) -> Option<Action> {
         self.sidebar_dismissed = false;
         self.sidebar_forced = true;
@@ -953,7 +929,7 @@ impl App {
             .any(BackgroundProcessSnapshot::is_running)
     }
 
-    /// Whether the sidebar should list background shell processes again now.
+    /// Whether the tab should read background shell processes again now.
     pub(crate) fn processes_due(&mut self, now: Instant) -> bool {
         let polled = self.has_active_processes()
             && self
@@ -1392,7 +1368,8 @@ impl App {
                     return self.request_subagent_stop(&key).unwrap_or(Action::None);
                 }
             }
-            // The list reads the workflows, background processes, and the team again.
+            // The list reads the workflows and the team again; the process snapshot is refreshed
+            // too, for the process page.
             KeyCode::Char('r') => {
                 self.status = "Refreshing workflows, processes, and the team…".to_owned();
                 self.processes_stale = true;

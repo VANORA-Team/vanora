@@ -229,9 +229,9 @@ focusing opens a full page.
 
 Sections (omitted when empty):
 
-- **RUNNING:** active subagents (foreground and background), workflow runs
-  (with their child runs nested), and background `bash` processes, newest
-  first. Press `Space` (or click `▸`) for an inline conversation preview.
+- **RUNNING:** active subagents (foreground and background) and workflow runs
+  (with their child runs nested), newest first. Press `Space` (or click `▸`)
+  for an inline conversation preview.
 - **TEAM:** other members in the joined team and the open shared task board.
 - **FINISHED:** completed runs (`•` marks unread completions).
 

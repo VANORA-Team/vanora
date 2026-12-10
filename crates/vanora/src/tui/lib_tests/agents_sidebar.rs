@@ -1718,7 +1718,7 @@ fn team_labels_and_panel_hide_internal_ids() {
 }
 
 #[test]
-fn background_processes_show_in_sidebar_open_process_page_and_confirm_stop() {
+fn background_processes_stay_out_of_the_sidebar_but_keep_their_page() {
     init_test_theme();
     let mut app = test_app();
     app.handle_worker_event(UiEvent::WorkflowRuns(vec![WorkflowRunSnapshot {
@@ -1745,18 +1745,32 @@ fn background_processes_show_in_sidebar_open_process_page_and_confirm_stop() {
             output_preview: "vite v6 ready in 120ms\nLocal: http://localhost:3000/\n".to_owned(),
         },
     ]));
-    assert!(crate::tui::subagent_sidebar_visible(&app, 120));
-    let title = crate::tui::line_text(&crate::tui::widgets::agents::sidebar_title(&app));
-    assert!(title.contains("1 shell"), "{title}");
 
-    let rows = texts(&crate::tui::widgets::agents::sidebar_rows(&app, 52, NOW)).join("\n");
-    assert!(rows.contains("bash: npm run dev -- --port 3000"), "{rows}");
+    // A background shell process is not an agent: the sidebar neither lists it nor counts it, and
+    // the keys never stop on it.
+    let title = crate::tui::line_text(&crate::tui::widgets::agents::sidebar_title(&app));
+    assert!(!title.contains("shell"), "{title}");
+    let rows = texts(&crate::tui::widgets::agents::sidebar_rows(&app, 52, NOW));
+    let joined = rows.join("\n");
+    assert!(!joined.contains("bash:"), "{joined}");
     assert!(
-        rows.contains("↳ Local: http://localhost:3000/"),
-        "running process shows its latest output line: {rows}"
+        !joined.contains("Local: http://localhost:3000/"),
+        "a process output line is not a sidebar row: {joined}"
+    );
+    assert!(
+        rows.iter()
+            .find(|row| row.contains("RUNNING"))
+            .is_some_and(|row| row.trim_end().ends_with(" 1")),
+        "only the workflow counts as running: {rows:#?}"
+    );
+    assert!(
+        !crate::tui::agent_keys(&app)
+            .iter()
+            .any(|key| matches!(key, AgentKey::Process(_))),
+        "the menu and its keys leave processes out"
     );
 
-    // Double-pressing `x` stops an active workflow and a running background process.
+    // Double-pressing `x` stops an active workflow.
     let wf_key = AgentKey::Workflow("wf-1".to_owned());
     assert!(app.request_subagent_stop(&wf_key).is_none());
     assert!(app.status.contains("Press x again"), "{}", app.status);
@@ -1765,6 +1779,7 @@ fn background_processes_show_in_sidebar_open_process_page_and_confirm_stop() {
         Some(Action::Subagent(SessionSettingRequest::StopWorkflow { ref run_id })) if run_id == "wf-1"
     ));
 
+    // The process page is kept for other surfaces, though the sidebar no longer opens it.
     let proc_key = AgentKey::Process("7".to_owned());
     app.open_agent(proc_key.clone());
     let page = crate::tui::widgets::agent_page::agent_page(&app, &proc_key, 80, NOW)
@@ -1783,4 +1798,28 @@ fn background_processes_show_in_sidebar_open_process_page_and_confirm_stop() {
         app.request_subagent_stop(&proc_key),
         Some(Action::Subagent(SessionSettingRequest::StopProcess { ref session_id })) if session_id == "7"
     ));
+}
+
+#[test]
+fn a_background_process_alone_does_not_open_the_sidebar() {
+    init_test_theme();
+    let mut app = test_app();
+    app.handle_worker_event(UiEvent::BackgroundProcesses(vec![
+        BackgroundProcessSnapshot {
+            session_id: "7".to_owned(),
+            command: "npm run dev".to_owned(),
+            working_directory: "/workspace/app".to_owned(),
+            status: BackgroundProcessStatus::Running,
+            exit_code: None,
+            timed_out: false,
+            started_at_ms: NOW - 1_000,
+            ended_at_ms: None,
+            output_preview: String::new(),
+        },
+    ]));
+    assert!(app.has_active_processes());
+    assert!(
+        !crate::tui::subagent_sidebar_visible(&app, 120),
+        "a shell process is not an agent and must not open the agents sidebar"
+    );
 }
