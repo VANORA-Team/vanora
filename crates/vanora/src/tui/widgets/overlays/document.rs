@@ -123,7 +123,7 @@ fn streaming_tool_calls(app: &App, width: u16) -> Vec<Line<'static>> {
             usize::from(width.max(1)),
             app.workspace_root.as_deref(),
             &details_key,
-            app.output_pad.min(1),
+            crate::tui::draw::output_padding(app),
         ));
     }
     block(rows)

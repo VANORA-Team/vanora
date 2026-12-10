@@ -3014,3 +3014,17 @@ fn frame_margins_fit_symmetrically_and_zero_uses_the_full_frame() {
         area
     );
 }
+
+#[test]
+fn zero_tui_margins_remove_the_output_padding_too() {
+    let mut app = test_app();
+    app.output_pad = 1;
+    assert_eq!(
+        output_padding_with(&app, preferences::FrameMargins { size: 0 }),
+        0
+    );
+    assert_eq!(
+        output_padding_with(&app, preferences::FrameMargins { size: 1 }),
+        1
+    );
+}

@@ -170,7 +170,22 @@ pub(crate) fn status_rows_for_height(height: u16) -> (usize, usize, usize) {
 /// The outer horizontal margin on either side of the composer's rounded frame, lining it up with
 /// the transcript's tool cards and interaction panels.
 pub(crate) fn composer_box_margin(app: &App, width: usize) -> usize {
-    if width >= 8 { app.output_pad.min(1) } else { 0 }
+    if width >= 8 { output_padding(app) } else { 0 }
+}
+
+/// The transcript's outer padding. With no TUI margin the terminal edge is the UI boundary, so
+/// the configured output padding must not leave a strip outside it; otherwise the padding and the
+/// margin would add up and "0" would still look inset.
+pub(crate) fn output_padding(app: &App) -> usize {
+    output_padding_with(app, preferences::frame_margins())
+}
+
+pub(crate) fn output_padding_with(app: &App, margins: preferences::FrameMargins) -> usize {
+    if margins.size == 0 {
+        0
+    } else {
+        app.output_pad.min(1)
+    }
 }
 
 /// The outer width of the composer's rounded frame (`╭─ ... ─╮`) inside an editor column `width`
@@ -1089,7 +1104,7 @@ fn draw_inner(
     let editing_prompt = matches!(app.state, RunState::Editing | RunState::Running)
         && !widgets::composer::composer_overlay_open(app)
         && !app.show_team;
-    let output_padding = app.output_pad.min(1);
+    let output_padding = output_padding(app);
     let output_width = transcript_output_width(safe_width, output_padding, app.scrollbar_mode);
     let overlay_width = output_width.min(usize::from(u16::MAX)) as u16;
     // The editor's rows sit inside the rounded frame (`│ ... │`) aligned with the transcript's
