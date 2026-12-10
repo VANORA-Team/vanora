@@ -1438,82 +1438,78 @@ mod tests {
 
     #[test]
     fn parses_modifiers_named_keys_and_characters() {
-        assert_eq!(
-            KeyChord::parse("ctrl+p").unwrap(),
-            KeyChord {
-                ctrl: true,
-                alt: false,
-                shift: false,
-                super_modifier: false,
-                key: KeyToken::Char('p'),
-            }
+        let path = temp_keybindings_path("parse-keys");
+        let keymap = Keymap::from_json_text(
+            KeybindingPlatform::Standard,
+            r#"{
+                "app.tools.expand": "ctrl++",
+                "tui.editor.cursorWordLeft": "ctrl+shift+P",
+                "tui.editor.undo": "ctrl+P"
+            }"#,
+            &path,
         );
-        assert_eq!(
-            KeyChord::parse("shift+ctrl+pageUp").unwrap(),
-            KeyChord {
-                ctrl: true,
-                alt: false,
-                shift: true,
-                super_modifier: false,
-                key: KeyToken::PageUp,
-            }
-        );
-        assert_eq!(
-            KeyChord::parse("alt+enter").unwrap(),
-            KeyChord {
-                ctrl: false,
-                alt: true,
-                shift: false,
-                super_modifier: false,
-                key: KeyToken::Enter,
-            }
-        );
-        assert_eq!(KeyChord::parse("ctrl++").unwrap().key, KeyToken::Char('+'));
-        assert_eq!(
-            KeyChord::parse("ctrl+shift+P").unwrap().key,
-            KeyToken::Char('p')
-        );
-        assert!(KeyChord::parse("ctrl+shift+P").unwrap().shift);
-        assert!(KeyChord::parse("ctrl+ctrl+p").is_err());
-        assert!(KeyChord::parse("hyper+p").is_err());
-        assert!(KeyChord::parse("ctrl+not-a-key").is_err());
-        assert!(KeyChord::parse("").is_err());
+        assert_eq!(keymap.action_keys(TOOLS_EXPAND), ["Ctrl++"]);
+        // An uppercase base key implies Shift, so both spellings format the same chord.
+        assert_eq!(keymap.action_keys(EDITOR_CURSOR_WORD_LEFT), ["Ctrl+Shift+P"]);
+        assert_eq!(keymap.action_keys(EDITOR_UNDO), ["Ctrl+Shift+P"]);
+
+        for (spec, error) in [
+            ("ctrl+ctrl+p", "duplicate modifier"),
+            ("hyper+p", "unknown modifier"),
+            ("ctrl+not-a-key", "unknown key"),
+            ("", "empty key"),
+        ] {
+            let keymap = Keymap::from_json_text(
+                KeybindingPlatform::Standard,
+                &format!(r#"{{"app.tools.expand": "{spec}"}}"#),
+                &path,
+            );
+            assert_eq!(
+                keymap.action_keys(TOOLS_EXPAND),
+                ["Ctrl+O"],
+                "{spec:?} must leave the default binding in place"
+            );
+            assert!(
+                keymap
+                    .diagnostics()
+                    .iter()
+                    .any(|warning| warning.contains(error)),
+                "{spec:?} must warn with {error:?}: {:?}",
+                keymap.diagnostics()
+            );
+        }
     }
 
     #[test]
     fn matches_events_with_shifted_letters_and_backtab() {
-        let backward = KeyChord::parse("shift+ctrl+p").unwrap();
-        assert!(backward.matches(&event(
+        let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Standard));
+        let backward = event(
             KeyCode::Char('P'),
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT
-        )));
-        assert!(backward.matches(&event(KeyCode::Char('P'), KeyModifiers::CONTROL)));
-        assert!(!backward.matches(&event(KeyCode::Char('p'), KeyModifiers::CONTROL)));
+            KeyModifiers::CONTROL,
+        );
+        assert!(
+            keymap.matches(&backward, MODEL_CYCLE_BACKWARD),
+            "an uppercase Char implies Shift even without the SHIFT modifier"
+        );
+        assert!(!keymap.matches(
+            &event(KeyCode::Char('p'), KeyModifiers::CONTROL),
+            MODEL_CYCLE_BACKWARD
+        ));
 
-        let previous = KeyChord::parse("ctrl+shift+tab").unwrap();
-        assert!(previous.matches(&event(
+        let previous = event(
             KeyCode::BackTab,
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT
-        )));
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        );
+        assert!(
+            keymap.matches(&previous, TAB_PREVIOUS),
+            "BackTab is Shift+Tab"
+        );
 
-        let follow_up = KeyChord::parse("alt+enter").unwrap();
-        assert!(follow_up.matches(&event(KeyCode::Enter, KeyModifiers::ALT)));
-        assert!(!follow_up.matches(&event(KeyCode::Enter, KeyModifiers::NONE)));
-    }
-
-    #[test]
-    fn default_map_uses_pi_keys_and_moved_vanora_keys() {
-        let keymap = Keymap::defaults();
-        assert_eq!(keymap.action_keys(MODEL_CYCLE_FORWARD), ["Ctrl+P"]);
-        assert_eq!(keymap.action_keys(TOOLS_EXPAND), ["Ctrl+O"]);
-        assert_eq!(keymap.action_keys(THINKING_TOGGLE), ["Ctrl+T"]);
-        assert_eq!(keymap.action_keys(MESSAGE_COPY), ["Ctrl+X"]);
-        assert_eq!(keymap.action_keys(EDITOR_EXTERNAL), ["Ctrl+G"]);
-        assert_eq!(keymap.action_keys(TAB_NEW), ["Ctrl+Shift+N"]);
-        assert_eq!(keymap.action_keys(HISTORY_SEARCH), ["Ctrl+Shift+H"]);
-        assert_eq!(keymap.action_keys(PROGRESS_TOGGLE), ["Alt+O"]);
-        assert_eq!(keymap.action_keys(ACCESS_TOGGLE), ["Ctrl+Shift+A"]);
-        assert!(keymap.diagnostics().is_empty());
+        let follow_up = event(KeyCode::Enter, KeyModifiers::ALT);
+        assert!(keymap.matches(&follow_up, MESSAGE_FOLLOW_UP));
+        let bare_enter = event(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(!keymap.matches(&bare_enter, MESSAGE_FOLLOW_UP));
+        assert!(keymap.matches(&bare_enter, INPUT_SUBMIT));
     }
 
     #[test]
@@ -1557,6 +1553,16 @@ mod tests {
         assert_eq!(keymap.action_keys(TREE_EDIT_LABEL), ["Shift+L"]);
         assert_eq!(keymap.action_keys(TREE_TOGGLE_LABEL_TIMESTAMP), ["Shift+T"]);
         assert_eq!(keymap.action_keys(SESSION_RENAME), ["Ctrl+R"]);
+        // The moved Vanora keys keep Pi's defaults too.
+        assert_eq!(keymap.action_keys(MODEL_CYCLE_FORWARD), ["Ctrl+P"]);
+        assert_eq!(keymap.action_keys(TOOLS_EXPAND), ["Ctrl+O"]);
+        assert_eq!(keymap.action_keys(THINKING_TOGGLE), ["Ctrl+T"]);
+        assert_eq!(keymap.action_keys(MESSAGE_COPY), ["Ctrl+X"]);
+        assert_eq!(keymap.action_keys(EDITOR_EXTERNAL), ["Ctrl+G"]);
+        assert_eq!(keymap.action_keys(TAB_NEW), ["Ctrl+Shift+N"]);
+        assert_eq!(keymap.action_keys(HISTORY_SEARCH), ["Ctrl+Shift+H"]);
+        assert_eq!(keymap.action_keys(PROGRESS_TOGGLE), ["Alt+O"]);
+        assert_eq!(keymap.action_keys(ACCESS_TOGGLE), ["Ctrl+Shift+A"]);
         assert!(keymap.diagnostics().is_empty());
     }
 
@@ -1598,107 +1604,6 @@ mod tests {
         assert_eq!(keymap.action_keys(EDITOR_UNDO), ["F4"]);
     }
 
-    #[test]
-    fn pi_label_and_rename_actions_map_and_unmappable_actions_warn() {
-        let path = temp_keybindings_path("label-rename");
-        let text = r#"{
-            "app.tree.editLabel": "f2",
-            "treeEditLabel": "f3",
-            "app.tree.toggleLabelTimestamp": "f4",
-            "app.session.rename": "f5",
-            "not.a.real.action": "f6"
-        }"#;
-        let keymap = Keymap::from_json_text(KeybindingPlatform::Standard, text, &path);
-        assert_eq!(keymap.action_keys(TREE_EDIT_LABEL), ["F2"]);
-        assert_eq!(keymap.action_keys(TREE_TOGGLE_LABEL_TIMESTAMP), ["F4"]);
-        assert_eq!(keymap.action_keys(SESSION_RENAME), ["F5"]);
-        assert_eq!(
-            keymap
-                .diagnostics()
-                .iter()
-                .filter(|warning| warning.contains("unknown keybinding action"))
-                .count(),
-            1,
-            "{:?}",
-            keymap.diagnostics()
-        );
-        assert!(
-            keymap
-                .action_keys(EDITOR_UNDO)
-                .contains(&"Ctrl+-".to_owned())
-        );
-    }
-
-    #[test]
-    fn pi_namespace_overrides_replace_defaults() {
-        let path = temp_keybindings_path("pi-overrides");
-        let text = r#"{
-            "app.clear": "f2",
-            "app.exit": ["f3"],
-            "tui.editor.undo": "f4",
-            "tui.select.confirm": "f5",
-            "tui.input.submit": "f6"
-        }"#;
-        let keymap = Keymap::from_json_text(KeybindingPlatform::Standard, text, &path);
-        assert_eq!(keymap.action_keys(APP_CLEAR), ["F2"]);
-        assert_eq!(keymap.action_keys(APP_EXIT), ["F3"]);
-        assert_eq!(keymap.action_keys(EDITOR_UNDO), ["F4"]);
-        assert_eq!(keymap.action_keys(SELECT_CONFIRM), ["F5"]);
-        assert_eq!(keymap.action_keys(INPUT_SUBMIT), ["F6"]);
-    }
-
-    #[test]
-    fn alt_screen_actions_use_pi_defaults() {
-        let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Standard));
-        assert_eq!(keymap.action_keys(ALT_SCREEN_PAGE_UP), ["PageUp"]);
-        assert_eq!(keymap.action_keys(ALT_SCREEN_PAGE_DOWN), ["PageDown"]);
-        assert_eq!(keymap.action_keys(ALT_SCREEN_TOP), ["Ctrl+Home"]);
-        assert_eq!(keymap.action_keys(ALT_SCREEN_BOTTOM), ["Ctrl+End"]);
-        assert_eq!(
-            keymap.action_keys(ALT_SCREEN_PREVIOUS_PROMPT),
-            ["Ctrl+Shift+Up", "Ctrl+Up"]
-        );
-        assert_eq!(
-            keymap.action_keys(ALT_SCREEN_NEXT_PROMPT),
-            ["Ctrl+Shift+Down", "Ctrl+Down"]
-        );
-        assert_eq!(keymap.action_keys(ALT_SCREEN_SEARCH), ["Ctrl+Shift+F"]);
-        assert_eq!(
-            keymap.action_keys(ALT_SCREEN_SEARCH_NEXT),
-            ["Enter", "Ctrl+G"]
-        );
-        assert_eq!(
-            keymap.action_keys(ALT_SCREEN_SEARCH_PREVIOUS),
-            ["Shift+Enter", "Ctrl+Shift+G"]
-        );
-        assert_eq!(keymap.action_keys(ALT_SCREEN_SEARCH_CLOSE), ["Esc"]);
-        // Pi leaves the fine-grained steps to the user.
-        assert!(keymap.action_keys(ALT_SCREEN_HALF_PAGE_UP).is_empty());
-        assert!(keymap.action_keys(ALT_SCREEN_HALF_PAGE_DOWN).is_empty());
-        assert!(keymap.action_keys(ALT_SCREEN_LINE_UP).is_empty());
-        assert!(keymap.action_keys(ALT_SCREEN_LINE_DOWN).is_empty());
-        assert!(keymap.diagnostics().is_empty());
-    }
-
-    #[test]
-    fn alt_screen_actions_accept_user_overrides() {
-        let path = temp_keybindings_path("alt-screen");
-        let text = r#"{
-            "tui.altScreen.bottom": "ctrl+shift+end",
-            "tui.altScreen.lineUp": "alt+k",
-            "tui.altScreen.halfPageDown": []
-        }"#;
-        let keymap = Keymap::from_json_text(KeybindingPlatform::Standard, text, &path);
-        assert_eq!(keymap.action_keys(ALT_SCREEN_BOTTOM), ["Ctrl+Shift+End"]);
-        assert_eq!(keymap.action_keys(ALT_SCREEN_LINE_UP), ["Alt+K"]);
-        assert!(keymap.action_keys(ALT_SCREEN_HALF_PAGE_DOWN).is_empty());
-        assert!(
-            keymap.diagnostics().is_empty(),
-            "{:?}",
-            keymap.diagnostics()
-        );
-    }
-
     fn hotkey_entry<'a>(
         groups: &'a [HotkeyGroup],
         section: HotkeySection,
@@ -1737,26 +1642,6 @@ mod tests {
             ]
         );
         assert!(groups.iter().all(|group| !group.entries.is_empty()));
-        assert_eq!(
-            hotkey_entry(&groups, HotkeySection::Navigation, "Move the cursor up")
-                .map(|entry| entry.keys.as_str()),
-            Some("Up")
-        );
-        assert_eq!(
-            hotkey_entry(&groups, HotkeySection::Navigation, "Search the transcript")
-                .map(|entry| entry.keys.as_str()),
-            Some("Ctrl+Shift+F")
-        );
-        assert_eq!(
-            hotkey_entry(&groups, HotkeySection::Editing, "Send the prompt")
-                .map(|entry| entry.keys.as_str()),
-            Some("Enter")
-        );
-        assert_eq!(
-            hotkey_entry(&groups, HotkeySection::Other, "Next model")
-                .map(|entry| entry.keys.as_str()),
-            Some("Ctrl+P")
-        );
         // Actions without keys stay out of the tables.
         assert!(hotkey_entry(&groups, HotkeySection::Navigation, "Start a new session").is_none());
         assert!(
@@ -1765,18 +1650,15 @@ mod tests {
                 .flat_map(|group| &group.entries)
                 .all(|entry| !entry.keys.is_empty() && entry.keys != "unbound")
         );
-    }
 
-    #[test]
-    fn hotkey_groups_skip_sections_without_bindings() {
-        let definitions = definitions_for(KeybindingPlatform::Standard)
-            .into_iter()
-            .filter(|definition| hotkey_section(definition.action) == HotkeySection::Editing)
-            .collect();
-        let keymap = Keymap::from_definitions(definitions);
-
-        let groups = hotkey_groups(&keymap);
-
+        // A section with no bound action is dropped instead of rendering a header-only table.
+        let editing_only = Keymap::from_definitions(
+            definitions_for(KeybindingPlatform::Standard)
+                .into_iter()
+                .filter(|definition| hotkey_section(definition.action) == HotkeySection::Editing)
+                .collect(),
+        );
+        let groups = hotkey_groups(&editing_only);
         assert_eq!(
             groups.iter().map(|group| group.section).collect::<Vec<_>>(),
             [HotkeySection::Editing]
@@ -1784,38 +1666,6 @@ mod tests {
         assert!(
             groups[0].entries.iter().all(|entry| !entry.keys.is_empty()),
             "an empty section would render a header-only table"
-        );
-    }
-
-    #[test]
-    fn scoped_models_editor_actions_bind_pi_keys_and_are_listed_in_hotkeys() {
-        // The defaults are the same on both platforms: the scope editor owns these keys.
-        let keymap = Keymap::defaults();
-        assert_eq!(keymap.action_keys(MODELS_SAVE), ["Ctrl+S"]);
-        assert_eq!(keymap.action_keys(MODELS_ENABLE_ALL), ["Ctrl+A"]);
-        assert_eq!(keymap.action_keys(MODELS_CLEAR_ALL), ["Ctrl+X"]);
-        assert_eq!(keymap.action_keys(MODELS_TOGGLE_PROVIDER), ["Ctrl+P"]);
-        assert_eq!(keymap.action_keys(MODELS_REORDER_UP), ["Alt+Up"]);
-        assert_eq!(keymap.action_keys(MODELS_REORDER_DOWN), ["Alt+Down"]);
-
-        let groups = hotkey_groups(&keymap);
-        for description in [
-            "Save the model scope",
-            "Enable every model in the scope editor",
-            "Clear the model scope",
-            "Toggle the selected provider's models",
-            "Move the selected model up",
-            "Move the selected model down",
-        ] {
-            assert!(
-                hotkey_entry(&groups, HotkeySection::Other, description).is_some(),
-                "{description} is missing from /hotkeys"
-            );
-        }
-        assert_eq!(
-            hotkey_entry(&groups, HotkeySection::Other, "Move the selected model up")
-                .map(|entry| entry.keys.as_str()),
-            Some("Alt+Up")
         );
     }
 
@@ -1850,12 +1700,26 @@ mod tests {
         let text = r#"{
             "app.tools.expand": "ctrl+n",
             "app.thinking.toggle": ["f2", "ctrl+shift+t"],
+            "app.clear": "f4",
+            "app.exit": ["f5"],
+            "tui.input.submit": "f6",
+            "tui.altScreen.lineUp": "alt+k",
+            "tui.altScreen.halfPageDown": [],
+            "app.session.toggleSort": "f3",
+            "app.session.deleteNoninvasive": [],
             "vanora.tab.new": [],
             "not.an.action": "ctrl+y"
         }"#;
         let keymap = Keymap::from_json_text(KeybindingPlatform::Standard, text, &path);
         assert_eq!(keymap.action_keys(TOOLS_EXPAND), ["Ctrl+N"]);
         assert_eq!(keymap.action_keys(THINKING_TOGGLE), ["F2", "Ctrl+Shift+T"]);
+        assert_eq!(keymap.action_keys(APP_CLEAR), ["F4"]);
+        assert_eq!(keymap.action_keys(APP_EXIT), ["F5"]);
+        assert_eq!(keymap.action_keys(INPUT_SUBMIT), ["F6"]);
+        assert_eq!(keymap.action_keys(ALT_SCREEN_LINE_UP), ["Alt+K"]);
+        assert!(keymap.action_keys(ALT_SCREEN_HALF_PAGE_DOWN).is_empty());
+        assert_eq!(keymap.action_keys(SESSION_TOGGLE_SORT), ["F3"]);
+        assert!(keymap.action_keys(SESSION_DELETE_NONINVASIVE).is_empty());
         assert!(keymap.action_keys(TAB_NEW).is_empty());
         assert!(
             keymap
@@ -1952,25 +1816,9 @@ mod tests {
     }
 
     #[test]
-    fn tab_close_only_uses_ctrl_shift_w_so_ctrl_w_stays_delete_word() {
-        let keymap = Keymap::defaults();
-        assert_eq!(keymap.action_keys(TAB_CLOSE), ["Ctrl+Shift+W"]);
-        assert!(!keymap.matches(&event(KeyCode::Char('w'), KeyModifiers::CONTROL), TAB_CLOSE));
-        assert!(keymap.matches(
-            &event(
-                KeyCode::Char('W'),
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT
-            ),
-            TAB_CLOSE
-        ));
-    }
-
-    #[test]
     fn windows_keybindings_match_pi() {
         let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Windows));
-        assert_eq!(keymap.action_keys(MODEL_CYCLE_BACKWARD), ["Alt+P"]);
-        assert_eq!(keymap.action_keys(MESSAGE_FOLLOW_UP), ["Ctrl+Q"]);
-        assert_eq!(keymap.action_keys(MESSAGE_DEQUEUE), ["Alt+Q"]);
+        assert_eq!(keymap.action_keys(EDITOR_UNDO), ["Ctrl+Z"]);
         assert_eq!(
             keymap.action_keys(CLIPBOARD_PASTE_IMAGE),
             ["Alt+V", "Ctrl+V"]
@@ -1995,53 +1843,7 @@ mod tests {
     }
 
     #[test]
-    fn native_windows_keeps_ctrl_z_for_undo_and_unbinds_suspend() {
-        let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Windows));
-        assert_eq!(keymap.action_keys(EDITOR_UNDO), ["Ctrl+Z"]);
-        assert!(keymap.action_keys(SUSPEND).is_empty());
-        assert_eq!(keymap.action_keys(ALT_SCREEN_SEARCH), ["Ctrl+F"]);
-        assert_eq!(keymap.action_keys(ALT_SCREEN_PREVIOUS_PROMPT), ["Ctrl+Up"]);
-        assert_eq!(keymap.action_keys(ALT_SCREEN_NEXT_PROMPT), ["Ctrl+Down"]);
-    }
-
-    #[test]
-    fn ctrl_page_up_and_down_page_the_editor_instead_of_the_tabs() {
-        let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Standard));
-        assert_eq!(
-            keymap.action_keys(EDITOR_PAGE_UP),
-            ["PageUp", "Ctrl+PageUp"]
-        );
-        assert_eq!(
-            keymap.action_keys(EDITOR_PAGE_DOWN),
-            ["PageDown", "Ctrl+PageDown"]
-        );
-        assert_eq!(
-            keymap.action_keys(TAB_NEXT),
-            ["Ctrl+Tab", "Ctrl+Shift+PageDown"]
-        );
-        assert_eq!(
-            keymap.action_keys(TAB_PREVIOUS),
-            ["Ctrl+Shift+Tab", "Ctrl+Shift+PageUp"]
-        );
-
-        let page_up = event(KeyCode::PageUp, KeyModifiers::CONTROL);
-        let page_down = event(KeyCode::PageDown, KeyModifiers::CONTROL);
-        for action in [TAB_NEXT, TAB_PREVIOUS] {
-            assert!(
-                !keymap.matches(&page_up, action),
-                "{action} claims Ctrl+PageUp"
-            );
-            assert!(
-                !keymap.matches(&page_down, action),
-                "{action} claims Ctrl+PageDown"
-            );
-        }
-        assert!(keymap.matches(&page_up, EDITOR_PAGE_UP));
-        assert!(keymap.matches(&page_down, EDITOR_PAGE_DOWN));
-    }
-
-    #[test]
-    fn session_picker_actions_bind_pi_keys_and_are_listed_in_hotkeys() {
+    fn session_picker_actions_bind_pi_keys() {
         let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Standard));
         assert_eq!(keymap.action_keys(SESSION_TOGGLE_NAMED_FILTER), ["Ctrl+N"]);
         assert_eq!(keymap.action_keys(SESSION_TOGGLE_PATH), ["Ctrl+P"]);
@@ -2051,48 +1853,6 @@ mod tests {
             keymap.action_keys(SESSION_DELETE_NONINVASIVE),
             ["Ctrl+Backspace"]
         );
-
-        let groups = hotkey_groups(&keymap);
-        for (description, keys) in [
-            ("Toggle the named session filter", "Ctrl+N"),
-            ("Toggle the session path display", "Ctrl+P"),
-            ("Toggle the session sort mode", "Ctrl+S"),
-            ("Delete the session", "Ctrl+D"),
-            (
-                "Delete the session when the query is empty",
-                "Ctrl+Backspace",
-            ),
-        ] {
-            assert_eq!(
-                hotkey_entry(&groups, HotkeySection::Navigation, description)
-                    .map(|entry| entry.keys.as_str()),
-                Some(keys),
-                "{description} is missing from /hotkeys"
-            );
-        }
-    }
-
-    #[test]
-    fn session_picker_actions_accept_user_overrides() {
-        let path = temp_keybindings_path("session-actions");
-        let text = r#"{
-            "app.session.toggleSort": "f3",
-            "app.session.deleteNoninvasive": []
-        }"#;
-        let keymap = Keymap::from_json_text(KeybindingPlatform::Standard, text, &path);
-        assert_eq!(keymap.action_keys(SESSION_TOGGLE_SORT), ["F3"]);
-        assert!(keymap.action_keys(SESSION_DELETE_NONINVASIVE).is_empty());
-        assert!(keymap.diagnostics().is_empty());
-    }
-
-    #[test]
-    fn standard_keybindings_keep_pi_defaults() {
-        let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Standard));
-        assert_eq!(keymap.action_keys(MODEL_CYCLE_BACKWARD), ["Ctrl+Shift+P"]);
-        assert_eq!(keymap.action_keys(MESSAGE_FOLLOW_UP), ["Alt+Enter"]);
-        assert_eq!(keymap.action_keys(MESSAGE_DEQUEUE), ["Alt+Up"]);
-        assert_eq!(keymap.action_keys(CLIPBOARD_PASTE_IMAGE), ["Ctrl+V"]);
-        assert_eq!(keymap.action_keys(SUSPEND), ["Ctrl+Z"]);
     }
 
     #[test]

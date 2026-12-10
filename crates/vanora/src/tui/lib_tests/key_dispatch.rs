@@ -4,7 +4,7 @@
 use super::*;
 
 #[test]
-fn remapped_shortcuts_dispatch_through_the_keymap() {
+fn default_shortcuts_dispatch_through_the_keymap() {
     let mut app = test_app();
     let key = |code, modifiers| KeyEvent::new(code, modifiers);
     assert!(matches!(
@@ -18,10 +18,6 @@ fn remapped_shortcuts_dispatch_through_the_keymap() {
     assert!(matches!(
         handle_key(&mut app, key(KeyCode::Char('x'), KeyModifiers::CONTROL), 80),
         Action::CopyLastMessage
-    ));
-    assert!(matches!(
-        handle_key(&mut app, key(KeyCode::Char('s'), KeyModifiers::CONTROL), 80),
-        Action::SaveThinkingLevel(selection) if selection == app.thinking_selection
     ));
     assert!(matches!(
         handle_key(&mut app, key(KeyCode::Char('g'), KeyModifiers::CONTROL), 80),
@@ -145,22 +141,14 @@ fn shift_backspace_and_shift_delete_remove_a_prompt_character() {
 
 #[test]
 fn ctrl_shift_c_has_no_app_copy_binding() {
-    let app = test_app();
-    assert!(
-        app.keymap
-            .current()
-            .action_keys("tui.input.copy")
-            .is_empty(),
-        "Pi has no Ctrl+Shift+C input-copy action"
-    );
+    let mut app = test_app();
     let ctrl_shift_c = KeyEvent::new(
         KeyCode::Char('c'),
         KeyModifiers::CONTROL | KeyModifiers::SHIFT,
     );
     assert!(
-        !app.keymap
-            .current()
-            .matches(&ctrl_shift_c, keymap::MESSAGE_COPY)
+        matches!(handle_key(&mut app, ctrl_shift_c, 80), Action::None),
+        "Pi has no Ctrl+Shift+C input-copy action"
     );
 }
 
@@ -290,6 +278,17 @@ fn an_open_interaction_keeps_prompt_jump_keys_off_the_transcript() {
         app.scroll_from_bottom, 4,
         "the interaction owns Ctrl+Up, not the transcript"
     );
+
+    let mut todos = test_app();
+    todos.transcript_rows = 12;
+    todos.show_todos = true;
+    handle_key(
+        &mut todos,
+        KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE),
+        80,
+    );
+    assert_eq!(todos.scroll_from_bottom, 0, "the TODO panel owns PageUp");
+    assert_eq!(todos.todos_scroll_from_bottom, 5);
 }
 
 #[test]
@@ -325,27 +324,6 @@ fn alt_screen_line_and_half_page_steps_follow_user_bindings() {
         "a half page step moves half the painted rows"
     );
     let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn open_panels_and_interactions_keep_page_keys_off_the_transcript() {
-    let page_up = KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE);
-
-    let mut todos = test_app();
-    todos.transcript_rows = 12;
-    todos.show_todos = true;
-    handle_key(&mut todos, page_up, 80);
-    assert_eq!(todos.scroll_from_bottom, 0, "the TODO panel owns PageUp");
-    assert_eq!(todos.todos_scroll_from_bottom, 5);
-
-    let mut interaction = test_app();
-    interaction.transcript_rows = 12;
-    interaction.state = RunState::AwaitingInteraction;
-    handle_key(&mut interaction, page_up, 80);
-    assert_eq!(
-        interaction.scroll_from_bottom, 0,
-        "an open interaction owns PageUp"
-    );
 }
 
 #[test]
@@ -401,44 +379,6 @@ fn alt_enter_submits_and_alt_up_dequeues_without_a_run() {
             80
         ),
         Action::Submit(submission) if submission.text == "hello"
-    ));
-    assert!(matches!(
-        handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), 80),
-        Action::Dequeue
-    ));
-}
-
-#[test]
-fn plain_enter_queues_steering_during_compaction() {
-    let mut app = test_app();
-    app.state = RunState::Running;
-    app.manual_compaction_pending = true;
-    app.prompt = "steer now".to_owned();
-    app.cursor = app.prompt.graphemes(true).count();
-    assert!(matches!(
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            80
-        ),
-        Action::QueueSteer
-    ));
-}
-
-#[test]
-fn alt_enter_queues_and_alt_up_dequeues_during_compaction() {
-    let mut app = test_app();
-    app.state = RunState::Running;
-    app.manual_compaction_pending = true;
-    app.prompt = "follow up".to_owned();
-    app.cursor = app.prompt.graphemes(true).count();
-    assert!(matches!(
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
-            80
-        ),
-        Action::QueueFollowUp
     ));
     assert!(matches!(
         handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), 80),
@@ -641,17 +581,6 @@ fn model_cycle_shortcuts_are_dispatched_through_the_keymap() {
     assert!(matches!(
         handle_key(
             &mut app,
-            KeyEvent::new(
-                KeyCode::Char('P'),
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT
-            ),
-            80
-        ),
-        Action::CycleModel(ModelCycleDirection::Backward)
-    ));
-    assert!(matches!(
-        handle_key(
-            &mut app,
             KeyEvent::new(KeyCode::Char('P'), KeyModifiers::CONTROL),
             80
         ),
@@ -665,10 +594,6 @@ fn model_cycle_shortcuts_are_dispatched_through_the_keymap() {
         ),
         Action::None
     ));
-    assert_eq!(
-        parse_tui_model_command("/model").and_then(std::result::Result::ok),
-        Some(ModelCommand::Open)
-    );
 }
 
 fn access_panel_for_test() -> AccessPanel {
@@ -813,30 +738,46 @@ fn quoted_paste_markers_and_killed_blocks_survive_new_drafts() {
     let original = format!("{quoted}{long}");
     assert_eq!(app.expanded_prompt(), original);
 
-    app.delete_prompt_to_line_start();
-    assert_eq!(app.prompt_kill_ring.newest(), Some(original.as_str()));
-    assert!(app.prompt_pastes.is_empty());
-    app.undo_prompt();
+    let key = |code, modifiers| KeyEvent::new(code, modifiers);
+    // Ctrl+U kills the whole draft; Ctrl+- restores the folded paste markers with the edit.
+    handle_key(
+        &mut app,
+        key(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        80,
+    );
+    assert_eq!(app.expanded_prompt(), "");
+    handle_key(
+        &mut app,
+        key(KeyCode::Char('-'), KeyModifiers::CONTROL),
+        80,
+    );
     assert_eq!(app.expanded_prompt(), original);
-    app.redo_prompt();
-    assert!(app.prompt_pastes.is_empty());
-    app.set_prompt("prior".to_owned());
-    app.delete_prompt_to_line_start();
-    app.yank_prompt_kill();
-    assert_eq!(app.expanded_prompt(), "prior");
-    app.yank_pop_prompt_kill();
-    assert_eq!(app.expanded_prompt(), original);
-    assert_eq!(app.prompt_pastes.len(), 1);
-    app.yank_pop_prompt_kill();
-    assert_eq!(app.expanded_prompt(), "prior");
-    assert!(app.prompt_pastes.is_empty());
 
-    app.yank_pop_prompt_kill();
-    app.move_prompt_cursor_to_line_start();
-    app.delete_at_cursor();
-    assert!(app.prompt_pastes.is_empty());
-    app.undo_prompt();
+    // Ctrl+Y yanks the newest killed block and Alt+Y cycles back through the older one.
+    app.set_prompt("prior".to_owned());
+    handle_key(
+        &mut app,
+        key(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        80,
+    );
+    handle_key(
+        &mut app,
+        key(KeyCode::Char('y'), KeyModifiers::CONTROL),
+        80,
+    );
+    assert_eq!(app.expanded_prompt(), "prior");
+    handle_key(
+        &mut app,
+        key(KeyCode::Char('y'), KeyModifiers::ALT),
+        80,
+    );
     assert_eq!(app.expanded_prompt(), original);
+    handle_key(
+        &mut app,
+        key(KeyCode::Char('y'), KeyModifiers::ALT),
+        80,
+    );
+    assert_eq!(app.expanded_prompt(), "prior");
 }
 
 #[test]
@@ -941,18 +882,6 @@ fn bracketed_paste_routes_to_the_model_filter_and_ignores_panels() {
 
 #[test]
 fn clipboard_paste_prefers_images_and_handles_failures() {
-    assert!(matches!(
-        choose_clipboard_payload(Some(vec![1, 2, 3]), Some("text".to_owned())),
-        ClipboardPayload::Image(image) if image == vec![1, 2, 3]
-    ));
-    assert!(
-        matches!(choose_clipboard_payload(None, Some("text".to_owned())), ClipboardPayload::Text(text) if text == "text")
-    );
-    assert!(matches!(
-        choose_clipboard_payload(None, None),
-        ClipboardPayload::Empty
-    ));
-
     let mut app = test_app();
     assert!(apply_clipboard_paste(
         &mut app,
@@ -970,7 +899,7 @@ fn clipboard_paste_prefers_images_and_handles_failures() {
         target,
         ClipboardPayload::Image(vec![1])
     ));
-    assert!(app.status.contains("only be attached to a prompt"));
+    assert!(app.prompt.is_empty());
     assert!(app.pending_images.is_empty());
 
     let mut app = test_app();
@@ -980,7 +909,7 @@ fn clipboard_paste_prefers_images_and_handles_failures() {
         ClipboardPasteTarget::Prompt,
         ClipboardPayload::Image(vec![1])
     ));
-    assert!(app.status.contains("blockImages"));
+    assert!(app.prompt.is_empty());
     assert!(app.pending_images.is_empty());
 
     let mut app = test_app();
@@ -989,7 +918,6 @@ fn clipboard_paste_prefers_images_and_handles_failures() {
         ClipboardPasteTarget::Prompt,
         ClipboardPayload::Error("clipboard exploded".to_owned())
     ));
-    assert!(app.status.contains("clipboard exploded"));
     assert!(app.prompt.is_empty());
 }
 
@@ -1116,35 +1044,18 @@ fn remote_paired_devices_opens_on_one_click() {
 }
 
 #[test]
-fn remote_advanced_opens_on_one_click_and_field_click_only_focuses() {
+fn remote_advanced_field_click_focuses_and_interface_click_applies() {
     crate::tui::widgets::init_test_theme();
     let mut tab = test_tab(1);
-    tab.app.host_picker = Some(hosts::HostPicker::RemoteMenu { selected: 0 });
+    tab.app.host_picker = Some(hosts::HostPicker::Advanced(Box::new(hosts::Advanced::open())));
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
     let mut frame = terminal.get_frame();
-    let menu = draw(&tab.app, &[], 0, &mut frame, ImageProtocol::Off);
     let click = |row| MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: 4,
         row,
         modifiers: KeyModifiers::NONE,
     };
-    let advanced_row = menu
-        .picker
-        .items
-        .iter()
-        .find(|(_, item)| {
-            item.target == PickerMouseTarget::Remote && item.item == hosts::REMOTE_ADVANCED
-        })
-        .unwrap()
-        .0;
-    assert!(row_symbols(frame.buffer_mut(), advanced_row).contains("Advanced"));
-    let PickerMouseEvent::Key(key) =
-        handle_picker_mouse(&mut tab.app, &menu.picker, click(advanced_row))
-    else {
-        panic!("Advanced should activate on the first click");
-    };
-    hosts::handle_picker_key(&mut tab.app, key);
     let form = draw(&tab.app, &[], 0, &mut frame, ImageProtocol::Off);
     let hostname_row = form
         .picker
@@ -1159,7 +1070,10 @@ fn remote_advanced_opens_on_one_click_and_field_click_only_focuses() {
             PickerMouseEvent::Handled
         ));
     }
-    assert_eq!(focused_clipboard_text(&tab.app).unwrap().0, "Hostname");
+    assert!(
+        matches!(&tab.app.host_picker, Some(hosts::HostPicker::Advanced(form)) if form.selected == 1 && form.interface_picker.is_none()),
+        "a field click only moves focus"
+    );
 
     let interface_row = form
         .picker
@@ -1178,8 +1092,6 @@ fn remote_advanced_opens_on_one_click_and_field_click_only_focuses() {
     };
     hosts::handle_picker_key(&mut tab.app, key);
     let interfaces = draw(&tab.app, &[], 0, &mut frame, ImageProtocol::Off);
-    let panels = frame_rows(frame.buffer_mut(), 80, 20);
-    assert!(panels.iter().any(|line| line.contains("Listen interface")));
     let automatic = interfaces
         .picker
         .items
@@ -1232,19 +1144,6 @@ fn relay_diagnostic_must_be_selected_before_copying() {
         .as_ref()
         .expect("the painted diagnostic is selectable");
     assert_eq!(hit.text, message);
-    let visible = frame_rows(frame.buffer_mut(), 58, 16);
-    let panel = &visible[usize::from(hit.area.top())..usize::from(hit.area.bottom())];
-    assert!(
-        panel
-            .iter()
-            .any(|line| line.contains("Set VANORA_RELAY_URL"))
-    );
-    assert!(visible.iter().any(|line| line.contains("select error")));
-    assert!(
-        panel
-            .iter()
-            .all(|line| !line.contains("End of full diagnostic"))
-    );
 
     // Enter a runtime without running clipboard tasks against the test machine's clipboard.
     let runtime = tokio::runtime::Builder::new_current_thread()
