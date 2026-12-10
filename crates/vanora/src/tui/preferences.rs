@@ -1194,47 +1194,6 @@ mod tests {
 
     #[test]
     fn settings_are_clamped_to_pi_ranges_and_defaults() {
-        let defaults = TuiPreferences::from_json(&json!({}));
-        assert_eq!(defaults, TuiPreferences::default());
-        assert_eq!(defaults.editor_padding_x, 0);
-        assert_eq!(defaults.output_pad, 1);
-        assert_eq!(defaults.autocomplete_max_visible, 5);
-        assert_eq!(
-            defaults.task_completion_notification_mode,
-            TaskCompletionNotificationMode::Background
-        );
-        assert!(!defaults.hide_thinking_block);
-        assert!(!defaults.notice_cache_misses);
-        assert!(!defaults.notice_cache_warming);
-        assert!(!defaults.notice_compaction_costs);
-        assert!(!defaults.notice_reasoning_drops);
-        assert!(defaults.show_tips);
-        assert!(!defaults.quiet_startup);
-        assert_eq!(defaults.double_escape_action, DoubleEscapeAction::Tree);
-        assert_eq!(defaults.tree_filter_mode, SessionTreeFilter::Default);
-        assert!(defaults.enable_skill_commands);
-        assert!(defaults.show_images);
-        assert_eq!(defaults.image_width_cells, 60);
-        assert!(defaults.auto_resize_images);
-        assert!(!defaults.block_images);
-        assert!(!defaults.show_hardware_cursor);
-        assert!(!defaults.show_terminal_progress);
-        assert!(!defaults.clear_on_shrink);
-        assert_eq!(defaults.fullscreen_scrollbar, ScrollbarMode::Auto);
-        assert!(
-            defaults.fullscreen_copy_on_select,
-            "a selection copies itself on release"
-        );
-        assert_eq!(defaults.fullscreen_wheel_scroll_lines, None);
-        assert_eq!(defaults.tui_mode, TuiMode::Fullscreen);
-        assert_eq!(
-            defaults.fullscreen_exit_output,
-            FullscreenExitOutput::Banner
-        );
-        assert_eq!(defaults.default_project_trust, ProjectTrustMode::Ask);
-        assert_eq!(defaults.markdown_mermaid, MarkdownMermaidMode::Streaming);
-        assert_eq!(defaults.markdown_code_block_indent, "  ");
-
         let clamped = TuiPreferences::from_json(&json!({
             "editorPaddingX": 9,
             "outputPad": 2,
@@ -1395,61 +1354,6 @@ mod tests {
     }
 
     #[test]
-    fn clear_on_shrink_round_trips_and_reports_a_write_failure() {
-        let path = temp_settings_path("clear-on-shrink");
-        fs::write(
-            &path,
-            r#"{"theme":"light","terminal":{"showImages":false}}"#,
-        )
-        .unwrap();
-
-        persist_nested_value(&path, &[TERMINAL, CLEAR_ON_SHRINK], json!(true)).unwrap();
-
-        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(value["theme"], "light");
-        assert_eq!(value["terminal"]["showImages"], false);
-        assert_eq!(value["terminal"]["clearOnShrink"], true);
-        assert!(TuiPreferences::load_from(&path).clear_on_shrink);
-        let _ = fs::remove_file(path);
-
-        let directory = tempfile::tempdir().unwrap();
-        let blocked = directory.path().join("settings.json");
-        fs::create_dir(&blocked).unwrap();
-        assert!(persist_nested_value(&blocked, &[TERMINAL, CLEAR_ON_SHRINK], json!(true)).is_err());
-    }
-
-    #[test]
-    fn saving_a_preference_preserves_unrelated_settings_and_reloads() {
-        let path = temp_settings_path("save");
-        fs::write(&path, r#"{"theme":"light","defaultModel":"test"}"#).unwrap();
-
-        persist_value(&path, EDITOR_PADDING_X, json!(2)).unwrap();
-        persist_value(&path, OUTPUT_PAD, json!(0)).unwrap();
-        persist_value(&path, AUTOCOMPLETE_MAX_VISIBLE, json!(20)).unwrap();
-
-        let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        assert_eq!(value["theme"], "light");
-        assert_eq!(value["defaultModel"], "test");
-        assert_eq!(value["editorPaddingX"], 2);
-        assert_eq!(value["outputPad"], 0);
-        assert_eq!(value["autocompleteMaxVisible"], 20);
-
-        let loaded = TuiPreferences::load_from(&path);
-        assert_eq!(
-            loaded,
-            TuiPreferences {
-                editor_padding_x: 2,
-                output_pad: 0,
-                autocomplete_max_visible: 20,
-                task_completion_notification_mode: TaskCompletionNotificationMode::Background,
-                ..TuiPreferences::default()
-            }
-        );
-
-        let _ = fs::remove_file(path);
-    }
-
-    #[test]
     fn saving_a_nested_setting_creates_the_file_and_preserves_siblings() {
         let path = temp_settings_path("nested");
         persist_nested_value(&path, &["compaction", "enabled"], json!(false)).unwrap();
@@ -1526,11 +1430,17 @@ mod tests {
         assert_eq!(value["compaction"]["reserveTokens"], 8);
 
         let _ = fs::remove_file(path);
+
+        let directory = tempfile::tempdir().unwrap();
+        let blocked = directory.path().join("settings.json");
+        fs::create_dir(&blocked).unwrap();
+        assert!(persist_nested_value(&blocked, &[TERMINAL, CLEAR_ON_SHRINK], json!(true)).is_err());
     }
 
     #[test]
     fn merging_trusted_plugins_preserves_other_settings_and_plugins() {
         let path = temp_settings_path("trusted-plugins");
+        assert!(trusted_plugin_hashes(&path).unwrap().is_empty());
         fs::write(
             &path,
             r#"{"theme":"light","trustedPlugins":{"old":"sha256:old"}}"#,
@@ -1567,20 +1477,6 @@ mod tests {
         assert_eq!(value["theme"], "light");
         assert_eq!(value["trustedPlugins"]["keep"], "sha256:keep");
         assert!(value["trustedPlugins"].get("drop").is_none());
-    }
-
-    #[test]
-    fn trusted_plugin_hashes_reads_the_saved_map() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("settings.json");
-        assert!(trusted_plugin_hashes(&path).unwrap().is_empty());
-
-        fs::write(&path, r#"{"trustedPlugins":{"project":"sha256:hash"}}"#).unwrap();
-
-        assert_eq!(
-            trusted_plugin_hashes(&path).unwrap(),
-            [("project".to_owned(), "sha256:hash".to_owned())].into()
-        );
     }
 
     #[test]

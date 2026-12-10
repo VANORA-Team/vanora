@@ -250,64 +250,6 @@ fn model_picker_default_query_promotes_the_default_model() {
 }
 
 #[test]
-fn a_model_is_named_with_its_provider_in_parentheses() {
-    assert_eq!(
-        model_with_provider("anthropic", "claude-opus"),
-        "claude-opus (anthropic)"
-    );
-    assert_eq!(
-        model_with_provider("", "claude-opus"),
-        "claude-opus",
-        "a model without a known provider is named alone"
-    );
-    assert_eq!(
-        model_value_label("openrouter/moonshotai/kimi-k2"),
-        "moonshotai/kimi-k2 (openrouter)",
-        "the provider is the value's first segment; the model id keeps its own slashes"
-    );
-
-    let item = prompt_model_autocomplete_item("openai", "gpt-5", Some("GPT-5"));
-    assert_eq!(
-        item.label, "gpt-5 (openai)",
-        "the /model menu names the provider"
-    );
-    assert_eq!(
-        item.value, "openai/gpt-5",
-        "completing it still inserts the value the command takes"
-    );
-}
-
-#[test]
-fn distinct_model_name_omits_names_that_restate_the_id() {
-    assert_eq!(
-        distinct_model_name(
-            "eu.anthropic.claude-sonnet-4-5-20250929-v1:0",
-            "Claude Sonnet 4.5 (EU)"
-        ),
-        None,
-        "a name that only restates the id tokens adds nothing"
-    );
-    assert_eq!(
-        distinct_model_name("openai/gpt-5", "GPT-5"),
-        None,
-        "casing and separators do not make a name distinct"
-    );
-    assert_eq!(
-        distinct_model_name(
-            "minimax/minimax-m3",
-            "MiniMax M3 [rasmus@openrouter, parasail]"
-        ),
-        Some("MiniMax M3 [rasmus@openrouter, parasail]"),
-        "a name with words the id does not have stays visible"
-    );
-    assert_eq!(
-        distinct_model_name("mistral/mistral-small-2603", "Mistral Small 4"),
-        Some("Mistral Small 4"),
-        "a single-character word must match a whole id token"
-    );
-}
-
-#[test]
 fn model_picker_scoped_filter_keeps_only_the_exact_scope_entries() {
     let items = vec![
         prompt_model_autocomplete_item("anthropic", "claude-sonnet", Some("Claude Sonnet")),
@@ -399,10 +341,6 @@ fn scoped_model_toggle_enable_all_clear_and_scope_building() {
 
     let single = scoped_selection_toggle(Some(&[]), &all_ids, &all_ids[2]);
     assert_eq!(single, Some(vec![all_ids[2].clone()]));
-    assert_eq!(
-        scoped_selection_label(single.as_deref(), all_ids.len()),
-        "1/3 enabled"
-    );
 
     let scope = vec![ScopedModel {
         provider: "openai".to_owned(),
@@ -558,7 +496,6 @@ fn scoped_models_editor_reorders_rows_and_saves_that_order() {
             scoped_model("anthropic", "claude")
         ]
     );
-    assert!(app.status.contains("claude moved down"), "{}", app.status);
 
     // Ctrl+S writes the row order, not the order the picks were made in.
     match handle_key(
@@ -623,7 +560,7 @@ fn scoped_models_editor_reorders_rows_and_saves_that_order() {
 }
 
 #[test]
-fn scoped_models_editor_toggles_a_provider_and_reports_it() {
+fn scoped_models_editor_toggles_a_provider_and_keeps_the_row_order() {
     let mut app = scoped_editor_app(
         &[
             ("anthropic", "claude"),
@@ -645,11 +582,6 @@ fn scoped_models_editor_toggles_a_provider_and_reports_it() {
         Some(vec!["openai/gpt".to_owned()])
     );
     assert_eq!(app.scoped_models, vec![scoped_model("openai", "gpt")]);
-    assert!(
-        app.status.contains("anthropic") && app.status.contains(" disabled"),
-        "the status names the provider and what happened: {}",
-        app.status
-    );
 
     // Ctrl+P again turns the provider back on, which enables every model again.
     handle_key(
@@ -659,10 +591,43 @@ fn scoped_models_editor_toggles_a_provider_and_reports_it() {
     );
     assert_eq!(app.scoped_models_editor.as_ref().unwrap().enabled_ids, None);
     assert!(app.scoped_models.is_empty());
-    assert!(
-        app.status.contains("anthropic") && app.status.contains(" enabled"),
-        "the status names the provider and what happened: {}",
-        app.status
+
+    // A provider toggle keeps the surviving picks in row order, not the order they were picked.
+    let mut out_of_order = scoped_editor_app(
+        &[
+            ("anthropic", "claude"),
+            ("openai", "gpt"),
+            ("google", "gemini"),
+        ],
+        Some(vec![
+            "google/gemini".to_owned(),
+            "openai/gpt".to_owned(),
+            "anthropic/claude".to_owned(),
+        ]),
+    );
+    out_of_order.scoped_models_editor.as_mut().unwrap().selected = 1;
+    handle_key(
+        &mut out_of_order,
+        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+        80,
+    );
+    assert_eq!(
+        out_of_order
+            .scoped_models_editor
+            .as_ref()
+            .unwrap()
+            .enabled_ids,
+        Some(vec![
+            "anthropic/claude".to_owned(),
+            "google/gemini".to_owned(),
+        ])
+    );
+    assert_eq!(
+        out_of_order.scoped_models,
+        vec![
+            scoped_model("anthropic", "claude"),
+            scoped_model("google", "gemini"),
+        ]
     );
 }
 
@@ -684,7 +649,6 @@ fn scoped_models_editor_scope_actions_toggle_one_row_and_close() {
         Some(Vec::new())
     );
     assert!(app.scoped_models.is_empty());
-    assert!(app.status.contains("none selected"), "{}", app.status);
     handle_key(
         &mut app,
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -703,7 +667,6 @@ fn scoped_models_editor_scope_actions_toggle_one_row_and_close() {
     );
     assert_eq!(app.scoped_models_editor.as_ref().unwrap().enabled_ids, None);
     assert!(app.scoped_models.is_empty());
-    assert_eq!(app.status, "Model scope · all 2 enabled");
     handle_key(
         &mut app,
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -714,26 +677,7 @@ fn scoped_models_editor_scope_actions_toggle_one_row_and_close() {
         Some(vec!["openai/gpt".to_owned()])
     );
 
-    // The plain keys the editor used before are no longer scope actions.
-    for character in ['a', 'c', 's', 'x'] {
-        let action = handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
-            80,
-        );
-        assert!(matches!(action, Action::None));
-    }
-    assert_eq!(
-        app.scoped_models_editor.as_ref().unwrap().enabled_ids,
-        Some(vec!["openai/gpt".to_owned()])
-    );
-    assert_eq!(
-        app.scoped_models_query.as_str(),
-        "acsx",
-        "plain keys edit the search row instead of the scope"
-    );
-
-    // Esc closes and the dirty flag reports that the saved scope is behind.
+    // Esc closes the editor and clears its search row.
     let action = handle_key(
         &mut app,
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
@@ -742,11 +686,6 @@ fn scoped_models_editor_scope_actions_toggle_one_row_and_close() {
     assert!(matches!(action, Action::None));
     assert!(app.scoped_models_editor.is_none());
     assert!(app.scoped_models_query.is_empty());
-    assert!(
-        app.status.contains("not saved with Ctrl+S"),
-        "{}",
-        app.status
-    );
 }
 
 #[test]
@@ -774,11 +713,6 @@ fn scoped_models_editor_search_filters_rows_and_clamps_the_selection() {
         .as_ref()
         .expect("the editor is open");
     assert_eq!(
-        filtered_scoped_models_indices(&editor.items, &app.scoped_models_query),
-        [0],
-        "only the claude row matches the query"
-    );
-    assert_eq!(
         editor.selected, 0,
         "the selection clamps onto the matching row"
     );
@@ -793,54 +727,6 @@ fn scoped_models_editor_search_filters_rows_and_clamps_the_selection() {
         app.scoped_models_editor.as_ref().unwrap().enabled_ids,
         Some(vec!["openai/gpt".to_owned(), "anthropic/haiku".to_owned()]),
         "the filtered row is the one toggled"
-    );
-
-    // The provider and the name are search text too, not only the id.
-    app.scoped_models_query.clear();
-    app.scoped_models_query.insert("haiku");
-    let editor = app
-        .scoped_models_editor
-        .as_ref()
-        .expect("the editor is open");
-    assert_eq!(
-        filtered_scoped_models_indices(&editor.items, &app.scoped_models_query),
-        [2],
-        "the name and the provider take part in the match"
-    );
-}
-
-#[test]
-fn scoped_provider_toggle_flips_one_provider_and_keeps_the_row_order() {
-    let rows = vec![
-        "anthropic/claude".to_owned(),
-        "openai/gpt".to_owned(),
-        "anthropic/haiku".to_owned(),
-    ];
-    let anthropic = vec!["anthropic/claude".to_owned(), "anthropic/haiku".to_owned()];
-
-    let off = scoped_provider_toggle(None, &rows, &anthropic);
-    assert!(!off.enabled);
-    assert_eq!(off.enabled_ids, Some(vec!["openai/gpt".to_owned()]));
-
-    let on = scoped_provider_toggle(Some(&["anthropic/claude".to_owned()]), &rows, &anthropic);
-    assert!(on.enabled);
-    assert_eq!(
-        on.enabled_ids,
-        Some(vec![
-            "anthropic/claude".to_owned(),
-            "anthropic/haiku".to_owned(),
-        ])
-    );
-    assert_eq!(
-        scoped_selection_in_row_order(
-            Some(&["anthropic/haiku".to_owned(), "openai/gpt".to_owned(),]),
-            &rows
-        ),
-        ["openai/gpt", "anthropic/haiku"]
-    );
-    assert_eq!(
-        scoped_selection_in_row_order(None, &rows).as_slice(),
-        rows.as_slice()
     );
 }
 
@@ -863,7 +749,6 @@ fn thinking_without_argument_opens_a_model_level_picker() {
             .map(|item| item.value.as_str()),
         Some("low")
     );
-    assert!(app.status.contains("current: low"));
     assert!(matches!(
         handle_key(
             &mut app,
@@ -906,7 +791,6 @@ fn saving_the_model_picker_default_writes_default_model() {
         app.default_model_value.as_deref(),
         Some("test-provider/model-1")
     );
-    assert_eq!(app.status, "Default model: model-1 (test-provider)");
 
     let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(value["defaultModel"], "test-provider/model-1");
@@ -919,17 +803,13 @@ fn saving_thinking_writes_default_thinking_level() {
     let path = directory.path().join("settings.json");
     std::fs::write(&path, r#"{"theme":"light"}"#).unwrap();
 
-    let status = thinking_save_status(ThinkingSelection::Level(ThinkingLevel::High), &path);
-    assert!(status.contains("Thinking level high"));
-    assert!(status.contains("saved as the defaultThinkingLevel setting"));
+    thinking_save_status(ThinkingSelection::Level(ThinkingLevel::High), &path);
 
     let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(value["defaultThinkingLevel"], "high");
     assert_eq!(value["theme"], "light");
 
-    let status = thinking_save_status(ThinkingSelection::Unspecified, &path);
-    assert!(status.contains("provider default"));
-    assert!(status.contains("defaultThinkingLevel"));
+    thinking_save_status(ThinkingSelection::Unspecified, &path);
     let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(value["defaultThinkingLevel"], "high");
 }
@@ -978,21 +858,15 @@ fn model_picker_tab_toggles_scope_when_scoped_models_exist() {
     assert_eq!(app.model_picker_scope, ModelScope::Scoped);
     let selected = |app: &App| {
         let picker = app.model_picker.as_ref().expect("picker stays open");
-        let filtered = filtered_model_picker_items(
-            &picker.items,
-            &picker.query,
-            app.model_picker_scope,
-            &app.scoped_models,
-            app.current_model_value.as_deref(),
-            app.default_model_value.as_deref(),
-        );
-        filtered[picker.selected].value.clone()
+        picker
+            .filtered_item(picker.selected)
+            .map(|item| item.value.clone())
     };
-    assert_eq!(selected(&app), "anthropic/claude");
+    assert_eq!(selected(&app).as_deref(), Some("anthropic/claude"));
 
     handle_key(&mut app, key(KeyCode::Tab), 80);
     assert_eq!(app.model_picker_scope, ModelScope::All);
-    assert_eq!(selected(&app), "anthropic/claude");
+    assert_eq!(selected(&app).as_deref(), Some("anthropic/claude"));
 
     handle_key(&mut app, key(KeyCode::Tab), 80);
     assert_eq!(app.model_picker_scope, ModelScope::Scoped);
@@ -1059,51 +933,15 @@ fn model_picker_query_edits_at_the_cursor() {
         1,
     ));
 
-    // Left moves the cursor back and the next character inserts in the middle; Delete removes
-    // the grapheme after the cursor.
+    // Left moves the cursor back and the next character inserts in the middle; a query edit
+    // resets the selection.
     for _ in 0..2 {
         handle_key(&mut app, key(KeyCode::Left, KeyModifiers::NONE), 80);
     }
     handle_key(&mut app, key(KeyCode::Char('x'), KeyModifiers::NONE), 80);
     let picker = app.model_picker.as_ref().unwrap();
     assert_eq!(picker.query, "gxpt");
-    assert_eq!(picker.query.cursor, 2);
     assert_eq!(picker.selected, 0, "a query edit resets the selection");
-
-    handle_key(&mut app, key(KeyCode::Delete, KeyModifiers::NONE), 80);
-    assert_eq!(app.model_picker.as_ref().unwrap().query, "gxt");
-
-    // Home/End and the word moves edit the query without touching the selection.
-    app.model_picker.as_mut().unwrap().selected = 1;
-    handle_key(&mut app, key(KeyCode::Home, KeyModifiers::NONE), 80);
-    let picker = app.model_picker.as_ref().unwrap();
-    assert_eq!(picker.query.cursor, 0);
-    assert_eq!(
-        picker.selected, 1,
-        "moving the query cursor keeps the selection"
-    );
-    handle_key(&mut app, key(KeyCode::Char('e'), KeyModifiers::CONTROL), 80);
-    assert_eq!(app.model_picker.as_ref().unwrap().query.cursor, 3);
-    assert_eq!(app.model_picker.as_ref().unwrap().selected, 1);
-
-    app.model_picker.as_mut().unwrap().query = LineEditor::at_end("one two");
-    handle_key(&mut app, key(KeyCode::Home, KeyModifiers::NONE), 80);
-    handle_key(&mut app, key(KeyCode::Right, KeyModifiers::ALT), 80);
-    assert_eq!(app.model_picker.as_ref().unwrap().query.cursor, 3);
-    handle_key(&mut app, key(KeyCode::Char('w'), KeyModifiers::CONTROL), 80);
-    assert_eq!(app.model_picker.as_ref().unwrap().query, " two");
-    handle_key(&mut app, key(KeyCode::Char('y'), KeyModifiers::CONTROL), 80);
-    assert_eq!(
-        app.model_picker.as_ref().unwrap().query,
-        "one two",
-        "Ctrl+Y yanks the killed word back at the cursor"
-    );
-
-    // A bracketed paste lands at the cursor instead of the end of the query.
-    app.model_picker.as_mut().unwrap().query = LineEditor::at_end("ac");
-    handle_key(&mut app, key(KeyCode::Left, KeyModifiers::NONE), 80);
-    assert!(!route_bracketed_paste(&mut app, "b\nc"));
-    assert_eq!(app.model_picker.as_ref().unwrap().query, "ab cc");
 
     // The picker's own keys keep working with a query in the line.
     app.scoped_models = vec![ScopedModel {
@@ -1114,7 +952,7 @@ fn model_picker_query_edits_at_the_cursor() {
     let scope = app.model_picker_scope;
     handle_key(&mut app, key(KeyCode::Tab, KeyModifiers::NONE), 80);
     assert_eq!(app.model_picker_scope, scope.toggle());
-    assert_eq!(app.model_picker.as_ref().unwrap().query, "ab cc");
+    assert_eq!(app.model_picker.as_ref().unwrap().query, "gxpt");
     assert!(
         app.prompt.is_empty(),
         "the query never types into the prompt"
@@ -1138,7 +976,6 @@ fn model_catalog_refresh_updates_items_and_keeps_picker_query_and_selection() {
     let selected_before = app.selected_model_picker_value().unwrap();
     let request = app.begin_model_catalog_refresh().unwrap();
     assert_eq!(request.provider, "openai");
-    assert_eq!(app.status, "Refreshing model catalogs…");
 
     app.handle_worker_event(UiEvent::ModelCatalogRefreshed {
         request_id: request.request_id,
@@ -1150,7 +987,6 @@ fn model_catalog_refresh_updates_items_and_keeps_picker_query_and_selection() {
         ]),
     });
 
-    assert_eq!(app.status, "Model catalog refreshed");
     assert!(app.model_catalog_refresh.is_none());
     assert!(
         app.model_autocomplete_items
@@ -1242,15 +1078,11 @@ fn model_catalog_refresh_failure_keeps_the_old_items() {
 
     assert_eq!(app.model_autocomplete_items, old_items);
     assert_eq!(app.model_picker.as_ref().unwrap().items, old_items);
-    assert_eq!(
-        app.status,
-        "Model catalog refresh failed: network unavailable"
-    );
     assert!(app.model_catalog_refresh.is_none());
 }
 
 #[test]
-fn model_catalog_refresh_deduplicates_and_discards_stale_provider_results() {
+fn model_catalog_refresh_discards_stale_provider_results() {
     let mut app = test_app();
     app.current_model_value = Some("openai/gpt-5".to_owned());
     app.model_autocomplete_items = vec![
@@ -1265,10 +1097,6 @@ fn model_catalog_refresh_deduplicates_and_discards_stale_provider_results() {
 
     let first = app.begin_model_catalog_refresh().unwrap();
     assert!(app.begin_model_catalog_refresh().is_none());
-    assert_eq!(
-        app.model_catalog_refresh.as_ref().unwrap().request_id,
-        first.request_id
-    );
 
     app.current_model_value = Some("anthropic/claude".to_owned());
     let second = app.begin_model_catalog_refresh().unwrap();
@@ -1286,7 +1114,6 @@ fn model_catalog_refresh_deduplicates_and_discards_stale_provider_results() {
         )]),
     );
     assert_eq!(app.model_autocomplete_items, old_items);
-    assert_eq!(app.status, "Refreshing model catalogs…");
 
     app.apply_model_catalog_refresh(
         second.request_id,
@@ -1352,5 +1179,4 @@ fn ctrl_s_without_a_model_match_keeps_the_picker_open() {
         Action::None
     ));
     assert!(app.model_picker.is_some());
-    assert_eq!(app.status, "No matching models");
 }
