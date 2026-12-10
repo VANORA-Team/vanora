@@ -83,6 +83,18 @@ crate boundaries calls for a correspondingly broader run. When nothing in the
 code changed, there is nothing for tests to prove; documentation, CI, and
 configuration changes should be validated by their own means.
 
+### Test design
+
+1. 每个测试必须能回答三件事：保护哪个可观察契约、哪个可信回归会让它失败、为什么现有测试抓不到。缺任何一条，删除或并入拥有该契约的测试。
+2. 一个契约、一个所有者，放在能观察它的最强边界。先扩现有测试，再考虑新建文件或用例。
+3. 测试必须能失败：回归测试在修复前必须失败；不断言代码自己产出的值；不 mock 被断言的行为；不留下未 await 的结果。
+4. 不跨抽象层、provider、平台、主题、文字方向、视口重复覆盖。行为不同才用一张表；同路径输入不复制用例。
+5. 不测私有 helper、内部调用顺序/次数、中间状态、源码文本、已删除功能的墓碑、框架行为、只复制 fixture 的构造器、已合法输入的透传、UI 文案和默认字面量。精确字节只在 downstream 解析或持久化时才断言。
+6. 不为测试加生产 seam（now、delay、budget、test-only export/flag）。用现有 fixture 或真实入口。
+7. 不用 sleep/timeout 同步测试；不断言墙钟速度。
+8. 删除或移动覆盖时，必须指出哪个测试仍然证明该契约。行为变化时改写拥有者，不保留旧测试再并排加新测试。
+9. 新测试只在现有测试无法承载契约、又不会失焦时才加，并在变更里说明原因。
+
 ### Local verification
 
 Run format and Clippy checks after code changes.
