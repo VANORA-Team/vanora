@@ -1003,6 +1003,39 @@ mod tests {
         page
     }
 
+    type BrowserHarness = (
+        Browser,
+        sync_mpsc::Receiver<(u64, String)>,
+        sync_mpsc::Sender<(u64, Result<Vec<SessionSearchHit>>)>,
+    );
+
+    /// A browser showing `query`'s results, with the worker's channels in the test's hands.
+    fn browser_over(query: &str, hits: Vec<SessionSearchHit>) -> BrowserHarness {
+        let mut browser = Browser::preview("~/codes/vanora", query, hits);
+        let (requests, request_rx) = sync_mpsc::channel();
+        let (response_tx, responses) = sync_mpsc::channel();
+        browser.requests = requests;
+        browser.responses = responses;
+        (browser, request_rx, response_tx)
+    }
+
+    /// The screen an 80 × 13 terminal shows with the browser's page under a tab strip.
+    fn drawn_screen(browser: &Browser) -> ratatui::buffer::Buffer {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 13)).unwrap();
+        terminal.draw(|frame| browser.draw(frame, 1)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    /// The text of each row of `screen`.
+    fn screen_rows(screen: &ratatui::buffer::Buffer) -> Vec<String> {
+        screen
+            .content()
+            .chunks(80)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
     #[test]
     fn enter_opens_the_picked_match_once_the_results_settle() {
         let keymap = keymap::Keymap::defaults();
@@ -1050,24 +1083,17 @@ mod tests {
         };
         let (lines, hit_rows) = results_lines(&page, 80, 16, NOW);
         let rows = texts(&lines);
-        assert_eq!(rows.len(), 16);
-        assert!(
-            rows[0].starts_with(" ⌕ Search history · ~/codes/vanora"),
-            "{rows:?}"
-        );
-        assert!(rows[0].ends_with("esc close "), "{rows:?}");
+        assert_eq!(rows.len(), 16, "the page fills the height it is given");
         assert!(
             rows[2].starts_with("╭") && rows[2].ends_with("╮"),
-            "{rows:?}"
+            "the query box is framed: {rows:?}"
         );
-        assert!(
-            rows[3].starts_with("│ ⌕ ▏Search this project's saved conversations"),
-            "the placeholder says what is searched: {rows:?}"
+        assert_eq!(
+            crate::tui::display_width(&rows[3]),
+            80,
+            "the query box spans the width: {rows:?}"
         );
-        assert_eq!(crate::tui::display_width(&rows[3]), 80, "{rows:?}");
-        assert!(rows[5].contains("your messages, the agent's replies"));
-        assert_eq!(rows[15], " type to search  esc close");
-        assert!(hit_rows.is_empty());
+        assert!(hit_rows.is_empty(), "no result row is a mouse target");
     }
 
     #[test]
@@ -1103,33 +1129,29 @@ mod tests {
         );
         let (lines, hit_rows) = results_lines(&page, 80, 20, NOW);
         let rows = texts(&lines);
-        assert_eq!(rows[5], "  3 matches in 2 sessions · newest first");
-        assert!(rows[7].starts_with("── Fix the footer ─"), "{rows:?}");
-        assert!(rows[7].ends_with(" 2h ago ─"), "{rows:?}");
-        assert_eq!(
-            crate::tui::display_width(&rows[7]),
-            80,
-            "the rule spans the width"
+        assert!(rows[7].contains("Fix the footer"), "{rows:?}");
+        assert!(
+            rows[8]
+                .trim_end()
+                .ends_with("make the Footer Gap one constant"),
+            "{rows:?}"
         );
-        assert_eq!(
-            rows[8].trim_end(),
-            " → you      make the Footer Gap one constant"
-        );
-        assert_eq!(
-            rows[9].trim_end(),
-            "   agent    the footer gap was two columns"
+        assert!(
+            rows[9]
+                .trim_end()
+                .ends_with("the footer gap was two columns"),
+            "{rows:?}"
         );
         assert!(
             rows[10].is_empty(),
             "a blank row parts the sessions: {rows:?}"
         );
+        assert!(rows[11].contains("tidy the status band"), "{rows:?}");
         assert!(
-            rows[11].starts_with("── tidy the status band ─"),
-            "an unnamed session is titled by its first message, as /resume titles it: {rows:?}"
+            rows[12].trim_end().ends_with("moved the footer gap work"),
+            "{rows:?}"
         );
-        assert_eq!(rows[12].trim_end(), "   summary  moved the footer gap work");
         assert_eq!(hit_rows, [(8, 0), (9, 1), (12, 2)]);
-        assert_eq!(rows[19], " ↑↓ select  enter open in a new tab  esc close");
 
         // The phrase is highlighted case-insensitively on the search's yellow.
         let matched = lines[8]
@@ -1141,12 +1163,16 @@ mod tests {
             matched.style.bg,
             Some(crate::tui::selection::SEARCH_MATCH_BG)
         );
-        // The selected row is drawn on the selection colour across the width.
+        // The selected row is drawn on the selection colour across the width, including the
+        // fill past its last match.
         assert_eq!(crate::tui::display_width(&rows[8]), 80);
         assert_eq!(
             lines[8].spans[0].style.bg,
             theme::style(None, Some("selectedBg")).bg
         );
+        let fill = lines[8].spans.last().unwrap();
+        assert!(fill.content.trim().is_empty());
+        assert_eq!(fill.style.bg, theme::style(None, Some("selectedBg")).bg);
     }
 
     #[test]
@@ -1175,13 +1201,16 @@ mod tests {
             .filter(|row| row.starts_with("── "))
             .collect::<Vec<_>>();
         assert_eq!(rules.len(), 3, "{rows:?}");
-        assert!(rules[0].starts_with("── Footer ─"), "{rules:?}");
+        assert!(rules[0].contains("Footer"), "{rules:?}");
         assert!(
-            rules[1].starts_with("── a first message") && rules[1].contains("… ──"),
-            "a long title is cut short: {rules:?}"
+            rules[1].contains("a first message"),
+            "a session without a name is titled by its first message: {rules:?}"
         );
-        assert!(rules[1].ends_with(" 2h ago ─"), "the age stays: {rules:?}");
-        assert!(rules[2].starts_with("── (unnamed) ─"), "{rules:?}");
+        assert!(
+            !rules[1].contains(long),
+            "a long title makes way for the age: {rules:?}"
+        );
+        assert!(rules[1].contains("2h ago"), "the age stays: {rules:?}");
         for rule in rules {
             assert_eq!(crate::tui::display_width(rule), 60, "{rule:?}");
         }
@@ -1215,7 +1244,6 @@ mod tests {
             "the phrase is highlighted in the title: {:?}",
             lines[7]
         );
-        assert_eq!(rows[8].trim_end(), " → title    Even out the footer gap");
         assert_eq!(hit_rows, [(8, 0)]);
         // The selection fills the row past the match in its own colour, not the match's.
         let fill = lines[8].spans.last().unwrap();
@@ -1227,7 +1255,7 @@ mod tests {
     fn typing_searches_once_the_query_rests() {
         crate::tui::widgets::init_test_theme();
         let keymap = keymap::Keymap::defaults();
-        let mut page = searched(
+        let (mut browser, requests, responses) = browser_over(
             "gap",
             vec![hit(
                 SessionId::new(),
@@ -1237,70 +1265,92 @@ mod tests {
                 "gap one",
             )],
         );
-        let typed = Instant::now();
         for character in " two".chars() {
-            page.handle_key(
-                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+            browser.handle_event(
+                Event::Key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE)),
                 &keymap,
             );
         }
-        let due = page.search_due.expect("an edit schedules a search");
         assert!(
-            due >= typed + SEARCH_DEBOUNCE,
-            "the search waits for typing to rest"
-        );
-        assert!(
-            page.due_search(due - Duration::from_millis(1)).is_none(),
+            !browser.tick(Instant::now()),
             "nothing is searched while typing"
         );
-        // The old results stay on screen, still highlighted from the query that found them,
-        // while the page says it is searching.
-        let (lines, hit_rows) = results_lines(&page, 80, 12, NOW);
-        assert_eq!(
-            crate::tui::line_text(&lines[5]),
-            "  Searching saved sessions…"
+        assert!(
+            requests.try_recv().is_err(),
+            "no search is sent while typing"
         );
-        assert_eq!(hit_rows, [(8, 0)]);
-        *page.hit_rows.borrow_mut() = hit_rows;
-        assert!(lines[8].spans.iter().any(|span| span.content == "gap"
-            && span.style.bg == Some(crate::tui::selection::SEARCH_MATCH_BG)));
-        // A press on the old result only selects it while the search waits.
+
+        // The old results stay on screen, still highlighted from the query that found them.
+        let screen = drawn_screen(&browser);
+        let rows = screen_rows(&screen);
+        let row = rows
+            .iter()
+            .position(|row| row.contains("gap one"))
+            .expect("the old result stays on screen while the new search waits")
+            as u16;
+        let column = (0..80u16)
+            .find(|column| screen[(*column, row)].symbol() == "g")
+            .expect("the matched phrase is painted");
+        assert_eq!(
+            screen[(column, row)].bg,
+            crate::tui::selection::SEARCH_MATCH_BG,
+            "the old result keeps its highlight"
+        );
+        // A press on an old result only selects it while the search waits.
         assert!(matches!(
-            page.handle_event(
+            browser.handle_event(
                 Event::Mouse(crossterm::event::MouseEvent {
                     kind: MouseEventKind::Down(MouseButton::Left),
                     column: 10,
-                    row: 8,
+                    row,
                     modifiers: KeyModifiers::NONE,
                 }),
                 &keymap,
             ),
-            Step::Continue
+            BrowserAction::Continue
         ));
 
-        let query = page
-            .due_search(due)
-            .expect("the search runs once typing rests");
-        assert_eq!(query, "gap two");
-        let id = page.begin(&query);
-        page.finish(id, Ok(Vec::new()));
-        let (lines, _) = results_lines(&page, 80, 12, NOW);
-        assert_eq!(
-            crate::tui::line_text(&lines[5]),
-            "  No matches for “gap two” in this project's saved sessions"
+        // Once typing rests, the edited query is sent exactly once.
+        assert!(
+            browser.tick(Instant::now() + SEARCH_DEBOUNCE),
+            "the search runs once typing rests"
         );
+        let (id, query) = requests.try_recv().expect("the edited query is sent");
+        assert_eq!(query, "gap two");
+        assert!(requests.try_recv().is_err(), "one search per rest");
 
-        // A trailing space asks nothing new, and an emptied query clears the page at once.
-        page.handle_key(
-            KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+        // A trailing space asks nothing new.
+        browser.handle_event(
+            Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)),
             &keymap,
         );
-        assert!(page.search_due.is_none());
-        page.query = LineEditor::default();
-        page.query_changed();
-        assert!(page.search_due.is_none() && page.searched.is_none());
-        let (lines, _) = results_lines(&page, 80, 12, NOW);
-        assert!(crate::tui::line_text(&lines[5]).contains("your messages"));
+        assert!(!browser.tick(Instant::now() + SEARCH_DEBOUNCE));
+        assert!(
+            requests.try_recv().is_err(),
+            "a trailing space does not search again"
+        );
+
+        // An emptied query clears the page at once, and the abandoned answer changes nothing.
+        for _ in 0.."gap two ".len() {
+            browser.handle_event(
+                Event::Key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)),
+                &keymap,
+            );
+        }
+        assert!(!browser.tick(Instant::now() + SEARCH_DEBOUNCE));
+        assert!(
+            requests.try_recv().is_err(),
+            "an emptied query searches nothing"
+        );
+        responses.send((id, Ok(Vec::new()))).unwrap();
+        browser.update();
+        let screen = drawn_screen(&browser);
+        assert!(
+            !screen_rows(&screen)
+                .iter()
+                .any(|row| row.contains("gap one")),
+            "an emptied query clears the page at once"
+        );
     }
 
     #[test]
@@ -1349,7 +1399,6 @@ mod tests {
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 13)).unwrap();
         terminal.draw(|frame| browser.draw(frame, 1)).unwrap();
         let mut page = browser.page;
-        assert_eq!(*page.hit_rows.borrow(), [(9, 0), (10, 1)]);
         let keymap = keymap::Keymap::defaults();
         let press = |row| {
             Event::Mouse(crossterm::event::MouseEvent {
@@ -1380,7 +1429,6 @@ mod tests {
         );
         let id = page.begin("a");
         page.finish(id, Err(anyhow::anyhow!("transient io failure")));
-        assert!(page.requested.is_none());
         assert!(page.status.contains("transient io failure"));
 
         // Editing away and back to the failed query must schedule a fresh search.

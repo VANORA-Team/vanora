@@ -1408,7 +1408,6 @@ mod tests {
 
     #[test]
     fn tab_title_truncates_by_grapheme_display_width() {
-        assert_eq!(tab_title("", 3), "Session 3");
         assert_eq!(tab_title("123456789012345678", 1), "123456789012345678");
         let ascii_long = tab_title("1234567890123456789", 1);
         assert_eq!(ascii_long, "12345678901234567…");

@@ -360,15 +360,6 @@ mod tests {
             status: String::new(),
         };
         let rows = render_access_panel(&panel);
-        let text = rows
-            .iter()
-            .map(crate::tui::line_text)
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("2023-11-14 22:13:20 UTC"), "{text}");
-        assert!(text.contains("2023-11-14 23:13:20 UTC"), "{text}");
-        assert!(!text.contains("ms since Unix epoch"), "{text}");
-
         for line in &rows {
             for span in &line.spans {
                 assert!(

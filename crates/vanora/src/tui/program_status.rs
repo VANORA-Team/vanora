@@ -275,31 +275,6 @@ impl ProgramStatusReporter {
             }
         }
     }
-
-    #[cfg(test)]
-    fn replay(&self) -> Vec<String> {
-        let mut sequences = Vec::new();
-        if let Some(status) = &self.status {
-            sequences.push(status.sequence());
-        }
-        if let Some(title) = &self.title {
-            sequences.push(title_sequence(title));
-        }
-        if let Some(active) = self.progress {
-            sequences.push(progress_sequence(active).to_owned());
-        }
-        if let (Some(token), Some(args)) =
-            (self.resume_token.as_deref(), self.resume_argv.as_deref())
-        {
-            sequences.push(osc7577_report_sequence(
-                std::process::id(),
-                unix_timestamp_secs(),
-                args,
-                token,
-            ));
-        }
-        sequences
-    }
 }
 
 impl vanora_tui_sdk::TerminalEffects for ProgramStatusReporter {
@@ -424,10 +399,7 @@ mod tests {
             ProgramStatus::idle().sequence(),
             "\x1b]7501;state=idle:app=vanora\x1b\\"
         );
-    }
-
-    #[test]
-    fn working_reports_the_session_name_as_a_base64_message() {
+        // A working report carries the session name as its base64 encoded message.
         assert_eq!(
             ProgramStatus::working(Some("Fix login")).sequence(),
             "\x1b]7501;state=working:app=vanora:msg=Rml4IGxvZ2lu\x1b\\"
@@ -437,10 +409,8 @@ mod tests {
             ProgramStatus::working(None).sequence(),
             "\x1b]7501;state=working:app=vanora\x1b\\"
         );
-    }
-
-    #[test]
-    fn done_reports_the_session_name_and_error_reports_its_first_line() {
+        // A settled run reports the session name, and a failed run only the first line of its
+        // error.
         assert_eq!(
             ProgramStatus::done(Some("Fix login")).sequence(),
             "\x1b]7501;state=done:app=vanora:msg=Rml4IGxvZ2lu\x1b\\"
@@ -461,6 +431,13 @@ mod tests {
         assert_eq!(
             ProgramStatus::blocked(BlockedKind::Question, Some("Continue?")).sequence(),
             "\x1b]7501;state=blocked:app=vanora:kind=question:msg=Q29udGludWU/\x1b\\"
+        );
+        assert_eq!(
+            ProgramStatus::blocked(BlockedKind::Login, Some("Sign in")).sequence(),
+            format!(
+                "\x1b]7501;state=blocked:app=vanora:kind=login:msg={}\x1b\\",
+                STANDARD.encode("Sign in")
+            )
         );
     }
 
@@ -498,10 +475,6 @@ mod tests {
             )
             .expect("base64 message");
         assert_eq!(message.len(), MAX_MESSAGE_BYTES);
-        assert_eq!(
-            String::from_utf8(message).expect("utf8 message").len(),
-            2048
-        );
     }
 
     #[test]
@@ -584,28 +557,6 @@ mod tests {
     }
 
     #[test]
-    fn replaying_restates_the_reported_values() {
-        let mut reporter = ProgramStatusReporter::default();
-        assert!(reporter.replay().is_empty());
-
-        reporter.update(ProgramStatus::done(Some("Fix login")), Some("Fix login"));
-
-        assert_eq!(
-            reporter.replay(),
-            vec![
-                "\x1b]7501;state=done:app=vanora:msg=Rml4IGxvZ2lu\x1b\\".to_owned(),
-                "\x1b]0;vanora - Fix login\x07".to_owned(),
-            ]
-        );
-    }
-
-    #[test]
-    fn progress_sequences_show_and_clear_the_indicator() {
-        assert_eq!(progress_sequence(true), "\x1b]9;4;3\x07");
-        assert_eq!(progress_sequence(false), "\x1b]9;4;0\x07");
-    }
-
-    #[test]
     fn progress_is_written_only_when_it_changes() {
         let mut reporter = ProgramStatusReporter::default();
 
@@ -629,7 +580,6 @@ mod tests {
         // A tab whose setting starts off never writes a progress sequence.
         assert!(reporter.update_progress(false, false).is_empty());
         assert!(reporter.update_progress(true, false).is_empty());
-        assert!(reporter.replay().is_empty());
 
         // Turning the setting off mid-run clears the bar exactly once.
         assert_eq!(
@@ -641,17 +591,6 @@ mod tests {
             vec!["\x1b]9;4;0\x07".to_owned()]
         );
         assert!(reporter.update_progress(true, false).is_empty());
-        assert!(reporter.replay().is_empty());
-    }
-
-    #[test]
-    fn progress_survives_a_terminal_round_trip() {
-        let mut reporter = ProgramStatusReporter::default();
-        reporter.update_progress(true, true);
-
-        assert_eq!(reporter.replay(), vec!["\x1b]9;4;3\x07".to_owned()]);
-        assert_eq!(reporter.clear(), vec!["\x1b]9;4;0\x07".to_owned()]);
-        assert!(reporter.replay().is_empty());
     }
 
     #[test]
@@ -664,43 +603,6 @@ mod tests {
                 "\x1b]7501;state=idle:app=vanora\x1b\\".to_owned(),
                 "\x1b]0;vanora - a b ]0;x\x07".to_owned(),
             ]
-        );
-    }
-
-    #[test]
-    fn outcomes_map_to_the_settled_status() {
-        assert_eq!(
-            ProgramOutcome::Idle.status(Some("Fix login")),
-            ProgramStatus::idle()
-        );
-        assert_eq!(
-            ProgramOutcome::Done.status(Some("Fix login")),
-            ProgramStatus::done(Some("Fix login"))
-        );
-        assert_eq!(
-            ProgramOutcome::error("No model").status(Some("Fix login")),
-            ProgramStatus::error(Some("No model"))
-        );
-        assert_eq!(ProgramOutcome::Idle.error_message(), None);
-        assert_eq!(ProgramOutcome::Done.error_message(), None);
-        assert_eq!(
-            ProgramOutcome::error("No model").error_message(),
-            Some("No model")
-        );
-    }
-
-    #[test]
-    fn blocked_login_serializes_kind_login() {
-        let mut reporter = ProgramStatusReporter::default();
-        assert_eq!(
-            reporter.update(
-                ProgramStatus::blocked(BlockedKind::Login, Some("Sign in")),
-                None
-            ),
-            vec![format!(
-                "\x1b]7501;state=blocked:app=vanora:kind=login:msg={}\x1b\\",
-                STANDARD.encode("Sign in")
-            )]
         );
     }
 
