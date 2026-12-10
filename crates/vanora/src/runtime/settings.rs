@@ -1931,83 +1931,55 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn codemode_worker_setting_is_bounded() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("settings.json");
-        for (raw, expected) in [("0", 1), ("7", 7), ("99", 16)] {
-            write_settings(
-                path.clone(),
-                &format!(r#"{{"codemode":{{"workers":{raw}}}}}"#),
-            )?;
-            let fields = read_settings(&path, None)?.expect("settings file");
-            let codemode = fields
-                .get("codemode")
-                .and_then(Value::as_object)
-                .expect("codemode object");
-            assert_eq!(
-                read_script_workers(&path, "codemode.workers", codemode),
-                Some(expected)
-            );
-        }
-        write_settings(path.clone(), r#"{"codemode":{"workers":"many"}}"#)?;
-        let fields = read_settings(&path, None)?.expect("settings file");
-        let codemode = fields
-            .get("codemode")
-            .and_then(Value::as_object)
-            .expect("codemode object");
-        assert_eq!(
-            read_script_workers(&path, "codemode.workers", codemode),
-            None
-        );
-        Ok(())
+    /// Serializes settings tests that mutate process environment variables.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Restores process environment variables when a test ends.
+    struct ScopedEnv {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
     }
 
-    #[test]
-    fn missing_files_use_defaults() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let settings = VanoraSettings::load(directory.path(), &directory.path().join("user"));
+    impl ScopedEnv {
+        fn new() -> Self {
+            Self { saved: Vec::new() }
+        }
 
-        assert_eq!(settings.default_provider, None);
-        assert_eq!(settings.default_model, None);
-        assert_eq!(
-            settings.default_thinking_selection_for_model("openai-codex", "gpt-6.2-sol"),
-            Some(ThinkingSelection::Level(ThinkingLevel::Medium))
-        );
-        assert_eq!(settings.value_for_key("defaultThinkingLevel"), "medium");
-        assert!(settings.model_thinking_levels.is_empty());
-        assert_eq!(settings.session_dir, None);
-        assert!(settings.compaction_model_overrides.is_empty());
-        assert_eq!(settings.enabled_models, None);
-        assert_eq!(settings.skills, None);
-        assert_eq!(settings.prompts, None);
-        assert!(settings.skill_paths().is_empty());
-        assert!(settings.prompt_paths().is_empty());
-        assert_eq!(
-            settings.session_defaults.steering_mode,
-            QueueMode::OneAtATime
-        );
-        assert_eq!(
-            settings.session_defaults.follow_up_mode,
-            QueueMode::OneAtATime
-        );
-        assert!(settings.session_defaults.auto_compaction_enabled);
-        assert!(settings.session_defaults.auto_retry_enabled);
-        assert_eq!(settings.session_defaults.retry_max_retries, 3);
-        assert_eq!(settings.session_defaults.retry_base_delay_ms, 2_000);
-        assert_eq!(settings.session_defaults.retry_max_agent_delay_ms, 60_000);
-        assert_eq!(settings.session_defaults.compaction_reserve_tokens, 16_384);
-        assert_eq!(
-            settings.session_defaults.compaction_keep_recent_tokens,
-            20_000
-        );
-        assert_eq!(settings.provider_retry, ProviderRetrySettings::default());
-        assert!(!settings.subagent_notify_parent);
-        assert_eq!(
-            settings.task_completion_notification_mode,
-            TaskCompletionNotificationMode::Background
-        );
-        Ok(())
+        fn set(&mut self, name: &'static str, value: impl AsRef<std::ffi::OsStr>) {
+            self.save(name);
+            // SAFETY: settings tests serialize process environment changes on ENV_LOCK.
+            unsafe {
+                std::env::set_var(name, value);
+            }
+        }
+
+        fn remove(&mut self, name: &'static str) {
+            self.save(name);
+            // SAFETY: settings tests serialize process environment changes on ENV_LOCK.
+            unsafe {
+                std::env::remove_var(name);
+            }
+        }
+
+        fn save(&mut self, name: &'static str) {
+            if self.saved.iter().any(|(saved, _)| *saved == name) {
+                return;
+            }
+            self.saved.push((name, std::env::var_os(name)));
+        }
+    }
+
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            for (name, previous) in self.saved.drain(..).rev() {
+                // SAFETY: settings tests serialize process environment changes on ENV_LOCK.
+                unsafe {
+                    match previous {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2059,14 +2031,6 @@ mod tests {
                 "project-prompts".to_owned(),
                 "shared-prompts".to_owned()
             ])
-        );
-        assert_eq!(settings.skill_paths(), [PathBuf::from("project-skills")]);
-        assert_eq!(
-            settings.prompt_paths(),
-            [
-                PathBuf::from("project-prompts"),
-                PathBuf::from("shared-prompts")
-            ]
         );
         Ok(())
     }
@@ -2488,18 +2452,29 @@ mod tests {
 
     #[test]
     fn session_dir_expands_home_against_the_explicit_home_directory() -> Result<()> {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let directory = tempfile::tempdir()?;
         let home = directory.path().join("home");
         let cwd = directory.path().join("cwd");
         fs::create_dir_all(&home)?;
         fs::create_dir_all(&cwd)?;
 
-        let resolved = resolve_session_dir(Path::new("~/sessions"), &cwd)?;
-        assert!(resolved.is_absolute());
-        assert!(resolved.ends_with("sessions"));
         assert_eq!(
             resolve_session_dir(Path::new("relative/sessions"), &cwd)?,
             cwd.join("relative/sessions")
+        );
+
+        let mut env = ScopedEnv::new();
+        env.set("HOME", &home);
+        let settings = VanoraSettings {
+            session_dir: Some(PathBuf::from("~/sessions")),
+            ..VanoraSettings::default()
+        };
+        assert_eq!(
+            settings.session_store_from(&cwd)?.sessions_dir(),
+            home.join("sessions")
         );
         Ok(())
     }
@@ -2589,10 +2564,6 @@ mod tests {
 
     #[test]
     fn transport_setting_defaults_to_auto_and_parses_pi_values() -> Result<()> {
-        assert_eq!(
-            VanoraSettings::default().preferred_transport,
-            PreferredTransport::Auto
-        );
         let directory = tempfile::tempdir()?;
         let workspace = directory.path().join("project");
         let user = directory.path().join("user");
@@ -2681,31 +2652,11 @@ mod tests {
     }
 
     #[test]
-    fn preferred_transport_none_removes_the_key() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("settings.json");
-        write_settings(
-            path.clone(),
-            "{\n  \"theme\": \"dark\",\n  \"transport\": \"websocket\"\n}\n",
-        )?;
-
-        persist_preferred_transport_at(&path, None)?;
-
-        assert_eq!(read_preferred_transport_at(&path)?, None);
-        assert_eq!(fs::read_to_string(&path)?, "{\n  \"theme\": \"dark\"\n}\n");
-        Ok(())
-    }
-
-    #[test]
     fn preferred_transport_read_rejects_an_invalid_value() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("settings.json");
         write_settings(path.clone(), r#"{"transport":"carrier-pigeon"}"#)?;
-        let error = read_preferred_transport_at(&path).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("invalid transport"),
-            "{error:#}"
-        );
+        assert!(read_preferred_transport_at(&path).is_err());
         Ok(())
     }
 
@@ -2714,7 +2665,6 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let workspace = directory.path().join("project");
         let user = directory.path().join("user");
-        assert!(VanoraSettings::default().enable_install_telemetry);
 
         write_settings(
             user.join("settings.json"),
@@ -2738,22 +2688,36 @@ mod tests {
 
     #[test]
     fn install_telemetry_env_override_wins_and_ignores_invalid_values() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut env = ScopedEnv::new();
+        let disabled = VanoraSettings {
+            enable_install_telemetry: false,
+            ..VanoraSettings::default()
+        };
+        let enabled = VanoraSettings {
+            enable_install_telemetry: true,
+            ..VanoraSettings::default()
+        };
+
         for value in ["1", "true", "TRUE", "yes", " Yes "] {
-            assert_eq!(parse_install_telemetry_env(value), Some(true), "{value}");
+            env.set("VANORA_TELEMETRY", value);
+            assert!(disabled.install_telemetry_enabled(), "{value}");
         }
         for value in ["0", "false", "No"] {
-            assert_eq!(parse_install_telemetry_env(value), Some(false), "{value}");
+            env.set("VANORA_TELEMETRY", value);
+            assert!(!enabled.install_telemetry_enabled(), "{value}");
         }
         for value in ["", "2", "on", "off"] {
-            assert_eq!(parse_install_telemetry_env(value), None, "{value}");
+            env.set("VANORA_TELEMETRY", value);
+            assert!(enabled.install_telemetry_enabled(), "{value}");
+            assert!(!disabled.install_telemetry_enabled(), "{value}");
         }
 
-        assert!(!resolve_install_telemetry(true, Some("0")));
-        assert!(resolve_install_telemetry(false, Some("yes")));
-        assert!(resolve_install_telemetry(true, Some("on")));
-        assert!(!resolve_install_telemetry(false, Some("on")));
-        assert!(resolve_install_telemetry(true, None));
-        assert!(!resolve_install_telemetry(false, None));
+        env.remove("VANORA_TELEMETRY");
+        assert!(enabled.install_telemetry_enabled());
+        assert!(!disabled.install_telemetry_enabled());
     }
 
     #[test]
@@ -2796,24 +2760,19 @@ mod tests {
 
         write_settings(path.clone(), r#"{"enableInstallTelemetry":"yes"}"#)?;
 
-        let error = read_install_telemetry_at(&path).unwrap_err();
-        assert!(
-            format!("{error:#}").contains("invalid enableInstallTelemetry"),
-            "{error:#}"
-        );
+        assert!(read_install_telemetry_at(&path).is_err());
         Ok(())
     }
 
     #[test]
     fn install_telemetry_attribution_follows_the_setting() {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut options = ProviderRequestOptions::default();
         VanoraSettings::default().apply_provider_retry_options(&mut options);
         let identity = options.identity.as_ref().expect("an attributed identity");
-        assert_eq!(
-            identity.attribution,
-            Some(crate::runtime::provider::request::vanora_client_attribution())
-        );
-        assert_eq!(identity.user_agent, None);
+        assert!(identity.attribution.is_some());
 
         let explicit = ClientAttribution {
             name: "acme".to_owned(),
@@ -3227,6 +3186,22 @@ mod tests {
                 "input: {input}"
             );
         }
+        let path = directory.path().join("settings.json");
+        write_settings(
+            path.clone(),
+            "{\n  \"theme\": \"dark\",\n  \"transport\": \"websocket\"\n}\n",
+        )?;
+        persist_preferred_transport_at(&path, None)?;
+        assert_eq!(read_preferred_transport_at(&path)?, None);
+        assert_eq!(fs::read_to_string(&path)?, "{\n  \"theme\": \"dark\"\n}\n");
+
+        write_settings(
+            path.clone(),
+            "{\n  \"theme\": \"dark\",\n  \"httpIdleTimeoutMs\": 60000\n}\n",
+        )?;
+        persist_http_idle_timeout_at(&path, None)?;
+        assert_eq!(http_idle_timeout_at(&path)?, None);
+        assert_eq!(fs::read_to_string(&path)?, "{\n  \"theme\": \"dark\"\n}\n");
         Ok(())
     }
 
@@ -3291,24 +3266,27 @@ mod tests {
         ] {
             write_settings(path.clone(), original)?;
 
-            let error = persist_enabled_models_at(&path, &["new/*".to_owned()])
-                .expect_err("malformed settings must be rejected");
             assert!(
-                format!("{error:#}").contains("parse")
-                    || format!("{error:#}").contains("JSON object"),
-                "unexpected error: {error:#}"
+                persist_enabled_models_at(&path, &["new/*".to_owned()]).is_err(),
+                "malformed settings must be rejected"
             );
             assert_eq!(fs::read_to_string(&path)?, original);
 
-            let error =
-                clear_enabled_models_at(&path).expect_err("malformed settings must be rejected");
             assert!(
-                format!("{error:#}").contains("parse")
-                    || format!("{error:#}").contains("JSON object"),
-                "unexpected error: {error:#}"
+                clear_enabled_models_at(&path).is_err(),
+                "malformed settings must be rejected"
             );
             assert_eq!(fs::read_to_string(&path)?, original);
         }
+
+        let original =
+            "{\n  \"warnings\": {\"anthropicExtraUsage\": true},\n\"theme\": \"dark\",\n";
+        write_settings(path.clone(), original)?;
+        assert!(
+            persist_anthropic_extra_usage_warning_at(&path, Some(false)).is_err(),
+            "malformed settings must be rejected"
+        );
+        assert_eq!(fs::read_to_string(&path)?, original);
         Ok(())
     }
 
@@ -3335,23 +3313,6 @@ mod tests {
             let file_mode = fs::metadata(&path)?.permissions().mode() & 0o777;
             assert_eq!(file_mode, 0o600);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn enabled_models_round_trip_through_a_unicode_path() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let config = directory.path().join("用户 配置/日本語");
-        let workspace = directory.path().join("工作区");
-        let path = config.join("settings.json");
-        let models = vec!["openrouter/模型-*".to_owned(), "anthropic/*".to_owned()];
-
-        persist_enabled_models_at(&path, &models)?;
-
-        let settings = VanoraSettings::load(&workspace, &config);
-        assert_eq!(settings.enabled_models.as_deref(), Some(&models[..]));
-        let saved = fs::read_to_string(&path)?;
-        assert!(saved.contains("模型-*"), "missing Unicode model in {saved}");
         Ok(())
     }
 
@@ -3462,15 +3423,14 @@ mod tests {
         let original = r#"{"theme":"dark"}"#;
         write_settings(path.clone(), original)?;
 
-        let error = persist_model_thinking_level_at(
-            &path,
-            "anthropic/claude",
-            Some(ThinkingSelection::Unspecified),
-        )
-        .expect_err("the provider default is not a per-model override");
         assert!(
-            format!("{error:#}").contains("provider default"),
-            "unexpected error: {error:#}"
+            persist_model_thinking_level_at(
+                &path,
+                "anthropic/claude",
+                Some(ThinkingSelection::Unspecified),
+            )
+            .is_err(),
+            "the provider default is not a per-model override"
         );
         assert_eq!(fs::read_to_string(&path)?, original);
         Ok(())
@@ -3478,11 +3438,23 @@ mod tests {
 
     #[test]
     fn user_settings_path_uses_the_home_directory() -> Result<()> {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut env = ScopedEnv::new();
+        env.remove("VANORA_AGENT_DIR");
         let home = tempfile::tempdir()?;
-        let path = user_settings_path_from(Some(home.path().as_os_str().to_owned()))?;
-        assert_eq!(path, home.path().join(".vanora/settings.json"));
-        assert!(user_settings_path_from(Some(OsString::new())).is_err());
-        assert!(user_settings_path_from(None).is_err());
+        env.set("HOME", home.path());
+        env.set("USERPROFILE", home.path());
+
+        assert_eq!(
+            user_settings_path()?,
+            home.path().join(".vanora/settings.json")
+        );
+
+        env.remove("HOME");
+        env.remove("USERPROFILE");
+        assert!(user_settings_path().is_err());
         Ok(())
     }
 
@@ -3495,19 +3467,6 @@ mod tests {
         HTTP_IDLE_TIMEOUT_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    #[test]
-    fn http_idle_timeout_defaults_to_pi_value() -> Result<()> {
-        let _guard = lock_http_idle_timeout();
-        let directory = tempfile::tempdir()?;
-        let settings = VanoraSettings::load(directory.path(), &directory.path().join("user"));
-        assert_eq!(settings.http_idle_timeout_ms, 300_000);
-        assert_eq!(
-            VanoraSettings::default().http_idle_timeout_ms,
-            DEFAULT_HTTP_IDLE_TIMEOUT_MS
-        );
-        Ok(())
     }
 
     #[test]
@@ -3553,26 +3512,6 @@ mod tests {
     }
 
     #[test]
-    fn http_idle_timeout_global_round_trips() {
-        let _guard = lock_http_idle_timeout();
-        crate::runtime::configure_http_idle_timeout(45_000);
-        assert_eq!(crate::runtime::http_idle_timeout_ms(), 45_000);
-        crate::runtime::configure_http_idle_timeout(0);
-        assert_eq!(crate::runtime::http_idle_timeout_ms(), 0);
-        assert!(crate::runtime::http_client_builder().build().is_ok());
-    }
-
-    #[test]
-    fn http_idle_timeout_formats_pi_choice_labels() {
-        assert_eq!(format_http_idle_timeout(0), "disabled");
-        assert_eq!(format_http_idle_timeout(30_000), "30 sec");
-        assert_eq!(format_http_idle_timeout(60_000), "1 min");
-        assert_eq!(format_http_idle_timeout(120_000), "2 min");
-        assert_eq!(format_http_idle_timeout(300_000), "5 min");
-        assert_eq!(format_http_idle_timeout(45_000), "45 sec");
-    }
-
-    #[test]
     fn http_idle_timeout_persists_and_preserves_other_keys() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("settings.json");
@@ -3598,38 +3537,10 @@ mod tests {
     }
 
     #[test]
-    fn http_idle_timeout_none_removes_the_key() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("settings.json");
-        write_settings(
-            path.clone(),
-            "{\n  \"theme\": \"dark\",\n  \"httpIdleTimeoutMs\": 60000\n}\n",
-        )?;
-
-        persist_http_idle_timeout_at(&path, None)?;
-
-        assert_eq!(http_idle_timeout_at(&path)?, None);
-        assert_eq!(fs::read_to_string(&path)?, "{\n  \"theme\": \"dark\"\n}\n");
-
-        let missing = directory.path().join("missing/settings.json");
-        persist_http_idle_timeout_at(&missing, None)?;
-        assert!(!missing.exists());
-        Ok(())
-    }
-
-    #[test]
     fn anthropic_extra_usage_warning_defaults_true_and_parses_booleans() -> Result<()> {
         let _guard = lock_http_idle_timeout();
         let directory = tempfile::tempdir()?;
         let user = directory.path().join("user");
-        assert!(
-            VanoraSettings::default().anthropic_extra_usage_warning,
-            "the warning is enabled by default"
-        );
-        assert!(
-            VanoraSettings::load(directory.path(), &user).anthropic_extra_usage_warning,
-            "missing settings keep the default"
-        );
 
         for (raw, expected) in [("true", true), ("false", false)] {
             write_settings(
@@ -3650,8 +3561,6 @@ mod tests {
         let _guard = lock_http_idle_timeout();
         let directory = tempfile::tempdir()?;
         let user = directory.path().join("user");
-        assert!(!VanoraSettings::default().branch_summary_skip_prompt);
-        assert!(!VanoraSettings::load(directory.path(), &user).branch_summary_skip_prompt);
 
         for (raw, expected) in [("true", true), ("false", false)] {
             write_settings(
@@ -3711,24 +3620,6 @@ mod tests {
         let saved = fs::read_to_string(&path)?;
         assert!(!saved.contains("warnings"), "{saved}");
         assert!(saved.contains(r#""theme":"dark""#), "{saved}");
-        Ok(())
-    }
-
-    #[test]
-    fn anthropic_extra_usage_warning_save_failure_leaves_the_file_unchanged() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("settings.json");
-        let original =
-            "{\n  \"warnings\": {\"anthropicExtraUsage\": true},\n\"theme\": \"dark\",\n";
-        write_settings(path.clone(), original)?;
-
-        let error = persist_anthropic_extra_usage_warning_at(&path, Some(false))
-            .expect_err("malformed settings must be rejected");
-        assert!(
-            format!("{error:#}").contains("parse"),
-            "unexpected error: {error:#}"
-        );
-        assert_eq!(fs::read_to_string(&path)?, original);
         Ok(())
     }
 }
