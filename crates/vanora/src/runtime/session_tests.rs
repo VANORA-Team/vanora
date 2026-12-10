@@ -165,7 +165,7 @@ mod session_initialization_tests {
         for use_case in [
             "lsp — resolve symbol definitions",
             "todo — track progress",
-            "agent — delegate independent work",
+            "agent — parallel investigations",
             "codemode — combine tool calls",
         ] {
             assert!(guide.contains(use_case), "{guide}");

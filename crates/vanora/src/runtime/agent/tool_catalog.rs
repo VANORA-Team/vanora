@@ -49,55 +49,6 @@ pub(crate) struct ModelToolCatalog {
     codemode_tools: Vec<ToolSpec>,
 }
 
-// Short use cases tell the model when a deferred schema is worth loading.
-const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
-    (
-        crate::runtime::action_review::TOOL_NAME,
-        "independently assess a proposed action or inspect recent reviews",
-    ),
-    ("lsp", "resolve symbol definitions, references, or types"),
-    (
-        "lsp_diagnostics",
-        "get language-server diagnostics for specific files",
-    ),
-    ("todo", "track progress on a multi-step task"),
-    (
-        "goal",
-        "track a substantial, verifiable outcome across turns",
-    ),
-    (
-        "ask",
-        "request a user decision or clarification before ending the turn, even when independent work can continue",
-    ),
-    (
-        "agent",
-        "delegate independent work together in one tasks batch when permitted",
-    ),
-    ("list_agents", "find a suitable subagent role"),
-    (
-        "workflow",
-        "coordinate multi-stage exploration, implementation, and verification across subagents",
-    ),
-    ("team_session_list", "find teammates for coordination"),
-    (
-        "codemode",
-        "combine tool calls or aggregate results inside JavaScript",
-    ),
-    (
-        "session_search",
-        "recover prior conversation context in this workspace",
-    ),
-    ("web_search", "find current public information"),
-    ("web_fetch", "read a known URL"),
-    ("create_preview", "publish an interactive HTML preview"),
-    (
-        crate::protocol::browser_use::TOOL_NAME,
-        "test or inspect a live web UI",
-    ),
-    ("computer_use", "operate an authorized desktop"),
-    ("host_tasks", "coordinate with the connected Host"),
-];
-
 impl ModelToolCatalog {
     pub(crate) fn new(
         mcp: &McpClientManager,
@@ -235,13 +186,13 @@ impl ModelToolCatalog {
     fn describe_search(&self, search: &mut ToolSpec) {
         use std::fmt::Write as _;
 
-        let hints = DEFERRED_TOOL_HINTS
+        let hints = tools::DEFERRED_TOOL_HINTS
             .iter()
             .filter(|(name, _)| self.deferred.iter().any(|tool| tool.name == *name));
         if self.compact {
-            search.description.push_str(
-                "\n\nSearch by exact tool name for these capabilities when relevant to the task:",
-            );
+            search
+                .description
+                .push_str("\n\nAdditional capabilities available in this session:");
             for (name, use_case) in hints {
                 let _ = write!(search.description, "\n- {name} — {use_case}.");
             }
@@ -255,7 +206,9 @@ impl ModelToolCatalog {
             })
             .collect::<std::collections::BTreeSet<_>>();
         if !mcp_sources.is_empty() {
-            search.description.push_str("\n\nFor connected MCP tools, search by server name and the action needed. MCP sources include ");
+            search.description.push_str(
+                "\n\nConnected MCP tools are searchable by server and action. Sources include ",
+            );
             for (index, source) in mcp_sources.iter().take(8).enumerate() {
                 if index > 0 {
                     search.description.push_str(", ");
@@ -615,6 +568,30 @@ mod tests {
             &catalog.deferred,
         )?;
         assert_eq!(loaded, ["browser_use"]);
+        Ok(())
+    }
+
+    #[test]
+    fn compact_catalog_finds_collaboration_tools_by_capability() -> Result<()> {
+        let mcp = McpClientManager::empty(std::env::current_dir()?);
+        let catalog = ModelToolCatalog::new(&mcp, None, None, CodeModeMode::On, false, true)?;
+        for (query, expected) in [
+            ("分别排查几个独立问题", "agent"),
+            ("parallel investigations", "agent"),
+            ("阶段依赖", "workflow"),
+            ("会话间通信", "team_session_list"),
+        ] {
+            let mut active = catalog.visible(&[], &mcp, None, false, false, |_| false);
+            let names: HashSet<_> = active.iter().map(|tool| tool.name.clone()).collect();
+            assert!(!names.contains(expected));
+            let (_, loaded) = search_and_load_tools(
+                &serde_json::json!({"query": query, "limit": 1}),
+                &mut active,
+                &names,
+                &catalog.deferred,
+            )?;
+            assert_eq!(loaded, [expected], "{query}");
+        }
         Ok(())
     }
 

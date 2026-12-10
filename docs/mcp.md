@@ -135,7 +135,7 @@ rules cannot override a plan-mode refusal.
 Sessions default to `"toolExposure": "compact"`, exposing seven direct
 built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `tool_search`)
 and loading others via `tool_search` (by exact name or BM25 query over names,
-descriptions, and parameter schemas). `write_stdin` (active `bash` session),
+descriptions, parameter schemas, built-in capability summaries, and search aliases). `write_stdin` (active `bash` session),
 `exit_plan_mode` (plan mode), and `goal` (active goal) appear automatically.
 The `tool_search` description summarizes available deferred capabilities and
 connected MCP servers; LSP tools appear in trusted local workspaces with LSP

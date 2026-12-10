@@ -28,8 +28,8 @@ mod write;
 mod write_stdin;
 
 pub(crate) use registry::{
-    PARENT_ONLY_TOOL_NAMES, definitions, definitions_for, definitions_for_with_plugins,
-    is_reserved_builtin_tool_name, normalize_tool_names,
+    DEFERRED_TOOL_HINTS, PARENT_ONLY_TOOL_NAMES, definitions, definitions_for,
+    definitions_for_with_plugins, is_reserved_builtin_tool_name, normalize_tool_names,
 };
 pub(crate) use web::{SearchSession, search_disabled_by_env};
 

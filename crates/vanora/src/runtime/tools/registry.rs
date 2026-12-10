@@ -13,6 +13,52 @@ use super::{
     SESSION_SEARCH_TOOL_NAME, ask, host_coordination, is_mcp_resource_tool, session_search,
 };
 
+/// Session catalog summaries also contribute to capability search.
+pub(crate) const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
+    (
+        crate::runtime::action_review::TOOL_NAME,
+        "independently assess a proposed action or inspect recent reviews",
+    ),
+    ("lsp", "resolve symbol definitions, references, or types"),
+    (
+        "lsp_diagnostics",
+        "get language-server diagnostics for specific files",
+    ),
+    ("todo", "track progress on a multi-step task"),
+    ("goal", "track a user-requested goal across turns"),
+    ("ask", "questions with deferred or blocking replies"),
+    (
+        "agent",
+        "parallel investigations or assignments in separate child contexts can reduce elapsed time at the cost of extra model usage and handoff",
+    ),
+    ("list_agents", "find a suitable subagent role"),
+    (
+        "workflow",
+        "script concurrent steps, dependencies and branches across subagents at the cost of script setup",
+    ),
+    (
+        "team_session_list",
+        "existing sessions with a shared mailbox and task board",
+    ),
+    (
+        "codemode",
+        "combine tool calls or aggregate results inside JavaScript",
+    ),
+    (
+        "session_search",
+        "recover prior conversation context in this workspace",
+    ),
+    ("web_search", "find current public information"),
+    ("web_fetch", "read a known URL"),
+    ("create_preview", "publish an interactive HTML preview"),
+    (
+        crate::protocol::browser_use::TOOL_NAME,
+        "test or inspect a live web UI",
+    ),
+    ("computer_use", "operate an authorized desktop"),
+    ("host_tasks", "coordinate with the connected Host"),
+];
+
 pub(crate) fn definitions() -> Vec<ToolSpec> {
     let shell = crate::runtime::tool_shell::tool_shell();
     let subagent_task = json!({
