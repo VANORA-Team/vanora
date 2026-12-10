@@ -65,7 +65,7 @@ fn normalize_path(path: &str) -> String {
     }
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn normalize_windows_verbatim_path(path: &str) -> String {
     if let Some(rest) = path
         .strip_prefix(r"\\?\UNC\")
