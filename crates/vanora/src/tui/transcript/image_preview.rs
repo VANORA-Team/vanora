@@ -71,9 +71,7 @@ impl ImagePreview {
         };
         let dimensions = decoded.dimensions();
         let (width, height) = dimensions;
-        let mut preview = Self::notice(format!(
-            "Image preview · {safe_mime_type} · {width}×{height}"
-        ));
+        let mut preview = Self::notice(format!("Image · {width}×{height}"));
         let raster = if format == ImageFormat::Png
             && width.max(height) <= MAX_RASTER_EDGE
             && bytes.len() <= MAX_RASTER_BYTES
@@ -107,7 +105,7 @@ impl ImagePreview {
         width: usize,
         cell_size: Option<ImageCellSize>,
     ) -> Vec<Line<'static>> {
-        let mut lines = vec![plain_row(self.label.clone())];
+        let mut lines = vec![self.label_row()];
         if let (Some(cell_size), Some(image)) = (cell_size, &self.image) {
             let max_columns = width.min(usize::from(image.width_cells)) as u16;
             let (columns, rows) = cell_size.fit(image.dimensions, max_columns, MAX_PREVIEW_ROWS);
@@ -126,6 +124,20 @@ impl ImagePreview {
         }
         lines.push(Line::default());
         lines
+    }
+
+    /// The preview's heading: a compact image label in the transcript's own colors, or the
+    /// notice's text in the muted color every other notice uses.
+    fn label_row(&self) -> Line<'static> {
+        let Some(image) = &self.image else {
+            return text::line(vec![text::span(theme::fg("muted"), self.label.clone())]);
+        };
+        let (width, height) = image.dimensions;
+        text::line(vec![
+            text::span(theme::fg("accent"), "▧ "),
+            text::span(theme::fg("text"), "Image"),
+            text::span(theme::fg("muted"), format!(" · {width}×{height}")),
+        ])
     }
 }
 

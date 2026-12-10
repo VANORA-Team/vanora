@@ -1049,7 +1049,7 @@ fn a_capable_terminal_places_the_png_at_the_preview_size() {
         draw_transcript_window_with(&app, &body, 40, 10, 10, 1, false, ImageProtocol::Kitty);
     assert_eq!(
         row_symbols(&buffer, 0),
-        format!("{:<40}", " Image preview · image/png · 40×10")
+        format!("{:<40}", " ▧ Image · 40×10")
     );
     assert_eq!(hits.images.len(), 1);
     let image = &hits.images[0];
@@ -1070,10 +1070,7 @@ fn an_off_terminal_shows_only_the_preview_label() {
         draw_transcript_window_with(&app, &body, 40, 10, 10, 1, false, ImageProtocol::Off);
     assert!(hits.images.is_empty());
     assert_eq!(body.len(), 2, "only a label and its trailing newline");
-    assert_eq!(
-        row_symbols(&buffer, 0).trim(),
-        "Image preview · image/png · 40×10"
-    );
+    assert_eq!(row_symbols(&buffer, 0).trim(), "▧ Image · 40×10");
     assert_eq!(row_symbols(&buffer, 1), " ".repeat(40));
 }
 

@@ -185,20 +185,47 @@ fn legacy_render_image_preview(image: &Value) -> String {
         .or_else(|| image.get("mime_type"))
         .and_then(Value::as_str)
     else {
-        return "[Image preview unavailable: missing MIME type.]\n".to_owned();
+        return format!(
+            "{}\n",
+            theme::foreground("muted", "[Image preview unavailable: missing MIME type.]")
+        );
     };
     let safe_mime_type = sanitize_single_line(mime_type);
     let Some(format) = tool_image_format(mime_type) else {
-        return format!("[Image preview unavailable: unsupported {safe_mime_type} format.]\n");
+        return format!(
+            "{}\n",
+            theme::foreground(
+                "muted",
+                &format!("[Image preview unavailable: unsupported {safe_mime_type} format.]")
+            )
+        );
     };
     let Some(encoded) = image.get("data").and_then(Value::as_str) else {
-        return format!("[Image preview unavailable: invalid {safe_mime_type} data.]\n");
+        return format!(
+            "{}\n",
+            theme::foreground(
+                "muted",
+                &format!("[Image preview unavailable: invalid {safe_mime_type} data.]")
+            )
+        );
     };
     if encoded.len() > MAX_IMAGE_BASE64_BYTES {
-        return format!("[Image preview skipped: {safe_mime_type} payload is too large.]\n");
+        return format!(
+            "{}\n",
+            theme::foreground(
+                "muted",
+                &format!("[Image preview skipped: {safe_mime_type} payload is too large.]")
+            )
+        );
     }
     let Ok(bytes) = STANDARD.decode(encoded) else {
-        return format!("[Image preview unavailable: invalid {safe_mime_type} data.]\n");
+        return format!(
+            "{}\n",
+            theme::foreground(
+                "muted",
+                &format!("[Image preview unavailable: invalid {safe_mime_type} data.]")
+            )
+        );
     };
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
@@ -207,10 +234,21 @@ fn legacy_render_image_preview(image: &Value) -> String {
     limits.max_alloc = Some(MAX_IMAGE_DECODED_BYTES);
     reader.limits(limits);
     let Ok(decoded) = reader.decode() else {
-        return format!("[Image preview unavailable: could not decode {safe_mime_type}.]\n");
+        return format!(
+            "{}\n",
+            theme::foreground(
+                "muted",
+                &format!("[Image preview unavailable: could not decode {safe_mime_type}.]")
+            )
+        );
     };
     let (source_width, source_height) = decoded.dimensions();
-    format!("Image preview · {safe_mime_type} · {source_width}×{source_height}\n")
+    format!(
+        "{}{}{}\n",
+        theme::foreground("accent", "▧ "),
+        theme::foreground("text", "Image"),
+        theme::foreground("muted", &format!(" · {source_width}×{source_height}"))
+    )
 }
 
 fn legacy_render_durable_panel(panel: &DurablePanel) -> String {

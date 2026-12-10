@@ -2342,11 +2342,7 @@ fn a_read_result_image_appears_inline_when_it_arrives() {
     let hit = drawn.tool_cards.first().expect("the read card is visible");
     let card = &rows[usize::from(hit.first_row)..=usize::from(hit.last_row)];
     assert!(card[0].contains("read shot.png"), "{card:?}");
-    assert!(
-        card.iter()
-            .any(|row| row.contains("Image preview · image/png")),
-        "{card:?}"
-    );
+    assert!(card.iter().any(|row| row.contains("▧ Image ·")), "{card:?}");
     assert!(!hit.scrollable);
     let wheel = mouse_event(MouseEventKind::ScrollDown, hit.first_row + 1, 4);
     assert!(crate::tui::conversation::card_wheel(&mut app, &drawn, wheel).is_none());
