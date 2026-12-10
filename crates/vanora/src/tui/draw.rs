@@ -167,15 +167,7 @@ pub(crate) fn status_rows_for_height(height: u16) -> (usize, usize, usize) {
     (band, bottom, working)
 }
 
-/// The outer horizontal margin on either side of the composer's rounded frame, lining it up with
-/// the transcript's tool cards and interaction panels.
-pub(crate) fn composer_box_margin(app: &App, width: usize) -> usize {
-    if width >= 8 { output_padding(app) } else { 0 }
-}
-
-/// The transcript's outer padding. With no TUI margin the terminal edge is the UI boundary, so
-/// the configured output padding must not leave a strip outside it; otherwise the padding and the
-/// margin would add up and "0" would still look inset.
+/// Horizontal padding inside the transcript. A zero-margin layout uses the whole width.
 pub(crate) fn output_padding(app: &App) -> usize {
     output_padding_with(app, preferences::frame_margins())
 }
@@ -188,18 +180,10 @@ pub(crate) fn output_padding_with(app: &App, margins: preferences::FrameMargins)
     }
 }
 
-/// The outer width of the composer's rounded frame (`╭─ ... ─╮`) inside an editor column `width`
-/// columns wide.
-pub(crate) fn composer_box_width(app: &App, width: usize) -> usize {
-    width
-        .saturating_sub(composer_box_margin(app, width) * 2)
-        .max(1)
-}
-
 /// The inner columns between the composer's side rails and editor padding.
 pub(crate) fn composer_text_slot(app: &App, width: usize) -> usize {
     let editor_padding = app.editor_padding_x.min(3);
-    composer_box_width(app, width)
+    width
         .saturating_sub(widgets::text::FRAME_COLUMNS + editor_padding * 2)
         .max(1)
 }
@@ -1107,13 +1091,10 @@ fn draw_inner(
     let output_padding = output_padding(app);
     let output_width = transcript_output_width(safe_width, output_padding, app.scrollbar_mode);
     let overlay_width = output_width.min(usize::from(u16::MAX)) as u16;
-    // The editor's rows sit inside the rounded frame (`│ ... │`) aligned with the transcript's
-    // cards.
+    // The composer's rounded frame fills the main column within the viewport.
     let editor_padding = app.editor_padding_x.min(3);
-    let box_margin = composer_box_margin(app, safe_width);
-    let box_width = composer_box_width(app, safe_width);
     let text_slot = composer_text_slot(app, safe_width);
-    let editor_left = box_margin + widgets::composer::FRAME_LEFT_WIDTH + editor_padding;
+    let editor_left = widgets::composer::FRAME_LEFT_WIDTH + editor_padding;
     let prompt_input_width = prompt_input_width(app, safe_width);
     let interaction_label_width = display_width("? ");
     let interaction_input_width = text_slot.saturating_sub(interaction_label_width + 1).max(1);
@@ -1553,7 +1534,7 @@ fn draw_inner(
     let mut band_hits = None;
     if band_rows > 0 {
         let tab = tabs.get(active_tab);
-        let mut band = widgets::status_line::status_band_layout(
+        let band = widgets::status_line::status_band_layout(
             app,
             &widgets::status_line::BandContext {
                 root: tab.and_then(|tab| tab.autocomplete_root.as_deref()),
@@ -1561,18 +1542,8 @@ fn draw_inner(
                 sidebar_visible,
                 working_row: working_rows > 0,
             },
-            box_width,
+            safe_width,
         );
-        if box_margin > 0 {
-            band.line
-                .spans
-                .insert(0, text::plain(" ".repeat(box_margin)));
-            let shift = u16::try_from(box_margin).unwrap_or(u16::MAX);
-            for hit in &mut band.hits {
-                hit.start = hit.start.saturating_add(shift);
-                hit.end = hit.end.saturating_add(shift);
-            }
-        }
         let row = band_row.min(usize::from(u16::MAX)) as u16;
         band_hits = Some((row, band.hits));
         paint_line(frame, band_row, band.line);
@@ -1585,8 +1556,7 @@ fn draw_inner(
             widgets::composer::frame_body_line(
                 app,
                 line.clone(),
-                box_margin,
-                box_width,
+                safe_width,
                 editor_padding,
                 false,
             ),
@@ -1609,8 +1579,7 @@ fn draw_inner(
             widgets::composer::frame_body_line(
                 app,
                 widgets::composer::attachment_labels(app, text_slot, false),
-                box_margin,
-                box_width,
+                safe_width,
                 editor_padding,
                 false,
             ),
@@ -1694,14 +1663,8 @@ fn draw_inner(
     if body_rows.len() < input_rows {
         body_rows.resize(input_rows, widgets::text::EMPTY_LINE.clone());
     }
-    let framed_rows = widgets::composer::frame_rows(
-        app,
-        body_rows,
-        box_margin,
-        box_width,
-        body_padding,
-        composer_scroll,
-    );
+    let framed_rows =
+        widgets::composer::frame_rows(app, body_rows, safe_width, body_padding, composer_scroll);
     for (offset, line) in framed_rows.into_iter().enumerate() {
         paint_line(frame, editor_content_start.saturating_add(offset), line);
     }
@@ -1709,7 +1672,7 @@ fn draw_inner(
         paint_line(
             frame,
             bottom_border_row,
-            widgets::composer::bottom_border(app, box_margin, box_width, composer_scroll),
+            widgets::composer::bottom_border(app, safe_width, composer_scroll),
         );
     }
     for (offset, line) in widgets::composer::autocomplete_rows(app, autocomplete_rows, safe_width)

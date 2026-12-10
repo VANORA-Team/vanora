@@ -82,7 +82,7 @@ pub(crate) const FULLSCREEN_EXIT_MAX_ROWS: usize = 200;
 pub(crate) fn fullscreen_transcript_ansi(app: &App, width: u16) -> Vec<String> {
     const CHUNK_ROWS: usize = 512;
     let width = width.max(1);
-    let output_padding = app.output_pad.min(1);
+    let output_padding = crate::tui::draw::output_padding(app);
     let output_width = usize::from(width).saturating_sub(output_padding * 2).max(1);
     let tool_details_key = app.keymap.current().display_keys(keymap::TOOLS_EXPAND);
     let request = TranscriptRenderRequest {

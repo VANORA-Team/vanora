@@ -43,6 +43,8 @@ Vanora's TUI uses the SDK runtime in both screen modes, delegating custom panel
 layout through the frame callback, mounting a shared list for the theme picker,
 and rendering plugin views as SDK popups.
 
-Outer margins are controlled by **TUI margins** in `/settings` (or `tuiMargins`
-in `settings.json`): `0–16`, default `1`, applied equally to all four edges and
-automatically shrunk on small terminals.
+**TUI margins** in `/settings` (`tuiMargins` in `settings.json`) sets the outer
+inset in terminal cells. `0` places the frame at the terminal edges. `1` leaves
+one column on each side and one row above and below. The setting ranges from
+`0` to `16`, defaults to `1`, and shrinks on small terminals. **Output padding**
+controls spacing inside the transcript when margins are enabled.

@@ -181,26 +181,20 @@ fn scrollbar_thumb(first_line: usize, visible: usize, total: usize) -> Option<(u
     Some((start, rows))
 }
 
-/// Wraps one content row in the composer's rounded side rails (`│ ... │`), with `margin` outer
-/// spaces on the left and `padding` inner blank columns inside each rail.
+/// Wraps one content row in the composer's rounded side rails (`│ ... │`) with `padding` blank
+/// columns inside each rail.
 ///
 /// `thumb` paints the right rail as a scrollbar thumb (`┃`), matching scrolled tool cards.
 pub(crate) fn frame_body_line(
     app: &App,
     row: Line<'static>,
-    margin: usize,
     box_width: usize,
     padding: usize,
     thumb: bool,
 ) -> Line<'static> {
     if box_width < text::FRAME_COLUMNS {
-        let mut spans = Vec::new();
-        if margin > 0 {
-            spans.push(text::plain(" ".repeat(margin)));
-        }
         let clipped = text::clip(row, u16::try_from(box_width).unwrap_or(u16::MAX));
-        spans.extend(clipped.spans);
-        return text::line(spans);
+        return text::line(clipped.spans);
     }
     let inner = box_width - text::FRAME_COLUMNS;
     let content_room = inner.saturating_sub(padding * 2);
@@ -219,9 +213,6 @@ pub(crate) fn frame_body_line(
         (" │", border)
     };
     let mut spans = Vec::with_capacity(clipped.spans.len() + 5);
-    if margin > 0 {
-        spans.push(text::plain(" ".repeat(margin)));
-    }
     spans.push(text::span(border, "│ "));
     if padding > 0 {
         spans.push(text::plain(" ".repeat(padding)));
@@ -241,7 +232,6 @@ pub(crate) fn frame_body_line(
 pub(crate) fn frame_rows(
     app: &App,
     rows: Vec<Line<'static>>,
-    margin: usize,
     box_width: usize,
     padding: usize,
     scroll: Option<(usize, usize, usize)>,
@@ -252,7 +242,7 @@ pub(crate) fn frame_rows(
         .map(|(offset, row)| {
             let on_thumb =
                 thumb.is_some_and(|(start, len)| offset >= start && offset < start + len);
-            frame_body_line(app, row, margin, box_width, padding, on_thumb)
+            frame_body_line(app, row, box_width, padding, on_thumb)
         })
         .collect()
 }
@@ -301,15 +291,11 @@ fn bottom_border_hint(app: &App) -> Vec<Span<'static>> {
 /// range while a multi-line prompt is scrolled and the contextual key hint on its right side.
 pub(crate) fn bottom_border(
     app: &App,
-    margin: usize,
     box_width: usize,
     scroll: Option<(usize, usize, usize)>,
 ) -> Line<'static> {
     let border = frame_border_style(app);
     let mut spans = Vec::new();
-    if margin > 0 {
-        spans.push(text::plain(" ".repeat(margin)));
-    }
     if box_width < 2 {
         spans.push(text::span(border, "─".repeat(box_width)));
         return text::line(spans);

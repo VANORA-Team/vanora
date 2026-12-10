@@ -630,7 +630,7 @@ impl SettingsRow {
             Self::TuiMode => {
                 "Paint in the main screen so finished frames stay in scrollback, or fullscreen; restart to apply"
             }
-            Self::FrameMargins => "Set one size for all four outer margins",
+            Self::FrameMargins => "Set the outer margin in terminal cells on each edge",
             Self::FullscreenExitOutput => {
                 "Fullscreen exit prints the Vanora banner with the resume command, the transcript, or only the resume hint"
             }

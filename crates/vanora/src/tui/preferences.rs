@@ -312,9 +312,10 @@ impl FrameMargins {
     const MAX_CELLS: u16 = 16;
 
     fn from_json(value: &Value) -> Self {
-        value.as_u64().map_or_else(Self::default, |cells| Self {
-            size: cells.min(u64::from(Self::MAX_CELLS)) as u16,
-        })
+        let cells = numeric_setting(Some(value), usize::from(Self::default().size));
+        Self {
+            size: cells.min(usize::from(Self::MAX_CELLS)) as u16,
+        }
     }
 
     pub(crate) fn size_label(self) -> String {
@@ -1380,7 +1381,7 @@ mod tests {
     fn frame_margins_round_trip_as_one_number() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
-        fs::write(&path, r#"{"theme":"light","tuiMargins":0}"#).unwrap();
+        fs::write(&path, r#"{"theme":"light","tuiMargins":0.0}"#).unwrap();
         let mut margins = TuiPreferences::load_from(&path).frame_margins;
         assert_eq!(margins.size, 0);
         margins.adjust_size(false);

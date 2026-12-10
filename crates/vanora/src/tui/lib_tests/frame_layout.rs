@@ -2957,6 +2957,7 @@ fn frame_viewport_insets_all_four_edges_and_degrades_on_tiny_terminals() {
     )];
     let mut app = scrollable_app();
     app.state = RunState::Editing;
+    app.output_pad = 1;
 
     let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
     assert_eq!(drawn.tab_strip_row, 1);
@@ -2975,8 +2976,8 @@ fn frame_viewport_insets_all_four_edges_and_degrades_on_tiny_terminals() {
         );
     }
     assert!(
-        rows[22].trim().starts_with('╰') && rows[22].trim().ends_with('╯'),
-        "composer bottom border sits one row above the bottom edge: {:?}",
+        rows[22].starts_with(" ╰") && rows[22].ends_with("╯ "),
+        "the composer has exactly one cell of margin on each side: {:?}",
         rows[22]
     );
 
@@ -2991,6 +2992,7 @@ fn frame_viewport_insets_all_four_edges_and_degrades_on_tiny_terminals() {
         tiny_rows[0].contains("Session 1"),
         "tiny terminal paints the tab strip on row 0: {tiny_rows:?}"
     );
+    assert!(tiny_rows[7].starts_with('╰') && tiny_rows[7].ends_with('╯'));
 }
 
 #[test]
