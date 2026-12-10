@@ -30,11 +30,11 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 | `crates/vanora` | `vanora` binary: headless CLI, JSON mode, RPC mode, and the ratatui terminal UI |
 | `crates/vanora/src/cli` | CLI front end: argument parsing, headless modes, and process entry |
 | `crates/vanora/src/tui` | Terminal UI (ratatui + crossterm); `themes/` and `assets/` sit at the package root |
-| `crates/vanora-tui-sdk` | Reusable terminal runtime and widgets |
+| `crates/teahouse` | Reusable terminal runtime and widgets (pinned package: `vanora-tui-sdk`) |
 | `crates/vanora/src/server` | Server mode: HTTP/WebSocket API, session workers, durable runs |
 | `crates/vanora/src/client` | Client of the server API used by other front ends |
 | `crates/vanora/src/protocol` | Shared command and durable-run types |
-| `crates/vanora/src/browser` | Managed browser automation backend (Chromium CDP and Firefox WebDriver BiDi) |
+| `crates/vanora/src/browser_use` | Managed browser automation backend (Chromium CDP and Firefox WebDriver BiDi) |
 | `crates/vanora/src/desktop` | Scoped desktop inspection and input automation (macOS, Windows, and Linux) |
 | `crates/vanora/src/im` | Native IM bridge and adapter supervision |
 | `crates/vanora-sandbox` | OS sandbox (crate `agent-sandbox`) |
@@ -53,7 +53,7 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 - Ask before removing existing functionality or apparently intentional code
   unless the user has authorized it. Update the relevant guide in `docs/` when
   a change affects the functionality or usage the guide is meant to explain.
-- Keep `vanora-tui-sdk` usable by independent Ratatui applications. Put reusable
+- Keep Teahouse usable by independent Ratatui applications. Put reusable
   terminal I/O, rendering, and widget primitives there. Keep Vanora session
   state, slash commands, plugin host APIs and examples, and product-specific
   panels in the main repository.

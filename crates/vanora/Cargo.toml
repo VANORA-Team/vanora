@@ -73,7 +73,7 @@ unicode-width.workspace = true
 url.workspace = true
 uuid.workspace = true
 vanora-plugin-sdk = { path = "../vanora-plugin-sdk", default-features = false, features = ["native-channel"] }
-vanora-tui-sdk = { path = "../vanora-tui-sdk" }
+vanora-tui-sdk = { path = "../teahouse" }
 wasm-encoder.workspace = true
 wasmtime.workspace = true
 wat.workspace = true

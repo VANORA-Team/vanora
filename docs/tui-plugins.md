@@ -145,7 +145,7 @@ Supported declarative controls inside `controls` / `children`:
 - `row` / `column`: `{ "kind": "row" | "column", "children": [...] }`
 
 Trees are validated on every callback (`depth <= 8`, `<= 256` total nodes,
-unique interactive control IDs). Draw frames render the cached `vanora-tui-sdk`
+unique interactive control IDs). Draw frames render the cached Teahouse
 `Panel` tree without invoking Wasm exports.
 
 Setting `blockedKind` (`"permission"`, `"question"`, or `"login"`) emits an

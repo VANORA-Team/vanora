@@ -2,7 +2,7 @@
 	path = crates/vanora-sandbox
 	url = https://github.com/VANORA-Team/vanora-sandbox.git
 [submodule "crates/vanora-tui-sdk"]
-	path = crates/vanora-tui-sdk
+	path = crates/teahouse
 	url = https://github.com/VANORA-Team/vanora-tui-sdk.git
 [submodule "crates/tenon"]
 	path = crates/tenon

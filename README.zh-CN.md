@@ -137,9 +137,9 @@ _[撤销与重做](docs/json-mode.md#undo-and-redo) · [会话历史](docs/json-
 
 ### 11 · 自由扩展，适配你的工作流
 
-日常定制可以直接写 `AGENTS.md`、Prompt 模板、Skills、自定义子 Agent 或换套主题；想玩得更深，还能用 JS 或独立进程写带校验的插件、用 `vanora-tui-sdk` 给终端加交互弹窗，甚至用 Rust 自己接一套聊天软件通道。
+日常定制可以直接写 `AGENTS.md`、Prompt 模板、Skills、自定义子 Agent 或换套主题；想玩得更深，还能用 JS 或独立进程写带校验的插件、用 Teahouse 给终端加交互弹窗，甚至用 Rust 自己接一套聊天软件通道。
 
-![用 vanora-tui-sdk 做的交互式终端弹窗插件，能直接读取当前会话并筛选查看详情。](assets/screenshots/tui-plugin-demo.png)
+![用 Teahouse 做的交互式终端弹窗插件，能直接读取当前会话并筛选查看详情。](assets/screenshots/tui-plugin-demo.png)
 
 _[TUI 插件](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [示例](examples/)_
 
@@ -156,7 +156,7 @@ _[TUI 插件](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [示例](exa
 | 分层 | 代码 |
 | :--- | :--- |
 | **核心运行时与 CLI** | [`vanora`](crates/vanora)（`src/cli`：无头 CLI、JSON 模式、RPC 模式；`src/main.rs` 为入口） · [共享运行时](crates/vanora/src/runtime)，包含[会话记录与持久任务存储](crates/vanora/src/runtime/storage) · [`protocol`](crates/vanora/src/protocol) |
-| **终端界面** | [`vanora`](crates/vanora/src/tui)（`src/tui`） · `vanora-tui-sdk` *（子模块）* |
+| **终端界面** | [`vanora`](crates/vanora/src/tui)（`src/tui`） · [Teahouse](crates/teahouse) *（子模块）* |
 | **沙箱与界面控制** | `vanora-sandbox` *（子模块）* · [`browser`](crates/vanora/src/browser) · [`desktop`](crates/vanora/src/desktop) |
 | **服务端、客户端与 IM** | [`src/server`](crates/vanora/src/server) · [`client`](crates/vanora/src/client) · [`im`](crates/vanora/src/im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
 | **插件** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`wasm_host`](crates/vanora/src/wasm_host) · `tenon` *（子模块）* |

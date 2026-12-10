@@ -285,15 +285,15 @@ jobs:
       # workspace and checked out alongside crates/vanora-sandbox via recursive
       # submodules. Check the pinned revision here.
       - name: Check TUI SDK formatting
-        run: cargo fmt --manifest-path crates/vanora-tui-sdk/Cargo.toml --all -- --check
+        run: cargo fmt --manifest-path crates/teahouse/Cargo.toml --all -- --check
 
       - name: Run TUI SDK Clippy
         run: >-
-          cargo clippy --manifest-path crates/vanora-tui-sdk/Cargo.toml
+          cargo clippy --manifest-path crates/teahouse/Cargo.toml
           --all-targets -- -D warnings
 
       - name: Run TUI SDK tests
-        run: cargo test --manifest-path crates/vanora-tui-sdk/Cargo.toml
+        run: cargo test --manifest-path crates/teahouse/Cargo.toml
 
       - name: Check Tenon formatting
         run: cargo fmt --manifest-path crates/tenon/Cargo.toml --all -- --check

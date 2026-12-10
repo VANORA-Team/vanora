@@ -1,7 +1,7 @@
 [workspace]
 members = ["crates/vanora", "crates/vanora-plugin-sdk"]
 default-members = ["crates/vanora"]
-exclude = ["examples", "crates/vanora-sandbox", "crates/vanora-tui-sdk", "crates/tenon"]
+exclude = ["examples", "crates/vanora-sandbox", "crates/teahouse", "crates/tenon"]
 resolver = "3"
 
 [workspace.package]
