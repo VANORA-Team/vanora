@@ -205,6 +205,20 @@ impl GoalState {
         self.goal.as_ref()
     }
 
+    pub(crate) fn request_context(&self) -> Option<String> {
+        let goal = self.current()?;
+        match goal.status {
+            GoalStatus::Active => Some(goal_context(goal)),
+            GoalStatus::Paused => Some(format!(
+                "Goal #{} is paused. Earlier goal continuation instructions apply to their original turns. \
+                 Handle the user's current request using the session's current tool permissions. \
+                 The user can run /goal resume to restart automatic work on the goal.",
+                goal.id
+            )),
+            _ => None,
+        }
+    }
+
     /// Accept a script's update only if the goal contract is still current.
     /// Runtime accounting can advance while the script is running.
     pub(crate) fn reconcile_script_update(
@@ -879,7 +893,7 @@ impl GoalState {
     }
 }
 
-/// Render the goal context the model sees on every request while a goal is set.
+/// Render the objective and instructions for an active goal.
 pub fn goal_context(goal: &Goal) -> String {
     let mut output = format!(
         "Active goal #{} ({}):\n<goal_objective>\n{}\n</goal_objective>",

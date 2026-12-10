@@ -1362,9 +1362,9 @@ impl AgentSession {
         let tools = self.model_tool_specs()?;
         let base = agent::model_system_prompt(&base, &tools);
         let mut system_prompt = active_system_prompt(&base, &self.permission);
-        if let Some(goal) = self.goal.active() {
+        if let Some(goal_context) = self.goal.request_context() {
             system_prompt.push_str("\n\n");
-            system_prompt.push_str(&crate::runtime::goal::goal_context(goal));
+            system_prompt.push_str(&goal_context);
         }
         let reader = self
             .session_read_handle()

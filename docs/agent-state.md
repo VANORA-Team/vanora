@@ -24,6 +24,9 @@ message containing the objective, audit counters, and remaining token budget.
 Plan mode suppresses automatic continuation, and interrupting a run pauses the
 goal.
 
+A paused goal waits for `/goal resume` before continuing automatically. New
+user requests follow the session's current tool permissions during the pause.
+
 While a goal is active, each request's system prompt includes the objective,
 success criteria, verification surface, constraints, and progress. Elapsed time
 and token usage are tracked on the goal; cached input reads are excluded from

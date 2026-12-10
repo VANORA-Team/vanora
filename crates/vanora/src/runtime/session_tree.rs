@@ -1919,9 +1919,17 @@ pub(crate) mod branch_navigation_tests {
         session
             .apply_goal_action(&json!({"action": "set", "objective": "Paused work"}))
             .unwrap();
+        let control = session.begin_live_goals();
         session
-            .apply_goal_action(&json!({"action": "pause"}))
+            .continue_goal(&CancellationToken::new(), &mut |event| {
+                if matches!(event, AgentEvent::TurnEnd { .. }) {
+                    control.submit(json!({"action": "pause"}), |reply| reply.map(|_| ()));
+                }
+                Ok(())
+            })
+            .await
             .unwrap();
+        drop(control);
 
         prompt_session(&mut session).await;
 
@@ -1929,7 +1937,21 @@ pub(crate) mod branch_navigation_tests {
             session.goal_state().current().unwrap().status,
             GoalStatus::Paused
         );
-        assert_eq!(request_bodies(&transport).len(), 1);
+        let bodies = request_bodies(&transport);
+        assert_eq!(bodies.len(), 2);
+        let request: Value = serde_json::from_str(&bodies[1]).unwrap();
+        let system = request["input"][0]["content"].as_str().unwrap();
+        assert!(system.contains("Goal #1 is paused."), "{system}");
+        assert!(system.contains("/goal resume"), "{system}");
+        assert!(!system.contains("Paused work"), "{system}");
+        assert!(bodies[1].contains("Continue working toward the active goal"));
+        assert!(
+            request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == "write")
+        );
     }
 
     #[tokio::test]

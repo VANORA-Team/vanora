@@ -923,9 +923,9 @@ async fn run_prompt_body(
             let mut prompt = model_system_prompt(base_system_prompt, tools);
             if session_permissions.is_some() {
                 prompt = crate::runtime::session::active_system_prompt(&prompt, permissions);
-                if let Some(current) = goal.active() {
+                if let Some(goal_context) = goal.request_context() {
                     prompt.push_str("\n\n");
-                    prompt.push_str(&crate::runtime::goal::goal_context(current));
+                    prompt.push_str(&goal_context);
                 }
             }
             if multi_user_mode != crate::runtime::multi_user::SuperAgentTurnMode::SingleUser {
