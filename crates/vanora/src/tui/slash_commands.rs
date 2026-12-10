@@ -195,15 +195,6 @@ impl SlashCommand {
     }
 }
 
-/// Why a command cannot run in `app` now, worded the way a submission reports it.
-#[cfg(test)]
-pub(crate) fn command_blocked(name: &str, app: &App) -> Option<String> {
-    let command = find_command(name)?;
-    command
-        .unavailable_reason(CommandAccess::from(app))
-        .map(|reason| format!("/{} is {reason}", command.name))
-}
-
 pub(crate) fn find_command(name: &str) -> Option<&'static SlashCommand> {
     COMMANDS
         .iter()

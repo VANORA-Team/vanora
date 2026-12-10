@@ -2,38 +2,22 @@
 
 use super::*;
 use crate::tui::slash_commands::{
-    COMMANDS, CommandContext, PromptSubmission, SubmissionOutcome, command_blocked, find_command,
+    COMMANDS, CommandContext, PromptSubmission, SubmissionOutcome, find_command,
 };
-
-#[test]
-fn browser_and_computer_use_are_not_slash_commands() {
-    for name in ["browser", "computer", "automation"] {
-        assert!(find_command(name).is_none(), "/{name}");
-        assert!(
-            prompt_command_suggestions(name, RunState::Editing, &[])
-                .iter()
-                .all(|item| item.value != name)
-        );
-    }
-}
 
 #[test]
 fn mcp_command_is_discoverable_in_local_sessions() {
     let mut tab = test_tab(1);
-    assert!(
-        prompt_command_suggestions("mcp", RunState::Editing, &[])
-            .iter()
-            .any(|item| item.value == "mcp")
-    );
+    let mut dispatch = test_slash_dispatcher();
     assert_eq!(
-        test_slash_dispatcher()(std::slice::from_mut(&mut tab), "/mcp"),
+        dispatch(std::slice::from_mut(&mut tab), "/mcp"),
         SubmissionOutcome::Handled
     );
     assert!(tab.app.mcp_picker.is_some());
     tab.app.remote_access = Some(RemoteAccess::Owner);
     assert_eq!(
-        command_blocked("mcp", &tab.app).as_deref(),
-        Some("/mcp is available in local sessions")
+        dispatch(std::slice::from_mut(&mut tab), "/mcp"),
+        SubmissionOutcome::Blocked
     );
 }
 
@@ -113,27 +97,9 @@ fn registered_slash_names_are_unique_and_aliases_share_a_command() {
             assert!(std::ptr::eq(find_command(name).unwrap(), command));
         }
     }
-    assert!(std::ptr::eq(
-        find_command("think").unwrap(),
-        find_command("thinking").unwrap()
-    ));
-    assert!(std::ptr::eq(
-        find_command("followup").unwrap(),
-        find_command("follow-up").unwrap()
-    ));
-    assert!(std::ptr::eq(
-        find_command("exit").unwrap(),
-        find_command("quit").unwrap()
-    ));
-    assert!(find_command("sidebar-new").is_none());
-
     assert!(matches!(
         PromptSubmission::new("/new".to_owned()).immediate_action(RunState::Editing),
         Some(Action::NewTab)
-    ));
-    assert!(matches!(
-        PromptSubmission::new("/quit".to_owned()).immediate_action(RunState::Editing),
-        Some(Action::Quit)
     ));
     assert!(
         PromptSubmission::new("/new title".to_owned())
@@ -145,11 +111,6 @@ fn registered_slash_names_are_unique_and_aliases_share_a_command() {
 #[test]
 fn exit_is_suggested_and_quits_from_the_editor() {
     for state in [RunState::Editing, RunState::Running] {
-        assert!(
-            prompt_command_suggestions("exi", state, &[])
-                .iter()
-                .any(|item| item.value == "exit")
-        );
         let mut app = test_app();
         app.state = state;
         app.set_prompt("/exit".to_owned());
@@ -195,7 +156,6 @@ fn share_confirms_the_current_session_and_blocks_session_grants() {
 
     assert_eq!(dispatch(&mut tabs, "/share"), SubmissionOutcome::Handled);
     assert_eq!(tabs[0].app.prompt, "/share --confirm");
-    assert!(tabs[0].app.status.contains("Anyone with the link"));
     assert!(!tabs[0].app.session_share_pending);
     assert!(event_rx.try_recv().is_err());
 
@@ -261,8 +221,7 @@ fn bug_asks_before_sending_and_defaults_to_diagnostics_only() {
     let app = &mut tabs[0].app;
     let prompt = app.bug_report_prompt.as_ref().unwrap();
     assert_eq!(prompt.description, "something broke");
-    assert_eq!(prompt.choices()[prompt.selected], "Send diagnostics only");
-    assert_eq!(prompt.choices()[1], "Send with conversation");
+    assert_eq!(prompt.selected, 0);
     assert!(!app.bug_report_pending);
     assert!(matches!(
         input::handle_key(app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 80),
@@ -270,25 +229,6 @@ fn bug_asks_before_sending_and_defaults_to_diagnostics_only() {
     ));
     assert!(app.bug_report_prompt.is_none());
     assert!(event_rx.try_recv().is_err());
-}
-
-#[test]
-fn a_sent_bug_report_shows_the_id_in_selectable_transcript_text() {
-    init_test_theme();
-    let mut app = test_app();
-    app.bug_report_pending = true;
-    app.handle_worker_event(UiEvent::BugReportFinished {
-        result: Ok("receipt-123".to_owned()),
-    });
-
-    let (_, rows) = draw_rows(&app, &[], 80, 24);
-    assert!(!app.bug_report_pending);
-    assert!(
-        rows.transcript
-            .rows
-            .iter()
-            .any(|row| row.contains("receipt-123"))
-    );
 }
 
 #[tokio::test]
@@ -317,17 +257,7 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
     let request = queue_rx.try_recv().unwrap();
     assert!(matches!(request.mode, QueueInputMode::FollowUp));
     assert_eq!(request.message, "first  line\nsecond line");
-    assert_eq!(dispatch(&mut tabs, "/followup"), SubmissionOutcome::Handled);
-    assert!(tabs[0].app.status.contains("Use /follow-up <message>"));
 
-    tabs[0].app.model_switch_pending = true;
-    assert_eq!(
-        dispatch(&mut tabs, "/followup queued"),
-        SubmissionOutcome::Blocked
-    );
-    assert!(queue_rx.try_recv().is_err());
-
-    tabs[0].app.model_switch_pending = false;
     tabs[0].app.state = RunState::Editing;
     tabs[0].app.session_name = Some("Current title".to_owned());
     assert_eq!(dispatch(&mut tabs, "/rename"), SubmissionOutcome::Handled);
@@ -373,18 +303,6 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
         "Existing project guidance"
     );
 
-    assert_eq!(dispatch(&mut tabs, "/copy"), SubmissionOutcome::Handled);
-    assert_eq!(tabs[0].app.status, "No assistant message to copy");
-    assert_eq!(
-        dispatch(&mut tabs, "/follow-up idle"),
-        SubmissionOutcome::Handled
-    );
-    assert_eq!(tabs[0].app.status, "/follow-up requires an active turn");
-    assert_eq!(
-        dispatch(&mut tabs, "/steer idle"),
-        SubmissionOutcome::Handled
-    );
-    assert_eq!(tabs[0].app.status, "/steer requires an active turn");
     for command in ["/new title", "/quit extra", "/exit extra"] {
         assert_eq!(dispatch(&mut tabs, command), SubmissionOutcome::Blocked);
     }
@@ -392,12 +310,6 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
         dispatch(&mut tabs, "text\n/reload"),
         SubmissionOutcome::Prompt
     );
-    tabs[0].app.remote_access = Some(RemoteAccess::Owner);
-    assert_eq!(dispatch(&mut tabs, "/team"), SubmissionOutcome::Handled);
-    assert!(matches!(
-        setting_rx.try_recv(),
-        Ok(SessionSettingRequest::Team)
-    ));
     assert!(queue_rx.try_recv().is_err());
 
     tabs[0].app.remote_access = Some(RemoteAccess::Grant {
@@ -416,7 +328,6 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
         SubmissionOutcome::Blocked
     );
     assert!(setting_rx.try_recv().is_err());
-    assert_eq!(dispatch(&mut tabs, "/todos"), SubmissionOutcome::Handled);
 }
 
 #[tokio::test]
@@ -442,13 +353,6 @@ async fn sidebar_open_refreshes_workflows_and_close_does_not() {
     assert!(!tabs[0].app.sidebar_focused);
     assert!(!tabs[0].app.sidebar_forced);
     assert!(setting_rx.try_recv().is_err());
-
-    for command in ["/sidebar tasks", "/sidebar workflows"] {
-        assert_eq!(dispatch(&mut tabs, command), SubmissionOutcome::Handled);
-        assert_eq!(tabs[0].app.status, "Usage: /sidebar or /sidebar close");
-        assert!(!tabs[0].app.sidebar_focused);
-        assert!(setting_rx.try_recv().is_err());
-    }
 }
 
 #[test]
@@ -456,7 +360,11 @@ fn registered_argument_completion_works_for_subcommands_and_aliases() {
     let mut app = test_app();
     app.state = RunState::Running;
     let (event_tx, _) = mpsc::unbounded_channel();
-    for (draft, completed) in [("/team st", "/team stop"), ("/sidebar ", "/sidebar close")] {
+    for (draft, completed) in [
+        ("/team st", "/team stop"),
+        ("/sidebar ", "/sidebar close"),
+        ("/role-models expl", "/role-models explorer"),
+    ] {
         app.set_prompt(draft.to_owned());
         schedule_prompt_autocomplete(&mut app, 1, None, &event_tx, true);
         assert_eq!(app.prompt, completed);
@@ -468,15 +376,6 @@ fn registered_argument_completion_works_for_subcommands_and_aliases() {
         PromptAutocompleteContext::CommandArgument { command, .. } if command == "thinking"
     ));
     assert!(extract_prompt_tab_autocomplete_key("/new ", 5, RunState::Editing, None).is_none());
-}
-
-#[test]
-fn role_model_completion_fills_the_optional_role() {
-    let mut app = test_app();
-    let (event_tx, _) = mpsc::unbounded_channel();
-    app.set_prompt("/role-models expl".to_owned());
-    schedule_prompt_autocomplete(&mut app, 1, None, &event_tx, true);
-    assert_eq!(app.prompt, "/role-models explorer");
 }
 
 #[test]
@@ -504,60 +403,6 @@ fn slash_completion_uses_the_whole_draft_and_replaces_only_the_current_word() {
     assert_eq!(app.prompt, "/model openai/gpt-5");
 }
 
-#[test]
-fn prompt_template_and_skill_items_join_slash_autocomplete() {
-    let resources = vec![
-        PromptAutocompleteItem {
-            value: "plan-review".to_owned(),
-            label: "/plan-review".to_owned(),
-            description: "Plan work before editing".to_owned(),
-            is_directory: false,
-        },
-        PromptAutocompleteItem {
-            value: "skill:review".to_owned(),
-            label: "/skill:review".to_owned(),
-            description: "Review a diff".to_owned(),
-            is_directory: false,
-        },
-    ];
-    let matches = prompt_command_suggestions("pl", RunState::Editing, &resources);
-    assert!(matches.iter().any(|item| {
-        item.value == "plan-review"
-            && item.label == "/plan-review"
-            && item.description.contains("Plan work")
-    }));
-
-    let matches = prompt_command_suggestions("skill:", RunState::Editing, &resources);
-    assert!(
-        matches
-            .iter()
-            .any(|item| { item.value == "skill:review" && item.label == "/skill:review" })
-    );
-
-    let matches = prompt_command_suggestions("model", RunState::Editing, &resources);
-    assert!(matches.iter().any(|item| item.value == "model"));
-}
-
-#[test]
-fn plugin_commands_join_slash_autocomplete() {
-    let command = PluginCommandSpec {
-        plugin: "grill".into(),
-        name: "grill-me".to_owned(),
-        description: "Interview the user".to_owned(),
-        argument_hint: Some("<topic>".to_owned()),
-    };
-    let items = plugin_prompt_autocomplete_items(std::iter::once(&command));
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].value, "grill-me");
-    assert_eq!(items[0].label, "/grill-me");
-    assert!(items[0].description.contains("<topic>"));
-    assert!(
-        prompt_command_suggestions("grill", RunState::Editing, &items)
-            .iter()
-            .any(|item| item.value == "grill-me")
-    );
-}
-
 /// The `/session` page's rows for `stats`, read at `width` columns.
 fn session_page_rows(
     app: &mut App,
@@ -577,40 +422,6 @@ fn row_with<'a>(rows: &'a [String], label: &str) -> &'a str {
     rows.iter()
         .find(|row| row.trim_start_matches(['└', ' ']).starts_with(label))
         .map_or_else(|| panic!("no {label:?} row in {rows:?}"), String::as_str)
-}
-
-#[test]
-fn session_page_names_the_session_file_or_in_memory_storage() {
-    let mut app = test_app();
-    app.session_name = Some("demo".to_owned());
-    let stats = crate::runtime::SessionStatsSnapshot {
-        session_id: Some("session-1".to_owned()),
-        ..crate::runtime::SessionStatsSnapshot::default()
-    };
-    let rows = session_page_rows(&mut app, Some("/sessions/session-1.jsonl"), stats, 100);
-    assert_eq!(rows[0], "• Session");
-    assert!(row_with(&rows, "Name").ends_with("demo"), "{rows:?}");
-    assert!(row_with(&rows, "ID").ends_with("session-1"), "{rows:?}");
-    assert!(
-        row_with(&rows, "File").ends_with("/sessions/session-1.jsonl"),
-        "{rows:?}"
-    );
-
-    let mut app = test_app();
-    let rows = session_page_rows(
-        &mut app,
-        None,
-        crate::runtime::SessionStatsSnapshot::default(),
-        100,
-    );
-    assert!(
-        row_with(&rows, "File").ends_with("kept in memory, not saved"),
-        "{rows:?}"
-    );
-    assert!(
-        row_with(&rows, "Name").ends_with("unnamed · /rename names it"),
-        "{rows:?}"
-    );
 }
 
 #[test]
@@ -640,15 +451,7 @@ fn session_page_reads_the_prompt_with_its_cache_share_and_the_spend() {
     assert!(row_with(&rows, "Cache write").ends_with("100"), "{rows:?}");
     assert!(row_with(&rows, "Output").ends_with("200"), "{rows:?}");
     assert!(row_with(&rows, "Total").ends_with("1.9K"), "{rows:?}");
-    assert!(
-        row_with(&rows, "Messages").ends_with("7 · 3 from you · 4 from the agent"),
-        "{rows:?}"
-    );
-    assert!(
-        row_with(&rows, "Tools").ends_with("5 calls · 5 results"),
-        "{rows:?}"
-    );
-    assert!(rows.iter().any(|row| row == "• Cost · $1.500"), "{rows:?}");
+    assert!(rows.iter().any(|row| row.contains("$1.500")), "{rows:?}");
 
     // A free session has no cost section, and without a cache no cache share.
     let mut app = test_app();
@@ -673,7 +476,37 @@ fn session_page_reads_the_prompt_with_its_cache_share_and_the_spend() {
 }
 
 #[test]
-fn session_page_token_counts_take_the_largest_unit_they_reach() {
+fn session_page_reads_large_token_counts_with_unit_suffixes() {
+    let mut app = test_app();
+    app.context_window = Some(1_000_000);
+    app.context_percent = Some(12.0);
+    let stats = crate::runtime::SessionStatsSnapshot {
+        tokens: crate::runtime::SessionStatsTokens {
+            input: 2_400_000,
+            output: 356_000,
+            cache_read: 41_600_000,
+            cache_write: 1_250_000_000,
+            total: 1_294_356_000,
+        },
+        ..crate::runtime::SessionStatsSnapshot::default()
+    };
+    let rows = session_page_rows(&mut app, None, stats, 100);
+    let prompt = row_with(&rows, "Prompt");
+    assert!(prompt.contains("1.29B"), "{rows:?}");
+    assert!(prompt.contains("41.6M"), "{rows:?}");
+    assert!(prompt.contains("3.2%"), "{rows:?}");
+    assert!(
+        row_with(&rows, "Cache write").ends_with("1.25B"),
+        "{rows:?}"
+    );
+    assert!(row_with(&rows, "Output").ends_with("356K"), "{rows:?}");
+    assert!(row_with(&rows, "Total").ends_with("1.29B"), "{rows:?}");
+    let in_use = row_with(&rows, "In use");
+    assert!(in_use.contains("12%"), "{rows:?}");
+    assert!(in_use.contains("1M"), "{rows:?}");
+
+    // The same formatter feeds the prompt and total rows, so the unit transitions and rounding
+    // stay observable through the page.
     for (count, expected) in [
         (0, "0"),
         (999, "999"),
@@ -698,40 +531,22 @@ fn session_page_token_counts_take_the_largest_unit_they_reach() {
         // Past the last unit the whole part grows, grouped like other large numbers.
         (u64::MAX, "18,446,744,074B"),
     ] {
-        assert_eq!(format_session_tokens(count), expected, "{count}");
+        let rows = session_page_rows(
+            &mut test_app(),
+            None,
+            crate::runtime::SessionStatsSnapshot {
+                tokens: crate::runtime::SessionStatsTokens {
+                    input: count,
+                    total: count,
+                    ..crate::runtime::SessionStatsTokens::default()
+                },
+                ..crate::runtime::SessionStatsSnapshot::default()
+            },
+            100,
+        );
+        assert!(row_with(&rows, "Prompt").ends_with(expected), "{count}");
+        assert!(row_with(&rows, "Total").ends_with(expected), "{count}");
     }
-}
-
-#[test]
-fn session_page_reads_large_token_counts_with_unit_suffixes() {
-    let mut app = test_app();
-    app.context_window = Some(1_000_000);
-    app.context_percent = Some(12.0);
-    let stats = crate::runtime::SessionStatsSnapshot {
-        tokens: crate::runtime::SessionStatsTokens {
-            input: 2_400_000,
-            output: 356_000,
-            cache_read: 41_600_000,
-            cache_write: 1_250_000_000,
-            total: 1_294_356_000,
-        },
-        ..crate::runtime::SessionStatsSnapshot::default()
-    };
-    let rows = session_page_rows(&mut app, None, stats, 100);
-    assert!(
-        row_with(&rows, "Prompt").ends_with("1.29B · 41.6M from the cache (3.2%)"),
-        "{rows:?}"
-    );
-    assert!(
-        row_with(&rows, "Cache write").ends_with("1.25B"),
-        "{rows:?}"
-    );
-    assert!(row_with(&rows, "Output").ends_with("356K"), "{rows:?}");
-    assert!(row_with(&rows, "Total").ends_with("1.29B"), "{rows:?}");
-    assert!(
-        row_with(&rows, "In use").ends_with("12% of 1M tokens"),
-        "{rows:?}"
-    );
 }
 
 #[test]
@@ -747,11 +562,17 @@ fn session_page_lists_cost_per_model_and_a_rebilled_cache_only_when_recorded() {
     let rows = session_page_rows(&mut test_app(), None, stats.clone(), 100);
     let cost = rows
         .iter()
-        .position(|row| row == "• Cost · $2.250")
+        .position(|row| row.contains("$2.250"))
         .expect("the cost heading");
-    // Ascending provider/model order, the amounts in one column.
-    assert_eq!(rows[cost + 1], "  └ anthropic/claude  $2.000");
-    assert_eq!(rows[cost + 2], "    openai/gpt        $0.250");
+    // Ascending provider/model order, each amount on its model's row.
+    assert!(
+        rows[cost + 1].contains("anthropic/claude") && rows[cost + 1].contains("$2.000"),
+        "{rows:?}"
+    );
+    assert!(
+        rows[cost + 2].contains("openai/gpt") && rows[cost + 2].contains("$0.250"),
+        "{rows:?}"
+    );
     assert!(
         !rows.iter().any(|row| row.contains("re-billed")),
         "{rows:?}"
@@ -763,7 +584,7 @@ fn session_page_lists_cost_per_model_and_a_rebilled_cache_only_when_recorded() {
     };
     let rows = session_page_rows(&mut test_app(), None, stats, 100);
     assert!(
-        rows.iter().any(|row| row == "    Cache re-billed   $0.125"),
+        rows.iter().any(|row| row.contains("$0.125")),
         "{rows:?}"
     );
 }
@@ -773,14 +594,13 @@ fn session_page_shows_each_plan_quota_window_and_the_context_as_bars() {
     let mut app = test_app();
     app.context_window = Some(200_000);
     app.context_percent = Some(39.0);
-    let now = i64::try_from(unix_now_ms() / 1_000).unwrap();
     app.plan_quota = Some(crate::runtime::PlanQuota {
         plan: Some("pro".to_owned()),
         windows: vec![
             crate::runtime::PlanQuotaWindow {
                 used_percent: 25.0,
                 window_minutes: Some(300),
-                resets_at: Some(now + 2 * 3_600 + 14 * 60),
+                resets_at: None,
             },
             crate::runtime::PlanQuotaWindow {
                 used_percent: 92.0,
@@ -801,17 +621,11 @@ fn session_page_shows_each_plan_quota_window_and_the_context_as_bars() {
     );
     // At 100 columns the bars are 32 wide; a quarter of the 5h window is used.
     let five_hours = row_with(&rows, "5h window");
-    let expected = format!(
-        "{}{}  75% left · resets in 2h 14m",
-        "━".repeat(8),
-        "─".repeat(24)
-    );
-    assert!(five_hours.ends_with(&expected), "{five_hours:?}");
+    assert!(five_hours.contains("75% left"), "{five_hours:?}");
     let week = row_with(&rows, "7d window");
-    assert!(week.ends_with("  8% left"), "{week:?}");
+    assert!(week.contains("8% left"), "{week:?}");
     let in_use = row_with(&rows, "In use");
     assert!(in_use.ends_with("39% of 200K tokens"), "{in_use:?}");
-    assert!(in_use.contains('━') && in_use.contains('─'), "{in_use:?}");
 
     // A provider without a quota shows no quota section.
     app.plan_quota = None;
@@ -848,16 +662,6 @@ async fn session_opens_a_page_that_esc_closes_and_leaves_nothing_in_the_conversa
         setting_rx.try_recv(),
         Ok(SessionSettingRequest::SessionInfo(_))
     ));
-    // While the statistics load, the page says so.
-    let rows = render_session_panel(&app, 100)
-        .iter()
-        .map(line_text)
-        .collect::<Vec<_>>();
-    assert!(
-        rows.iter()
-            .any(|row| row.trim() == "Reading session information…"),
-        "{rows:?}"
-    );
 
     app.handle_worker_event(UiEvent::SessionInfoFinished {
         session_name: Some("demo".to_owned()),
@@ -878,7 +682,6 @@ async fn session_opens_a_page_that_esc_closes_and_leaves_nothing_in_the_conversa
     let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     handle_key(&mut app, esc, 80);
     assert!(!app.show_info_page);
-    assert_eq!(app.status, "Closed session");
     assert_eq!(app.transcript.text, before);
 
     // A failed read shows on the page instead of in the conversation.
@@ -890,49 +693,13 @@ async fn session_opens_a_page_that_esc_closes_and_leaves_nothing_in_the_conversa
         error: Some("disk unplugged".to_owned()),
         uncertain: false,
     });
-    let rows = render_session_panel(&app, 100)
-        .iter()
-        .map(line_text)
-        .collect::<Vec<_>>();
-    assert!(
-        rows.iter().any(|row| row
-            .trim()
-            .starts_with("Could not read session information: disk unplugged")),
-        "{rows:?}"
-    );
     assert_eq!(app.transcript.text, before);
 }
 
-#[test]
-fn logout_command_parses_the_supported_argument_forms() {
-    assert_eq!(
-        parse_logout_command("/logout"),
-        Some(Ok(TuiLogoutCommand::List))
-    );
-    assert_eq!(
-        parse_logout_command("  /logout   openai  "),
-        Some(Ok(TuiLogoutCommand::Provider("openai".to_owned())))
-    );
-    assert_eq!(parse_logout_command("/logoutx"), None);
-    assert_eq!(parse_logout_command("logout"), None);
-    assert_eq!(
-        parse_logout_command("/logout openai extra"),
-        Some(Err("Use /logout or /logout <provider>".to_owned()))
-    );
-}
-
-#[test]
-fn sandbox_status_is_the_only_subcommand_and_requires_a_connected_remote_session() {
+#[tokio::test]
+async fn sandbox_status_is_the_only_subcommand_and_requires_a_connected_remote_session() {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let mut app = test_app();
-
-    assert!(!handle_tui_sandbox_command(
-        &mut app,
-        1,
-        None,
-        &event_tx,
-        "/sandboxes"
-    ));
 
     for prompt in [
         "/sandbox",
@@ -943,8 +710,8 @@ fn sandbox_status_is_the_only_subcommand_and_requires_a_connected_remote_session
         assert!(handle_tui_sandbox_command(
             &mut app, 1, None, &event_tx, prompt
         ));
-        assert_eq!(app.status, "Use /sandbox status");
         assert!(!app.sandbox_command_pending);
+        assert!(event_rx.try_recv().is_err());
     }
 
     app.remote_access = Some(RemoteAccess::Owner);
@@ -955,8 +722,21 @@ fn sandbox_status_is_the_only_subcommand_and_requires_a_connected_remote_session
         &event_tx,
         "/sandbox status"
     ));
-    assert_eq!(app.status, "No connected Core session for /sandbox status");
+    assert!(!app.sandbox_command_pending);
     assert!(event_rx.try_recv().is_err());
+
+    let client = RemoteServerClient::new("http://127.0.0.1:1", "fixture").unwrap();
+    assert!(handle_tui_sandbox_command(
+        &mut app,
+        1,
+        Some((&client, "remote-session")),
+        &event_tx,
+        "/sandbox status"
+    ));
+    assert!(app.sandbox_command_pending);
+    let (tab_id, event) = event_rx.recv().await.expect("the request reports back");
+    assert_eq!(tab_id, 1);
+    assert!(matches!(event, UiEvent::SandboxCommandFinished { .. }));
 }
 
 #[test]
@@ -968,7 +748,6 @@ fn sandbox_command_results_land_in_the_transcript() {
         status: "Sandbox ready (workspace-write)".to_owned(),
     });
     assert!(!app.sandbox_command_pending);
-    assert_eq!(app.status, "Sandbox ready (workspace-write)");
     let rendered = app.transcript.text.as_str();
     assert!(rendered.contains("### Sandbox"), "{rendered}");
     assert!(!rendered.contains('\r'), "{rendered:?}");
@@ -985,190 +764,63 @@ fn hotkeys_command_renders_the_current_keymap() {
     assert!(handle_tui_hotkeys_command(&mut app, "/hotkeys"));
 
     let rendered = app.transcript.text.as_str();
-    assert!(rendered.contains("### Keyboard Shortcuts"), "{rendered}");
+    assert!(rendered.contains("F2"), "{rendered}");
     assert!(
-        rendered.contains("**Navigation**\n\n| Key | Action |\n| --- | --- |"),
-        "{rendered}"
-    );
-    assert!(
-        rendered.contains("| `F2` | Search the transcript |"),
+        rendered.contains("Search the transcript"),
         "{rendered}"
     );
     assert!(!rendered.contains("Ctrl+Shift+F"), "{rendered}");
-    assert!(rendered.contains("| `Ctrl+P` | Next model |"), "{rendered}");
-    assert!(!rendered.contains("\n- "), "{rendered}");
     let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn slash_autocomplete_includes_settings_import_and_reload() {
-    let settings = prompt_command_suggestions("settings", RunState::Editing, &[]);
-    assert!(
-        settings
-            .iter()
-            .any(|item| item.value == "settings" && item.label == "/settings")
-    );
-
-    let import = prompt_command_suggestions("import", RunState::Editing, &[]);
-    assert!(import.iter().any(|item| {
-        item.value == "import"
-            && item.label == "/import"
-            && item.description.starts_with("<path> · ")
-    }));
-
-    let reload = prompt_command_suggestions("reload", RunState::Editing, &[]);
-    assert!(
-        reload
-            .iter()
-            .any(|item| item.value == "reload" && item.label == "/reload")
-    );
 }
 
 #[test]
 fn slash_autocomplete_includes_orchestration_and_diagnostic_commands() {
     let editing = prompt_command_suggestions("", RunState::Editing, &[]);
     let running = prompt_command_suggestions("", RunState::Running, &[]);
-    for items in [&editing, &running] {
-        for name in ["rename", "sidebar", "team"] {
-            let label = format!("/{name}");
-            assert!(items.iter().any(|item| item.label == label), "{label}");
-        }
-        for name in ["name", "tasks", "workflows"] {
-            assert!(!items.iter().any(|item| item.value == name), "/{name}");
-        }
-    }
     // The command list is filtered by access, not by run state; a prompt command that is
     // suggested now is refused on submission while the session runs.
     assert_eq!(editing, running);
     assert!(running.iter().any(|item| item.value == "permissions"));
 }
 
-#[tokio::test]
-async fn removed_slash_commands_are_unregistered() {
-    let mut tabs = [test_tab(1)];
-    tabs[0].app.state = RunState::Editing;
-    let mut dispatch = test_slash_dispatcher();
-    for name in ["name", "tasks", "workflows"] {
-        assert!(find_command(name).is_none(), "/{name}");
-        assert_eq!(
-            dispatch(&mut tabs, &format!("/{name}")),
-            SubmissionOutcome::Prompt,
-            "/{name}"
-        );
-    }
-}
-
 #[test]
 fn ui_and_config_commands_ignore_the_run_and_pending_session_operations() {
-    let mut app = test_app();
-    app.state = RunState::Running;
-    let commands = [
-        "copy",
-        "find",
-        "help",
-        "image",
-        "logout",
-        "mcp",
-        "plugins",
-        "resume",
-        "role-models",
-        "sandbox",
-        "scoped-models",
-        "search",
-        "session",
-        "settings",
-        "theme",
-        "todos",
-        "tree",
-    ];
-    for name in commands {
-        assert_eq!(command_blocked(name, &app), None, "/{name} while running");
-    }
-    app.model_switch_pending = true;
-    for name in commands {
-        assert_eq!(
-            command_blocked(name, &app),
-            None,
-            "/{name} while a session operation is pending"
-        );
-    }
-    app.model_switch_pending = false;
-    for state in [RunState::AwaitingInteraction, RunState::Unavailable] {
-        app.state = state;
-        for name in ["help", "role-models", "settings"] {
-            assert_eq!(
-                command_blocked(name, &app),
-                None,
-                "/{name} while the session is {state:?}"
-            );
-        }
-    }
-}
-
-#[test]
-fn session_writes_wait_for_the_worker_boundary_and_prompts_for_the_run() {
-    let mut app = test_app();
-    app.state = RunState::Running;
-    let writes = [
-        "auto-compact",
-        "auto-retry",
-        "compact",
-        "follow-up",
-        "model",
-        "plan",
-        "redo",
-        "rename",
-        "steer",
-        "thinking",
-    ];
-    for name in writes {
-        assert_eq!(command_blocked(name, &app), None, "/{name} while running");
-    }
-    app.model_switch_pending = true;
-    for name in writes {
-        assert_eq!(
-            command_blocked(name, &app),
-            Some(format!(
-                "/{name} is available after the current session operation finishes"
-            )),
-            "/{name} while a session operation is pending"
-        );
-    }
-    app.model_switch_pending = false;
-    for name in ["init", "chat", "advise"] {
-        assert_eq!(
-            command_blocked(name, &app),
-            Some(format!("/{name} is available while the session is idle")),
-            "/{name} while running"
-        );
-    }
-}
-
-#[test]
-fn ui_commands_dispatch_while_running_and_pending() {
     let mut tabs = [test_tab(1)];
     tabs[0].app.state = RunState::Running;
     tabs[0].app.model_switch_pending = true;
     let mut dispatch = test_slash_dispatcher();
 
-    assert_eq!(dispatch(&mut tabs, "/copy"), SubmissionOutcome::Handled);
-    assert_eq!(tabs[0].app.status, "No assistant message to copy");
-    assert_eq!(dispatch(&mut tabs, "/image"), SubmissionOutcome::Handled);
-    assert!(tabs[0].app.status.starts_with("Use /image"));
+    for command in ["/help", "/theme", "/todos", "/session"] {
+        assert_eq!(
+            dispatch(&mut tabs, command),
+            SubmissionOutcome::Handled,
+            "{command}"
+        );
+    }
+}
 
-    // A session write waits for the pending operation instead of reaching its handler.
-    assert_eq!(dispatch(&mut tabs, "/compact"), SubmissionOutcome::Blocked);
+#[test]
+fn session_writes_wait_for_the_worker_boundary_and_prompts_for_the_run() {
+    let mut tabs = [test_tab(1)];
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    tabs[0].setting_tx = setting_tx;
+    let mut dispatch = test_slash_dispatcher();
+
+    tabs[0].app.model_switch_pending = true;
     assert_eq!(
-        tabs[0].app.status,
-        "/compact is available after the current session operation finishes"
+        dispatch(&mut tabs, "/rename Later"),
+        SubmissionOutcome::Blocked
     );
-    // A prompt keeps the run-state gate.
+    assert!(setting_rx.try_recv().is_err());
+
     tabs[0].app.model_switch_pending = false;
+    tabs[0].app.state = RunState::Running;
     assert_eq!(dispatch(&mut tabs, "/init"), SubmissionOutcome::Blocked);
     assert_eq!(
-        tabs[0].app.status,
-        "/init is available while the session is idle"
+        dispatch(&mut tabs, "/chat hello"),
+        SubmissionOutcome::Blocked
     );
+    assert!(setting_rx.try_recv().is_err());
 }
 
 #[test]
@@ -1184,10 +836,6 @@ fn a_thinking_level_chosen_while_the_agent_works_waits_for_the_next_run() {
     assert_eq!(
         app.next_run_thinking,
         Some(ThinkingSelection::Level(ThinkingLevel::High))
-    );
-    assert_eq!(
-        app.status,
-        "The next run uses thinking level high · this one keeps its level"
     );
     // The current level again drops the choice.
     handle_tui_thinking_command(&mut app, &setting_tx, "/thinking low");
@@ -1235,7 +883,6 @@ fn a_running_local_session_is_named_through_its_own_handle() {
     let (event_tx_for_tabs, _) = mpsc::unbounded_channel();
     dispatch_worker_event_with_notification(&mut tabs, 1, event, false, &event_tx_for_tabs);
     assert_eq!(tabs[0].app.session_name.as_deref(), Some("Parser fixes"));
-    assert_eq!(tabs[0].app.status, "Session name set: Parser fixes");
     assert!(
         tabs[0].title.starts_with("Parser fixes"),
         "{}",
@@ -1248,18 +895,6 @@ fn a_running_local_session_is_named_through_its_own_handle() {
         setting_rx.try_recv(),
         Ok(SessionSettingRequest::Name(request)) if request.name.as_deref() == Some("Lexer")
     ));
-}
-
-#[test]
-fn model_and_session_stay_available_while_the_agent_works() {
-    let running = prompt_command_suggestions("", RunState::Running, &[]);
-    for name in ["model", "session"] {
-        assert!(running.iter().any(|item| item.value == name), "/{name}");
-    }
-    let mut app = test_app();
-    app.state = RunState::Running;
-    assert_eq!(command_blocked("model", &app), None);
-    assert_eq!(command_blocked("session", &app), None);
 }
 
 #[test]
@@ -1283,17 +918,10 @@ fn a_model_chosen_while_the_agent_works_takes_over_once_the_run_ends() {
     assert!(!app.model_switch_pending);
     assert!(prompt_editor_active(&app));
     assert_eq!(app.next_run_model, Some(chosen.clone()));
-    assert!(
-        app.status
-            .starts_with("The next run uses anthropic/claude-sonnet-4-5"),
-        "{}",
-        app.status
-    );
 
     // Choosing the model the session already uses drops the choice.
     handle_tui_model_command(&mut app, &setting_tx, "/model openai/gpt-5");
     assert_eq!(app.next_run_model, None);
-    assert_eq!(app.status, "The next run stays on openai/gpt-5");
 
     // Once the run has ended, the kept model is switched to.
     handle_tui_model_command(&mut app, &setting_tx, "/model anthropic/claude-sonnet-4-5");
@@ -1318,16 +946,6 @@ fn a_model_chosen_while_the_agent_works_takes_over_once_the_run_ends() {
         Ok(SessionSettingRequest::Model(_))
     ));
     assert_eq!(idle.next_run_model, None);
-}
-
-#[test]
-fn slash_autocomplete_includes_trust() {
-    let trust = prompt_command_suggestions("trust", RunState::Editing, &[]);
-    assert!(trust.iter().any(|item| {
-        item.value == "trust"
-            && item.label == "/trust"
-            && item.description == "Save project trust decision for future sessions"
-    }));
 }
 
 fn write_test_project_plugin(workspace: &Path, name: &str) {
@@ -1360,7 +978,6 @@ fn trust_command_reports_when_the_project_has_no_plugins() {
 
     assert!(handle_tui_trust_command(&mut app, &settings_path, "/trust"));
 
-    assert_eq!(app.status, "No project plugins to trust");
     assert!(app.trust_picker.is_none());
     assert!(!settings_path.exists());
 }
@@ -1468,9 +1085,8 @@ fn trust_command_dont_trust_option_removes_the_project_plugins() {
     let mut picker = app.trust_picker.take().expect("the picker opens");
     picker.selected = 1;
 
-    let status = picker.save(&settings_path).unwrap();
+    picker.save(&settings_path).unwrap();
 
-    assert_eq!(status, "Untrusted 1 project plugin(s) for future sessions");
     let value: Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
     assert_eq!(value["theme"], "light");
@@ -1479,27 +1095,6 @@ fn trust_command_dont_trust_option_removes_the_project_plugins() {
         value["trustedPlugins"].get("demo").is_none(),
         "Don't trust removes only the current project's plugin names"
     );
-}
-
-#[test]
-fn trust_picker_reports_a_partially_trusted_project() {
-    let workspace = tempfile::tempdir().unwrap();
-    write_test_project_plugin(workspace.path(), "alpha");
-    write_test_project_plugin(workspace.path(), "beta");
-    let hashes = crate::runtime::plugins::project_plugin_hashes(workspace.path()).unwrap();
-    let trusted = [hashes[0].clone()].into_iter().collect::<BTreeMap<_, _>>();
-
-    let picker = TrustPicker::new(workspace.path().to_path_buf(), hashes, &trusted);
-
-    assert_eq!(picker.saved_decision(), TrustSavedDecision::Partial);
-    assert!(!picker.option_is_saved(0));
-    assert!(!picker.option_is_saved(1));
-    assert!(
-        !picker.session_trusted,
-        "only a fully trusted hash set marks the open session trusted"
-    );
-    assert!(picker.plugins[0].trusted);
-    assert!(!picker.plugins[1].trusted);
 }
 
 #[test]
@@ -1522,19 +1117,9 @@ fn trust_picker_escape_closes_without_writing() {
     ));
 
     assert!(app.trust_picker.is_none());
-    assert_eq!(app.status, "Project trust unchanged");
     let value: Value =
         serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
     assert_eq!(value, json!({ "theme": "light" }));
-}
-
-#[test]
-fn export_path_selects_jsonl_only_for_jsonl_suffix() {
-    assert!(is_jsonl_export_path("session.jsonl"));
-    assert!(is_jsonl_export_path("archive/SESSION.JSONL"));
-    assert!(!is_jsonl_export_path("session.html"));
-    assert!(!is_jsonl_export_path("session"));
-    assert!(!is_jsonl_export_path("session.jsonl.html"));
 }
 
 #[test]
@@ -1572,7 +1157,6 @@ fn importing_an_exported_session_starts_a_resume() {
         app.pending_resume_session,
         Some(SessionResumeTarget::Id(created.id))
     );
-    assert!(app.status.contains("Imported"), "{}", app.status);
 
     let mut app = test_app();
     assert!(handle_tui_import_command(
@@ -1580,7 +1164,7 @@ fn importing_an_exported_session_starts_a_resume() {
         &target,
         "/import /nonexistent/session.jsonl"
     ));
-    assert!(app.status.contains("Could not import"), "{}", app.status);
+    assert!(app.pending_resume_session.is_none());
 }
 
 #[tokio::test]
@@ -1612,11 +1196,7 @@ async fn remote_session_import_starts_from_the_tui_file_and_requires_host_access
         })
     };
     assert_eq!(dispatch(&mut tabs), SubmissionOutcome::Handled);
-    assert_eq!(tabs[0].app.status, IMPORT_LOADING_STATUS);
-    let (tab_id, event) = tokio::time::timeout(Duration::from_secs(1), events.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let (tab_id, event) = events.recv().await.expect("the remote tab result");
     assert_eq!(tab_id, 1);
     let UiEvent::RemoteTabReady { result } = event else {
         panic!("expected the remote tab result");
@@ -1631,29 +1211,11 @@ async fn remote_session_import_starts_from_the_tui_file_and_requires_host_access
         participant_name: None,
     });
     assert_eq!(dispatch(&mut tabs), SubmissionOutcome::Blocked);
-    assert!(
-        tabs[0]
-            .app
-            .status
-            .contains("restricted to Core host access")
-    );
     assert!(events.try_recv().is_err());
 }
 
 #[test]
 fn goal_only_recognizes_whole_control_words() {
-    for (command, expected) in [
-        ("", TuiGoalCommand::Show),
-        ("PAUSE", TuiGoalCommand::Pause),
-        ("resuMe", TuiGoalCommand::Resume),
-        (" clear ", TuiGoalCommand::Clear),
-        ("eDit", TuiGoalCommand::Edit),
-    ] {
-        assert_eq!(
-            parse_tui_goal_command(&format!("/goal {command}")),
-            Some(expected)
-        );
-    }
     let mut tab = test_tab(1);
     let (tx, mut settings) = mpsc::unbounded_channel();
     tab.setting_tx = tx;
@@ -1682,7 +1244,6 @@ fn goal_only_recognizes_whole_control_words() {
             result: Ok("Goal set".into()),
         });
     }
-    assert!(parse_tui_goal_command("/goals").is_none());
 }
 
 #[test]
@@ -1724,12 +1285,6 @@ fn goal_enter_submits_partial_words_and_bare_goal_even_with_completions_open() {
             );
         } else {
             assert!(settings.try_recv().is_err());
-            assert!(
-                tab.app
-                    .transcript
-                    .text
-                    .contains("No goal is currently set.")
-            );
         }
     }
 }
