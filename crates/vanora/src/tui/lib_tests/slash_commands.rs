@@ -1035,6 +1035,8 @@ fn slash_autocomplete_includes_orchestration_and_diagnostic_commands() {
             assert!(!items.iter().any(|item| item.value == name), "/{name}");
         }
     }
+    // The command list is filtered by access, not by run state; a prompt command that is
+    // suggested now is refused on submission while the session runs.
     assert_eq!(editing, running);
     assert!(running.iter().any(|item| item.value == "permissions"));
 }
@@ -1055,63 +1057,116 @@ async fn removed_slash_commands_are_unregistered() {
 }
 
 #[test]
-fn tree_and_other_live_commands_are_available_while_running() {
-    let editing = prompt_command_suggestions("", RunState::Editing, &[]);
-    let running = prompt_command_suggestions("", RunState::Running, &[]);
+fn ui_and_config_commands_ignore_the_run_and_pending_session_operations() {
     let mut app = test_app();
     app.state = RunState::Running;
-    // What reads, displays, works on other tabs or later sessions, or waits for the next run.
-    for name in [
-        "auto-compact",
-        "auto-retry",
-        "bug",
+    let commands = [
         "copy",
-        "debug",
-        "durable",
-        "export",
-        "fork",
-        "goal",
-        "hotkeys",
-        "im",
+        "find",
+        "help",
         "image",
-        "import",
-        "login",
-        "model",
-        "permissions",
-        "rename",
-        "session",
-        "settings",
-        "share",
-        "theme",
-        "think",
-        "thinking",
-        "todos",
-        "tree",
-        "trust",
-        "workspace-trust",
-    ] {
-        assert!(running.iter().any(|item| item.value == name), "/{name}");
-        assert!(editing.iter().any(|item| item.value == name), "/{name}");
-        assert_eq!(command_blocked(name, &app), None, "/{name}");
-    }
-    // What would change the running task's context, place, instructions, limits or credentials.
-    for name in [
-        "clone",
-        "compact",
-        "init",
         "logout",
-        "plan",
-        "reload",
+        "mcp",
+        "plugins",
+        "resume",
+        "role-models",
         "sandbox",
         "scoped-models",
-    ] {
-        assert!(editing.iter().any(|item| item.value == name), "/{name}");
-        assert!(running.iter().any(|item| item.value == name), "/{name}");
+        "search",
+        "session",
+        "settings",
+        "theme",
+        "todos",
+        "tree",
+    ];
+    for name in commands {
+        assert_eq!(command_blocked(name, &app), None, "/{name} while running");
+    }
+    app.model_switch_pending = true;
+    for name in commands {
         assert_eq!(
             command_blocked(name, &app),
-            Some(format!("/{name} is available while the session is idle"))
+            None,
+            "/{name} while a session operation is pending"
         );
     }
+    app.model_switch_pending = false;
+    for state in [RunState::AwaitingInteraction, RunState::Unavailable] {
+        app.state = state;
+        for name in ["help", "role-models", "settings"] {
+            assert_eq!(
+                command_blocked(name, &app),
+                None,
+                "/{name} while the session is {state:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn session_writes_wait_for_the_worker_boundary_and_prompts_for_the_run() {
+    let mut app = test_app();
+    app.state = RunState::Running;
+    let writes = [
+        "auto-compact",
+        "auto-retry",
+        "compact",
+        "follow-up",
+        "model",
+        "plan",
+        "redo",
+        "rename",
+        "steer",
+        "thinking",
+    ];
+    for name in writes {
+        assert_eq!(command_blocked(name, &app), None, "/{name} while running");
+    }
+    app.model_switch_pending = true;
+    for name in writes {
+        assert_eq!(
+            command_blocked(name, &app),
+            Some(format!(
+                "/{name} is available after the current session operation finishes"
+            )),
+            "/{name} while a session operation is pending"
+        );
+    }
+    app.model_switch_pending = false;
+    for name in ["init", "chat", "advise"] {
+        assert_eq!(
+            command_blocked(name, &app),
+            Some(format!("/{name} is available while the session is idle")),
+            "/{name} while running"
+        );
+    }
+}
+
+#[test]
+fn ui_commands_dispatch_while_running_and_pending() {
+    let mut tabs = [test_tab(1)];
+    tabs[0].app.state = RunState::Running;
+    tabs[0].app.model_switch_pending = true;
+    let mut dispatch = test_slash_dispatcher();
+
+    assert_eq!(dispatch(&mut tabs, "/copy"), SubmissionOutcome::Handled);
+    assert_eq!(tabs[0].app.status, "No assistant message to copy");
+    assert_eq!(dispatch(&mut tabs, "/image"), SubmissionOutcome::Handled);
+    assert!(tabs[0].app.status.starts_with("Use /image"));
+
+    // A session write waits for the pending operation instead of reaching its handler.
+    assert_eq!(dispatch(&mut tabs, "/compact"), SubmissionOutcome::Blocked);
+    assert_eq!(
+        tabs[0].app.status,
+        "/compact is available after the current session operation finishes"
+    );
+    // A prompt keeps the run-state gate.
+    tabs[0].app.model_switch_pending = false;
+    assert_eq!(dispatch(&mut tabs, "/init"), SubmissionOutcome::Blocked);
+    assert_eq!(
+        tabs[0].app.status,
+        "/init is available while the session is idle"
+    );
 }
 
 #[test]
