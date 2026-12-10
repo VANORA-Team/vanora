@@ -944,6 +944,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )?;
         assert_eq!(
             claim_task(directory.path(), &second.id, "worker")?
@@ -1420,7 +1421,7 @@ mod tests {
         let done = create_task(&root, "lead", "finished work", "", &[])?;
         claim_task(&root, &active.id, "mate")?;
         claim_task(&root, &done.id, "mate")?;
-        update_task(&root, &done.id, Some("completed"), None, None, None)?;
+        update_task(&root, &done.id, Some("completed"), None, None, None, None)?;
 
         // Leaving releases in_progress tasks owned by the departing member while keeping completed ones.
         mate.leave();
@@ -1444,7 +1445,7 @@ mod tests {
 
         // Resetting status back to pending without an explicit owner clears owner.
         claim_task(&root, &active.id, "lead")?;
-        let reset = update_task(&root, &active.id, Some("pending"), None, None, None)?;
+        let reset = update_task(&root, &active.id, Some("pending"), None, None, None, None)?;
         assert_eq!(reset.status, "pending");
         assert_eq!(reset.owner, None);
 
@@ -1477,6 +1478,7 @@ mod tests {
                 Some("crashed"),
                 None,
                 None,
+                None,
             )?;
             let claimed = claim_task(&root, &active.id, "lead")?;
             assert_eq!(claimed.status, "in_progress");
@@ -1503,6 +1505,16 @@ pub struct TeamTask {
     pub depends_on: Vec<String>,
     pub created_by: String,
     pub updated_at: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) dispatches: Vec<TeamDispatch>,
+}
+
+/// A member's explicit link from a board task to work it delegated.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct TeamDispatch {
+    pub reference: String,
+    pub owner: String,
+    pub store: PathBuf,
 }
 
 /// The team sessions and task list presented by a frontend.
@@ -1763,6 +1775,7 @@ pub(crate) fn create_task(
         depends_on: depends_on.to_vec(),
         created_by: creator.to_owned(),
         updated_at: now(),
+        dispatches: Vec::new(),
     };
     store.tasks.push(task.clone());
     write_tasks(root, &store)?;
@@ -1836,6 +1849,7 @@ pub(crate) fn update_task(
     owner: Option<&str>,
     title: Option<&str>,
     details: Option<&str>,
+    dispatch: Option<TeamDispatch>,
 ) -> Result<TeamTask> {
     if let Some(status) = status
         && !TASK_STATUSES.contains(&status)
@@ -1849,6 +1863,18 @@ pub(crate) fn update_task(
         .iter_mut()
         .find(|task| task.id == id)
         .with_context(|| format!("team task {id:?} was not found"))?;
+    if let Some(dispatch) = dispatch {
+        if task.owner.as_deref() != Some(dispatch.owner.as_str()) {
+            bail!("only the owner of team task {id:?} can link their delegated work");
+        }
+        if !task
+            .dispatches
+            .iter()
+            .any(|link| link.reference == dispatch.reference && link.owner == dispatch.owner)
+        {
+            task.dispatches.push(dispatch);
+        }
+    }
     if let Some(status) = status {
         task.status = status.to_owned();
         if status == "pending" && owner.is_none() {

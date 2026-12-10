@@ -56,7 +56,10 @@ fn agent_response(block: Value, stop_reason: &str) -> MockResponse {
     MockResponse::new(200, body)
 }
 
-fn sync_test_config(root: &Path, transport: Arc<dyn ProviderTransport>) -> SubagentConfig {
+pub(super) fn sync_test_config(
+    root: &Path,
+    transport: Arc<dyn ProviderTransport>,
+) -> SubagentConfig {
     SubagentConfig {
         provider: "anthropic".parse().expect("provider"),
         api: None,

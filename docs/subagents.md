@@ -109,6 +109,11 @@ session reclamation.
   input enabled wake automatically on non-`stop` messages (otherwise reading on
   their next turn). User-sent messages via `/team message` or the sidebar write
   to Vanora's data directory directly.
+- A teammate who owns a board task can attach work it delegated with
+  `team_task_update({id, dispatch})`. Pass the reference of a whole dispatch or
+  one subagent. `team_task_list` shows linked subagents' progress, results and
+  errors to teammates. The session that dispatched them controls their
+  messages, cancellation and resume.
 
 ## Background tasks and persistence
 

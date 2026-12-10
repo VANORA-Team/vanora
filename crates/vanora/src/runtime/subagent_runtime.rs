@@ -631,7 +631,7 @@ impl PersistedBackgroundSubagentTask {
         for (index, step) in steps.iter_mut().enumerate() {
             if let Some(saved) = saved_steps {
                 *step = saved.step_snapshots[index].clone();
-                if !step.status.is_terminal() {
+                if self.status.is_terminal() && !step.status.is_terminal() {
                     step.status = step_status;
                     step.activity = None;
                 }
@@ -827,10 +827,7 @@ impl BackgroundSubagentPersistence {
     }
 
     fn checkpoint_path(&self, task_id: &str) -> Option<PathBuf> {
-        if !safe_task_file_id(task_id) {
-            return None;
-        }
-        Some(self.checkpoint_dir()?.join(format!("{task_id}.json")))
+        checkpoint_path(&self.path, task_id)
     }
 
     fn save_checkpoint(&self, checkpoint: &SubagentRunCheckpoint) {
@@ -848,9 +845,7 @@ impl BackgroundSubagentPersistence {
     }
 
     fn load_checkpoint(&self, task_id: &str) -> Option<SubagentRunCheckpoint> {
-        let path = self.checkpoint_path(task_id)?;
-        let bytes = std::fs::read(&path).ok()?;
-        serde_json::from_slice(&bytes).ok()
+        read_checkpoint(&self.path, task_id)
     }
 
     fn snapshot(&self, record: &PersistedBackgroundSubagentTask) -> BackgroundSubagentSnapshot {
@@ -983,6 +978,41 @@ impl BackgroundSubagentPersistence {
             );
         }
     }
+}
+
+fn checkpoint_path(store: &Path, task_id: &str) -> Option<PathBuf> {
+    if !safe_task_file_id(task_id) {
+        return None;
+    }
+    Some(
+        store
+            .parent()?
+            .join("checkpoints")
+            .join(format!("{task_id}.json")),
+    )
+}
+
+fn read_checkpoint(store: &Path, task_id: &str) -> Option<SubagentRunCheckpoint> {
+    let bytes = std::fs::read(checkpoint_path(store, task_id)?).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Read a team member's published dispatch without opening its registry for execution.
+pub(crate) fn team_dispatch_snapshot(
+    link: &crate::runtime::team::TeamDispatch,
+) -> Result<BackgroundSubagentSnapshot> {
+    let (id, child) = subagent_target(&link.reference)?;
+    let mut record = read_persisted_records(&link.store)
+        .remove(id)
+        .with_context(|| format!("dispatch {:?} is no longer available", link.reference))?;
+    if record.parent_session_id.as_deref() != Some(link.owner.as_str()) {
+        bail!("the dispatch no longer belongs to the team member who linked it");
+    }
+    if !record.is_owned_by_live_process_or_session() {
+        record.mark_interrupted(&link.store, now_ms());
+    }
+    let checkpoint = read_checkpoint(&link.store, id);
+    record.snapshot(checkpoint.as_ref()).into_subagent(child)
 }
 
 fn safe_task_file_id(task_id: &str) -> bool {
@@ -2036,8 +2066,10 @@ impl StepProgress {
     /// Record one canonical conversation message produced by this step so a
     /// cancelled or interrupted run can resume from the exact turn boundary.
     pub(crate) fn record_message(&self, message: &crate::runtime::model::Message) {
+        let progress = self.run.state.borrow().steps[self.index].clone();
         self.run.update_checkpoint(|checkpoint| {
             checkpoint.steps[self.index].messages.push(message.clone());
+            checkpoint.step_snapshots[self.index] = progress;
         });
     }
 
@@ -2068,6 +2100,9 @@ impl StepProgress {
             step.status = SubagentStepStatus::Running;
             step.started_at_ms = Some(now_ms());
             step.activity = Some("starting".to_owned());
+            self.run.update_checkpoint(|checkpoint| {
+                checkpoint.step_snapshots[self.index] = step.clone();
+            });
             true
         });
     }
@@ -3049,6 +3084,26 @@ impl BackgroundSubagentManager {
             .or_else(|| self.persisted_snapshot(task_id))
             .with_context(|| format!("background subagent task {task_id:?} was not found"))?
             .into_subagent(child)
+    }
+
+    pub(crate) fn team_dispatch(
+        &self,
+        reference: &str,
+        member: &str,
+    ) -> Result<crate::runtime::team::TeamDispatch> {
+        let snapshot = self.snapshot(reference)?;
+        if snapshot.parent_session_id.as_deref() != Some(member) {
+            bail!("subagent {reference:?} belongs to another session");
+        }
+        let store = self
+            .persistence
+            .as_ref()
+            .context("sharing a dispatch requires a saved subagent run")?;
+        Ok(crate::runtime::team::TeamDispatch {
+            reference: snapshot.task_id,
+            owner: member.to_owned(),
+            store: store.path.clone(),
+        })
     }
 
     /// What the agent at `step` of the run did, from after the history

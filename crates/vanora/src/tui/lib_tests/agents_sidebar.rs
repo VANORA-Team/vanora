@@ -959,6 +959,7 @@ fn team_task(id: &str, title: &str, status: &str, owner: Option<&str>) -> crate:
         depends_on: Vec::new(),
         created_by: "lead".to_owned(),
         updated_at: NOW / 1_000,
+        dispatches: Vec::new(),
     }
 }
 

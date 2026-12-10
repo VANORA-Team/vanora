@@ -15,91 +15,19 @@ async fn team_session_list_includes_teammate_workspace_paths() {
     lead.join("lead-session", Some("shared-crew")).unwrap();
     mate.join("mate-session", Some("shared-crew")).unwrap();
 
-    let workspace = crate::runtime::tool_fs::ToolWorkspace::local(&main_ws).unwrap();
-    let executor: std::sync::Arc<dyn crate::runtime::tool_command::ToolCommandExecutor> =
-        std::sync::Arc::new(crate::runtime::tool_command::LocalToolCommandExecutor::default());
-    let mut permissions = crate::runtime::permissions::SessionPermissions::new(
-        crate::runtime::legacy_permission_preset(PermissionMode::Allow),
-        crate::runtime::permissions::PermissionRules::empty(),
-        false,
+    let mut config = super::subagent_sync_tests::sync_test_config(
+        &main_ws,
+        crate::runtime::classifier::test_support::MockTransport::with_responses(Vec::new()),
     );
-    let mut allowed = HashSet::new();
-    let mut mcp = crate::runtime::mcp::McpClientManager::empty(main_ws.clone());
-    let mut goal = crate::runtime::GoalState::default();
-    let mut todos = crate::runtime::TodoState::default();
-    let mut store = crate::runtime::codemode::CodeModeStore::new();
-    let mut workflows = crate::runtime::workflow::WorkflowRegistry::default();
-    let config = crate::runtime::SubagentConfig {
-        provider: "anthropic".parse().unwrap(),
-        api: None,
-        model: "test-model".to_owned(),
-        api_key: String::new(),
-        api_key_override: None,
-        base_url_override: None,
-        base_url: None,
-        google_cloud_project: None,
-        google_cloud_location: None,
-        agent_user_dir: dir.path().join("agents"),
-        agent_project_dir: main_ws.join(".vanora/agents"),
-        plugin_subagent_paths: Vec::new(),
-        subagent_models: Default::default(),
-        fork_messages: Default::default(),
-        request_options: crate::runtime::ProviderRequestOptions::default(),
-        provider_overrides: std::collections::HashMap::new(),
-        codemode_mode: crate::runtime::CodeModeMode::On,
-        codemode_inline_budget: None,
-        tool_execution_mode: crate::runtime::ToolExecutionMode::Sequential,
-        system_prompt: String::new(),
-        origin: None,
-        team: lead.clone(),
-    };
-    let call = crate::runtime::model::ToolCall {
-        id: "call-team-list".to_owned(),
-        name: "team_session_list".to_owned(),
-        input: serde_json::json!({}),
-        arguments_error: None,
-    };
-    let mut persist_goal = |_: &crate::runtime::GoalState| Ok(());
-    let mut persist_todos = |_: &crate::runtime::TodoState| Ok(());
-    let mut persist_plan = |_: &crate::runtime::permissions::PlanState| Ok(());
-    let mut emit_event = |_: crate::runtime::AgentEvent| Ok(());
-    let mut persist_store = |_: &crate::runtime::codemode::StoreWrites| Ok(());
-    let mut execution_started_at = None;
-    let cancellation = crate::runtime::CancellationToken::new();
-    let result = super::execute(super::ToolExecuteContext {
-        call: &call,
-        root: &main_ws,
-        workspace: &workspace,
-        command_executor: &executor,
-        desktop: None,
-        permissions: &mut permissions,
-        reviewer: None,
-        interaction: None,
-        queue: None,
-        session_allowed_tools: &mut allowed,
-        mcp: &mut mcp,
-        goal: &mut goal,
-        todos: &mut todos,
-        persist_goal: &mut persist_goal,
-        persist_todos: &mut persist_todos,
-        publish_preview: None,
-        persist_plan: &mut persist_plan,
-        emit_event: &mut emit_event,
-        codemode_store: &mut store,
-        workflows: &mut workflows,
-        persist_codemode_store: &mut persist_store,
-        subagent_config: &config,
-        background_subagents: None,
-        cancellation: &cancellation,
-        allowed_tools: None,
-        model_image_resize: None,
-        execution_started_at: &mut execution_started_at,
-        plugins: None,
-        session_id: "lead-session",
-        session_search: None,
-        plugin_actions: None,
-        multi_user_mode: crate::runtime::multi_user::SuperAgentTurnMode::SingleUser,
-    })
+    config.team = lead;
+    let result = execute_flat_tool(
+        "team_session_list",
+        serde_json::json!({}),
+        &main_ws,
+        &config,
+        None,
+        "lead-session",
+    )
     .await;
     assert!(!result.is_error, "{}", result.content);
     assert!(
@@ -112,6 +40,156 @@ async fn team_session_list_includes_teammate_workspace_paths() {
         "team_session_list should report the teammate workspace: {}",
         result.content
     );
+}
+
+#[tokio::test]
+async fn a_team_task_owner_can_share_subagent_outcomes() -> anyhow::Result<()> {
+    use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
+    use crate::runtime::team::TeamMembership;
+    use serde_json::json;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let base = root.join("teams");
+    let lead = TeamMembership::for_test(&base, root);
+    let mate = TeamMembership::for_test(&base, root);
+    let outsider = TeamMembership::for_test(&base, root);
+    let manager = BackgroundSubagentManager::with_persistence(root.join("tasks.json"));
+    let transport = MockTransport::with_handler(|request| {
+        let prompt = String::from_utf8_lossy(request.body.as_deref().unwrap());
+        let text = if prompt.contains("Report runtime findings") {
+            "Runtime findings were verified"
+        } else {
+            " "
+        };
+        MockResponse::new(200, super::subagent_sync_tests::text_response(text))
+    });
+    let config = super::subagent_sync_tests::sync_test_config(root, transport);
+    let team_call = async |name: &str, input, membership: &TeamMembership, session: &str| {
+        let mut config = config.clone();
+        config.team = membership.clone();
+        config.request_options.session_id = Some(session.to_owned());
+        execute_flat_tool(name, input, root, &config, Some(&manager), session).await
+    };
+
+    let dispatch_result = team_call(
+        "agent",
+        json!({"background":false, "tasks":[
+            {"agent":"explorer", "task":"Report runtime findings"},
+            {"agent":"explorer", "task":"Report TUI findings"}
+        ]}),
+        &mate,
+        "mate",
+    )
+    .await;
+    let details = dispatch_result.details.expect("dispatch details");
+    let dispatch = details["taskId"].as_str().expect("dispatch reference");
+
+    let created = team_call(
+        "team_task_create",
+        json!({"title":"Audit Vanora"}),
+        &lead,
+        "lead",
+    )
+    .await;
+    assert!(!created.is_error, "{}", created.content);
+    let link = json!({"id":"team-1", "dispatch":dispatch});
+    let unclaimed = team_call("team_task_update", link.clone(), &mate, "mate").await;
+    assert!(unclaimed.is_error, "{}", unclaimed.content);
+    let claimed = team_call("team_task_claim", json!({"id":"team-1"}), &mate, "mate").await;
+    assert!(!claimed.is_error, "{}", claimed.content);
+    let foreign = team_call("team_task_update", link.clone(), &lead, "lead").await;
+    assert!(foreign.is_error, "{}", foreign.content);
+    let linked = team_call("team_task_update", link, &mate, "mate").await;
+    assert!(!linked.is_error, "{}", linked.content);
+
+    let shared = team_call("team_task_list", json!({}), &lead, "lead").await;
+    assert!(
+        shared.content.contains("Runtime findings were verified"),
+        "{}",
+        shared.content
+    );
+    assert!(
+        shared
+            .content
+            .contains("without a final assistant response"),
+        "{}",
+        shared.content
+    );
+    for step in details["steps"].as_array().expect("subagents") {
+        assert!(
+            shared
+                .content
+                .contains(step["agentRef"].as_str().expect("subagent reference")),
+            "{}",
+            shared.content
+        );
+    }
+    let unshared = team_call("team_task_list", json!({}), &outsider, "outsider").await;
+    assert!(
+        unshared.content.contains("Audit Vanora") && !unshared.content.contains(dispatch),
+        "{}",
+        unshared.content
+    );
+    Ok(())
+}
+
+async fn execute_flat_tool(
+    name: &str,
+    input: serde_json::Value,
+    root: &std::path::Path,
+    config: &crate::runtime::SubagentConfig,
+    subagents: Option<&BackgroundSubagentManager>,
+    session_id: &str,
+) -> super::ToolResult {
+    let workspace = crate::runtime::tool_fs::ToolWorkspace::local(root).unwrap();
+    let executor: std::sync::Arc<dyn crate::runtime::tool_command::ToolCommandExecutor> =
+        std::sync::Arc::new(crate::runtime::tool_command::LocalToolCommandExecutor::default());
+    let call = crate::runtime::model::ToolCall {
+        id: "flat-tool-call".to_owned(),
+        name: name.to_owned(),
+        input,
+        arguments_error: None,
+    };
+    super::execute(super::ToolExecuteContext {
+        call: &call,
+        root,
+        workspace: &workspace,
+        command_executor: &executor,
+        desktop: None,
+        permissions: &mut crate::runtime::permissions::SessionPermissions::new(
+            crate::runtime::legacy_permission_preset(PermissionMode::Allow),
+            crate::runtime::permissions::PermissionRules::empty(),
+            false,
+        ),
+        reviewer: None,
+        interaction: None,
+        queue: None,
+        session_allowed_tools: &mut HashSet::new(),
+        mcp: &mut crate::runtime::mcp::McpClientManager::empty(root.to_path_buf()),
+        goal: &mut crate::runtime::GoalState::default(),
+        todos: &mut crate::runtime::TodoState::default(),
+        persist_goal: &mut |_: &crate::runtime::GoalState| Ok(()),
+        persist_todos: &mut |_: &crate::runtime::TodoState| Ok(()),
+        publish_preview: None,
+        persist_plan: &mut |_: &crate::runtime::permissions::PlanState| Ok(()),
+        emit_event: &mut |_: crate::runtime::AgentEvent| Ok(()),
+        codemode_store: &mut crate::runtime::codemode::CodeModeStore::new(),
+        workflows: &mut crate::runtime::workflow::WorkflowRegistry::default(),
+        persist_codemode_store: &mut |_: &crate::runtime::codemode::StoreWrites| Ok(()),
+        subagent_config: config,
+        background_subagents: subagents,
+        cancellation: &crate::runtime::CancellationToken::new(),
+        allowed_tools: None,
+        model_image_resize: None,
+        execution_started_at: &mut None,
+        plugins: None,
+        session_id,
+        session_search: None,
+        plugin_actions: None,
+        multi_user_mode: crate::runtime::multi_user::SuperAgentTurnMode::SingleUser,
+    })
+    .await
 }
 
 #[tokio::test]

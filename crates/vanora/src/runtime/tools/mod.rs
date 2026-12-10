@@ -875,104 +875,12 @@ where
             })
         }
         "team_task_create" | "team_task_update" | "team_task_claim" | "team_task_list" => {
-            // Working the board makes the session a member of the team; reading it does not.
-            let root = if call.name == "team_task_list" {
-                subagent_config
-                    .team
-                    .current(session_id)
-                    .map(|(_, root)| root)
-                    .or_else(|| subagent_config.team.workspace_root())
-                    .context("team tasks have no data directory")
-            } else if session_id.is_empty() {
-                Err(anyhow::anyhow!("team tasks require an identified session"))
-            } else {
-                subagent_config.team.ensure_joined(session_id)
-            };
-            let root = match root {
-                Ok(root) => root,
-                Err(error) => return error_result(format!("tool error: {error:#}")),
-            };
-            let result = match call.name.as_str() {
-                "team_task_create" => {
-                    let Some(title) = call.input.get("title").and_then(Value::as_str) else {
-                        return error_result("team_task_create requires a title".to_owned());
-                    };
-                    let details = call
-                        .input
-                        .get("details")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let depends_on = call
-                        .input
-                        .get("depends_on")
-                        .and_then(Value::as_array)
-                        .map(|values| {
-                            values
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    crate::runtime::team::create_task(
-                        &root,
-                        session_id,
-                        title,
-                        details,
-                        &depends_on,
-                    )
-                    .map(|task| format!("Created {}: {}", task.id, task.title))
-                }
-                "team_task_update" => {
-                    let Some(id) = call.input.get("id").and_then(Value::as_str) else {
-                        return error_result("team_task_update requires an id".to_owned());
-                    };
-                    let status = call.input.get("status").and_then(Value::as_str);
-                    let owner = call.input.get("owner").and_then(Value::as_str);
-                    let title = call.input.get("title").and_then(Value::as_str);
-                    let details = call.input.get("details").and_then(Value::as_str);
-                    crate::runtime::team::update_task(&root, id, status, owner, title, details).map(
-                        |task| {
-                            if task.status == "completed" && task.created_by != session_id {
-                                let _ = crate::runtime::team::send(
-                                    &root,
-                                    session_id,
-                                    &task.created_by,
-                                    &format!("Team task {} ({}) is complete.", task.id, task.title),
-                                    "follow_up",
-                                );
-                            }
-                            format!("Updated {}: {} ({})", task.id, task.title, task.status)
-                        },
-                    )
-                }
-                "team_task_claim" => {
-                    let Some(id) = call.input.get("id").and_then(Value::as_str) else {
-                        return error_result("team_task_claim requires an id".to_owned());
-                    };
-                    crate::runtime::team::claim_task(&root, id, session_id)
-                        .map(|task| format!("Claimed {}: {}", task.id, task.title))
-                }
-                _ => crate::runtime::team::list_tasks(&root).map(|tasks| {
-                    let mut output = format!("Team tasks ({})", tasks.len());
-                    for task in tasks {
-                        output.push_str(&format!(
-                            "\n- {}  {}  {}  owner={}  depends={}",
-                            task.id,
-                            task.status,
-                            task.title,
-                            task.owner.as_deref().unwrap_or("-"),
-                            if task.depends_on.is_empty() {
-                                "-".to_owned()
-                            } else {
-                                task.depends_on.join(",")
-                            }
-                        ));
-                    }
-                    output
-                }),
-            };
-            return match result {
+            return match run_team_task_tool(
+                call,
+                &subagent_config.team,
+                background_subagents,
+                session_id,
+            ) {
                 Ok(content) => finalize_tool_result(ToolResult::text(content, false)),
                 Err(error) => error_result(format!("team task failed: {error:#}")),
             };
@@ -2697,6 +2605,131 @@ async fn run_task_tool(
         );
     }
     Ok(finalize_tool_result(result))
+}
+
+fn run_team_task_tool(
+    call: &ToolCall,
+    team: &crate::runtime::team::TeamMembership,
+    subagents: Option<&BackgroundSubagentManager>,
+    session_id: &str,
+) -> Result<String> {
+    use crate::runtime::team;
+    use std::fmt::Write as _;
+
+    let member = team.current(session_id);
+    let root = if call.name == "team_task_list" {
+        member
+            .as_ref()
+            .map(|(_, root)| root.clone())
+            .or_else(|| team.workspace_root())
+            .context("team tasks have no data directory")?
+    } else {
+        if session_id.is_empty() {
+            bail!("team tasks require an identified session");
+        }
+        team.ensure_joined(session_id)?
+    };
+    let field = |name: &str| call.input.get(name).and_then(Value::as_str);
+    match call.name.as_str() {
+        "team_task_create" => {
+            let title = field("title").context("team_task_create requires a title")?;
+            let details = field("details").unwrap_or("");
+            let depends_on = call
+                .input
+                .get("depends_on")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            let task = team::create_task(&root, session_id, title, details, &depends_on)?;
+            Ok(format!("Created {}: {}", task.id, task.title))
+        }
+        "team_task_update" => {
+            let id = field("id").context("team_task_update requires an id")?;
+            let status = field("status");
+            let dispatch = call
+                .input
+                .get("dispatch")
+                .map(|input| {
+                    let reference = input
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|r| !r.is_empty())
+                        .context("dispatch must be a subagent or dispatch reference")?;
+                    subagents
+                        .context("this session has no subagent registry")?
+                        .team_dispatch(reference, session_id)
+                })
+                .transpose()?;
+            let task = team::update_task(
+                &root,
+                id,
+                status,
+                field("owner"),
+                field("title"),
+                field("details"),
+                dispatch,
+            )?;
+            if status == Some("completed") && task.created_by != session_id {
+                let _ = team::send(
+                    &root,
+                    session_id,
+                    &task.created_by,
+                    &format!("Team task {} ({}) is complete.", task.id, task.title),
+                    "follow_up",
+                );
+            }
+            Ok(format!(
+                "Updated {}: {} ({})",
+                task.id, task.title, task.status
+            ))
+        }
+        "team_task_claim" => {
+            let id = field("id").context("team_task_claim requires an id")?;
+            let task = team::claim_task(&root, id, session_id)?;
+            Ok(format!("Claimed {}: {}", task.id, task.title))
+        }
+        "team_task_list" => {
+            let tasks = team::list_tasks(&root)?;
+            let mut output = format!("Team tasks ({})", tasks.len());
+            for task in tasks {
+                let _ = write!(
+                    output,
+                    "\n- {}  {}  {}  owner={}  depends={}",
+                    task.id,
+                    task.status,
+                    task.title,
+                    task.owner.as_deref().unwrap_or("-"),
+                    if task.depends_on.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        task.depends_on.join(",")
+                    }
+                );
+                if member.is_some() {
+                    for dispatch in &task.dispatches {
+                        match crate::runtime::subagent_runtime::team_dispatch_snapshot(dispatch) {
+                            Ok(mut snapshot) => {
+                                if snapshot.kind != BackgroundSubagentKind::Single {
+                                    snapshot.output = None;
+                                }
+                                for line in format_background_snapshot(&snapshot, true).lines() {
+                                    let _ = write!(output, "\n    {line}");
+                                }
+                            }
+                            Err(error) => {
+                                let _ = write!(output, "\n    {}: {error:#}", dispatch.reference);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(output)
+        }
+        _ => bail!("unknown team task tool {:?}", call.name),
+    }
 }
 
 async fn subagent_completion(

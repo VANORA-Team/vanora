@@ -474,8 +474,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "team_task_update".to_owned(),
-            description: "Updates the status, owner, title or details of a shared Team task. Details can carry branch, worktree and verification information across sessions.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"id":{"type":"string","minLength":1},"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]},"owner":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},"details":{"type":"string"}},"required":["id"],"additionalProperties":false}),
+            description: "Updates a shared Team task. The task's owner can link their own subagent or dispatch with dispatch, sharing its status, results and errors with teammates.".to_owned(),
+            input_schema: json!({"type":"object","properties":{"id":{"type":"string","minLength":1},"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]},"owner":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},"details":{"type":"string"},"dispatch":{"type":"string","minLength":1}},"required":["id"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
         },
@@ -488,7 +488,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "team_task_list".to_owned(),
-            description: "List shared team tasks, their owners, status, and dependencies.".to_owned(),
+            description: "List shared team tasks, their owners, status and dependencies, and the status and outcomes of linked subagents shared with team members.".to_owned(),
             input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
