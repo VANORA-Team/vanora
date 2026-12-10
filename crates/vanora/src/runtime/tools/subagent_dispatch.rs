@@ -23,7 +23,7 @@ use crate::runtime::{
     subagent_request::{SubagentExecutionMode, SubagentInvocation, SubagentTask},
     subagent_runtime::{
         BackgroundSubagentManager, RunHandle, StepProgress, SubagentExecutionResult,
-        execute_indexed_subagent_invocation,
+        execute_selected_subagent_invocation,
     },
     subagent_workspace::{IsolatedSubagentWorkspace, repository_root, supports_worktree_isolation},
     tool_command::{CommandConfinement, ToolCommandExecutor},
@@ -128,7 +128,10 @@ pub(super) async fn dispatch_subagent_work(
     }
 
     let grants = Mutex::new(session_allowed_tools.clone());
-    let results = execute_indexed_subagent_invocation(&invocation, |index, task| {
+    let selected = resume.and_then(|plan| plan.selection(run.as_ref()));
+    let returns_one_result =
+        selected.is_some() || matches!(invocation, SubagentInvocation::Single(_));
+    let results = execute_selected_subagent_invocation(&invocation, selected, |index, task| {
         let completed = resume.and_then(|plan| plan.completed_step(index));
         let definition = definitions
             .get(&task.agent)
@@ -189,7 +192,7 @@ pub(super) async fn dispatch_subagent_work(
             .unwrap_or_else(std::sync::PoisonError::into_inner),
     );
 
-    if matches!(invocation, SubagentInvocation::Single(_)) {
+    if returns_one_result {
         let result = results
             .into_iter()
             .next()

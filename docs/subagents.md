@@ -137,13 +137,17 @@ that could not be recovered is reported as a failure with a reason.
 Worktree branch/path metadata lives in the `subagent-worktrees` delivery
 manifest.
 
-On restart, tasks persisted as `running` or `cancelling` load as `interrupted`
-(never auto-resumed; unfinished turns/calls are marked cut short). Any
-non-running task (`cancelled`, `interrupted`, `failed`, `completed`) can be
-resumed in place via `agent` with `resume: "<taskId>"` (plus optional follow-up
-`task` and `background` flag): completed `tasks`/`chain` steps are skipped,
-unfinished children restore their saved conversation (synthesizing errors for
-mid-tool crashes), and retained worktrees reopen.
+On restart, tasks persisted as `running` or `cancelling` load as `interrupted`.
+Use the subagent reference from `task_get` in `agent`'s `resume` field to
+continue a failed, cancelled, or interrupted child. The child keeps its
+original assignment, saved conversation, and worktree. Parallel siblings can
+continue while it resumes. A chain must settle before one of its members can
+resume because the members share a checkout and depend on earlier results.
+A completed child requires an explicit follow-up in `task`.
+
+Passing the dispatch ID instead resumes its remaining children in their
+original order, using the saved results of completed members. Unfinished
+tool calls are reported as interrupted in the resumed conversation.
 
 ## Working directory and isolation
 

@@ -214,6 +214,13 @@ async fn subagent_batch_keeps_final_results_and_failures_after_reopen() -> Resul
             .to_owned();
         manager.wait(&task_id, &cancellation, None).await?;
         let result = run_tool(&manager, "result", json!({"taskId": task_id})).await?;
+        assert!(
+            result.content.contains("final assistant response")
+                && result.content.contains("refused")
+                && result.content.contains("[]"),
+            "{}",
+            result.content
+        );
         let steps = result.details.context("batch results")?["steps"].clone();
         assert!(
             result.is_error && steps[0]["status"] == "failed",
@@ -367,6 +374,138 @@ async fn a_batch_member_has_its_own_message_stop_and_result() -> Result<()> {
         !result.is_error && result.content.contains("references reviewed"),
         "{}",
         result.content
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_batch_member_resumes_from_its_checkpoint_while_a_sibling_runs() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    let sibling_ready = Arc::new(Notify::new());
+    let sibling_signal = sibling_ready.clone();
+    let retrying = Arc::new(AtomicBool::new(false));
+    let retry_phase = retrying.clone();
+    let transport = MockTransport::with_handler(move |request| {
+        let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+        let messages = body["messages"].as_array().unwrap();
+        let conversation = serde_json::to_string(messages).unwrap();
+        if conversation.contains("Inspect the runtime") {
+            sibling_signal.notify_one();
+            MockResponse::stalled(200)
+        } else if conversation.contains("Review lane") {
+            assert!(
+                !retry_phase.load(Ordering::Relaxed),
+                "a finished sibling was restarted"
+            );
+            agent_response(json!({"type":"text","text":"Review finished"}), "end_turn")
+        } else if retry_phase.load(Ordering::Relaxed) {
+            assert!(
+                conversation.contains("evidence saved before failure"),
+                "{conversation}"
+            );
+            agent_response(
+                json!({"type":"text", "text":"Recovered from saved evidence"}),
+                "end_turn",
+            )
+        } else if messages.len() == 1 {
+            agent_response(
+                json!({"type":"tool_use", "id":"read_evidence", "name":"read", "input":{"path":"evidence.txt"}}),
+                "tool_use",
+            )
+        } else {
+            agent_response(json!({"type":"text", "text":" "}), "end_turn")
+        }
+    });
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(root.join("evidence.txt"), "evidence saved before failure")?;
+    let workspace = ToolWorkspace::local(root)?;
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let config = sync_test_config(root, transport);
+    let permissions = SessionPermissions::from_axes(
+        crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
+        PermissionRules::empty(),
+        false,
+    );
+    let store = root.join("tasks.json");
+    let manager = BackgroundSubagentManager::with_persistence(store.clone());
+    let cancellation = CancellationToken::new();
+    let run_tool = async |action: &str, input: Value| {
+        run_task_tool(
+            action,
+            &input,
+            root,
+            &workspace,
+            &executor,
+            ChildPermission::inherit(&permissions),
+            None,
+            &mut HashSet::new(),
+            &config,
+            Some(&manager),
+            None,
+            &cancellation,
+        )
+        .await
+    };
+    let started = run_tool(
+        "start",
+        json!({"tasks":[
+            {"agent":"explorer", "task":"Review lane 1"},
+            {"agent":"explorer", "task":"Review lane 2"},
+            {"agent":"explorer", "task":"Review lane 3"},
+            {"agent":"explorer", "task":"Review lane 4"},
+            {"agent":"explorer", "task":"Read the evidence"},
+            {"agent":"explorer", "task":"Inspect the runtime"}
+        ]}),
+    )
+    .await?;
+    let dispatch = started.details.as_ref().context("dispatch details")?["taskId"]
+        .as_str()
+        .context("dispatch reference")?;
+    sibling_ready.notified().await;
+    let running = run_tool("result", json!({"taskId":dispatch})).await?;
+    let steps = &running.details.as_ref().context("dispatch steps")?["steps"];
+    let failed = steps[4]["agentRef"]
+        .as_str()
+        .context("failed subagent reference")?;
+    let sibling = steps[5]["agentRef"].as_str().context("sibling reference")?;
+    let before = manager
+        .wait(failed, &cancellation, None)
+        .await?
+        .context("failed result")?;
+    assert_eq!(before.status, BackgroundSubagentStatus::Failed);
+    assert!(before.error.is_some());
+
+    retrying.store(true, Ordering::Relaxed);
+    let resumed = run_tool("start", json!({"resume":failed, "background":false})).await?;
+    assert!(
+        !resumed.is_error && resumed.content.contains("Recovered from saved evidence"),
+        "{}",
+        resumed.content
+    );
+    assert_eq!(
+        manager.snapshot(sibling)?.status,
+        BackgroundSubagentStatus::Running
+    );
+    assert!(
+        run_tool("start", json!({"resume":failed, "background":false}))
+            .await
+            .is_err(),
+        "resume of a completed subagent requires a follow-up"
+    );
+
+    run_tool("cancel", json!({"taskId":sibling})).await?;
+    manager.wait(dispatch, &cancellation, None).await?;
+    let reopened = BackgroundSubagentManager::with_persistence(store);
+    assert_eq!(
+        reopened.snapshot(failed)?.output.as_deref(),
+        Some("Recovered from saved evidence")
+    );
+    assert_eq!(
+        reopened.snapshot(sibling)?.status,
+        BackgroundSubagentStatus::Cancelled
     );
     Ok(())
 }

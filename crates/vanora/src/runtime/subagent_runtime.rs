@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex, MutexGuard, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::Poll,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -66,22 +66,30 @@ static NEXT_BACKGROUND_SUBAGENT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(1);
 /// Persisted background task IDs currently owned by a live manager in this
 /// process, so opening another session against the same shared `tasks.json`
 /// never marks an active sibling session's run as interrupted.
-static LIVE_PERSISTED_TASKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static LIVE_PERSISTED_TASKS: OnceLock<Mutex<BTreeMap<String, usize>>> = OnceLock::new();
 
-fn live_persisted_tasks() -> &'static Mutex<HashSet<String>> {
-    LIVE_PERSISTED_TASKS.get_or_init(|| Mutex::new(HashSet::new()))
+fn live_persisted_tasks() -> &'static Mutex<BTreeMap<String, usize>> {
+    LIVE_PERSISTED_TASKS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 fn register_live_persisted_task(task_id: &str) {
-    lock(live_persisted_tasks()).insert(task_id.to_owned());
+    *lock(live_persisted_tasks())
+        .entry(task_id.to_owned())
+        .or_default() += 1;
 }
 
 fn unregister_live_persisted_task(task_id: &str) {
-    lock(live_persisted_tasks()).remove(task_id);
+    let mut tasks = lock(live_persisted_tasks());
+    if let Some(attempts) = tasks.get_mut(task_id) {
+        *attempts -= 1;
+        if *attempts == 0 {
+            tasks.remove(task_id);
+        }
+    }
 }
 
 fn is_live_persisted_task(task_id: &str) -> bool {
-    lock(live_persisted_tasks()).contains(task_id)
+    lock(live_persisted_tasks()).contains_key(task_id)
 }
 
 /// Current state of one background subagent invocation.
@@ -166,7 +174,7 @@ impl SubagentStepStatus {
         !matches!(self, Self::Pending | Self::Running)
     }
 
-    fn run_status(self) -> BackgroundSubagentStatus {
+    pub(crate) fn run_status(self) -> BackgroundSubagentStatus {
         match self {
             Self::Pending | Self::Running => BackgroundSubagentStatus::Running,
             Self::Completed => BackgroundSubagentStatus::Completed,
@@ -896,7 +904,7 @@ impl BackgroundSubagentPersistence {
                     .file_stem()
                     .and_then(|stem| stem.to_str())
                     .is_some_and(|task_id| {
-                        records.contains_key(task_id) || live_tasks.contains(task_id)
+                        records.contains_key(task_id) || live_tasks.contains_key(task_id)
                     });
                 if !kept
                     && path
@@ -1282,7 +1290,7 @@ impl BackgroundSubagentSnapshot {
         format!("{}/{}", self.task_id, index + 1)
     }
 
-    fn into_subagent(mut self, child: Option<usize>) -> Result<Self> {
+    pub(crate) fn into_subagent(mut self, child: Option<usize>) -> Result<Self> {
         let Some(index) = child else { return Ok(self) };
         let reference = self.subagent_ref(index);
         let step = self
@@ -1381,9 +1389,12 @@ struct BackgroundSubagentTask {
     inbox: Option<AgentQueueHandle>,
     /// A member can keep running after a sibling is stopped or retried.
     children: Vec<Option<std::sync::Arc<ChildControl>>>,
+    /// A batch report can describe an earlier attempt after a member retries.
+    batch_result_superseded: bool,
     /// What each agent of a run this process started did. A run restored
     /// after a restart reads this lazily from its journal.
     histories: Option<StepHistories>,
+    journal: Option<std::sync::Arc<HistoryJournal>>,
     /// Resumable conversation and worktree checkpoint for this run.
     checkpoint: Option<std::sync::Arc<Mutex<SubagentRunCheckpoint>>>,
 }
@@ -1391,16 +1402,42 @@ struct BackgroundSubagentTask {
 struct ChildControl {
     cancellation: CancellationToken,
     inbox: AgentQueueHandle,
+    retry: bool,
+    report: Mutex<ChildReport>,
+}
+
+#[derive(Default)]
+enum ChildReport {
+    #[default]
+    Pending,
+    Executing,
+    Finished(ChildOutcome),
+}
+
+struct ChildOutcome {
+    result: std::result::Result<String, String>,
+    cancelled: bool,
+    value: Option<serde_json::Value>,
 }
 
 impl ChildControl {
     fn new(parent: &CancellationToken) -> std::sync::Arc<Self> {
-        let cancellation = CancellationToken::new();
+        let control = std::sync::Arc::new(Self {
+            cancellation: CancellationToken::new(),
+            inbox: AgentQueueHandle::new_detached(),
+            retry: false,
+            report: Mutex::default(),
+        });
+        control.link_cancellation(parent);
+        control
+    }
+
+    fn link_cancellation(&self, parent: &CancellationToken) {
         if parent.is_cancelled() {
-            cancellation.cancel();
+            self.cancellation.cancel();
         } else if let Ok(runtime) = Handle::try_current() {
             let parent = parent.clone();
-            let child = cancellation.clone();
+            let child = self.cancellation.clone();
             runtime.spawn(async move {
                 tokio::select! {
                     _ = parent.cancelled() => child.cancel(),
@@ -1408,10 +1445,14 @@ impl ChildControl {
                 }
             });
         }
-        std::sync::Arc::new(Self {
-            cancellation,
-            inbox: AgentQueueHandle::new_detached(),
-        })
+    }
+
+    fn take_outcome(&self) -> Option<ChildOutcome> {
+        let ChildReport::Finished(mut outcome) = std::mem::take(&mut *lock(&self.report)) else {
+            return None;
+        };
+        outcome.cancelled |= self.cancellation.is_cancelled();
+        Some(outcome)
     }
 }
 
@@ -1439,21 +1480,29 @@ pub(crate) struct TeamAccess {
 /// a foreground future is cancelled/dropped before settling.
 struct ThreadReservation {
     active_threads: std::sync::Arc<Mutex<usize>>,
-    reserved_threads: usize,
+    reserved_threads: AtomicUsize,
     released: AtomicBool,
     live_task_id: Option<String>,
     /// Foreground run state settled to `Cancelled` if its future is dropped
     /// before `RunHandle::settle` runs.
-    foreground_state: Option<(watch::Sender<BackgroundSubagentSnapshot>, RunRegistry)>,
+    foreground_run: Option<RunHandle>,
 }
 
 impl ThreadReservation {
+    fn release_child(&self) {
+        let mut active = lock(&self.active_threads);
+        if self.reserved_threads.load(Ordering::Relaxed) > 0 {
+            self.reserved_threads.fetch_sub(1, Ordering::Relaxed);
+            *active -= 1;
+        }
+    }
+
     fn release(&self) {
         if self.released.swap(true, Ordering::AcqRel) {
             return;
         }
         let mut active = lock(&self.active_threads);
-        *active = active.saturating_sub(self.reserved_threads);
+        *active -= self.reserved_threads.swap(0, Ordering::Relaxed);
         drop(active);
         if let Some(task_id) = self.live_task_id.as_deref() {
             unregister_live_persisted_task(task_id);
@@ -1463,29 +1512,12 @@ impl ThreadReservation {
 
 impl Drop for ThreadReservation {
     fn drop(&mut self) {
-        let already_released = self.released.load(Ordering::Acquire);
-        self.release();
-        if !already_released && let Some((state, registry)) = &self.foreground_state {
-            let changed = state.send_if_modified(|snapshot| {
-                if snapshot.status.is_terminal() {
-                    return false;
-                }
-                let ended = now_ms();
-                snapshot.status = BackgroundSubagentStatus::Cancelled;
-                snapshot.ended_at_ms = Some(ended);
-                for step in &mut snapshot.steps {
-                    step.activity = None;
-                    if !step.status.is_terminal() {
-                        step.status = SubagentStepStatus::Cancelled;
-                        step.ended_at_ms = Some(ended);
-                    }
-                }
-                true
-            });
-            if changed {
-                registry.publish();
-            }
+        if !self.released.load(Ordering::Acquire)
+            && let Some(run) = &self.foreground_run
+        {
+            run.settle(BackgroundSubagentStatus::Cancelled, None, None);
         }
+        self.release();
     }
 }
 
@@ -1493,6 +1525,7 @@ impl Drop for ThreadReservation {
 #[derive(Clone)]
 pub(crate) struct RunHandle {
     task_id: String,
+    child: Option<usize>,
     state: watch::Sender<BackgroundSubagentSnapshot>,
     thread_reservation: Option<std::sync::Arc<ThreadReservation>>,
     /// The session's run list, republished whenever this run changes so a
@@ -1530,26 +1563,33 @@ impl RunHandle {
         &self.task_id
     }
 
-    /// Record the isolated worktree container shared by single or chained steps.
-    pub(crate) fn set_shared_worktree(&self, container: PathBuf) {
-        let snapshot = {
-            let mut checkpoint = lock(&self.checkpoint);
-            checkpoint.shared_worktree_container = Some(container);
-            checkpoint.clone()
-        };
-        if let Some(persistence) = &self.persistence {
-            persistence.save_checkpoint(&snapshot);
+    pub(crate) fn reference(&self) -> String {
+        match self.child {
+            Some(index) => format!("{}/{}", self.task_id, index + 1),
+            None => self.task_id.clone(),
         }
     }
 
+    pub(crate) fn selected_child(&self) -> Option<usize> {
+        self.child
+    }
+
+    /// Record the isolated worktree container shared by single or chained steps.
+    pub(crate) fn set_shared_worktree(&self, container: PathBuf) {
+        self.update_checkpoint(|checkpoint| {
+            checkpoint.shared_worktree_container = Some(container);
+        });
+    }
+
     fn flush_checkpoint_steps(&self, step_snapshots: &[SubagentStepSnapshot]) {
-        let snapshot = {
-            let mut checkpoint = lock(&self.checkpoint);
-            checkpoint.step_snapshots = step_snapshots.to_vec();
-            checkpoint.clone()
-        };
+        self.update_checkpoint(|checkpoint| checkpoint.step_snapshots = step_snapshots.to_vec());
+    }
+
+    fn update_checkpoint(&self, change: impl FnOnce(&mut SubagentRunCheckpoint)) {
+        let mut checkpoint = lock(&self.checkpoint);
+        change(&mut checkpoint);
         if let Some(persistence) = &self.persistence {
-            persistence.save_checkpoint(&snapshot);
+            persistence.save_checkpoint(&checkpoint);
         }
     }
 
@@ -1573,78 +1613,126 @@ impl RunHandle {
         }
     }
 
-    /// Build the terminal snapshot without publishing it. The caller persists
-    /// this snapshot first, then publishes it, so a waiter never observes a
-    /// terminal state whose record has not been written yet.
-    fn terminal_snapshot(
-        &self,
-        status: BackgroundSubagentStatus,
-        output: Option<String>,
-        error: Option<String>,
-    ) -> BackgroundSubagentSnapshot {
-        let mut snapshot = self.state.borrow().clone();
-        snapshot.status = status;
-        snapshot.output = output;
-        snapshot.error = error;
-        snapshot.ended_at_ms = Some(now_ms());
-        for step in &mut snapshot.steps {
-            step.activity = None;
-            if !step.status.is_terminal() {
-                // A step that never started was skipped, unless the run stopped short.
-                let never_started = step.status == SubagentStepStatus::Pending;
-                step.status = match status {
-                    BackgroundSubagentStatus::Completed if never_started => {
-                        SubagentStepStatus::Skipped
-                    }
-                    BackgroundSubagentStatus::Completed => {
-                        step.error = Some(MISSING_SUBAGENT_RESULT.to_owned());
-                        SubagentStepStatus::Failed
-                    }
-                    BackgroundSubagentStatus::Failed if never_started => {
-                        SubagentStepStatus::Skipped
-                    }
-                    BackgroundSubagentStatus::Failed => {
-                        step.error.clone_from(&snapshot.error);
-                        SubagentStepStatus::Failed
-                    }
-                    BackgroundSubagentStatus::Cancelled => SubagentStepStatus::Cancelled,
-                    BackgroundSubagentStatus::Interrupted => SubagentStepStatus::Interrupted,
-                    BackgroundSubagentStatus::Running | BackgroundSubagentStatus::Cancelling => {
-                        step.status
-                    }
-                };
-                step.ended_at_ms = snapshot.ended_at_ms;
-            }
-        }
-        snapshot.validate_completion();
-        snapshot
-    }
-
+    /// Settle this attempt while preserving siblings that are still executing.
     pub(crate) fn settle(
         &self,
         status: BackgroundSubagentStatus,
         output: Option<String>,
         error: Option<String>,
     ) -> BackgroundSubagentSnapshot {
-        let snapshot = self.terminal_snapshot(status, output, error);
-        self.flush_checkpoint_steps(&snapshot.steps);
-        self.compact_journal();
-        if let Some(persistence) = &self.persistence {
-            persistence.settle(&self.task_id, &snapshot, now_ms());
-        }
-        {
+        let snapshot = {
             let mut tasks = lock(&self.registry.tasks);
-            if let Some(task) = tasks.get_mut(&self.task_id) {
-                if let Some(inbox) = task.inbox.take() {
-                    inbox.clear_queue();
+            let task = tasks.get_mut(&self.task_id);
+            let mut snapshot = self.state.borrow().clone();
+            let ended = now_ms();
+            for (index, step) in snapshot.steps.iter_mut().enumerate() {
+                let retrying = task.as_ref().is_some_and(|task| {
+                    task.children
+                        .get(index)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|child| child.retry)
+                });
+                if !self.child.map_or(!retrying, |selected| index == selected) {
+                    continue;
                 }
-                task.children.clear();
+                if let Some(outcome) = task
+                    .as_ref()
+                    .and_then(|task| task.children.get(index))
+                    .and_then(Option::as_ref)
+                    .and_then(|control| control.take_outcome())
+                {
+                    self.record_child_outcome(index, step, outcome);
+                }
+                step.activity = None;
+                if !step.status.is_terminal() {
+                    let pending = step.status == SubagentStepStatus::Pending;
+                    step.status = match status {
+                        BackgroundSubagentStatus::Cancelled => SubagentStepStatus::Cancelled,
+                        BackgroundSubagentStatus::Interrupted => SubagentStepStatus::Interrupted,
+                        _ if pending && self.child.is_none() && error.is_none() => {
+                            SubagentStepStatus::Skipped
+                        }
+                        _ => {
+                            step.error = Some(
+                                error
+                                    .clone()
+                                    .unwrap_or_else(|| MISSING_SUBAGENT_RESULT.to_owned()),
+                            );
+                            SubagentStepStatus::Failed
+                        }
+                    };
+                    step.ended_at_ms = Some(ended);
+                } else if self.child.is_some()
+                    && status == BackgroundSubagentStatus::Failed
+                    && step.status == SubagentStepStatus::Completed
+                {
+                    step.status = SubagentStepStatus::Failed;
+                    step.error = output.clone().or_else(|| error.clone());
+                }
+            }
+
+            let mut active = false;
+            let mut superseded = self.child.is_some();
+            if let Some(task) = task {
+                if let Some(index) = self.child {
+                    task.children[index] = None;
+                } else {
+                    if let Some(inbox) = task.inbox.take() {
+                        inbox.clear_queue();
+                    }
+                    for child in &mut task.children {
+                        if child.as_ref().is_some_and(|child| !child.retry) {
+                            *child = None;
+                        }
+                    }
+                }
+                active = task.inbox.is_some() || task.children.iter().any(Option::is_some);
+                superseded = task.batch_result_superseded;
+            }
+            if !active {
+                snapshot.ended_at_ms = Some(ended);
+                if superseded {
+                    let steps = &snapshot.steps;
+                    snapshot.status = if steps
+                        .iter()
+                        .any(|step| step.status == SubagentStepStatus::Failed)
+                    {
+                        BackgroundSubagentStatus::Failed
+                    } else if steps
+                        .iter()
+                        .any(|step| step.status == SubagentStepStatus::Interrupted)
+                    {
+                        BackgroundSubagentStatus::Interrupted
+                    } else if steps
+                        .iter()
+                        .any(|step| step.status == SubagentStepStatus::Cancelled)
+                    {
+                        BackgroundSubagentStatus::Cancelled
+                    } else {
+                        BackgroundSubagentStatus::Completed
+                    };
+                } else {
+                    snapshot.status = status;
+                    snapshot.output = output;
+                    snapshot.error = error;
+                }
+                snapshot.validate_completion();
+            }
+            self.flush_checkpoint_steps(&snapshot.steps);
+            if !active {
+                self.compact_journal();
+                if let Some(persistence) = &self.persistence {
+                    persistence.settle(&self.task_id, &snapshot, ended);
+                }
             }
             self.release_threads();
             self.state.send_replace(snapshot.clone());
-        }
+            snapshot
+        };
         self.registry.publish();
         snapshot
+            .into_subagent(self.child)
+            .expect("registered subagent")
     }
 
     /// Rewrite the run's history journal from what it keeps, once it has ended.
@@ -1652,6 +1740,52 @@ impl RunHandle {
         if let Some(journal) = &self.journal {
             journal.compact();
         }
+    }
+
+    fn record_child_outcome(
+        &self,
+        index: usize,
+        step: &mut SubagentStepSnapshot,
+        outcome: ChildOutcome,
+    ) {
+        let ended = now_ms();
+        step.activity = None;
+        step.ended_at_ms = Some(ended);
+        step.last_progress_at_ms = Some(ended);
+        step.status = if outcome.cancelled {
+            SubagentStepStatus::Cancelled
+        } else if outcome.result.is_ok() {
+            SubagentStepStatus::Completed
+        } else {
+            SubagentStepStatus::Failed
+        };
+        let (completed_output, completed_value) = match outcome.result {
+            Ok(output) => {
+                step.output = Some(truncate_persisted_text(
+                    &output,
+                    MAX_SUBAGENT_STEP_OUTPUT_CHARS,
+                ));
+                step.value = outcome.value;
+                if outcome.cancelled {
+                    (None, None)
+                } else {
+                    (Some(output), step.value.clone())
+                }
+            }
+            Err(error) => {
+                step.error = Some(truncate_persisted_text(
+                    &error,
+                    MAX_SUBAGENT_STEP_OUTPUT_CHARS,
+                ));
+                (None, None)
+            }
+        };
+        self.update_checkpoint(|checkpoint| {
+            let saved = &mut checkpoint.steps[index];
+            saved.completed_output = completed_output;
+            saved.completed_value = completed_value;
+            checkpoint.step_snapshots[index] = step.clone();
+        });
     }
 
     /// Release this run's share of the session thread cap exactly once.
@@ -1666,6 +1800,7 @@ impl RunHandle {
     fn without_thread_reservation(&self) -> Self {
         Self {
             task_id: self.task_id.clone(),
+            child: self.child,
             state: self.state.clone(),
             thread_reservation: None,
             registry: self.registry.clone(),
@@ -1710,12 +1845,13 @@ impl WorkflowSubagents {
             bail!("workflow stopped before the subagent could launch");
         }
         let registration = begin()?;
+        let reference = registration.run.reference();
         state
             .settled_children
-            .retain(|existing| existing.task_id != registration.run.task_id());
+            .retain(|existing| existing.task_id != reference);
         state
             .children
-            .retain(|(existing, _)| existing.task_id() != registration.run.task_id());
+            .retain(|(existing, _)| existing.reference() != reference);
         state.children.push((
             registration.run.without_thread_reservation(),
             registration.cancellation.clone(),
@@ -1730,12 +1866,13 @@ impl WorkflowSubagents {
     pub(crate) fn snapshots(&self) -> Vec<BackgroundSubagentSnapshot> {
         let state = lock(&self.0);
         let mut snapshots = state.settled_children.clone();
-        snapshots.extend(
-            state
-                .children
-                .iter()
-                .map(|(run, _)| run.state.borrow().clone()),
-        );
+        snapshots.extend(state.children.iter().map(|(run, _)| {
+            run.state
+                .borrow()
+                .clone()
+                .into_subagent(run.child)
+                .expect("registered subagent")
+        }));
         snapshots
     }
 
@@ -1752,6 +1889,14 @@ impl WorkflowSubagents {
 
     fn stop_child(run: &RunHandle, cancellation: &CancellationToken) {
         run.update(|snapshot| {
+            if let Some(index) = run.child {
+                let step = &mut snapshot.steps[index];
+                if step.status.is_terminal() {
+                    return false;
+                }
+                step.activity = Some("stopping".to_owned());
+                return true;
+            }
             if snapshot.status != BackgroundSubagentStatus::Running {
                 return false;
             }
@@ -1765,10 +1910,17 @@ impl WorkflowSubagents {
         let children = lock(&self.0)
             .children
             .iter()
-            .map(|(run, _)| run.state.subscribe())
+            .map(|(run, _)| (run.state.subscribe(), run.child))
             .collect::<Vec<_>>();
-        for mut child in children {
-            let _ = child.wait_for(|run| run.status.is_terminal()).await;
+        for (mut state, child) in children {
+            let _ = state
+                .wait_for(|run| {
+                    child.map_or_else(
+                        || run.status.is_terminal(),
+                        |index| run.steps[index].status.is_terminal(),
+                    )
+                })
+                .await;
         }
     }
 }
@@ -1802,14 +1954,29 @@ impl SubagentExecution {
 
 impl Drop for SubagentExecution {
     fn drop(&mut self) {
+        if self.control.retry {
+            return;
+        }
         let mut tasks = lock(&self.progress.run.registry.tasks);
         if let Some(task) = tasks.get_mut(self.progress.run.task_id())
             && let Some(child) = task.children.get_mut(self.progress.index)
             && child
                 .as_ref()
                 .is_some_and(|current| std::sync::Arc::ptr_eq(current, &self.control))
+            && let Some(outcome) = self.control.take_outcome()
         {
             *child = None;
+            if let Some(reservation) = &self.progress.run.thread_reservation {
+                reservation.release_child();
+            }
+            let run = &self.progress.run;
+            run.state.send_if_modified(|snapshot| {
+                let index = self.progress.index;
+                run.record_child_outcome(index, &mut snapshot.steps[index], outcome);
+                true
+            });
+            drop(tasks);
+            run.registry.publish();
         }
     }
 }
@@ -1826,6 +1993,7 @@ impl StepProgress {
             .get(self.index)?
             .as_ref()?
             .clone();
+        *lock(&control.report) = ChildReport::Executing;
         let inbox = dispatch_inbox.map_or_else(
             || control.inbox.clone(),
             |inbox| control.inbox.with_dispatch_inbox(inbox),
@@ -1860,37 +2028,17 @@ impl StepProgress {
     }
 
     pub(crate) fn set_worktree(&self, container: PathBuf) {
-        let snapshot = {
-            let mut checkpoint = lock(&self.run.checkpoint);
-            if checkpoint.steps.len() <= self.index {
-                checkpoint
-                    .steps
-                    .resize_with(self.index + 1, SubagentStepCheckpoint::default);
-            }
+        self.run.update_checkpoint(|checkpoint| {
             checkpoint.steps[self.index].worktree_container = Some(container);
-            checkpoint.clone()
-        };
-        if let Some(persistence) = &self.run.persistence {
-            persistence.save_checkpoint(&snapshot);
-        }
+        });
     }
 
     /// Record one canonical conversation message produced by this step so a
     /// cancelled or interrupted run can resume from the exact turn boundary.
     pub(crate) fn record_message(&self, message: &crate::runtime::model::Message) {
-        let snapshot = {
-            let mut checkpoint = lock(&self.run.checkpoint);
-            if checkpoint.steps.len() <= self.index {
-                checkpoint
-                    .steps
-                    .resize_with(self.index + 1, SubagentStepCheckpoint::default);
-            }
+        self.run.update_checkpoint(|checkpoint| {
             checkpoint.steps[self.index].messages.push(message.clone());
-            checkpoint.clone()
-        };
-        if let Some(persistence) = &self.run.persistence {
-            persistence.save_checkpoint(&snapshot);
-        }
+        });
     }
 
     pub(crate) fn preparing(&self, activity: &str) {
@@ -1972,61 +2120,30 @@ impl StepProgress {
         cancelled: bool,
         value: Option<serde_json::Value>,
     ) {
-        let ended = now_ms();
-        let completed_output = (!cancelled)
-            .then(|| result.as_ref().ok().cloned())
-            .flatten();
-        let completed_value = (!cancelled && result.is_ok())
-            .then(|| value.clone())
-            .flatten();
-        self.update_step(|step| {
-            step.activity = None;
-            step.ended_at_ms = Some(ended);
-            match result {
-                Ok(output) => {
-                    step.status = if cancelled {
-                        SubagentStepStatus::Cancelled
-                    } else {
-                        SubagentStepStatus::Completed
-                    };
-                    step.output = Some(truncate_persisted_text(
-                        output,
-                        MAX_SUBAGENT_STEP_OUTPUT_CHARS,
-                    ));
-                    step.value = value;
-                }
-                Err(error) => {
-                    step.status = if cancelled {
-                        SubagentStepStatus::Cancelled
-                    } else {
-                        SubagentStepStatus::Failed
-                    };
-                    step.error = Some(truncate_persisted_text(
-                        error,
-                        MAX_SUBAGENT_STEP_OUTPUT_CHARS,
-                    ));
+        let outcome = ChildOutcome {
+            result: result.clone(),
+            cancelled,
+            value,
+        };
+        {
+            let tasks = lock(&self.run.registry.tasks);
+            if let Some(control) = tasks
+                .get(self.run.task_id())
+                .and_then(|task| task.children.get(self.index))
+                .and_then(Option::as_ref)
+            {
+                let mut report = lock(&control.report);
+                if !matches!(*report, ChildReport::Pending) {
+                    // Workspace delivery can still be using this child's checkout.
+                    *report = ChildReport::Finished(outcome);
+                    return;
                 }
             }
+        }
+        self.update_step(|step| {
+            self.run.record_child_outcome(self.index, step, outcome);
             true
         });
-        let step_snapshots = self.run.state.borrow().steps.clone();
-        let checkpoint_snapshot = {
-            let mut checkpoint = lock(&self.run.checkpoint);
-            if checkpoint.steps.len() <= self.index {
-                checkpoint
-                    .steps
-                    .resize_with(self.index + 1, SubagentStepCheckpoint::default);
-            }
-            if let Some(output) = completed_output {
-                checkpoint.steps[self.index].completed_output = Some(output);
-                checkpoint.steps[self.index].completed_value = completed_value;
-            }
-            checkpoint.step_snapshots = step_snapshots;
-            checkpoint.clone()
-        };
-        if let Some(persistence) = &self.run.persistence {
-            persistence.save_checkpoint(&checkpoint_snapshot);
-        }
     }
 }
 
@@ -2221,7 +2338,9 @@ impl BackgroundSubagentManager {
                         state,
                         inbox: None,
                         children: Vec::new(),
+                        batch_result_superseded: false,
                         histories: None,
+                        journal: None,
                         checkpoint,
                     },
                 );
@@ -2417,7 +2536,9 @@ impl BackgroundSubagentManager {
                     children: (0..reserved_threads)
                         .map(|_| Some(ChildControl::new(&cancellation)))
                         .collect(),
+                    batch_result_superseded: false,
                     histories: Some(histories.clone()),
+                    journal: journal.clone(),
                     checkpoint: Some(checkpoint.clone()),
                 },
             );
@@ -2435,39 +2556,51 @@ impl BackgroundSubagentManager {
         } else {
             None
         };
-        let registry = self.registry();
-        let thread_reservation = std::sync::Arc::new(ThreadReservation {
-            active_threads: self.active_threads.clone(),
-            reserved_threads,
-            released: AtomicBool::new(false),
-            live_task_id,
-            foreground_state: (!background).then(|| (state.clone(), registry.clone())),
-        });
+        let mut run = RunHandle {
+            task_id,
+            child: None,
+            state,
+            thread_reservation: None,
+            registry: self.registry(),
+            histories,
+            journal,
+            checkpoint,
+            persistence: self.persistence.clone(),
+        };
+        self.attach_reservation(&mut run, reserved_threads, live_task_id, background);
         self.publish_runs();
 
         Ok(RunRegistration {
-            run: RunHandle {
-                task_id,
-                state,
-                thread_reservation: Some(thread_reservation),
-                registry,
-                histories,
-                journal,
-                checkpoint,
-                persistence: self.persistence.clone(),
-            },
+            run,
             cancellation,
             inbox,
         })
+    }
+
+    fn attach_reservation(
+        &self,
+        run: &mut RunHandle,
+        reserved_threads: usize,
+        live_task_id: Option<String>,
+        background: bool,
+    ) {
+        run.thread_reservation = Some(std::sync::Arc::new(ThreadReservation {
+            active_threads: self.active_threads.clone(),
+            reserved_threads: AtomicUsize::new(reserved_threads),
+            released: AtomicBool::new(false),
+            live_task_id,
+            foreground_run: (!background).then(|| run.without_thread_reservation()),
+        }));
     }
 
     /// Inspect a terminal run and load its resumable checkpoint, validating
     /// ownership by `parent_session_id` when present.
     pub(crate) fn inspect_for_resume(
         &self,
-        task_id: &str,
+        reference: &str,
         parent_session_id: Option<&str>,
     ) -> Result<(BackgroundSubagentSnapshot, SubagentRunCheckpoint)> {
+        let (task_id, child) = subagent_target(reference)?;
         let (snapshot, checkpoint) = {
             let tasks = lock(&self.tasks);
             if let Some(task) = tasks.get(task_id) {
@@ -2492,12 +2625,7 @@ impl BackgroundSubagentManager {
         {
             bail!("subagent task {task_id:?} belongs to another session");
         }
-        if !snapshot.status.is_terminal() {
-            bail!(
-                "subagent task {task_id:?} is still {}; use send_message to steer it or task_get to inspect it",
-                snapshot.status.as_str()
-            );
-        }
+        Self::require_resumable(&snapshot, child, None)?;
         let mut checkpoint = checkpoint
             .or_else(|| {
                 self.persistence
@@ -2511,7 +2639,46 @@ impl BackgroundSubagentManager {
                 .steps
                 .resize_with(checkpoint.tasks.len(), SubagentStepCheckpoint::default);
         }
-        Ok((snapshot, checkpoint))
+        Ok((snapshot.into_subagent(child)?, checkpoint))
+    }
+
+    fn require_resumable(
+        snapshot: &BackgroundSubagentSnapshot,
+        child: Option<usize>,
+        task: Option<&BackgroundSubagentTask>,
+    ) -> Result<()> {
+        let (status, reference) = if let Some(index) = child {
+            let reference = snapshot.subagent_ref(index);
+            let step = snapshot
+                .steps
+                .get(index)
+                .with_context(|| format!("subagent {reference:?} was not found"))?;
+            if snapshot.status == BackgroundSubagentStatus::Cancelling {
+                bail!("the dispatch for {reference:?} is stopping");
+            }
+            if !snapshot.status.is_terminal() && snapshot.kind != BackgroundSubagentKind::Parallel {
+                bail!(
+                    "subagent {reference:?} shares a workspace with its active dispatch; wait for the dispatch to settle"
+                );
+            }
+            if task
+                .and_then(|task| task.children.get(index))
+                .is_some_and(Option::is_some)
+                && step.status.is_terminal()
+            {
+                bail!("subagent {reference:?} is still settling its current attempt");
+            }
+            (step.status.run_status(), reference)
+        } else {
+            (snapshot.status, snapshot.task_id.clone())
+        };
+        if !status.is_terminal() {
+            bail!(
+                "subagent {reference:?} is still {}; use send_message to steer it or task_get to inspect it",
+                status.as_str()
+            );
+        }
+        Ok(())
     }
 
     /// Reactivate a stopped/interrupted/failed/completed run in the foreground
@@ -2524,22 +2691,25 @@ impl BackgroundSubagentManager {
         turn: &CancellationToken,
     ) -> Result<(RunRegistration, SubagentRunCheckpoint)> {
         let run = self.linked_foreground_token(turn);
-        self.resume_run_with(task_id, reopen_completed, false, run)
+        self.resume_run_with(task_id, reopen_completed, false, run.clone())
+            .inspect_err(|_| run.cancel())
     }
 
     fn resume_run_with(
         &self,
-        task_id: &str,
+        reference: &str,
         reopen_completed: bool,
         background: bool,
         cancellation: CancellationToken,
     ) -> Result<(RunRegistration, SubagentRunCheckpoint)> {
-        let (prior_snapshot, mut checkpoint_data) = self.inspect_for_resume(task_id, None)?;
+        let (task_id, selected) = subagent_target(reference)?;
+        let (_, checkpoint_data) = self.inspect_for_resume(reference, None)?;
+        let prior_snapshot = self.snapshot(task_id)?;
         let restored_histories = self.restore_histories(&prior_snapshot);
         let inbox = AgentQueueHandle::new_detached();
         let resumed_at_ms = now_ms();
 
-        let (state, histories, checkpoint_arc, reserved_threads) = {
+        let (mut run, checkpoint_data, reserved_threads) = {
             let mut tasks = lock(&self.tasks);
             if !tasks.contains_key(task_id) {
                 if tasks.len() >= MAX_BACKGROUND_SUBAGENT_TASKS {
@@ -2567,12 +2737,25 @@ impl BackgroundSubagentManager {
                         state,
                         inbox: None,
                         children: Vec::new(),
+                        batch_result_superseded: false,
                         histories: restored_histories.clone(),
+                        journal: None,
                         checkpoint: Some(std::sync::Arc::new(Mutex::new(checkpoint_data.clone()))),
                     },
                 );
             }
-            if background {
+            let task = tasks.get(task_id).expect("task exists");
+            let mut next_snapshot = task.state.borrow().clone();
+            Self::require_resumable(&next_snapshot, selected, Some(task))?;
+            let target_status = selected.map_or(next_snapshot.status, |index| {
+                next_snapshot.steps[index].status.run_status()
+            });
+            if target_status == BackgroundSubagentStatus::Completed && !reopen_completed {
+                bail!(
+                    "subagent {reference:?} already completed; provide a new task to continue it"
+                );
+            }
+            if background && next_snapshot.status.is_terminal() {
                 let active = tasks
                     .values()
                     .filter(|task| !task.state.borrow().status.is_terminal())
@@ -2583,29 +2766,29 @@ impl BackgroundSubagentManager {
                     );
                 }
             }
-            let current_status = tasks
-                .get(task_id)
-                .map(|task| task.state.borrow().status)
-                .with_context(|| format!("subagent task {task_id:?} was not found"))?;
-            if !current_status.is_terminal() {
-                bail!(
-                    "subagent task {task_id:?} is still {}; use send_message to steer it or task_get to inspect it",
-                    current_status.as_str()
-                );
-            }
-
-            let step_count = checkpoint_data.tasks.len().max(prior_snapshot.steps.len());
+            let task = tasks.get_mut(task_id).expect("task exists");
+            let checkpoint = task
+                .checkpoint
+                .get_or_insert_with(|| std::sync::Arc::new(Mutex::new(checkpoint_data.clone())));
+            let mut saved = lock(checkpoint);
+            let step_count = saved.tasks.len().max(next_snapshot.steps.len());
+            saved
+                .steps
+                .resize_with(step_count, SubagentStepCheckpoint::default);
+            let kind = saved.kind;
             let should_run = |index: usize, status: SubagentStepStatus| -> bool {
+                if let Some(selected) = selected {
+                    return index == selected;
+                }
                 if status != SubagentStepStatus::Completed {
                     return true;
                 }
                 if !reopen_completed {
                     return false;
                 }
-                !matches!(checkpoint_data.kind, BackgroundSubagentKind::Chain)
-                    || index + 1 == step_count
+                !matches!(kind, BackgroundSubagentKind::Chain) || index + 1 == step_count
             };
-            let steps_to_run = prior_snapshot
+            let steps_to_run = next_snapshot
                 .steps
                 .iter()
                 .enumerate()
@@ -2623,7 +2806,6 @@ impl BackgroundSubagentManager {
                 *active += steps_to_run;
             }
 
-            let task = tasks.get_mut(task_id).expect("task exists");
             let histories = task
                 .histories
                 .clone()
@@ -2635,7 +2817,6 @@ impl BackgroundSubagentManager {
                             .collect(),
                     )
                 });
-            let mut next_snapshot = task.state.borrow().clone();
             next_snapshot.status = BackgroundSubagentStatus::Running;
             next_snapshot.ended_at_ms = None;
             next_snapshot.output = None;
@@ -2643,8 +2824,18 @@ impl BackgroundSubagentManager {
             task.children.resize_with(step_count, || None);
             for (index, step) in next_snapshot.steps.iter_mut().enumerate() {
                 if should_run(index, step.status) {
-                    task.children[index] = Some(ChildControl::new(&cancellation));
+                    task.children[index] = Some(if selected.is_some() {
+                        std::sync::Arc::new(ChildControl {
+                            cancellation: cancellation.clone(),
+                            inbox: inbox.clone(),
+                            retry: true,
+                            report: Mutex::default(),
+                        })
+                    } else {
+                        ChildControl::new(&cancellation)
+                    });
                     step.status = SubagentStepStatus::Pending;
+                    step.started_at_ms = None;
                     step.ended_at_ms = None;
                     step.output = None;
                     step.value = None;
@@ -2654,69 +2845,64 @@ impl BackgroundSubagentManager {
                         step.history_revision = lock(history)
                             .record_notice("Resumed from saved progress", resumed_at_ms);
                     }
-                    if reopen_completed && let Some(saved) = checkpoint_data.steps.get_mut(index) {
-                        saved.completed_output = None;
-                        saved.completed_value = None;
-                    }
+                    saved.steps[index].completed_output = None;
+                    saved.steps[index].completed_value = None;
                 }
             }
-            checkpoint_data.step_snapshots = next_snapshot.steps.clone();
-            let checkpoint_arc = match &task.checkpoint {
-                Some(existing) => {
-                    *lock(existing) = checkpoint_data.clone();
-                    existing.clone()
-                }
-                None => std::sync::Arc::new(Mutex::new(checkpoint_data.clone())),
-            };
-            task.cancellation = cancellation.clone();
-            task.inbox = Some(inbox.clone());
+            saved.step_snapshots = next_snapshot.steps.clone();
+            task.batch_result_superseded = selected.is_some();
+            if selected.is_none() {
+                task.cancellation = cancellation.clone();
+                task.inbox = Some(inbox.clone());
+            }
             task.histories = Some(histories.clone());
-            task.checkpoint = Some(checkpoint_arc.clone());
+            if task.journal.is_none() {
+                task.journal = self
+                    .persistence
+                    .as_ref()
+                    .and_then(|persistence| persistence.history_path(task_id))
+                    .map(|path| std::sync::Arc::new(HistoryJournal::new(path, histories.clone())));
+            }
+            if let Some(journal) = &task.journal {
+                for (index, history) in histories.iter().enumerate() {
+                    let entries = lock(history).take_unjournaled();
+                    journal.append(index, &entries);
+                }
+            }
+            if let Some(persistence) = &self.persistence {
+                register_live_persisted_task(task_id);
+                persistence.mark_running(task_id);
+                persistence.save_checkpoint(&saved);
+            }
             task.state.send_replace(next_snapshot);
-            (task.state.clone(), histories, checkpoint_arc, steps_to_run)
+            (
+                RunHandle {
+                    task_id: task_id.to_owned(),
+                    child: selected,
+                    state: task.state.clone(),
+                    thread_reservation: None,
+                    registry: self.registry(),
+                    histories,
+                    journal: task.journal.clone(),
+                    checkpoint: checkpoint.clone(),
+                    persistence: self.persistence.clone(),
+                },
+                saved.clone(),
+                steps_to_run,
+            )
         };
 
-        let journal = self
-            .persistence
-            .as_ref()
-            .and_then(|persistence| persistence.history_path(task_id))
-            .map(|path| std::sync::Arc::new(HistoryJournal::new(path, histories.clone())));
-        if let Some(journal) = &journal {
-            for (index, history) in histories.iter().enumerate() {
-                let entries = lock(history).take_unjournaled();
-                journal.append(index, &entries);
-            }
-        }
-        let live_task_id = if let Some(persistence) = &self.persistence {
-            register_live_persisted_task(task_id);
-            persistence.mark_running(task_id);
-            persistence.save_checkpoint(&checkpoint_data);
-            Some(task_id.to_owned())
-        } else {
-            None
-        };
-        let registry = self.registry();
-        let thread_reservation = std::sync::Arc::new(ThreadReservation {
-            active_threads: self.active_threads.clone(),
+        self.attach_reservation(
+            &mut run,
             reserved_threads,
-            released: AtomicBool::new(false),
-            live_task_id,
-            foreground_state: (!background).then(|| (state.clone(), registry.clone())),
-        });
+            self.persistence.as_ref().map(|_| task_id.to_owned()),
+            background,
+        );
         self.publish_runs();
 
         Ok((
             RunRegistration {
-                run: RunHandle {
-                    task_id: task_id.to_owned(),
-                    state,
-                    thread_reservation: Some(thread_reservation),
-                    registry,
-                    histories,
-                    journal,
-                    checkpoint: checkpoint_arc,
-                    persistence: self.persistence.clone(),
-                },
+                run,
                 cancellation,
                 inbox,
             },
@@ -2795,7 +2981,7 @@ impl BackgroundSubagentManager {
             .clone()
             .or_else(|| Handle::try_current().ok())
             .context("background subagents require an active Tokio runtime")?;
-        let task_id = registration.run.task_id().to_owned();
+        let task_id = registration.run.reference();
         let run_for_task = registration.run.clone();
         let cancellation = registration.cancellation;
         let inbox = registration.inbox;
@@ -2964,7 +3150,14 @@ impl BackgroundSubagentManager {
             };
             (status, control.map(|control| &control.inbox))
         } else {
-            (snapshot.status, task.inbox.as_ref())
+            let inbox = task.inbox.as_ref().or_else(|| {
+                task.children
+                    .iter()
+                    .flatten()
+                    .next()
+                    .map(|child| &child.inbox)
+            });
+            (snapshot.status, inbox)
         };
         if status == BackgroundSubagentStatus::Interrupted {
             return Ok(BackgroundSubagentMessageOutcome::Interrupted);
@@ -3089,7 +3282,10 @@ impl BackgroundSubagentManager {
         let mut tasks = lock(&self.tasks);
         for task in tasks.values_mut() {
             task.cancellation.cancel();
-            task.children.clear();
+            for child in task.children.iter().flatten() {
+                child.cancellation.cancel();
+                child.inbox.clear_queue();
+            }
             task.state.send_if_modified(|snapshot| {
                 if snapshot.status.is_terminal() {
                     false
@@ -3098,11 +3294,12 @@ impl BackgroundSubagentManager {
                     true
                 }
             });
-            if let Some(inbox) = task.inbox.take() {
+            if let Some(inbox) = &task.inbox {
                 inbox.clear_queue();
             }
         }
-        tasks.clear();
+        drop(tasks);
+        self.publish_runs();
     }
 }
 
@@ -3379,13 +3576,13 @@ where
     Fut: Future<Output = Result<T>>,
     T: Display,
 {
-    execute_indexed_subagent_invocation(invocation, |_, task| executor(task)).await
+    execute_selected_subagent_invocation(invocation, None, |_, task| executor(task)).await
 }
 
-/// [`execute_subagent_invocation`], passing each task's index in request
-/// order, which is also the index of its step in the run's snapshot.
-pub(crate) async fn execute_indexed_subagent_invocation<F, Fut, T>(
+/// Execute a dispatch, or resume one member at its original position.
+pub(crate) async fn execute_selected_subagent_invocation<F, Fut, T>(
     invocation: &SubagentInvocation,
+    selected: Option<(usize, String)>,
     executor: F,
 ) -> Result<Vec<SubagentExecutionResult<T>>>
 where
@@ -3393,6 +3590,24 @@ where
     Fut: Future<Output = Result<T>>,
     T: Display,
 {
+    if let Some((index, previous)) = selected {
+        let tasks = match invocation {
+            SubagentInvocation::Single(task) => std::slice::from_ref(task),
+            SubagentInvocation::Parallel(tasks) | SubagentInvocation::Chain(tasks) => tasks,
+        };
+        let mut task = tasks
+            .get(index)
+            .context("saved dispatch has no matching subagent")?
+            .clone();
+        validate_task(&task, "subagent task")?;
+        if matches!(invocation, SubagentInvocation::Chain(_)) {
+            task.task = task.task.replace("{previous}", &previous);
+        }
+        let result = executor(index, task.clone())
+            .await
+            .map_err(|error| format!("{error:#}"));
+        return Ok(vec![execution_result(&task, result)]);
+    }
     match invocation {
         SubagentInvocation::Single(task) => {
             validate_task(task, "single subagent task")?;
@@ -4381,40 +4596,6 @@ mod progress_tests {
         let second = manager.begin_foreground_run(start("s"), &turn).unwrap();
         turn.cancel();
         second.cancellation.cancelled().await;
-    }
-
-    #[tokio::test]
-    async fn the_indexed_executor_passes_each_tasks_step_index() {
-        let task = |agent: &str| SubagentTask {
-            agent: agent.to_owned(),
-            task: format!("{agent} task"),
-            cwd: None,
-            isolation: None,
-            owns: Vec::new(),
-            context: crate::runtime::SubagentContext::Fresh,
-            schema: None,
-        };
-        let parallel =
-            SubagentInvocation::Parallel(["a", "b", "c", "d", "e", "f"].map(task).to_vec());
-        let results = execute_indexed_subagent_invocation(&parallel, |index, task| async move {
-            Ok::<_, anyhow::Error>(format!("{index}:{}", task.agent))
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            results
-                .into_iter()
-                .map(|result| result.result.unwrap())
-                .collect::<Vec<_>>(),
-            ["0:a", "1:b", "2:c", "3:d", "4:e", "5:f"]
-        );
-        let chain = SubagentInvocation::Chain(["x", "y"].map(task).to_vec());
-        let results = execute_indexed_subagent_invocation(&chain, |index, task| async move {
-            Ok::<_, anyhow::Error>(format!("{index}:{}", task.agent))
-        })
-        .await
-        .unwrap();
-        assert_eq!(results[1].result.as_deref(), Ok("1:y"));
     }
 
     #[test]

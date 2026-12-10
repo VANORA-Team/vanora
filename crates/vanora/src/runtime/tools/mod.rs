@@ -58,7 +58,7 @@ use crate::runtime::{
         BackgroundSubagentKind, BackgroundSubagentManager, BackgroundSubagentMessageOutcome,
         BackgroundSubagentResult, BackgroundSubagentSnapshot, BackgroundSubagentStart,
         BackgroundSubagentStatus, MISSING_SUBAGENT_RESULT, RunHandle, StepProgress,
-        execute_indexed_subagent_invocation,
+        execute_selected_subagent_invocation, subagent_target,
     },
     subagent_workspace::IsolatedSubagentWorkspace,
     subagents::{SubagentDefinition, discover_agent_catalog_with_extras, strip_subagent_catalog},
@@ -2039,12 +2039,29 @@ impl SubagentResumePlan {
             .steps
             .get(index)
             .is_some_and(|saved| !saved.messages.is_empty());
-        if !has_messages {
-            return None;
-        }
-        Some(self.follow_up_task.clone().unwrap_or_else(|| {
+        self.follow_up_task.clone().or_else(|| has_messages.then(|| {
             "Execution was interrupted. Continue your assigned task from your current progress and workspace state without repeating completed work.".to_owned()
         }))
+    }
+
+    pub(super) fn selection(&self, run: Option<&RunHandle>) -> Option<(usize, String)> {
+        let index = run?.selected_child()?;
+        let previous = index
+            .checked_sub(1)
+            .and_then(|previous| {
+                self.completed_step(previous)
+                    .map(|(output, _)| output)
+                    .or_else(|| {
+                        let step = self.step_snapshots.get(previous)?;
+                        let error = step
+                            .error
+                            .as_deref()
+                            .unwrap_or_else(|| step.status.as_str());
+                        Some(format!("Subagent {} failed: {error}", step.agent))
+                    })
+            })
+            .unwrap_or_default();
+        Some((index, previous))
     }
 }
 
@@ -2071,7 +2088,7 @@ fn parse_subagent_resume(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .context("`resume` must be a non-empty taskId string")?
+        .context("`resume` must be a non-empty subagent or dispatch reference")?
         .to_owned();
     let follow_up_task = match object.get("task") {
         None => None,
@@ -2281,9 +2298,9 @@ async fn run_subagents(
         )?;
         if prior_snapshot.status == BackgroundSubagentStatus::Completed && follow_up_task.is_none()
         {
-            metadata.task_id = Some(prior_snapshot.task_id.clone());
-            metadata.snapshot = Some(prior_snapshot.clone());
-            return Ok((format_background_snapshot(&prior_snapshot, true), false));
+            bail!(
+                "subagent {resume_task_id:?} already completed; provide a new task to continue it"
+            );
         }
         let reopen_completed = prior_snapshot.status == BackgroundSubagentStatus::Completed;
         let parsed = crate::runtime::subagent_request::ParsedSubagentInvocation {
@@ -2304,7 +2321,21 @@ async fn run_subagents(
         &config.plugin_subagent_paths,
     )?;
     let tasks = invocation_tasks(&parsed.invocation);
-    for task in &tasks {
+    let target = resume_request
+        .as_ref()
+        .map(|(reference, _, _)| subagent_target(reference))
+        .transpose()?;
+    let selected = target.and_then(|(_, child)| child);
+    let executable = if let Some(index) = selected {
+        std::slice::from_ref(
+            tasks
+                .get(index)
+                .context("saved dispatch has no matching subagent")?,
+        )
+    } else {
+        &tasks
+    };
+    for task in executable {
         if !definitions.contains_key(&task.agent) {
             bail!(
                 "subagent {:?} was not found in the selected {:?} agent scope",
@@ -2313,7 +2344,7 @@ async fn run_subagents(
             );
         }
     }
-    for task in &tasks {
+    for task in executable {
         let definition = definitions
             .get(&task.agent)
             .expect("task definitions were validated");
@@ -2328,12 +2359,12 @@ async fn run_subagents(
         })?;
     }
 
-    for task in &tasks {
+    for task in executable {
         if let Some(definition) = definitions.get(&task.agent) {
             crate::runtime::subagents::validate_definition_isolation(definition)?;
         }
     }
-    let requested_project_agents = tasks
+    let requested_project_agents = executable
         .iter()
         .filter(|task| project_agent_names.contains(&task.agent))
         .map(|task| task.agent.clone())
@@ -2357,15 +2388,13 @@ async fn run_subagents(
     let running_runs = background_subagents
         .map(BackgroundSubagentManager::runs)
         .unwrap_or_default();
-    let excluded_task_id = resume_request
-        .as_ref()
-        .map(|(task_id, _, _)| task_id.as_str());
+    let excluded_task_id = target.map(|(dispatch, _)| dispatch);
     let owns_warning = crate::runtime::subagent_request::invocation_owns_overlap_warning(
         &parsed.invocation,
         &running_runs,
         excluded_task_id,
     );
-    let task_count = tasks.len();
+    let task_count = executable.len();
     if action == Some("start") && background {
         let manager = background_subagents
             .context("background subagent lifecycle is unavailable in this agent")?;
@@ -2521,7 +2550,7 @@ async fn run_subagents(
     let inbox = registration
         .as_ref()
         .map(|registration| &registration.inbox);
-    metadata.task_id = run.as_ref().map(|run| run.task_id().to_owned());
+    metadata.task_id = run.as_ref().map(RunHandle::reference);
     if let (Some(observer), Some(task_id)) =
         (&permission.on_task_started, metadata.task_id.as_deref())
     {
@@ -2580,19 +2609,25 @@ async fn run_subagents(
     } else {
         None
     };
-    if was_cancelled && let Some(snapshot) = settled {
+    if was_cancelled && let Some(snapshot) = &settled {
         let task_id = snapshot.task_id.clone();
         metadata.task_id = Some(task_id.clone());
         metadata.snapshot = Some(snapshot.clone());
         return Ok((
             format!(
                 "Subagent task {task_id} was cancelled before completion. The agent tool accepts `resume: \"{task_id}\"` for its saved conversation and worktree.\n\n{}",
-                format_background_snapshot(&snapshot, true)
+                format_background_snapshot(snapshot, true)
             ),
             true,
         ));
     }
     let (mut output, any_error, value) = result?;
+    if let Some(snapshot) = &settled
+        && snapshot.kind != BackgroundSubagentKind::Single
+    {
+        output = format_background_snapshot(snapshot, true);
+    }
+    metadata.snapshot = settled;
     metadata.value = value;
     if let Some(warning) = &owns_warning {
         output.push_str("\n\n");
@@ -2668,13 +2703,19 @@ async fn subagent_completion(
     mut runs: tokio::sync::watch::Receiver<Vec<BackgroundSubagentSnapshot>>,
     task_id: String,
 ) -> Option<crate::runtime::BackgroundInput> {
+    let (dispatch, child) = subagent_target(&task_id).ok()?;
     loop {
         {
             let snapshots = runs.borrow_and_update();
-            let snapshot = snapshots.iter().find(|run| run.task_id == task_id)?;
-            if snapshot.status.is_terminal() {
+            let snapshot = snapshots.iter().find(|run| run.task_id == dispatch)?;
+            let status = match child {
+                Some(index) => snapshot.steps.get(index)?.status.run_status(),
+                None => snapshot.status,
+            };
+            if status.is_terminal() {
+                let snapshot = snapshot.clone().into_subagent(child).ok()?;
                 return Some(crate::runtime::BackgroundInput::Notification(limit_output(
-                    format_background_snapshot(snapshot, true),
+                    format_background_snapshot(&snapshot, true),
                 )));
             }
         }
@@ -2822,7 +2863,7 @@ fn background_task_id(input: &Value) -> Result<&str> {
         .context("subagent lifecycle action requires a non-empty taskId")
 }
 
-fn format_background_snapshot(
+pub(crate) fn format_background_snapshot(
     snapshot: &BackgroundSubagentSnapshot,
     include_output: bool,
 ) -> String {
@@ -2927,9 +2968,16 @@ async fn execute_subagent_work(
 ) -> Result<(String, bool)> {
     let background_subagents = background_subagents.cloned();
     let unisolated = invocation_tasks(&invocation).iter().all(|task| {
-        definitions.get(&task.agent).is_some_and(|definition| {
+        definitions.get(&task.agent).is_none_or(|definition| {
             definition.isolation == crate::runtime::SubagentIsolation::None
         })
+    }) && resume.is_none_or(|plan| {
+        plan.shared_worktree_container.is_none()
+            && run
+                .as_ref()
+                .and_then(RunHandle::selected_child)
+                .and_then(|index| plan.step_checkpoint(index))
+                .is_none_or(|saved| saved.worktree_container.is_none())
     });
     if unisolated {
         return execute_unisolated_work(
@@ -2949,6 +2997,7 @@ async fn execute_subagent_work(
         )
         .await;
     }
+    let selected = resume.and_then(|plan| plan.selection(run.as_ref()));
     let step = |index: usize| run.as_ref().map(|run| run.step(index));
     let managed_root = config
         .agent_user_dir
@@ -2963,8 +3012,9 @@ async fn execute_subagent_work(
         SubagentInvocation::Parallel(tasks) => {
             // Every parallel child creates its own branch/worktree. A failed
             // setup is a task error; it never falls back to the parent tree.
-            let results = execute_indexed_subagent_invocation(
+            let results = execute_selected_subagent_invocation(
                 &SubagentInvocation::Parallel(tasks),
+                selected,
                 |index, task| {
                     let completed = resume.and_then(|plan| plan.completed_step(index));
                     let step = step(index);
@@ -3027,14 +3077,24 @@ async fn execute_subagent_work(
                             cancellation,
                             inbox,
                             background_subagents.as_ref(),
-                            step,
+                            step.clone(),
                             step_resume.map(|saved| saved.messages.as_slice()),
                             prompt_override,
                         )
                         .await;
                         let delivery = match isolated.finish().await {
                             Ok(delivery) => delivery,
-                            Err(error) => isolated.failure_delivery(&format!("{error:#}")),
+                            Err(error) => {
+                                let delivery = isolated.failure_delivery(&format!("{error:#}"));
+                                let error = match result {
+                                    Ok(_) => delivery,
+                                    Err(error) => format!("{error:#}\n\n{delivery}"),
+                                };
+                                if let Some(step) = &step {
+                                    step.finished(&Err(error.clone()), cancellation.is_cancelled());
+                                }
+                                return Err(anyhow::Error::msg(error));
+                            }
                         };
                         match result {
                             Ok(output) => Ok(format!("{output}\n\n{delivery}")),
@@ -3065,51 +3125,52 @@ async fn execute_subagent_work(
             if let Some(run) = &run {
                 run.set_shared_worktree(isolated.container_path().to_path_buf());
             }
-            let results = execute_indexed_subagent_invocation(&invocation, |index, task| {
-                let completed = resume.and_then(|plan| plan.completed_step(index));
-                let step = step(index);
-                let step_resume = resume.and_then(|plan| plan.step_checkpoint(index));
-                let prompt_override = resume.and_then(|plan| plan.prompt_override(index));
-                let definition = definitions.get(&task.agent).cloned();
-                let isolated = isolated.clone();
-                let config = config.clone();
-                let interaction = interaction.clone();
-                let cancellation = cancellation.clone();
-                let background_subagents = background_subagents.clone();
-                let permission = permission.clone();
-                async move {
-                    if let Some((output, _)) = completed {
-                        return Ok(output);
+            let results =
+                execute_selected_subagent_invocation(&invocation, selected, |index, task| {
+                    let completed = resume.and_then(|plan| plan.completed_step(index));
+                    let step = step(index);
+                    let step_resume = resume.and_then(|plan| plan.step_checkpoint(index));
+                    let prompt_override = resume.and_then(|plan| plan.prompt_override(index));
+                    let definition = definitions.get(&task.agent).cloned();
+                    let isolated = isolated.clone();
+                    let config = config.clone();
+                    let interaction = interaction.clone();
+                    let cancellation = cancellation.clone();
+                    let background_subagents = background_subagents.clone();
+                    let permission = permission.clone();
+                    async move {
+                        if let Some((output, _)) = completed {
+                            return Ok(output);
+                        }
+                        let execution = step.as_ref().and_then(|step| step.execution(inbox));
+                        let cancellation = execution
+                            .as_ref()
+                            .map_or(&cancellation, |execution| execution.cancellation());
+                        let inbox = execution
+                            .as_ref()
+                            .map(|execution| execution.inbox())
+                            .or(inbox);
+                        let definition = definition.ok_or_else(|| {
+                            anyhow::anyhow!("subagent {:?} was not found", task.agent)
+                        })?;
+                        run_isolated_subagent_task(
+                            task,
+                            definition,
+                            &isolated,
+                            &config,
+                            &permission,
+                            interaction.as_ref(),
+                            cancellation,
+                            inbox,
+                            background_subagents.as_ref(),
+                            step,
+                            step_resume.map(|saved| saved.messages.as_slice()),
+                            prompt_override,
+                        )
+                        .await
                     }
-                    let execution = step.as_ref().and_then(|step| step.execution(inbox));
-                    let cancellation = execution
-                        .as_ref()
-                        .map_or(&cancellation, |execution| execution.cancellation());
-                    let inbox = execution
-                        .as_ref()
-                        .map(|execution| execution.inbox())
-                        .or(inbox);
-                    let definition = definition.ok_or_else(|| {
-                        anyhow::anyhow!("subagent {:?} was not found", task.agent)
-                    })?;
-                    run_isolated_subagent_task(
-                        task,
-                        definition,
-                        &isolated,
-                        &config,
-                        &permission,
-                        interaction.as_ref(),
-                        cancellation,
-                        inbox,
-                        background_subagents.as_ref(),
-                        step,
-                        step_resume.map(|saved| saved.messages.as_slice()),
-                        prompt_override,
-                    )
-                    .await
-                }
-            })
-            .await?;
+                })
+                .await?;
             let (mut output, mut any_error) =
                 format_subagent_results(results, &definitions, &config);
             let delivery = match isolated.finish().await {
@@ -3143,7 +3204,8 @@ async fn execute_unisolated_work(
     resume: Option<&SubagentResumePlan>,
 ) -> Result<(String, bool)> {
     let background_subagents = background_subagents.cloned();
-    let results = execute_indexed_subagent_invocation(&invocation, |index, task| {
+    let selected = resume.and_then(|plan| plan.selection(run.as_ref()));
+    let results = execute_selected_subagent_invocation(&invocation, selected, |index, task| {
         let completed = resume.and_then(|plan| plan.completed_step(index));
         let step = run.as_ref().map(|run| run.step(index));
         let step_resume = resume.and_then(|plan| plan.step_checkpoint(index));

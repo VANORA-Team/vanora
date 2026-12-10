@@ -373,7 +373,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "properties":{
                     "agent":{"type":"string"},
                     "task":{"type":"string"},
-                    "resume":{"type":"string","minLength":1,"description":"Task ID of a cancelled, interrupted, failed, or completed subagent run to resume from its saved conversation and worktree."},
+                    "resume":{"type":"string","minLength":1,"description":"Reference returned by task_get for a subagent to resume from its conversation and worktree. A completed subagent requires a new task. The dispatch ID resumes the dispatch as a whole."},
                     "tasks":{"type":"array","description":"Concurrent assignments with one shared run ID and inbox.","minItems":1,"maxItems":8,"items":subagent_task},
                     "chain":{"type":"array","description":"Ordered assignments. Each receives the previous output.","minItems":1,"maxItems":8,"items":subagent_task},
                     "cwd":{"type":"string"},
