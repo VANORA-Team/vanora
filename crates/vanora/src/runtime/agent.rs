@@ -787,6 +787,7 @@ async fn run_prompt_body(
     let mut pending_mid_convo: Option<Vec<MidConvoUpdate>>;
     let mut turn = start_turn;
     let mut working_on_goal_alone = automatic_goal;
+    const GOAL_CONTINUATION_STOPPED: &str = "Automatic goal continuation stopped";
     loop {
         if let Some(workspace_undo) = workspace_undo.as_deref_mut() {
             workspace_undo.finish().await?;
@@ -798,10 +799,12 @@ async fn run_prompt_body(
                 append_message(messages, message, persist)?;
             }
             if working_on_goal_alone
-                && control.stopped_automatic()
-                && goal.active().is_none()
+                && control.stopped_automatic(goal)
                 && queued_for_turn.is_empty()
             {
+                if retry_attempt > 0 {
+                    emit_retry_aborted(sink, retry_attempt, GOAL_CONTINUATION_STOPPED)?;
+                }
                 return Ok(RunPromptOutcome::Completed(false));
             }
         }
@@ -1020,7 +1023,10 @@ async fn run_prompt_body(
                 )?;
                 request_view = None;
             }
-            if working_on_goal_alone && control.stopped_automatic() && goal.active().is_none() {
+            if working_on_goal_alone && control.stopped_automatic(goal) {
+                if retry_attempt > 0 {
+                    emit_retry_aborted(sink, retry_attempt, GOAL_CONTINUATION_STOPPED)?;
+                }
                 return Ok(RunPromptOutcome::Completed(false));
             }
             tool_specs = catalog.visible(
@@ -1797,8 +1803,14 @@ async fn run_prompt_body(
         let response_tokens = usage.as_ref().map_or(0, ProviderUsage::goal_tokens);
         request_clock.account(goal, request_started + duration, response_tokens);
         if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
-            let context_overflow = stop_reason.as_deref() == Some("error")
+            let goal_stopped = |goal: &GoalState| {
+                working_on_goal_alone
+                    && live_goals.is_some_and(|control| control.stopped_automatic(goal))
+            };
+            let can_recover = stop_reason.as_deref() == Some("error")
                 && !cancellation.is_cancelled()
+                && !goal_stopped(goal);
+            let context_overflow = can_recover
                 && (retry_observation
                     .response
                     .as_ref()
@@ -1856,10 +1868,7 @@ async fn run_prompt_body(
                     }
                 }
             }
-            if stop_reason.as_deref() == Some("error")
-                && !cancellation.is_cancelled()
-                && let Some(delay_ms) = retry_delay
-            {
+            if can_recover && let Some(delay_ms) = retry_delay {
                 let failed_message_index = messages.len().saturating_sub(1);
                 persist_retry_exclusion(failed_message_index, "auto_retry")?;
                 retry_excluded_messages.insert(failed_message_index);
@@ -1898,18 +1907,29 @@ async fn run_prompt_body(
                 let delay_result = crate::runtime::SessionGoalControl::while_running(
                     live_goals,
                     Box::pin(delay),
-                    |control| control.apply_pending(goal, todos, persist_goal, sink),
+                    |control| {
+                        control.apply_pending(goal, todos, persist_goal, sink)?;
+                        if goal_stopped(goal) {
+                            retry_cancellation.cancel();
+                        }
+                        Ok(())
+                    },
                 )
-                .await?;
+                .await;
                 retry_control.clear_retry_delay();
-                match delay_result {
+                match delay_result? {
                     0 => {
                         emit_retry_aborted(sink, retry_attempt, "Request was aborted")?;
                         sink(AgentEvent::AgentCancelled)?;
                         return Ok(RunPromptOutcome::Completed(true));
                     }
                     1 => {
-                        emit_retry_aborted(sink, retry_attempt, "Retry was aborted")?;
+                        let reason = if goal_stopped(goal) {
+                            GOAL_CONTINUATION_STOPPED
+                        } else {
+                            "Retry was aborted"
+                        };
+                        emit_retry_aborted(sink, retry_attempt, reason)?;
                         return Ok(RunPromptOutcome::Completed(false));
                     }
                     _ => {}

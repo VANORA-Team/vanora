@@ -97,8 +97,8 @@ impl SessionGoalControl {
             .map(|(_, id)| id)
     }
 
-    pub(crate) fn stopped_automatic(&self) -> bool {
-        self.stopped_automatic.load(Ordering::Relaxed)
+    pub(crate) fn stopped_automatic(&self, goal: &GoalState) -> bool {
+        self.stopped_automatic.load(Ordering::Relaxed) && goal.active().is_none()
     }
 
     pub(crate) fn take_objective_update(&self, goal: &GoalState) -> Option<String> {

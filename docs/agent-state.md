@@ -26,6 +26,7 @@ goal.
 
 A paused goal waits for `/goal resume` before continuing automatically. New
 user requests follow the session's current tool permissions during the pause.
+Pausing also ends a pending retry wait for automatic goal work.
 
 While a goal is active, each request's system prompt includes the objective,
 success criteria, verification surface, constraints, and progress. Elapsed time

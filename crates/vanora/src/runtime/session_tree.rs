@@ -1955,6 +1955,86 @@ pub(crate) mod branch_navigation_tests {
     }
 
     #[tokio::test]
+    async fn paused_goal_ends_the_pending_retry_and_allows_resume() {
+        use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
+
+        let directory = tempfile::tempdir().unwrap();
+        let transport = MockTransport::with_responses(vec![
+            MockResponse::new(503, r#"{"error":{"message":"server unavailable"}}"#),
+            MockResponse::new(200, summary_sse("Resumed.", 0)),
+        ]);
+        let mut config = run_config(directory.path());
+        config.request_options.http_transport = Some(transport.clone());
+        config.request_options.max_retries = Some(0);
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let mut session = AgentSession::create(config, store).unwrap();
+        session.set_auto_retry_enabled(true).unwrap();
+        session.retry_policy.base_delay_ms = 60_000;
+        session.retry_policy.max_agent_delay_ms = 60_000;
+        session
+            .apply_goal_action(&json!({
+                "action": "set",
+                "objective": "Verify the migration",
+                "automatic_turn_limit": 1,
+            }))
+            .unwrap();
+
+        let cancellation = CancellationToken::new();
+        let control = session.begin_live_goals();
+        let mut events = Vec::new();
+        let mut pause_on_retry = |event| {
+            if matches!(event, AgentEvent::AutoRetryStart { .. }) {
+                control.submit(json!({"action": "pause"}), |reply| reply.map(|_| ()));
+            }
+            events.push(event);
+            Ok(())
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            session.continue_goal(&cancellation, &mut pause_on_retry),
+        )
+        .await
+        .expect("pausing should end the wait immediately")
+        .unwrap();
+        drop(control);
+
+        assert_eq!(transport.request_count(), 1);
+        assert_eq!(
+            session.goal_state().current().unwrap().status,
+            GoalStatus::Paused
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::AutoRetryEnd {
+                success: false,
+                attempt: 1,
+                ..
+            }
+        )));
+
+        session
+            .apply_goal_action(&json!({"action": "resume"}))
+            .unwrap();
+        assert_eq!(
+            session.goal_state().current().unwrap().status,
+            GoalStatus::Active
+        );
+        let mut resumed = false;
+        assert!(
+            session
+                .continue_goal(&cancellation, &mut |event| {
+                    resumed |=
+                        matches!(event, AgentEvent::TextDelta { text } if text == "Resumed.");
+                    Ok(())
+                })
+                .await
+                .unwrap()
+        );
+        assert!(resumed);
+        assert_eq!(transport.request_count(), 2);
+    }
+
+    #[tokio::test]
     async fn plan_mode_suppresses_goal_continuation() {
         let directory = tempfile::tempdir().unwrap();
         let transport = Arc::new(SummaryTransport::new("idle"));
