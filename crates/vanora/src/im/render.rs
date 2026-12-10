@@ -604,7 +604,12 @@ impl Renderer {
 
     /// The message documents for the current state.
     pub fn documents(&self) -> Vec<Document> {
-        text_documents(&self.body(), self.unit, self.max_len)
+        self.documents_for(&self.body())
+    }
+
+    /// Apply this run's original text limits to native or plugin-rendered markdown.
+    pub(crate) fn documents_for(&self, markdown: &str) -> Vec<Document> {
+        text_documents(markdown, self.unit, self.max_len)
     }
 }
 

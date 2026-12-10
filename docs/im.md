@@ -98,6 +98,7 @@ Channel entry fields:
 | `name` | Unique name for logs and the spool directory. |
 | `adapter` | Installed plugin ID (`[a-z0-9-]+`), e.g. `telegram`, `discord`, `feishu`, `wecom`. |
 | `command` | Alternative to `adapter`: explicit executable and arguments. |
+| `presentationService` | Optional service from an enabled Vanora plugin to replace this instance's final reply markdown. Omit it for native rendering. |
 | `env` | Extra environment variables for the adapter process. |
 | `enabled` | Default `true`. |
 | `inheritEnv` | Default `true`. `false` limits the adapter to `env` plus a minimal base environment. |
@@ -118,7 +119,29 @@ vanora channel: ignoring message from 123456789 on telegram: not an owner
 (Adapters that forward all messages, such as WeCom, log with `vanora im:`.)
 Telegram, Discord, and Feishu drop non-owner messages before downloading
 attachments. Override the instance name with `*_INSTANCE` to run multiple bots
-of the same platform in one bridge.
+of the same platform in one bridge. Each connected adapter must report a unique
+instance ID, even when its configured `name` already differs.
+
+### Customizing replies on one instance
+
+Install and enable an [ordinary Wasm plugin](tui-plugins.md), then set
+`presentationService` to one of the service names in its `provides` list.
+For example, [the reply heading plugin](../examples/plugins/im-presentation/)
+uses `im.example.reply-heading`. Other channel entries still render natively.
+The embedded bridge uses the server's plugin catalog. A standalone `vanora im`
+loads only the requested user Wasm services and their Wasm dependencies,
+without an active workspace. It does not launch process plugins. Use `--agent-dir` to select the user configuration
+directory and `--config` to select the bridge file. Restart the bridge after
+editing `im.json`. After changing the enabled state on disk, restart a
+standalone bridge or reload the embedded server's plugin catalog.
+
+The service receives `render` requests with the configured `instance` name,
+`defaultMarkdown`, and `settled: true`. It may return new markdown or `null` to
+keep the native reply. Missing, disabled, failed, or slow services leave the
+reply unchanged. A trapped guest is skipped until it recovers on an ordinary
+plugin call or is reloaded. This setting does not alter streaming updates, destinations,
+delivery, commands, or approvals. Only opt in with a plugin you trust to see
+that instance's final replies.
 
 ## Using the bot
 

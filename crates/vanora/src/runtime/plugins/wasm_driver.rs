@@ -9,8 +9,8 @@ use std::{
 };
 
 use crate::wasm_host::{
-    ContextItemMeta, ContextProjectionPatch, HostBridge, PluginKvConfig, PluginKvStore, SessionCtx,
-    WasmPluginHost, WasmPluginHostConfig,
+    ContextItemMeta, ContextProjectionPatch, HostBridge, NoopHostBridge, PluginKvConfig,
+    PluginKvStore, SessionCtx, WasmPluginHost, WasmPluginHostConfig,
 };
 use indexmap::IndexMap;
 use serde::Deserialize;
@@ -231,6 +231,45 @@ impl RuntimeHost {
                 "process plugins do not implement handle-service",
             )),
         }
+    }
+
+    /// Best-effort, session-free service dispatch for optional text projections.
+    pub(crate) async fn try_handle_service(
+        &self,
+        service: &str,
+        method: &str,
+        payload_json: &str,
+        budget: std::time::Duration,
+    ) -> PluginResult<String> {
+        let Self::Wasm(runtime) = self else {
+            return Err(PluginError::new(
+                PluginErrorCode::Unsupported,
+                "process plugins do not implement handle-service",
+            ));
+        };
+        let guard = runtime.instance.try_read().map_err(|_| {
+            PluginError::for_plugin(
+                PluginErrorCode::InvalidState,
+                runtime.plugin.clone(),
+                "plugin instance is busy",
+            )
+        })?;
+        let host = guard.as_ref().ok_or_else(|| {
+            PluginError::for_plugin(
+                PluginErrorCode::InvalidState,
+                runtime.plugin.clone(),
+                "wasm plugin instance is shut down",
+            )
+        })?;
+        host.try_handle_service(
+            service,
+            method,
+            payload_json,
+            Arc::new(NoopHostBridge),
+            budget,
+        )
+        .await
+        .map_err(|error| wasm_err_to_plugin(runtime.plugin.clone(), error))
     }
 
     #[allow(clippy::too_many_arguments)]

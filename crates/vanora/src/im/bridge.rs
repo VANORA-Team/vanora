@@ -1,13 +1,14 @@
 //! The bridge: channel registry, per-chat actors, and inbound dispatch.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
 use crate::client::RemoteServerClient;
 use crate::im::channel::{AdapterRecord, BridgeRecord};
+use crate::runtime::plugins::PluginManager;
 use anyhow::{Context, Result, bail};
 use tokio::{
     sync::mpsc,
@@ -22,6 +23,7 @@ const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 use crate::im::{
     binding::{self, ActorContext, ActorMessage, BindingKey},
     config::{GroupConfig, ImConfig, group_for},
+    presentation::Presentation,
     state::State,
     supervisor::{Channel, InboundRecord},
 };
@@ -41,6 +43,7 @@ struct BridgeInner {
     /// `ownerDmChatId` back to the owning group's [`BindingKey`].
     owner_dm_tokens: Arc<Mutex<HashMap<String, BindingKey>>>,
     channels: HashMap<String, Arc<Channel>>,
+    presentations: HashMap<String, Presentation>,
     actors: Mutex<Actors>,
 }
 
@@ -58,7 +61,39 @@ struct ActorWorker {
 impl Bridge {
     /// Open the bridge state and prepare its channels for inbound records.
     pub async fn start(config: ImConfig, channels: Vec<Channel>) -> Result<Self> {
+        Self::start_with_plugins(config, channels, None).await
+    }
+
+    /// Open the bridge with an optional ordinary plugin catalog for configured presentation services.
+    pub async fn start_with_plugins(
+        config: ImConfig,
+        channels: Vec<Channel>,
+        plugins: Option<Arc<PluginManager>>,
+    ) -> Result<Self> {
         config.validate()?;
+        let mut instances = HashSet::new();
+        for channel in &channels {
+            if !instances.insert(&channel.instance) {
+                bail!(
+                    "multiple adapters reported instance {:?}; configure distinct adapter instance IDs",
+                    channel.instance
+                );
+            }
+        }
+        let presentations = plugins.map_or_else(HashMap::new, |plugins| {
+            config
+                .channels
+                .iter()
+                .filter(|entry| entry.enabled)
+                .filter_map(|entry| {
+                    let service = entry.presentation_service.as_deref()?;
+                    Some((
+                        entry.name.clone(),
+                        Presentation::new(plugins.clone(), service),
+                    ))
+                })
+                .collect()
+        });
         let token = config.server_token()?;
         let client = RemoteServerClient::new(&config.require_server()?.url, token)
             .context("create the Vanora server client")?;
@@ -76,6 +111,7 @@ impl Bridge {
                 groups: Arc::new(config.groups),
                 owner_dm_tokens: Arc::new(Mutex::default()),
                 channels: registry,
+                presentations,
                 actors: Mutex::default(),
             }),
         };
@@ -293,6 +329,7 @@ impl Bridge {
                         client: self.inner.client.clone(),
                         channel: channel.clone(),
                     },
+                    self.inner.presentations.get(&channel.name).cloned(),
                     move |receiver| {
                         let Some(bridge) = bridge.upgrade() else {
                             return true;

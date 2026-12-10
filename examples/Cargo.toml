@@ -5,6 +5,7 @@ members = [
     "plugins/im/feishu",
     "plugins/im/telegram",
     "plugins/im/wecom",
+    "plugins/im-presentation",
 ]
 resolver = "3"
 

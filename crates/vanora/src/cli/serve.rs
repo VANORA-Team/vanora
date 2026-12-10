@@ -303,9 +303,13 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
         Some(im_config) => {
             let server = embedded_im_server(&im_config, address, tls.is_some(), &owner_token)?;
             Some(
-                Box::pin(crate::im::start(im_config, Some(server)))
-                    .await
-                    .context("start the IM bridge")?,
+                Box::pin(crate::im::start_with_plugins(
+                    im_config,
+                    Some(server),
+                    Some(plugin_manager.clone()),
+                ))
+                .await
+                .context("start the IM bridge")?,
             )
         }
         None => None,

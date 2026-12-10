@@ -12,6 +12,7 @@ pub mod commands;
 pub mod config;
 pub mod interactions;
 pub mod pacing;
+mod presentation;
 pub mod render;
 mod runtime;
 pub mod setup;
@@ -23,5 +24,6 @@ pub use bridge::{Bridge, forward_inbound};
 pub use config::{
     ChannelConfig, GroupConfig, GroupMemberConfig, GroupMemberRole, ImConfig, ServerConfig,
 };
+pub(crate) use runtime::start_with_plugins;
 pub use runtime::{RunningBridge, run, start};
 pub use supervisor::{Channel, InboundRecord, spawn_channels};

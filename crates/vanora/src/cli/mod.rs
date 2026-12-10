@@ -341,6 +341,9 @@ enum WorkspaceTrustAction {
     after_help = "To run the bridge inside the server instead, use `vanora serve --im [FILE]`."
 )]
 struct ImArgs {
+    /// Directory for Vanora configuration and ordinary plugins.
+    #[arg(long, value_name = "DIR")]
+    agent_dir: Option<PathBuf>,
     /// Path to the IM bridge configuration.
     #[arg(long, value_name = "FILE", default_value = "~/.vanora/im.json")]
     config: PathBuf,
@@ -660,6 +663,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
     if argv.get(1).is_some_and(|argument| argument == "im") {
         let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
         let args = ImArgs::parse_from(std::iter::once(program).chain(argv.into_iter().skip(2)));
+        crate::runtime::set_agent_dir_override(args.agent_dir);
         crate::im::run(&args.config).await?;
         return Ok(ExitCode::SUCCESS);
     }

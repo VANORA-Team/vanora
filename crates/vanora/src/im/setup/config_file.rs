@@ -419,6 +419,7 @@ mod tests {
                 {
                     "name": "telegram",
                     "command": ["old-adapter"],
+                    "presentationService": "im.example.reply-heading",
                     "inheritEnv": false,
                     "enabled": false,
                     "env": { "TELEGRAM_BOT_TOKEN": "old", "HTTPS_PROXY": "http://proxy:3128" }
@@ -435,6 +436,7 @@ mod tests {
         assert!(telegram.get("command").is_none());
         assert_eq!(telegram["enabled"], true);
         assert_eq!(telegram["inheritEnv"], false);
+        assert_eq!(telegram["presentationService"], "im.example.reply-heading");
         assert_eq!(
             telegram["env"],
             json!({ "HTTPS_PROXY": "http://proxy:3128" }),

@@ -125,6 +125,9 @@ pub struct ChannelConfig {
     /// channel protocol on standard input and output.
     #[serde(default)]
     pub command: Vec<String>,
+    /// Optional service from an enabled Vanora plugin to render final replies.
+    #[serde(default)]
+    pub presentation_service: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default = "enabled_by_default")]
@@ -295,6 +298,18 @@ impl ServerConfig {
 
 impl ChannelConfig {
     fn validate(&self) -> Result<()> {
+        if let Some(service) = &self.presentation_service
+            && (service.is_empty()
+                || service.len() > 128
+                || !service.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b':' | b'-' | b'_')
+                }))
+        {
+            bail!(
+                "channel {:?} has an invalid presentationService name",
+                self.name
+            );
+        }
         match (&self.adapter, self.command.first()) {
             (Some(_), Some(_)) => {
                 bail!(
@@ -603,11 +618,31 @@ mod tests {
     fn minimal_configuration_is_accepted() {
         let config = config(minimal()).expect("valid");
         assert_eq!(config.locale, "en");
+        assert!(config.channels[0].presentation_service.is_none());
         assert!(
             config
                 .state
                 .to_string_lossy()
                 .contains(".vanora/im/state.sqlite")
+        );
+    }
+
+    #[test]
+    fn presentation_service_is_optional_and_must_name_a_service() {
+        let mut value = minimal();
+        value["channels"][0]["presentationService"] = "im.example.reply-heading".into();
+        assert_eq!(
+            config(value.clone()).unwrap().channels[0]
+                .presentation_service
+                .as_deref(),
+            Some("im.example.reply-heading")
+        );
+        value["channels"][0]["presentationService"] = " wrong ".into();
+        assert!(
+            config(value)
+                .unwrap_err()
+                .to_string()
+                .contains("presentationService")
         );
     }
 

@@ -56,6 +56,36 @@ fn outcome_unknown(message: String) -> anyhow::Error {
     anyhow::Error::new(OutcomeUnknown).context(message)
 }
 
+/// Maps each negotiated instance to its channel for the life of this bridge.
+///
+/// Bindings, owners, and the outbox are keyed by instance, so two configured
+/// channels must never claim the same one, while a restarted adapter keeps the
+/// instance it negotiated first. Distinct channel names can point the same
+/// adapter at one account, so the handshake alone cannot catch a duplicate.
+#[derive(Debug, Default)]
+struct InstanceReservations {
+    claims: Mutex<HashMap<String, String>>,
+}
+
+impl InstanceReservations {
+    /// Claim `instance` for `channel`. A channel re-claiming the instance it
+    /// already holds succeeds, because it restarted; another channel claiming
+    /// it is a conflict that names the owner.
+    fn claim(&self, channel: &str, instance: &str) -> std::result::Result<(), String> {
+        let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
+        match claims.get(instance) {
+            Some(owner) if owner == channel => Ok(()),
+            Some(owner) => Err(format!(
+                "{owner:?} already claimed it; configure distinct instances"
+            )),
+            None => {
+                claims.insert(instance.to_owned(), channel.to_owned());
+                Ok(())
+            }
+        }
+    }
+}
+
 /// One inbound adapter record tagged with the channel that produced it.
 #[derive(Clone, Debug)]
 pub struct InboundRecord {
@@ -110,6 +140,8 @@ struct ChannelRuntime {
     /// one `server.tokenEnv` names.
     secret_env: Vec<String>,
     shared: Arc<ChannelShared>,
+    /// Instances claimed by the other channels started by the same bridge.
+    reservations: Arc<InstanceReservations>,
 }
 
 impl Channel {
@@ -212,8 +244,9 @@ impl Channel {
 /// Start every enabled adapter and wait for its handshake.
 ///
 /// A startup failure shuts down the channels that already started and is
-/// returned to the caller. Later adapter exits are retried with bounded
-/// exponential backoff.
+/// returned to the caller. A channel whose adapter reports an instance that
+/// another channel already claimed is such a failure. Later adapter exits are
+/// retried with bounded exponential backoff.
 pub async fn spawn_channels(
     config: &ImConfig,
     inbound: mpsc::Sender<InboundRecord>,
@@ -234,6 +267,7 @@ pub(crate) async fn spawn_channels_with_extra_secrets(
     spool_root: &Path,
 ) -> Result<Vec<Channel>> {
     let secret_env = collect_secret_env(config, extra_secret_env);
+    let reservations = Arc::new(InstanceReservations::default());
     let mut channels = Vec::new();
     for channel in config.channels.iter().filter(|channel| channel.enabled) {
         let spool_dir = spool_root.join(sanitize_name(&channel.name));
@@ -249,6 +283,7 @@ pub(crate) async fn spawn_channels_with_extra_secrets(
             owners: config.owners.clone(),
             groups: config.groups.clone(),
             secret_env: secret_env.clone(),
+            reservations: reservations.clone(),
         };
         tokio::spawn(channel_task(
             runtime,
@@ -491,12 +526,24 @@ async fn connect_once(
     {
         return ConnectOutcome::Fatal(error);
     }
+    // Both checks run before the hello_ok reply, so a rejected adapter never
+    // learns the spool directory, locale, or allowed senders and never acts.
     if let Some(instance) = runtime.shared.instance.get()
         && *instance != hello.instance
     {
         return ConnectOutcome::Fatal(anyhow!(
             "adapter {:?} restarted as instance {:?} instead of {instance:?}; \
              restart the bridge to use the new instance",
+            runtime.config.name,
+            hello.instance
+        ));
+    }
+    if let Err(conflict) = runtime
+        .reservations
+        .claim(&runtime.config.name, &hello.instance)
+    {
+        return ConnectOutcome::Fatal(anyhow!(
+            "adapter {:?} reported instance {:?}, but {conflict}",
             runtime.config.name,
             hello.instance
         ));
@@ -945,6 +992,7 @@ mod tests {
             config: ChannelConfig {
                 name: "test".into(),
                 adapter: None,
+                presentation_service: None,
                 command: vec![
                     "sh".into(),
                     "-c".into(),
@@ -963,6 +1011,7 @@ mod tests {
             groups: Vec::new(),
             secret_env: Vec::new(),
             shared: Default::default(),
+            reservations: Default::default(),
         };
         let output = build_command(&runtime)
             .expect("build the adapter command")
@@ -978,6 +1027,7 @@ mod tests {
             config: ChannelConfig {
                 name: "test".into(),
                 adapter: None,
+                presentation_service: None,
                 command: vec!["adapter".into()],
                 env: BTreeMap::from([
                     ("agent_token".into(), "leak".into()),
@@ -993,6 +1043,7 @@ mod tests {
             groups: Vec::new(),
             secret_env: vec!["AGENT_TOKEN".into()],
             shared: Default::default(),
+            reservations: Default::default(),
         };
         let command = build_command(&runtime).expect("build the adapter command");
         let envs: Vec<(String, Option<String>)> = command
@@ -1095,6 +1146,7 @@ mod tests {
             config: ChannelConfig {
                 name: "fake".into(),
                 adapter: None,
+                presentation_service: None,
                 command: vec!["sh".into(), "-c".into(), script],
                 env: BTreeMap::new(),
                 enabled: true,
@@ -1106,6 +1158,7 @@ mod tests {
             groups: Vec::new(),
             secret_env: Vec::new(),
             shared: Default::default(),
+            reservations: Default::default(),
         };
         let (inbound, mut inbound_rx) = mpsc::channel(8);
         let (_outbound, outbound_rx) = mpsc::channel(8);
@@ -1130,6 +1183,25 @@ mod tests {
             .lines()
             .count();
         assert_eq!(run_count, 1, "fatal auth failure must not restart adapter");
+    }
+
+    #[test]
+    fn a_restarted_channel_keeps_its_instance_but_another_may_not_claim_it() {
+        let reservations = InstanceReservations::default();
+        reservations
+            .claim("telegram", "telegram")
+            .expect("first claim");
+        // A restarted adapter of the same channel re-claims its instance.
+        reservations
+            .claim("telegram", "telegram")
+            .expect("restart re-claims");
+        let conflict = reservations
+            .claim("telegram-work", "telegram")
+            .expect_err("another channel may not claim the instance");
+        assert!(
+            conflict.contains("\"telegram\" already claimed it"),
+            "{conflict}"
+        );
     }
 
     #[test]

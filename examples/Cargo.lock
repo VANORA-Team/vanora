@@ -2196,6 +2196,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vanora-plugin-im-presentation"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "vanora-plugin-sdk",
+]
+
+[[package]]
 name = "vanora-plugin-sdk"
 version = "0.1.0"
 dependencies = [

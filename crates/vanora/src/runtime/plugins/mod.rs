@@ -1181,6 +1181,65 @@ impl PluginManager {
         .await;
 
         let (specs, new_meta, mut errors) = discovery::build_desired_units(config);
+        self.apply_units(specs, new_meta, &mut errors).await;
+        errors
+    }
+
+    /// Loads a standalone manager holding only the user-config plugins that
+    /// provide `services`, plus the plugins their `requires` depend on.
+    ///
+    /// Unlike [`Self::reload_from_discovery`] this is not a workspace session: the
+    /// host context keeps `workspace_dir` unset (so Wasm activation is scoped to
+    /// each canonical plugin root rather than a workspace, the user config
+    /// directory, or the current directory) and only user-config/global plugin
+    /// providers are considered. Manifest discovery, trust, `plugins.lock` enable
+    /// state and configs match the ordinary load path, and Tenon still orders
+    /// activations by dependency.
+    pub(crate) async fn load_user_plugin_services(
+        user_config_dir: &Path,
+        settings: &crate::runtime::settings::VanoraSettings,
+        services: &[&str],
+    ) -> (PluginManager, Vec<PluginError>) {
+        let manager = PluginManager::empty();
+        // Discovery needs a borrowed workspace for its config shape; pointing it at
+        // the user config directory only affects relative settings paths.
+        let config = discovery::DiscoveryConfig {
+            workspace: user_config_dir,
+            user_config_dir,
+            settings,
+            cli_plugins: &[],
+            workspace_trusted: false,
+            trust_project: false,
+        };
+        let (specs, new_meta, mut errors) = discovery::build_user_service_units(&config, services);
+
+        if !specs.is_empty() {
+            manager
+                .ensure_host_context_wired(Some(user_config_dir.to_path_buf()), None)
+                .await;
+            manager.apply_units(specs, new_meta, &mut errors).await;
+        }
+        let snapshot = manager.snapshot();
+        for service in services {
+            if snapshot
+                .get_service(&tenon::ServiceKey::from(*service))
+                .is_none()
+            {
+                errors.push(PluginError::new(
+                    PluginErrorCode::InvalidState,
+                    format!("no enabled user plugin provides service {service:?}"),
+                ));
+            }
+        }
+        (manager, errors)
+    }
+
+    async fn apply_units(
+        &self,
+        specs: Vec<tenon::BatchUnitSpec<VanoraHostSpec>>,
+        new_meta: IndexMap<tenon::PluginId, UnitMeta>,
+        errors: &mut Vec<PluginError>,
+    ) {
         {
             let mut meta_guard = self
                 .inner
@@ -1200,8 +1259,6 @@ impl PluginManager {
                 errors.push(tenon_err_to_plugin(structural_err));
             }
         }
-
-        errors
     }
 
     /// Enables or disables a registered plugin at runtime, cascading suspension or activation

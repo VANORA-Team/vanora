@@ -22,8 +22,10 @@ use vanora::client::RemoteServerClient;
 use vanora::im::{Bridge, ImConfig, forward_inbound, spawn_channels};
 use vanora::runtime::{
     PermissionMode, ProviderApi, ProviderKind, RunConfig, SessionStore, ThinkingSelection,
+    plugins::{PluginManager, PluginManifest},
 };
 use vanora::server::{DurableManager, SessionManager, serve};
+use vanora::wasm_host::{ScriptedAction, ScriptedPluginSpec, build_json_scripted_component};
 
 const OWNER_TOKEN: &str = "loopback-only-vanora-im-bridge-test-token";
 const MODEL: &str = "deepseek-chat";
@@ -554,6 +556,90 @@ async fn two_instances_resume_one_session_without_copying_or_reusing_approval_ca
     harness.stop().await;
 }
 
+#[tokio::test]
+async fn ordinary_plugin_presentation_is_per_instance_and_disables_cleanly() {
+    const SERVICE: &str = "im.test.reply";
+    const PLUGIN: &str = "test-reply-presentation";
+    let directory = tempfile::tempdir().unwrap();
+    let mut spec = ScriptedPluginSpec::new();
+    spec.services.insert(
+        format!("{SERVICE}:render"),
+        ScriptedAction::ok(r#"{"markdown":"Plugin reply."}"#),
+    );
+    std::fs::write(
+        directory.path().join("plugin.wasm"),
+        build_json_scripted_component(&spec).unwrap(),
+    )
+    .unwrap();
+    let mut plugins = PluginManager::empty();
+    let manifest: PluginManifest = serde_json::from_value(json!({
+        "apiVersion": 2, "id": PLUGIN, "version": "0.1.0", "provides": [SERVICE],
+        "runtime": {"kind": "wasm", "entry": "plugin.wasm"},
+    }))
+    .unwrap();
+    plugins
+        .load_plugin(manifest, directory.path().to_path_buf())
+        .await
+        .unwrap();
+    let plugins = Arc::new(plugins);
+
+    let requests = ModelRequests::default();
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(scripted_sse_reply))
+        .with_state(ScriptedModelState {
+            requests: requests.clone(),
+            replies: Arc::new(Mutex::new(VecDeque::from([
+                sse_text_body("Default reply."),
+                sse_text_body("Default reply."),
+                sse_text_body("Native after disabling."),
+            ]))),
+        });
+    let harness = Harness::start_configured(
+        routes,
+        PermissionMode::default(),
+        Vec::new(),
+        &["echo", "phone"],
+        Some(HarnessPresentation {
+            instance: "phone",
+            service: SERVICE,
+            plugins: plugins.clone(),
+        }),
+    )
+    .await;
+    let contains = |actions: &[Value], markdown: &str| {
+        actions
+            .iter()
+            .any(|action| action["document"]["markdown"] == markdown)
+    };
+    harness.ingest("native", "Native instance").await;
+    harness
+        .wait_for_in("echo", "native reply", |actions| {
+            contains(actions, "Default reply.")
+        })
+        .await;
+    harness
+        .ingest_full("phone", "owner", "plugin", "Opted-in instance", Vec::new())
+        .await;
+    harness
+        .wait_for_in("phone", "plugin reply", |actions| {
+            contains(actions, "Plugin reply.")
+        })
+        .await;
+    assert!(!contains(&harness.actions_in("echo"), "Plugin reply."));
+
+    plugins.set_plugin_enabled(PLUGIN, false).await.unwrap();
+    harness
+        .ingest_full("phone", "owner", "disabled", "Plugin disabled", Vec::new())
+        .await;
+    harness
+        .wait_for_in("phone", "native reply after disabling", |actions| {
+            contains(actions, "Native after disabling.")
+        })
+        .await;
+    assert_eq!(requests.lock().unwrap().len(), 3);
+    harness.stop().await;
+}
+
 fn final_text(action: &Value) -> bool {
     action["document"]["markdown"]
         .as_str()
@@ -570,6 +656,12 @@ struct Harness {
     model_task: JoinHandle<()>,
     server_task: JoinHandle<()>,
     server_stop: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+struct HarnessPresentation {
+    instance: &'static str,
+    service: &'static str,
+    plugins: Arc<PluginManager>,
 }
 
 impl Harness {
@@ -590,6 +682,16 @@ impl Harness {
         permission_mode: PermissionMode,
         groups: Vec<Value>,
         instances: &[&str],
+    ) -> Self {
+        Self::start_configured(model_routes, permission_mode, groups, instances, None).await
+    }
+
+    async fn start_configured(
+        model_routes: Router,
+        permission_mode: PermissionMode,
+        groups: Vec<Value>,
+        instances: &[&str],
+        presentation: Option<HarnessPresentation>,
     ) -> Self {
         let directory = tempfile::tempdir().expect("test directory").keep();
         let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -654,14 +756,20 @@ impl Harness {
         let channels: Vec<_> = instances
             .iter()
             .map(|instance| {
-                json!({
+                let mut entry = json!({
                     "name": instance,
                     "command": [env!("CARGO_BIN_EXE_vanora-channel-echo")],
                     "env": {
                         "ECHO_INSTANCE": instance,
                         "ECHO_LOG": directory.join(format!("{instance}-actions.jsonl")),
                     },
-                })
+                });
+                if let Some(config) = &presentation
+                    && config.instance == *instance
+                {
+                    entry["presentationService"] = json!(config.service);
+                }
+                entry
             })
             .collect();
         let config: ImConfig = serde_json::from_value(json!({
@@ -679,7 +787,10 @@ impl Harness {
         let channels = spawn_channels(&config, inbound, &shutdown, &spool_root)
             .await
             .expect("start the echo adapter");
-        let bridge = Bridge::start(config, channels).await.expect("start bridge");
+        let bridge =
+            Bridge::start_with_plugins(config, channels, presentation.map(|config| config.plugins))
+                .await
+                .expect("start bridge");
         let forward = tokio::spawn(forward_inbound(bridge.clone(), inbound_rx));
 
         Self {

@@ -148,17 +148,66 @@ pub(crate) fn read_merged_locks(
     merged
 }
 
-pub(crate) fn build_desired_units(
-    config: &DiscoveryConfig<'_>,
-) -> (
+type DesiredUnits = (
     Vec<tenon::BatchUnitSpec<VanoraHostSpec>>,
     IndexMap<tenon::PluginId, UnitMeta>,
     Vec<PluginError>,
-) {
+);
+
+pub(crate) fn build_desired_units(config: &DiscoveryConfig<'_>) -> DesiredUnits {
     let mut errors = Vec::new();
     let locks = read_merged_locks(config, &mut errors);
     let discovered = discover_with_diagnostics(config, &mut |err| errors.push(err));
+    units_from_discovered(discovered, &locks, config, errors)
+}
 
+/// Select enabled Wasm providers of the requested services and their dependencies.
+pub(crate) fn build_user_service_units(
+    config: &DiscoveryConfig<'_>,
+    services: &[&str],
+) -> DesiredUnits {
+    let locks = match read_plugins_lock(config.user_config_dir) {
+        Ok(lock) => lock.plugins,
+        // A broken lockfile must not activate a provider the user disabled.
+        Err(error) => return (Vec::new(), IndexMap::new(), vec![error]),
+    };
+    let mut errors = Vec::new();
+    let mut discovered = discover_with_diagnostics(config, &mut |error| errors.push(error));
+    discovered.retain(|plugin| {
+        // The bridge can't call a process provider with a restricted host. Do
+        // not launch it, even if another selected plugin requires its service.
+        matches!(&plugin.manifest.runtime, Some(PluginRuntime::Wasm { .. }))
+            && locks
+                .get(&plugin.manifest.id)
+                .is_none_or(|entry| entry.enabled)
+    });
+    let mut needed = HashSet::new();
+    let mut pending = services.to_vec();
+    while let Some(service) = pending.pop() {
+        if needed.insert(service.to_owned()) {
+            for plugin in &discovered {
+                if plugin.manifest.provides.iter().any(|key| key == service) {
+                    pending.extend(plugin.manifest.requires.iter().map(String::as_str));
+                }
+            }
+        }
+    }
+    discovered.retain(|plugin| {
+        plugin
+            .manifest
+            .provides
+            .iter()
+            .any(|key| needed.contains(key))
+    });
+    units_from_discovered(discovered, &locks, config, errors)
+}
+
+fn units_from_discovered(
+    discovered: Vec<DiscoveredPlugin>,
+    locks: &BTreeMap<String, LockedPluginEntry>,
+    config: &DiscoveryConfig<'_>,
+    mut errors: Vec<PluginError>,
+) -> DesiredUnits {
     let mut specs = Vec::new();
     let mut meta = IndexMap::new();
 
@@ -1125,5 +1174,244 @@ mod tests {
                 .iter()
                 .all(|error| error.code == PluginErrorCode::InvalidManifest)
         );
+    }
+
+    /// Writes a scripted Wasm package into the user-config `plugins/` directory.
+    ///
+    /// Each package gets a distinct scripted body: the plugin ID must match the
+    /// manifest `id`, and duplicate digests would be indistinguishable packages.
+    fn write_user_plugin(user_config_dir: &Path, id: &str, manifest: serde_json::Value) -> PathBuf {
+        let package = user_config_dir.join("plugins").join(id);
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join("plugin.json"), manifest.to_string()).unwrap();
+        let mut spec = ScriptedPluginSpec::new();
+        spec.activate = ScriptedAction::ok(json!({ "tools": [], "commands": [] }).to_string());
+        spec.default_tui_init = Some(ScriptedAction::ok(id));
+        fs::write(
+            package.join("plugin.wasm"),
+            build_json_scripted_component(&spec).expect("compile scripted wasm component"),
+        )
+        .unwrap();
+        package
+    }
+
+    fn service_manifest(id: &str, extra: serde_json::Value) -> serde_json::Value {
+        let mut manifest = json!({
+            "apiVersion": 2,
+            "id": id,
+            "version": "0.1.0",
+            "runtime": { "kind": "wasm", "entry": "plugin.wasm" }
+        });
+        let manifest_object = manifest.as_object_mut().unwrap();
+        for (key, value) in extra.as_object().unwrap() {
+            manifest_object.insert(key.clone(), value.clone());
+        }
+        manifest
+    }
+
+    /// `im-bridge` requires `im-presentation`'s service; `chat-export` is unrelated.
+    fn write_messaging_fixture(user_config_dir: &Path) {
+        write_user_plugin(
+            user_config_dir,
+            "im-presentation",
+            service_manifest(
+                "im-presentation",
+                json!({ "provides": ["im.presentation"] }),
+            ),
+        );
+        write_user_plugin(
+            user_config_dir,
+            "im-bridge",
+            service_manifest(
+                "im-bridge",
+                json!({ "provides": ["im.bridge"], "requires": ["im.presentation"] }),
+            ),
+        );
+        write_user_plugin(
+            user_config_dir,
+            "chat-export",
+            service_manifest("chat-export", json!({ "provides": ["chat.export"] })),
+        );
+    }
+
+    #[tokio::test]
+    async fn user_service_activation_loads_selected_provider_and_its_dependencies() {
+        let user = tempdir().unwrap();
+        write_messaging_fixture(user.path());
+
+        let (manager, errors) = PluginManager::load_user_plugin_services(
+            user.path(),
+            &VanoraSettings::default(),
+            &["im.bridge"],
+        )
+        .await;
+
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut ids: Vec<String> = manager
+            .unit_summaries()
+            .iter()
+            .map(|summary| summary.id.clone())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["im-bridge", "im-presentation"]);
+
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn user_service_activation_skips_unrelated_and_disabled_plugins() {
+        let user = tempdir().unwrap();
+        write_messaging_fixture(user.path());
+        let mut lock = PluginsLockFile {
+            lock_version: 1,
+            plugins: BTreeMap::new(),
+        };
+        lock.plugins.insert(
+            "im-presentation".to_owned(),
+            LockedPluginEntry {
+                version: "0.1.0".to_owned(),
+                source: "local".to_owned(),
+                sha256: "sha256:test".to_owned(),
+                approved_permissions_hash: "sha256:test".to_owned(),
+                enabled: false,
+                config: None,
+            },
+        );
+        write_plugins_lock(user.path(), &lock).unwrap();
+
+        let (manager, errors) = PluginManager::load_user_plugin_services(
+            user.path(),
+            &VanoraSettings::default(),
+            &["im.bridge"],
+        )
+        .await;
+
+        // The disabled provider stays out of the manager, so its dependent never
+        // activates and the unrelated plugin is never considered at all.
+        assert_eq!(manager.len(), 0);
+        assert!(manager.tools().next().is_none());
+        let snapshot = manager.snapshot();
+        assert!(
+            snapshot
+                .get_service(&tenon::ServiceKey::from("im.presentation"))
+                .is_none()
+        );
+        assert!(
+            manager
+                .unit_summaries()
+                .iter()
+                .all(|unit| unit.id != "im-presentation")
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|error| error.message.contains("chat-export")),
+            "{errors:?}"
+        );
+
+        manager.shutdown_all().await;
+    }
+
+    #[test]
+    fn user_service_selection_excludes_process_providers_and_dependencies() {
+        let user = tempdir().unwrap();
+        let root = user.path().join("plugins/external");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("plugin.json"),
+            service_manifest(
+                "external",
+                json!({
+                    "provides": ["im.helper", "im.external"],
+                    "runtime": { "kind": "process", "command": ["unused"] },
+                }),
+            )
+            .to_string(),
+        )
+        .unwrap();
+        write_user_plugin(
+            user.path(),
+            "im-presentation",
+            service_manifest(
+                "im-presentation",
+                json!({ "provides": ["im.presentation"], "requires": ["im.helper"] }),
+            ),
+        );
+        let config = DiscoveryConfig {
+            workspace: user.path(),
+            user_config_dir: user.path(),
+            settings: &VanoraSettings::default(),
+            cli_plugins: &[],
+            workspace_trusted: false,
+            trust_project: false,
+        };
+
+        let (specs, meta, errors) =
+            build_user_service_units(&config, &["im.external", "im.presentation"]);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(specs.len(), 1);
+        assert!(meta.contains_key(&tenon::PluginId::new("im-presentation")));
+    }
+
+    #[tokio::test]
+    async fn user_service_activation_has_no_workspace_context() {
+        let user = tempdir().unwrap();
+        let workspace = tempdir().unwrap();
+        let provider = write_user_plugin(
+            user.path(),
+            "im-presentation",
+            service_manifest(
+                "im-presentation",
+                json!({ "provides": ["im.presentation"], "permissions": { "fs": "read" } }),
+            ),
+        );
+        // Activation must see the plugin's files, not anything in the config directory.
+        fs::write(provider.join("package-data.txt"), "inside the plugin").unwrap();
+        let mut spec = ScriptedPluginSpec::new();
+        spec.activate = ScriptedAction::Sequence {
+            steps: vec![
+                ScriptedAction::HostFsReadUtf8 {
+                    path: "package-data.txt".to_owned(),
+                },
+                ScriptedAction::ok("{}"),
+            ],
+        };
+        fs::write(
+            provider.join("plugin.wasm"),
+            build_json_scripted_component(&spec).unwrap(),
+        )
+        .unwrap();
+        // Discovery must not pick up project plugins even if one exists.
+        write_plugin(&workspace.path().join(".vanora/plugins"), "project-only");
+
+        let (manager, errors) = PluginManager::load_user_plugin_services(
+            user.path(),
+            &VanoraSettings::default(),
+            &["im.presentation"],
+        )
+        .await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(manager.len(), 1);
+
+        let host_context = manager.kernel().host_context().await;
+        assert_eq!(host_context.workspace_dir, None);
+        assert_eq!(host_context.user_config_dir.as_deref(), Some(user.path()));
+
+        // Without a workspace the Wasm activation scope is the canonical plugin
+        // root: workspace KV is unavailable instead of falling back to the user
+        // config directory or the current directory.
+        let root = provider.canonicalize().unwrap();
+        let store = crate::wasm_host::PluginKvStore::new(crate::wasm_host::PluginKvConfig::new(
+            "im-presentation",
+            user.path(),
+            None,
+        ))
+        .unwrap();
+        let error = store.get("workspace", "key").unwrap_err();
+        assert!(error.to_string().contains("workspace"), "{error}");
+        assert!(!root.join(".vanora/plugin-data").exists());
+        assert!(!user.path().join(".vanora/plugin-data").exists());
+
+        manager.shutdown_all().await;
     }
 }

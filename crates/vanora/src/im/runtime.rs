@@ -1,6 +1,6 @@
 //! Lifecycle of the IM bridge and its adapter processes.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
 use tokio::{
@@ -9,6 +9,7 @@ use tokio::{
 };
 
 use crate::im::{Bridge, ImConfig, ServerConfig, config, forward_inbound, spool, supervisor};
+use crate::runtime::{VanoraSettings, plugins::PluginManager, resolve_agent_dir};
 
 /// A started bridge: its adapters, inbound forwarding, and spool pruning.
 pub struct RunningBridge {
@@ -91,7 +92,15 @@ pub(crate) fn apply_server_override(
 /// `server` replaces the configured server; `vanora serve --im` passes its own
 /// address and owner token so the token never needs to be written down.
 /// Returns once every enabled adapter completed its handshake.
-pub async fn start(mut config: ImConfig, server: Option<ServerConfig>) -> Result<RunningBridge> {
+pub async fn start(config: ImConfig, server: Option<ServerConfig>) -> Result<RunningBridge> {
+    start_with_plugins(config, server, None).await
+}
+
+pub(crate) async fn start_with_plugins(
+    mut config: ImConfig,
+    server: Option<ServerConfig>,
+    plugins: Option<Arc<PluginManager>>,
+) -> Result<RunningBridge> {
     let extra_secret_env = apply_server_override(&mut config, server);
     config.validate()?;
     config.require_server()?;
@@ -133,7 +142,7 @@ pub async fn start(mut config: ImConfig, server: Option<ServerConfig>) -> Result
         );
     }
 
-    let bridge = match Bridge::start(config, channels).await {
+    let bridge = match Bridge::start_with_plugins(config, channels, plugins).await {
         Ok(bridge) => bridge,
         Err(error) => {
             let _ = shutdown.send(true);
@@ -162,13 +171,47 @@ pub async fn run(config_path: &Path) -> Result<()> {
             config::expand_home(config_path).display()
         )
     })?;
-    let mut bridge = start(config, None).await?;
-    let result = tokio::select! {
-        result = tokio::signal::ctrl_c() => result.context("listen for Ctrl-C"),
-        () = bridge.finished() => Ok(()),
-    };
-    bridge.stop().await;
+    let plugins = load_standalone_plugins(&config).await;
+    let result = async {
+        let mut bridge = start_with_plugins(config, None, plugins.clone()).await?;
+        let result = tokio::select! {
+            result = tokio::signal::ctrl_c() => result.context("listen for Ctrl-C"),
+            () = bridge.finished() => Ok(()),
+        };
+        bridge.stop().await;
+        result
+    }
+    .await;
+    if let Some(plugins) = plugins {
+        plugins.shutdown_all().await;
+    }
     result
+}
+
+async fn load_standalone_plugins(config: &ImConfig) -> Option<Arc<PluginManager>> {
+    let services: Vec<_> = config
+        .channels
+        .iter()
+        .filter(|entry| entry.enabled)
+        .filter_map(|entry| entry.presentation_service.as_deref())
+        .collect();
+    if services.is_empty() {
+        return None;
+    }
+    let user_config_dir = match resolve_agent_dir() {
+        Ok(directory) => directory,
+        Err(error) => {
+            eprintln!("vanora im: keeping native presentation: {error}");
+            return None;
+        }
+    };
+    let settings = VanoraSettings::read_for_user(&user_config_dir);
+    let (manager, errors) =
+        PluginManager::load_user_plugin_services(&user_config_dir, &settings, &services).await;
+    for error in errors {
+        eprintln!("vanora im: plugin: {error}");
+    }
+    Some(Arc::new(manager))
 }
 
 #[cfg(test)]

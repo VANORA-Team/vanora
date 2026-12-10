@@ -13,10 +13,10 @@ use std::{
 use tempfile::TempDir;
 use vanora::wasm_host::{
     BoxFuture, CacheStatus, ContextItemMeta, ContextProjectionPatch, DEFAULT_KV_QUOTA_BYTES,
-    HostBridge, HostHttpRequest, HostHttpResponse, KvScope, PluginKvConfig, PluginKvStore,
-    QueueMode, ScriptedAction, ScriptedContextAction, ScriptedPluginSpec, ScriptedUnitAction,
-    SecretBroker, SessionCtx, WasmCallTimeouts, WasmEngine, WasmError, WasmErrorCode,
-    WasmPluginHost, WasmPluginHostConfig, WasmResourceLimits, WasmResult,
+    HostBridge, HostHttpRequest, HostHttpResponse, KvScope, NoopHostBridge, PluginKvConfig,
+    PluginKvStore, QueueMode, ScriptedAction, ScriptedContextAction, ScriptedPluginSpec,
+    ScriptedUnitAction, SecretBroker, SessionCtx, WasmCallTimeouts, WasmEngine, WasmError,
+    WasmErrorCode, WasmPluginHost, WasmPluginHostConfig, WasmResourceLimits, WasmResult,
     build_json_scripted_component,
 };
 
@@ -752,6 +752,170 @@ async fn aot_disk_cache_hits_fast_and_heals_corrupted_cwasm() {
 
 fn second_key(wasm_bytes: &[u8]) -> String {
     WasmEngine::cache_key_for(wasm_bytes)
+}
+
+#[tokio::test]
+async fn timed_out_service_retains_the_worker_reservation_until_the_callback_exits() {
+    #[derive(Default)]
+    struct Gate {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        calls: AtomicUsize,
+    }
+    impl HostBridge for Gate {
+        fn ask_user<'a>(&'a self, _: &'a str) -> BoxFuture<'a, WasmResult<String>> {
+            Box::pin(async {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.started.notify_one();
+                tokio::time::timeout(Duration::from_secs(4), self.release.notified())
+                    .await
+                    .map_err(|_| WasmError::timeout("test gate did not close"))?;
+                Ok("answered".to_owned())
+            })
+        }
+    }
+
+    let mut spec = ScriptedPluginSpec::new();
+    spec.services.insert(
+        "demo:hold".to_owned(),
+        ScriptedAction::HostAskUser {
+            questions_json: "{}".to_owned(),
+        },
+    );
+    spec.services
+        .insert("demo:quick".to_owned(), ScriptedAction::ok("quick"));
+    let host = WasmPluginHost::load(
+        &build_json_scripted_component(&spec).unwrap(),
+        None,
+        WasmPluginHostConfig::new("service-gate"),
+    )
+    .unwrap();
+    let gate = Arc::new(Gate::default());
+    let render = host.try_handle_service(
+        "demo",
+        "hold",
+        "{}",
+        gate.clone(),
+        Duration::from_millis(300),
+    );
+    tokio::pin!(render);
+    tokio::select! {
+        () = gate.started.notified() => {}
+        result = &mut render => panic!("callback never started: {result:?}"),
+    }
+    assert_eq!(render.await.unwrap_err().code, WasmErrorCode::Timeout);
+    for _ in 0..3 {
+        let err = host
+            .try_handle_service("demo", "hold", "{}", gate.clone(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, WasmErrorCode::ResourceLimit);
+    }
+    gate.release.notify_one();
+    // Ordinary work can queue normally, then a subsequent projection can use the idle slot.
+    assert_eq!(
+        host.handle_service("demo", "quick", "{}").await.unwrap(),
+        "quick"
+    );
+    assert_eq!(
+        host.try_handle_service(
+            "demo",
+            "quick",
+            "{}",
+            Arc::new(NoopHostBridge),
+            Duration::from_secs(1)
+        )
+        .await
+        .unwrap(),
+        "quick"
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn best_effort_service_bounds_guest_cpu_and_keeps_ordinary_recovery() {
+    let mut spec = ScriptedPluginSpec::new();
+    spec.services
+        .insert("demo:loop".to_owned(), ScriptedAction::InfiniteLoop);
+    spec.services
+        .insert("demo:quick".to_owned(), ScriptedAction::ok("quick"));
+    let host = WasmPluginHost::load(
+        &build_json_scripted_component(&spec).unwrap(),
+        None,
+        WasmPluginHostConfig::new("bounded-service-cpu"),
+    )
+    .unwrap();
+    let error = host
+        .try_handle_service(
+            "demo",
+            "loop",
+            "{}",
+            Arc::new(NoopHostBridge),
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, WasmErrorCode::Timeout);
+    let trapped = tokio::time::timeout(Duration::from_secs(3), async {
+        while host.is_healthy() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    if trapped.is_err() {
+        host.abort_current_call();
+    }
+    trapped.expect("the guest loop must trap even after its caller timed out");
+    let skipped = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let result = host
+                .try_handle_service(
+                    "demo",
+                    "quick",
+                    "{}",
+                    Arc::new(NoopHostBridge),
+                    Duration::from_secs(1),
+                )
+                .await;
+            if !matches!(&result, Err(error) if error.code == WasmErrorCode::ResourceLimit) {
+                break result;
+            }
+            // An observer can see the trap before the worker drops its permit.
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the trapped worker must become idle");
+    assert_eq!(skipped.unwrap_err().code, WasmErrorCode::RuntimeError);
+    assert_eq!(host.recovery_count(), 0);
+
+    let recovered = tokio::time::timeout(
+        Duration::from_secs(3),
+        host.handle_service("demo", "quick", "{}"),
+    )
+    .await;
+    if recovered.is_err() {
+        host.abort_current_call();
+    }
+    assert_eq!(
+        recovered
+            .expect("bounded work must release the worker")
+            .unwrap(),
+        "quick"
+    );
+    assert_eq!(host.recovery_count(), 1);
+    assert_eq!(
+        host.try_handle_service(
+            "demo",
+            "quick",
+            "{}",
+            Arc::new(NoopHostBridge),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap(),
+        "quick"
+    );
 }
 
 #[tokio::test]

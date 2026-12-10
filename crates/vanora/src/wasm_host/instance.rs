@@ -4,7 +4,7 @@
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -212,18 +212,25 @@ impl WasmPluginHostConfig {
     }
 }
 
+// The worker owns the permit through completion even if an async caller stops waiting.
 enum ReplySender<T> {
-    Async(oneshot::Sender<T>),
-    Sync(mpsc::SyncSender<T>),
+    Async(oneshot::Sender<T>, QueuePermit),
+    Sync(mpsc::SyncSender<T>, QueuePermit),
 }
 
 impl<T> ReplySender<T> {
+    fn is_closed(&self) -> bool {
+        matches!(self, Self::Async(reply, _) if reply.is_closed())
+    }
+
     fn send(self, value: T) {
         match self {
-            Self::Async(tx) => {
+            Self::Async(tx, permit) => {
+                drop(permit);
                 let _ = tx.send(value);
             }
-            Self::Sync(tx) => {
+            Self::Sync(tx, permit) => {
+                drop(permit);
                 let _ = tx.send(value);
             }
         }
@@ -277,6 +284,7 @@ enum GuestCall {
         method: String,
         payload_json: String,
         bridge: Option<Arc<dyn HostBridge>>,
+        deadline: Option<Instant>,
         reply: ReplySender<WasmResult<String>>,
     },
     InvokeSeam {
@@ -319,7 +327,10 @@ pub struct WasmPluginHost {
     aborted: Arc<AtomicBool>,
     recovery_count: Arc<AtomicU64>,
     healthy: Arc<AtomicBool>,
-    sender: mpsc::Sender<GuestCall>,
+    execution_timeout: Duration,
+    // Reserve and enqueue under one lock so a best-effort call cannot slip
+    // behind a concurrent ordinary call after observing an idle worker.
+    sender: Mutex<mpsc::Sender<GuestCall>>,
     worker_thread: Option<JoinHandle<()>>,
 }
 
@@ -366,6 +377,7 @@ impl WasmPluginHost {
         let cache_status = compiled.cache_status;
         let cache_key = compiled.cache_key;
         let max_queued_calls = config.limits.max_queued_calls.max(1);
+        let execution_timeout = config.timeouts.execution;
         let queued_calls = Arc::new(AtomicUsize::new(0));
         let aborted = Arc::new(AtomicBool::new(false));
         let recovery_count = Arc::new(AtomicU64::new(0));
@@ -411,7 +423,8 @@ impl WasmPluginHost {
                 aborted,
                 recovery_count,
                 healthy,
-                sender,
+                execution_timeout,
+                sender: Mutex::new(sender),
                 worker_thread: Some(worker_thread),
             }),
             Ok(Err(err)) => {
@@ -456,28 +469,16 @@ impl WasmPluginHost {
 
     /// Updates the default [`HostBridge`] used when per-call overrides are not supplied.
     pub async fn set_default_bridge(&self, bridge: Arc<dyn HostBridge>) -> WasmResult<()> {
-        let _permit = self.acquire_queue_permit()?;
-        let (tx, rx) = oneshot::channel();
-        self.sender
-            .send(GuestCall::SetDefaultBridge {
-                bridge,
-                reply: ReplySender::Async(tx),
-            })
-            .map_err(|_| self.worker_gone())?;
-        rx.await.map_err(|_| self.worker_gone())
+        self.enqueue_async(|reply| GuestCall::SetDefaultBridge { bridge, reply })?
+            .await
+            .map_err(|_| self.worker_gone())
     }
 
     /// Synchronous counterpart to [`Self::set_default_bridge`].
     pub fn set_default_bridge_sync(&self, bridge: Arc<dyn HostBridge>) -> WasmResult<()> {
-        let _permit = self.acquire_queue_permit()?;
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.sender
-            .send(GuestCall::SetDefaultBridge {
-                bridge,
-                reply: ReplySender::Sync(tx),
-            })
-            .map_err(|_| self.worker_gone())?;
-        rx.recv().map_err(|_| self.worker_gone())
+        self.enqueue_sync(|reply| GuestCall::SetDefaultBridge { bridge, reply })?
+            .recv()
+            .map_err(|_| self.worker_gone())
     }
 
     pub async fn activate(&self, config_json: &str) -> WasmResult<String> {
@@ -674,9 +675,63 @@ impl WasmPluginHost {
             method,
             payload_json,
             bridge,
+            deadline: None,
             reply,
         })
         .await
+    }
+
+    /// Tries a service on an idle, healthy worker, with a caller deadline and
+    /// an epoch execution limit. Best-effort calls don't trigger recovery. A
+    /// running host callback keeps its worker slot even if the caller times out.
+    pub async fn try_handle_service(
+        &self,
+        service: &str,
+        method: &str,
+        payload_json: &str,
+        bridge: Arc<dyn HostBridge>,
+        budget: Duration,
+    ) -> WasmResult<String> {
+        let budget = budget.min(self.execution_timeout);
+        if budget.is_zero() {
+            return Err(WasmError::timeout("best-effort service budget is zero"));
+        }
+        let deadline = Instant::now()
+            .checked_add(budget)
+            .ok_or_else(|| WasmError::invalid_params("best-effort service budget is too large"))?;
+        let busy = || WasmError::resource_limit("Wasm service worker is busy");
+        let rx = {
+            let sender = self.sender.try_lock().map_err(|_| busy())?;
+            self.queued_calls
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .map_err(|_| busy())?;
+            let permit = QueuePermit {
+                counter: Arc::clone(&self.queued_calls),
+            };
+            if !self.is_healthy() {
+                return Err(WasmError::runtime_error(
+                    "Wasm service worker needs recovery",
+                ));
+            }
+            let (tx, rx) = oneshot::channel();
+            sender
+                .send(GuestCall::HandleService {
+                    service: service.to_owned(),
+                    method: method.to_owned(),
+                    payload_json: payload_json.to_owned(),
+                    bridge: Some(bridge),
+                    deadline: Some(deadline),
+                    reply: ReplySender::Async(tx, permit),
+                })
+                .map_err(|_| self.worker_gone())?;
+            rx
+        };
+        tokio::time::timeout_at(deadline.into(), rx)
+            .await
+            .map_err(|_| {
+                WasmError::timeout("best-effort service did not reply before its deadline")
+            })?
+            .map_err(|_| self.worker_gone())?
     }
 
     pub async fn invoke_seam(
@@ -847,7 +902,7 @@ impl WasmPluginHost {
                 reply,
             })
             .await;
-        let _ = self.sender.send(GuestCall::Terminate);
+        let _ = self.lock_sender().send(GuestCall::Terminate);
         if let Some(handle) = self.worker_thread.take() {
             let _ = tokio::task::spawn_blocking(move || handle.join()).await;
         }
@@ -860,7 +915,7 @@ impl WasmPluginHost {
             bridge: None,
             reply,
         });
-        let _ = self.sender.send(GuestCall::Terminate);
+        let _ = self.lock_sender().send(GuestCall::Terminate);
         if let Some(handle) = self.worker_thread.take() {
             let _ = handle.join();
         }
@@ -871,24 +926,48 @@ impl WasmPluginHost {
     where
         F: FnOnce(ReplySender<WasmResult<T>>) -> GuestCall,
     {
-        let _permit = self.acquire_queue_permit()?;
-        let (tx, rx) = oneshot::channel();
-        self.sender
-            .send(build_cmd(ReplySender::Async(tx)))
-            .map_err(|_| self.worker_gone())?;
-        rx.await.map_err(|_| self.worker_gone())?
+        self.enqueue_async(build_cmd)?
+            .await
+            .map_err(|_| self.worker_gone())?
     }
 
     fn dispatch_sync<T, F>(&self, build_cmd: F) -> WasmResult<T>
     where
         F: FnOnce(ReplySender<WasmResult<T>>) -> GuestCall,
     {
-        let _permit = self.acquire_queue_permit()?;
-        let (tx, rx) = mpsc::sync_channel(1);
-        self.sender
-            .send(build_cmd(ReplySender::Sync(tx)))
+        self.enqueue_sync(build_cmd)?
+            .recv()
+            .map_err(|_| self.worker_gone())?
+    }
+
+    fn lock_sender(&self) -> MutexGuard<'_, mpsc::Sender<GuestCall>> {
+        self.sender.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn enqueue_async<T>(
+        &self,
+        build: impl FnOnce(ReplySender<T>) -> GuestCall,
+    ) -> WasmResult<oneshot::Receiver<T>> {
+        let sender = self.lock_sender();
+        let permit = self.acquire_queue_permit()?;
+        let (tx, rx) = oneshot::channel();
+        sender
+            .send(build(ReplySender::Async(tx, permit)))
             .map_err(|_| self.worker_gone())?;
-        rx.recv().map_err(|_| self.worker_gone())?
+        Ok(rx)
+    }
+
+    fn enqueue_sync<T>(
+        &self,
+        build: impl FnOnce(ReplySender<T>) -> GuestCall,
+    ) -> WasmResult<mpsc::Receiver<T>> {
+        let sender = self.lock_sender();
+        let permit = self.acquire_queue_permit()?;
+        let (tx, rx) = mpsc::sync_channel(1);
+        sender
+            .send(build(ReplySender::Sync(tx, permit)))
+            .map_err(|_| self.worker_gone())?;
+        Ok(rx)
     }
 
     fn acquire_queue_permit(&self) -> WasmResult<QueuePermit> {
@@ -916,7 +995,7 @@ impl WasmPluginHost {
 impl Drop for WasmPluginHost {
     fn drop(&mut self) {
         self.aborted.store(true, Ordering::Release);
-        let _ = self.sender.send(GuestCall::Terminate);
+        let _ = self.lock_sender().send(GuestCall::Terminate);
         if let Some(handle) = self.worker_thread.take() {
             let _ = handle.join();
         }
@@ -1461,11 +1540,24 @@ fn worker_main(
                 method,
                 payload_json,
                 bridge,
+                deadline,
                 reply,
             } => {
-                let res = ctx.run_call(CallKind::HandleService, bridge, |plugin, store| {
-                    plugin.call_handle_service(store, &service, &method, &payload_json)
-                });
+                let res = if deadline.is_some_and(|end| reply.is_closed() || Instant::now() >= end)
+                {
+                    Err(WasmError::timeout(
+                        "best-effort service expired before execution",
+                    ))
+                } else {
+                    ctx.run_call_with_deadline(
+                        CallKind::HandleService,
+                        bridge,
+                        deadline,
+                        |plugin, store| {
+                            plugin.call_handle_service(store, &service, &method, &payload_json)
+                        },
+                    )
+                };
                 reply.send(res);
             }
             GuestCall::InvokeSeam {
@@ -1576,9 +1668,45 @@ impl WorkerContext {
             &mut Store<StoreState>,
         ) -> wasmtime::Result<Result<T, WitPluginError>>,
     {
-        self.ensure_healthy()?;
+        self.run_call_with_deadline(kind, bridge_override, None, invoke)
+    }
 
-        let budget = kind.timeout(&self.config.timeouts);
+    fn run_call_with_deadline<T, F>(
+        &mut self,
+        kind: CallKind,
+        bridge_override: Option<Arc<dyn HostBridge>>,
+        deadline: Option<Instant>,
+        invoke: F,
+    ) -> WasmResult<T>
+    where
+        F: FnOnce(
+            &VanoraPlugin,
+            &mut Store<StoreState>,
+        ) -> wasmtime::Result<Result<T, WitPluginError>>,
+    {
+        let configured_timeout = kind.timeout(&self.config.timeouts);
+        let budget = if let Some(deadline) = deadline {
+            // Recovery can run activation with the default bridge and lifecycle
+            // timeout; leave that work to an ordinary call.
+            if self.live.tainted {
+                return Err(WasmError::runtime_error(
+                    "Wasm service worker needs recovery",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(WasmError::timeout(
+                    "best-effort service expired before execution",
+                ));
+            }
+            remaining.min(configured_timeout)
+        } else {
+            self.ensure_healthy()?;
+            configured_timeout
+        };
+        // A bounded call uses its restricted bridge even for KV imports,
+        // which otherwise bypass that bridge when the worker has a store.
+        let saved_kv = deadline.and_then(|_| self.live.store.data_mut().kv_store.take());
         let active_bridge = bridge_override.unwrap_or_else(|| Arc::clone(&self.default_bridge));
         self.live.store.data_mut().active_bridge = active_bridge;
         prepare_call_budget(
@@ -1590,6 +1718,9 @@ impl WorkerContext {
 
         let outcome = invoke(&self.live.plugin, &mut self.live.store);
         self.live.store.data_mut().active_bridge = Arc::clone(&self.default_bridge);
+        if deadline.is_some() {
+            self.live.store.data_mut().kv_store = saved_kv;
+        }
 
         match outcome {
             Ok(Ok(value)) => Ok(value),

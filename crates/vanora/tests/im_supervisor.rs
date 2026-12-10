@@ -27,6 +27,7 @@ fn config(program: &str) -> ImConfig {
         channels: vec![ChannelConfig {
             name: "echo".into(),
             adapter: None,
+            presentation_service: None,
             command: vec![program.into()],
             env: BTreeMap::new(),
             enabled: true,
@@ -142,6 +143,42 @@ async fn supervisor_handshakes_forwards_and_restarts_an_adapter() {
     assert!(reply.ok);
 
     let _ = shutdown.send(true);
+}
+
+#[tokio::test]
+async fn a_duplicate_instance_is_rejected_in_the_handshake() {
+    let directory = tempfile::tempdir().expect("temp directory");
+    let mut config = config(env!("CARGO_BIN_EXE_vanora-channel-echo"));
+    config.channels[0].inherit_env = false;
+    config.channels[0]
+        .env
+        .insert("ECHO_INSTANCE".into(), "shared-id".into());
+    config.owners = vec!["shared-id:echo-user".into()];
+    let mut second = config.channels[0].clone();
+    second.name = "second".into();
+    config.channels.push(second);
+
+    let (inbound, mut inbound_rx) = mpsc::channel(16);
+    let (shutdown, _) = watch::channel(false);
+    let error = spawn_channels(&config, inbound, &shutdown, directory.path())
+        .await
+        .expect_err("the duplicate must fail before its ready acknowledgement");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains(r#"adapter "second" reported instance "shared-id""#),
+        "{message}"
+    );
+    assert!(message.contains("already claimed"), "{message}");
+    assert!(
+        *shutdown.borrow(),
+        "startup failure stops existing adapters"
+    );
+    while let Ok(record) = inbound_rx.try_recv() {
+        assert_eq!(
+            record.channel, "echo",
+            "only an acknowledged adapter sends inbound records"
+        );
+    }
 }
 
 #[cfg(unix)]

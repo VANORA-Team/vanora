@@ -36,6 +36,7 @@ use crate::im::{
     config::{GroupConfig, GroupMemberRole, ResolvedGroupMember},
     interactions::{self, InteractionCommand, PendingInteractions, TokenRegistry},
     pacing::{ChatPacer, PaceKind},
+    presentation::Presentation,
     render::{self, Renderer, chunk_document},
     state::{InboundMember, InboundRequest, OutboxEntry, State},
     supervisor::{Channel, InboundRecord, OutcomeUnknown},
@@ -239,11 +240,12 @@ struct OutboundRequest {
 /// The mailbox is unbounded so the shared inbound reader and the outbound
 /// worker never wait on one busy chat.
 pub fn spawn(context: ActorContext) -> mpsc::UnboundedSender<ActorMessage> {
-    spawn_worker(context, |_| false).0
+    spawn_worker(context, None, |_| false).0
 }
 
 pub(crate) fn spawn_worker(
     context: ActorContext,
+    presentation: Option<Presentation>,
     retire: impl Fn(&mpsc::UnboundedReceiver<ActorMessage>) -> bool + Send + 'static,
 ) -> (mpsc::UnboundedSender<ActorMessage>, JoinHandle<()>) {
     let (sender, receiver) = mpsc::unbounded_channel();
@@ -251,7 +253,8 @@ pub(crate) fn spawn_worker(
     let channel = context.channel.clone();
     let state = context.state.clone();
     let report = sender.downgrade();
-    let actor = BindingActor::new(context, receiver, outbound, report.clone());
+    let mut actor = BindingActor::new(context, receiver, outbound, report.clone());
+    actor.presentation = presentation;
     let task = tokio::spawn(async move {
         let mut outbound_worker =
             std::pin::pin!(run_outbound(channel, state, report, outbound_receiver));
@@ -652,6 +655,7 @@ struct BindingActor {
     state: Arc<State>,
     client: RemoteServerClient,
     channel: Arc<Channel>,
+    presentation: Option<Presentation>,
     self_sender: mpsc::WeakUnboundedSender<ActorMessage>,
     receiver: mpsc::UnboundedReceiver<ActorMessage>,
     outbound: mpsc::UnboundedSender<OutboundRequest>,
@@ -699,6 +703,7 @@ impl BindingActor {
             state: context.state,
             client: context.client,
             channel: context.channel,
+            presentation: None,
             self_sender,
             receiver,
             outbound,
@@ -1318,13 +1323,21 @@ impl BindingActor {
             }
             return;
         }
+        let body = if final_pass && let Some(presentation) = &self.presentation {
+            presentation
+                .render(&self.channel.name, &body)
+                .await
+                .unwrap_or(body)
+        } else {
+            body
+        };
         if final_pass && run.edit_broken && run.interim_body.as_deref() == Some(body.as_str()) {
             if let Some(run) = self.run.as_mut() {
                 run.finalized = true;
             }
             return;
         }
-        let documents = run.renderer.documents();
+        let documents = run.renderer.documents_for(&body);
         let run_id = run.id;
         let edit_broken = run.edit_broken;
         let document_count = documents.len();
@@ -3252,6 +3265,7 @@ mod tests {
                 client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
                 channel: Arc::new(channel),
             },
+            None,
             |_| false,
         );
         drop(sender);
@@ -3556,6 +3570,7 @@ mod tests {
                 client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
                 channel: Arc::new(channel),
             },
+            None,
             |_| false,
         );
         sender
