@@ -217,20 +217,16 @@ mod tests {
                 .encode_position("abc", 1, 0)
                 .is_err()
         );
-    }
-
-    #[test]
-    fn empty_file_has_line_one() {
-        let position = PositionEncoding::Utf16.encode_position("", 1, 1).unwrap();
+        let empty = PositionEncoding::Utf16.encode_position("", 1, 1).unwrap();
         assert_eq!(
-            position,
+            empty,
             Position {
                 line: 0,
                 character: 0
             }
         );
         assert_eq!(
-            PositionEncoding::Utf16.decode_position("", &position),
+            PositionEncoding::Utf16.decode_position("", &empty),
             Some((1, 1))
         );
     }

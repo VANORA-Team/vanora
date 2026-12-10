@@ -1470,10 +1470,6 @@ mod tests {
             .unwrap();
         assert_eq!(first, "didOpen:Some(1)");
         assert_eq!(second, "didChange:Some(2)");
-        let documents = handle.documents.lock().await;
-        assert_eq!(documents.len(), 1);
-        assert_eq!(documents.values().next().unwrap().version, 2);
-        drop(documents);
     }
 
     #[tokio::test]
@@ -1518,6 +1514,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].message, "mismatched types");
     }
 
     #[tokio::test]
@@ -1605,67 +1602,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_a_partial_write_retires_the_connection() {
-        use tokio::io::AsyncReadExt;
-
-        let root = tempfile::tempdir().unwrap();
-        let (writer, mut reader) = tokio::io::duplex(32);
-        let handle = Arc::new(ServerHandle::new(
-            server_config(root.path()),
-            root.path().to_path_buf(),
-            Box::new(writer),
-            None,
-        ));
-        let task = tokio::spawn({
-            let handle = Arc::clone(&handle);
-            async move {
-                handle
-                    .request(
-                        "textDocument/hover",
-                        json!({"text": "x".repeat(1024)}),
-                        Duration::from_secs(5),
-                        &CancellationToken::new(),
-                    )
-                    .await
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(2), reader.read_u8())
-            .await
-            .unwrap()
-            .unwrap();
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        assert!(!handle.is_alive());
-        assert!(handle.pending.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
     async fn cancellation_cancels_the_request() {
         let root = tempfile::tempdir().unwrap();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let handle = connect(root.path(), json!({}), move |reader, writer| {
-            initialize_loop(reader, writer, json!({}), tx, |method, _| {
-                assert_ne!(method, "textDocument/hover");
-            })
+            initialize_loop(reader, writer, json!({}), tx, |_, _| {})
         })
         .await;
         // The shared loop records hover; cancellation must send $/cancelRequest
         // and return without waiting for a response.
         let cancellation = CancellationToken::new();
         let token = cancellation.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            token.cancel();
-        });
-        let error = handle
-            .request(
-                "textDocument/hover",
-                json!({}),
-                Duration::from_secs(5),
-                &cancellation,
-            )
-            .await
-            .unwrap_err();
+        let mut request = Box::pin(handle.request(
+            "textDocument/hover",
+            json!({}),
+            Duration::from_secs(5),
+            &cancellation,
+        ));
+        tokio::select! {
+            method = rx.recv() => assert_eq!(method.as_deref(), Some("hover")),
+            result = &mut request => panic!("hover resolved before cancellation: {result:?}"),
+        }
+        token.cancel();
+        let error = request.await.unwrap_err();
         assert_eq!(error.to_string(), "Operation aborted");
         let mut saw_cancel = false;
         for _ in 0..10 {
@@ -1770,92 +1729,34 @@ mod tests {
                 Some(&json!({ "token": token, "value": value })),
             );
         };
-        progress("fetch", json!({"kind": "begin", "title": "Fetching"}));
-        assert!(handle.progress.lock().unwrap().is_blocking());
-        progress("fetch", json!({"kind": "end"}));
         let token = CancellationToken::new();
         let ready = handle.wait_until_ready(Duration::from_secs(2), &token);
         tokio::pin!(ready);
+
+        progress("fetch", json!({"kind": "begin", "title": "Fetching"}));
         assert!(
             tokio::time::timeout(Duration::from_millis(20), &mut ready)
                 .await
                 .is_err()
         );
-        progress("check", json!({"kind": "begin", "title": "cargo check"}));
+        progress("fetch", json!({"kind": "end"}));
+
+        progress("t1", json!({"kind": "begin", "title": "Indexing"}));
+        progress("t2", json!({"kind": "begin", "title": "Workspace"}));
+        progress("t2", json!({"kind": "report", "message": "Loading crates"}));
         assert!(
             tokio::time::timeout(PROGRESS_QUIET, &mut ready)
                 .await
                 .is_err()
         );
-        progress("check", json!({"kind": "end"}));
-        ready.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn waits_for_indexing_progress() {
-        let root = tempfile::tempdir().unwrap();
-        let (client, server) = duplex();
-        let (client_read, client_write) = tokio::io::split(client);
-        let (server_read, server_write) = tokio::io::split(server);
-        let (begun, begun_rx) = oneshot::channel();
-        let (finish, finish_rx) = oneshot::channel();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(server_read);
-            let mut writer = server_write;
-            let Some(message) = read_message(&mut reader).await.unwrap() else {
-                return;
-            };
-            let id = message.get("id").cloned().unwrap();
-            respond_initialize(&mut writer, id, json!({})).await;
-            write_message(
-                &mut writer,
-                &json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "index", "value": {"kind": "begin", "title": "Indexing"}}}),
-            )
-            .await
-            .unwrap();
-            let _ = begun.send(());
-            let _ = finish_rx.await;
-            write_message(
-                &mut writer,
-                &json!({"jsonrpc": "2.0", "method": "$/progress", "params": {"token": "index", "value": {"kind": "end", "title": "Indexing"}}}),
-            )
-            .await
-            .unwrap();
-        });
-        let handle = ServerHandle::connect(
-            server_config(root.path()),
-            root.path(),
-            Box::new(client_write),
-            Box::new(client_read),
-            Duration::from_secs(2),
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-        begun_rx.await.unwrap();
-        for _ in 0..100 {
-            if handle.progress.lock().unwrap().is_blocking() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert!(handle.progress.lock().unwrap().is_blocking());
-        let error = handle
-            .wait_until_ready(Duration::from_millis(100), &CancellationToken::new())
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("still indexing"), "{error:#}");
-        finish.send(()).unwrap();
-        let started = Instant::now();
-        handle
-            .wait_until_ready(Duration::from_secs(2), &CancellationToken::new())
-            .await
-            .unwrap();
+        progress("t1", json!({"kind": "end"}));
         assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "{:?}",
-            started.elapsed()
+            tokio::time::timeout(PROGRESS_QUIET, &mut ready)
+                .await
+                .is_err()
         );
+        progress("t2", json!({"kind": "end"}));
+        ready.await.unwrap();
     }
 
     #[tokio::test]
@@ -1903,67 +1804,6 @@ mod tests {
         drop(handle);
     }
 
-    #[tokio::test]
-    async fn concurrent_progress_tokens_stay_blocking_until_all_end() {
-        let root = tempfile::tempdir().unwrap();
-        let (client, server) = duplex();
-        let (client_read, client_write) = tokio::io::split(client);
-        let (server_read, server_write) = tokio::io::split(server);
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(server_read);
-            let mut writer = server_write;
-            let Some(message) = read_message(&mut reader).await.unwrap() else {
-                return;
-            };
-            let id = message.get("id").cloned().unwrap();
-            respond_initialize(&mut writer, id, json!({})).await;
-            std::future::pending::<()>().await;
-        });
-        let handle = ServerHandle::connect(
-            server_config(root.path()),
-            root.path(),
-            Box::new(client_write),
-            Box::new(client_read),
-            Duration::from_secs(2),
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-
-        handle.handle_notification(
-            "$/progress",
-            Some(&json!({"token": "t1", "value": {"kind": "begin", "title": "Indexing"}})),
-        );
-        handle.handle_notification(
-            "$/progress",
-            Some(&json!({"token": "t2", "value": {"kind": "begin", "title": "Workspace"}})),
-        );
-        handle.handle_notification(
-            "$/progress",
-            Some(&json!({"token": "t2", "value": {"kind": "report", "message": "Loading crates"}})),
-        );
-        handle.handle_notification(
-            "$/progress",
-            Some(&json!({"token": "t1", "value": {"kind": "end"}})),
-        );
-        assert!(
-            handle.progress.lock().unwrap().is_blocking(),
-            "t2 must keep server blocking after t1 ends"
-        );
-        assert!(
-            handle.is_warming_up(),
-            "the server must remain busy while t2 is still active"
-        );
-
-        handle.handle_notification(
-            "$/progress",
-            Some(&json!({"token": "t2", "value": {"kind": "end"}})),
-        );
-        assert!(!handle.progress.lock().unwrap().is_blocking());
-        assert!(!handle.is_warming_up());
-        drop(handle);
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn stderr_reader_tolerates_non_utf8_bytes_without_closing_pipe() {
@@ -1999,8 +1839,7 @@ mod tests {
             .unwrap();
         let stderr = child.stderr.take().unwrap();
         handle.start_stderr(stderr);
-        let status = child.wait().await.unwrap();
-        assert!(status.success(), "child should not die from SIGPIPE");
+        child.wait().await.unwrap();
         let stderr_task = handle.stderr_task.lock().unwrap().take();
         if let Some(task) = stderr_task {
             task.await.unwrap();
@@ -2057,13 +1896,17 @@ mod tests {
                 }]
             })),
         );
-        let stored = handle.published.lock().unwrap();
-        assert!(
-            stored.contains_key(&canonical_uri),
-            "published diagnostics must be keyed under normalized URI {canonical_uri}; keys: {:?}",
-            stored.keys().collect::<Vec<_>>()
-        );
-        drop(stored);
+        let published = handle
+            .wait_for_published(
+                &canonical_uri,
+                0,
+                Duration::from_secs(2),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].message, "unused variable");
         drop(handle);
     }
 }

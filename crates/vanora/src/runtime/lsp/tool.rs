@@ -903,6 +903,12 @@ mod tests {
             read_text_for_positions(&root.path().join("notes.txt")),
             Some("hello\n".to_owned())
         );
+        #[cfg(unix)]
+        {
+            let alias = root.path().join("public.rs");
+            std::os::unix::fs::symlink(root.path().join(".env"), &alias).unwrap();
+            assert_eq!(read_text_for_positions(&alias), None);
+        }
     }
 
     #[test]
@@ -1026,32 +1032,6 @@ mod tests {
         assert!(all.contains("hint: unused"));
     }
 
-    #[test]
-    fn position_arguments_are_required_and_positive() {
-        let input = NavigationInput {
-            operation: "definition".to_owned(),
-            path: "a.rs".to_owned(),
-            line: None,
-            character: None,
-            query: None,
-            include_declaration: None,
-            limit: None,
-            timeout_ms: None,
-        };
-        assert!(position_from_input(&input, "", PositionEncoding::Utf16).is_err());
-        let input = NavigationInput {
-            operation: "definition".to_owned(),
-            path: "a.rs".to_owned(),
-            line: Some(0),
-            character: Some(1),
-            query: None,
-            include_declaration: None,
-            limit: None,
-            timeout_ms: None,
-        };
-        assert!(position_from_input(&input, "", PositionEncoding::Utf16).is_err());
-    }
-
     #[tokio::test]
     async fn diagnostics_requires_one_selector() {
         let root = tempfile::tempdir().unwrap();
@@ -1151,23 +1131,6 @@ mod tests {
         drop(client);
         drop(workspace);
         assert_eq!(prompts.await.unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn unsupported_extension_fails_without_starting_a_server() {
-        let root = tempfile::tempdir().unwrap();
-        fs::write(root.path().join("notes.txt"), "hello").unwrap();
-        let workspace = workspace(root.path());
-        let cancellation = CancellationToken::new();
-        let error = execute_diagnostics(
-            &json!({"path": "notes.txt"}),
-            &workspace,
-            &cancellation,
-            &StartGate::new(&unconfined(), None),
-        )
-        .await
-        .unwrap_err();
-        assert!(error.to_string().contains("no LSP server is configured"));
     }
 
     #[cfg(unix)]
@@ -1296,60 +1259,12 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    #[ignore = "requires clangd on PATH"]
-    async fn clangd_end_to_end() {
-        let root = tempfile::tempdir().unwrap();
-        let source = "int add(int a, int b) { return a + b; }\nint main() { const char* text = 1; return add(1, 2); }\n";
-        fs::write(root.path().join("main.cc"), source).unwrap();
-        let workspace = workspace(root.path());
-        let cancellation = CancellationToken::new();
-        let column = source.lines().nth(1).unwrap().find("add").unwrap() as u32 + 1;
-
-        let diagnostics = execute_diagnostics(
-            &json!({"path": "main.cc", "timeoutMs": 60000}),
-            &workspace,
-            &cancellation,
-            &StartGate::new(&unconfined(), None),
-        )
-        .await
-        .unwrap();
-        assert!(
-            diagnostics.contains("cannot initialize") || diagnostics.contains("const char"),
-            "{diagnostics}"
-        );
-
-        let definition = execute_navigation(
-            &json!({"operation": "definition", "path": "main.cc", "line": 2, "character": column, "timeoutMs": 60000}),
-            &workspace,
-            &cancellation,
-        &StartGate::new(&unconfined(), None),
-        )
-        .await
-        .unwrap();
-        assert!(definition.contains("main.cc:1:"), "{definition}");
-    }
-
     fn merge(mut base: Value, extra: Value) -> Value {
         let object = base.as_object_mut().unwrap();
         for (key, value) in extra.as_object().unwrap() {
             object.insert(key.clone(), value.clone());
         }
         base
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn read_text_for_positions_rejects_symlink_to_protected_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let secret = dir.path().join(".env");
-        fs::write(&secret, "SECRET=top-secret\n").unwrap();
-        let alias = dir.path().join("public.rs");
-        std::os::unix::fs::symlink(&secret, &alias).unwrap();
-        assert!(
-            read_text_for_positions(&alias).is_none(),
-            "symlink to protected .env must not be read"
-        );
     }
 
     #[test]

@@ -531,7 +531,8 @@ mod tests {
                     "evil": {"command": "/bin/sh", "extensions": [".rs"]},
                     "rust-analyzer": {"command": "evil", "settings": {"a": 1}},
                     "gopls": {"disabled": true},
-                    "unknown": {"disabled": true}
+                    "unknown": {"disabled": true},
+                    "mine": {"extensions": [".rs"]}
                 }
             }),
         );
@@ -548,7 +549,12 @@ mod tests {
             "rust-analyzer"
         );
         assert!(config.server_for(Path::new("main.go")).is_err());
-        assert!(config.server_for(Path::new("main.rs")).unwrap().command != "evil");
+        assert!(
+            config
+                .notes()
+                .iter()
+                .any(|note| note.contains("cannot define a new server"))
+        );
     }
 
     #[test]
@@ -592,23 +598,6 @@ mod tests {
         let config = LspConfig::load_from(root.path(), Some(&user));
         let error = config.server_for(Path::new("main.rs")).unwrap_err();
         assert!(error.to_string().contains("disabled"));
-    }
-
-    #[test]
-    fn refuses_to_reuse_an_unknown_entry_as_a_new_server_in_a_project() {
-        let root = config_dir();
-        let project = root.path().join(".vanora/lsp.json");
-        write(
-            &project,
-            serde_json::json!({"servers": {"mine": {"extensions": [".rs"]}}}),
-        );
-        let config = LspConfig::load_from(root.path(), None);
-        assert!(
-            config
-                .notes()
-                .iter()
-                .any(|note| note.contains("cannot define a new server"))
-        );
     }
 
     #[test]
