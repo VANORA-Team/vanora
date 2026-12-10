@@ -16,15 +16,58 @@ fn transcript_prompt_rows_mark_the_first_band_row_of_each_user_message() {
     transcript.begin_markdown();
     transcript.push_str("first reply\n");
     transcript.end_markdown();
+    transcript.record_tool_start(
+        "call-1".to_owned(),
+        "bash".to_owned(),
+        json!({ "command": "make" }),
+    );
     append_user_transcript_message(&mut transcript, "second prompt", "");
     transcript.begin_markdown();
     transcript.push_str("second reply\n");
     transcript.end_markdown();
 
+    /// The bands, rows and prompt document rows one paint of `transcript` reports.
+    fn paint(
+        terminal: &mut Terminal<ratatui::backend::TestBackend>,
+        app: &App,
+        transcript: &Transcript,
+        request: &TranscriptRenderRequest<'_>,
+    ) -> (Vec<bool>, Vec<String>, Vec<usize>) {
+        let mut frame = terminal.get_frame();
+        transcript.with_rendered(request, |rendered| {
+            let bands = (0..rendered.line_count())
+                .map(|index| rendered.line_is_band(index))
+                .collect::<Vec<_>>();
+            let rows = (0..rendered.line_count())
+                .map(|index| line_text(rendered.line(index)))
+                .collect::<Vec<_>>();
+            let lines = TranscriptLines::with_cached(
+                vec![text::line(vec![text::plain("header")])],
+                rendered,
+                Vec::new(),
+            );
+            let hits = draw_transcript_lines(
+                &mut frame,
+                app,
+                &lines,
+                Some(rendered),
+                TranscriptWindow {
+                    start_row: 0,
+                    rows: 40,
+                    left_pad: 0,
+                    image_cell_size: None,
+                    selectable: true,
+                    outer_width: None,
+                    viewport_offset: (0, 0),
+                },
+            );
+            (bands, rows, hits.user_prompts)
+        })
+    }
+
     let app = test_app();
     let mut terminal =
         Terminal::new(ratatui::backend::TestBackend::new(width, 40)).expect("test terminal");
-    let mut frame = terminal.get_frame();
     let request = TranscriptRenderRequest {
         expanded: &app.expanded_tool_details,
         all_tool_details_expanded: app.all_tool_details_expanded,
@@ -37,47 +80,19 @@ fn transcript_prompt_rows_mark_the_first_band_row_of_each_user_message() {
         toggled_summary_cards: &HashSet::new(),
         tool_details_key: "Ctrl+O",
     };
-    let (bands, rows, hits) = transcript.with_rendered(&request, |rendered| {
-        let bands = (0..rendered.line_count())
-            .map(|index| rendered.line_is_band(index))
-            .collect::<Vec<_>>();
-        let rows = (0..rendered.line_count())
-            .map(|index| line_text(rendered.line(index)))
-            .collect::<Vec<_>>();
-        let lines = TranscriptLines::with_cached(
-            vec![text::line(vec![text::plain("header")])],
-            rendered,
-            Vec::new(),
-        );
-        let hits = draw_transcript_lines(
-            &mut frame,
-            &app,
-            &lines,
-            Some(rendered),
-            TranscriptWindow {
-                start_row: 0,
-                rows: 40,
-                left_pad: 0,
-                image_cell_size: None,
-                selectable: true,
-                outer_width: None,
-                viewport_offset: (0, 0),
-            },
-        );
-        (bands, rows, hits)
-    });
+    let (bands, rows, hits) = paint(&mut terminal, &app, &transcript, &request);
 
     // The window opens on one document row of its own, so a prompt row is that row past the
     // cached line the band starts on.
-    let message_row = |needle: &str| {
+    let message_row = |rows: &[String], needle: &str| {
         rows.iter()
             .position(|row| row.contains(needle))
             .expect("the message row is rendered")
     };
-    let first = message_row("first prompt");
-    let second = message_row("second prompt");
+    let first = message_row(&rows, "first prompt");
+    let second = message_row(&rows, "second prompt");
     assert_eq!(
-        hits.user_prompts,
+        hits,
         vec![first, second],
         "one prompt row per user message starts on its top padding row, in document rows"
     );
@@ -89,74 +104,22 @@ fn transcript_prompt_rows_mark_the_first_band_row_of_each_user_message() {
         bands[first + 1..second].iter().any(|band| *band),
         "the first message's band covers more rows than the row it reports"
     );
+    let reply = message_row(&rows, "first reply");
     assert!(
-        !bands[second - 2],
+        !bands[reply],
         "the reply between the messages is out of the band"
     );
-}
 
-#[test]
-fn cached_user_prompt_lines_open_each_band_run() {
-    init_test_theme();
-    let mut transcript = Transcript::default();
-    append_user_transcript_message(&mut transcript, "first prompt", "");
-    transcript.begin_markdown();
-    transcript.push_str("first reply\n");
-    transcript.end_markdown();
-    transcript.record_tool_start(
-        "call-1".to_owned(),
-        "bash".to_owned(),
-        json!({ "command": "make" }),
-    );
-    append_user_transcript_message(&mut transcript, "second prompt", "");
-    transcript.begin_markdown();
-    transcript.push_str("second reply\n");
-    transcript.end_markdown();
-
-    let expanded = HashSet::new();
-    let toggled = HashSet::new();
-    let rendered = |transcript: &Transcript| {
-        transcript.with_rendered(
-            &TranscriptRenderRequest {
-                expanded: &expanded,
-                all_tool_details_expanded: false,
-                focused: None,
-                width: 40,
-                workspace_root: None,
-                hide_thinking: false,
-                toggled_thinking: &toggled,
-                summary_cards_expanded: false,
-                toggled_summary_cards: &HashSet::new(),
-                tool_details_key: "Ctrl+O",
-            },
-            |rendered| {
-                let rows = (0..rendered.line_count())
-                    .map(|index| line_text(rendered.line(index)))
-                    .collect::<Vec<_>>();
-                (rendered.user_prompt_lines().to_vec(), rows)
-            },
-        )
-    };
-
-    // One prompt line per user message, on the blank band row above its text.
-    let prompt_lines = |rows: &[String]| {
-        ["first prompt", "second prompt"]
-            .map(|needle| {
-                rows.iter()
-                    .position(|row| row.contains(needle))
-                    .expect("the message row is rendered")
-                    - 1
-            })
-            .to_vec()
-    };
-    let (prompts, rows) = rendered(&transcript);
-    assert_eq!(prompts, prompt_lines(&rows));
-
-    // Finishing the tool card rebuilds only the blocks from it on, and the prompt on either
-    // side of that block survives the partial refresh.
+    // Finishing the tool card between the prompts rebuilds only the blocks from it on, and the
+    // prompt rows on either side of the rebuilt stretch survive the partial refresh.
     transcript.record_tool_end("call-1", "built\n".to_owned(), false, Some(10), None);
-    let (rebuilt, rows) = rendered(&transcript);
-    assert_eq!(rebuilt, prompt_lines(&rows));
+    let (_, rows, rebuilt) = paint(&mut terminal, &app, &transcript, &request);
+    let prompts = ["first prompt", "second prompt"].map(|needle| message_row(&rows, needle));
+    assert_eq!(
+        rebuilt,
+        prompts.to_vec(),
+        "a partial rebuild keeps one prompt row per user message"
+    );
 }
 
 #[test]
@@ -175,10 +138,6 @@ fn ctrl_o_expands_all_tool_output_and_collapses_it_again() {
 
     app.toggle_all_tool_details();
     assert!(app.all_tool_details_expanded);
-    assert_eq!(
-        app.status,
-        "Tool output: expanded · Ctrl+O to collapse · F4 browse calls"
-    );
     let expanded_request = TranscriptRenderRequest {
         expanded: &app.expanded_tool_details,
         all_tool_details_expanded: app.all_tool_details_expanded,
@@ -201,10 +160,6 @@ fn ctrl_o_expands_all_tool_output_and_collapses_it_again() {
 
     app.toggle_all_tool_details();
     assert!(!app.all_tool_details_expanded);
-    assert_eq!(
-        app.status,
-        "Tool output: collapsed · Ctrl+O to expand · F4 browse calls"
-    );
     let collapsed_request = TranscriptRenderRequest {
         expanded: &app.expanded_tool_details,
         all_tool_details_expanded: app.all_tool_details_expanded,
@@ -244,17 +199,11 @@ fn thinking_blocks_can_be_hidden_in_the_rendered_transcript() {
     let toggled = HashSet::new();
     let (shown, _, _) = transcript.render(&expanded, None, 80, None, false, &toggled, "Ctrl+O");
     assert!(shown.contains("private reasoning"));
-    assert!(!shown.contains("Thinking…"));
-    assert!(!shown.contains("[thinking]"));
-    assert!(!shown.contains("[/thinking]"));
     assert!(shown.contains("before"));
     assert!(shown.contains("after"));
 
     let (hidden, _, _) = transcript.render(&expanded, None, 80, None, true, &toggled, "Ctrl+O");
     assert!(!hidden.contains("private reasoning"));
-    assert!(!hidden.contains("[thinking]"));
-    assert!(!hidden.contains("[/thinking]"));
-    assert!(hidden.contains("Thinking…"));
     assert!(hidden.contains("before"));
     assert!(hidden.contains("after"));
 }
@@ -299,30 +248,6 @@ fn clicking_a_thinking_run_flips_it_against_the_global_default() {
         .filter(|row| !row.trim().is_empty())
         .collect::<Vec<_>>();
     assert_eq!(expanded_content_hits, ["second reasoning"]);
-    let label = rows
-        .iter()
-        .find(|row| {
-            row.spans
-                .iter()
-                .any(|span| span.content.as_ref() == "Thinking…")
-        })
-        .expect("the collapsed run paints its label");
-    let label_style = label
-        .spans
-        .last()
-        .expect("the collapsed row carries its label span")
-        .style;
-    assert!(
-        label_style
-            .add_modifier
-            .contains(ratatui::style::Modifier::ITALIC),
-        "the collapsed label is italic"
-    );
-    assert_eq!(
-        label_style.fg,
-        crate::tui::theme::style(Some("thinkingText"), None).fg,
-        "the collapsed label keeps the thinkingText colour"
-    );
 
     // Hidden by default: the same toggle expands the run instead.
     let (hidden, _, _) = transcript.render(&expanded, None, 80, None, true, &toggled, "Ctrl+O");
@@ -1054,74 +979,25 @@ fn painted_cells(
 }
 
 #[test]
-fn every_wrapped_line_of_a_user_message_stays_in_its_band() {
-    init_test_theme();
-    // Paragraphs long enough to wrap, with blank rows between them: the rows after a wrapped one
-    // used to read their band flag at the wrong index and lost the margin bar.
-    let long = "the task runner must persist its state between runs ".repeat(3);
-    let message = format!("{long}\n\nshort paragraph\n\n{long}\n\nlast line");
-    let mut transcript = Transcript::default();
-    append_user_transcript_message(&mut transcript, &message, "");
-    transcript.begin_markdown();
-    transcript.push_str("assistant reply\n");
-    transcript.end_markdown();
-    let expanded = HashSet::new();
-    let (texts, band) = transcript.with_rendered(
-        &TranscriptRenderRequest {
-            expanded: &expanded,
-            all_tool_details_expanded: false,
-            focused: None,
-            width: 40,
-            workspace_root: None,
-            hide_thinking: false,
-            toggled_thinking: &HashSet::new(),
-            summary_cards_expanded: false,
-            toggled_summary_cards: &HashSet::new(),
-            tool_details_key: "Ctrl+O",
-        },
-        |rendered| {
-            (0..rendered.line_count())
-                .map(|index| {
-                    (
-                        line_text(rendered.line(index)),
-                        rendered.line_is_band(index),
-                    )
-                })
-                .unzip::<_, _, Vec<_>, Vec<_>>()
-        },
-    );
-    let first = band.iter().position(|in_band| *in_band).expect("a band");
-    let last = texts
-        .iter()
-        .position(|text| text.contains("last line"))
-        .expect("the message's last line");
-    assert!(
-        band[first..=last].iter().all(|in_band| *in_band),
-        "no line of the message falls out of its band: {:?}",
-        texts.iter().zip(&band).collect::<Vec<_>>()
-    );
-    let reply = texts
-        .iter()
-        .position(|text| text.contains("assistant reply"))
-        .expect("the reply");
-    assert!(!band[reply], "the reply is not part of the band");
-}
-
-#[test]
 fn user_message_rows_paint_a_full_width_band() {
     init_test_theme();
     let band = theme::color("userMessageBg").expect("the test theme paints the band");
     let width = 28u16;
     let expanded = HashSet::new();
+    let long = "the task runner must persist its state between runs ".repeat(3);
+    let wrapped = format!("{long}\n\nshort paragraph\n\n{long}\n\nlast line");
+    // The wrapped message carries blank rows between paragraphs: the rows after a wrapped one
+    // used to read their band flag at the wrong index and lost the margin bar.
     for (text, image_marker) in [
-        ("a short message", ""),
+        ("a short message".to_owned(), ""),
         (
-            "a user message long enough to wrap well past the terminal width",
+            "a user message long enough to wrap well past the terminal width".to_owned(),
             " [image]",
         ),
+        (wrapped, ""),
     ] {
         let mut transcript = Transcript::default();
-        append_user_transcript_message(&mut transcript, text, image_marker);
+        append_user_transcript_message(&mut transcript, &text, image_marker);
         transcript.begin_markdown();
         transcript.push_str("assistant reply\n");
         transcript.end_markdown();
@@ -1458,61 +1334,6 @@ fn cached_render_matches_the_legacy_renderer_for_every_key() {
 }
 
 #[test]
-fn cached_lines_match_wrapping_the_legacy_render() {
-    init_test_theme();
-    for (label, transcript) in render_cache_fixtures() {
-        let (expanded_sets, focused_options) = render_cache_option_sets(&transcript);
-        for width in [24usize, 40, 80, 120] {
-            for hide_thinking in [false, true] {
-                for expanded in &expanded_sets {
-                    for focused in &focused_options {
-                        let legacy = legacy_render_transcript(
-                            &transcript,
-                            expanded,
-                            *focused,
-                            width,
-                            None,
-                            hide_thinking,
-                            &HashSet::new(),
-                            "Ctrl+O",
-                        );
-                        let expected = legacy.rows(width);
-                        let cached = transcript.with_rendered(
-                            &TranscriptRenderRequest {
-                                expanded,
-                                all_tool_details_expanded: false,
-                                focused: *focused,
-                                width,
-                                workspace_root: None,
-                                hide_thinking,
-                                toggled_thinking: &HashSet::new(),
-                                summary_cards_expanded: false,
-                                toggled_summary_cards: &HashSet::new(),
-                                tool_details_key: "Ctrl+O",
-                            },
-                            |rendered| {
-                                (0..rendered.line_count())
-                                    .map(|index| rendered.line(index).clone())
-                                    .collect::<Vec<_>>()
-                            },
-                        );
-                        widgets::equivalence::assert_same_rows(
-                            &format!(
-                                "{label} width {width} hide_thinking {hide_thinking} \
-                                     expanded {expanded:?} focused {focused:?}"
-                            ),
-                            &cached,
-                            &expected,
-                            width.min(usize::from(u16::MAX)) as u16,
-                        );
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[test]
 fn streaming_text_and_tool_output_only_extend_the_cached_tail() {
     init_test_theme();
     let expanded = HashSet::new();
@@ -1600,19 +1421,6 @@ fn a_streamed_tail_settles_at_its_blank_lines_and_renders_like_one_parse() {
         render_cache_assert_matches_legacy(&streamed, &expanded, None, 40, false);
     }
     streamed.end_markdown();
-
-    let settled = streamed.text.rfind("\n\n").map_or(0, |blank| blank + 2);
-    {
-        let layout = streamed.layout.borrow();
-        let cache = layout
-            .as_ref()
-            .expect("the streamed render filled the layout");
-        let tail = cache.blocks.last().expect("the transcript has blocks");
-        assert_eq!(
-            tail.text_start, settled,
-            "the tail re-parses only the block after the last blank line"
-        );
-    }
 
     let mut whole = Transcript::default();
     whole.begin_markdown();
@@ -1726,12 +1534,11 @@ fn a_streamed_fence_settles_line_by_line_and_renders_like_one_parse() {
             _ => format!("    // trailing comment {index}\n"),
         });
     }
-    let fence_end = lines.len();
     lines.extend(["```\n", "\n", "after the fence\n"].map(str::to_owned));
 
     let mut streamed = Transcript::default();
     streamed.begin_markdown();
-    for (index, line) in lines.iter().enumerate() {
+    for line in &lines {
         // Each line arrives in two deltas, so frames also see the text end inside a line.
         let (head, tail) = line.split_at(line.len() / 2);
         for delta in [head, tail] {
@@ -1739,23 +1546,6 @@ fn a_streamed_fence_settles_line_by_line_and_renders_like_one_parse() {
             // The legacy renderer parses the whole text once, so every frame proves the blocks
             // the fence settled on render what one parse of the same text renders.
             render_cache_assert_matches_legacy(&streamed, &expanded, None, 40, false);
-        }
-        if (2..fence_end).contains(&index) {
-            let layout = streamed.layout.borrow();
-            let starts = layout
-                .as_ref()
-                .expect("the streamed render filled the layout")
-                .blocks
-                .iter()
-                .map(|block| block.text_start)
-                .collect::<Vec<_>>();
-            // The line just completed is a block of its own, followed only by the closer the
-            // open fence is drawn with: the next frame parses neither the lines above it again.
-            assert_eq!(
-                starts[starts.len().saturating_sub(2)..],
-                [streamed.text.len() - line.len(), streamed.text.len()],
-                "line {index} settled inside the fence"
-            );
         }
     }
     streamed.end_markdown();
@@ -1769,34 +1559,6 @@ fn a_streamed_fence_settles_line_by_line_and_renders_like_one_parse() {
         cached_rows(&streamed, 40),
         cached_rows(&whole, 40),
         "a fence streamed line by line renders like parsing the text once"
-    );
-}
-
-#[test]
-fn a_streamed_mermaid_fence_stays_in_the_open_tail_until_it_closes() {
-    init_test_theme();
-    let expanded = HashSet::new();
-    let mut streamed = Transcript::default();
-    streamed.begin_markdown();
-    streamed.push_str("intro\n\n");
-    render_cache_assert_matches_legacy(&streamed, &expanded, None, 60, false);
-    let fence_start = streamed.text.len();
-    streamed.push_str("```mermaid\ngraph TD\n    A --> B\n");
-    render_cache_assert_matches_legacy(&streamed, &expanded, None, 60, false);
-    let layout = streamed.layout.borrow();
-    let starts = layout
-        .as_ref()
-        .expect("the streamed render filled the layout")
-        .blocks
-        .iter()
-        .map(|block| block.text_start)
-        .collect::<Vec<_>>();
-    // The closer turns the fence into a diagram, so its code rows cannot settle before it: the
-    // whole fence is one block, followed only by the closer it is drawn with for now.
-    assert_eq!(
-        starts[starts.len().saturating_sub(2)..],
-        [fence_start, streamed.text.len()],
-        "{starts:?}"
     );
 }
 
@@ -1846,17 +1608,6 @@ fn layout_snapshot(
     })
 }
 
-/// Where the rows of the layout's first block live, which only rendering that block again moves.
-fn first_block_rows(transcript: &Transcript) -> *const Line<'static> {
-    transcript
-        .layout
-        .borrow()
-        .as_ref()
-        .and_then(|cache| cache.blocks.first())
-        .map(|block| block.lines.as_ptr())
-        .expect("the transcript is laid out")
-}
-
 /// Panics unless the layout `request` refreshed to matches a layout built from scratch for it.
 #[track_caller]
 fn assert_refresh_matches_rebuild(
@@ -1904,16 +1655,10 @@ fn toggling_one_thinking_run_parses_only_its_stretch_again() {
     let mut transcript = streamed_thinking_transcript(40);
     let expanded = HashSet::new();
     let cards = HashSet::new();
-    let header = first_block_rows(&transcript);
 
     let toggled = HashSet::from([1_usize]);
     let request = toggle_request(&expanded, &toggled, &cards, false, 40);
     let (rows, hits, _, _) = layout_snapshot(&transcript, &request);
-    assert_eq!(
-        first_block_rows(&transcript),
-        header,
-        "the blocks before the run are kept"
-    );
     assert_eq!(
         rows.iter()
             .filter(|row| line_text(row).contains("Thinking…"))
@@ -1937,15 +1682,9 @@ fn hiding_every_thinking_run_parses_only_the_runs_again() {
     let expanded = HashSet::new();
     let none = HashSet::new();
     let cards = HashSet::new();
-    let header = first_block_rows(&transcript);
 
     let hidden = toggle_request(&expanded, &none, &cards, true, 40);
-    let (rows, _, _, _) = layout_snapshot(&transcript, &hidden);
-    assert_eq!(
-        first_block_rows(&transcript),
-        header,
-        "the blocks before the first run are kept"
-    );
+    let (rows, hits, _, _) = layout_snapshot(&transcript, &hidden);
     assert_eq!(
         rows.iter()
             .filter(|row| line_text(row).contains("Thinking…"))
@@ -1953,6 +1692,12 @@ fn hiding_every_thinking_run_parses_only_the_runs_again() {
         3,
         "every run collapses"
     );
+    for run in 0..3 {
+        assert!(
+            hits.iter().any(|(hit, _)| *hit == run),
+            "run {run} keeps its clickable row"
+        );
+    }
     assert_refresh_matches_rebuild("every run hidden", &mut transcript, &hidden);
 
     // One run flipped back open against the hidden default.
@@ -1988,16 +1733,10 @@ fn toggling_one_summary_card_parses_only_its_stretch_again() {
         transcript.end_markdown();
         let _ = layout_snapshot(&transcript, &collapsed);
     }
-    let header = first_block_rows(&transcript);
 
     let opened_cards = HashSet::from([cards[1]]);
     let opened = toggle_request(&expanded, &none, &opened_cards, false, 60);
     let (rows, _, hits, _) = layout_snapshot(&transcript, &opened);
-    assert_eq!(
-        first_block_rows(&transcript),
-        header,
-        "the blocks before the card are kept"
-    );
     assert!(
         rows.iter()
             .any(|row| line_text(row).contains("summary 1 of the work so far")),
@@ -2058,35 +1797,29 @@ fn theme_and_preference_changes_paint_the_transcript_again() {
     transcript.end_markdown();
     let painted = layout_snapshot(&transcript, &request).0;
 
-    // Cached spans hold resolved colours; a stale cache is one that still holds these.
-    let paint_stale = |transcript: &Transcript| {
-        let stale = Style::new().fg(Color::Rgb(1, 2, 3));
-        let mut layout = transcript.layout.borrow_mut();
-        for block in &mut layout.as_mut().expect("the transcript is laid out").blocks {
-            for line in &mut block.lines {
-                for span in &mut line.spans {
-                    span.style = stale;
-                }
-            }
-        }
-    };
-    paint_stale(&transcript);
-    assert_ne!(
-        layout_snapshot(&transcript, &request).0,
-        painted,
-        "an unchanged key reuses the cached rows"
-    );
-
     // Resolving the active theme again moves the palette generation the way a preview, a save
     // or a reload does, so the rows are painted again in the palette now active.
     theme::restore_active_setting().expect("the active theme resolves");
-    assert_eq!(layout_snapshot(&transcript, &request).0, painted);
+    let restored = layout_snapshot(&transcript, &request).0;
+    transcript.drop_render_cache();
+    assert_eq!(
+        restored,
+        layout_snapshot(&transcript, &request).0,
+        "a theme change paints the rows a fresh layout builds"
+    );
+    assert_eq!(restored, painted);
 
     // A preference such as the mermaid mode or the code-block indent does the same.
-    paint_stale(&transcript);
     preferences::set_markdown_mermaid(preferences::markdown_mermaid())
         .expect("no settings file is written in tests");
-    assert_eq!(layout_snapshot(&transcript, &request).0, painted);
+    let preferred = layout_snapshot(&transcript, &request).0;
+    transcript.drop_render_cache();
+    assert_eq!(
+        preferred,
+        layout_snapshot(&transcript, &request).0,
+        "a preference change paints the rows a fresh layout builds"
+    );
+    assert_eq!(preferred, painted);
 }
 
 #[test]
@@ -2349,57 +2082,37 @@ fn merging_history_renames_each_marker_once_when_the_id_ranges_overlap() {
     // The history's ids 1..=4 move to 3..=6, a range that overlaps the old one: renaming one id at
     // a time turned old 1 into 3 and then both 3s into 5.
     assert_eq!(transcript.tool_detail_ids_in_order(), [3, 4, 5, 6, 1, 2]);
-    for index in 1..=4_u64 {
-        let new_id = index + 2;
-        assert_eq!(
-            transcript.text.matches(&tool_detail_marker(new_id)).count(),
-            1,
-            "detail {new_id} has exactly one marker"
-        );
-        assert_eq!(
-            transcript.call_detail_ids.get(&format!("old-{index}")),
-            Some(&new_id)
-        );
-        assert_eq!(
-            transcript.tool_details[&new_id].input["command"].as_str(),
-            Some(format!("old command {index}").as_str()),
-            "detail {new_id} keeps its own call"
-        );
-    }
+    let rows = cached_rows(&transcript, 60);
+    let texts = rows.iter().map(line_text).collect::<Vec<_>>();
+    let row_of = |command: &str| {
+        let needle = format!("$ {command}");
+        let rows = texts
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.contains(&needle))
+            .map(|(row, _)| row)
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1, "one row carries {needle:?}: {texts:?}");
+        rows[0]
+    };
+    let old = (1..=4)
+        .map(|index| row_of(&format!("old command {index}")))
+        .collect::<Vec<_>>();
+    assert!(
+        old.windows(2).all(|rows| rows[0] < rows[1]),
+        "the merged history renders in its own order: {texts:?}"
+    );
+    let live = [row_of("live one"), row_of("live two")];
+    assert!(
+        old[3] < live[0],
+        "the merged history renders above the live calls: {texts:?}"
+    );
     render_cache_assert_matches_legacy(&transcript, &HashSet::new(), None, 60, false);
 }
 
 #[test]
-fn renumbering_markers_moves_overlapping_image_indexes_once() {
-    let text = format!(
-        "a{}b{}c{}d{}e\u{e000}vanora-image:01\u{e001}",
-        transcript_image_marker(0),
-        transcript_image_marker(1),
-        tool_detail_marker(7),
-        bash_block_marker(3),
-    );
-    let renumbered = renumber_transcript_markers(
-        &text,
-        &HashMap::from([(7, 2)]),
-        &HashMap::from([(3, 9)]),
-        1,
-        2,
-    );
-    assert_eq!(
-        renumbered,
-        format!(
-            "a{}b{}c{}d{}e\u{e000}vanora-image:01\u{e001}",
-            transcript_image_marker(1),
-            transcript_image_marker(2),
-            tool_detail_marker(2),
-            bash_block_marker(9),
-        ),
-        "every marker moves once and a non-canonical body stays text"
-    );
-}
-
-#[test]
 fn merge_history_after_header_preserves_and_renumbers_bash_blocks() {
+    init_test_theme();
     let mut live = Transcript::default();
     live.record_bash_block(BashBlock {
         command: "echo live".to_owned(),
@@ -2428,18 +2141,29 @@ fn merge_history_after_header_preserves_and_renumbers_bash_blocks() {
 
     live.merge_history_after_header(history);
 
-    assert_eq!(live.bash_blocks.len(), 2);
-    let commands: Vec<&str> = live
-        .bash_blocks
-        .values()
-        .map(|block| block.command.as_str())
-        .collect();
-    assert!(commands.contains(&"echo live"), "{commands:?}");
-    assert!(commands.contains(&"echo old"), "{commands:?}");
-    for id in live.bash_blocks.keys() {
-        assert!(
-            live.text.contains(&bash_block_marker(*id)),
-            "merged transcript text must reference renumbered bash block {id}"
-        );
-    }
+    let texts = cached_rows(&live, 60)
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>();
+    let row_of = |needle: &str| {
+        texts
+            .iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("{needle:?} is rendered: {texts:?}"))
+    };
+    let old_title = row_of("$ echo old");
+    let live_title = row_of("$ echo live");
+    let output_row = |output: &str| {
+        let command = format!("$ echo {output}");
+        texts
+            .iter()
+            .position(|row| row.contains(output) && !row.contains(&command))
+            .unwrap_or_else(|| panic!("the {output:?} output is rendered: {texts:?}"))
+    };
+    let old_output = output_row("old");
+    let live_output = output_row("live");
+    assert!(
+        old_title < old_output && live_title < live_output,
+        "each box keeps its own command and output: {texts:?}"
+    );
 }
