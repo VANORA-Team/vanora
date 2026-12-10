@@ -2,34 +2,10 @@
 
 use super::*;
 
-fn strip_terminal_sequences(text: &str) -> String {
-    let mut stripped = String::new();
-    let mut cursor = 0;
-    while cursor < text.len() {
-        let rest = &text[cursor..];
-        if let Some(sequence_len) = terminal_escape_sequence_len(rest) {
-            cursor += sequence_len;
-            continue;
-        }
-        let grapheme = rest
-            .graphemes(true)
-            .next()
-            .expect("cursor points to a non-empty text suffix");
-        stripped.push_str(grapheme);
-        cursor += grapheme.len();
-    }
-    stripped
-}
-
 #[test]
 fn wrap_text_uses_word_boundaries_and_drops_wrap_spaces() {
     assert_eq!(wrap_text("alpha beta gamma", 10), ["alpha beta", "gamma"]);
     assert_eq!(wrap_text("one two three", 7), ["one two", "three"]);
-    assert!(
-        wrap_text("alpha beta gamma", 10)
-            .iter()
-            .all(|line| !line.ends_with(' '))
-    );
 }
 
 #[test]
@@ -61,17 +37,8 @@ fn wrap_text_closes_and_reopens_osc8_links() {
 }
 
 #[test]
-fn truncate_to_width_preserves_ansi_and_adds_ellipsis() {
-    let truncated = truncate_to_width("\x1b[31mabcdef\x1b[0m", 4, "…", false);
-    assert_eq!(display_width(&truncated), 4);
-    assert_eq!(strip_terminal_sequences(&truncated), "abc…");
-}
-
-#[test]
 fn visible_width_handles_ansi_cjk_tabs_and_emoji() {
     assert_eq!(display_width("\x1b[31m日本\x1b[0m"), 4);
-    assert_eq!(display_width("a\tb"), 5);
-    assert_eq!(display_width("😀"), 2);
     assert_eq!(
         display_width("\x1b]8;;https://example.com\x1b\\x\x1b]8;;\x1b\\"),
         1

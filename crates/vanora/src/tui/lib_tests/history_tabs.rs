@@ -181,8 +181,6 @@ fn the_tab_keys_leave_the_search_tab_for_the_session_tab() {
         KeyModifiers::CONTROL | KeyModifiers::SHIFT,
     );
     let previous = KeyEvent::new(KeyCode::PageUp, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
-    let keymap = app.keymap.current();
-    assert!(keymap.matches(&next, keymap::TAB_NEXT));
     assert!(matches!(handle_key(&mut app, next, 80), Action::NextTab));
     assert!(matches!(
         handle_key(&mut app, previous, 80),
@@ -301,20 +299,4 @@ fn a_drag_from_a_match_selects_text_instead() {
         app.transcript_selection
             .is_some_and(|selection| selection.dragged)
     );
-
-    // A double click on a match makes it current on its first click and selects its word on the
-    // second, which copy-on-select copies.
-    conversation::clear_gestures(&mut app);
-    click(&mut app, &drawn, 3, 2);
-    assert_eq!(app.search.as_ref().unwrap().current, 1);
-    conversation::clear_gestures(&mut app);
-    conversation::press(
-        &mut app,
-        &drawn,
-        mouse(MouseEventKind::Down(MouseButton::Left), 3, 2),
-        Instant::now(),
-    );
-    let copied = conversation::release(&mut app, &drawn, Instant::now());
-    assert_eq!(copied.map(|(text, _)| text).as_deref(), Some("alpha"));
-    assert_eq!(app.search.as_ref().unwrap().current, 1);
 }

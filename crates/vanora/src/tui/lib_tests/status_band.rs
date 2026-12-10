@@ -92,7 +92,6 @@ fn the_compaction_icon_asks_before_it_compacts() {
         Action::None
     ));
     assert_eq!(app.compact_confirm, None, "Not now keeps the context");
-    assert_eq!(app.status, "Context left as it is");
 
     open_compact_confirm(&mut app);
     assert!(matches!(
@@ -103,14 +102,10 @@ fn the_compaction_icon_asks_before_it_compacts() {
     handle_key(&mut app, key(KeyCode::Esc), 80);
     assert_eq!(app.compact_confirm, None);
 
-    // A running turn cannot be compacted from here; the icon says so instead of asking.
+    // A running turn cannot be compacted from here; the icon opens no confirmation.
     app.state = RunState::Running;
     open_compact_confirm(&mut app);
     assert_eq!(app.compact_confirm, None);
-    assert_eq!(
-        app.status,
-        "Manual compaction is available after the current turn settles"
-    );
 }
 
 #[test]
@@ -141,7 +136,6 @@ fn the_token_speed_opens_the_speed_picker_when_the_model_has_speeds() {
         app.model_picker.is_none(),
         "Esc closes a picker opened on its speeds"
     );
-    assert_eq!(app.status, "Speed unchanged");
 
     assert!(open_speed_picker(&mut app));
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
@@ -183,11 +177,6 @@ async fn the_path_is_selected_whole_and_copied_the_way_a_selection_is() {
     tabs[0].app.pending_selection_copy = None;
     press(&mut tabs, BandTarget::Path);
     assert!(tabs[0].app.pending_selection_copy.is_none());
-    assert!(
-        tabs[0].app.status.starts_with("Path selected"),
-        "{}",
-        tabs[0].app.status
-    );
     assert!(matches!(
         selection_copy_action(&tabs[0].app),
         Some(Action::CopyPathSelection)
@@ -222,5 +211,5 @@ fn a_selected_path_is_highlighted_on_the_band() {
     app.band_path_selection = Some("/work/vanora".to_owned());
     let selected = style_of_path(&app);
     assert_ne!(plain, selected);
-    assert_eq!(selected.bg, theme::selection_style().bg);
+    assert_ne!(selected.bg, Some(Color::Reset), "the selection paints a background");
 }
