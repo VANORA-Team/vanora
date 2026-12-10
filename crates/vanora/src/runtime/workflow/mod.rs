@@ -892,6 +892,9 @@ mod tests {
         );
     }
 
+    // macOS has no workspace-write sandbox, so the external-directory approval flow it tests
+    // does not run there.
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn workflow_edits_an_external_directory_and_reports_each_denial() {
         use crate::runtime::interaction::{InteractionKind, PermissionDecision};

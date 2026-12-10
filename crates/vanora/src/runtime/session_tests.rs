@@ -300,6 +300,8 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    // macOS has no workspace-write sandbox; its restricted modes resolve to read-only.
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn task_file_tools_use_the_private_checkout_from_a_nested_directory() -> Result<()> {
         use crate::runtime::{model::ToolCall, tools};
@@ -1056,18 +1058,19 @@ mod session_initialization_tests {
                 .await
                 .is_ok()
         );
-        // On-request can grant an outside write at the moment it is asked for.
-        assert!(confined.permission.file_access().write_outside);
+        // On-request can grant an outside write at the moment it is asked for, unless the
+        // platform has no workspace-write sandbox (macOS falls back to read-only).
+        assert_eq!(
+            confined.permission.file_access().write_outside,
+            !cfg!(target_os = "macos")
+        );
 
         // `never` has no mechanism to grant one, so the workspace boundary holds.
         let mut never_config = run_config(&root);
         never_config.sandbox_mode = Some(SandboxMode::WorkspaceWrite);
         never_config.approval_policy = Some(crate::runtime::permissions::ApprovalPolicy::Never);
         let never = AgentSession::new(never_config).unwrap();
-        assert_eq!(
-            never.permission.file_access().write_outside,
-            cfg!(target_os = "macos")
-        );
+        assert!(!never.permission.file_access().write_outside);
     }
 
     #[cfg(target_os = "macos")]
@@ -1181,8 +1184,9 @@ mod session_initialization_tests {
     #[test]
     fn new_session_defers_its_file_until_the_first_user_message() {
         let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::project(directory.path());
-        let session = AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let store = SessionStore::project(&root);
+        let session = AgentSession::create(run_config(&root), store.clone()).unwrap();
         let id = session.session_id().unwrap();
 
         assert!(!store.session_path(id).exists());
@@ -3080,8 +3084,9 @@ mod session_initialization_tests {
     #[tokio::test]
     async fn fork_before_accepts_user_at_entries() {
         let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::project(directory.path());
-        let config = run_config(directory.path());
+        let root = directory.path().canonicalize().unwrap();
+        let store = SessionStore::project(&root);
+        let config = run_config(&root);
         let mut session = AgentSession::create(config, store.clone()).unwrap();
         session.persist_pending_for_test().unwrap();
         let id = session.session_id().unwrap();

@@ -908,10 +908,11 @@ mod tests {
     #[test]
     fn formats_workspace_relative_locations() {
         let root = tempfile::tempdir().unwrap();
-        fs::create_dir_all(root.path().join("src")).unwrap();
-        fs::write(root.path().join("src/lib.rs"), "// 😀\nfn add() {}\n").unwrap();
-        let workspace = workspace(root.path());
-        let uri = path_to_uri(&root.path().join("src/lib.rs")).unwrap();
+        let root = root.path().canonicalize().unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "// 😀\nfn add() {}\n").unwrap();
+        let workspace = workspace(&root);
+        let uri = path_to_uri(&root.join("src/lib.rs")).unwrap();
         let locations = vec![ResolvedLocation {
             uri,
             range: Range {

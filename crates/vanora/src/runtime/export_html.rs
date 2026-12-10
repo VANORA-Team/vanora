@@ -1634,7 +1634,8 @@ mod tests {
         String::from_utf8(output).unwrap()
     }
 
-    #[cfg(unix)]
+    // APFS requires UTF-8 names, so a byte string that is not valid UTF-8 cannot be created.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn exports_to_a_non_unicode_path() {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
