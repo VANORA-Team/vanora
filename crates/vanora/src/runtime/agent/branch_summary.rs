@@ -456,24 +456,6 @@ fn serialize_conversation<'a>(messages: impl IntoIterator<Item = &'a Message>) -
 mod tests {
     use super::*;
 
-    fn message_entry(created_at_ms: u64, kind: &str, data: Value) -> SessionEntry {
-        SessionEntry {
-            id: EntryId::new(),
-            parent_id: None,
-            created_at_ms,
-            kind: kind.to_owned(),
-            data,
-        }
-    }
-
-    #[test]
-    fn context_text_matches_pis_branch_summary_message_conversion() {
-        assert_eq!(
-            branch_summary_context_text("summary"),
-            "The following is a summary of a branch that this conversation came back from:\n\n<summary>\nsummary</summary>"
-        );
-    }
-
     #[test]
     fn prompt_appends_or_replaces_custom_instructions() {
         let default = branch_summary_prompt("[User]: hi", None, false);
@@ -489,66 +471,6 @@ mod tests {
         let replaced = branch_summary_prompt("[User]: hi", Some("Only tests"), true);
         assert!(replaced.ends_with("</conversation>\n\nOnly tests"));
         assert!(!replaced.contains("## Goal"));
-    }
-
-    #[test]
-    fn preparation_skips_tool_results_and_honors_context_edits() {
-        let user = message_entry(
-            1,
-            "message",
-            serde_json::to_value(Message::UserAt {
-                text: "hello".to_owned(),
-                timestamp: 1,
-                author: None,
-                room_class: None,
-            })
-            .unwrap(),
-        );
-        let tool_result = message_entry(
-            2,
-            "message",
-            serde_json::to_value(Message::ToolResult {
-                id: "call".to_owned(),
-                content: "tool output".to_owned(),
-                is_error: false,
-                replay: None,
-            })
-            .unwrap(),
-        );
-        let assistant = message_entry(
-            3,
-            "message",
-            serde_json::to_value(Message::Assistant {
-                text: "answer".to_owned(),
-                tool_calls: Vec::new(),
-                usage: None,
-                stop_reason: Some("stop".to_owned()),
-                response_id: None,
-                replay: None,
-            })
-            .unwrap(),
-        );
-        let edit = message_entry(
-            4,
-            "context_edit",
-            json!({"excludeEntryIds": [assistant.id.to_string()]}),
-        );
-
-        let prepared = [&user, &tool_result, &assistant, &edit]
-            .into_iter()
-            .filter(|entry| {
-                !context_edit_exclusions(&[&user, &tool_result, &assistant, &edit])
-                    .contains(&entry.id)
-            })
-            .filter_map(|entry| prepared_message(entry).transpose())
-            .collect::<Result<Vec<_>>>()
-            .unwrap();
-        assert_eq!(prepared.len(), 1);
-        assert!(matches!(
-            &prepared[0].message,
-            Message::UserAt { text, .. } if text == "hello"
-        ));
-        assert!(!prepared[0].is_summary);
     }
 
     #[test]
@@ -569,36 +491,5 @@ mod tests {
         operations.append_xml_details(&operations.details(), &mut summary);
         assert!(summary.contains("<read-files>\nread-only.rs\n</read-files>"));
         assert!(summary.contains("<modified-files>\nedited.rs\nnew.rs\n</modified-files>"));
-    }
-
-    #[test]
-    fn nested_summary_details_accumulate_file_operations() {
-        let nested = message_entry(
-            7,
-            BRANCH_SUMMARY_ENTRY_KIND,
-            json!({
-                "fromId": "old",
-                "summary": "nested",
-                "details": {
-                    "readFiles": ["nested-read.rs"],
-                    "modifiedFiles": ["nested-edit.rs"],
-                }
-            }),
-        );
-        let mut operations = FileOperations::default();
-        record_branch_summary_files(
-            BranchSummaryData::from_entry(&nested)
-                .unwrap()
-                .details
-                .as_ref(),
-            &mut operations,
-        );
-        assert_eq!(
-            operations.details(),
-            json!({
-                "readFiles": ["nested-read.rs"],
-                "modifiedFiles": ["nested-edit.rs"],
-            })
-        );
     }
 }

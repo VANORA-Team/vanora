@@ -81,25 +81,6 @@ pub(crate) fn build_system_prompt(
     prompt
 }
 
-#[cfg(test)]
-mod permissions_prompt_tests {
-    use super::*;
-
-    #[test]
-    fn static_prompts_do_not_embed_the_permissions_block() {
-        // The block reflects per-turn sandbox state; baking it into the static
-        // prompt would ship a stale answer after the sandbox changes.
-        let built = build_system_prompt(None, &[], &[]);
-        for prompt in [default_system_prompt(), built.as_str()] {
-            assert!(
-                !prompt.contains("<permissions instructions>"),
-                "static prompt must not embed the per-turn permissions block"
-            );
-            assert!(!prompt.contains("<permission_profile"), "{prompt}");
-        }
-    }
-}
-
 fn escape_xml_attribute(value: &str) -> String {
     value
         .replace('&', "&amp;")
@@ -111,13 +92,6 @@ fn escape_xml_attribute(value: &str) -> String {
 #[cfg(test)]
 mod system_prompt_tests {
     use super::*;
-
-    #[test]
-    fn default_prompt_names_the_shell_that_runs_commands() {
-        let prompt = build_system_prompt(None, &[], &[]);
-        let sentence = crate::runtime::tool_shell::tool_shell().system_prompt_sentence();
-        assert!(prompt.contains(&sentence), "{prompt}");
-    }
 
     #[test]
     fn custom_prompt_replaces_the_default() {

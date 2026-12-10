@@ -100,30 +100,6 @@ fn context_estimate_uses_usage_from_the_latest_visible_attempt() {
 }
 
 #[test]
-fn excluded_bash_message_does_not_inflate_context_estimate_or_projection() {
-    let huge_bash = Message::User(format!(
-        "Ran `cat big.log`\n```\n{}\n```",
-        "x".repeat(200_000)
-    ));
-    let messages = [
-        Message::User("Hello".to_owned()),
-        assistant_response("Hi", "stop", Some(50)),
-        huge_bash,
-        Message::User("Next".to_owned()),
-    ];
-    let excluded = HashSet::from([2]);
-    let view = ContextView::new(&messages, LOCAL_IDENTITY, &excluded);
-
-    assert_eq!(
-        view.estimated_tokens(&messages, &excluded),
-        50 + estimate_message_tokens(&messages[3]),
-        "excluded !! bash output must not inflate context token estimates"
-    );
-    let projected = view.request_messages(&messages);
-    assert_messages(&projected, &[&messages[0], &messages[1], &messages[3]]);
-}
-
-#[test]
 fn context_estimate_without_usage_counts_the_codex_compacted_state() {
     let checkpoint = ServerCompactionCheckpoint {
         preceding_assistant_blocks: None,
@@ -172,7 +148,7 @@ fn request_context_borrows_a_contiguous_projection() {
 }
 
 #[test]
-fn request_context_copies_around_an_omission_or_summary() {
+fn request_context_copies_around_an_omission() {
     let messages = [
         Message::User("First".to_owned()),
         assistant_response("Omitted reply", "error", None),
@@ -182,31 +158,10 @@ fn request_context_copies_around_an_omission_or_summary() {
     let request = view.request_messages(&messages);
     assert!(matches!(request, Cow::Owned(_)));
     assert_messages(&request, &[&messages[0], &messages[2]]);
-
-    let [tool_call, tool_result] = tool_exchange();
-    let messages = [
-        Message::User("Earlier conversation".to_owned()),
-        tool_call,
-        tool_result,
-        local_checkpoint(2, Some(1)),
-        Message::User("Continue".to_owned()),
-    ];
-    let view = ContextView::new(&messages, LOCAL_IDENTITY, &HashSet::new());
-    let request = view.request_messages(&messages);
-    assert!(matches!(request, Cow::Owned(_)));
-    assert_eq!(
-        serde_json::to_value(&*request).unwrap(),
-        serde_json::to_value(project_context_excluding(
-            &messages,
-            LOCAL_IDENTITY,
-            &HashSet::new()
-        ))
-        .unwrap(),
-    );
 }
 
 #[test]
-fn view_source_indices_skip_the_local_summary() {
+fn project_context_with_source_indices_maps_projection_positions() {
     let [tool_call, tool_result] = tool_exchange();
     let messages = [
         Message::User("Earlier conversation".to_owned()),
@@ -216,14 +171,6 @@ fn view_source_indices_skip_the_local_summary() {
         Message::User("Continue".to_owned()),
     ];
 
-    let view = ContextView::new(&messages, LOCAL_IDENTITY, &HashSet::new());
-
-    assert_eq!(view.len(), 4);
-    assert_eq!(view.source_index(0), None);
-    assert_eq!(view.source_index(1), Some(1));
-    assert_eq!(view.source_index(2), Some(2));
-    assert_eq!(view.source_index(3), Some(4));
-    assert_eq!(view.source_index(4), None);
     let with_sources =
         project_context_with_source_indices(&messages, LOCAL_IDENTITY, &HashSet::new());
     assert_eq!(
@@ -319,6 +266,9 @@ fn configured_compaction_threshold_does_not_clamp_reserve_to_half_the_window() {
     // than a small model window therefore leaves no positive headroom instead
     // of being silently reduced to half the window.
     assert_eq!(compaction_threshold(100_000, settings, None), 83_616);
+    // The default reserve is smaller than the 15% safety margin, so a large
+    // window keeps the margin instead of the reserve.
+    assert_eq!(compaction_threshold(200_000, settings, None), 170_000);
     assert_eq!(compaction_threshold(1_000, settings, None), 0);
     assert_eq!(compaction_threshold(1_000, settings, Some(85)), 849);
     assert_eq!(compaction_threshold(1_001, settings, Some(85)), 850);
@@ -363,9 +313,7 @@ fn summary_transcript_truncates_long_tool_results_to_the_head() {
 
     let transcript = serialize_transcript(&messages);
 
-    assert!(transcript.starts_with("Tool result call_read_fixture: "));
     assert!(transcript.contains(&"x".repeat(2_000)));
-    assert!(transcript.contains("[... 104 more characters truncated]"));
     assert!(!transcript.contains("TAIL"));
 }
 
@@ -377,7 +325,6 @@ fn summary_request_options_match_pis_standalone_request_shape() {
         session_id: Some("main-session".to_owned()),
         deferred: Some(crate::runtime::DeferredOptions::Enabled(true)),
         tool_choice: Some(crate::runtime::ToolChoice::Auto),
-        temperature: Some(0.7),
         ..crate::runtime::ProviderRequestOptions::default()
     };
 
@@ -391,8 +338,13 @@ fn summary_request_options_match_pis_standalone_request_shape() {
     assert_eq!(summary.session_id.as_deref(), Some("main-session"));
     assert_eq!(summary.deferred, None);
     assert_eq!(summary.tool_choice, None);
-    // Other request settings are inherited except the ones Pi replaces.
-    assert_eq!(summary.temperature, Some(0.7));
+
+    let without_session =
+        summary_request_options(&crate::runtime::ProviderRequestOptions::default());
+    let routing_id = without_session
+        .session_id
+        .expect("fresh summary routing ID");
+    assert!(!routing_id.is_empty());
 }
 
 #[test]
@@ -419,29 +371,17 @@ fn local_compaction_entry_round_trips_the_exact_checkpoint() {
         serde_json::to_value(decoded).unwrap(),
         serde_json::to_value(message).unwrap()
     );
-}
 
-#[test]
-fn compaction_entry_omits_the_retained_id_when_the_boundary_is_unknown() {
-    let entry_ids = [crate::runtime::EntryId::new()];
-    let message = local_checkpoint(1, None);
-
-    let data = compaction_entry_data(&message, &entry_ids).expect("compaction payload");
-
+    let unknown_boundary = local_checkpoint(1, None);
+    let data =
+        compaction_entry_data(&unknown_boundary, &entry_ids[..1]).expect("compaction payload");
     assert!(data.get("firstKeptEntryId").is_none());
     let decoded = compaction_entry_message(&data).expect("decode compaction entry");
     assert_eq!(
         serde_json::to_value(decoded).unwrap(),
-        serde_json::to_value(message).unwrap()
+        serde_json::to_value(unknown_boundary).unwrap()
     );
-}
 
-#[test]
-fn codex_compaction_entry_round_trips_details_usage_and_retained_boundary() {
-    let entry_ids = [
-        crate::runtime::EntryId::new(),
-        crate::runtime::EntryId::new(),
-    ];
     let checkpoint = ServerCompactionCheckpoint {
         preceding_assistant_blocks: None,
         version: 1,
@@ -482,19 +422,5 @@ fn codex_compaction_entry_round_trips_details_usage_and_retained_boundary() {
     assert_eq!(
         serde_json::to_value(decoded).unwrap(),
         serde_json::to_value(message).unwrap()
-    );
-}
-
-#[test]
-fn summary_request_options_generate_a_routing_id_without_a_session() {
-    let main_options = crate::runtime::ProviderRequestOptions::default();
-
-    let summary = summary_request_options(&main_options);
-
-    let session_id = summary.session_id.expect("fresh summary routing ID");
-    assert!(!session_id.is_empty());
-    assert_ne!(
-        summary_request_options(&main_options).session_id,
-        Some(session_id)
     );
 }

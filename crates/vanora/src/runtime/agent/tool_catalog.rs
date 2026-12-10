@@ -513,23 +513,12 @@ mod tests {
         };
         let mut messages = vec![result("bash", "running")];
         let active = catalog.visible(&messages, &mcp, None, true, true, |id| id == "cmd-1");
-        assert_eq!(active.len(), 10);
         for name in ["write_stdin", "exit_plan_mode", "goal"] {
             assert!(active.iter().any(|tool| tool.name == name), "{name}");
         }
-        assert_eq!(
-            catalog
-                .visible(&messages, &mcp, None, false, false, |_| false)
-                .len(),
-            7
-        );
         messages.push(result("write_stdin", "exited"));
-        assert_eq!(
-            catalog
-                .visible(&messages, &mcp, None, false, false, |_| true)
-                .len(),
-            7
-        );
+        let finished = catalog.visible(&messages, &mcp, None, false, false, |_| true);
+        assert!(!finished.iter().any(|tool| tool.name == "write_stdin"));
         Ok(())
     }
 

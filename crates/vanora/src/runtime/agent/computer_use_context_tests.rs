@@ -402,23 +402,40 @@ async fn in_place_host_task_only_offers_the_selected_directory_test_desktop() ->
     let alias = root.join("alias");
     std::fs::create_dir(&selected)?;
     std::os::unix::fs::symlink(&selected, &alias)?;
-    let mut tested = AgentSession::new(
-        run_config(&selected)
-            .with_session_defaults(crate::runtime::SessionDefaults::default())
-            .with_host_task_checkout(&selected),
-    )?;
-    tested.configure_host_task_tools();
+    let png = screenshot_png()?;
+    let desktop_config = desktop_helper(&selected, &png)?;
     let tool = crate::runtime::computer_use::TOOL_NAME;
-    for (coordinate, allowed) in [(&root, false), (&alias, false), (&selected, true)] {
-        tested.configure_in_place_host_task_computer_use(coordinate);
-        assert_eq!(
-            tested.host_task_desktop_workspace.as_ref(),
-            allowed.then_some(&selected),
-        );
-        assert_eq!(
-            tested.tool_allowlist.as_ref().unwrap().contains(tool),
-            allowed
-        );
+
+    for (coordinate, offers_desktop) in [(&root, false), (&alias, false), (&selected, true)] {
+        let provider = Arc::new(DesktopProvider::default());
+        let mut config = run_config(&selected);
+        config.request_options.http_transport = Some(provider.clone());
+        let config = config
+            .with_session_defaults(crate::runtime::SessionDefaults::default())
+            .with_host_task_checkout(&selected);
+        let mut session = AgentSession::new(config)?;
+        let control = session.computer_use_control();
+        control.install_test_config(desktop_config.clone());
+        control.enable_local_target_selection();
+        session.configure_host_task_tools();
+        session.configure_in_place_host_task_computer_use(coordinate);
+        session
+            .prompt("Inspect the fixture desktop.".to_owned(), &mut |_| Ok(()))
+            .await?;
+
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let spec = requests[0]["tools"]
+            .as_array()
+            .context("model tools")?
+            .iter()
+            .find(|spec| spec["name"] == tool);
+        assert_eq!(spec.is_some(), offers_desktop);
+        if let Some(spec) = spec {
+            let schema = spec["parameters"].to_string();
+            assert!(schema.contains("\"enum\":[\"fixture\"]"));
+            assert!(!schema.contains(&alias.to_string_lossy().to_string()));
+        }
     }
     Ok(())
 }

@@ -48,37 +48,38 @@ fn failed_assistant_persistence_does_not_enter_the_active_context() {
 }
 
 #[test]
-fn tool_call_requests_subagent_fork_matches_agent_and_legacy_subagent_names() {
-    for name in ["agent", "subagent"] {
-        assert!(tool_call_requests_subagent_fork(&ToolCall {
-            id: "call-1".to_owned(),
-            name: name.to_owned(),
-            input: serde_json::json!({ "prompt": "inspect", "context": "fork" }),
-            arguments_error: None,
-        }));
-        assert!(tool_call_requests_subagent_fork(&ToolCall {
-            id: "call-2".to_owned(),
-            name: name.to_owned(),
-            input: serde_json::json!({
+fn tool_call_requests_agent_fork_matches_batch_and_chain_inputs() {
+    for (id, input) in [
+        (
+            "call-1",
+            serde_json::json!({ "prompt": "inspect", "context": "fork" }),
+        ),
+        (
+            "call-2",
+            serde_json::json!({
                 "tasks": [{ "prompt": "inspect", "context": "fork" }]
             }),
-            arguments_error: None,
-        }));
-        assert!(tool_call_requests_subagent_fork(&ToolCall {
-            id: "call-3".to_owned(),
-            name: name.to_owned(),
-            input: serde_json::json!({
+        ),
+        (
+            "call-3",
+            serde_json::json!({
                 "chain": [{ "prompt": "inspect", "context": "fork" }]
             }),
-            arguments_error: None,
-        }));
-        assert!(!tool_call_requests_subagent_fork(&ToolCall {
-            id: "call-4".to_owned(),
-            name: name.to_owned(),
-            input: serde_json::json!({ "prompt": "inspect", "context": "fresh" }),
+        ),
+    ] {
+        assert!(tool_call_requests_subagent_fork(&ToolCall {
+            id: id.to_owned(),
+            name: "agent".to_owned(),
+            input,
             arguments_error: None,
         }));
     }
+    assert!(!tool_call_requests_subagent_fork(&ToolCall {
+        id: "call-4".to_owned(),
+        name: "agent".to_owned(),
+        input: serde_json::json!({ "prompt": "inspect", "context": "fresh" }),
+        arguments_error: None,
+    }));
     assert!(!tool_call_requests_subagent_fork(&ToolCall {
         id: "call-5".to_owned(),
         name: "read".to_owned(),

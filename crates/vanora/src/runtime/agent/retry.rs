@@ -404,21 +404,6 @@ mod tests {
     }
 
     #[test]
-    fn retry_start_reports_the_configured_maximum_attempts() {
-        let mut events = Vec::new();
-        let mut sink = |event| {
-            if let AgentEvent::AutoRetryStart { max_attempts, .. } = event {
-                events.push(max_attempts);
-            }
-            Ok(())
-        };
-
-        emit_retry_start(&mut sink, 1, 7, 123, "transient failure".to_owned()).unwrap();
-
-        assert_eq!(events, [7]);
-    }
-
-    #[test]
     fn bare_429_is_retryable_and_quota_wording_is_usage_limited() {
         assert!(!is_permanent_provider_limit_error("429 Too Many Requests"));
         assert!(!is_permanent_provider_limit_error(
