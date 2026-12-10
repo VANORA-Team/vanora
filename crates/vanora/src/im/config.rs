@@ -113,12 +113,18 @@ pub struct ServerConfig {
     pub token_env: Option<String>,
 }
 
+/// Marks an `adapter` value as the ID of an installed plugin package, for
+/// example `plugin:vanora-telegram-adapter`.
+const PLUGIN_ADAPTER_PREFIX: &str = "plugin:";
+
 /// One adapter process.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChannelConfig {
     pub name: String,
-    /// ID of an installed channel plugin. Set this or `command`.
+    /// ID of an installed channel plugin. Set this or `command`. A
+    /// `plugin:<id>` value names an installed plugin package instead of a
+    /// native adapter binary.
     #[serde(default)]
     pub adapter: Option<String>,
     /// Program and arguments of an external adapter. The adapter speaks the
@@ -317,21 +323,48 @@ impl ChannelConfig {
                     self.name
                 )
             }
-            (Some(adapter), None) => validate_adapter_id(adapter).with_context(|| {
-                format!(
-                    "channel {:?} has an invalid adapter ID {adapter:?}",
-                    self.name
-                )
-            })?,
+            (Some(adapter), None) => match adapter.strip_prefix(PLUGIN_ADAPTER_PREFIX) {
+                Some(id) => {
+                    crate::runtime::plugins::validate_package_id(id).with_context(|| {
+                        format!(
+                            "channel {:?} has an invalid plugin package ID {id:?}",
+                            self.name
+                        )
+                    })?
+                }
+                None => validate_adapter_id(adapter).with_context(|| {
+                    format!(
+                        "channel {:?} has an invalid adapter ID {adapter:?}",
+                        self.name
+                    )
+                })?,
+            },
             (None, Some(program)) if !program.trim().is_empty() => {}
             (None, _) => bail!("channel {:?} needs an `adapter` or a `command`", self.name),
         }
         Ok(())
     }
 
-    /// The program and arguments that start this channel's adapter.
+    /// The installed plugin package ID named by `plugin:<id>`, if any.
     ///
+    /// Native adapter IDs return `None` and keep resolving through
+    /// [`adapter_program`]. A packaged adapter has no native-binary fallback:
+    /// when its package is missing or disabled, the channel must not start.
+    pub(crate) fn packaged_adapter(&self) -> Option<&str> {
+        self.adapter
+            .as_deref()
+            .and_then(|adapter| adapter.strip_prefix(PLUGIN_ADAPTER_PREFIX))
+    }
+
+    /// Resolve a legacy adapter's program and arguments. Packaged adapters
+    /// need the supervisor to hold their verified package snapshot alive.
     pub fn program(&self) -> Result<(OsString, Vec<OsString>)> {
+        if let Some(id) = self.packaged_adapter() {
+            bail!(
+                "channel {:?} uses packaged adapter {id:?}; the bridge must verify its package",
+                self.name
+            );
+        }
         if let Some(adapter) = &self.adapter {
             return Ok((adapter_program(adapter)?.into_os_string(), Vec::new()));
         }
@@ -682,6 +715,54 @@ mod tests {
         let mut value = minimal();
         value["channels"] = serde_json::json!([{ "name": "chat", "adapter": "custom-chat" }]);
         config(value).expect("valid plugin ID");
+    }
+
+    #[test]
+    fn a_channel_can_name_an_installed_plugin_package() {
+        let mut value = minimal();
+        value["channels"] =
+            serde_json::json!([{ "name": "chat", "adapter": "plugin:vanora-telegram-adapter" }]);
+        let parsed = config(value).expect("valid plugin package ID");
+        let channel = &parsed.channels[0];
+        assert_eq!(channel.packaged_adapter(), Some("vanora-telegram-adapter"));
+        let mut mixed = minimal();
+        mixed["channels"] = serde_json::json!([{ "name": "chat", "adapter": "plugin:My_Adapter" }]);
+        assert!(
+            config(mixed).expect("installer grammar").channels[0]
+                .packaged_adapter()
+                .is_some()
+        );
+        let mut legacy = minimal();
+        legacy["channels"] = serde_json::json!([{ "name": "chat", "adapter": "telegram" }]);
+        let legacy = config(legacy).expect("legacy native ID still valid");
+        assert!(legacy.channels[0].packaged_adapter().is_none());
+    }
+
+    #[test]
+    fn plugin_package_ids_keep_the_adapter_grammar_and_exclusivity() {
+        for (channel, message) in [
+            (
+                serde_json::json!({ "name": "x", "adapter": "plugin:" }),
+                "invalid plugin package ID",
+            ),
+            (
+                serde_json::json!({ "name": "x", "adapter": "plugin:telegram:bot" }),
+                "invalid plugin package ID",
+            ),
+            (
+                serde_json::json!({ "name": "x", "adapter": "plugin:../telegram" }),
+                "invalid plugin package ID",
+            ),
+            (
+                serde_json::json!({ "name": "x", "adapter": "plugin:telegram", "command": ["a"] }),
+                "both",
+            ),
+        ] {
+            let mut value = minimal();
+            value["channels"] = serde_json::json!([channel]);
+            let error = config(value).expect_err("invalid channel");
+            assert!(error.to_string().contains(message), "{error:#}");
+        }
     }
 
     #[test]

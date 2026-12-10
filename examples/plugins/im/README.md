@@ -31,3 +31,27 @@ same directory as the Vanora executable on any platform.
 Open the TUI and use the matching `/im` command to configure and pair the
 bot. For a standalone bridge or manual configuration, see the
 [IM bridge documentation](../../../docs/im.md).
+
+## Selecting a native adapter through an ordinary plugin
+
+The [package manifest](telegram/package/plugin.json) declares the adapter
+executable in `resources.imAdapter` and the `im_channel` permission. Installing
+this ordinary plugin does not launch the adapter; a channel opts in explicitly.
+From the repository root on Linux or macOS:
+
+```sh
+cargo build --release --locked --manifest-path examples/Cargo.toml -p vanora-channel-telegram
+package=target/telegram-adapter-package
+mkdir -p "$package"
+cp examples/plugins/im/telegram/package/plugin.json "$package/"
+cp examples/target/release/vanora-channel-telegram "$package/"
+vanora plugin add "$package"
+```
+
+On Windows, copy the `.exe` and append `.exe` to `resources.imAdapter` in the
+copied manifest. Set `"adapter": "plugin:vanora-telegram-adapter"` on the
+selected channel in `im.json`, provide the bot's credentials in that channel's
+`env`, and restart the bridge. `--agent-dir` must match for install and launch.
+See [packaged adapters](../../../docs/im.md#packaged-adapters) for the trust
+and environment rules. `"adapter": "telegram"` and `/im telegram` still
+work with the legacy binary installation.

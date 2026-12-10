@@ -6,14 +6,16 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, BufRead, IsTerminal, Read, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     process::{Command, ExitCode},
     time::{Duration, SystemTime},
 };
 
 use crate::runtime::plugins::{
-    LockedPluginEntry, merge_trusted_plugins, project_plugin_hashes, read_plugins_lock,
-    remove_trusted_plugins, sign_plugin_package, trusted_plugin_hashes, write_plugins_lock,
+    LockedPluginEntry, MAX_PACKAGE_BYTES as MAX_VPKG_BYTES, PluginResources, merge_trusted_plugins,
+    project_plugin_hashes, read_plugins_lock, remove_trusted_plugins, sign_plugin_package,
+    trusted_plugin_hashes, validate_package_id as validate_plugin_id,
+    validate_package_path as validate_archive_rel_path, write_plugins_lock,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -25,9 +27,6 @@ use crate::cli::{daemon::live_daemon_endpoint, load_workspace_settings, user_con
 
 /// Magic header prefix identifying a v1 `.vpkg` plugin archive.
 pub const VPKG_MAGIC: &[u8; 5] = b"VPKG\x01";
-
-/// Hard upper bound (`64 MiB`) for `.vpkg` compressed or uncompressed payloads.
-pub const MAX_VPKG_BYTES: usize = 64 * 1024 * 1024;
 
 const DEFAULT_TOKEN_ENV: &str = "VANORA_SERVER_TOKEN";
 
@@ -273,6 +272,8 @@ struct ManifestDoc {
     requires: Vec<String>,
     #[serde(default = "empty_object")]
     permissions: Value,
+    #[serde(default)]
+    resources: PluginResources,
 }
 
 fn empty_object() -> Value {
@@ -436,61 +437,6 @@ pub async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
     }
 }
 
-fn validate_plugin_id(id: &str) -> Result<()> {
-    let trimmed = id.trim();
-    ensure!(!trimmed.is_empty(), "plugin id must not be empty");
-    ensure!(
-        trimmed == id,
-        "plugin id {id:?} must not have leading or trailing whitespace"
-    );
-    ensure!(
-        !matches!(id, "." | "..") && !id.starts_with('.') && !id.contains(".."),
-        "plugin id {id:?} must not start with '.' or contain '..'"
-    );
-    ensure!(
-        id.len() <= 128
-            && id
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')),
-        "plugin id {id:?} may only contain ASCII letters, digits, '-', and '_'"
-    );
-    Ok(())
-}
-
-fn validate_archive_rel_path(rel: &str) -> Result<()> {
-    ensure!(!rel.is_empty(), "archive entry path must not be empty");
-    ensure!(
-        !rel.starts_with('/') && !rel.starts_with('\\') && !rel.contains('\\'),
-        "archive entry path {rel:?} must use forward-slash relative segments"
-    );
-    ensure!(
-        !rel.chars().any(|ch| ch.is_control() || ch == '\0'),
-        "archive entry path {rel:?} contains control characters"
-    );
-    let path = Path::new(rel);
-    let mut count = 0usize;
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => {
-                let text = part
-                    .to_str()
-                    .ok_or_else(|| anyhow!("non-UTF-8 path segment in {rel:?}"))?;
-                ensure!(
-                    !text.is_empty() && text != "." && text != ".." && !text.contains(':'),
-                    "disallowed path segment {text:?} in {rel:?}"
-                );
-                count += 1;
-            }
-            _ => bail!("disallowed path traversal or root component in {rel:?}"),
-        }
-    }
-    ensure!(
-        count > 0,
-        "archive entry path {rel:?} has no normal segments"
-    );
-    Ok(())
-}
-
 fn sha256_prefixed(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(7 + 64);
@@ -621,6 +567,33 @@ fn verify_runtime_entry_exists(root: &Path, doc: &ManifestDoc) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Validated `resources.imAdapter` relative path, if the manifest declares one.
+fn validated_im_adapter_path(
+    context_label: &str,
+    doc: &ManifestDoc,
+    permissions: &Value,
+) -> Result<Option<String>> {
+    let Some(declared) = doc.resources.im_adapter.as_deref() else {
+        return Ok(None);
+    };
+    let declared = declared
+        .to_str()
+        .ok_or_else(|| anyhow!("{context_label}: resources.imAdapter must be UTF-8"))?;
+    let normalized = declared.strip_prefix("./").unwrap_or(declared);
+    validate_archive_rel_path(normalized)
+        .with_context(|| format!("{context_label}: invalid resources.imAdapter"))?;
+    let seams = permissions.get("seams").and_then(Value::as_array);
+    ensure!(
+        seams
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|seam| seam.replace('-', "_") == "im_channel"),
+        "{context_label}: resources.imAdapter requires \"im_channel\" in permissions.seams"
+    );
+    Ok(Some(normalized.to_owned()))
 }
 
 fn should_exclude_pack_entry(rel_slash: &str, is_dir: bool) -> bool {
@@ -1109,12 +1082,19 @@ fn cmd_pack(path: &Path, output: Option<&Path>, json_out: bool) -> Result<ExitCo
     let manifest_path = path.join("plugin.json");
     let manifest_raw =
         fs::read(&manifest_path).with_context(|| format!("read {}", manifest_path.display()))?;
-    let (doc, _) =
+    let (doc, permissions) =
         parse_and_validate_manifest_bytes(&manifest_raw, &manifest_path.display().to_string())?;
     verify_runtime_entry_exists(path, &doc)?;
-
     let id = doc.resolved_id()?;
     let entries = collect_package_entries(path, true)?;
+    if let Some(adapter) =
+        validated_im_adapter_path(&manifest_path.display().to_string(), &doc, &permissions)?
+    {
+        ensure!(
+            entries.iter().any(|(relative, _)| relative == &adapter),
+            "declared resources.imAdapter {adapter:?} must be a regular file included in the package"
+        );
+    }
     let file_count = entries.len();
     let tree_sha256 = compute_entries_tree_sha256(&entries);
     let archive_bytes = encode_vpkg(&id, &doc.version, entries)?;
@@ -1345,6 +1325,7 @@ fn write_entries_atomically(
     id: &str,
     files: &[(String, Vec<u8>)],
     doc: &ManifestDoc,
+    im_adapter: Option<&str>,
 ) -> Result<PathBuf> {
     fs::create_dir_all(plugins_parent)
         .with_context(|| format!("create {}", plugins_parent.display()))?;
@@ -1359,9 +1340,23 @@ fn write_entries_atomically(
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
-        fs::write(&target, bytes).with_context(|| format!("write {}", target.display()))?;
+        // Even distinct portable names can collide on case-insensitive
+        // filesystems. Never overwrite one extracted archive entry with another.
+        fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .and_then(|mut file| file.write_all(bytes))
+            .with_context(|| format!("write {}", target.display()))?;
     }
     verify_runtime_entry_exists(staging.path(), doc)?;
+    if let Some(relative) = im_adapter {
+        // Mark the staged adapter executable before the rename: a failure here
+        // aborts the install while the current plugin directory is untouched.
+        // Only this file changes mode, so the package digest is unaffected.
+        crate::runtime::plugins::mark_executable(&staging.path().join(relative))
+            .with_context(|| format!("mark resources.imAdapter {relative:?} executable"))?;
+    }
 
     let dest = plugins_parent.join(id);
     let staged_path = staging.keep();
@@ -1420,6 +1415,14 @@ async fn install_package_into_scope(
         );
     }
 
+    let im_adapter = validated_im_adapter_path(source, &doc, &permissions)?;
+    if let Some(relative) = &im_adapter {
+        ensure!(
+            fetched.files.iter().any(|(rel, _)| rel == relative),
+            "package from {source} declares resources.imAdapter {relative:?} but does not contain it"
+        );
+    }
+
     let approved_permissions_hash = canonical_permissions_hash(&permissions)?;
     let (plugins_parent, lock_dir) = scope_dirs(project, workspace, user_dir)?;
     let mut lock = read_plugins_lock(&lock_dir)
@@ -1445,7 +1448,13 @@ async fn install_package_into_scope(
         (true, None)
     };
 
-    let installed_root = write_entries_atomically(&plugins_parent, &id, &fetched.files, &doc)?;
+    let installed_root = write_entries_atomically(
+        &plugins_parent,
+        &id,
+        &fetched.files,
+        &doc,
+        im_adapter.as_deref(),
+    )?;
     let tree_sha256 = compute_tree_sha256(&installed_root)?;
 
     lock.plugins.insert(
@@ -2378,6 +2387,64 @@ mod tests {
 
         let bad = b"NOTVPKG";
         assert!(decode_vpkg(bad).is_err());
+    }
+
+    fn manifest_with_adapter(adapter: &str, seams: &str) -> String {
+        format!(
+            r#"{{"apiVersion":2,"id":"telegram","version":"0.1.0","resources":{{"imAdapter":"{adapter}"}},"permissions":{{"seams":{seams}}}}}"#
+        )
+    }
+
+    #[test]
+    fn im_adapter_requires_portable_path_and_channel_seam() {
+        let (doc, permissions) = parse_and_validate_manifest_bytes(
+            manifest_with_adapter("bin/vanora-channel-telegram", r#"["im_channel"]"#).as_bytes(),
+            "fixture",
+        )
+        .unwrap();
+        assert_eq!(
+            validated_im_adapter_path("fixture", &doc, &permissions)
+                .unwrap()
+                .as_deref(),
+            Some("bin/vanora-channel-telegram")
+        );
+
+        let (dot_doc, dot_permissions) = parse_and_validate_manifest_bytes(
+            manifest_with_adapter("./bin/adapter", r#"["im-channel"]"#).as_bytes(),
+            "fixture",
+        )
+        .unwrap();
+        assert_eq!(
+            validated_im_adapter_path("fixture", &dot_doc, &dot_permissions)
+                .unwrap()
+                .as_deref(),
+            Some("bin/adapter")
+        );
+
+        let (doc, permissions) = parse_and_validate_manifest_bytes(
+            manifest_with_adapter("bin/adapter", r#"[]"#).as_bytes(),
+            "fixture",
+        )
+        .unwrap();
+        assert!(validated_im_adapter_path("fixture", &doc, &permissions).is_err());
+
+        for unsafe_path in [
+            "../adapter",
+            "/usr/bin/adapter",
+            "bin/../../adapter",
+            "bin//adapter",
+            "bin/./adapter",
+        ] {
+            let (doc, permissions) = parse_and_validate_manifest_bytes(
+                manifest_with_adapter(unsafe_path, r#"["im_channel"]"#).as_bytes(),
+                "fixture",
+            )
+            .unwrap();
+            assert!(
+                validated_im_adapter_path("fixture", &doc, &permissions).is_err(),
+                "{unsafe_path:?} must be rejected"
+            );
+        }
     }
 
     #[test]

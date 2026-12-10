@@ -96,7 +96,7 @@ Channel entry fields:
 | Field | Meaning |
 | --- | --- |
 | `name` | Unique name for logs and the spool directory. |
-| `adapter` | Installed plugin ID (`[a-z0-9-]+`), e.g. `telegram`, `discord`, `feishu`, `wecom`. |
+| `adapter` | Installed plugin ID (`[a-z0-9-]+`), e.g. `telegram`, `discord`, `feishu`, `wecom`. Prefix it with `plugin:` to run an installed plugin package instead of a native binary. |
 | `command` | Alternative to `adapter`: explicit executable and arguments. |
 | `presentationService` | Optional service from an enabled Vanora plugin to replace this instance's final reply markdown. Omit it for native rendering. |
 | `env` | Extra environment variables for the adapter process. |
@@ -105,6 +105,25 @@ Channel entry fields:
 
 `VANORA_*` variables and the variable named by `server.tokenEnv` are stripped
 from adapter environments.
+
+### Packaged adapters
+
+Set `adapter` to `"plugin:<id>"` to select a native executable installed via
+`vanora plugin add`. The [Telegram package example](../examples/plugins/im/#selecting-a-native-adapter-through-an-ordinary-plugin)
+uses `"adapter": "plugin:vanora-telegram-adapter"`. The same mechanism works
+for new platforms; their executable uses the existing adapter protocol.
+
+Only enabled, unmodified packages in the user agent directory are used.
+Vanora checks the package again when restarting a failed adapter. A missing,
+disabled, or changed package causes an error, not a fallback to an executable
+with a similar name. Restart the bridge to apply configuration or package
+changes to an already running adapter. Legacy `adapter` IDs and `command`
+entries keep their existing behavior.
+
+A packaged adapter runs native code with the bridge user's permissions. Only
+select packages you trust. Set platform credentials in that channel's `env`:
+its environment is limited to `env` and the minimal base variables, with
+bridge-owned secrets removed, even if `inheritEnv` is `true`.
 
 ### Finding your sender ID
 

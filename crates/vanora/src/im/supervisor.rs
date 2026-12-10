@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    ffi::OsString,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     sync::{Arc, Mutex, OnceLock, PoisonError, RwLock},
@@ -24,6 +25,7 @@ use tokio::{
 };
 
 use crate::im::config::{ChannelConfig, GroupConfig, ImConfig};
+use crate::runtime::plugins::{InstalledImAdapter, resolve_installed_im_adapter};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -473,10 +475,13 @@ async fn connect_once(
     shutdown: &mut watch::Receiver<bool>,
     ready: &mut Option<oneshot::Sender<Result<(String, Capabilities)>>>,
 ) -> ConnectOutcome {
-    let mut command = match build_command(runtime) {
-        Ok(command) => command,
+    let program = match adapter_program(runtime).await {
+        Ok(program) => program,
+        // A missing or disabled plugin package is a configuration failure:
+        // retrying cannot install it, and no fallback adapter is started.
         Err(error) => return ConnectOutcome::Fatal(error),
     };
+    let mut command = build_command(runtime, &program);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -732,12 +737,50 @@ const BASE_ENV: &[&str] = &[
     "TZ",
 ];
 
+enum AdapterProgram {
+    Native(OsString, Vec<OsString>),
+    Packaged(InstalledImAdapter),
+}
+
+/// Prepare a verified package snapshot off the runtime workers. The caller
+/// holds it until the child exits, so package updates can't replace its code.
+async fn adapter_program(runtime: &ChannelRuntime) -> Result<AdapterProgram> {
+    let Some(id) = runtime.config.packaged_adapter() else {
+        let (program, args) = runtime.config.program()?;
+        return Ok(AdapterProgram::Native(program, args));
+    };
+    let package = id.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let user_dir = crate::runtime::resolve_agent_dir()?;
+        resolve_installed_im_adapter(&user_dir, &package)
+            .map(AdapterProgram::Packaged)
+            .map_err(anyhow::Error::from)
+    })
+    .await
+    .context("prepare packaged adapter")?
+    .with_context(|| {
+        format!(
+            "channel {:?} uses plugin adapter {id:?}",
+            runtime.config.name
+        )
+    })
+}
+
 /// Build the child command, removing bridge-owned secrets from its environment.
-fn build_command(runtime: &ChannelRuntime) -> Result<Command> {
-    let (program, arguments) = runtime.config.program()?;
-    let mut command = Command::new(program);
-    command.env_remove("OSC7577_TOKEN").args(arguments);
-    if !runtime.config.inherit_env {
+fn build_command(runtime: &ChannelRuntime, program: &AdapterProgram) -> Command {
+    let mut command = match program {
+        AdapterProgram::Native(program, args) => {
+            let mut command = Command::new(program);
+            command.args(args);
+            command
+        }
+        AdapterProgram::Packaged(adapter) => Command::new(&adapter.program),
+    };
+    command.env_remove("OSC7577_TOKEN");
+    // A packaged adapter is third-party code that the user installed, so it
+    // never inherits the bridge environment, even with `inheritEnv: true`.
+    let packaged = runtime.config.packaged_adapter().is_some();
+    if packaged || !runtime.config.inherit_env {
         command.env_clear();
         for key in BASE_ENV {
             if let Some(value) = std::env::var_os(key) {
@@ -749,6 +792,7 @@ fn build_command(runtime: &ChannelRuntime) -> Result<Command> {
         // Windows variable names are case-insensitive.
         let upper = key.to_ascii_uppercase();
         upper.starts_with("VANORA_")
+            || (packaged && upper == "OSC7577_TOKEN")
             || runtime
                 .secret_env
                 .iter()
@@ -765,7 +809,7 @@ fn build_command(runtime: &ChannelRuntime) -> Result<Command> {
             command.env_remove(key);
         }
     }
-    Ok(command)
+    command
 }
 
 /// Create a directory readable only by the bridge user on Unix.
@@ -1013,8 +1057,8 @@ mod tests {
             shared: Default::default(),
             reservations: Default::default(),
         };
-        let output = build_command(&runtime)
-            .expect("build the adapter command")
+        let program = adapter_program(&runtime).await.expect("program");
+        let output = build_command(&runtime, &program)
             .output()
             .await
             .expect("run adapter");
@@ -1045,7 +1089,8 @@ mod tests {
             shared: Default::default(),
             reservations: Default::default(),
         };
-        let command = build_command(&runtime).expect("build the adapter command");
+        let (program, args) = runtime.config.program().expect("program");
+        let command = build_command(&runtime, &AdapterProgram::Native(program, args));
         let envs: Vec<(String, Option<String>)> = command
             .as_std()
             .get_envs()

@@ -1,0 +1,13 @@
+{
+  "apiVersion": 2,
+  "id": "vanora-telegram-adapter",
+  "name": "vanora-telegram-adapter",
+  "version": "0.1.0",
+  "description": "Selects the native vanora-channel-telegram IM adapter as an ordinary plugin resource.",
+  "resources": {
+    "imAdapter": "vanora-channel-telegram"
+  },
+  "permissions": {
+    "seams": ["im_channel"]
+  }
+}

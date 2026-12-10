@@ -18,6 +18,8 @@ use serde_json::{Value, json};
 mod actions;
 mod discovery;
 mod hooks;
+mod im_adapter;
+mod package_paths;
 mod process;
 mod seams;
 mod trust;
@@ -27,6 +29,8 @@ mod wasm_driver;
 pub(crate) use actions::{PluginActions, SamplingCallback, SubagentCallback};
 pub use discovery::project_plugin_hashes;
 pub(crate) use hooks::HookBus;
+pub(crate) use im_adapter::{InstalledImAdapter, mark_executable, resolve_installed_im_adapter};
+pub(crate) use package_paths::{MAX_PACKAGE_BYTES, validate_package_id, validate_package_path};
 pub use seams::{
     PluginAutoReviewer, PluginCommandExecutor, PluginProviderAdapter, PluginToolFileSystem,
 };
@@ -408,6 +412,10 @@ pub struct PluginResources {
     pub subagents: Vec<PathBuf>,
     #[serde(default)]
     pub mcp: Option<PathBuf>,
+    /// Native executable that speaks the IM channel protocol from inside the
+    /// plugin package. It is launched only for enabled user-installed plugins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub im_adapter: Option<PathBuf>,
 }
 
 /// Workspace filesystem access granted to a plugin (`false`/`"none"`, `"read"`, or `true`/`"workspace-read-write"`).

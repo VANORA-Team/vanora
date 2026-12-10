@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fmt, fs,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::SystemTime,
@@ -444,6 +445,57 @@ pub(crate) fn compute_plugin_hash(root: &Path) -> PluginResult<String> {
 pub(crate) fn compute_plugin_hash_uncached(root: &Path) -> PluginResult<String> {
     let files = sorted_plugin_files(root)?;
     hash_plugin_files(&files, read_plugin_file)
+}
+
+/// Hash an installed package in the lockfile's portable archive format.
+/// Legacy project trust digests keep their original path encoding.
+pub(super) fn stage_installed_package(
+    root: &Path,
+    destination: Option<&Path>,
+) -> PluginResult<String> {
+    let mut files = sorted_plugin_files(root)?;
+    if cfg!(windows) {
+        for file in &mut files {
+            file.relative = file.relative.replace('\\', "/");
+        }
+        files.sort_by(|left, right| left.relative.cmp(&right.relative));
+    }
+    let mut remaining = super::MAX_PACKAGE_BYTES;
+    hash_plugin_files(&files, |file| {
+        let mut bytes = Vec::new();
+        fs::File::open(&file.path)
+            .and_then(|file| file.take((remaining + 1) as u64).read_to_end(&mut bytes))
+            .map_err(|error| {
+                PluginError::new(
+                    PluginErrorCode::Io,
+                    format!("read {}: {error}", file.path.display()),
+                )
+            })?;
+        remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
+            PluginError::new(
+                PluginErrorCode::ResourceLimit,
+                "installed plugin exceeds the package size limit",
+            )
+        })?;
+        if let Some(destination) = destination {
+            let target = destination.join(&file.relative);
+            let save = || -> std::io::Result<()> {
+                fs::create_dir_all(target.parent().expect("path inside staging directory"))?;
+                fs::File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)?
+                    .write_all(&bytes)
+            };
+            save().map_err(|error| {
+                PluginError::new(
+                    PluginErrorCode::Io,
+                    format!("stage {}: {error}", file.relative),
+                )
+            })?;
+        }
+        Ok(Arc::from(bytes))
+    })
 }
 
 /// Frontend loader snapshot of the files bound to the package digest.
