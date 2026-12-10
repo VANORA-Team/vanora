@@ -93,7 +93,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
   in `crates/vanora/tests/local_sessions.rs`, for provider-dependent tests.
 - For TUI rendering changes, run
   `cargo test --release -p vanora perf_bench -- --ignored --nocapture --test-threads=1`.
-- Use `cargo build --release --locked -p vanora --bin vanora` to verify the release
+- Use `python3 scripts/build-release.py` to verify the release
   binary. For fast local builds without the AWS and Google providers, use
   `cargo build -p vanora --no-default-features`.
 

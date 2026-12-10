@@ -199,7 +199,7 @@ permissions to `/Applications/Vanora.app`.
 Build the installer locally from the repository root:
 
 ```bash
-bash scripts/build-release.sh
+python3 scripts/build-release.py
 bash crates/vanora/src/desktop/macos/build-installer.sh target/release/vanora target/Vanora.pkg
 ```
 

@@ -153,7 +153,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: bash scripts/build-release.sh --target "$TARGET"
+        run: python3 scripts/build-release.py --target "$TARGET"
 
       - name: Release · Build macOS installer
         env:
@@ -376,7 +376,7 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-        run: bash scripts/build-release.sh --target "$TARGET"
+        run: python3 scripts/build-release.py --target "$TARGET"
 
       - name: Release · Package Linux archive
         shell: bash
@@ -387,7 +387,7 @@ jobs:
           staging=$(mktemp -d)
           trap 'rm -rf "$staging"' EXIT
           install -m 755 "target/$TARGET/release/vanora" "$staging/vanora"
-          bash scripts/release-metadata.sh "$staging"
+          python3 scripts/release-metadata.py "$staging"
           tar -czf "target/vanora-$TARGET.tar.gz" -C "$staging" \
             vanora LICENSE THIRD_PARTY_NOTICES.md SOURCE.txt third-party-licenses
 
@@ -455,14 +455,14 @@ jobs:
 
       - name: Build Windows release binary
         shell: bash
-        run: bash scripts/build-release.sh
+        run: python scripts/build-release.py
 
       - name: Release · Package Windows binary
         shell: bash
         run: |
           set -euo pipefail
           staging=target/windows-package
-          bash scripts/release-metadata.sh "$staging"
+          python scripts/release-metadata.py "$staging"
           cp target/release/vanora.exe "$staging/vanora.exe"
 
       - name: Release · Upload Windows package
