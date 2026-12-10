@@ -165,8 +165,12 @@ replied to, or sent a command (`/command@BotName` is supported).
 | `/advise <message>` | Request brief read-only advice in a multi-user group. |
 
 Multiple chats or adapter instances can use `/use` to continue the same
-conversation. A binding does not subscribe the chat to messages from other
-bindings. Interaction cards go only to the binding that submitted the prompt,
+conversation. New IM prompts wait for their own run instead of steering or
+joining another client's active run. Their streaming and final replies go only
+to the originating chat. The session still has one shared history: subsequent
+turns can use its earlier messages as context. Run separation requires the
+current server; an older server rejects new IM prompts instead of silently
+mixing them. Interaction cards go only to the binding that submitted the prompt,
 or to that group's explicitly configured owner DM. Vanora stores the prompt
 origin so reconnecting doesn't move an approval to another chat. Interactions
 without an attributable IM prompt (including from an older server that does

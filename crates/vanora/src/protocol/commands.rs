@@ -93,6 +93,10 @@ pub const INTERACTION_RESPONSE_RECORD_TYPE: &str = "interaction_response";
 /// The `type` of the WebSocket's idempotent [`crate::protocol::RpcRequestEnvelope`].
 pub const RPC_REQUEST_RECORD_TYPE: &str = "rpc_request";
 
+/// The `type` of an idempotent envelope that runs its `prompt` command in
+/// isolation from the session's interactive conversation.
+pub const RPC_ISOLATED_PROMPT_RECORD_TYPE: &str = "rpc_isolated_prompt";
+
 /// Whether this type is a session RPC command or interaction response.
 pub fn is_known_input_record_type(record_type: &str) -> bool {
     record_type == INTERACTION_RESPONSE_RECORD_TYPE || RPC_COMMAND_TYPES.contains(&record_type)
@@ -112,9 +116,11 @@ pub fn is_known_stdio_record_type(record_type: &str) -> bool {
 }
 
 /// Whether a WebSocket input record type is understood: a JSONL input record
-/// or the idempotent request envelope.
+/// or an idempotent request envelope, including the isolated-prompt envelope.
 pub fn is_known_websocket_record_type(record_type: &str) -> bool {
-    record_type == RPC_REQUEST_RECORD_TYPE || is_known_input_record_type(record_type)
+    record_type == RPC_REQUEST_RECORD_TYPE
+        || record_type == RPC_ISOLATED_PROMPT_RECORD_TYPE
+        || is_known_input_record_type(record_type)
 }
 
 /// The `id` and `type` of an input object whose type `is_known` rejects, so
@@ -177,5 +183,40 @@ mod tests {
         assert!(is_known_websocket_record_type(RPC_REQUEST_RECORD_TYPE));
         assert!(is_known_input_record_type(INTERACTION_RESPONSE_RECORD_TYPE));
         assert!(is_known_websocket_record_type(COMMAND_SWITCH_SESSION));
+    }
+
+    #[test]
+    fn isolated_prompts_stay_websocket_only_envelopes() {
+        assert_eq!(RPC_ISOLATED_PROMPT_RECORD_TYPE, "rpc_isolated_prompt");
+        assert!(!is_known_input_record_type(RPC_ISOLATED_PROMPT_RECORD_TYPE));
+        assert!(!is_known_stdio_record_type(RPC_ISOLATED_PROMPT_RECORD_TYPE));
+        assert!(is_known_websocket_record_type(
+            RPC_ISOLATED_PROMPT_RECORD_TYPE
+        ));
+    }
+
+    #[test]
+    fn peers_without_isolated_prompts_correlate_their_rejection_by_outer_id() {
+        let isolated = json!({
+            "type": RPC_ISOLATED_PROMPT_RECORD_TYPE,
+            "id": "prompt-1",
+            "requestId": "run-1",
+            "command": {"type": COMMAND_PROMPT, "id": "prompt-1", "message": "hi"},
+        });
+        // The modern server treats the envelope as known and decode-errors are
+        // not reported as unknown commands.
+        assert_eq!(
+            unknown_record_correlation(&isolated, is_known_websocket_record_type),
+            None
+        );
+        // A peer that predates the type extracts the outer id and the outer
+        // type, so it answers `(id: prompt-1, command: rpc_isolated_prompt)`.
+        assert_eq!(
+            unknown_record_correlation(&isolated, |_| false),
+            Some((
+                Some("prompt-1".to_owned()),
+                RPC_ISOLATED_PROMPT_RECORD_TYPE.to_owned()
+            ))
+        );
     }
 }

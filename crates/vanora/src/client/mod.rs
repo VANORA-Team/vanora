@@ -1655,9 +1655,13 @@ impl RemoteSessionWriter {
         request_id: impl Into<String>,
         command: RpcCommand,
     ) -> Result<()> {
-        let request_id = request_id.into();
-        validate_request_id(&request_id)?;
-        let envelope = RpcRequestEnvelope::new(request_id, command);
+        self.send_envelope(RpcRequestEnvelope::new(request_id, command))
+            .await
+    }
+
+    /// Write a typed envelope once, including one for a member's isolated prompt.
+    pub(crate) async fn send_envelope(&mut self, envelope: RpcRequestEnvelope) -> Result<()> {
+        validate_request_id(&envelope.request_id)?;
         let size =
             serialized_json_size(&envelope).context("measure Vanora idempotent RPC request")?;
         if size > MAX_WEBSOCKET_MESSAGE_BYTES {

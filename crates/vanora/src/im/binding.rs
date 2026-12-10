@@ -18,8 +18,9 @@ use crate::im::channel::{
 };
 use crate::protocol::{
     InteractionKind, InteractionReplyStatus, InteractionRequestMessage, InteractionResponse,
-    ReplyInteractionResult, RpcCommand, RpcOutputRecord, RpcResponse, SessionListItem,
-    StreamingBehavior,
+    ReplyInteractionResult, RpcCommand, RpcOutputRecord, RpcRequestEnvelope, RpcResponse,
+    SessionActiveRun, SessionListItem, commands::RPC_ISOLATED_PROMPT_RECORD_TYPE,
+    serialized_json_size,
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
@@ -58,6 +59,8 @@ const NOTICE_LIMIT_CHARS: usize = 300;
 /// Platforms show a typing indicator for about five seconds.
 const TYPING_INTERVAL: Duration = Duration::from_secs(4);
 const MAX_TRACKED_INTERACTIONS: usize = 64;
+const MAX_LEGACY_EVENTS: usize = 64;
+const MAX_LEGACY_EVENT_BYTES: usize = 256 * 1024;
 
 /// The chat an actor serves: `(instance, chat_id, thread_id)`.
 ///
@@ -536,7 +539,7 @@ enum RequestKind {
     Inbound {
         event_id: String,
         interaction_id: Option<u64>,
-        run_observed: bool,
+        isolate_prompt: bool,
     },
     Query,
 }
@@ -558,11 +561,63 @@ enum Polled {
     Idle,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RunOrigin {
+    prompt_id: String,
+    run_id: String,
+}
+
+impl RunOrigin {
+    fn matches(&self, prompt_id: &str, run_id: &str) -> bool {
+        self.prompt_id == prompt_id && self.run_id == run_id
+    }
+}
+
+/// Old pending deliveries can receive stream events before the authoritative
+/// reply identifying their run. Keep only a bounded tail and never render early.
+#[derive(Default)]
+struct LegacyRunEvents {
+    pending: VecDeque<(Value, usize)>,
+    bytes: usize,
+}
+
+impl LegacyRunEvents {
+    fn remember(&mut self, event: &Value) {
+        let Ok(bytes) = serialized_json_size(event) else {
+            return;
+        };
+        if bytes > MAX_LEGACY_EVENT_BYTES {
+            return;
+        }
+        while self.pending.len() == MAX_LEGACY_EVENTS || self.bytes + bytes > MAX_LEGACY_EVENT_BYTES
+        {
+            let (_, dropped) = self.pending.pop_front().expect("legacy event limit");
+            self.bytes -= dropped;
+        }
+        self.pending.push_back((event.clone(), bytes));
+        self.bytes += bytes;
+    }
+
+    fn take(&mut self, prompt_id: &str) -> Vec<Value> {
+        let mut matching = Vec::new();
+        self.pending.retain(|(event, size)| {
+            if event["promptId"].as_str() == Some(prompt_id) {
+                self.bytes -= size;
+                matching.push(event.clone());
+                false
+            } else {
+                true
+            }
+        });
+        matching
+    }
+}
+
 /// One prompt run rendered into chat messages.
 struct RunState {
-    /// Distinguishes this run's acknowledgements from an earlier run's.
+    /// Distinguishes this run's adapter acknowledgements from an earlier run's.
     id: u64,
-    prompt_id: String,
+    origin: RunOrigin,
     renderer: Renderer,
     /// Message IDs posted for each chunk, filled in as acknowledgements arrive.
     messages: Vec<Option<String>>,
@@ -667,8 +722,13 @@ struct BindingActor {
     last_rejection: Option<(u16, String)>,
     busy: bool,
     run: Option<RunState>,
-    /// An acknowledged prompt whose first run event has not arrived yet.
-    accepted_prompt: Option<String>,
+    /// Settled runs may still be waiting for an adapter's post receipt when a
+    /// new prompt starts in this binding.
+    settling_runs: HashMap<u64, RunState>,
+    /// For a replay of an old staged prompt, only its correlated RPC reply
+    /// can identify the run; old envelopes don't publish an origin proof.
+    accepted_legacy_run: Option<RunOrigin>,
+    legacy_events: LegacyRunEvents,
     next_run_id: u64,
     next_interaction_generation: u64,
     tokens: TokenRegistry,
@@ -713,7 +773,9 @@ impl BindingActor {
             last_rejection: None,
             busy: false,
             run: None,
-            accepted_prompt: None,
+            settling_runs: HashMap::new(),
+            accepted_legacy_run: None,
+            legacy_events: LegacyRunEvents::default(),
             next_run_id: 1,
             next_interaction_generation: 0,
             tokens: TokenRegistry::new(),
@@ -741,6 +803,7 @@ impl BindingActor {
             && self.tokens.is_empty()
             && self.requests.is_empty()
             && self.actions.is_empty()
+            && self.settling_runs.is_empty()
             && self.run.as_ref().is_none_or(|run| run.finalized)
     }
 
@@ -1147,6 +1210,11 @@ impl BindingActor {
                 if let Some(busy) = snapshot.state.is_busy {
                     self.busy = busy;
                 }
+                if self.session_id.as_deref() == Some(snapshot.session_id.as_str())
+                    && let Some(active) = snapshot.active_run
+                {
+                    self.restore_active_run(active).await;
+                }
             }
             RemoteSessionUpdate::SnapshotFailed { error } => {
                 eprintln!("vanora im: session snapshot failed: {error}");
@@ -1157,6 +1225,7 @@ impl BindingActor {
                 command,
             } => {
                 self.requests.remove(&command_id);
+                let _ = self.legacy_events.take(&command_id);
                 eprintln!(
                     "vanora im: request {} ({command}) has an unknown outcome",
                     request_id.unwrap_or_default()
@@ -1183,6 +1252,48 @@ impl BindingActor {
         }
     }
 
+    async fn owns_run(&self, reference: &str) -> bool {
+        let Some(session_id) = &self.session_id else {
+            return false;
+        };
+        self.state
+            .owns_prompt_async(self.key.clone(), session_id.clone(), reference.to_owned())
+            .await
+            .unwrap_or_else(|error| {
+                eprintln!("vanora im: could not verify the run's origin: {error:#}");
+                false
+            })
+    }
+
+    async fn restore_active_run(&mut self, active: SessionActiveRun) {
+        let Some(prompt_id) = active.prompt_id.as_deref() else {
+            return;
+        };
+        if !self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.origin.matches(prompt_id, &active.run_id))
+        {
+            let Some(reference) = active.submission_ref.as_deref() else {
+                return;
+            };
+            if !self.owns_run(reference).await {
+                return;
+            }
+            self.start_run(prompt_id, &active.run_id);
+        }
+        if !active.events.is_empty() {
+            let mut renderer = Renderer::new(&self.capabilities);
+            for event in active.events {
+                // The snapshot is fenced at its cursor. Replace transient output
+                // rather than applying the same deltas a second time.
+                renderer.apply(&event);
+            }
+            self.run.as_mut().expect("active run restored").renderer = renderer;
+            self.flush(false).await;
+        }
+    }
+
     async fn on_event(&mut self, event: &Value) {
         match event.get("type").and_then(Value::as_str) {
             Some("session_queue_changed") => {
@@ -1194,40 +1305,47 @@ impl BindingActor {
             Some("session_settings_changed") => return,
             _ => {}
         }
-        // Events and replies travel on separate server queues. Either can
-        // arrive first, and a queued prompt never has its own run events.
-        if let Some(prompt_id) = event.get("promptId").and_then(Value::as_str)
-            && matches!(
-                event.get("type").and_then(Value::as_str),
-                Some("agent_start" | "turn_start" | "message_start")
-            )
-        {
-            let accepted = self.accepted_prompt.as_deref() == Some(prompt_id);
-            let first_event = match self.requests.get_mut(prompt_id) {
-                Some(RequestKind::Inbound {
-                    interaction_id: None,
-                    run_observed,
-                    ..
-                }) => !std::mem::replace(run_observed, true),
-                _ => false,
-            };
-            if accepted {
-                self.accepted_prompt = None;
-            }
-            if (accepted || first_event)
-                && self
-                    .run
-                    .as_ref()
-                    .is_none_or(|run| run.prompt_id != prompt_id)
-            {
-                self.start_run(prompt_id);
-            }
-        }
-        let matches_run = self.run.as_ref().is_some_and(|run| {
-            event.get("promptId").and_then(Value::as_str) == Some(run.prompt_id.as_str())
-        });
-        if !matches_run {
+        let (Some(prompt_id), Some(run_id)) = (
+            event.get("promptId").and_then(Value::as_str),
+            event.get("runId").and_then(Value::as_str),
+        ) else {
             return;
+        };
+        if !self
+            .run
+            .as_ref()
+            .is_some_and(|run| run.origin.matches(prompt_id, run_id))
+        {
+            let legacy = self
+                .accepted_legacy_run
+                .as_ref()
+                .is_some_and(|run| run.matches(prompt_id, run_id));
+            // The prompt ID is public and chosen by the caller. Require the
+            // private envelope's origin before attributing a new run to this chat.
+            let attributed = if event["type"] == "agent_start"
+                && let Some(reference) = event["submissionRef"].as_str()
+            {
+                self.owns_run(reference).await
+            } else {
+                false
+            };
+            if !attributed && !legacy {
+                if matches!(
+                    self.requests.get(prompt_id),
+                    Some(RequestKind::Inbound {
+                        interaction_id: None,
+                        isolate_prompt: false,
+                        ..
+                    })
+                ) {
+                    self.legacy_events.remember(event);
+                }
+                return;
+            }
+            if legacy {
+                self.accepted_legacy_run = None;
+            }
+            self.start_run(prompt_id, run_id);
         }
         let (finished, settled) = {
             let run = self.run.as_mut().expect("checked run");
@@ -1454,17 +1572,40 @@ impl BindingActor {
             RequestKind::Inbound {
                 event_id,
                 interaction_id,
-                run_observed,
+                isolate_prompt,
             } => {
-                if !run_observed
-                    && interaction_id.is_none()
-                    && response.success
-                    && response
-                        .data
-                        .as_ref()
-                        .is_some_and(|data| data["disposition"] == "started")
+                if isolate_prompt
+                    && !response.success
+                    && response.command == RPC_ISOLATED_PROMPT_RECORD_TYPE
                 {
-                    self.accepted_prompt = Some(id);
+                    // An older server rejects the distinct record type without
+                    // submitting anything. Never retry it as a plain prompt.
+                    self.post_text("This server does not support separate IM runs. Upgrade it, then resend your message.");
+                    if let Err(error) = self.complete_inbound(&event_id).await {
+                        eprintln!("vanora im: could not settle an unsupported delivery: {error:#}");
+                    }
+                    return;
+                }
+                if !isolate_prompt && interaction_id.is_none() {
+                    let buffered = self.legacy_events.take(&id);
+                    if response.success
+                        && let Some(data) = response
+                            .data
+                            .as_ref()
+                            .filter(|data| data["disposition"] == "started")
+                        && let Some(run_id) = data["runId"].as_str()
+                    {
+                        self.accepted_legacy_run = Some(RunOrigin {
+                            prompt_id: id,
+                            run_id: run_id.to_owned(),
+                        });
+                        for event in buffered
+                            .iter()
+                            .filter(|event| event["runId"].as_str() == Some(run_id))
+                        {
+                            self.on_event(event).await;
+                        }
+                    }
                 }
                 self.finish_inbound(&event_id, interaction_id, response)
                     .await;
@@ -1675,12 +1816,8 @@ impl BindingActor {
             return;
         }
 
-        if let Some(id) = response.id.as_deref()
-            && self.run.as_ref().is_some_and(|run| run.prompt_id == id)
-        {
-            self.busy = false;
-            self.run = None;
-        }
+        // An RPC failure doesn't settle an event stream. A run that started
+        // will finish via session_settled for its own run ID.
         let error = response.error.as_deref().unwrap_or("unknown error");
         let what = if interaction_id.is_some() {
             "answer"
@@ -1733,6 +1870,27 @@ impl BindingActor {
         let Some(purpose) = self.actions.remove(action_id) else {
             return;
         };
+        let previous = match purpose {
+            PendingAction::Post(PostPurpose::RunChunk { run, .. })
+            | PendingAction::Edit(EditPurpose::RunChunk { run, .. }) => {
+                self.settling_runs.remove(&run)
+            }
+            _ => None,
+        };
+        if let Some(previous) = previous {
+            // Finish the earlier render using its own posted message IDs.
+            // Processing a receipt doesn't consume session events.
+            let current = self.run.replace(previous);
+            self.apply_send_outcome(purpose, outcome).await;
+            if let Some(previous) = std::mem::replace(&mut self.run, current) {
+                self.settling_runs.insert(previous.id, previous);
+            }
+        } else {
+            self.apply_send_outcome(purpose, outcome).await;
+        }
+    }
+
+    async fn apply_send_outcome(&mut self, purpose: PendingAction, outcome: SendOutcome) {
         match purpose {
             PendingAction::Post(PostPurpose::RunChunk { run: run_id, chunk }) => {
                 let sent = match &outcome {
@@ -2078,7 +2236,9 @@ impl BindingActor {
         self.last_rejection = None;
         self.busy = false;
         self.run = None;
-        self.accepted_prompt = None;
+        self.settling_runs.clear();
+        self.accepted_legacy_run = None;
+        self.legacy_events = LegacyRunEvents::default();
         self.tokens = TokenRegistry::new();
         self.pending.clear();
         self.clear_all_dm_tokens();
@@ -2349,20 +2509,25 @@ impl BindingActor {
         let request_id = request
             .request_id
             .unwrap_or_else(|| self.inbound_request_id(operation, event_id));
+        let envelope = if request.isolate_prompt {
+            RpcRequestEnvelope::isolated_prompt(request_id, request.command)
+        } else {
+            RpcRequestEnvelope::new(request_id, request.command)
+        };
         self.requests.insert(
             command_id.clone(),
             RequestKind::Inbound {
                 event_id: event_id.to_owned(),
                 interaction_id,
-                run_observed: false,
+                isolate_prompt: request.isolate_prompt,
             },
         );
         let send_result = match request.member {
             Some(member) => {
-                self.send_member_session_request(&session_id, &member, request_id, request.command)
+                self.send_member_session_request(&session_id, &member, envelope)
                     .await
             }
-            None => self.send_session_request(request_id, request.command).await,
+            None => self.send_session_request(envelope).await,
         };
         if let Err(error) = send_result {
             self.requests.remove(&command_id);
@@ -2494,15 +2659,11 @@ impl BindingActor {
         &mut self,
         session_id: &str,
         member: &InboundMember,
-        request_id: String,
-        command: RpcCommand,
+        envelope: RpcRequestEnvelope,
     ) -> Result<()> {
         let first_attempt = {
             let connection = self.ensure_member_connection(session_id, member).await?;
-            connection
-                .writer
-                .send_request(request_id.clone(), command.clone())
-                .await
+            connection.writer.send_envelope(envelope.clone()).await
         };
         if first_attempt.is_ok() {
             return Ok(());
@@ -2510,18 +2671,14 @@ impl BindingActor {
         // Retry once over a fresh socket if the member connection had gone stale.
         self.members.remove(&member.sender_id);
         let connection = self.ensure_member_connection(session_id, member).await?;
-        connection.writer.send_request(request_id, command).await
+        connection.writer.send_envelope(envelope).await
     }
 
     /// A full update queue can pause the coordinator before it handles a
     /// command. Keep consuming updates until the command write is confirmed.
-    async fn send_session_request(
-        &mut self,
-        request_id: String,
-        command: RpcCommand,
-    ) -> Result<()> {
+    async fn send_session_request(&mut self, envelope: RpcRequestEnvelope) -> Result<()> {
         let session = self.coordinator.as_mut().context("no session is active")?;
-        let send = session.send_request(request_id, command);
+        let send = session.send_envelope(envelope);
         let deadline = sleep(QUERY_TIMEOUT);
         tokio::pin!(send, deadline);
         loop {
@@ -2641,18 +2798,13 @@ impl BindingActor {
         event_id: &str,
         member: Option<InboundMember>,
     ) -> Result<()> {
-        let streaming_behavior = if self.group.is_some() {
-            Some(StreamingBehavior::FollowUp)
-        } else {
-            Some(StreamingBehavior::Steer)
-        };
         self.submit_inbound(
             event_id,
             RpcCommand::Prompt {
                 id: Some(format!("im-{}", Uuid::new_v4())),
                 message,
                 images,
-                streaming_behavior,
+                streaming_behavior: None,
                 intent: None,
             },
             member,
@@ -2660,7 +2812,14 @@ impl BindingActor {
         .await
     }
 
-    fn start_run(&mut self, prompt_id: &str) {
+    fn start_run(&mut self, prompt_id: &str, run_id: &str) {
+        if let Some(previous) = self
+            .run
+            .take()
+            .filter(|run| run.settled && (!run.finalized || !run.inflight.is_empty()))
+        {
+            self.settling_runs.insert(previous.id, previous);
+        }
         self.busy = true;
         let edit_broken =
             !self.capabilities.edit.supported || !self.capabilities.addressing.post_returns_id;
@@ -2668,7 +2827,10 @@ impl BindingActor {
         self.next_run_id += 1;
         self.run = Some(RunState {
             id,
-            prompt_id: prompt_id.to_owned(),
+            origin: RunOrigin {
+                prompt_id: prompt_id.to_owned(),
+                run_id: run_id.to_owned(),
+            },
             renderer: Renderer::new(&self.capabilities),
             messages: Vec::new(),
             sent: Vec::new(),
@@ -2699,7 +2861,10 @@ impl BindingActor {
         };
         let request_id = format!("im-query-{id}");
         self.requests.insert(id.clone(), RequestKind::Query);
-        if let Err(error) = self.send_session_request(request_id, command).await {
+        if let Err(error) = self
+            .send_session_request(RpcRequestEnvelope::new(request_id, command))
+            .await
+        {
             self.requests.remove(&id);
             self.responses.remove(&id);
             return Err(error).context("send the session query");
@@ -3006,6 +3171,7 @@ fn truncate(text: &str, limit: usize) -> String {
 mod tests {
     use super::*;
     use crate::im::channel::ChatKind;
+    use crate::protocol::StreamingBehavior;
 
     #[test]
     fn binding_keys_include_the_thread_and_hash_stably() {
@@ -3327,7 +3493,7 @@ mod tests {
         let kind = RequestKind::Inbound {
             event_id: event_id.to_owned(),
             interaction_id: None,
-            run_observed: false,
+            isolate_prompt: false,
         };
 
         actor.requests.insert(command_id.clone(), kind.clone());
@@ -3466,9 +3632,10 @@ mod tests {
         );
         let event = |mut value: Value| {
             value["promptId"] = Value::from("prompt-1");
+            value["runId"] = Value::from("run-1");
             value
         };
-        actor.start_run("prompt-1");
+        actor.start_run("prompt-1", "run-1");
         actor
             .on_event(&event(serde_json::json!({
                 "type": "message_start",
@@ -3807,6 +3974,169 @@ mod tests {
             .expect("stage origin prompt");
         actor.session_id = Some(session_id);
         crate::protocol::request_submission_ref(request.request_id.as_deref().unwrap())
+    }
+
+    #[tokio::test]
+    async fn run_proof_and_run_id_fence_replies_across_resync_and_prompt_id_reuse() {
+        use serde_json::json;
+
+        let (directory, state) = test_state();
+        let (channel, _) =
+            Channel::accepting(editable_capabilities(), directory.path().to_path_buf());
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let (outbound, mut outgoing) = mpsc::unbounded_channel();
+        let mut actor = BindingActor::new(
+            ActorContext {
+                key: BindingKey {
+                    instance: "test".to_owned(),
+                    chat_id: "chat".to_owned(),
+                    thread_id: String::new(),
+                },
+                owners: Arc::new(Vec::new()),
+                group: None,
+                owner_dm_tokens: Arc::default(),
+                state,
+                client: RemoteServerClient::new("http://127.0.0.1:9", "token").unwrap(),
+                channel: Arc::new(channel),
+            },
+            receiver,
+            outbound,
+            sender.downgrade(),
+        );
+        let reference = stage_origin_prompt(&mut actor);
+        let start = |run_id, submission_ref| {
+            json!({
+                "type": "agent_start", "promptId": TEST_PROMPT_ID, "runId": run_id,
+                "submissionRef": submission_ref,
+            })
+        };
+        let delta = |run_id, text| {
+            json!({
+                "type": "message_update", "promptId": TEST_PROMPT_ID, "runId": run_id,
+                "assistantMessageEvent": { "type": "text_delta", "delta": text },
+            })
+        };
+        let settle = |run_id| {
+            json!({
+                "type": "session_settled", "promptId": TEST_PROMPT_ID, "runId": run_id,
+            })
+        };
+
+        actor.on_event(&start("foreign", "not-this-chat")).await;
+        assert!(actor.run.is_none());
+        let active = SessionActiveRun {
+            run_id: "first".to_owned(),
+            prompt_id: Some(TEST_PROMPT_ID.to_owned()),
+            submission_ref: Some(reference),
+            turn: Some(1),
+            events: vec![delta("first", "Hello")],
+            truncated: false,
+        };
+        actor
+            .restore_active_run(SessionActiveRun {
+                submission_ref: Some("not-this-chat".to_owned()),
+                ..active.clone()
+            })
+            .await;
+        assert!(actor.run.is_none());
+        // The snapshot cursor is already past agent_start. A freshly attached
+        // actor still recognizes the run, and replacing the snapshot is idempotent.
+        actor.restore_active_run(active.clone()).await;
+        actor.restore_active_run(active).await;
+        let post = outgoing.try_recv().expect("initial chunk");
+        actor.on_event(&delta("foreign", "Don't leak this")).await;
+        actor.on_event(&settle("foreign")).await;
+        let run = actor.run.as_ref().expect("our run is still active");
+        assert!(!run.settled);
+        assert_eq!(run.renderer.body(), "Hello");
+        actor.on_event(&delta("first", " world")).await;
+        actor.on_event(&settle("first")).await;
+
+        // A new owned run can start before the previous streaming post is
+        // acknowledged. The prior final edit must target its own message.
+        actor.start_run("second-prompt", "second");
+        actor
+            .on_sent(
+                &post.action_id,
+                SendOutcome::Sent {
+                    message_id: Some("first-message".to_owned()),
+                },
+            )
+            .await;
+        let edit = outgoing.try_recv().expect("pending final edit");
+        let BridgeRecord::Edit(edit) = edit.record else {
+            panic!("expected final edit");
+        };
+        assert_eq!(edit.message_id, "first-message");
+        assert_eq!(edit.document.markdown, "Hello world");
+        assert!(actor.settling_runs.is_empty());
+        assert_eq!(actor.run.as_ref().unwrap().origin.run_id, "second");
+    }
+
+    #[tokio::test]
+    async fn legacy_receipt_fences_run_events_even_when_it_arrives_after_settlement() {
+        use serde_json::json;
+
+        let (directory, state) = test_state();
+        let (channel, _) =
+            Channel::accepting(editable_capabilities(), directory.path().to_path_buf());
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let (outbound, mut outgoing) = mpsc::unbounded_channel();
+        let mut actor = BindingActor::new(
+            ActorContext {
+                key: BindingKey {
+                    instance: "test".into(),
+                    chat_id: "chat".into(),
+                    thread_id: String::new(),
+                },
+                owners: Arc::new(Vec::new()),
+                group: None,
+                owner_dm_tokens: Arc::default(),
+                state: state.clone(),
+                client: RemoteServerClient::new("http://127.0.0.1:9", "token").unwrap(),
+                channel: Arc::new(channel),
+            },
+            receiver,
+            outbound,
+            sender.downgrade(),
+        );
+        actor.requests.insert(
+            "legacy-prompt".into(),
+            RequestKind::Inbound {
+                event_id: "legacy-event".into(),
+                interaction_id: None,
+                isolate_prompt: false,
+            },
+        );
+        for (run, text) in [("unrelated", "Must stay private"), ("mine", "My reply")] {
+            actor
+                .on_event(
+                    &json!({"type": "message_update", "promptId": "legacy-prompt", "runId": run,
+                "assistantMessageEvent": {"type": "text_delta", "delta": text}}),
+                )
+                .await;
+            actor
+                .on_event(
+                    &json!({"type": "session_settled", "promptId": "legacy-prompt", "runId": run}),
+                )
+                .await;
+        }
+        assert!(actor.run.is_none());
+        assert!(outgoing.try_recv().is_err());
+        actor
+            .on_response(RpcResponse::success(
+                Some("legacy-prompt".into()),
+                "prompt",
+                Some(json!({"disposition": "started", "runId": "mine"})),
+            ))
+            .await;
+        assert!(actor.legacy_events.pending.is_empty());
+        let post = outgoing.try_recv().expect("only our run is rendered");
+        assert!(
+            matches!(&post.record, BridgeRecord::Post(post) if post.document.markdown == "My reply")
+        );
+        assert!(outgoing.try_recv().is_err());
+        assert!(state.was_seen("test", "legacy-event").unwrap());
     }
 
     #[tokio::test]

@@ -29,9 +29,17 @@ struct PendingQueue {
     follow_up_mode: QueueMode,
     cancellation: Option<CancellationToken>,
     enqueue_order: u64,
+    drain_suspended: bool,
 }
 
 impl PendingQueue {
+    fn has_ready_input(&self) -> bool {
+        !self.drain_suspended
+            && (!self.steering.is_empty()
+                || !self.follow_up.is_empty()
+                || !self.background_input.is_empty())
+    }
+
     fn push(&mut self, behavior: PromptBehavior, input: QueuedInput) {
         self.enqueue_order += 1;
         let order = self.enqueue_order;
@@ -948,6 +956,18 @@ impl AgentQueueHandle {
         self.publish(&state);
     }
 
+    /// Let a server prompt run without consuming queued input from other
+    /// submissions. Producers can still enqueue work for a later run.
+    pub(crate) fn suspend_input_drain(&self) -> InputDrainGuard {
+        let mut state = queue_lock(&self.0.state);
+        debug_assert!(
+            !state.drain_suspended,
+            "a session has only one running prompt"
+        );
+        state.drain_suspended = true;
+        InputDrainGuard(self.clone())
+    }
+
     pub(crate) async fn take_inputs_for_turn(
         &self,
         allow_follow_up: bool,
@@ -958,6 +978,9 @@ impl AgentQueueHandle {
         'select_inputs: loop {
             let (behavior, selected) = {
                 let mut state = queue_lock(&self.0.state);
+                if state.drain_suspended {
+                    return Ok(Vec::new());
+                }
                 if !cancellation.is_cancelled() && !state.background_input.is_empty() {
                     return Ok(state
                         .background_input
@@ -1108,10 +1131,7 @@ impl AgentQueueHandle {
 
     pub(crate) fn settle_if_empty(&self) -> bool {
         let mut state = queue_lock(&self.0.state);
-        if !state.steering.is_empty()
-            || !state.follow_up.is_empty()
-            || !state.background_input.is_empty()
-        {
+        if state.has_ready_input() {
             return false;
         }
         // Stop accepting prompts for this run while keeping it active until
@@ -1121,10 +1141,15 @@ impl AgentQueueHandle {
     }
 
     pub(crate) fn has_pending(&self) -> bool {
-        let state = queue_lock(&self.0.state);
-        !state.steering.is_empty()
-            || !state.follow_up.is_empty()
-            || !state.background_input.is_empty()
+        queue_lock(&self.0.state).has_ready_input()
+    }
+}
+
+pub(crate) struct InputDrainGuard(AgentQueueHandle);
+
+impl Drop for InputDrainGuard {
+    fn drop(&mut self) {
+        queue_lock(&self.0.0.state).drain_suspended = false;
     }
 }
 
@@ -1139,6 +1164,45 @@ impl Drop for QueueRunGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn isolated_run_preserves_queued_and_background_input() -> Result<()> {
+        let queue = AgentQueueHandle::new_detached();
+        queue.enable_background_input();
+        queue.steer("earlier steering");
+        let isolated = queue.suspend_input_drain();
+        queue.follow_up("later follow-up");
+        queue.send_background_input("background result".to_owned())?;
+        let cancellation = CancellationToken::new();
+        let run = queue.start(QueueRunState::Prompt, cancellation.clone())?;
+        assert!(
+            queue
+                .take_inputs_for_turn(true, None, &cancellation)
+                .await?
+                .is_empty()
+        );
+        assert!(!queue.has_pending());
+        assert!(queue.settle_if_empty());
+        assert_eq!(queue.snapshot().steering, ["earlier steering"]);
+        assert_eq!(queue.snapshot().follow_up, ["later follow-up"]);
+        drop(run);
+        drop(isolated);
+
+        assert!(queue.has_pending());
+        assert_eq!(
+            queue.next_background_input().await,
+            BackgroundInput::Notification("background result".to_owned())
+        );
+        for text in ["earlier steering", "later follow-up"] {
+            let drained = queue
+                .take_inputs_for_turn(true, None, &cancellation)
+                .await?;
+            assert_eq!(drained.len(), 1);
+            assert_eq!(drained[0].text, text);
+        }
+        assert!(!queue.has_pending());
+        Ok(())
+    }
 
     #[test]
     fn later_items_can_be_withdrawn_while_a_claimed_command_runs() {

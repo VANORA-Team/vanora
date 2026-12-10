@@ -1300,6 +1300,9 @@ pub struct SessionActiveRun {
     pub run_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_id: Option<String>,
+    /// Opaque submission reference used to attribute a separate run on resync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<usize>,
     /// Runtime event payloads in emission order for rebuilding active output.
@@ -1554,12 +1557,21 @@ pub(crate) fn request_submission_ref(request_id: &str) -> String {
 ///
 /// `requestId` is distinct from the command's optional `id`: it identifies an
 /// operation across reconnects, while `id` correlates one response on one
-/// connection. The server retains deduplication state only in memory.
+/// connection. The server retains the request outcome in memory and persists
+/// request claims for stored sessions.
+///
+/// An isolated prompt also carries `id` at the outer level so an older peer
+/// can correlate its unknown-record rejection without executing the prompt.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcRequestEnvelope {
     #[serde(rename = "type")]
     pub request_type: RpcRequestType,
+    /// The command's response correlation ID, derived by
+    /// [`RpcRequestEnvelope::isolated_prompt`] so an older peer can correlate
+    /// its unknown-type rejection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub request_id: String,
     pub command: RpcCommand,
 }
@@ -1569,6 +1581,23 @@ impl RpcRequestEnvelope {
     pub fn new(request_id: impl Into<String>, command: RpcCommand) -> Self {
         Self {
             request_type: RpcRequestType::Request,
+            id: None,
+            request_id: request_id.into(),
+            command,
+        }
+    }
+
+    /// Construct an isolated-prompt envelope for one IM chat run.
+    ///
+    /// The server answers through the enclosed command's own correlation ID
+    /// like any other prompt. The outer `id` is derived from `command.id`
+    /// solely so a peer without isolated-prompt support, which rejects the
+    /// unknown outer type, produces a correlated failure that clears the
+    /// sender's outstanding request.
+    pub(crate) fn isolated_prompt(request_id: impl Into<String>, command: RpcCommand) -> Self {
+        Self {
+            request_type: RpcRequestType::IsolatedPrompt,
+            id: command.id().map(str::to_owned),
             request_id: request_id.into(),
             command,
         }
@@ -1580,6 +1609,10 @@ impl RpcRequestEnvelope {
 pub enum RpcRequestType {
     #[serde(rename = "rpc_request")]
     Request,
+    /// A prompt that gets its own run with the same session history. It never
+    /// joins another run's steering or follow-up queue.
+    #[serde(rename = "rpc_isolated_prompt")]
+    IsolatedPrompt,
 }
 
 /// Marker serialized as the literal JSON string `"response"`.
@@ -2235,6 +2268,60 @@ mod tests {
         .unwrap();
         assert!(deferred.deferred);
         assert_eq!(deferred.submission_ref.as_deref(), Some("submission-2"));
+    }
+
+    #[test]
+    fn isolated_prompt_envelope_keeps_outer_id_and_unchanged_request_encoding() {
+        let prompt = RpcCommand::Prompt {
+            id: Some("prompt-1".to_owned()),
+            message: "hi".to_owned(),
+            images: Vec::new(),
+            streaming_behavior: None,
+            intent: None,
+        };
+        let isolated = RpcRequestEnvelope::isolated_prompt("run-1", prompt.clone());
+        assert_eq!(isolated.request_type, RpcRequestType::IsolatedPrompt);
+        let value = serde_json::to_value(&isolated).unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "type": "rpc_isolated_prompt",
+                "id": "prompt-1",
+                "requestId": "run-1",
+                "command": {"type": "prompt", "id": "prompt-1", "message": "hi"},
+            })
+        );
+        let decoded: RpcWebSocketInput = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, RpcWebSocketInput::Request(isolated));
+
+        // The ordinary envelope keeps its pre-existing encoding: no outer id.
+        assert_eq!(
+            serde_json::to_value(RpcRequestEnvelope::new("run-1", prompt)).unwrap(),
+            json!({
+                "type": "rpc_request",
+                "requestId": "run-1",
+                "command": {"type": "prompt", "id": "prompt-1", "message": "hi"},
+            })
+        );
+
+        // An isolated prompt without a command id has no outer correlation id.
+        let uncorrelated = RpcRequestEnvelope::isolated_prompt(
+            "run-2",
+            RpcCommand::Prompt {
+                id: None,
+                message: "hi".to_owned(),
+                images: Vec::new(),
+                streaming_behavior: None,
+                intent: None,
+            },
+        );
+        assert_eq!(uncorrelated.id, None);
+        assert!(
+            serde_json::to_value(&uncorrelated)
+                .unwrap()
+                .get("id")
+                .is_none()
+        );
     }
 
     #[test]

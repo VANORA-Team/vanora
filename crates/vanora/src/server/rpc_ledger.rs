@@ -322,11 +322,20 @@ async fn wait_for_rpc_request(
     }
 }
 
-fn rpc_request_fingerprint(record: &RpcInputRecord) -> Result<[u8; 32], String> {
+/// Identify one retryable RPC by its payload.
+///
+/// The command `id` is correlation, not payload, so it is excluded. The
+/// isolation of a prompt run is part of the payload: an ordinary prompt and an
+/// isolated one must not replay each other's cached outcome. Ordinary requests
+/// hash exactly the bytes they hashed before isolation existed.
+fn rpc_request_fingerprint(record: &RpcInputRecord, isolated: bool) -> Result<[u8; 32], String> {
     let mut value = serde_json::to_value(record)
         .map_err(|error| format!("serialize RPC request for deduplication: {error}"))?;
     if let Some(object) = value.as_object_mut() {
         object.remove("id");
+        if isolated {
+            object.insert("isolated".to_owned(), serde_json::Value::Bool(true));
+        }
     }
     let payload = serde_json::to_vec(&value)
         .map_err(|error| format!("encode RPC request for deduplication: {error}"))?;
@@ -354,8 +363,12 @@ pub(crate) async fn enqueue_socket_request(
     record: RpcInputRecord,
     host_coordination: Option<HostCoordinationTicket>,
     auth: WorkerRequestAuth,
+    isolated: bool,
 ) -> Result<PendingSocketReply, String> {
     let Some(request_id) = request_id else {
+        if isolated {
+            return Err("isolated prompts require a requestId".to_owned());
+        }
         let permit = session
             .commands
             .reserve()
@@ -368,7 +381,7 @@ pub(crate) async fn enqueue_socket_request(
             auth,
         )));
     };
-    let fingerprint = rpc_request_fingerprint(&record)?;
+    let fingerprint = rpc_request_fingerprint(&record, isolated)?;
     // Reserve capacity before recording the claim. The durable claim is then
     // written off the async workers by a task that owns the reserved slot, so
     // losing the connection cannot strand a claim between the durable write
@@ -397,6 +410,7 @@ pub(crate) async fn enqueue_socket_request(
                     host_coordination,
                     auth,
                     submission_ref,
+                    isolated,
                 );
                 let (response, reply) = oneshot::channel();
                 let _ = queued.send(Ok(PendingSocketReply::Worker(reply)));
@@ -448,6 +462,36 @@ pub(crate) async fn resolve_socket_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolation_is_part_of_the_idempotency_fingerprint() {
+        let record = RpcInputRecord::Command(crate::protocol::RpcCommand::Prompt {
+            id: Some("correlated".to_owned()),
+            message: "hello".to_owned(),
+            images: Vec::new(),
+            streaming_behavior: None,
+            intent: None,
+        });
+        let ordinary = rpc_request_fingerprint(&record, false).unwrap();
+        let isolated = rpc_request_fingerprint(&record, true).unwrap();
+        assert_ne!(ordinary, isolated);
+        // The command ID is correlation, not payload.
+        let uncorrelated = RpcInputRecord::Command(crate::protocol::RpcCommand::Prompt {
+            id: Some("other".to_owned()),
+            message: "hello".to_owned(),
+            images: Vec::new(),
+            streaming_behavior: None,
+            intent: None,
+        });
+        assert_eq!(
+            rpc_request_fingerprint(&uncorrelated, false).unwrap(),
+            ordinary
+        );
+        assert_eq!(
+            rpc_request_fingerprint(&uncorrelated, true).unwrap(),
+            isolated
+        );
+    }
 
     #[tokio::test]
     async fn a_rejected_claim_answers_waiting_duplicates_and_frees_its_id() {

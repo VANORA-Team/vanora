@@ -85,6 +85,10 @@ pub(crate) struct InboundRequest {
     /// their previous deterministic key when this field is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) request_id: Option<String>,
+    /// Preserve the original envelope on replay: changing it would change the
+    /// server's idempotency fingerprint for this request ID.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) isolate_prompt: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) member: Option<InboundMember>,
 }
@@ -100,13 +104,14 @@ impl InboundRequest {
         command: RpcCommand,
         member: Option<InboundMember>,
     ) -> Self {
-        let request_id = matches!(&command, RpcCommand::Prompt { .. })
-            .then(|| format!("im-prompt-{}", uuid::Uuid::new_v4()));
+        let isolate_prompt = matches!(&command, RpcCommand::Prompt { .. });
+        let request_id = isolate_prompt.then(|| format!("im-prompt-{}", uuid::Uuid::new_v4()));
         Self {
             session_id,
             command,
             first_attempt_ms: now_ms(),
             request_id,
+            isolate_prompt,
             member,
         }
     }
@@ -805,6 +810,18 @@ mod tests {
                 intent: None,
             },
         );
+        assert!(request.isolate_prompt);
+        let mut legacy_json = serde_json::to_value(&request).expect("encode request");
+        legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("isolate_prompt");
+        let legacy: InboundRequest =
+            serde_json::from_value(legacy_json).expect("decode old request");
+        assert!(!legacy.isolate_prompt);
+        assert_eq!(legacy.request_id, request.request_id);
+        assert_eq!(legacy.command, request.command);
+
         let origin = BindingKey {
             instance: "echo".to_owned(),
             chat_id: "chat".to_owned(),

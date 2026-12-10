@@ -557,6 +557,227 @@ async fn two_instances_resume_one_session_without_copying_or_reusing_approval_ca
 }
 
 #[tokio::test]
+async fn overlapping_prompts_from_two_instances_get_separate_runs_and_replies() {
+    use vanora::client::RemoteSessionReader;
+    use vanora::protocol::{
+        RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, StreamingBehavior,
+    };
+
+    async fn read_reply(reader: &mut RemoteSessionReader, id: &str) -> RpcResponse {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let record = reader.receive_record().await.unwrap().expect("live socket");
+                if let RpcOutputRecord::Response(reply) = record
+                    && reply.id.as_deref() == Some(id)
+                {
+                    break reply;
+                }
+            }
+        })
+        .await
+        .expect("correlated RPC reply")
+    }
+
+    const FIRST_PROMPT: &str = "Echo's private turn.";
+    const SECOND_PROMPT: &str = "Phone's private turn.";
+    const FIRST_REPLY: &str = "Reply to echo only.";
+    const SECOND_REPLY: &str = "Reply to phone only.";
+    const CLIENT_PROMPT: &str = "Vanora client's private turn.";
+    const CLIENT_REPLY: &str = "Reply to the Vanora client only.";
+
+    let requests = ModelRequests::default();
+    let first_started = Arc::new(tokio::sync::Notify::new());
+    let release_first = Arc::new(tokio::sync::Notify::new());
+    let routes = Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let requests = requests.clone();
+            let first_started = first_started.clone();
+            let release_first = release_first.clone();
+            move |Json(request): Json<Value>| {
+                let requests = requests.clone();
+                let first_started = first_started.clone();
+                let release_first = release_first.clone();
+                async move {
+                    let call = {
+                        let mut requests = requests.lock().expect("model request log");
+                        requests.push(request);
+                        requests.len()
+                    };
+                    let text = match call {
+                        1 => "Seed history.",
+                        2 => {
+                            first_started.notify_one();
+                            tokio::time::timeout(WAIT, release_first.notified())
+                                .await
+                                .expect("release the first private turn");
+                            FIRST_REPLY
+                        }
+                        3 => SECOND_REPLY,
+                        4 => CLIENT_REPLY,
+                        _ => "Unexpected extra model request.",
+                    };
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        sse_text_body(text),
+                    )
+                }
+            }
+        }),
+    );
+    let mut harness =
+        Harness::start_with_channels(routes, PermissionMode::Ask, Vec::new(), &["echo", "phone"])
+            .await;
+    let client = RemoteServerClient::new(&harness.server_url, OWNER_TOKEN).expect("client");
+    let has_text = |actions: &[Value], text: &str| {
+        actions.iter().any(|action| {
+            action["document"]["markdown"]
+                .as_str()
+                .is_some_and(|markdown| markdown.contains(text))
+        })
+    };
+
+    harness.ingest("seed", "Start our shared history.").await;
+    harness
+        .wait_for("seed reply", |actions| has_text(actions, "Seed history."))
+        .await;
+    let sessions = client
+        .list_session_summaries()
+        .await
+        .expect("initial session");
+    assert_eq!(sessions.len(), 1);
+    let prefix: String = sessions[0].session_id.chars().take(8).collect();
+    harness
+        .ingest_full(
+            "phone",
+            "owner",
+            "bind",
+            &format!("/use {prefix}"),
+            Vec::new(),
+        )
+        .await;
+    harness
+        .wait_for_in("phone", "shared binding", |actions| {
+            has_text(actions, "Using session")
+        })
+        .await;
+
+    harness.ingest("first", FIRST_PROMPT).await;
+    tokio::time::timeout(WAIT, first_started.notified())
+        .await
+        .expect("echo's run is active");
+    harness
+        .ingest_full("phone", "owner", "second", SECOND_PROMPT, Vec::new())
+        .await;
+    // A status request on the same socket is an ordering barrier. The second
+    // prompt reaches the session worker before the first model call is released.
+    harness
+        .ingest_full("phone", "owner", "status", "/status", Vec::new())
+        .await;
+    harness
+        .wait_for_in("phone", "second prompt reached the worker", |actions| {
+            has_text(actions, "Busy: yes")
+        })
+        .await;
+
+    let session_id = &sessions[0].session_id;
+    let (mut writer, mut reader) = client
+        .connect_session(session_id)
+        .await
+        .unwrap()
+        .into_parts();
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::Steer {
+            id: Some("steer".to_owned()),
+            message: "Must not steer an IM run.".to_owned(),
+            images: Vec::new(),
+        }))
+        .await
+        .unwrap();
+    assert!(!read_reply(&mut reader, "steer").await.success);
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::Undo {
+            id: Some("undo".to_owned()),
+            options: Default::default(),
+        }))
+        .await
+        .unwrap();
+    let undo = read_reply(&mut reader, "undo").await;
+    assert!(
+        undo.error
+            .as_deref()
+            .is_some_and(|error| error.contains("separate prompt runs")),
+        "{undo:?}"
+    );
+    for command in [
+        RpcCommand::Prompt {
+            id: Some("client-prompt".to_owned()),
+            message: CLIENT_PROMPT.to_owned(),
+            images: Vec::new(),
+            streaming_behavior: Some(StreamingBehavior::Steer),
+            intent: None,
+        },
+        RpcCommand::GetState {
+            id: Some("barrier".to_owned()),
+        },
+    ] {
+        writer
+            .send_record(RpcInputRecord::Command(command))
+            .await
+            .unwrap();
+    }
+    assert!(read_reply(&mut reader, "barrier").await.success);
+    release_first.notify_one();
+    let reply = read_reply(&mut reader, "client-prompt").await;
+    assert!(reply.success, "{reply:?}");
+    let data = reply.data.unwrap();
+    assert_eq!(data["disposition"], "started");
+    let client_run_id = data["runId"].as_str().expect("started run id");
+
+    harness
+        .wait_for("echo's reply", |actions| has_text(actions, FIRST_REPLY))
+        .await;
+    harness
+        .wait_for_in("phone", "phone's reply", |actions| {
+            has_text(actions, SECOND_REPLY)
+        })
+        .await;
+    assert!(!has_text(&harness.actions(), SECOND_REPLY));
+    assert!(!has_text(&harness.actions_in("phone"), FIRST_REPLY));
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let snapshot = client.session_snapshot(session_id).await.expect("snapshot");
+            if snapshot
+                .last_run
+                .as_ref()
+                .is_some_and(|run| run.run_id == client_run_id)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the ordinary prompt settles");
+    assert!(!has_text(&harness.actions(), CLIENT_REPLY));
+    assert!(!has_text(&harness.actions_in("phone"), CLIENT_REPLY));
+    {
+        let requests = requests.lock().expect("model request log");
+        assert_eq!(requests.len(), 4);
+        let first = requests[1]["messages"].to_string();
+        assert!(first.contains(FIRST_PROMPT) && !first.contains(SECOND_PROMPT));
+        let second = requests[2]["messages"].to_string();
+        assert!(second.contains(SECOND_PROMPT) && second.contains(FIRST_REPLY));
+        assert!(!second.contains(CLIENT_PROMPT));
+        let ordinary = requests[3]["messages"].to_string();
+        assert!(ordinary.contains(CLIENT_PROMPT) && ordinary.contains(SECOND_REPLY));
+        assert!(!ordinary.contains("Must not steer an IM run."));
+    }
+    assert_eq!(client.list_session_summaries().await.unwrap().len(), 1);
+    harness.stop().await;
+}
+
+#[tokio::test]
 async fn ordinary_plugin_presentation_is_per_instance_and_disables_cleanly() {
     const SERVICE: &str = "im.test.reply";
     const PLUGIN: &str = "test-reply-presentation";

@@ -3,8 +3,8 @@
 use crate::protocol::commands::{is_known_websocket_record_type, unknown_record_correlation};
 use crate::protocol::{
     EVENT_SUBAGENT_RUNS, InteractionKind, MAX_RPC_REQUEST_ID_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES,
-    MAX_WEBSOCKET_WRITE_BUFFER_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
-    RpcWebSocketInput, SessionEventEnvelope, SessionEventType,
+    MAX_WEBSOCKET_WRITE_BUFFER_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestType,
+    RpcResponse, RpcWebSocketInput, SessionEventEnvelope, SessionEventType,
 };
 use crate::runtime::{
     BackgroundSubagentSnapshot, BackgroundSubagentStatus, EntryId, MAX_BACKGROUND_SUBAGENT_TASKS,
@@ -54,6 +54,7 @@ pub(crate) const WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 struct SocketRpcRequest {
     record: RpcInputRecord,
     request_id: Option<String>,
+    isolated: bool,
 }
 
 struct SocketDispatchAccess {
@@ -825,13 +826,24 @@ async fn websocket_connection(
                     match message {
                         Message::Text(text) => match parse_websocket_input(text.as_str()) {
                             Ok(input) => {
-                                let (record, request_id) = match input {
+                                let (record, request_id, isolated) = match input {
                                     RpcWebSocketInput::Request(envelope) => (
                                         RpcInputRecord::Command(envelope.command),
                                         Some(envelope.request_id),
+                                        envelope.request_type == RpcRequestType::IsolatedPrompt,
                                     ),
-                                    RpcWebSocketInput::Record(record) => (record, None),
+                                    RpcWebSocketInput::Record(record) => (record, None, false),
                                 };
+                                if isolated && !matches!(&record, RpcInputRecord::Command(RpcCommand::Prompt { .. })) {
+                                    let (id, command) = rpc_correlation(&record);
+                                    let response = RpcOutputRecord::Response(RpcResponse::failure(
+                                        id, command, "an isolated prompt envelope accepts only a prompt command",
+                                    ));
+                                    if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 if is_host_coordination_reply(&record)
                                     && !host_coordination.is_some_and(HostCoordinationTicket::is_active)
                                 {
@@ -875,7 +887,7 @@ async fn websocket_connection(
                                         } else {
                                             request_id
                                         };
-                                        if requests.send(SocketRpcRequest { record, request_id }).await.is_err() {
+                                        if requests.send(SocketRpcRequest { record, request_id, isolated }).await.is_err() {
                                             break;
                                         }
                                     }
@@ -1051,7 +1063,11 @@ async fn dispatch_requests(
         let Some(input) = input else {
             return;
         };
-        let SocketRpcRequest { record, request_id } = input;
+        let SocketRpcRequest {
+            record,
+            request_id,
+            isolated,
+        } = input;
         if !host_task_rpc_allowed(&record)
             && !matches!(host_tasks.for_session(session.session_id()).await, Ok(None))
         {
@@ -1364,6 +1380,7 @@ async fn dispatch_requests(
             record,
             host_coordination.clone(),
             auth.clone(),
+            isolated,
         )
         .await;
         replies.push(resolve_socket_reply(reply, id, command));

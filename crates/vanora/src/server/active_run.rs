@@ -14,6 +14,7 @@ const MAX_ACTIVE_RUN_BYTES: usize = 1024 * 1024;
 pub(super) struct ActiveRun {
     run_id: String,
     prompt_id: Option<String>,
+    submission_ref: Option<String>,
     turn: Option<usize>,
     events: VecDeque<BufferedEvent>,
     bytes: usize,
@@ -34,10 +35,11 @@ struct BufferedEvent {
 }
 
 impl ActiveRun {
-    pub(super) fn new(run_id: &str, prompt_id: Option<&str>) -> Self {
+    pub(super) fn new(run_id: &str, prompt_id: Option<&str>, submission_ref: Option<&str>) -> Self {
         Self {
             run_id: run_id.to_owned(),
             prompt_id: prompt_id.map(str::to_owned),
+            submission_ref: submission_ref.map(str::to_owned),
             turn: None,
             events: VecDeque::new(),
             bytes: 0,
@@ -115,6 +117,7 @@ impl ActiveRun {
         SessionActiveRun {
             run_id: self.run_id.clone(),
             prompt_id: self.prompt_id.clone(),
+            submission_ref: self.submission_ref.clone(),
             turn: self.turn,
             events: self
                 .events
@@ -156,7 +159,7 @@ mod tests {
 
     #[test]
     fn clears_assistant_and_tool_output_only_after_their_messages() {
-        let mut run = ActiveRun::new("run", Some("prompt"));
+        let mut run = ActiveRun::new("run", Some("prompt"), Some("origin"));
         observe(&mut run, AgentEvent::TurnStart { turn: 1 });
         observe(
             &mut run,
@@ -194,6 +197,7 @@ mod tests {
         );
         let draft = run.snapshot();
         assert_eq!(draft.turn, Some(1));
+        assert_eq!(draft.submission_ref.as_deref(), Some("origin"));
         assert_eq!(draft.events.len(), 3);
         assert_eq!(draft.events[2]["type"], "tool_call_end");
 
@@ -210,7 +214,7 @@ mod tests {
 
     #[test]
     fn keeps_a_bounded_tail_until_the_turn_ends() {
-        let mut run = ActiveRun::new("run", None);
+        let mut run = ActiveRun::new("run", None, None);
         for index in 0..=MAX_ACTIVE_RUN_EVENTS {
             observe(
                 &mut run,

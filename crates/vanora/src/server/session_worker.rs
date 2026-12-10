@@ -198,20 +198,35 @@ fn emit_applied_switch_event(
     Ok(true)
 }
 
+struct RunEventOrigin<'a> {
+    prompt_id: Option<&'a str>,
+    run_id: &'a str,
+    submission_ref: Option<&'a str>,
+}
+
 fn emit_prompt_event(
     events: &SessionEventHub,
-    prompt_id: Option<&str>,
-    run_id: &str,
+    origin: &RunEventOrigin<'_>,
     compaction: &mut CompactionEvents,
     mapper: &mut PiJsonEventMapper,
     event: AgentEvent,
 ) -> Result<()> {
+    let RunEventOrigin {
+        prompt_id,
+        run_id,
+        submission_ref,
+    } = *origin;
     if emit_applied_switch_event(events, prompt_id, run_id, &event)? {
         return Ok(());
     }
     let records = mapper.map(event.clone())?;
     for mut value in records {
         add_run_metadata(&mut value, prompt_id, run_id);
+        if matches!(event, AgentEvent::AgentStart)
+            && let Some(reference) = submission_ref
+        {
+            value["submissionRef"] = json!(reference);
+        }
         let update = compaction
             .observe(&event, &mut value, Some(run_id), None)
             .map_or(
@@ -346,10 +361,16 @@ fn defer_runtime_request(
     request: WorkerRpcRequest,
     deferred: &mut VecDeque<WorkerRpcRequest>,
 ) -> Option<WorkerRpcRequest> {
-    if !matches!(&request.record, RpcInputRecord::Command(command) if is_session_runtime_request(command) || matches!(command, RpcCommand::SetScopedModels { .. }))
+    if !request.isolated
+        && !matches!(&request.record, RpcInputRecord::Command(command) if is_session_runtime_request(command) || matches!(command, RpcCommand::SetScopedModels { .. }))
     {
         return Some(request);
     }
+    defer_request(request, deferred);
+    None
+}
+
+fn defer_request(request: WorkerRpcRequest, deferred: &mut VecDeque<WorkerRpcRequest>) {
     deferred.retain(|pending| !pending.response.is_closed());
     if deferred.len() == MAX_DEFERRED_RUNTIME_REQUESTS {
         reject_worker_request(
@@ -359,7 +380,6 @@ fn defer_runtime_request(
     } else if !request.response.is_closed() {
         deferred.push_back(request);
     }
-    None
 }
 
 pub(crate) struct SessionWorkerOptions {
@@ -559,6 +579,7 @@ pub(crate) async fn run_worker(
                         id,
                         response: request.response,
                         submission_ref: request.submission_ref,
+                        isolated: request.isolated,
                         coordinate_hosts: request
                             .host_coordination
                             .as_ref()
@@ -1417,6 +1438,7 @@ enum RunInput {
         id: Option<String>,
         response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
         submission_ref: Option<String>,
+        isolated: bool,
         coordinate_hosts: bool,
     },
     GoalContinuation {
@@ -1480,7 +1502,9 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         .acquire()
         .await
         .expect("operation gate is never closed");
-    let (prompt, id, mut response) = match run {
+    let isolated = matches!(&run, RunInput::Prompt { isolated: true, .. });
+    let _input_drain = isolated.then(|| queue.suspend_input_drain());
+    let (prompt, id, mut response, submission_ref) = match run {
         RunInput::Prompt {
             message,
             images,
@@ -1488,17 +1512,22 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
             intent,
             id,
             response,
+            submission_ref,
             ..
         } => (
             SessionPrompt::User(message, images, author, intent),
             id,
             Some(response),
+            submission_ref.filter(|_| isolated),
         ),
-        RunInput::GoalContinuation { .. } => (SessionPrompt::Goal, None, None),
-        RunInput::Background(text) => (SessionPrompt::Background(text), None, None),
+        RunInput::GoalContinuation { .. } => (SessionPrompt::Goal, None, None, None),
+        RunInput::Background(text) => (SessionPrompt::Background(text), None, None, None),
     };
     let run_id = Uuid::new_v4().to_string();
-    if let Err(error) = events.begin_run(&run_id, id.as_deref()).await {
+    if let Err(error) = events
+        .begin_run(&run_id, id.as_deref(), submission_ref.as_deref())
+        .await
+    {
         if let Some(response) = response {
             send_failure(
                 response,
@@ -1516,6 +1545,11 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
     let mut abort_responses = AbortResponses::new();
     let mut pending_compaction = None;
     let prompt_id = id.clone();
+    let origin = RunEventOrigin {
+        prompt_id: prompt_id.as_deref(),
+        run_id: &run_id,
+        submission_ref: submission_ref.as_deref(),
+    };
     let mut outcome = SessionRunOutcome::Completed;
     let mut compaction = CompactionEvents::default();
     let mut mapper = PiJsonEventMapper::default();
@@ -1545,14 +1579,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
                 ),
             );
         }
-        emit_prompt_event(
-            events,
-            prompt_id.as_deref(),
-            &run_id,
-            &mut compaction,
-            &mut mapper,
-            event,
-        )
+        emit_prompt_event(events, &origin, &mut compaction, &mut mapper, event)
     };
 
     let automatic_run = matches!(prompt, SessionPrompt::Background(_) | SessionPrompt::Goal);
@@ -1609,10 +1636,28 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                             continue;
                         };
+                    if isolated {
+                        match &request.record {
+                            RpcInputRecord::Command(RpcCommand::Prompt { .. }) => {
+                                defer_request(request, deferred_runtime);
+                                continue;
+                            }
+                            RpcInputRecord::Command(RpcCommand::Steer { .. } | RpcCommand::FollowUp { .. }) => {
+                                reject_worker_request(WorkerRequest::Rpc(request), "this prompt has its own run; wait for it to settle before steering or following up");
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     if let RpcInputRecord::Command(command) = &request.record
                         && crate::runtime::session_rpc::is_fresh_undo(command)
                     {
-                        if let Some(reply) = crate::runtime::session_rpc::undo_queued_prompt_response(command, queue) {
+                        if isolated || deferred_runtime.iter().any(|pending| {
+                            !pending.response.is_closed()
+                                && matches!(&pending.record, RpcInputRecord::Command(RpcCommand::Prompt { .. }))
+                        }) {
+                            reject_worker_request(WorkerRequest::Rpc(request), "undo requires separate prompt runs to settle first");
+                        } else if let Some(reply) = crate::runtime::session_rpc::undo_queued_prompt_response(command, queue) {
                             events.publish_queue_state(queue.status());
                             send_response(request.response, reply);
                         } else if deferred_runtime.len() == MAX_DEFERRED_RUNTIME_REQUESTS {
@@ -2213,6 +2258,7 @@ mod permission_preset_tests {
                 host_coordination: None,
                 auth: WorkerRequestAuth::default(),
                 submission_ref: None,
+                isolated: false,
             };
             assert!(defer_runtime_request(request, &mut deferred).is_some());
         }

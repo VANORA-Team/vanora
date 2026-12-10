@@ -316,7 +316,12 @@ impl SessionEventHub {
     /// Record a new run. The durable marker is written on the RPC store
     /// thread, so the fsync stalls neither the async workers nor, while slow
     /// blocking work holds Tokio's blocking pool, this session's controls.
-    pub(crate) async fn begin_run(&self, run_id: &str, prompt_id: Option<&str>) -> Result<()> {
+    pub(crate) async fn begin_run(
+        &self,
+        run_id: &str,
+        prompt_id: Option<&str>,
+        submission_ref: Option<&str>,
+    ) -> Result<()> {
         if let Some(persistence) = self.persistence.clone() {
             let persisted_run_id = run_id.to_owned();
             crate::server::store_thread::run(move || {
@@ -327,7 +332,8 @@ impl SessionEventHub {
             .await
             .context("run start persistence")??;
         }
-        mutex_lock(&self.journal).active_run = Some(ActiveRun::new(run_id, prompt_id));
+        mutex_lock(&self.journal).active_run =
+            Some(ActiveRun::new(run_id, prompt_id, submission_ref));
         Ok(())
     }
 
@@ -564,7 +570,7 @@ mod tests {
         let hub = SessionEventHub::new(None, ModelSpeed::Standard, None, None).expect("event hub");
         let mut rx = hub.events.subscribe();
 
-        hub.begin_run("run-user", Some("p-1"))
+        hub.begin_run("run-user", Some("p-1"), None)
             .await
             .expect("begin user run");
         hub.settle_run(
@@ -592,7 +598,7 @@ mod tests {
             "foreground user run must omit automatic flag: {user_json}"
         );
 
-        hub.begin_run("run-bg", None)
+        hub.begin_run("run-bg", None, None)
             .await
             .expect("begin background run");
         hub.settle_run(

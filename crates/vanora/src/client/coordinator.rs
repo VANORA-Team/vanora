@@ -24,9 +24,10 @@ use std::{
 use crate::protocol::{
     GetEntriesResult, GetMessagesResult, GetTreeResult, MAX_RPC_REQUEST_ID_BYTES,
     MAX_WEBSOCKET_MESSAGE_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcRequestEnvelope,
-    RpcResponse, RpcSessionState, SessionActiveBash, SessionActiveCompaction, SessionActiveRun,
-    SessionBashSummary, SessionCompactionSummary, SessionRecentHistory, SessionRunSummary,
-    SessionSnapshotResponse, serialized_json_size,
+    RpcRequestType, RpcResponse, RpcSessionState, SessionActiveBash, SessionActiveCompaction,
+    SessionActiveRun, SessionBashSummary, SessionCompactionSummary, SessionRecentHistory,
+    SessionRunSummary, SessionSnapshotResponse, commands::RPC_ISOLATED_PROMPT_RECORD_TYPE,
+    serialized_json_size,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
@@ -175,20 +176,31 @@ impl RemoteSessionCoordinator {
         request_id: I,
         command: RpcCommand,
     ) -> impl Future<Output = Result<()>> + use<I> {
-        let request_id = request_id.into();
+        self.send_envelope(RpcRequestEnvelope::new(request_id, command))
+    }
+
+    /// Send a pre-built envelope once, with the same outstanding request
+    /// tracking as [`Self::send_request`]. The future owns its sender.
+    pub(crate) fn send_envelope(
+        &self,
+        envelope: RpcRequestEnvelope,
+    ) -> impl Future<Output = Result<()>> + use<> {
         let commands = self.commands.clone();
         async move {
-            validate_request(&request_id, &command)?;
-            let envelope = RpcRequestEnvelope::new(request_id.clone(), command.clone());
+            validate_request(&envelope.request_id, &envelope.command)?;
+            if envelope.request_type == RpcRequestType::IsolatedPrompt
+                && !matches!(envelope.command, RpcCommand::Prompt { .. })
+            {
+                bail!("an isolated prompt envelope accepts only a prompt command");
+            }
             let size = serialized_json_size(&envelope)?;
             if size > MAX_WEBSOCKET_MESSAGE_BYTES {
                 bail!(
                     "Vanora WebSocket request is {size} bytes; limit is {MAX_WEBSOCKET_MESSAGE_BYTES} bytes"
                 );
             }
-            send_command(&commands, |response| ActorCommand::SendRequest {
-                request_id,
-                command,
+            send_command(&commands, |response| ActorCommand::SendEnvelope {
+                envelope,
                 response,
             })
             .await
@@ -347,9 +359,8 @@ enum ActorCommand {
         record: RpcInputRecord,
         response: oneshot::Sender<std::result::Result<(), String>>,
     },
-    SendRequest {
-        request_id: String,
-        command: RpcCommand,
+    SendEnvelope {
+        envelope: RpcRequestEnvelope,
         response: oneshot::Sender<std::result::Result<(), String>>,
     },
     Close {
@@ -360,6 +371,7 @@ enum ActorCommand {
 struct OutstandingRequest {
     request_id: Option<String>,
     command: RpcCommand,
+    isolated: bool,
 }
 
 struct SnapshotAssembly {
@@ -872,7 +884,7 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                             }
                         }
                     }
-                    ActorCommand::SendRequest { request_id, command, response } => {
+                    ActorCommand::SendEnvelope { envelope, response } => {
                         if response.is_closed() {
                             continue;
                         }
@@ -880,11 +892,11 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                             let _ = response.send(Err("remote session is not ready; request was not queued".to_owned()));
                             continue;
                         }
-                        if let Err(error) = track_idempotent_command(outstanding, &request_id, &command) {
+                        if let Err(error) = track_envelope(outstanding, &envelope) {
                             let _ = response.send(Err(error));
                             continue;
                         }
-                        let write = writer.send_request(request_id, command);
+                        let write = writer.send_envelope(envelope);
                         match write_before_idle_deadline(idle_deadline, write).await {
                             Ok(()) => {
                                 let _ = response.send(Ok(()));
@@ -1069,21 +1081,24 @@ fn track_raw_command(
                 .to_owned(),
         );
     }
-    track_outstanding(outstanding, id, command, None)
+    track_outstanding(outstanding, id, command, None, false)
 }
 
-fn track_idempotent_command(
+fn track_envelope(
     outstanding: &mut HashMap<(String, String), OutstandingRequest>,
-    request_id: &str,
-    command: &RpcCommand,
+    envelope: &RpcRequestEnvelope,
 ) -> std::result::Result<(), String> {
-    validate_request(request_id, command).map_err(|error| format!("{error:#}"))?;
+    let request_id = envelope.request_id.as_str();
+    let command = &envelope.command;
+    let isolated = envelope.request_type == RpcRequestType::IsolatedPrompt;
     let id = command.id().expect("request validation requires an ID");
     if let Some((key, existing)) = outstanding
         .iter()
         .find(|(_, existing)| existing.request_id.as_deref() == Some(request_id))
     {
-        if command_request_payload(&existing.command)? != command_request_payload(command)? {
+        if existing.isolated != isolated
+            || command_request_payload(&existing.command)? != command_request_payload(command)?
+        {
             return Err(format!(
                 "request ID {request_id:?} is already used by an unacknowledged different RPC payload"
             ));
@@ -1097,7 +1112,13 @@ fn track_idempotent_command(
         }
         outstanding.remove(&key);
     }
-    track_outstanding(outstanding, id, command, Some(request_id.to_owned()))
+    track_outstanding(
+        outstanding,
+        id,
+        command,
+        Some(request_id.to_owned()),
+        isolated,
+    )
 }
 
 fn command_request_payload(command: &RpcCommand) -> std::result::Result<serde_json::Value, String> {
@@ -1114,10 +1135,14 @@ fn track_outstanding(
     id: &str,
     command: &RpcCommand,
     request_id: Option<String>,
+    isolated: bool,
 ) -> std::result::Result<(), String> {
     let key = (command.command_name().to_owned(), id.to_owned());
     if let Some(existing) = outstanding.get(&key) {
-        return if existing.command == *command && existing.request_id == request_id {
+        return if existing.command == *command
+            && existing.request_id == request_id
+            && existing.isolated == isolated
+        {
             Ok(())
         } else {
             Err(format!(
@@ -1135,6 +1160,7 @@ fn track_outstanding(
         OutstandingRequest {
             request_id,
             command: command.clone(),
+            isolated,
         },
     );
     Ok(())
@@ -1144,8 +1170,27 @@ fn clear_outstanding(
     outstanding: &mut HashMap<(String, String), OutstandingRequest>,
     response: &RpcResponse,
 ) {
-    if let Some(id) = response.id.as_deref() {
-        outstanding.remove(&(response.command.clone(), id.to_owned()));
+    let Some(id) = response.id.as_deref() else {
+        return;
+    };
+    if outstanding
+        .remove(&(response.command.clone(), id.to_owned()))
+        .is_some()
+    {
+        return;
+    }
+    // A peer that predates the isolated-prompt envelope rejects it as an
+    // unknown record type, answering with the envelope type as `command` and
+    // the outer id. That rejection settles the prompt itself, so clear only a
+    // matching outstanding prompt with the same id.
+    if !response.success && response.command == RPC_ISOLATED_PROMPT_RECORD_TYPE {
+        let key = (crate::protocol::COMMAND_PROMPT.to_owned(), id.to_owned());
+        if outstanding
+            .get(&key)
+            .is_some_and(|request| request.isolated)
+        {
+            outstanding.remove(&key);
+        }
     }
 }
 
@@ -1343,7 +1388,7 @@ fn reject_disconnected(command: ActorCommand) {
                 "remote session is disconnected; record was not queued or replayed".to_owned(),
             ));
         }
-        ActorCommand::SendRequest { response, .. } => {
+        ActorCommand::SendEnvelope { response, .. } => {
             let _ = response.send(Err(
                 "remote session is disconnected; request was not queued or replayed".to_owned(),
             ));
@@ -1405,4 +1450,39 @@ async fn emit_disconnected(
 
 async fn emit(updates: &mpsc::Sender<RemoteSessionUpdate>, update: RemoteSessionUpdate) -> bool {
     updates.send(update).await.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_peer_rejection_clears_only_an_isolated_prompt() {
+        let prompt = RpcCommand::Prompt {
+            id: Some("prompt-1".to_owned()),
+            message: "hello".to_owned(),
+            images: Vec::new(),
+            streaming_behavior: None,
+            intent: None,
+        };
+        let ordinary = RpcRequestEnvelope::new("request-1", prompt.clone());
+        let isolated = RpcRequestEnvelope::isolated_prompt("request-1", prompt);
+        let unsupported = RpcResponse::failure(
+            Some("prompt-1".to_owned()),
+            RPC_ISOLATED_PROMPT_RECORD_TYPE,
+            "unknown command",
+        );
+        let mut outstanding = HashMap::new();
+        track_envelope(&mut outstanding, &ordinary).unwrap();
+        clear_outstanding(&mut outstanding, &unsupported);
+        assert_eq!(outstanding.len(), 1);
+        assert!(track_envelope(&mut outstanding, &isolated).is_err());
+
+        outstanding.clear();
+        track_envelope(&mut outstanding, &isolated).unwrap();
+        track_envelope(&mut outstanding, &isolated).unwrap();
+        assert!(track_envelope(&mut outstanding, &ordinary).is_err());
+        clear_outstanding(&mut outstanding, &unsupported);
+        assert!(outstanding.is_empty());
+    }
 }

@@ -244,6 +244,9 @@ pub(crate) struct WorkerRpcRequest {
     pub(crate) host_coordination: Option<HostCoordinationTicket>,
     pub(crate) auth: WorkerRequestAuth,
     pub(crate) submission_ref: Option<String>,
+    /// The transport admitted this request as an isolated prompt run, which
+    /// owns the transcript alone until it settles.
+    pub(crate) isolated: bool,
 }
 
 impl WorkerRequest {
@@ -290,6 +293,7 @@ pub(crate) fn enqueue_worker_request(
         host_coordination,
         auth,
         submission_ref: None,
+        isolated: false,
     }));
     reply
 }
@@ -302,6 +306,7 @@ pub(crate) fn enqueue_owned_worker_request(
     host_coordination: Option<HostCoordinationTicket>,
     auth: WorkerRequestAuth,
     submission_ref: Option<String>,
+    isolated: bool,
 ) -> oneshot::Receiver<WorkerReply> {
     let (response, reply) = oneshot::channel();
     permit.send(WorkerRequest::Rpc(WorkerRpcRequest {
@@ -310,6 +315,7 @@ pub(crate) fn enqueue_owned_worker_request(
         host_coordination,
         auth,
         submission_ref,
+        isolated,
     }));
     reply
 }
