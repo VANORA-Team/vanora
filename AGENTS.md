@@ -76,6 +76,13 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 
 ## Checks and tests
 
+Test runs are evidence for a completed change, not a progress check or a way to
+pace the edit loop. Their scope should follow the scope of the change: a focused
+edit calls for the tests that exercise it, while a change that crosses module or
+crate boundaries calls for a correspondingly broader run. When nothing in the
+code changed, there is nothing for tests to prove; documentation, CI, and
+configuration changes should be validated by their own means.
+
 ### Local verification
 
 Run format and Clippy checks after code changes.
