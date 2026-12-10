@@ -277,9 +277,14 @@ mod tests {
         let scanned = LanPairingLink::parse(&code.encode_link(address)).unwrap()?;
         let sealed = code.seal(&invite)?;
         assert_eq!(scanned.address, address);
-        assert_eq!(manual.locator(), scanned.code.locator());
-        assert_eq!(manual.open(&sealed)?.encode()?, invite.encode()?);
-        assert_eq!(scanned.code.open(&sealed)?.encode()?, invite.encode()?);
+        let manual_invite = manual.open(&sealed)?;
+        let scanned_invite = scanned.code.open(&sealed)?;
+        for decoded in [&manual_invite, &scanned_invite] {
+            assert_eq!(decoded.name, invite.name);
+            assert_eq!(decoded.url, invite.url);
+            assert_eq!(decoded.certificate, invite.certificate);
+            assert_eq!(decoded.code, invite.code);
+        }
         assert!(LanPairingCode([43; 12]).open(&sealed).is_err());
         let mut corrupt = URL_SAFE_NO_PAD.decode(&sealed)?;
         corrupt[aead::NONCE_LEN] ^= 1;

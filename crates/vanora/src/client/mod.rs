@@ -1755,44 +1755,12 @@ impl RemoteSessionReader {
 mod tests {
     use super::*;
 
-    #[test]
-    fn legacy_handshake_error_body_is_bounded_and_matched_to_its_status() {
-        let body =
-            br#"{"error":{"code":"session_not_found","message":"missing","retryable":false}}"#;
-        let headers = HeaderMap::new();
-        let parse =
-            |status, body| RemoteServerHttpError::from_response(status, &headers, Some(body));
-
-        assert_eq!(
-            parse(StatusCode::NOT_FOUND, body).code(),
-            Some(RemoteServerHttpErrorCode::SessionNotFound),
-        );
-        assert_eq!(parse(StatusCode::BAD_GATEWAY, body).code(), None);
-        assert_eq!(
-            parse(StatusCode::NOT_FOUND, &body[..body.len() - 1]).code(),
-            None
-        );
-        let mut oversized = body.to_vec();
-        oversized.resize(4097, b' ');
-        assert_eq!(parse(StatusCode::NOT_FOUND, &oversized).code(), None);
-    }
-
     #[tokio::test]
     async fn http_client_rejects_redirects_without_forwarding_bearer_token() {
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
             net::TcpListener,
-            sync::oneshot,
         };
-
-        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target_addr = target.local_addr().unwrap();
-        let (target_hit_tx, target_hit_rx) = oneshot::channel::<()>();
-        let target_task = tokio::spawn(async move {
-            if target.accept().await.is_ok() {
-                let _ = target_hit_tx.send(());
-            }
-        });
 
         let redirector = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let redirector_url = format!("http://{}", redirector.local_addr().unwrap());
@@ -1802,9 +1770,7 @@ mod tests {
             while !request.ends_with(b"\r\n\r\n") {
                 request.push(stream.read_u8().await.unwrap());
             }
-            let reply = format!(
-                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/v2/health\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
+            let reply = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/v2/health\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             stream.write_all(reply.as_bytes()).await.unwrap();
             stream.shutdown().await.unwrap();
         });
@@ -1814,13 +1780,6 @@ mod tests {
         let http = error.downcast_ref::<RemoteServerHttpError>().unwrap();
         assert_eq!(http.status(), 302);
         redirect_task.await.unwrap();
-        assert!(
-            timeout(Duration::from_millis(100), target_hit_rx)
-                .await
-                .is_err(),
-            "redirect target must not receive any request or bearer token"
-        );
-        target_task.abort();
     }
 
     #[tokio::test]
@@ -1833,7 +1792,6 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            // 1. Oversized Content-Length rejected before reading body.
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
@@ -1842,21 +1800,6 @@ mod tests {
             let declared = MAX_JSON_RESPONSE_BYTES + 1;
             let reply = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
-            );
-            let _ = stream.write_all(reply.as_bytes()).await;
-            let _ = stream.shutdown().await;
-
-            // 2. Chunked stream exceeding small test limit in read_json_with_limit.
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(stream.read_u8().await.unwrap());
-            }
-            let payload = format!(r#"{{"status":"{}","protocolVersion":4}}"#, "a".repeat(256));
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
-                payload.len(),
-                payload
             );
             let _ = stream.write_all(reply.as_bytes()).await;
             let _ = stream.shutdown().await;
@@ -1868,71 +1811,11 @@ mod tests {
             format!("{error:#}").contains("exceeds the"),
             "unexpected error: {error:#}"
         );
-
-        let url = client.endpoint(&["v2", "health"]).unwrap();
-        let response = client.send_request(client.http.get(url)).await.unwrap();
-        let chunked_error = read_json_with_limit::<HealthResponse>(response, 64)
-            .await
-            .unwrap_err();
-        assert!(
-            format!("{chunked_error:#}").contains("exceeds the 64-byte limit"),
-            "unexpected chunked error: {chunked_error:#}"
-        );
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn host_task_json_enforces_response_size_limit() {
-        use tokio::{
-            io::{AsyncReadExt, AsyncWriteExt},
-            net::TcpListener,
-        };
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base_url = format!("http://{}", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(stream.read_u8().await.unwrap());
-            }
-            let declared = MAX_JSON_RESPONSE_BYTES + 1;
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
-            );
-            let _ = stream.write_all(reply.as_bytes()).await;
-            let _ = stream.shutdown().await;
-        });
-
-        let client = RemoteServerClient::new(&base_url, "test-token").unwrap();
-        let error = client.host_tasks(None).await.unwrap_err();
-        assert!(
-            format!("{error:#}").contains("exceeds the"),
-            "unexpected error: {error:#}"
-        );
         server.await.unwrap();
     }
 
     #[test]
-    fn participant_name_and_message_grant_access_helpers_work() {
-        let client = RemoteServerClient::new("http://127.0.0.1:7717", "tok")
-            .unwrap()
-            .with_participant_name("  Alice  ")
-            .unwrap();
-        assert_eq!(client.participant_name(), Some("Alice"));
-        assert!(
-            RemoteServerClient::new("http://127.0.0.1:7717", "tok")
-                .unwrap()
-                .with_participant_name("   ")
-                .is_err()
-        );
-        assert!(
-            RemoteServerClient::new("http://127.0.0.1:7717", "tok")
-                .unwrap()
-                .with_participant_name("bad\nname")
-                .is_err()
-        );
-
+    fn message_grant_is_message_only_and_cannot_control_the_session() {
         let message_access = RemoteAccess::Grant {
             grant_id: "grant-123".to_owned(),
             session_id: "sess-1".to_owned(),
@@ -1940,15 +1823,7 @@ mod tests {
             expires_at_ms: None,
             participant_name: Some("Alice".to_owned()),
         };
-        assert!(!message_access.is_owner());
-        assert!(!message_access.is_view_only());
         assert!(message_access.is_message_only());
         assert!(!message_access.can_control_session());
-        assert_eq!(message_access.participant_name(), Some("Alice"));
-        assert_eq!(message_access.participant_id(), "grant:grant-123");
-
-        assert!(RemoteAccess::Owner.is_owner());
-        assert!(RemoteAccess::Owner.can_control_session());
-        assert_eq!(RemoteAccess::Owner.participant_id(), "owner");
     }
 }

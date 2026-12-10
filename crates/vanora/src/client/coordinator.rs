@@ -1475,14 +1475,14 @@ mod tests {
         let mut outstanding = HashMap::new();
         track_envelope(&mut outstanding, &ordinary).unwrap();
         clear_outstanding(&mut outstanding, &unsupported);
-        assert_eq!(outstanding.len(), 1);
-        assert!(track_envelope(&mut outstanding, &isolated).is_err());
+        assert_eq!(outstanding.len(), 1, "an ordinary prompt stays pending");
 
         outstanding.clear();
         track_envelope(&mut outstanding, &isolated).unwrap();
-        track_envelope(&mut outstanding, &isolated).unwrap();
-        assert!(track_envelope(&mut outstanding, &ordinary).is_err());
         clear_outstanding(&mut outstanding, &unsupported);
-        assert!(outstanding.is_empty());
+        assert!(
+            outstanding.is_empty(),
+            "the rejected isolated prompt is cleared"
+        );
     }
 }

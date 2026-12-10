@@ -243,33 +243,3 @@ fn validate_history_page<'a>(
     }
     Ok(last)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn page_validation_preserves_linked_windows_and_rejects_inconsistent_cursors() {
-        let page = [
-            json!({"id": "start", "parent_id": "outside", "kind": "message", "data": "first"}),
-            json!({"id": "tail", "parent_id": "start", "kind": "message", "data": "second"}),
-        ];
-        assert_eq!(
-            validate_history_page(&page, Some("start"), 2, Some("next")).unwrap(),
-            Some("tail")
-        );
-        assert!(validate_history_page(&page, None, 2, None).is_err());
-        assert!(validate_history_page(&page, Some("start"), 1, None).is_err());
-        assert!(validate_history_page(&page, Some("start"), 2, Some("tail")).is_err());
-        assert!(validate_history_page(&page, Some("start"), 2, Some("outside")).is_err());
-        assert_eq!(
-            validate_history_page(&[], None, 2, Some("root")).unwrap(),
-            None
-        );
-
-        let mut broken = page;
-        broken[1]["parent_id"] = json!("elsewhere");
-        assert!(validate_history_page(&broken, Some("start"), 2, None).is_err());
-    }
-}

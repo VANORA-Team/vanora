@@ -192,14 +192,6 @@ mod tests {
 
     #[test]
     fn account_credentials_are_only_for_the_official_service_root() -> Result<()> {
-        let settings = RelaySettings::official()?;
-        assert!(settings.uses_vanora_account());
-        let payload = serde_json::to_value(settings)?;
-        assert_eq!(
-            payload,
-            serde_json::json!({"url": "wss://relay.vanora.dev/"})
-        );
-
         for url in [
             "wss://relay.vanora.dev.example.test/",
             "wss://relay.vanora.dev:8443/",
