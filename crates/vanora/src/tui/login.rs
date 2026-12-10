@@ -29,8 +29,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
     App, PickerMouseHits, PickerMouseTarget, PromptAutocompleteItem, RemoteModelCatalog,
-    clear_submitted_command, input::LineEditor, input::autocomplete_fuzzy_score, keymap,
-    normalize_bracketed_paste, prompt_model_autocomplete_item, remote_model_catalog,
+    ScopedModelOption, clear_submitted_command, input::LineEditor, input::autocomplete_fuzzy_score,
+    keymap, normalize_bracketed_paste, prompt_model_autocomplete_item, remote_model_catalog,
     sanitize_single_line, sanitize_terminal_text, widgets::text,
 };
 
@@ -686,6 +686,20 @@ async fn run_login_worker(
             let _ = events.send(LoginEvent::Notice(LoginNotice::progress(
                 "Refreshing the authenticated model catalog...",
             )));
+            // The Vanora provider remembers its catalog during sign-in; refreshing it here would
+            // re-enter the catalog refresh path that calls login_provider_models.
+            if provider_id != "vanora" {
+                let _ = crate::runtime::refresh_provider_model_catalog_with_diagnostics(
+                    &provider_id,
+                    None,
+                    None,
+                    std::time::Duration::from_millis(
+                        crate::runtime::MODEL_CATALOG_REFRESH_TIMEOUT_MS,
+                    ),
+                    |warning| log::warn!("vanora: {warning}"),
+                )
+                .await;
+            }
             let (models, refresh_error) = match login_provider_models(&provider_id).await {
                 Ok(models) => (models, None),
                 Err(error) => (Vec::new(), Some(format!("{error:#}"))),
@@ -833,11 +847,15 @@ fn finish_remote_login(app: &mut App, outcome: LoginOutcome, models: Result<Vec<
     };
     app.status = match models {
         Ok(models) => {
-            if app.needs_login {
-                app.pending_login_model = models
+            let selected = login_model_after_auth(
+                app.current_model_value.as_deref(),
+                &outcome.provider_id,
+                models
                     .iter()
-                    .find(|model| model.provider == outcome.provider_id)
-                    .map(|model| format!("{}/{}", model.provider, model.id));
+                    .map(|model| (model.provider.as_str(), model.id.as_str())),
+            );
+            if let Some(model) = selected {
+                app.pending_login_model = Some(model);
             }
             let count = models
                 .iter()
@@ -847,6 +865,15 @@ fn finish_remote_login(app: &mut App, outcome: LoginOutcome, models: Result<Vec<
             format!("Logged in to {name} with {auth} on the Core host · {count} model(s) available")
         }
         Err(error) => {
+            // The catalog listing failed, but a current model from the
+            // authenticated provider still has to adopt the new credential.
+            if let Some(model) = login_model_after_auth(
+                app.current_model_value.as_deref(),
+                &outcome.provider_id,
+                std::iter::empty(),
+            ) {
+                app.pending_login_model = Some(model);
+            }
             app.append_transcript_notice(
                 "warning",
                 format!("Model catalog refresh after login failed: {error:#}"),
@@ -854,6 +881,55 @@ fn finish_remote_login(app: &mut App, outcome: LoginOutcome, models: Result<Vec<
             format!("Logged in to {name} with {auth} on the Core host")
         }
     };
+}
+
+/// The model an attached session should switch to after authenticating
+/// `provider_id`.
+///
+/// Keep the model the session already uses when it belongs to that provider so
+/// a re-login refreshes its credential without changing the user's selection.
+/// Otherwise take the first model the refreshed catalog lists for the provider.
+fn login_model_after_auth<'a>(
+    current: Option<&str>,
+    provider_id: &str,
+    models: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Option<String> {
+    if let Some(current) = current
+        && current
+            .split_once('/')
+            .is_some_and(|(provider, _)| provider == provider_id)
+    {
+        return Some(current.to_owned());
+    }
+    models
+        .into_iter()
+        .find(|(provider, model)| *provider == provider_id && !model.is_empty())
+        .map(|(provider, model)| format!("{provider}/{model}"))
+}
+
+/// Add the just-refreshed provider models to the pickers that list them.
+fn merge_login_models(app: &mut App, provider_id: &str, models: &[ModelRecord]) {
+    for model in models.iter().filter(|model| model.provider == provider_id) {
+        let item = prompt_model_autocomplete_item(&model.provider, &model.id, Some(&model.name));
+        if !app
+            .model_autocomplete_items
+            .iter()
+            .any(|candidate| candidate.value == item.value)
+        {
+            app.model_autocomplete_items.push(item);
+        }
+        if !app
+            .scoped_model_options
+            .iter()
+            .any(|option| option.provider == model.provider && option.model_id == model.id)
+        {
+            app.scoped_model_options.push(ScopedModelOption {
+                provider: model.provider.clone(),
+                model_id: model.id.clone(),
+                name: model.name.clone(),
+            });
+        }
+    }
 }
 
 fn show_login_error(app: &mut App, message: String) {
@@ -870,26 +946,18 @@ fn finish(app: &mut App, provider: &str, completion: LoginCompletion) {
         show_login_error(app, "Login finished without a credential".to_owned());
         return;
     };
-    if app.needs_login {
-        app.pending_login_model = completion
+    let selected = login_model_after_auth(
+        app.current_model_value.as_deref(),
+        &outcome.provider_id,
+        completion
             .models
-            .first()
-            .map(|model| format!("{}/{}", model.provider, model.id));
-    }
-    let mut items = completion
-        .models
-        .iter()
-        .map(|model| prompt_model_autocomplete_item(&model.provider, &model.id, Some(&model.name)))
-        .collect::<Vec<_>>();
-    for item in items.drain(..) {
-        if !app
-            .model_autocomplete_items
             .iter()
-            .any(|candidate| candidate.value == item.value)
-        {
-            app.model_autocomplete_items.push(item);
-        }
+            .map(|model| (model.provider.as_str(), model.id.as_str())),
+    );
+    if let Some(model) = selected {
+        app.pending_login_model = Some(model);
     }
+    merge_login_models(app, &outcome.provider_id, &completion.models);
     let auth = match outcome.auth_type {
         LoginAuthType::OAuth => "account",
         LoginAuthType::ApiKey => "API key",
@@ -3986,5 +4054,44 @@ mod tests {
             }
         ));
         assert_eq!(copied_url.as_deref(), Some(url));
+    }
+
+    #[test]
+    fn login_model_after_auth_keeps_the_current_provider_model() {
+        assert_eq!(
+            login_model_after_auth(Some("openai/gpt-5"), "openai", []),
+            Some("openai/gpt-5".to_owned())
+        );
+        assert_eq!(
+            login_model_after_auth(Some("anthropic/claude"), "openai", [("openai", "gpt-5")],),
+            Some("openai/gpt-5".to_owned())
+        );
+        assert_eq!(
+            login_model_after_auth(None, "openai", [("anthropic", "claude")]),
+            None
+        );
+    }
+
+    #[test]
+    fn successful_login_reapplies_the_current_model_without_needs_login() {
+        let mut app = App::new("OpenAI", None, "gpt", String::new(), None);
+        app.current_model_value = Some("openai/gpt-5".to_owned());
+        app.needs_login = false;
+        finish(
+            &mut app,
+            "openai",
+            LoginCompletion {
+                outcome: Some(LoginOutcome {
+                    provider_id: "openai".to_owned(),
+                    provider_name: "OpenAI".to_owned(),
+                    auth_type: LoginAuthType::ApiKey,
+                }),
+                models: Vec::new(),
+                error: None,
+                refresh_error: None,
+            },
+        );
+        assert_eq!(app.pending_login_model.as_deref(), Some("openai/gpt-5"));
+        assert!(app.status.contains("Logged in to OpenAI"), "{}", app.status);
     }
 }
