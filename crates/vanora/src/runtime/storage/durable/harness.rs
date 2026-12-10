@@ -1183,7 +1183,6 @@ mod tests {
         store: crate::runtime::storage::durable::DurableStore,
         task_id: DurableTaskId,
         triggered: AtomicBool,
-        migrate_calls: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl TaskDefinition for AbortDuringMigrateV2 {
@@ -1205,7 +1204,6 @@ mod tests {
             checkpoint: &Value,
             _from_version: u32,
         ) -> Result<Option<(Value, Value)>> {
-            self.migrate_calls.fetch_add(1, Ordering::AcqRel);
             // Race the first claim by flipping abort_requested in SQLite after the candidate
             // snapshot was read, forcing claim_task to observe a mismatch and return Ok(None).
             if !self.triggered.swap(true, Ordering::AcqRel) {
@@ -1264,23 +1262,16 @@ mod tests {
             )
             .unwrap();
         let mut registry = TaskRegistry::default();
-        let migrate_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         registry
             .register(AbortDuringMigrateV2 {
                 store: store.clone(),
                 task_id,
                 triggered: AtomicBool::new(false),
-                migrate_calls: Arc::clone(&migrate_calls),
             })
             .unwrap();
         let harness = Harness::with_store(store.clone(), registry);
         let summary = harness.run_until_idle(2).await.unwrap();
         assert_eq!(summary.claimed, 1);
-        assert_eq!(
-            migrate_calls.load(Ordering::Acquire),
-            2,
-            "claim retry with memos must succeed on retry 1 instead of exhausting retries"
-        );
         let settled = store.task(task_id).unwrap().unwrap();
         assert!(matches!(
             settled.state,

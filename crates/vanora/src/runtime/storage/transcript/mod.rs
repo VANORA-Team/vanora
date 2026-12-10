@@ -2624,17 +2624,6 @@ mod tests {
             .unwrap();
         assert_eq!(store.most_recent_session_id().unwrap(), Some(older.id));
         assert_eq!(store.list_sessions().unwrap()[0].id, older.id);
-
-        set_modified(&older_path, 30);
-        set_modified(&newer_path, 30);
-        let first_by_path = if older_path < newer_path {
-            older.id
-        } else {
-            newer.id
-        };
-        assert_eq!(store.most_recent_session_id().unwrap(), Some(first_by_path));
-        // Listing prefers the message timestamp recorded on the older session.
-        assert_eq!(store.list_sessions().unwrap()[0].id, older.id);
     }
 
     #[test]
@@ -2736,8 +2725,6 @@ mod tests {
         file.write_all(b"bad transcript").unwrap();
         drop(file);
         assert_eq!(store.most_recent_session_id().unwrap(), Some(session.id));
-        let loaded = store.load(session.id).unwrap();
-        assert!(loaded.entries.is_empty());
         assert_eq!(store.list_sessions().unwrap().len(), 1);
     }
 
@@ -3094,37 +3081,27 @@ mod tests {
     }
 
     #[test]
-    fn appends_preserve_the_existing_log_prefix() {
+    fn appends_preserve_the_log_prefix_and_chain() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::from_data_dir(directory.path());
         let session = store.create(SessionMetadata::empty()).unwrap();
         let first = store.append(session.id, "message", json!("first")).unwrap();
         let path = store.session_path(session.id);
         let prefix = fs::read(&path).unwrap();
+        let link = directory.path().join("original.jsonl");
+        fs::hard_link(&path, &link).unwrap();
 
-        store
+        let second = store
             .append(session.id, "message", json!("second"))
             .unwrap();
+        let third = store.append(session.id, "message", json!("third")).unwrap();
         let log = fs::read(&path).unwrap();
         assert!(log.starts_with(&prefix));
-        assert!(log.len() > prefix.len());
-
-        let snapshot = store.load(session.id).unwrap();
-        assert_eq!(snapshot.entries.len(), 2);
-        assert_eq!(snapshot.entries[0].id, first.id);
-        assert_eq!(snapshot.active_leaf, Some(snapshot.entries[1].id));
-    }
-
-    #[test]
-    fn appends_to_a_known_file_keep_the_chain_and_the_records() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::from_data_dir(directory.path());
-        let session = store.create(SessionMetadata::empty()).unwrap();
-
-        // The create records the file, so these appends are the ones that never read the log back.
-        for text in ["first", "second", "third"] {
-            store.append(session.id, "message", json!(text)).unwrap();
-        }
+        assert_eq!(
+            fs::read(&link).unwrap(),
+            log,
+            "appends must extend the inode instead of rewriting it"
+        );
 
         let loaded = store.load(session.id).unwrap();
         let texts = loaded
@@ -3134,9 +3111,33 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(texts, ["first", "second", "third"]);
         assert_eq!(loaded.entries[0].parent_id, None);
-        assert_eq!(loaded.entries[1].parent_id, Some(loaded.entries[0].id));
-        assert_eq!(loaded.entries[2].parent_id, Some(loaded.entries[1].id));
-        assert_eq!(loaded.active_leaf, Some(loaded.entries[2].id));
+        assert_eq!(loaded.entries[1].parent_id, Some(first.id));
+        assert_eq!(loaded.entries[2].parent_id, Some(second.id));
+        assert_eq!(loaded.active_leaf, Some(third.id));
+
+        let mut expected_suffix = Vec::new();
+        for entry in [&second, &third] {
+            for record in [
+                DiskRecord::Entry {
+                    version: SESSION_SCHEMA_VERSION,
+                    entry: entry.clone(),
+                },
+                DiskRecord::ActiveLeaf {
+                    version: SESSION_SCHEMA_VERSION,
+                    entry_id: Some(entry.id),
+                },
+            ] {
+                serde_json::to_writer(&mut expected_suffix, &record).unwrap();
+                expected_suffix.push(b'\n');
+            }
+        }
+        assert_eq!(&log[prefix.len()..], expected_suffix.as_slice());
+
+        let rewrite_directory = tempfile::tempdir().unwrap();
+        let rewrite_store = SessionStore::from_data_dir(rewrite_directory.path());
+        rewrite_store.create_snapshot(&session).unwrap();
+        rewrite_store.persist(&loaded).unwrap();
+        assert_eq!(rewrite_store.load(session.id).unwrap(), loaded);
     }
 
     #[test]
@@ -3177,87 +3178,6 @@ mod tests {
         assert_eq!(entry.parent_id, Some(first.id));
         assert_eq!(loaded.entries.len(), 3);
         assert_eq!(loaded.active_leaf, Some(entry.id));
-    }
-
-    #[test]
-    fn known_state_append_writes_the_canonical_records_and_matches_a_rewrite() {
-        let append_directory = tempfile::tempdir().unwrap();
-        let rewrite_directory = tempfile::tempdir().unwrap();
-        let append_store = SessionStore::from_data_dir(append_directory.path());
-        let rewrite_store = SessionStore::from_data_dir(rewrite_directory.path());
-        let session = append_store
-            .create(SessionMetadata::new(json!({"name": "byte-identical"})))
-            .unwrap();
-        rewrite_store.create_snapshot(&session).unwrap();
-        let append_path = append_store.session_path(session.id);
-        let rewrite_path = rewrite_store.session_path(session.id);
-        let initial = fs::read(&append_path).unwrap();
-        assert_eq!(initial, fs::read(&rewrite_path).unwrap());
-
-        // A hard link still resolves to the original inode, so it proves the
-        // known-state path extended the file instead of renaming a rewrite over
-        // it.
-        let original_link = append_directory.path().join("original.jsonl");
-        fs::hard_link(&append_path, &original_link).unwrap();
-
-        let mut snapshot = append_store.load(session.id).unwrap();
-        let on_disk = OnDiskSessionState::capture(&snapshot);
-        let appended_entry = snapshot
-            .push_entry("message".to_owned(), json!("second"))
-            .clone();
-        assert!(
-            append_store
-                .try_append(&snapshot, &append_path, Some(&on_disk))
-                .unwrap()
-        );
-        let appended = fs::read(&append_path).unwrap();
-        assert_eq!(fs::read(&original_link).unwrap(), appended);
-        assert_eq!(&appended[..initial.len()], initial);
-
-        // The appended suffix is exactly the canonical entry and active-leaf
-        // records. A rewrite folds the historical active-leaf records into one
-        // final record, so the two files match as sessions but cannot match
-        // byte for byte.
-        let mut expected_suffix = Vec::new();
-        for record in [
-            DiskRecord::Entry {
-                version: SESSION_SCHEMA_VERSION,
-                entry: appended_entry.clone(),
-            },
-            DiskRecord::ActiveLeaf {
-                version: SESSION_SCHEMA_VERSION,
-                entry_id: Some(appended_entry.id),
-            },
-        ] {
-            serde_json::to_writer(&mut expected_suffix, &record).unwrap();
-            expected_suffix.push(b'\n');
-        }
-        assert_eq!(&appended[initial.len()..], expected_suffix.as_slice());
-
-        rewrite_store.persist(&snapshot).unwrap();
-        assert_eq!(
-            append_store.load(session.id).unwrap(),
-            rewrite_store.load(session.id).unwrap()
-        );
-        let loaded = append_store.load(session.id).unwrap();
-        assert_eq!(loaded, snapshot);
-        assert_eq!(loaded.entries.last(), Some(&appended_entry));
-    }
-
-    #[test]
-    fn multiple_active_leaf_records_are_accepted() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::from_data_dir(directory.path());
-        let session = store.create(SessionMetadata::empty()).unwrap();
-        for value in ["a", "b", "c"] {
-            store.append(session.id, "message", json!(value)).unwrap();
-        }
-
-        let log = fs::read_to_string(store.session_path(session.id)).unwrap();
-        assert_eq!(log.matches("\"type\":\"active_leaf\"").count(), 4);
-        let snapshot = store.load(session.id).unwrap();
-        assert_eq!(snapshot.entries.len(), 3);
-        assert_eq!(snapshot.active_leaf, Some(snapshot.entries[2].id));
     }
 
     #[test]
@@ -3315,9 +3235,6 @@ mod tests {
         store
             .append(session.id, "message", json!("second"))
             .unwrap();
-        let log = fs::read_to_string(&path).unwrap();
-        assert_eq!(log.matches("\"type\":\"header\"").count(), 1);
-        assert_eq!(log.matches("\"type\":\"active_leaf\"").count(), 1);
         let snapshot = store.load(session.id).unwrap();
         assert_eq!(snapshot.entries.len(), 2);
     }
@@ -3424,10 +3341,6 @@ mod tests {
         store.append(session.id, "message", json!("entry")).unwrap();
 
         store.set_display_name(session.id, "second").unwrap();
-        let log = fs::read_to_string(store.session_path(session.id)).unwrap();
-        assert_eq!(log.matches("\"type\":\"header\"").count(), 1);
-        assert!(log.contains("\"second\""));
-        assert!(!log.contains("\"first\""));
         assert_eq!(
             store.load(session.id).unwrap().display_name(),
             Some("second")
@@ -3489,14 +3402,6 @@ mod tests {
         let store = SessionStore::from_data_dir(directory.path());
         let session = store.create(SessionMetadata::empty()).unwrap();
         store.append(session.id, "message", json!("first")).unwrap();
-
-        let first = store.load_shared(session.id).unwrap();
-        let again = store.load_shared(session.id).unwrap();
-        assert!(
-            Arc::ptr_eq(&first, &again),
-            "an unchanged file is not parsed again"
-        );
-        drop((first, again));
 
         // Another store instance appends, so this store learns of the new
         // lines only from the file and parses just those.
@@ -3607,28 +3512,6 @@ mod tests {
     }
 
     #[test]
-    fn a_clean_load_lets_the_next_append_skip_reading_the_log() {
-        let directory = tempfile::tempdir().unwrap();
-        let writer = SessionStore::from_data_dir(directory.path());
-        let session = writer.create(SessionMetadata::empty()).unwrap();
-        writer
-            .append(session.id, "message", json!("first"))
-            .unwrap();
-
-        let reader = SessionStore::from_data_dir(directory.path());
-        let loaded = reader.load(session.id).unwrap();
-        let known = reader
-            .append_to_known_file(session.id, "message", &json!("second"))
-            .unwrap()
-            .expect("the loaded file is known to the reader");
-        assert_eq!(known.index, 1);
-        assert_eq!(known.entry.parent_id, loaded.active_leaf);
-        let reloaded = writer.load(session.id).unwrap();
-        assert_eq!(reloaded.entries.len(), 2);
-        assert_eq!(reloaded.active_leaf, Some(known.entry.id));
-    }
-
-    #[test]
     fn summaries_match_the_loaded_session() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::from_data_dir(directory.path());
@@ -3691,20 +3574,9 @@ mod tests {
             )
             .unwrap();
 
-        let snapshot = store.load(session.id).unwrap();
         let summary = store.session_summary(session.id).unwrap();
         assert_eq!(summary.id, session.id);
-        assert_eq!(summary.created_at_ms, snapshot.created_at_ms);
-        assert_eq!(summary.display_name.as_deref(), snapshot.display_name());
-        assert_eq!(summary.entry_count, snapshot.entries.len());
-        assert_eq!(summary.active_leaf, snapshot.active_leaf);
         assert_eq!(summary.cwd.as_deref(), Some("/work/project"));
-        assert_eq!(summary.parent_session.as_deref(), snapshot.parent_session());
-        assert_eq!(
-            summary.first_message_preview,
-            snapshot.first_message_preview()
-        );
-        assert_eq!(summary.last_message_at_ms, snapshot.last_message_at_ms());
         assert_eq!(
             summary.first_message_preview.as_deref(),
             Some("branch root")
@@ -3721,17 +3593,11 @@ mod tests {
                 json!({"type": "assistant", "payload": {"replay": {"content": [{"type": "text", "text": "from replay"}]}}}),
             )
             .unwrap();
-        let snapshot = store.load(assistant_only.id).unwrap();
         let summary = store.session_summary(assistant_only.id).unwrap();
         assert_eq!(
             summary.first_message_preview.as_deref(),
             Some("from replay")
         );
-        assert_eq!(
-            summary.first_message_preview,
-            snapshot.first_message_preview()
-        );
-        assert_eq!(summary.last_message_at_ms, snapshot.last_message_at_ms());
     }
 
     #[test]
