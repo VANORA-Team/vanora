@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       windows_hosted:
-        description: Build and test on GitHub-hosted Windows
+        description: Run the Windows build on GitHub-hosted Windows
         type: boolean
         default: false
 
@@ -215,8 +215,8 @@ jobs:
   linux-checks:
     if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     needs: source-checks
-    name: Linux check (x64, Debian 13)
-    runs-on: [self-hosted, linux, x64, docker-debian13]
+    name: Linux check (x64)
+    runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -404,7 +404,7 @@ jobs:
     if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     needs: source-checks
     name: Windows check (x64)
-    runs-on: ${{ fromJSON(inputs.windows_hosted && '["windows-2025"]' || '["self-hosted", "windows", "x64", "windows-2025"]') }}
+    runs-on: windows-latest
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
