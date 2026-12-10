@@ -3,10 +3,6 @@
 use super::*;
 #[cfg(test)]
 pub(crate) use vanora_tui_sdk::terminal_io::{MAX_DRAINED_KEY_EVENTS, drain_terminal_events};
-// The SDK writes the mouse tracking sequences only on Unix, and builds them only there: its own
-// `cfg(test)` does not reach a dependent crate's tests.
-#[cfg(all(test, unix))]
-pub(crate) use vanora_tui_sdk::terminal_io::{MOUSE_TRACKING_OFF, mouse_tracking_sequence};
 pub(crate) use vanora_tui_sdk::{
     TerminalEvents, TerminalOptions, TerminalRuntime, TerminalSession, TerminationSignal,
 };

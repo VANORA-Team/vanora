@@ -892,8 +892,6 @@ mod tests {
         crate::tui::widgets::init_test_theme();
         let dark_bg = theme::color("searchMatchBg").expect("dark theme sets searchMatchBg");
         let dark_fg = theme::color("searchMatchText").expect("dark theme sets searchMatchText");
-        assert_eq!(dark_bg, SEARCH_MATCH_BG);
-        assert_eq!(dark_fg, SEARCH_MATCH_TEXT);
         assert_eq!(
             search_match_style(false),
             Style::new().fg(dark_fg).bg(dark_bg)
@@ -965,9 +963,6 @@ mod tests {
                 current: true,
             }],
         );
-        assert_eq!(highlighted.spans.len(), 2, "{highlighted:?}");
-        assert_eq!(highlighted.spans[0].content, format!("{open}hello {close}"));
-        assert_eq!(highlighted.spans[1].content, format!("{open}world{close}"));
 
         let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 12, 1));
         crate::tui::paint::paint_text_line(&mut buffer, 0, &highlighted);

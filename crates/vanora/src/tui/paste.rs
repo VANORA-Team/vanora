@@ -476,11 +476,13 @@ mod tests {
             target: EntryId::new(),
             selected: 0,
         });
-        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+        assert!(!route_bracketed_paste(&mut app, "leaked"));
+        assert!(app.prompt.is_empty());
 
         let mut app = test_app();
         app.compact_confirm = Some(0);
-        assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
+        assert!(!route_bracketed_paste(&mut app, "leaked"));
+        assert!(app.prompt.is_empty());
     }
 
     #[test]
@@ -499,10 +501,12 @@ mod tests {
             target,
             ClipboardPayload::Text("中\r\n文".to_owned()),
         ));
-        assert_eq!(
-            focused_clipboard_text(&app),
-            Some(("summary instructions", "a中 文b".into()))
-        );
+        let editor = app
+            .branch_summary_editor
+            .as_ref()
+            .expect("the summary editor stays open");
+        assert_eq!(editor.text, "a中 文b");
+        assert_eq!(editor.cursor, 4);
         assert!(app.search.as_ref().unwrap().query.is_empty());
         assert_eq!(app.prompt, "background draft");
     }
