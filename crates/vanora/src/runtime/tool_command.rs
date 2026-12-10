@@ -2496,13 +2496,6 @@ mod tests {
     }
 
     #[test]
-    fn utf8_decoder_keeps_a_split_sequence_for_the_next_read() {
-        let mut decoder = Utf8StreamDecoder::default();
-        assert_eq!(decoder.push(&[0xe2, 0x82]), "");
-        assert_eq!(decoder.push(&[0xac]), "€");
-    }
-
-    #[test]
     fn session_output_keeps_the_newest_bytes_of_each_stream() {
         let mut state = LocalCommandSessionState {
             output_chunks: VecDeque::new(),

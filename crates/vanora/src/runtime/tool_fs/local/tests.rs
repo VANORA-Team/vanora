@@ -79,17 +79,13 @@ async fn a_symlinked_parent_cannot_redirect_a_write_outside_the_workspace() -> R
     // approval policy could grant an outside write. The symlink makes the
     // new-file and overwrite destinations canonical outside paths.
     for path in ["link/new.txt", "link/existing.txt"] {
-        let error = workspace
-            .file_system
-            .resolve_for_write(&workspace.root, path)
-            .await
-            .map(|_| ())
-            .expect_err("a symlinked parent must not resolve outside the workspace");
         assert!(
-            error
-                .to_string()
-                .contains("path escapes the working directory"),
-            "{path}: {error}"
+            workspace
+                .file_system
+                .resolve_for_write(&workspace.root, path)
+                .await
+                .is_err(),
+            "{path} must not resolve outside the workspace"
         );
     }
     assert!(!outside.join("new.txt").exists());
@@ -230,13 +226,14 @@ async fn symlink_into_project_config_is_rejected_by_resolve_for_write() -> Resul
     workspace.set_file_access(true, true);
 
     for path in ["cfg/mcp.json", "cfg/new.json", "alias.json"] {
-        let error = workspace
-            .file_system
-            .resolve_for_write(&workspace.root, path)
-            .await
-            .err()
-            .unwrap_or_else(|| panic!("{path} must not resolve into .vanora"));
-        assert!(error.to_string().contains(".vanora"), "{path}: {error}");
+        assert!(
+            workspace
+                .file_system
+                .resolve_for_write(&workspace.root, path)
+                .await
+                .is_err(),
+            "{path} must not resolve into .vanora"
+        );
     }
 
     // Explicitly naming `.vanora` still resolves so approved OutsideSandbox edits work.

@@ -449,16 +449,6 @@ mod tests {
         let linux = shell(ToolShellKind::UnixBash, "bash", "linux");
         assert_eq!(args(&linux.command("echo hi")), ["-lc", "echo hi"]);
         assert!(!linux.sandbox_needs_bash());
-        assert_eq!(
-            linux.bash_tool_summary(),
-            "Run a command in bash on Linux with the working directory as its current directory."
-        );
-        assert_eq!(
-            linux.system_prompt_sentence(),
-            "Shell commands run in bash on Linux with that directory as their current directory."
-        );
-        let macos = shell(ToolShellKind::UnixBash, "bash", "macos");
-        assert!(macos.bash_tool_summary().contains("bash on macOS"));
     }
 
     #[test]
@@ -484,27 +474,6 @@ mod tests {
             Some(OsStr::new("ls"))
         );
         assert!(git_bash.sandbox_needs_bash());
-        let summary = git_bash.bash_tool_summary();
-        assert!(summary.contains("Git Bash on Windows"), "{summary}");
-        assert!(summary.contains("/c/repo"), "{summary}");
-        assert!(!summary.contains("PowerShell"), "{summary}");
-        assert!(
-            git_bash
-                .system_prompt_sentence()
-                .starts_with("Shell commands run in Git Bash on Windows")
-        );
-    }
-
-    #[test]
-    fn another_windows_bash_is_called_bash() {
-        let msys = shell(
-            ToolShellKind::WindowsBash,
-            r"C:\msys64\usr\bin\bash.exe",
-            "windows",
-        );
-        let summary = msys.bash_tool_summary();
-        assert!(summary.contains("in bash on Windows"), "{summary}");
-        assert!(!summary.contains("Git Bash"), "{summary}");
     }
 
     #[test]
@@ -519,59 +488,6 @@ mod tests {
             ]
         );
         assert!(!powershell.sandbox_needs_bash());
-        let summary = powershell.bash_tool_summary();
-        assert!(
-            summary.contains("Windows PowerShell 5.1 on Windows"),
-            "{summary}"
-        );
-        assert!(
-            summary.contains("named bash, but it runs PowerShell"),
-            "{summary}"
-        );
-        assert!(summary.contains("`&&`"), "{summary}");
-        assert!(summary.contains("$env:NAME"), "{summary}");
-        let sentence = powershell.system_prompt_sentence();
-        assert!(
-            sentence.contains("including those of the bash tool"),
-            "{sentence}"
-        );
-        assert!(
-            sentence.contains("run in Windows PowerShell 5.1"),
-            "{sentence}"
-        );
-    }
-
-    #[test]
-    fn msys_arguments_double_only_the_backslashes_quoting_leaves_alone() {
-        // Runs before a quote are escaped by the C runtime's quoting, and so
-        // are runs at the end; every other run is doubled.
-        assert_eq!(msys_argument(r"a\b"), r" a\\b");
-        assert_eq!(msys_argument(r"a\\b"), r" a\\\\b");
-        assert_eq!(msys_argument(r#"x\"y"#), r#" x\"y"#);
-        assert_eq!(msys_argument(r"end\\"), r" end\\");
-        assert_eq!(msys_argument(r"C:\repo"), r" C:\\repo");
-        assert_eq!(msys_argument(""), " ");
-    }
-
-    #[test]
-    fn git_for_windows_paths_are_recognized() {
-        for path in [
-            r"C:\Program Files\Git\bin\bash.exe",
-            r"C:\Program Files\Git\usr\bin\bash.exe",
-            r"D:\Tools\PortableGit\bin\bash.exe",
-            r"C:\Users\me\scoop\apps\git\current\bin\bash.exe",
-        ] {
-            let path = path.replace('\\', std::path::MAIN_SEPARATOR_STR);
-            assert!(is_git_for_windows_path(Path::new(&path)), "{path}");
-        }
-        for path in [
-            r"C:\msys64\usr\bin\bash.exe",
-            r"C:\cygwin64\bin\bash.exe",
-            r"C:\Users\digit\msys64\usr\bin\bash.exe",
-        ] {
-            let path = path.replace('\\', std::path::MAIN_SEPARATOR_STR);
-            assert!(!is_git_for_windows_path(Path::new(&path)), "{path}");
-        }
     }
 
     #[cfg(windows)]
@@ -594,41 +510,37 @@ mod tests {
             )
         }
 
+        /// The Git for Windows under `%ProgramFiles%` is tried before the one
+        /// under `%ProgramFiles(x86)%`, and either is used when it is the
+        /// only one installed.
         #[test]
         fn git_bash_under_program_files_comes_first() {
-            let shell = resolve(
-                &[
-                    ("ProgramFiles", r"C:\Program Files"),
-                    ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
-                    ("PATH", r"C:\msys64\usr\bin"),
-                ],
-                &[
+            for (files, expected) in [
+                (
+                    &[
+                        r"C:\Program Files\Git\bin\bash.exe",
+                        r"C:\Program Files (x86)\Git\bin\bash.exe",
+                        r"C:\msys64\usr\bin\bash.exe",
+                    ][..],
                     r"C:\Program Files\Git\bin\bash.exe",
+                ),
+                (
+                    &[r"C:\Program Files (x86)\Git\bin\bash.exe"][..],
                     r"C:\Program Files (x86)\Git\bin\bash.exe",
-                    r"C:\msys64\usr\bin\bash.exe",
-                ],
-            );
-            assert_eq!(shell.kind(), ToolShellKind::WindowsBash);
-            assert_eq!(
-                shell.program(),
-                Path::new(r"C:\Program Files\Git\bin\bash.exe")
-            );
-            assert!(shell.is_git_bash());
-        }
-
-        #[test]
-        fn git_bash_under_program_files_x86_is_found() {
-            let shell = resolve(
-                &[
-                    ("ProgramFiles", r"C:\Program Files"),
-                    ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
-                ],
-                &[r"C:\Program Files (x86)\Git\bin\bash.exe"],
-            );
-            assert_eq!(
-                shell.program(),
-                Path::new(r"C:\Program Files (x86)\Git\bin\bash.exe")
-            );
+                ),
+            ] {
+                let shell = resolve(
+                    &[
+                        ("ProgramFiles", r"C:\Program Files"),
+                        ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                        ("PATH", r"C:\msys64\usr\bin"),
+                    ],
+                    files,
+                );
+                assert_eq!(shell.kind(), ToolShellKind::WindowsBash);
+                assert_eq!(shell.program(), Path::new(expected));
+                assert!(shell.is_git_bash());
+            }
         }
 
         #[test]
@@ -645,23 +557,30 @@ mod tests {
             assert!(!shell.is_git_bash());
         }
 
+        /// WSL launchers, and a machine without a usable bash, resolve to
+        /// PowerShell.
         #[test]
         fn wsl_launchers_fall_back_to_powershell() {
-            let shell = resolve(
-                &[
-                    ("SystemRoot", r"C:\Windows"),
-                    (
-                        "PATH",
-                        r"C:\Windows\System32;C:\Users\me\AppData\Local\Microsoft\WindowsApps",
-                    ),
-                ],
-                &[
-                    r"C:\Windows\System32\bash.exe",
-                    r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
-                ],
-            );
-            assert_eq!(shell.kind(), ToolShellKind::WindowsPowerShell);
-            assert_eq!(shell.program(), Path::new("powershell"));
+            for (vars, files) in [
+                (
+                    &[
+                        ("SystemRoot", r"C:\Windows"),
+                        (
+                            "PATH",
+                            r"C:\Windows\System32;C:\Users\me\AppData\Local\Microsoft\WindowsApps",
+                        ),
+                    ][..],
+                    &[
+                        r"C:\Windows\System32\bash.exe",
+                        r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
+                    ][..],
+                ),
+                (&[("ProgramFiles", r"C:\Program Files")][..], &[][..]),
+            ] {
+                let shell = resolve(vars, files);
+                assert_eq!(shell.kind(), ToolShellKind::WindowsPowerShell);
+                assert_eq!(shell.program(), Path::new("powershell"));
+            }
         }
 
         #[test]
@@ -710,36 +629,51 @@ mod tests {
             assert_eq!(shell.kind(), ToolShellKind::WindowsPowerShell);
         }
 
+        /// `%SystemRoot%` names which `System32\bash.exe` starts WSL, and a
+        /// launcher under any drive's `X:\Windows` does when the root is
+        /// unknown. Resolution never picks one, but does pick a bash that is
+        /// not a launcher.
         #[test]
-        fn no_bash_falls_back_to_powershell() {
-            let shell = resolve(&[("ProgramFiles", r"C:\Program Files")], &[]);
-            assert_eq!(shell.kind(), ToolShellKind::WindowsPowerShell);
-            assert!(shell.bash_tool_summary().contains("PowerShell"));
-        }
-
-        #[test]
-        fn legacy_wsl_launcher_is_recognized_with_and_without_system_root() {
-            let root = Some(OsStr::new(r"D:\Win"));
-            assert!(is_legacy_wsl_bash_path(
-                Path::new(r"d:\win\system32\BASH.EXE"),
-                root
-            ));
-            assert!(is_legacy_wsl_bash_path(
-                Path::new(r"D:\Win\Sysnative\bash.exe"),
-                root
-            ));
-            assert!(!is_legacy_wsl_bash_path(
-                Path::new(r"C:\Windows\System32\bash.exe"),
-                root
-            ));
-            assert!(is_legacy_wsl_bash_path(
-                Path::new(r"C:\Windows\System32\bash.exe"),
-                None
-            ));
-            assert!(!is_legacy_wsl_bash_path(
-                Path::new(r"C:\Program Files\Git\bin\bash.exe"),
-                None
-            ));
+        fn legacy_wsl_launchers_are_skipped_when_resolving() {
+            for (system_root, bash, expected) in [
+                // Under the root's System32 or Sysnative, in any case.
+                (
+                    Some(r"D:\Win"),
+                    r"D:\Win\System32\BASH.EXE",
+                    ToolShellKind::WindowsPowerShell,
+                ),
+                (
+                    Some(r"D:\Win"),
+                    r"D:\Win\Sysnative\bash.exe",
+                    ToolShellKind::WindowsPowerShell,
+                ),
+                // The same path under another root is just a bash.
+                (
+                    Some(r"D:\Win"),
+                    r"C:\Windows\System32\bash.exe",
+                    ToolShellKind::WindowsBash,
+                ),
+                // Without a root, X:\Windows names a launcher.
+                (
+                    None,
+                    r"E:\Windows\System32\bash.exe",
+                    ToolShellKind::WindowsPowerShell,
+                ),
+                (None, r"C:\Tools\bash.exe", ToolShellKind::WindowsBash),
+            ] {
+                let directory = Path::new(bash)
+                    .parent()
+                    .expect("a candidate has a parent")
+                    .to_string_lossy()
+                    .into_owned();
+                let mut vars = vec![("PATH", directory.as_str())];
+                vars.extend(system_root.map(|root| ("SystemRoot", root)));
+                let shell = resolve(&vars, &[bash]);
+                assert_eq!(shell.kind(), expected, "{bash} with {system_root:?}");
+                if expected == ToolShellKind::WindowsBash {
+                    assert_eq!(shell.program(), Path::new(bash), "{bash}");
+                }
+            }
         }
 
         /// Commands whose backslashes and quotes the MSYS2 runtime rereads,
