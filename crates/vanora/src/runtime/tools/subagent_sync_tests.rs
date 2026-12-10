@@ -136,6 +136,117 @@ async fn sync_agent_returns_the_child_output() {
     assert!(!result.0.contains("Started background"), "{}", result.0);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_batch_keeps_final_results_and_failures_after_reopen() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    fs::write(root.join("notes.txt"), "facts from the tool call")?;
+    let workspace = ToolWorkspace::local(root)?;
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let permissions = SessionPermissions::from_axes(
+        crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
+        PermissionRules::empty(),
+        false,
+    );
+    let cancellation = CancellationToken::new();
+    let store = root.join(".vanora/subagents/tasks.json");
+    let config = sync_test_config(
+        root,
+        MockTransport::with_handler(|request| {
+            let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            let messages = body["messages"].to_string();
+            if messages.contains("call_notes") {
+                assert!(messages.contains("facts from the tool call"), "{messages}");
+                agent_response(json!({"type": "text", "text": " \n"}), "end_turn")
+            } else if messages.contains("Inspect notes.txt") {
+                agent_response(
+                    json!({
+                        "type": "tool_use", "id": "call_notes", "name": "read",
+                        "input": {"path": "notes.txt"}
+                    }),
+                    "tool_use",
+                )
+            } else if messages.contains("Inspect runtime") {
+                agent_response(
+                    json!({"type": "text", "text": "partial response"}),
+                    "refusal",
+                )
+            } else {
+                assert!(messages.contains("Report findings"), "{messages}");
+                agent_response(json!({"type": "text", "text": "[]"}), "end_turn")
+            }
+        }),
+    );
+    let run_tool = async |manager: &BackgroundSubagentManager, action: &str, input: Value| {
+        run_task_tool(
+            action,
+            &input,
+            root,
+            &workspace,
+            &executor,
+            ChildPermission::inherit(&permissions),
+            None,
+            &mut HashSet::new(),
+            &config,
+            Some(manager),
+            None,
+            &cancellation,
+        )
+        .await
+    };
+    let (task_id, steps) = {
+        let manager = BackgroundSubagentManager::with_persistence(store.clone());
+        let started = run_tool(
+            &manager,
+            "start",
+            json!({"tasks": [
+                {"agent": "explorer", "task": "Inspect notes.txt"},
+                {"agent": "explorer", "task": "Inspect runtime"},
+                {"agent": "explorer", "task": "Report findings", "schema": {"type": "array"}}
+            ]}),
+        )
+        .await?;
+        let task_id = started
+            .details
+            .as_ref()
+            .and_then(|d| d["taskId"].as_str())
+            .context("background run reference")?
+            .to_owned();
+        manager.wait(&task_id, &cancellation, None).await?;
+        let result = run_tool(&manager, "result", json!({"taskId": task_id})).await?;
+        let steps = result.details.context("batch results")?["steps"].clone();
+        assert!(
+            result.is_error && steps[0]["status"] == "failed",
+            "{}",
+            result.content
+        );
+        assert!(
+            steps[0]["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("final assistant response")),
+            "{steps}"
+        );
+        assert_eq!(steps[1]["status"], "failed", "{steps}");
+        assert!(
+            steps[1]["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("refused")),
+            "{steps}"
+        );
+        assert_eq!(steps[2]["status"], "completed", "{steps}");
+        assert_eq!(steps[2]["value"], json!([]));
+        (task_id, steps)
+    };
+
+    let reopened = BackgroundSubagentManager::with_persistence(store);
+    let result = run_tool(&reopened, "result", json!({"taskId": task_id})).await?;
+    assert_eq!(
+        result.details.context("reopened batch results")?["steps"],
+        steps
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn direct_agent_writes_to_an_approved_non_git_directory() {
     let backend = tempfile::tempdir().unwrap();

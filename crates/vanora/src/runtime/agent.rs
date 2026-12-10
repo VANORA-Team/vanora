@@ -155,7 +155,10 @@ fn mid_convo_updates(
 /// session so it can apply a queued model/thinking switch and resume at the
 /// same turn number before the next provider request.
 pub(crate) enum RunPromptOutcome {
-    Completed(bool),
+    Completed(String),
+    Failed(String),
+    Cancelled,
+    NoResponse,
     /// Multi-user room turn settled silently without persisting an assistant
     /// reply (for example when the Super Agent emitted `[[NO_REPLY]]`).
     Silent,
@@ -376,7 +379,7 @@ pub(crate) async fn run_prompt(
     persist_todos: &mut (dyn FnMut(&TodoState) -> Result<()> + Send),
     request_options: &ProviderRequestOptions,
     sink: &mut (dyn FnMut(AgentEvent) -> Result<()> + Send),
-) -> Result<bool> {
+) -> Result<RunPromptOutcome> {
     let mut codemode_store = CodeModeStore::default();
     let mut workflows = WorkflowRegistry::default();
     let mut retry_excluded_messages = HashSet::new();
@@ -463,13 +466,7 @@ pub(crate) async fn run_prompt(
         persist_review_usage: &mut |_, _, _| Ok(()),
         sink,
     };
-    match run_prompt_inner(context, callbacks, None).await? {
-        RunPromptOutcome::Completed(cancelled) => Ok(cancelled),
-        RunPromptOutcome::Silent => Ok(false),
-        RunPromptOutcome::PendingSwitch { .. } => {
-            unreachable!("run_prompt does not install a pending-switch handle")
-        }
-    }
+    run_prompt_inner(context, callbacks, None).await
 }
 
 pub(crate) fn subagent_requests_fork(input: &Value) -> bool {
@@ -805,7 +802,7 @@ async fn run_prompt_body(
                 if retry_attempt > 0 {
                     emit_retry_aborted(sink, retry_attempt, GOAL_CONTINUATION_STOPPED)?;
                 }
-                return Ok(RunPromptOutcome::Completed(false));
+                return Ok(RunPromptOutcome::NoResponse);
             }
         }
         if let Some(settings) = session_permissions.as_mut() {
@@ -894,9 +891,9 @@ async fn run_prompt_body(
             {
                 if cancellation.is_cancelled() {
                     sink(AgentEvent::AgentCancelled)?;
-                    return Ok(RunPromptOutcome::Completed(true));
+                    return Ok(RunPromptOutcome::Cancelled);
                 }
-                return Ok(RunPromptOutcome::Completed(false));
+                return Ok(RunPromptOutcome::NoResponse);
             }
             if !queued_for_turn.is_empty() {
                 working_on_goal_alone = false;
@@ -971,7 +968,7 @@ async fn run_prompt_body(
                 persist,
                 sink,
             )
-            .map(|()| RunPromptOutcome::Completed(true));
+            .map(|()| RunPromptOutcome::Cancelled);
         }
 
         let events = CompactionGoalEvents::new(sink, message_entry_ids);
@@ -1019,7 +1016,7 @@ async fn run_prompt_body(
                 persist,
                 sink,
             )
-            .map(|()| RunPromptOutcome::Completed(true));
+            .map(|()| RunPromptOutcome::Cancelled);
         }
         if let Some(control) = live_goals
             && control.revision() != request_goal_revision
@@ -1036,7 +1033,7 @@ async fn run_prompt_body(
                 if retry_attempt > 0 {
                     emit_retry_aborted(sink, retry_attempt, GOAL_CONTINUATION_STOPPED)?;
                 }
-                return Ok(RunPromptOutcome::Completed(false));
+                return Ok(RunPromptOutcome::NoResponse);
             }
             tool_specs = catalog.visible(
                 messages,
@@ -1595,7 +1592,7 @@ async fn run_prompt_body(
                 persist,
                 sink,
             )
-            .map(|()| RunPromptOutcome::Completed(true));
+            .map(|()| RunPromptOutcome::Cancelled);
         };
         let (retry_error_message, source_error) = match &completion {
             Err(error) => (Some(format!("{error:#}")), Some(error)),
@@ -1812,6 +1809,9 @@ async fn run_prompt_body(
         let response_tokens = usage.as_ref().map_or(0, ProviderUsage::goal_tokens);
         request_clock.account(goal, request_started + duration, response_tokens);
         if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
+            let failure = error_message
+                .clone()
+                .unwrap_or_else(|| "the provider ended the request early".to_owned());
             let goal_stopped = |goal: &GoalState| {
                 working_on_goal_alone
                     && live_goals.is_some_and(|control| control.stopped_automatic(goal))
@@ -1870,10 +1870,10 @@ async fn run_prompt_body(
                         continue;
                     }
                     OverflowRecoveryOutcome::Cancelled => {
-                        return Ok(RunPromptOutcome::Completed(true));
+                        return Ok(RunPromptOutcome::Cancelled);
                     }
                     OverflowRecoveryOutcome::NotCompacted => {
-                        return Ok(RunPromptOutcome::Completed(false));
+                        return Ok(RunPromptOutcome::Failed(failure));
                     }
                 }
             }
@@ -1930,7 +1930,7 @@ async fn run_prompt_body(
                     0 => {
                         emit_retry_aborted(sink, retry_attempt, "Request was aborted")?;
                         sink(AgentEvent::AgentCancelled)?;
-                        return Ok(RunPromptOutcome::Completed(true));
+                        return Ok(RunPromptOutcome::Cancelled);
                     }
                     1 => {
                         let reason = if goal_stopped(goal) {
@@ -1939,7 +1939,7 @@ async fn run_prompt_body(
                             "Retry was aborted"
                         };
                         emit_retry_aborted(sink, retry_attempt, reason)?;
-                        return Ok(RunPromptOutcome::Completed(false));
+                        return Ok(RunPromptOutcome::NoResponse);
                     }
                     _ => {}
                 }
@@ -1962,7 +1962,7 @@ async fn run_prompt_body(
             if retry_exhausted {
                 emit_retry_exhausted(sink, retry_attempt, final_error)?;
             }
-            return Ok(RunPromptOutcome::Completed(false));
+            return Ok(RunPromptOutcome::Failed(failure));
         }
         if retry_attempt > 0 {
             sink(AgentEvent::AutoRetryEnd {
@@ -1973,6 +1973,12 @@ async fn run_prompt_body(
             retry_attempt = 0;
         }
         if call_count == 0 {
+            // Post-response compaction can change the transcript before this
+            // pass returns. Keep the answer from the turn that just ended.
+            let Message::Assistant { text, .. } = &messages[assistant_message_index] else {
+                unreachable!("the completed turn appended an assistant message")
+            };
+            let answer = text.clone();
             let sync_turn_end_message = plugins
                 .is_some_and(|p| p.subscribes(crate::runtime::plugins::PluginEventName::TurnEnd))
                 .then(|| assistant_event_value.clone());
@@ -2023,10 +2029,12 @@ async fn run_prompt_body(
                         continue;
                     }
                     OverflowRecoveryOutcome::Cancelled => {
-                        return Ok(RunPromptOutcome::Completed(true));
+                        return Ok(RunPromptOutcome::Cancelled);
                     }
                     OverflowRecoveryOutcome::NotCompacted => {
-                        return Ok(RunPromptOutcome::Completed(false));
+                        return Ok(RunPromptOutcome::Failed(
+                            "response was truncated at the model's output limit".to_owned(),
+                        ));
                     }
                 }
             }
@@ -2080,7 +2088,7 @@ async fn run_prompt_body(
                     }
                     compaction::CompactionOutcome::Cancelled => {
                         sink(AgentEvent::AgentCancelled)?;
-                        return Ok(RunPromptOutcome::Completed(true));
+                        return Ok(RunPromptOutcome::Cancelled);
                     }
                     compaction::CompactionOutcome::Unchanged => sink(AgentEvent::Warning {
                         message: "The context usage exceeded the model window, but there was no conversation context to compact.".to_owned(),
@@ -2129,7 +2137,7 @@ async fn run_prompt_body(
                     | compaction::CompactionOutcome::Compacted(_) => {}
                     compaction::CompactionOutcome::Cancelled => {
                         sink(AgentEvent::AgentCancelled)?;
-                        return Ok(RunPromptOutcome::Completed(true));
+                        return Ok(RunPromptOutcome::Cancelled);
                     }
                 }
             }
@@ -2203,10 +2211,17 @@ async fn run_prompt_body(
                 }
                 if cancellation.is_cancelled() {
                     sink(AgentEvent::AgentCancelled)?;
-                    return Ok(RunPromptOutcome::Completed(true));
+                    return Ok(RunPromptOutcome::Cancelled);
                 }
             }
-            return Ok(RunPromptOutcome::Completed(false));
+            return Ok(match stop_reason.as_deref() {
+                Some("length") => RunPromptOutcome::Failed(
+                    "response was truncated at the model's output limit".to_owned(),
+                ),
+                Some("toolUse" | "deferred") => RunPromptOutcome::NoResponse,
+                _ if answer.trim().is_empty() => RunPromptOutcome::NoResponse,
+                _ => RunPromptOutcome::Completed(answer),
+            });
         }
 
         if let Some(workspace_undo) = workspace_undo.as_deref_mut() {
@@ -2279,7 +2294,7 @@ async fn run_prompt_body(
                         persist,
                         sink,
                     )?;
-                    return Ok(RunPromptOutcome::Completed(true));
+                    return Ok(RunPromptOutcome::Cancelled);
                 }
 
                 let (input, arguments_error) = crate::runtime::browser_use::recorded_call(call);
@@ -2388,7 +2403,7 @@ async fn run_prompt_body(
                     persist,
                     sink,
                 )?;
-                return Ok(RunPromptOutcome::Completed(true));
+                return Ok(RunPromptOutcome::Cancelled);
             }
         } else {
             for (index, call) in tool_calls.iter().enumerate() {
@@ -2420,7 +2435,7 @@ async fn run_prompt_body(
                         persist,
                         sink,
                     )?;
-                    return Ok(RunPromptOutcome::Completed(true));
+                    return Ok(RunPromptOutcome::Cancelled);
                 }
 
                 let (input, arguments_error) = crate::runtime::browser_use::recorded_call(call);
@@ -2948,7 +2963,7 @@ async fn run_prompt_body(
                         persist,
                         sink,
                     )?;
-                    return Ok(RunPromptOutcome::Completed(true));
+                    return Ok(RunPromptOutcome::Cancelled);
                 };
                 let tool_tokens = result.usage.as_ref().map_or(0, ProviderUsage::goal_tokens);
                 if call.name != "goal" {
@@ -3091,7 +3106,7 @@ async fn run_prompt_body(
                 persist,
                 sink,
             )?;
-            return Ok(RunPromptOutcome::Completed(true));
+            return Ok(RunPromptOutcome::Cancelled);
         }
 
         let goal_blocked = !request_goal_changed() && goal.note_tool_turn(&tool_result_values);
@@ -3114,7 +3129,7 @@ async fn run_prompt_body(
             tool_results: tool_result_values,
         })?;
         if goal_blocked {
-            return Ok(RunPromptOutcome::Completed(false));
+            return Ok(RunPromptOutcome::NoResponse);
         }
         if recoverable_length
             && auto_compaction_enabled
@@ -3152,9 +3167,11 @@ async fn run_prompt_body(
                     turn = turn.saturating_add(1);
                     continue;
                 }
-                OverflowRecoveryOutcome::Cancelled => return Ok(RunPromptOutcome::Completed(true)),
+                OverflowRecoveryOutcome::Cancelled => return Ok(RunPromptOutcome::Cancelled),
                 OverflowRecoveryOutcome::NotCompacted => {
-                    return Ok(RunPromptOutcome::Completed(false));
+                    return Ok(RunPromptOutcome::Failed(
+                        "response was truncated at the model's output limit".to_owned(),
+                    ));
                 }
             }
         }

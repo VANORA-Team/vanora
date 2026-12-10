@@ -58,6 +58,9 @@ const MAX_PERSISTED_SUBAGENT_RESULT_CHARS: usize = 4_000;
 
 const PERSISTED_SUBAGENT_TASK_VERSION: u32 = 1;
 
+pub(crate) const MISSING_SUBAGENT_RESULT: &str =
+    "subagent finished without a final assistant response";
+
 static NEXT_BACKGROUND_SUBAGENT_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_BACKGROUND_SUBAGENT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(1);
 /// Persisted background task IDs currently owned by a live manager in this
@@ -595,7 +598,7 @@ impl PersistedBackgroundSubagentTask {
         })
     }
 
-    fn snapshot(&self) -> BackgroundSubagentSnapshot {
+    fn snapshot(&self, checkpoint: Option<&SubagentRunCheckpoint>) -> BackgroundSubagentSnapshot {
         let step_status = match self.status {
             BackgroundSubagentStatus::Completed => SubagentStepStatus::Completed,
             BackgroundSubagentStatus::Failed => SubagentStepStatus::Failed,
@@ -606,10 +609,31 @@ impl PersistedBackgroundSubagentTask {
             }
         };
         let mut steps = steps_from_specs(&self.tasks, step_status, self.started_at_ms);
-        for step in &mut steps {
-            step.ended_at_ms = self.ended_at_ms;
+        let saved_steps = checkpoint.filter(|saved| saved.step_snapshots.len() == steps.len());
+        for (index, step) in steps.iter_mut().enumerate() {
+            if let Some(saved) = saved_steps {
+                *step = saved.step_snapshots[index].clone();
+                if !step.status.is_terminal() {
+                    step.status = step_status;
+                    step.activity = None;
+                }
+                if step.status == SubagentStepStatus::Completed
+                    && step
+                        .output
+                        .as_deref()
+                        .is_none_or(|text| text.trim().is_empty())
+                    && step.value.is_none()
+                {
+                    // Before final responses were validated, a tool-only or
+                    // blank turn could leave a completed step with no result.
+                    step.status = SubagentStepStatus::Failed;
+                    step.output = None;
+                    step.error = Some(MISSING_SUBAGENT_RESULT.to_owned());
+                }
+            }
+            step.ended_at_ms = step.ended_at_ms.or(self.ended_at_ms);
         }
-        BackgroundSubagentSnapshot {
+        let mut snapshot = BackgroundSubagentSnapshot {
             task_id: self.task_id.clone(),
             parent_session_id: self.parent_session_id.clone(),
             kind: self.kind,
@@ -620,7 +644,9 @@ impl PersistedBackgroundSubagentTask {
             started_at_ms: self.started_at_ms,
             ended_at_ms: self.ended_at_ms,
             origin: None,
-        }
+        };
+        snapshot.validate_completion();
+        snapshot
     }
 
     fn mark_interrupted(&mut self, path: &Path, restored_at_ms: u64) {
@@ -807,6 +833,15 @@ impl BackgroundSubagentPersistence {
         let path = self.checkpoint_path(task_id)?;
         let bytes = std::fs::read(&path).ok()?;
         serde_json::from_slice(&bytes).ok()
+    }
+
+    fn snapshot(&self, record: &PersistedBackgroundSubagentTask) -> BackgroundSubagentSnapshot {
+        let checkpoint = record
+            .status
+            .is_terminal()
+            .then(|| self.load_checkpoint(&record.task_id))
+            .flatten();
+        record.snapshot(checkpoint.as_ref())
     }
 
     /// What the agents of the persisted run `task_id` did, as its journal recorded it.
@@ -1232,6 +1267,21 @@ pub struct BackgroundSubagentSnapshot {
     pub origin: Option<String>,
 }
 
+impl BackgroundSubagentSnapshot {
+    fn validate_completion(&mut self) {
+        if self.status == BackgroundSubagentStatus::Completed
+            && self
+                .steps
+                .iter()
+                .any(|step| step.status == SubagentStepStatus::Failed)
+        {
+            self.status = BackgroundSubagentStatus::Failed;
+            self.error
+                .get_or_insert_with(|| "one or more subagents ended without a result".to_owned());
+        }
+    }
+}
+
 /// Final output from a background invocation. Per-agent failures are retained
 /// as output while setting `is_error`, matching the synchronous tool result.
 pub(crate) struct BackgroundSubagentResult {
@@ -1453,11 +1503,17 @@ impl RunHandle {
                     BackgroundSubagentStatus::Completed if never_started => {
                         SubagentStepStatus::Skipped
                     }
-                    BackgroundSubagentStatus::Completed => SubagentStepStatus::Completed,
+                    BackgroundSubagentStatus::Completed => {
+                        step.error = Some(MISSING_SUBAGENT_RESULT.to_owned());
+                        SubagentStepStatus::Failed
+                    }
                     BackgroundSubagentStatus::Failed if never_started => {
                         SubagentStepStatus::Skipped
                     }
-                    BackgroundSubagentStatus::Failed => SubagentStepStatus::Failed,
+                    BackgroundSubagentStatus::Failed => {
+                        step.error.clone_from(&snapshot.error);
+                        SubagentStepStatus::Failed
+                    }
                     BackgroundSubagentStatus::Cancelled => SubagentStepStatus::Cancelled,
                     BackgroundSubagentStatus::Interrupted => SubagentStepStatus::Interrupted,
                     BackgroundSubagentStatus::Running | BackgroundSubagentStatus::Cancelling => {
@@ -1467,6 +1523,7 @@ impl RunHandle {
                 step.ended_at_ms = snapshot.ended_at_ms;
             }
         }
+        snapshot.validate_completion();
         snapshot
     }
 
@@ -2009,25 +2066,9 @@ impl BackgroundSubagentManager {
                 if !record.status.is_terminal() {
                     continue;
                 }
-                let mut snapshot = record.snapshot();
-                let checkpoint = persistence.load_checkpoint(task_id).map(|mut checkpoint| {
-                    if checkpoint.step_snapshots.len() == snapshot.steps.len() {
-                        for (restored_step, saved_step) in snapshot
-                            .steps
-                            .iter_mut()
-                            .zip(checkpoint.step_snapshots.iter_mut())
-                        {
-                            if saved_step.status == SubagentStepStatus::Completed {
-                                *restored_step = saved_step.clone();
-                            } else if !saved_step.status.is_terminal() {
-                                saved_step.status = restored_step.status;
-                                saved_step.ended_at_ms = restored_step.ended_at_ms;
-                                saved_step.activity = None;
-                            }
-                        }
-                    }
-                    std::sync::Arc::new(Mutex::new(checkpoint))
-                });
+                let checkpoint = persistence.load_checkpoint(task_id);
+                let snapshot = record.snapshot(checkpoint.as_ref());
+                let checkpoint = checkpoint.map(|saved| std::sync::Arc::new(Mutex::new(saved)));
                 let (state, _) = watch::channel(snapshot);
                 tasks.insert(
                     task_id.clone(),
@@ -2077,7 +2118,7 @@ impl BackgroundSubagentManager {
         if let Some(persistence) = &self.persistence {
             for (task_id, record) in lock(&persistence.records).iter() {
                 if !runs.iter().any(|run| run.task_id == *task_id) {
-                    runs.push(record.snapshot());
+                    runs.push(persistence.snapshot(record));
                 }
             }
         }
@@ -2088,7 +2129,7 @@ impl BackgroundSubagentManager {
         self.persistence.as_ref().and_then(|persistence| {
             lock(&persistence.records)
                 .get(task_id)
-                .map(PersistedBackgroundSubagentTask::snapshot)
+                .map(|record| persistence.snapshot(record))
         })
     }
 
@@ -2316,9 +2357,7 @@ impl BackgroundSubagentManager {
                     .and_then(|persistence| persistence.load_checkpoint(task_id))
             })
             .unwrap_or_else(|| SubagentRunCheckpoint::from_snapshot(&snapshot));
-        if checkpoint.step_snapshots.len() != snapshot.steps.len() {
-            checkpoint.step_snapshots = snapshot.steps.clone();
-        }
+        checkpoint.step_snapshots = snapshot.steps.clone();
         if checkpoint.steps.len() < checkpoint.tasks.len() {
             checkpoint
                 .steps
@@ -4161,5 +4200,72 @@ mod progress_tests {
         let second = manager.begin_foreground_run(start("s"), &turn).unwrap();
         turn.cancel();
         second.cancellation.cancelled().await;
+    }
+
+    #[tokio::test]
+    async fn the_indexed_executor_passes_each_tasks_step_index() {
+        let task = |agent: &str| SubagentTask {
+            agent: agent.to_owned(),
+            task: format!("{agent} task"),
+            cwd: None,
+            isolation: None,
+            owns: Vec::new(),
+            context: crate::runtime::SubagentContext::Fresh,
+            schema: None,
+        };
+        let parallel =
+            SubagentInvocation::Parallel(["a", "b", "c", "d", "e", "f"].map(task).to_vec());
+        let results = execute_indexed_subagent_invocation(&parallel, |index, task| async move {
+            Ok::<_, anyhow::Error>(format!("{index}:{}", task.agent))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            results
+                .into_iter()
+                .map(|result| result.result.unwrap())
+                .collect::<Vec<_>>(),
+            ["0:a", "1:b", "2:c", "3:d", "4:e", "5:f"]
+        );
+        let chain = SubagentInvocation::Chain(["x", "y"].map(task).to_vec());
+        let results = execute_indexed_subagent_invocation(&chain, |index, task| async move {
+            Ok::<_, anyhow::Error>(format!("{index}:{}", task.agent))
+        })
+        .await
+        .unwrap();
+        assert_eq!(results[1].result.as_deref(), Ok("1:y"));
+    }
+
+    #[test]
+    fn snapshot_and_checkpoint_fallback_preserve_step_owns() {
+        let invocation = SubagentInvocation::Single(SubagentTask {
+            agent: "worker".to_owned(),
+            task: "update core".to_owned(),
+            cwd: None,
+            isolation: None,
+            owns: vec!["crates/vanora-core/src/team.rs".to_owned()],
+            context: crate::runtime::SubagentContext::Fresh,
+            schema: None,
+        });
+        let start = BackgroundSubagentStart::from_invocation(&invocation, None);
+        let persisted =
+            PersistedBackgroundSubagentTask::from_start("task-owns".to_owned(), start, 1);
+        let snapshot = persisted.snapshot(None);
+        assert_eq!(
+            snapshot.steps[0].owns,
+            vec!["crates/vanora-core/src/team.rs".to_owned()]
+        );
+
+        let restored = SubagentRunCheckpoint::from_snapshot(&snapshot);
+        assert_eq!(
+            restored.tasks[0].owns,
+            vec!["crates/vanora-core/src/team.rs".to_owned()]
+        );
+        match restored.invocation() {
+            SubagentInvocation::Single(task) => {
+                assert_eq!(task.owns, vec!["crates/vanora-core/src/team.rs".to_owned()]);
+            }
+            other => panic!("expected single invocation, got {other:?}"),
+        }
     }
 }

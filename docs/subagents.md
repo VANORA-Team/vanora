@@ -131,6 +131,9 @@ argument strings at 8,000 chars.
 last event, and completed steps; optional `timeoutMs` (capped at 1,000 ms)
 waits briefly without cancelling the task. Live parent sessions receive the
 output or error when a background subagent started from the agent loop settles.
+A child completes when its current turn produces a final answer. An empty
+answer, a response cut short by the model's output limit, or a provider error
+that could not be recovered is reported as a failure with a reason.
 Worktree branch/path metadata lives in the `subagent-worktrees` delivery
 manifest.
 

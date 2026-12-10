@@ -42,6 +42,7 @@ use crate::runtime::{
     InteractionKind, InteractionResponse, PermissionDecision, PermissionMode, PlanDecision,
     PromptBehavior, SubagentConfig, TodoState,
     action_review::{ActionReview, Origin, PendingRead},
+    agent::RunPromptOutcome,
     html_preview::{self, PreviewPublisher},
     mcp::McpClientManager,
     model::{PiInputContent, ToolCall},
@@ -55,8 +56,8 @@ use crate::runtime::{
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
     subagent_runtime::{
         BackgroundSubagentManager, BackgroundSubagentMessageOutcome, BackgroundSubagentResult,
-        BackgroundSubagentSnapshot, BackgroundSubagentStart, BackgroundSubagentStatus, RunHandle,
-        StepProgress, execute_indexed_subagent_invocation,
+        BackgroundSubagentSnapshot, BackgroundSubagentStart, BackgroundSubagentStatus,
+        MISSING_SUBAGENT_RESULT, RunHandle, StepProgress, execute_indexed_subagent_invocation,
     },
     subagent_workspace::IsolatedSubagentWorkspace,
     subagents::{SubagentDefinition, discover_agent_catalog_with_extras, strip_subagent_catalog},
@@ -69,10 +70,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     io::Write,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tempfile::Builder as TempFileBuilder;
@@ -3621,7 +3619,7 @@ async fn run_child_agent(
         child_request_options.reasoning = Some(level);
     }
     let max_turns = definition.max_turns;
-    let limit_reached = Arc::new(AtomicBool::new(false));
+    let mut limit_reached = false;
     let child_cancellation = CancellationToken::new();
     let cancel_forwarder = {
         let child = child_cancellation.clone();
@@ -3787,18 +3785,15 @@ async fn run_child_agent(
     };
     let mut no_persist_goal = |_goal: &GoalState| -> Result<()> { Ok(()) };
     let mut no_persist_todos = |_todos: &TodoState| -> Result<()> { Ok(()) };
-    let limit_flag = Arc::clone(&limit_reached);
-    let limit_cancel = child_cancellation.clone();
-    let progress = step.cloned();
-    let mut sink = move |event: AgentEvent| -> Result<()> {
-        if let Some(progress) = &progress {
+    let mut sink = |event: AgentEvent| -> Result<()> {
+        if let Some(progress) = step {
             progress.observe(&event);
         }
         if let AgentEvent::TurnStart { turn } = event
             && turn_limit_exceeded(turn, max_turns)
         {
-            limit_flag.store(true, Ordering::Release);
-            limit_cancel.cancel();
+            limit_reached = true;
+            child_cancellation.cancel();
         }
         Ok(())
     };
@@ -3841,9 +3836,9 @@ async fn run_child_agent(
     )
     .await;
     cancel_forwarder.abort();
-    let cancelled = result?;
-    if cancelled || child_cancellation.is_cancelled() {
-        if limit_reached.load(Ordering::Acquire) {
+    let outcome = result?;
+    if matches!(outcome, RunPromptOutcome::Cancelled) || child_cancellation.is_cancelled() {
+        if limit_reached {
             bail!(
                 "subagent {:?} exceeded max_turns {}",
                 definition.name,
@@ -3853,24 +3848,25 @@ async fn run_child_agent(
         bail!("subagent execution cancelled");
     }
 
-    let output = messages
-        .iter()
-        .rev()
-        .find_map(|message| match message {
-            crate::runtime::model::Message::Assistant {
-                text, tool_calls, ..
-            } if tool_calls.is_empty() => Some(text.clone()),
-            _ => None,
-        })
-        .context("subagent completed without a final assistant response")?;
-    let output = if child_permissions.multi_user_privacy {
-        if let Some(redactor) = interaction.and_then(|client| client.redactor()) {
-            redactor.redact_text(&output)
-        } else {
-            crate::runtime::privacy::SecretRedactor::with_host_env_secrets().redact_text(&output)
+    let redact = |text: String| {
+        if !child_permissions.multi_user_privacy {
+            return text;
         }
-    } else {
-        output
+        if let Some(redactor) = interaction.and_then(|client| client.redactor()) {
+            redactor.redact_text(&text)
+        } else {
+            crate::runtime::privacy::SecretRedactor::with_host_env_secrets().redact_text(&text)
+        }
+    };
+    let output = match outcome {
+        RunPromptOutcome::Completed(output) => redact(output),
+        RunPromptOutcome::Failed(error) => bail!("{}", redact(error)),
+        RunPromptOutcome::NoResponse | RunPromptOutcome::Silent => bail!(MISSING_SUBAGENT_RESULT),
+        RunPromptOutcome::Cancelled | RunPromptOutcome::PendingSwitch { .. } => {
+            unreachable!(
+                "cancelled subagents return early and do not install a model-switch handle"
+            )
+        }
     };
     if let Some(schema) = &schema {
         crate::runtime::subagent_request::validate_structured_output(&output, schema)?;

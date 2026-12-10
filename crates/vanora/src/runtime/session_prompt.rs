@@ -1108,7 +1108,10 @@ impl AgentSession {
                     command_executor.set_strip_sensitive_env(multi_user.is_privacy_enforced());
                 }
                 let (cancelled, silent) = match outcome {
-                    agent::RunPromptOutcome::Completed(cancelled) => (cancelled, false),
+                    agent::RunPromptOutcome::Cancelled => (true, false),
+                    agent::RunPromptOutcome::Completed(_)
+                    | agent::RunPromptOutcome::Failed(_)
+                    | agent::RunPromptOutcome::NoResponse => (false, false),
                     agent::RunPromptOutcome::Silent => (false, true),
                     agent::RunPromptOutcome::PendingSwitch {
                         next_turn,

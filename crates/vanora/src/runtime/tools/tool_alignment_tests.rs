@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, sync::atomic::AtomicBool};
 
 use crate::runtime::{InteractionEvent, tool_command::LocalToolCommandExecutor};
 
