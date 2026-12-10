@@ -438,9 +438,15 @@ jobs:
         run: cargo test --manifest-path crates/vanora-sandbox/Cargo.toml --workspace --locked
 
   windows-build:
-    name: Windows build and release (x86_64-pc-windows-msvc)
+    name: Windows build and release (${{ matrix.target }})
     needs: windows-checks
     runs-on: ${{ fromJSON(inputs.windows_hosted && '["windows-2025"]' || '["self-hosted", "windows", "x64", "windows-2025"]') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+          - target: aarch64-pc-windows-msvc
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -450,24 +456,29 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: ${{ env.VANORA_RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build Windows release binary
         shell: bash
-        run: python scripts/build-release.py
+        env:
+          TARGET: ${{ matrix.target }}
+        run: python scripts/build-release.py --target "$TARGET"
 
       - name: Release · Package Windows binary
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          staging=target/windows-package
+          staging="target/windows-package-$TARGET"
           python scripts/release-metadata.py "$staging"
-          cp target/release/vanora.exe "$staging/vanora.exe"
+          cp "target/$TARGET/release/vanora.exe" "$staging/vanora.exe"
 
       - name: Release · Upload Windows package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: vanora-x86_64-pc-windows-msvc
-          path: target/windows-package/
+          name: vanora-${{ matrix.target }}
+          path: target/windows-package-${{ matrix.target }}/
           if-no-files-found: error
           retention-days: 14
