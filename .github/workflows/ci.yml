@@ -234,17 +234,6 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Build the grill-me Wasm guest from source
-        run: |
-          set -euo pipefail
-          target_dir=$(mktemp -d "$RUNNER_TEMP/grill-me.XXXXXX")
-          cargo build --locked --release --manifest-path examples/Cargo.toml \
-            -p vanora-plugin-grill-me --target wasm32-unknown-unknown --target-dir "$target_dir"
-          core="$target_dir/wasm32-unknown-unknown/release/vanora_plugin_grill_me.wasm"
-          test -s "$core"
-          # The grill-me host test below encodes and exercises these exact bytes.
-          printf 'VANORA_GRILL_ME_CORE_WASM=%s\n' "$core" >> "$GITHUB_ENV"
-
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -256,6 +245,25 @@ jobs:
 
       - name: Run example workspace tests
         run: cargo test --manifest-path examples/Cargo.toml --target-dir target --workspace --locked
+
+      # The grill-me guest is built rather than committed, so its tests are
+      # ignored by default. Build the guest once, then run the focused checks
+      # against the source build using the same Cargo target directory.
+      - name: Build the grill-me Wasm guest from source
+        run: |
+          set -euo pipefail
+          target_dir=$(mktemp -d "$RUNNER_TEMP/grill-me.XXXXXX")
+          cargo build --locked --release --manifest-path examples/Cargo.toml \
+            -p vanora-plugin-grill-me --target wasm32-unknown-unknown --target-dir "$target_dir"
+          core="$target_dir/wasm32-unknown-unknown/release/vanora_plugin_grill_me.wasm"
+          test -s "$core"
+          printf 'VANORA_GRILL_ME_CORE_WASM=%s\n' "$core" >> "$GITHUB_ENV"
+
+      - name: Exercise the source-built grill-me guest
+        run: |
+          cargo test --locked --manifest-path examples/Cargo.toml --target-dir target \
+            -p vanora-plugin-grill-me --test wasm_component source_built_rust_guest -- --ignored
+          cargo test --locked -p vanora --lib real_grill_me_wasm_plugin_executes -- --ignored
 
       # The sandbox submodule is its own Cargo workspace, excluded from this
       # one, and its repository's CI only builds releases, so its tests run

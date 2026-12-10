@@ -1,0 +1,3 @@
+# `plugin.json` names `plugin.wasm` as its runtime entry, but the component is
+# built on demand rather than checked in: see README.md for the build command.
+/plugin.wasm

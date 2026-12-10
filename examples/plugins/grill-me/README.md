@@ -10,8 +10,9 @@ Demonstrates a chat-driven design stress-test interview across TUI, headless CLI
 | `plugin.json` | v2 plugin manifest (`runtime.kind = "wasm"`, `entry = "plugin.wasm"`, `fs: true`, `session: "read"`) |
 | `Cargo.toml` | Rust crate manifest (`vanora-plugin-grill-me`, `cdylib` + `rlib`) |
 | `src/lib.rs` | Idiomatic `vanora-plugin-sdk` implementation and native `MockHost` unit tests |
-| `plugin.wasm` | Prebuilt WebAssembly Component binary targeting `world vanora:plugin/vanora-plugin@2.0.0` |
-| `tests/wasm_component.rs` | End-to-end Wasm Component builder & `wasmtime` verification suite |
+| `tests/guest.c` | Optional freestanding C ABI guest used by the `c_abi_guest_executes_full_grill_me_workflow` portability check |
+| `tests/wasm_component.rs` | On-demand Wasm Component builders and `wasmtime` verification suite |
+| `plugin.wasm` | Not checked in. The runtime entry named by `plugin.json`; build it with `vanora plugin dev` (see below) |
 
 ## Behavior
 
@@ -47,36 +48,73 @@ Demonstrates a chat-driven design stress-test interview across TUI, headless CLI
 ## Building & Testing
 
 This example uses the standalone `examples/` workspace. From the repository
-root, run the native SDK unit tests and the `wasmtime` component checks:
+root, run the native SDK unit tests and the manifest checks:
 
 ```sh
 cargo test --locked --manifest-path examples/Cargo.toml -p vanora-plugin-grill-me
 ```
 
-When compiling from Rust directly to `wasm32-wasip2`:
+The suite deliberately does not commit a `plugin.wasm` binary, and no ordinary
+test reads or writes that path. Tests that need a compiled guest are
+`#[ignore]`d and build it on demand from one of these two sources:
 
-```sh
-cargo build --release --locked --manifest-path examples/Cargo.toml -p vanora-plugin-grill-me --target wasm32-wasip2
-cp examples/target/wasm32-wasip2/release/vanora_plugin_grill_me.wasm examples/plugins/grill-me/plugin.wasm
-```
+| Test | Source | Requires |
+|---|---|---|
+| `source_built_rust_guest_executes_full_grill_me_workflow`, `source_built_rust_guest_matches_rust_sdk_output` | `src/lib.rs` via `VANORA_GRILL_ME_CORE_WASM` | `wasm32-unknown-unknown` target |
+| `c_abi_guest_executes_full_grill_me_workflow` | `tests/guest.c` via `clang` | `clang` with a `wasm32` target |
 
-### Verify the source-built guest in Vanora
+#### Source-built Rust guest
 
-Linux CI builds the Rust guest and loads it with Vanora's `PluginManager`,
-using the component metadata supplied by the SDK. To run the same check from
-the repository root without touching the example package:
+Build the core module for `wasm32-unknown-unknown` and point
+`VANORA_GRILL_ME_CORE_WASM` at it. The tests encode the module with
+`wit_component::ComponentEncoder::module`, so the component's world comes from
+the metadata the SDK guest bakes in; an invalid path, a module without metadata,
+or an already encoded component fails the test instead of being skipped.
 
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo build --locked --release --manifest-path examples/Cargo.toml \
   -p vanora-plugin-grill-me --target wasm32-unknown-unknown --target-dir target/examples-wasm
-VANORA_GRILL_ME_CORE_WASM="$PWD/target/examples-wasm/wasm32-unknown-unknown/release/vanora_plugin_grill_me.wasm" \
-  cargo test --locked -p vanora real_grill_me_wasm_plugin_executes
+export VANORA_GRILL_ME_CORE_WASM="$PWD/target/examples-wasm/wasm32-unknown-unknown/release/vanora_plugin_grill_me.wasm"
+
+# SDK-level workflow and Rust/native parity inside `wasmtime`.
+cargo test --locked --manifest-path examples/Cargo.toml \
+  -p vanora-plugin-grill-me --test wasm_component -- --ignored source_built_rust_guest
+
+# Host-level smoke through the real `PluginManager` (`/grill-me`, tools, GRILL-ME.md).
+cargo test --locked -p vanora --lib real_grill_me_wasm_plugin_executes -- --ignored
 ```
 
-The environment variable takes a core module, not an already encoded
-component. An invalid path or module fails the test. With the variable
-unset, the test loads the previously built component for compatibility.
+Linux CI runs both of these filtered invocations after its workspace and
+example test suites. It builds the guest once with the command above (using
+`--target-dir` under `$RUNNER_TEMP`) and exports the same variable, so no test
+compilation or Rust-to-Wasm toolchain is added to the ordinary suites.
+
+#### Optional C ABI fixture
+
+`tests/guest.c` is a freestanding Canonical ABI implementation of the same
+plugin. It has no component metadata of its own, so the test embeds
+`crates/vanora-plugin-sdk/wit` with `wit_component::embed_component_metadata`
+before encoding. The check is opt-in and is never a substitute for the Rust
+guest in CI:
+
+```sh
+cargo test --locked --manifest-path examples/Cargo.toml \
+  -p vanora-plugin-grill-me --test wasm_component -- --ignored c_abi_guest
+```
+
+#### Loading the plugin in Vanora
+
+`plugin.json` names `plugin.wasm` as the runtime entry, which is not checked in.
+Build it, including the component wrapping, into the package directory:
+
+```sh
+vanora plugin dev examples/plugins/grill-me --once
+```
+
+That writes `examples/plugins/grill-me/plugin.wasm`, which the package's
+`.gitignore` excludes. Load it by installing or linking the package directory
+as described in [`docs/tui-plugins.md`](../../../docs/tui-plugins.md).
 
 ## Acceptance Criteria
 

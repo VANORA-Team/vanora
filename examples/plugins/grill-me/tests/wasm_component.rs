@@ -1,5 +1,11 @@
-//! Builds and verifies `examples/plugins/grill-me/plugin.wasm` inside real `wasmtime`
+//! Builds the grill-me guest outside the source tree and verifies it inside real `wasmtime`
 //! against the plugin SDK's WIT contract (`vanora:plugin@2.0.0`).
+//!
+//! Two entry points build the guest on demand: the SDK's Rust guest through
+//! `VANORA_GRILL_ME_CORE_WASM` (the same convention the Vanora host smoke test uses) and the
+//! optional hand-written C ABI fixture in `tests/guest.c` through `clang`. Both tests are
+//! ignored by default so that the ordinary example suite needs neither the
+//! `wasm32-unknown-unknown` target nor a C toolchain.
 
 use std::{
     collections::BTreeMap,
@@ -181,6 +187,65 @@ fn wit_dir() -> PathBuf {
     manifest_dir().join("../../../crates/vanora-plugin-sdk/wit")
 }
 
+/// Encodes a core module into a component, embedding the WIT world first when asked to.
+///
+/// The SDK's Rust guest carries its own world metadata, so it is encoded without help; a guest
+/// built against a stale SDK fails here instead of loading a mismatched component. A
+/// freestanding `clang --target=wasm32` module has no metadata, so the C fixture gets the WIT
+/// embedded by the test.
+fn encode_component(core_wasm: &[u8], embed_wit: bool) -> Vec<u8> {
+    let mut core_wasm = core_wasm.to_vec();
+    if embed_wit {
+        let mut resolve = Resolve::default();
+        let (pkg_id, _) = resolve
+            .push_dir(wit_dir())
+            .expect("parse wit/vanora.wit directory");
+        let world_id = resolve
+            .select_world(&[pkg_id], Some("vanora-plugin"))
+            .expect("select world vanora-plugin");
+
+        wit_component::embed_component_metadata(
+            &mut core_wasm,
+            &resolve,
+            world_id,
+            StringEncoding::UTF8,
+            false,
+        )
+        .expect("embed WIT component metadata");
+    }
+
+    ComponentEncoder::default()
+        .module(&core_wasm)
+        .expect("load core module into ComponentEncoder")
+        .validate(true)
+        .encode()
+        .expect("encode validated Wasm Component")
+}
+
+/// Encodes the guest built from the Rust sources of this package.
+///
+/// `VANORA_GRILL_ME_CORE_WASM` must point at the `wasm32-unknown-unknown` core module that
+/// `cargo build --release --manifest-path examples/Cargo.toml -p vanora-plugin-grill-me
+/// --target wasm32-unknown-unknown` produces. The module must be a core module, not an
+/// already encoded component; its own metadata determines the component's world.
+fn build_component_from_rust_guest() -> Vec<u8> {
+    let path = PathBuf::from(std::env::var_os("VANORA_GRILL_ME_CORE_WASM").expect(
+        "set VANORA_GRILL_ME_CORE_WASM to the guest built with --target wasm32-unknown-unknown; \
+         see README.md for the exact command",
+    ));
+    let core_wasm = fs::read(&path).unwrap_or_else(|err| {
+        panic!(
+            "cannot read VANORA_GRILL_ME_CORE_WASM {}: {err}",
+            path.display()
+        )
+    });
+    assert!(
+        core_wasm.starts_with(b"\0asm\x01\0\0\0"),
+        "expected a core module built for wasm32-unknown-unknown"
+    );
+    encode_component(&core_wasm, false)
+}
+
 fn build_component_from_c_guest() -> Vec<u8> {
     let temp = tempfile::tempdir().expect("tempdir");
     let core_wasm_path = temp.path().join("core.wasm");
@@ -210,35 +275,13 @@ fn build_component_from_c_guest() -> Vec<u8> {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let mut core_wasm = fs::read(&core_wasm_path).expect("read core.wasm");
+    let core_wasm = fs::read(&core_wasm_path).expect("read core.wasm");
 
     // Sanity-check that `wat` can also parse WAT round-trip utilities in the workspace.
     let empty_wat = wat::parse_str("(module)").expect("wat sanity parse");
     assert!(!empty_wat.is_empty());
 
-    let mut resolve = Resolve::default();
-    let (pkg_id, _) = resolve
-        .push_dir(wit_dir())
-        .expect("parse wit/vanora.wit directory");
-    let world_id = resolve
-        .select_world(&[pkg_id], Some("vanora-plugin"))
-        .expect("select world vanora-plugin");
-
-    wit_component::embed_component_metadata(
-        &mut core_wasm,
-        &resolve,
-        world_id,
-        StringEncoding::UTF8,
-        false,
-    )
-    .expect("embed WIT component metadata");
-
-    ComponentEncoder::default()
-        .module(&core_wasm)
-        .expect("load core module into ComponentEncoder")
-        .validate(true)
-        .encode()
-        .expect("encode validated Wasm Component")
+    encode_component(&core_wasm, true)
 }
 
 fn make_ctx(session_id: &str) -> SessionCtx {
@@ -250,25 +293,17 @@ fn make_ctx(session_id: &str) -> SessionCtx {
     }
 }
 
-#[test]
-fn plugin_wasm_component_executes_full_grill_me_workflow_in_wasmtime() {
-    let wasm_path = manifest_dir().join("plugin.wasm");
-    if std::env::var_os("GRILL_ME_WRITE_WASM").is_some() || !wasm_path.exists() {
-        let built = build_component_from_c_guest();
-        fs::write(&wasm_path, &built).expect("write examples/plugins/grill-me/plugin.wasm");
-    }
-
-    let wasm_bytes = fs::read(&wasm_path).expect("read examples/plugins/grill-me/plugin.wasm");
+fn instantiate_guest(wasm_bytes: &[u8]) -> (Store<WasmTestHost>, VanoraPlugin) {
     assert!(
         wasm_bytes.len() > 8 && &wasm_bytes[0..4] == b"\0asm",
-        "plugin.wasm must have valid Wasm magic header"
+        "the guest must start with the Wasm magic header"
     );
 
     let mut config = Config::new();
     config.wasm_component_model(true);
     let engine = Engine::new(&config).expect("create wasmtime Engine");
     let component =
-        Component::from_binary(&engine, &wasm_bytes).expect("compile plugin.wasm component");
+        Component::from_binary(&engine, wasm_bytes).expect("compile the guest component");
 
     let mut linker = Linker::<WasmTestHost>::new(&engine);
     VanoraPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |state| state)
@@ -277,6 +312,12 @@ fn plugin_wasm_component_executes_full_grill_me_workflow_in_wasmtime() {
     let mut store = Store::new(&engine, WasmTestHost::default());
     let instance = VanoraPlugin::instantiate(&mut store, &component, &linker)
         .expect("instantiate grill-me component");
+    (store, instance)
+}
+
+/// Runs the complete grill-me workflow against an encoded component.
+fn assert_full_grill_me_workflow(wasm_bytes: &[u8]) {
+    let (mut store, instance) = instantiate_guest(wasm_bytes);
 
     // 1. Activate & verify registrations.
     let reg_raw = instance
@@ -462,19 +503,9 @@ fn plugin_wasm_component_executes_full_grill_me_workflow_in_wasmtime() {
     assert!(!store.data().logs.is_empty());
 }
 
-#[test]
-fn plugin_wasm_matches_rust_sdk_output_byte_for_byte() {
-    let wasm_bytes = fs::read(manifest_dir().join("plugin.wasm"))
-        .expect("read examples/plugins/grill-me/plugin.wasm");
-    let mut config = Config::new();
-    config.wasm_component_model(true);
-    let engine = Engine::new(&config).unwrap();
-    let component = Component::from_binary(&engine, &wasm_bytes).unwrap();
-    let mut linker = Linker::<WasmTestHost>::new(&engine);
-    VanoraPlugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s).unwrap();
-    let mut store = Store::new(&engine, WasmTestHost::default());
-    let instance = VanoraPlugin::instantiate(&mut store, &component, &linker).unwrap();
-
+/// Compares the Wasm guest with the SDK's native runner step by step.
+fn assert_rust_sdk_parity(wasm_bytes: &[u8]) {
+    let (mut store, instance) = instantiate_guest(wasm_bytes);
     let mock = vanora_plugin_sdk::MockHost::new();
     let runner = vanora_plugin_grill_me::plugin_runner();
 
@@ -560,6 +591,32 @@ fn plugin_wasm_matches_rust_sdk_output_byte_for_byte() {
         String::from_utf8(store.data().files.get("GRILL-ME.md").unwrap().clone()).unwrap();
     let rust_md = mock.read_written_string("GRILL-ME.md").unwrap();
     assert_eq!(wasm_md, rust_md);
+}
+
+/// Exercises the guest built from this package's Rust sources, the same bytes the Rust SDK ships.
+#[test]
+#[ignore = "needs a source-built guest in VANORA_GRILL_ME_CORE_WASM (Linux CI runs it with --ignored)"]
+fn source_built_rust_guest_executes_full_grill_me_workflow() {
+    assert_full_grill_me_workflow(&build_component_from_rust_guest());
+}
+
+/// Repeats the full workflow for the freestanding C ABI fixture in `tests/guest.c`.
+///
+/// This is an optional portability check: it needs `clang` with the `wasm32` target and is
+/// ignored by default, so neither CI nor contributors need a C toolchain for the ordinary
+/// suite. The Rust guest above is the authoritative source check.
+#[test]
+#[ignore = "optional C ABI fixture; needs clang --target=wasm32"]
+fn c_abi_guest_executes_full_grill_me_workflow() {
+    assert_full_grill_me_workflow(&build_component_from_c_guest());
+}
+
+/// Compares the Rust guest with the SDK's native runner step by step, so a Wasm-only regression
+/// cannot hide behind matching host output.
+#[test]
+#[ignore = "needs a source-built guest in VANORA_GRILL_ME_CORE_WASM (Linux CI runs it with --ignored)"]
+fn source_built_rust_guest_matches_rust_sdk_output() {
+    assert_rust_sdk_parity(&build_component_from_rust_guest());
 }
 
 #[test]

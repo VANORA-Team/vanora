@@ -134,8 +134,11 @@ fn test_session_run_config(workspace: &Path, transport: Arc<MockTransport>) -> R
     }
 }
 
-fn stage_source_built_grill_me(raw_manifest: &str) -> Option<tempfile::TempDir> {
-    let path = PathBuf::from(std::env::var_os("VANORA_GRILL_ME_CORE_WASM")?);
+fn stage_source_built_grill_me(raw_manifest: &str) -> tempfile::TempDir {
+    let path = PathBuf::from(std::env::var_os("VANORA_GRILL_ME_CORE_WASM").expect(
+        "set VANORA_GRILL_ME_CORE_WASM to the guest `cargo build --target wasm32-unknown-unknown` \
+         emits; see examples/plugins/grill-me/README.md",
+    ));
     let core = fs::read(&path).unwrap_or_else(|err| {
         panic!(
             "cannot read VANORA_GRILL_ME_CORE_WASM {}: {err}",
@@ -156,15 +159,23 @@ fn stage_source_built_grill_me(raw_manifest: &str) -> Option<tempfile::TempDir> 
     let package = tempdir().expect("temporary plugin directory");
     fs::write(package.path().join("plugin.json"), raw_manifest).expect("stage manifest");
     fs::write(package.path().join("plugin.wasm"), component).expect("stage component");
-    Some(package)
+    package
 }
 
+/// Smoke check that the SDK's own Rust guest registers and runs in the real `PluginManager`.
+///
+/// The test encodes the guest supplied in `VANORA_GRILL_ME_CORE_WASM`, so the ordinary
+/// suite never needs the `wasm32-unknown-unknown` target. Linux CI builds the guest in a
+/// separate step and runs this test with `--ignored`.
 #[tokio::test]
+#[ignore = "needs a source-built guest in VANORA_GRILL_ME_CORE_WASM (Linux CI runs it with --ignored)"]
 async fn real_grill_me_wasm_plugin_executes_command_records_turns_and_writes_confined_markdown() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
         .expect("workspace root");
+    // Only the package's manifest is read from the source tree; the guest binary is built
+    // elsewhere so that no test reads or writes `plugin.wasm` next to the sources.
     let grill_dir = repo_root.join("examples/plugins/grill-me");
     let raw_manifest =
         fs::read_to_string(grill_dir.join("plugin.json")).expect("grill-me plugin.json");
@@ -173,16 +184,13 @@ async fn real_grill_me_wasm_plugin_executes_command_records_turns_and_writes_con
     assert_eq!(manifest.api_version, 2);
     assert_eq!(manifest.id, "grill-me");
 
-    let source_package = stage_source_built_grill_me(&raw_manifest);
-    let plugin_root = source_package
-        .as_ref()
-        .map_or(grill_dir.as_path(), tempfile::TempDir::path);
+    let package = stage_source_built_grill_me(&raw_manifest);
 
     let mut manager = PluginManager::empty();
     manager
-        .load_plugin(manifest, plugin_root.to_path_buf())
+        .load_plugin(manifest, package.path().to_path_buf())
         .await
-        .expect("load real grill-me plugin.wasm");
+        .expect("load the source-built grill-me guest");
     assert_eq!(manager.len(), 1);
     assert!(manager.commands().any(|c| c.name == "grill-me"));
     assert!(manager.tools().any(|t| t.name == "grill_record_turns"));
