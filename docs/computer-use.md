@@ -240,7 +240,6 @@ powershell -NoProfile -File crates/vanora/src/desktop/windows/smoke.ps1 -VanoraP
 | `--verify-provider <dir>` | `-VerifyProvider <dir>` | Saves model-delivered PNG and receipt via loopback provider. |
 | `--verify-input <dir>` | `-VerifyInput <dir>` | End-to-end click, drag, move, scroll, F5, and text entry. |
 | `--verify-clipboard` | `-VerifyClipboard` | Unicode paste into a native editor (overwrites clipboard). |
-| `--verify-revocation` | `-VerifySessionLock` | Interactive screen lock (plus Accessibility / Screen Recording toggle on macOS). |
 | `--verify-native-picker` | `-NativePicker` | System source picker cancel, observation, and input rejection (`-NativePickerDisplayControl` adds monitor control on Windows; run macOS with Screen Recording off). |
 | `--verify-negative-origin` | *(arrange secondary monitor left/above)* | Negative-origin display coordinate mapping and crop clicks. |
 | — | `-VerifyMixedDpi` | Cross-DPI window move, stale-frame rejection, and fresh crop clicks. |

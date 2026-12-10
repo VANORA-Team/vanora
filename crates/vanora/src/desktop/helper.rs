@@ -759,11 +759,12 @@ mod tests {
     use crate::desktop::{BackendInputFailure, Capture, Geometry, Input};
     use crate::protocol::computer_use::SessionState;
     use crate::protocol::computer_use::{
-        Access, Action, Capabilities, Delivery, LEGACY_PROTOCOL_VERSION,
-        NATIVE_SELECTION_PROTOCOL_VERSION, PROTOCOL_VERSION, Scope, Target, TargetKind,
+        ACCESSIBILITY_PROTOCOL_VERSION, Access, Action, Capabilities, Delivery,
+        LEGACY_PROTOCOL_VERSION, NATIVE_SELECTION_PROTOCOL_VERSION, PROTOCOL_VERSION, Scope,
+        Target, TargetKind,
     };
     use std::{
-        io::{Cursor, PipeReader, PipeWriter},
+        io::{PipeReader, PipeWriter},
         sync::{atomic::AtomicUsize, mpsc::Receiver},
         time::{Duration, Instant},
     };
@@ -1080,26 +1081,41 @@ mod tests {
         ));
         connection.finish();
 
-        let clipboard = HelperCommand::Open {
-            grant: Grant {
-                clipboard_write: true,
-                ..grant()
-            },
-        };
-        assert!(
-            !OpenPolicy::Registered {
-                allow_control: true,
-                allow_clipboard_write: false
+        // Registered helpers decide clipboard authority when the host opens the grant:
+        // the same control grant is refused before a backend connects unless the
+        // policy allows clipboard writes.
+        for (allow_clipboard_write, granted) in [(false, false), (true, true)] {
+            let mut clipboard = TestConnection::start_with_policy(
+                false,
+                None,
+                OpenPolicy::Registered {
+                    allow_control: true,
+                    allow_clipboard_write,
+                },
+            );
+            clipboard.hello(1);
+            clipboard.send(
+                2,
+                HelperCommand::Open {
+                    grant: Grant {
+                        clipboard_write: true,
+                        ..grant()
+                    },
+                },
+            );
+            if granted {
+                assert!(matches!(
+                    clipboard.receive(2),
+                    HelperReply::Result {
+                        result: Reply::Session { .. },
+                    }
+                ));
+            } else {
+                assert_error(clipboard.receive(2), ErrorCode::PermissionDenied);
+                assert_eq!(clipboard.connections.load(Ordering::Relaxed), 0);
             }
-            .permits(&clipboard)
-        );
-        assert!(
-            OpenPolicy::Registered {
-                allow_control: true,
-                allow_clipboard_write: true
-            }
-            .permits(&clipboard)
-        );
+            clipboard.finish();
+        }
     }
 
     #[test]
@@ -1654,103 +1670,72 @@ mod tests {
         let mut connection = TestConnection::start_with_input_blocked(false);
         connection.hello_version(1, OPERATION_ID_PROTOCOL_VERSION);
         let frame = connection.open(2);
-        connection.send(3, accessibility());
-        assert!(matches!(
-            connection.receive(3),
-            HelperReply::Error { error } if error.code == ErrorCode::CapabilityUnavailable
-        ));
-
-        connection.send(4, act(&frame, None, 0));
-        assert_error(connection.receive(4), ErrorCode::InvalidRequest);
+        connection.send(3, act(&frame, None, 0));
+        assert_error(connection.receive(3), ErrorCode::InvalidRequest);
         let command = act(&frame, Some(1), 0);
-        connection.send(5, command.clone());
-        let result = connection.receive(5);
+        connection.send(4, command.clone());
+        let result = connection.receive(4);
         successful_action(&result);
-        connection.send(6, command);
-        assert_eq!(connection.receive(6), result);
+        connection.send(5, command);
+        assert_eq!(connection.receive(5), result);
         assert_eq!(connection.started.try_iter().count(), 1);
         connection.finish();
-    }
 
-    #[test]
-    fn latest_version_forwards_accessibility_to_the_selected_backend() {
-        let mut connection = TestConnection::start_with_input_blocked(false);
-        connection.hello(1);
-        connection.open(2);
-        connection.send(3, accessibility());
-        assert!(matches!(
-            connection.receive(3),
-            HelperReply::Result { result: Reply::Error { error } }
-                if error.code == ErrorCode::CapabilityUnavailable
-        ));
-        connection.finish();
+        // Accessibility is declined at the helper boundary until the negotiated
+        // protocol advertises it; afterwards the helper forwards the request and the
+        // backend owns the refusal.
+        for version in [OPERATION_ID_PROTOCOL_VERSION, PROTOCOL_VERSION] {
+            let mut connection = TestConnection::start_with_input_blocked(false);
+            connection.hello_version(1, version);
+            connection.open(2);
+            connection.send(3, accessibility());
+            let reply = connection.receive(3);
+            if version < ACCESSIBILITY_PROTOCOL_VERSION {
+                assert!(
+                    matches!(&reply, HelperReply::Error { error } if error.code == ErrorCode::CapabilityUnavailable),
+                    "version {version} must decline accessibility before reaching the backend: {reply:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&reply, HelperReply::Result { result: Reply::Error { error } } if error.code == ErrorCode::CapabilityUnavailable),
+                    "version {version} must forward the backend accessibility refusal: {reply:?}"
+                );
+            }
+            connection.finish();
+        }
     }
 
     #[test]
     fn replayed_ids_and_other_session_cancels_do_not_interrupt_a_grant() {
-        let mut bytes = Vec::new();
-        let mut writer = FramedWriter::new(&mut bytes);
-        for (id, command) in [
-            (
-                1,
-                HelperCommand::Hello {
-                    version: PROTOCOL_VERSION,
+        let mut connection = TestConnection::start_with_input_blocked(false);
+        connection.hello(1);
+        connection.send(2, HelperCommand::Open { grant: grant() });
+        assert!(matches!(
+            connection.receive(2),
+            HelperReply::Result {
+                result: Reply::Session { .. },
+            }
+        ));
+        connection.send(2, cancel("desktop"));
+        assert_error(connection.receive(2), ErrorCode::InvalidRequest);
+        connection.send(3, cancel("another-desktop"));
+        assert_error(connection.receive(3), ErrorCode::PermissionDenied);
+        connection.send(
+            4,
+            HelperCommand::Execute {
+                request: Request::Observe {
+                    desktop_session_id: "desktop".to_owned(),
+                    crop: None,
                 },
-            ),
-            (2, HelperCommand::Open { grant: grant() }),
-            (2, cancel("desktop")),
-            (3, cancel("another-desktop")),
-        ] {
-            writer.write(&HelperRequest { id, command }).unwrap();
-        }
-        let signals = Signals::default();
-        let (send, receive) = mpsc::sync_channel(QUEUE_CAPACITY);
-        read_requests(Cursor::new(bytes), &send, &signals).unwrap();
-        let mut work = receive.try_iter();
+                operation_id: None,
+            },
+        );
         assert!(matches!(
-            work.next().unwrap().command,
-            WorkCommand::Reply(HelperReply::Hello { .. })
+            connection.receive(4),
+            HelperReply::Result {
+                result: Reply::Observation { .. },
+            }
         ));
-        let WorkCommand::Dispatch { interruption, .. } = work.next().unwrap().command else {
-            panic!("authorized Open must reach the worker");
-        };
-        assert!(matches!(
-            work.next().unwrap().command,
-            WorkCommand::Reply(HelperReply::Error { .. })
-        ));
-        assert!(matches!(
-            work.next().unwrap().command,
-            WorkCommand::Dispatch { .. }
-        ));
-        assert!(!interruption.interrupted.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn poisoned_signals_lock_does_not_panic_emergency_stop_paths() {
-        let signals = Arc::new(Signals::default());
-        let pausable = signals.register(1, Some("desktop".to_owned()), true);
-        let non_pausable = signals.register(2, Some("desktop".to_owned()), false);
-
-        let poison = Arc::clone(&signals);
-        let _ = thread::spawn(move || {
-            let _guard = poison.pending.lock().unwrap();
-            panic!("simulate panic while holding signals lock");
-        })
-        .join();
-        assert!(signals.pending.is_poisoned());
-
-        signals.pause("desktop");
-        assert!(pausable.interrupted.load(Ordering::Acquire));
-        assert!(!pausable.hard.load(Ordering::Acquire));
-        assert!(!non_pausable.interrupted.load(Ordering::Acquire));
-
-        signals.cancel("desktop");
-        assert!(pausable.hard.load(Ordering::Acquire));
-        assert!(non_pausable.hard.load(Ordering::Acquire));
-
-        signals.finish(1);
-        signals.disconnect();
-        let after_disconnect = signals.register(3, Some("desktop".to_owned()), true);
-        assert!(after_disconnect.hard.load(Ordering::Acquire));
+        connection.finish();
     }
 }

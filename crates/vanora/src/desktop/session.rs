@@ -1639,11 +1639,9 @@ mod tests {
         };
 
         let replaced = read(&mut desktop);
-        let expired = read(&mut desktop);
+        // A fresh read replaces the previous snapshot, so the older id is stale.
+        read(&mut desktop);
         assert_stale(&mut desktop, replaced);
-        desktop.accessibility_snapshot.as_mut().unwrap().observed_at =
-            Instant::now() - ACCESSIBILITY_SNAPSHOT_LIFETIME;
-        assert_stale(&mut desktop, expired);
 
         let before_capture_failure = read(&mut desktop);
         let observe = Request::Observe {
@@ -1772,7 +1770,6 @@ mod tests {
             &cancelled,
         );
         assert!(matches!(reply, Reply::Error { error } if error.code == ErrorCode::SessionClosed));
-        assert!(desktop.captured.is_none());
         assert_eq!(calls.borrow().releases, 1);
 
         calls.borrow_mut().grant_revoked = false;

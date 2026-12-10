@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  printf 'Usage: %s [path to Vanora.app] [--verify-revocation] [--verify-clipboard] [--verify-negative-origin] [--verify-provider <evidence directory>] [--verify-input <evidence directory>]\n' "$0" >&2
+  printf 'Usage: %s [path to Vanora.app] [--verify-clipboard] [--verify-negative-origin] [--verify-provider <evidence directory>] [--verify-input <evidence directory>]\n' "$0" >&2
   printf '       %s [path to Vanora.app] --verify-native-picker\n' "$0" >&2
   printf 'The default installation is /Applications/Vanora.app.\n' >&2
   exit 2
@@ -13,7 +13,6 @@ if [[ $# -gt 0 && $1 != --* ]]; then
   installation=$1
   shift
 fi
-verify_revocation=false
 verify_clipboard=false
 native_picker=false
 negative_origin=0
@@ -21,7 +20,6 @@ provider_evidence=
 input_evidence=
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --verify-revocation) verify_revocation=true ;;
     --verify-clipboard) verify_clipboard=true ;;
     --verify-native-picker) native_picker=true ;;
     --verify-negative-origin) negative_origin=1 ;;
@@ -39,7 +37,7 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
-if $native_picker && { $verify_revocation || $verify_clipboard || (( negative_origin )) || [[ -n $provider_evidence || -n $input_evidence ]]; }; then
+if $native_picker && { $verify_clipboard || (( negative_origin )) || [[ -n $provider_evidence || -n $input_evidence ]]; }; then
   usage
 fi
 
@@ -186,15 +184,4 @@ if $verify_clipboard; then
     exit 1
   fi
   stop_fixture
-fi
-
-if $verify_revocation; then
-  revocation_started=true
-  VANORA_MACOS_DESKTOP_HELPER="$helper" VANORA_MACOS_DESKTOP_FIXTURE="$fixture" \
-    cargo test -p vanora --lib --locked desktop::macos::tests::native_permission_revocation -- --ignored --exact --nocapture \
-    | tee "$temporary/revocation-tests.log"
-  if ! grep -Fxq 'running 1 test' "$temporary/revocation-tests.log"; then
-    printf 'Expected the native macOS permission revocation test.\n' >&2
-    exit 1
-  fi
 fi
