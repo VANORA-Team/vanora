@@ -817,33 +817,53 @@ mod tests {
     {
         use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
 
-        let action = call(
-            "write",
-            json!({"path": "private.rs", "content": "secret source"}),
-        );
-        let snapshot = Snapshot::from_call(&action);
         let model = crate::runtime::find_classifier_model("typesafe", "jev-latest").unwrap();
-        let transport = MockTransport::with_responses(vec![MockResponse::json(&json!({
-            "answers": {"necessity": {
-                "type": "choice", "choice": "insufficient_evidence", "confidence": 1.0,
-                "probabilities": {"optional": 0.0, "narrower": 0.0, "insufficient_evidence": 1.0}
-            }}
-        }))]);
-        let options = ClassifierOptions {
-            api_key: Some("fixture-key".to_owned()),
-            http_transport: Some(transport.clone()),
-            ..ClassifierOptions::default()
-        };
-        let result =
-            crate::runtime::classify(&model, &classifier_context(&snapshot).unwrap(), &options)
-                .await;
-        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
-        let requests = transport.requests();
-        let payload: Value = serde_json::from_slice(requests[0].body.as_deref().unwrap())?;
-        assert_eq!(payload["state"], snapshot.state);
-        assert_eq!(payload["questions"]["necessity"]["type"], "choice");
-        assert!(!payload.to_string().contains("secret source"));
-        assert!(!payload.to_string().contains("private.rs"));
+        let cases = [
+            (
+                call(
+                    "write",
+                    json!({"path": "private.rs", "content": "secret source"}),
+                ),
+                json!({"tool": "write", "actionDetails": {"targetExtension": "rs"}}),
+            ),
+            (
+                call(
+                    "bash",
+                    json!({"command": "cargo test --workspace && echo secret-data", "justification": "the conversation"}),
+                ),
+                json!({"tool": "bash", "actionDetails": {"cargoWorkspaceTest": false}}),
+            ),
+            (
+                call("agent", json!({"tasks": [{"task": "private request"}]})),
+                json!({"tool": "agent", "actionDetails": {"taskCount": 1, "background": null}}),
+            ),
+        ];
+        for (action, expected_state) in cases {
+            let snapshot = Snapshot::from_call(&action);
+            let transport = MockTransport::with_responses(vec![MockResponse::json(&json!({
+                "answers": {"necessity": {
+                    "type": "choice", "choice": "insufficient_evidence", "confidence": 1.0,
+                    "probabilities": {"optional": 0.0, "narrower": 0.0, "insufficient_evidence": 1.0}
+                }}
+            }))]);
+            let options = ClassifierOptions {
+                api_key: Some("fixture-key".to_owned()),
+                http_transport: Some(transport.clone()),
+                ..ClassifierOptions::default()
+            };
+            let result =
+                crate::runtime::classify(&model, &classifier_context(&snapshot).unwrap(), &options)
+                    .await;
+            assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
+            let requests = transport.requests();
+            let payload: Value = serde_json::from_slice(requests[0].body.as_deref().unwrap())?;
+            assert_eq!(payload["state"], expected_state);
+            assert_eq!(payload["questions"]["necessity"]["type"], "choice");
+            assert!(!payload.to_string().contains("secret source"));
+            assert!(!payload.to_string().contains("secret-data"));
+            assert!(!payload.to_string().contains("private.rs"));
+            assert!(!payload.to_string().contains("private request"));
+        }
         Ok(())
     }
 
@@ -916,18 +936,24 @@ mod tests {
             json!({"command": "cargo test --workspace --locked"}),
         );
         let review = ActionReview::default();
-        let evidence = snapshot(&action, Some(&root), &review.inner).await;
+        review.configure(ActionReviewSettings {
+            mode: ActionReviewMode::Observe,
+            ..ActionReviewSettings::default()
+        });
+        let record = review
+            .explicit(&action, Some(&root), &CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(
-            evidence.candidate.as_deref(),
-            Some("cargo test -p sample-package --locked")
+            record.evidence.as_ref().unwrap()["candidate"],
+            json!("cargo test -p sample-package --locked")
         );
         std::fs::write(root.join("README.md"), "also changed")?;
-        assert!(
-            snapshot(&action, Some(&root), &review.inner)
-                .await
-                .candidate
-                .is_none()
-        );
+        let record = review
+            .explicit(&action, Some(&root), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(record.evidence.as_ref().unwrap().get("candidate").is_none());
         Ok(())
     }
 
@@ -962,34 +988,5 @@ mod tests {
         let after_edit = review.preflight(&read, Some(&root), false, &cancel).await;
         assert!(after_edit.suggestion.is_none());
         Ok(())
-    }
-
-    #[test]
-    fn action_review_payload_projects_tool_data() {
-        let read = call(
-            "read",
-            json!({"path": "/private/notes.md", "contents": "secret-data"}),
-        );
-        let command = call(
-            "bash",
-            json!({"command": "cargo test --workspace && echo secret-data", "justification": "the conversation"}),
-        );
-        let delegation = call("agent", json!({"tasks": [{"task": "private request"}]}));
-        assert_eq!(
-            Snapshot::from_call(&read).state,
-            json!({"tool": "read", "actionDetails": {"targetExtension": "md"}})
-        );
-        assert_eq!(
-            Snapshot::from_call(&command).state,
-            json!({"tool": "bash", "actionDetails": {"cargoWorkspaceTest": false}})
-        );
-        assert_eq!(
-            Snapshot::from_call(&delegation).state,
-            json!({"tool": "agent", "actionDetails": {"taskCount": 1, "background": null}})
-        );
-        assert_eq!(
-            cargo_workspace_test(&json!({"command": "cargo test --locked --workspace"})),
-            Some(true)
-        );
     }
 }

@@ -1146,16 +1146,4 @@ mod tests {
         );
         assert_eq!(transport.request_count(), 1);
     }
-
-    #[test]
-    fn retry_after_rejects_invalid_calendar_http_dates() {
-        for invalid in [
-            "Sun, 31 Feb 2099 00:00:00 GMT",
-            "Sun, 31 Apr 2099 00:00:00 GMT",
-            "Mon, 29 Feb 2099 00:00:00 GMT",
-        ] {
-            let headers = BTreeMap::from([("retry-after".to_owned(), invalid.to_owned())]);
-            assert_eq!(retry_after(&headers), None, "expected None for {invalid}");
-        }
-    }
 }

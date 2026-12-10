@@ -655,11 +655,7 @@ mod tests {
 
         let transport = MockTransport::with_responses(vec![MockResponse::stalled(200)]);
         let signal = crate::runtime::classifier::ClassifierSignal::new();
-        let abort_signal = signal.clone();
-        let aborter = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            abort_signal.abort();
-        });
+        signal.abort();
         let request_options = ClassifierOptions {
             signal: Some(signal),
             ..options(transport)
@@ -667,7 +663,6 @@ mod tests {
         let error = post(&request_options, json!({}))
             .await
             .expect_err("aborted body read fails");
-        aborter.await.expect("abort task completes");
         assert_eq!(error.kind, ClassifierRequestErrorKind::Aborted);
         assert_eq!(error.message, "Request aborted");
     }

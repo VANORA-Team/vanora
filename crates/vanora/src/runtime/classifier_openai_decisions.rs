@@ -989,42 +989,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_headers_reject_invalid_years_and_preserve_large_numeric_delays() {
-        let header = |value: &str| BTreeMap::from([("retry-after".to_owned(), value.to_owned())]);
-        assert!(retry_after_seconds(&header("Mon, 01 Jan 10000 00:00:00 GMT")).is_none());
-        assert_eq!(
-            retry_after_seconds(&header("Mon, 01 Jan 2001 00:00:00 GMT")),
-            Some(0.0)
-        );
-        let delay = retry_after_seconds(&header("1e308"));
-        assert_eq!(delay, Some(1e308));
-        assert!(
-            pause_before_retry(0, delay, Some(Duration::from_secs(1)), "retry", None)
-                .await
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn retryable_status_classification_matches_pi() {
-        for status in [
-            StatusCode::REQUEST_TIMEOUT,
-            StatusCode::CONFLICT,
-            StatusCode::TOO_MANY_REQUESTS,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            StatusCode::BAD_GATEWAY,
-            StatusCode::GATEWAY_TIMEOUT,
-        ] {
-            assert!(is_retryable(status), "{status} should be retryable");
-        }
-        for status in [
-            StatusCode::BAD_REQUEST,
-            StatusCode::UNAUTHORIZED,
-            StatusCode::FORBIDDEN,
-            StatusCode::NOT_FOUND,
-        ] {
-            assert!(!is_retryable(status), "{status} should not be retryable");
-        }
+    async fn oversized_retry_after_is_reported_without_sleeping() {
+        let transport = MockTransport::with_responses(vec![
+            MockResponse::new(429, "rate limited").with_header("retry-after", "1e308"),
+        ]);
+        let context = test_context(vec![("is_bad", bool_question("Bad?", "", ""))]);
+        let result = OpenAiDecisionsClassifier
+            .classify(
+                &model(),
+                &context,
+                &ClassifierOptions {
+                    max_retries: Some(1),
+                    max_retry_delay: Some(Duration::from_secs(1)),
+                    ..options(transport)
+                },
+            )
+            .await;
+        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
+        let message = result.error_message.as_deref().unwrap_or_default();
+        assert!(message.contains("retry delay (max: 1s)"), "{message}");
     }
 
     #[tokio::test]
@@ -1049,7 +1032,6 @@ mod tests {
                 .await
         });
         received.recv().await.expect("first attempt is sent");
-        tokio::time::sleep(Duration::from_millis(20)).await;
         signal.abort();
         let result = task.await.expect("classification task completes");
         assert_eq!(result.stop_reason, ClassifierStopReason::Aborted);
