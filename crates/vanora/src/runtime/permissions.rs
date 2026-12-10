@@ -699,7 +699,8 @@ impl RuleMatcher {
     pub fn matches(&self, call: &PermissionCall<'_>, action: RuleAction) -> bool {
         match self {
             Self::Tool(tool) => {
-                call.name.eq_ignore_ascii_case(tool)
+                let canonical = crate::protocol::browser_use::canonical_tool_name;
+                canonical(call.name).eq_ignore_ascii_case(canonical(tool))
                     || (tool == "process"
                         && (call.name.eq_ignore_ascii_case("bash")
                             || call.name.eq_ignore_ascii_case("write_stdin")))
@@ -1812,7 +1813,8 @@ pub(crate) fn decide_with_approval_kind(
         return Decision::deny("the read-only sandbox denies file writes");
     }
     if context.axes.sandbox_mode == SandboxMode::ReadOnly
-        && call.name == crate::protocol::browser::TOOL_NAME
+        && crate::protocol::browser_use::canonical_tool_name(call.name)
+            == crate::protocol::browser_use::TOOL_NAME
     {
         return Decision::deny("the read-only session denies browser control");
     }
@@ -2423,6 +2425,26 @@ mod tests {
             &PermissionCall::new("mcp__my_server__other", &json!({})),
             RuleAction::Deny
         ));
+    }
+
+    #[test]
+    fn browser_aliases_match_the_same_rules_without_changing_rule_precedence() {
+        let input = json!({"action": "tabs"});
+        let rules = rules(r#"{"allow":["browser_use"],"ask":["Browser"],"deny":["BROWSER_USE"]}"#);
+        for name in ["browser", "browser_use"] {
+            let call = PermissionCall::new(name, &input);
+            assert!(rules.allow_match(&call).is_some());
+            assert!(rules.ask_match(&call).is_some());
+            assert!(rules.deny_match(&call).is_some());
+            let axes = PermissionAxes::new(SandboxMode::DangerFullAccess, ApprovalPolicy::Never);
+            let context = PermissionContext::new(axes, Boundary::OutsideSandbox, &rules);
+            let decision = decide(&call, &context);
+            assert_eq!(decision.action, DecisionAction::Deny);
+            assert!(
+                decision.reason.contains("denied by permission rule"),
+                "{decision:?}"
+            );
+        }
     }
 
     #[test]

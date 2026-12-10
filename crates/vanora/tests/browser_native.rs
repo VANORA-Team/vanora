@@ -7,8 +7,8 @@ use tokio::{
     net::TcpListener,
     task::JoinHandle,
 };
-use vanora::browser::{Browser, NavigationPolicy};
-use vanora::protocol::browser::{
+use vanora::browser_use::{Browser, NavigationPolicy};
+use vanora::protocol::browser_use::{
     Delivery, Engine, ErrorCode, LaunchOptions, Reply, Request, Snapshot, Tab,
 };
 

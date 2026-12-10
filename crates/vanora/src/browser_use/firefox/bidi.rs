@@ -2,7 +2,7 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use crate::protocol::browser::{ErrorCode, Failure};
+use crate::protocol::browser_use::{ErrorCode, Failure};
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;

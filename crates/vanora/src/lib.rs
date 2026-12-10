@@ -4,7 +4,7 @@
 //! command line, runs the headless modes, and hands interactive invocations to
 //! the TUI. `main.rs` only starts the process.
 
-pub mod browser;
+pub mod browser_use;
 pub mod cli;
 pub mod client;
 pub mod desktop;
@@ -14,3 +14,6 @@ pub mod runtime;
 pub mod server;
 pub mod tui;
 pub mod wasm_host;
+
+/// Managed-browser backend under its historical module name.
+pub use browser_use as browser;

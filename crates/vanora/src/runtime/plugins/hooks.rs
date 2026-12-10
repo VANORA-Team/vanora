@@ -350,6 +350,7 @@ impl<'a> HookBus<'a> {
                 let plugin_allow: HashSet<String> = items
                     .iter()
                     .filter_map(Value::as_str)
+                    .map(crate::protocol::browser_use::canonical_tool_name)
                     .map(str::to_owned)
                     .collect();
                 match &mut mask.allow_tools {
@@ -359,7 +360,8 @@ impl<'a> HookBus<'a> {
             }
             if let Some(Value::Array(items)) = hide_field {
                 for name in items.iter().filter_map(Value::as_str) {
-                    mask.hide_tools.insert(name.to_owned());
+                    mask.hide_tools
+                        .insert(crate::protocol::browser_use::canonical_tool_name(name).to_owned());
                 }
             }
         }

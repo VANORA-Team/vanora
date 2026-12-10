@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use crate::protocol::browser::{
+use crate::protocol::browser_use::{
     Delivery, Engine, ErrorCode, Failure, LaunchOptions, Reply, Request, Screenshot, Tab,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};

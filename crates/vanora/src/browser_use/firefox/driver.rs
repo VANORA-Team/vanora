@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use crate::protocol::browser::{Engine, ErrorCode, Failure, LaunchOptions};
+use crate::protocol::browser_use::{Engine, ErrorCode, Failure, LaunchOptions};
 use reqwest::{Client, Method};
 use serde_json::{Value, json};
 use tokio::{
@@ -17,7 +17,7 @@ use tokio::{
 };
 use url::{Host, Url};
 
-use crate::browser::profile::Profile;
+use crate::browser_use::profile::Profile;
 
 use super::process::Process;
 
@@ -352,7 +352,7 @@ mod tests {
     async fn firefox_owner_death_reclaims_driver_and_profile() {
         use std::{os::unix::process::ExitStatusExt, path::PathBuf};
 
-        use crate::protocol::browser::Engine;
+        use crate::protocol::browser_use::Engine;
         use tokio::{net::TcpStream, process::Command};
         use tokio_tungstenite::tungstenite::{
             Error as WebSocketError, client::IntoClientRequest, http::header::ORIGIN,
@@ -478,7 +478,7 @@ mod tests {
     async fn firefox_reports_a_closed_idle_browser_with_a_live_driver() {
         use std::path::PathBuf;
 
-        use crate::protocol::browser::Engine;
+        use crate::protocol::browser_use::Engine;
 
         use super::super::{Bidi, Firefox};
 
@@ -498,7 +498,7 @@ mod tests {
             bidi: Bidi::connect(&socket).await.unwrap(),
             driver,
             version,
-            policy: crate::browser::NavigationPolicy::default(),
+            policy: crate::browser_use::NavigationPolicy::default(),
             observations: Default::default(),
             snapshot_id: 0,
         };
@@ -525,7 +525,7 @@ mod tests {
     #[test]
     fn firefox_prefs_disable_automatic_file_downloads() {
         let options = LaunchOptions {
-            engine: crate::protocol::browser::Engine::Firefox,
+            engine: crate::protocol::browser_use::Engine::Firefox,
             headless: true,
             browser_path: None,
             driver_path: None,
@@ -550,7 +550,7 @@ mod tests {
 
         let started = Instant::now();
         let error = match Driver::start(&LaunchOptions {
-            engine: crate::protocol::browser::Engine::Firefox,
+            engine: crate::protocol::browser_use::Engine::Firefox,
             headless: true,
             browser_path: None,
             driver_path: Some(Path::new("/bin/false").to_owned()),

@@ -6,13 +6,13 @@ mod transport;
 
 use std::{collections::HashMap, ffi::OsString, time::Duration};
 
-use crate::protocol::browser::{
+use crate::protocol::browser_use::{
     Delivery, Element, Engine, ErrorCode, Failure, LaunchOptions, Reply, Request, Snapshot, Tab,
 };
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, timeout};
 
-use crate::browser::{
+use crate::browser_use::{
     NavigationPolicy, is_controllable_url, profile::Profile, validate_landing_url,
     validate_navigation_url,
 };
@@ -611,7 +611,7 @@ impl Chromium {
             )
             .await?;
         self.ensure_document(&session, &document).await?;
-        crate::browser::screenshot(tab, required_string(&captured, "data")?)
+        crate::browser_use::screenshot(tab, required_string(&captured, "data")?)
     }
 
     fn invalidate_refs(&mut self, tab_id: &str) {

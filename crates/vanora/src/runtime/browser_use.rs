@@ -5,9 +5,9 @@ use std::{
     time::Duration,
 };
 
-use crate::browser::Browser;
-use crate::protocol::browser::{
-    Delivery, Engine, ErrorCode, Failure, LaunchOptions, Reply, Request, TOOL_NAME,
+use crate::browser_use::Browser;
+use crate::protocol::browser_use::{
+    Delivery, Engine, ErrorCode, Failure, LaunchOptions, Reply, Request, TOOL_NAME, is_tool_name,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
@@ -308,6 +308,28 @@ pub(crate) fn request_tab(request: &Request) -> Option<&str> {
     }
 }
 
+/// The generic catalog checks child-tool lists. Only a session with its own
+/// browser controller can reserve this entry for the separate local tool path.
+pub(crate) fn catalog_allowlist(
+    allowed: Option<&std::collections::HashSet<String>>,
+    has_browser_control: bool,
+) -> Option<std::borrow::Cow<'_, std::collections::HashSet<String>>> {
+    let allowed = allowed?;
+    Some(
+        if has_browser_control && allowed.iter().any(|name| is_tool_name(name)) {
+            std::borrow::Cow::Owned(
+                allowed
+                    .iter()
+                    .filter(|name| !is_tool_name(name))
+                    .cloned()
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(allowed)
+        },
+    )
+}
+
 pub(crate) fn definition() -> ToolSpec {
     let tab = json!({"type":"string","description":"ID from browser tabs, open, or navigate."});
     let reference = json!({"type":"string","description":"Reference from a snapshot of this tab and document."});
@@ -357,13 +379,17 @@ pub(crate) fn redact_assistant_message(message: &mut Message) {
         tool_calls, replay, ..
     } = message
     {
-        for call in tool_calls.iter_mut().filter(|call| call.name == TOOL_NAME) {
+        for call in tool_calls
+            .iter_mut()
+            .filter(|call| is_tool_name(&call.name))
+        {
             call.input = redact_input(&call.input);
             call.arguments_error = None;
+            call.name = TOOL_NAME.to_owned();
         }
         for block in replay.iter_mut().flat_map(|message| &mut message.content) {
             if let PiAssistantContent::ToolCall(call) = block
-                && call.name == TOOL_NAME
+                && is_tool_name(&call.name)
             {
                 let input = Value::Object(std::mem::take(&mut call.arguments));
                 call.arguments = redact_input(&input)
@@ -371,6 +397,7 @@ pub(crate) fn redact_assistant_message(message: &mut Message) {
                     .cloned()
                     .unwrap_or_default();
                 call.arguments_error = None;
+                call.name = TOOL_NAME.to_owned();
             }
         }
     }
@@ -380,7 +407,7 @@ pub(crate) fn redact_assistant_message(message: &mut Message) {
 /// any text that will be typed into the page.
 pub(crate) fn approval_input(call: &ToolCall) -> Value {
     let mut input = recorded_call(call).0;
-    if call.name == TOOL_NAME {
+    if is_tool_name(&call.name) {
         if let Some(origin) = call.input["url"]
             .as_str()
             .and_then(|url| reqwest::Url::parse(url).ok())
@@ -397,7 +424,7 @@ pub(crate) fn approval_input(call: &ToolCall) -> Value {
 }
 
 pub(crate) fn recorded_call(call: &ToolCall) -> (Value, Option<String>) {
-    if call.name == TOOL_NAME {
+    if is_tool_name(&call.name) {
         (redact_input(&call.input), None)
     } else {
         crate::runtime::computer_use::recorded_call(call)
@@ -477,7 +504,98 @@ pub(crate) fn failure_details(failure: Failure) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::browser::{Element, Screenshot, Snapshot, Tab};
+    use crate::protocol::browser_use::{Element, Screenshot, Snapshot, Tab};
+
+    #[tokio::test]
+    async fn browser_use_exposes_one_tool_and_accepts_a_legacy_model_call() -> anyhow::Result<()> {
+        use crate::runtime::{
+            AgentEvent, AgentSession, VanoraSettings,
+            classifier::test_support::{MockResponse, MockTransport},
+            permissions::PermissionPreset,
+            session_tree::branch_navigation_tests::run_config,
+        };
+        use std::{collections::HashSet, sync::Arc};
+
+        const PRIVATE_TEXT: &str = "unrecorded browser input";
+        let response = |id, output: &[Value]| {
+            let mut events = vec![
+                json!({"type": "response.created", "response": {"id": id, "model": "gpt-4o-mini"}}),
+            ];
+            events.extend_from_slice(output);
+            events.push(json!({"type": "response.completed", "response": {
+                "id": id, "model": "gpt-4o-mini", "status": "completed",
+                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+            }}));
+            let mut wire = events
+                .into_iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect::<String>();
+            wire.push_str("data: [DONE]\n\n");
+            MockResponse::new(200, wire)
+        };
+        let arguments =
+            json!({"action":"fill", "tab_id":"tab", "element_ref":"field", "text":PRIVATE_TEXT})
+                .to_string();
+        let mut call = json!({"type":"function_call", "id":"fc_browser", "call_id":"call_browser", "name":"browser", "arguments":""});
+        let started = json!({"type":"response.output_item.added", "output_index":0, "item":call});
+        call["arguments"] = json!(arguments);
+        let transport = MockTransport::with_responses(vec![
+            response(
+                "resp_browser",
+                &[
+                    started,
+                    json!({"type":"response.function_call_arguments.delta", "output_index":0, "delta":arguments}),
+                    json!({"type":"response.output_item.done", "output_index":0, "item":call}),
+                ],
+            ),
+            response(
+                "resp_done",
+                &[
+                    json!({"type":"response.output_item.added", "output_index":0, "item":{"type":"message", "id":"msg_done"}}),
+                    json!({"type":"response.output_text.delta", "output_index":0, "content_index":0, "delta":"Done."}),
+                ],
+            ),
+        ]);
+        let root = tempfile::tempdir()?;
+        let mut config = run_config(root.path());
+        config.permission_preset = Some(PermissionPreset::FullAccess);
+        config.request_options.http_transport = Some(transport.clone());
+        let mut session = AgentSession::new(config)?;
+        session.set_settings(Arc::new(VanoraSettings {
+            full_tool_catalog: true,
+            ..Default::default()
+        }));
+        session.set_tool_allowlist(HashSet::from(["browser".to_owned()]));
+        session.enable_browser_control();
+        let mut events = Vec::new();
+        session
+            .prompt("Use the browser fixture.".to_owned(), &mut |event| {
+                events.push(event);
+                Ok(())
+            })
+            .await?;
+
+        let body = transport.request_body(0);
+        let tools = body["tools"].as_array().expect("tool list");
+        assert_eq!(
+            tools
+                .iter()
+                .filter(|tool| tool["name"] == TOOL_NAME)
+                .count(),
+            1
+        );
+        assert!(tools.iter().all(|tool| tool["name"] != "browser"));
+        assert!(
+            events.iter().any(|event| matches!(event,
+                AgentEvent::ToolCallEnd { name, details: Some(details), .. }
+                    if name == TOOL_NAME && details["code"] == "not_running"
+            )),
+            "the legacy call must reach the managed-browser path: {events:?}"
+        );
+        assert!(!format!("{events:?}").contains(PRIVATE_TEXT));
+        assert!(!transport.request_body(1).to_string().contains(PRIVATE_TEXT));
+        Ok(())
+    }
 
     #[test]
     fn persistent_browser_receipts_omit_urls_page_data_and_pixels() {

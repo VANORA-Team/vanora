@@ -4,7 +4,23 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-pub const TOOL_NAME: &str = "browser";
+/// The model-facing tool name for the managed browser.
+pub const TOOL_NAME: &str = "browser_use";
+
+/// The previous tool name. It stays accepted so recorded transcripts and saved
+/// tool rules written before the rename keep working.
+pub(crate) const LEGACY_TOOL_NAME: &str = "browser";
+
+/// Map a recorded tool name onto the canonical one. Only the aliases below are
+/// recognized; every other name is returned unchanged.
+pub(crate) fn canonical_tool_name(name: &str) -> &str {
+    if is_tool_name(name) { TOOL_NAME } else { name }
+}
+
+/// Tool rule matching is case-insensitive, so alias detection is too.
+pub(crate) fn is_tool_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(TOOL_NAME) || name.eq_ignore_ascii_case(LEGACY_TOOL_NAME)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -194,6 +210,17 @@ impl std::error::Error for Failure {}
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_the_managed_browser_aliases_canonicalize() {
+        assert_eq!(canonical_tool_name("browser_use"), "browser_use");
+        assert_eq!(canonical_tool_name("browser"), "browser_use");
+        assert_eq!(canonical_tool_name("Browser"), "browser_use");
+        assert_eq!(canonical_tool_name("BROWSER_USE"), "browser_use");
+        assert_eq!(canonical_tool_name("computer_use"), "computer_use");
+        assert_eq!(canonical_tool_name("browser_start"), "browser_start");
+        assert_eq!(canonical_tool_name("browse"), "browse");
+    }
 
     #[test]
     fn requests_require_an_explicit_tab_for_input() {

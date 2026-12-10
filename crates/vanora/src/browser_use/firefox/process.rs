@@ -4,7 +4,7 @@ use std::{io, path::Path, time::Duration};
 
 use tokio::process::{Child, Command};
 
-use crate::browser::profile::Profile;
+use crate::browser_use::profile::Profile;
 
 #[cfg(unix)]
 use std::{io::Write, os::fd::AsRawFd, process::Stdio};
@@ -325,7 +325,7 @@ mod tests {
 
     #[tokio::test]
     async fn early_exit_closes_stdout_and_stderr_immediately_without_hanging() {
-        let mut profile = Profile::create(crate::protocol::browser::Engine::Firefox).unwrap();
+        let mut profile = Profile::create(crate::protocol::browser_use::Engine::Firefox).unwrap();
         let mut command = Process::command(Path::new("/bin/false"));
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut process = Process::spawn(command, &mut profile).unwrap();

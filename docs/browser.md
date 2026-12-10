@@ -1,9 +1,15 @@
 # Managed browser control
 
-The `browser` tool operates an already-running managed browser owned by the
+The `browser_use` tool operates an already-running managed browser owned by the
 session; it does not launch a browser process itself. Managed Chromium and
 Firefox instances use isolated temporary profiles that are removed on shutdown
 (and reclaimed on the next Firefox launch after an interrupted startup).
+
+The tool was previously named `browser`. Saved tool rules and recorded
+transcripts that still use `browser` keep working and are treated as
+`browser_use`; tool names match case-insensitively. The stdio lifecycle
+requests (`browser_start`, `browser_status`, and `browser_stop`) keep their
+names because they are not tool calls.
 
 ## Agent workflow
 

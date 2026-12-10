@@ -343,7 +343,7 @@ async fn request_permission(
     let interaction = interaction.for_tool_call(&call.id);
     let permission_request = interaction.request(InteractionKind::Permission {
         tool_name: call.name.clone(),
-        input: crate::runtime::browser::approval_input(call),
+        input: crate::runtime::browser_use::approval_input(call),
         reason: Some(reason.to_owned()),
         prefix_rule: prefix.as_ref().map(|grant| grant.prefix.clone()),
         requested_by: None,

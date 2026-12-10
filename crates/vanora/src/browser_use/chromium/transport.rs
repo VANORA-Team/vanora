@@ -1,6 +1,6 @@
 use std::{collections::HashMap, fs::File, io, time::Duration};
 
-use crate::protocol::browser::{ErrorCode, Failure};
+use crate::protocol::browser_use::{ErrorCode, Failure};
 use serde_json::{Value, json};
 use tokio::{
     fs::File as AsyncFile,

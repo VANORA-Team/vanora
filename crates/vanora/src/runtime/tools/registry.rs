@@ -532,13 +532,23 @@ pub(crate) const PARENT_ONLY_TOOL_NAMES: &[&str] = &[
     "team_task_update",
     "team_task_claim",
     "team_task_list",
-    crate::protocol::browser::TOOL_NAME,
+    crate::protocol::browser_use::TOOL_NAME,
 ];
 
-/// Resolve the legacy `process` entry in tool lists to the current shell tools.
-pub(crate) fn normalize_shell_tool_names(mut tools: HashSet<String>) -> HashSet<String> {
+/// Resolve legacy entries in configured tool lists without registering alias tools.
+pub(crate) fn normalize_tool_names(mut tools: HashSet<String>) -> HashSet<String> {
     if tools.remove("process") {
         tools.extend(["bash".to_owned(), "write_stdin".to_owned()]);
+    }
+    let mut browser = false;
+    tools.retain(|name| {
+        let matches = crate::protocol::browser_use::canonical_tool_name(name)
+            == crate::protocol::browser_use::TOOL_NAME;
+        browser |= matches;
+        !matches
+    });
+    if browser {
+        tools.insert(crate::protocol::browser_use::TOOL_NAME.to_owned());
     }
     tools
 }
@@ -550,7 +560,8 @@ pub(crate) fn definitions_for(allowed_tools: Option<&HashSet<String>>) -> Result
     };
 
     for name in allowed_tools {
-        if PARENT_ONLY_TOOL_NAMES.contains(&name.as_str()) {
+        if PARENT_ONLY_TOOL_NAMES.contains(&crate::protocol::browser_use::canonical_tool_name(name))
+        {
             bail!("child agents cannot invoke orchestration tool {name:?}");
         }
         if name != crate::runtime::computer_use::TOOL_NAME
@@ -574,7 +585,8 @@ pub(crate) fn is_reserved_builtin_tool_name(name: &str) -> bool {
     normalized.eq_ignore_ascii_case(SESSION_SEARCH_TOOL_NAME)
         || normalized.eq_ignore_ascii_case(host_coordination::TOOL_NAME)
         || normalized.eq_ignore_ascii_case(crate::runtime::computer_use::TOOL_NAME)
-        || normalized.eq_ignore_ascii_case(crate::protocol::browser::TOOL_NAME)
+        || crate::protocol::browser_use::canonical_tool_name(normalized)
+            == crate::protocol::browser_use::TOOL_NAME
         || matches!(
             lower.as_str(),
             "glob" | "process" | "subagent" | "history" | "workflow_directory"
@@ -624,7 +636,8 @@ pub(crate) fn definitions_for_with_plugins(
         return Ok(definitions);
     };
     for name in allowed_tools {
-        if PARENT_ONLY_TOOL_NAMES.contains(&name.as_str()) {
+        if PARENT_ONLY_TOOL_NAMES.contains(&crate::protocol::browser_use::canonical_tool_name(name))
+        {
             bail!("child agents cannot invoke the parent-only tool {name:?}");
         }
         if name != crate::runtime::computer_use::TOOL_NAME
@@ -637,4 +650,28 @@ pub(crate) fn definitions_for_with_plugins(
         .into_iter()
         .filter(|tool| allowed_tools.contains(&tool.name))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_aliases_share_one_allowlist_entry_and_remain_parent_only() {
+        let names = HashSet::from([
+            "browser".to_owned(),
+            "browser_use".to_owned(),
+            "read".to_owned(),
+        ]);
+        assert_eq!(
+            normalize_tool_names(names),
+            HashSet::from(["browser_use".to_owned(), "read".to_owned()])
+        );
+        for name in ["browser", "browser_use"] {
+            assert!(is_reserved_builtin_tool_name(name));
+            let allowed = HashSet::from([name.to_owned()]);
+            let error = definitions_for(Some(&allowed)).expect_err("both aliases are parent-only");
+            assert!(error.to_string().contains("child agents cannot invoke"));
+        }
+    }
 }

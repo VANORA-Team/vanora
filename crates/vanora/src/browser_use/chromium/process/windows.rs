@@ -141,18 +141,18 @@ fn new_job() -> io::Result<OwnedHandle> {
     Ok(job)
 }
 
-pub(in crate::browser::chromium) struct Process {
+pub(in crate::browser_use::chromium) struct Process {
     process: OwnedHandle,
     job: OwnedHandle,
 }
 
 impl Process {
-    pub(in crate::browser::chromium) fn is_running(&mut self) -> bool {
+    pub(in crate::browser_use::chromium) fn is_running(&mut self) -> bool {
         // SAFETY: We only observe the owned process handle with zero timeout.
         unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_TIMEOUT }
     }
 
-    pub(in crate::browser::chromium) fn terminate(&mut self) -> io::Result<()> {
+    pub(in crate::browser_use::chromium) fn terminate(&mut self) -> io::Result<()> {
         // SAFETY: The job only contains this browser and its descendants.
         check(unsafe { TerminateJobObject(self.job.as_raw_handle(), 1) })?;
         // SAFETY: The owned process handle stays valid during the bounded wait.

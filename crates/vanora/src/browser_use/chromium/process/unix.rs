@@ -78,10 +78,10 @@ fn duplicate(fd: std::os::fd::RawFd) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(duplicate) })
 }
 
-pub(in crate::browser::chromium) struct Process(Option<Child>);
+pub(in crate::browser_use::chromium) struct Process(Option<Child>);
 
 impl Process {
-    pub(in crate::browser::chromium) fn is_running(&mut self) -> bool {
+    pub(in crate::browser_use::chromium) fn is_running(&mut self) -> bool {
         let Some(child) = &self.0 else {
             return false;
         };
@@ -99,7 +99,7 @@ impl Process {
         }
     }
 
-    pub(in crate::browser::chromium) fn terminate(&mut self) -> io::Result<()> {
+    pub(in crate::browser_use::chromium) fn terminate(&mut self) -> io::Result<()> {
         let Some(mut child) = self.0.take() else {
             return Ok(());
         };

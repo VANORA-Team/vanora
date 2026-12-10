@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::protocol::browser::Engine;
+use crate::protocol::browser_use::Engine;
 use tempfile::TempDir;
 
 const OWNER_FILE: &str = "browser-pid";

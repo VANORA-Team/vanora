@@ -297,7 +297,7 @@ where
         };
 
         if index != first_unfinished || !first_was_started {
-            let (input, arguments_error) = crate::runtime::browser::recorded_call(call);
+            let (input, arguments_error) = crate::runtime::browser_use::recorded_call(call);
             sink(AgentEvent::ToolCallStart {
                 id: call.id.clone(),
                 name: call.name.clone(),

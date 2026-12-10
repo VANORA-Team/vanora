@@ -90,7 +90,10 @@ const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
     ("web_search", "find current public information"),
     ("web_fetch", "read a known URL"),
     ("create_preview", "publish an interactive HTML preview"),
-    ("browser", "test or inspect a live web UI"),
+    (
+        crate::protocol::browser_use::TOOL_NAME,
+        "test or inspect a live web UI",
+    ),
     ("computer_use", "operate an authorized desktop"),
     ("host_tasks", "coordinate with the connected Host"),
 ];
@@ -365,7 +368,11 @@ fn restored_tool_search_names(messages: &[Message]) -> Vec<&str> {
         else {
             continue;
         };
-        for name in loaded.iter().filter_map(Value::as_str) {
+        for name in loaded
+            .iter()
+            .filter_map(Value::as_str)
+            .map(crate::protocol::browser_use::canonical_tool_name)
+        {
             if seen.insert(name) {
                 names.push(name);
             }
@@ -414,7 +421,8 @@ pub(super) fn search_and_load_tools(
                 .filter(|tool| !active_names.contains(tool.name.as_str())),
         )
         .collect::<Vec<_>>();
-    let matches = if let Some(index) = candidates.iter().position(|tool| tool.name == query) {
+    let exact = crate::protocol::browser_use::canonical_tool_name(query);
+    let matches = if let Some(index) = candidates.iter().position(|tool| tool.name == exact) {
         vec![index]
     } else {
         crate::runtime::codemode::search_tool_specs(query, limit, &candidates)
@@ -569,6 +577,44 @@ mod tests {
                 .len(),
             7
         );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_browser_searches_restore_only_the_canonical_tool() -> Result<()> {
+        let mcp = McpClientManager::empty(std::env::current_dir()?);
+        let mut catalog = ModelToolCatalog::new(&mcp, None, None, CodeModeMode::On, false, true)?;
+        catalog.add_optional(crate::runtime::browser_use::definition());
+        let result = tool_result_message_with_details(
+            &ToolCall {
+                id: "saved".to_owned(),
+                name: "tool_search".to_owned(),
+                input: serde_json::json!({"query":"browser"}),
+                arguments_error: None,
+            },
+            "old browser tool selection".to_owned(),
+            false,
+            None,
+            serde_json::json!({"loaded":["browser", "browser_use"]}),
+        );
+        let restored = catalog.visible(&[result], &mcp, None, false, false, |_| false);
+        assert_eq!(
+            restored
+                .iter()
+                .filter(|tool| tool.name == "browser_use")
+                .count(),
+            1
+        );
+        assert!(restored.iter().all(|tool| tool.name != "browser"));
+        let mut active = catalog.visible(&[], &mcp, None, false, false, |_| false);
+        let names = active.iter().map(|tool| tool.name.clone()).collect();
+        let (_, loaded) = search_and_load_tools(
+            &serde_json::json!({"query":"browser"}),
+            &mut active,
+            &names,
+            &catalog.deferred,
+        )?;
+        assert_eq!(loaded, ["browser_use"]);
         Ok(())
     }
 

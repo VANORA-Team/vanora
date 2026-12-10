@@ -31,7 +31,7 @@ use serde_json::Value;
 use std::io;
 
 pub mod ask;
-pub mod browser;
+pub mod browser_use;
 pub mod commands;
 pub mod computer_use;
 pub mod durable;
@@ -41,6 +41,8 @@ pub mod lan;
 pub mod participants;
 
 pub use ask::{AskAnswer, AskOption, AskQuestion};
+/// Managed-browser request types under their historical module name.
+pub use browser_use as browser;
 pub use participants::{
     ANY_PARTICIPANT_ID, InteractionTarget, MAX_PARTICIPANT_NAME_CHARS, MessageAuthor,
     MessageIntent, ParticipantRole, RoomMessageClass, SessionParticipant,

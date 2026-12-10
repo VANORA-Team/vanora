@@ -166,10 +166,9 @@ pub(crate) enum RunPromptOutcome {
 }
 
 fn is_private_tool(name: &str) -> bool {
-    matches!(
-        name,
-        crate::runtime::computer_use::TOOL_NAME | crate::protocol::browser::TOOL_NAME
-    )
+    name == crate::runtime::computer_use::TOOL_NAME
+        || crate::protocol::browser_use::canonical_tool_name(name)
+            == crate::protocol::browser_use::TOOL_NAME
 }
 
 fn redact_assistant_message_secrets(
@@ -660,10 +659,12 @@ async fn run_prompt_body(
         )
     });
     let _team_run = _team_run.flatten();
+    let catalog_allowlist =
+        crate::runtime::browser_use::catalog_allowlist(allowed_tools, browser.is_some());
     let mut catalog = ModelToolCatalog::new(
         mcp,
         plugins,
-        allowed_tools,
+        catalog_allowlist.as_deref(),
         subagent_config.codemode_mode,
         session_search.is_some(),
         compact_tool_catalog,
@@ -725,14 +726,18 @@ async fn run_prompt_body(
             && !permissions.plan.is_active()
             && permissions.effective_sandbox_mode()
                 != crate::runtime::permissions::SandboxMode::ReadOnly
-            && allowed_tools.is_none_or(|tools| tools.contains(crate::protocol::browser::TOOL_NAME))
+            && allowed_tools.is_none_or(|tools| {
+                tools
+                    .iter()
+                    .any(|name| crate::protocol::browser_use::is_tool_name(name))
+            })
     });
     if browser.is_some() {
-        catalog.add_optional(crate::runtime::browser::definition());
+        catalog.add_optional(crate::runtime::browser_use::definition());
     }
     let mut browser_observations: Vec<(
         String,
-        crate::runtime::browser::Observation,
+        crate::runtime::browser_use::Observation,
         CancellationToken,
     )> = Vec::new();
     let mut desktop_frame: Option<(String, PiInputContent)> = None;
@@ -1417,7 +1422,8 @@ async fn run_prompt_body(
                         AssistantStreamEvent::ToolCallStart {
                             content_index,
                             id,
-                            name,
+                            name: crate::protocol::browser_use::canonical_tool_name(&name)
+                                .to_owned(),
                             arguments: String::new(),
                         }
                     }
@@ -1433,15 +1439,18 @@ async fn run_prompt_body(
                         arguments,
                         ..
                     } if is_private_tool(&name) => {
-                        let arguments = if name == crate::protocol::browser::TOOL_NAME {
-                            crate::runtime::browser::redact_input(&arguments)
+                        let canonical_name =
+                            crate::protocol::browser_use::canonical_tool_name(&name);
+                        let arguments = if canonical_name == crate::protocol::browser_use::TOOL_NAME
+                        {
+                            crate::runtime::browser_use::redact_input(&arguments)
                         } else {
                             crate::runtime::computer_use::redact_input(&arguments)
                         };
                         AssistantStreamEvent::ToolCallEnd {
                             content_index,
                             id,
-                            name,
+                            name: canonical_name.to_owned(),
                             arguments,
                             arguments_error: None,
                         }
@@ -1631,7 +1640,7 @@ async fn run_prompt_body(
         let thinking_level = request_options
             .reasoning
             .map(|level| format!("{level:?}").to_ascii_lowercase());
-        let (mut assistant_message, tool_calls) = assistant_message_from_completion(
+        let (mut assistant_message, mut tool_calls) = assistant_message_from_completion(
             &completion,
             provider_id,
             api,
@@ -1642,7 +1651,13 @@ async fn run_prompt_body(
             Some(duration.as_millis().min(u128::from(u64::MAX)) as u64),
         );
         crate::runtime::computer_use::redact_assistant_message(&mut assistant_message);
-        crate::runtime::browser::redact_assistant_message(&mut assistant_message);
+        crate::runtime::browser_use::redact_assistant_message(&mut assistant_message);
+        for call in &mut tool_calls {
+            let name = crate::protocol::browser_use::canonical_tool_name(&call.name);
+            if name != call.name {
+                call.name = name.to_owned();
+            }
+        }
         if let Some(redactor) = redactor {
             redact_assistant_message_secrets(&mut assistant_message, redactor);
         }
@@ -2229,7 +2244,7 @@ async fn run_prompt_body(
                     return Ok(RunPromptOutcome::Completed(true));
                 }
 
-                let (input, arguments_error) = crate::runtime::browser::recorded_call(call);
+                let (input, arguments_error) = crate::runtime::browser_use::recorded_call(call);
                 sink(AgentEvent::ToolCallStart {
                     id: call.id.clone(),
                     name: call.name.clone(),
@@ -2370,7 +2385,7 @@ async fn run_prompt_body(
                     return Ok(RunPromptOutcome::Completed(true));
                 }
 
-                let (input, arguments_error) = crate::runtime::browser::recorded_call(call);
+                let (input, arguments_error) = crate::runtime::browser_use::recorded_call(call);
                 sink(AgentEvent::ToolCallStart {
                     id: call.id.clone(),
                     name: call.name.clone(),
@@ -2441,10 +2456,10 @@ async fn run_prompt_body(
                     continue;
                 }
 
-                if call.name == crate::protocol::browser::TOOL_NAME
+                if call.name == crate::protocol::browser_use::TOOL_NAME
                     && let (Some(browser), Some(lifetime)) = (browser, browser_lifetime.as_ref())
                 {
-                    use crate::protocol::browser::{ErrorCode, Failure, Request};
+                    use crate::protocol::browser_use::{ErrorCode, Failure, Request};
 
                     let started_at = Instant::now();
                     let mut tool_clock = GoalWorkClock::new(request_goal_id, started_at);
@@ -2477,7 +2492,7 @@ async fn run_prompt_body(
                                     Ok(request) => {
                                         if request.is_mutating() {
                                             let target =
-                                                crate::runtime::browser::request_tab(&request);
+                                                crate::runtime::browser_use::request_tab(&request);
                                             browser_observations.retain(|(_, observation, _)| {
                                                 observation
                                                     .tab_id
@@ -2515,7 +2530,7 @@ async fn run_prompt_body(
                     let (details, is_error) = match result {
                         Ok((reply, lifetime)) => {
                             let (details, observation) =
-                                crate::runtime::browser::split_reply(reply);
+                                crate::runtime::browser_use::split_reply(reply);
                             if let Some(observation) = observation {
                                 // Keep a bounded set of observations for this batch only.
                                 if browser_observations.len() == 4 {
@@ -2525,7 +2540,7 @@ async fn run_prompt_body(
                             }
                             (details, false)
                         }
-                        Err(error) => (crate::runtime::browser::failure_details(error), true),
+                        Err(error) => (crate::runtime::browser_use::failure_details(error), true),
                     };
                     let duration_ms =
                         Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);

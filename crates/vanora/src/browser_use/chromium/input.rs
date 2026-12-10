@@ -1,4 +1,4 @@
-use crate::protocol::browser::{ErrorCode, Failure, Reply};
+use crate::protocol::browser_use::{ErrorCode, Failure, Reply};
 use serde_json::{Value, json};
 
 use super::{Chromium, Document, ElementHandle, as_unknown, delivered, required_string};
@@ -412,7 +412,7 @@ fn unsupported_key() -> Failure {
 
 #[cfg(test)]
 mod tests {
-    use crate::protocol::browser::Delivery;
+    use crate::protocol::browser_use::Delivery;
 
     use super::*;
 

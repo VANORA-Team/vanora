@@ -81,7 +81,7 @@ pub struct AgentSession {
     pub(crate) retry_control: RetryControlHandle,
     pub(crate) bash_control: BashControlHandle,
     pub(crate) computer_use: crate::runtime::ComputerUseControl,
-    pub(crate) browser: Option<crate::runtime::browser::BrowserOwner>,
+    pub(crate) browser: Option<crate::runtime::browser_use::BrowserOwner>,
     pub(crate) queue: AgentQueueHandle,
     pub(crate) pending_switch: PendingSwitchHandle,
     pub(crate) mcp: mcp::McpClientManager,
@@ -662,7 +662,7 @@ impl AgentSession {
         let control = self
             .browser
             .get_or_insert_with(|| {
-                crate::runtime::browser::BrowserOwner(crate::runtime::BrowserControl::default())
+                crate::runtime::browser_use::BrowserOwner(crate::runtime::BrowserControl::default())
             })
             .0
             .clone();
@@ -752,10 +752,14 @@ impl AgentSession {
     }
 
     pub(super) fn model_tool_specs(&self) -> Result<Vec<model::ToolSpec>> {
+        let catalog_allowlist = crate::runtime::browser_use::catalog_allowlist(
+            self.tool_allowlist.as_ref(),
+            self.browser.is_some(),
+        );
         let mut catalog = agent::ModelToolCatalog::new(
             &self.mcp,
             Some(self.plugins.as_ref()),
-            self.tool_allowlist.as_ref(),
+            catalog_allowlist.as_deref(),
             self.subagent_config.codemode_mode,
             self.session_search_enabled && self.persistence.is_some(),
             self.compact_tool_catalog(),
@@ -1717,7 +1721,7 @@ impl AgentSession {
 
     /// Limit model tool use to the named tools for this session. An empty list disables tools.
     pub fn set_tool_allowlist(&mut self, tools: std::collections::HashSet<String>) {
-        self.tool_allowlist = Some(crate::runtime::tools::normalize_shell_tool_names(tools));
+        self.tool_allowlist = Some(crate::runtime::tools::normalize_tool_names(tools));
         self.invalidate_context_usage();
     }
 

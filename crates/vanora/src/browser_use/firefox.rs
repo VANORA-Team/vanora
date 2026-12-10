@@ -6,14 +6,14 @@ mod process;
 
 use std::collections::HashMap;
 
-use crate::protocol::browser::{
+use crate::protocol::browser_use::{
     Delivery, Element, ErrorCode, Failure, LaunchOptions, Reply, Request, Snapshot, Tab,
 };
 use bidi::Bidi;
 use driver::{Driver, Started};
 use serde_json::{Value, json};
 
-use crate::browser::{
+use crate::browser_use::{
     NavigationPolicy, is_controllable_url, validate_landing_url, validate_navigation_url,
 };
 
@@ -387,7 +387,7 @@ impl Firefox {
         if before != self.document(context).await? {
             return Err(target_changed());
         }
-        crate::browser::screenshot(tab, string_field(&result, "data")?)
+        crate::browser_use::screenshot(tab, string_field(&result, "data")?)
     }
 
     async fn prepare_element(
@@ -789,7 +789,7 @@ fn operation_failed(error: Failure, default: ErrorCode) -> Failure {
 mod tests {
     use std::path::PathBuf;
 
-    use crate::protocol::browser::Engine;
+    use crate::protocol::browser_use::Engine;
 
     use super::*;
 

@@ -29,7 +29,7 @@ mod write_stdin;
 
 pub(crate) use registry::{
     PARENT_ONLY_TOOL_NAMES, definitions, definitions_for, definitions_for_with_plugins,
-    is_reserved_builtin_tool_name, normalize_shell_tool_names,
+    is_reserved_builtin_tool_name, normalize_tool_names,
 };
 pub(crate) use web::{SearchSession, search_disabled_by_env};
 
@@ -1749,7 +1749,14 @@ fn session_permission_key(
         }
     }
     input.sort_all_objects();
-    grant_key("exact", &call.name, root, permissions, boundary, &input)
+    let grant_name = if crate::protocol::browser_use::canonical_tool_name(&call.name)
+        == crate::protocol::browser_use::TOOL_NAME
+    {
+        crate::protocol::browser_use::LEGACY_TOOL_NAME
+    } else {
+        &call.name
+    };
+    grant_key("exact", grant_name, root, permissions, boundary, &input)
 }
 
 pub(crate) fn grant_key(
@@ -3683,9 +3690,8 @@ async fn run_child_agent(
     } else {
         definition.tools.iter().cloned().collect::<HashSet<_>>()
     };
-    let allowed_tools = normalize_shell_tool_names(allowed_tools);
-    let disallowed =
-        normalize_shell_tool_names(definition.disallowed_tools.iter().cloned().collect());
+    let allowed_tools = normalize_tool_names(allowed_tools);
+    let disallowed = normalize_tool_names(definition.disallowed_tools.iter().cloned().collect());
     let mut allowed_tools = allowed_tools
         .difference(&disallowed)
         .cloned()
