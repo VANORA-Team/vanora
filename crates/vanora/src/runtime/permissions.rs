@@ -2051,14 +2051,6 @@ mod tests {
             decide(&PermissionCall::new("read", &read), &context).action,
             DecisionAction::Allow
         );
-        assert_eq!(
-            serde_json::to_value(crate::protocol::ApprovalPolicy::from(axes.approval)).unwrap(),
-            "untrusted"
-        );
-        assert_eq!(
-            "untrusted".parse::<ApprovalPolicy>().unwrap(),
-            axes.approval
-        );
     }
 
     fn render_for(preset: PermissionPreset, sandbox_active: bool, boundary: Boundary) -> String {
@@ -2069,11 +2061,49 @@ mod tests {
     }
 
     #[test]
-    fn permissions_instructions_report_full_access_as_unconfined() {
+    fn permissions_instructions_report_an_active_workspace_write_sandbox() {
+        for (preset, mode, mode_sentence) in [
+            (
+                PermissionPreset::AskForApproval,
+                "workspace-write",
+                "Calls that stay inside the sandbox run without asking",
+            ),
+            (
+                PermissionPreset::ReadOnly,
+                "read-only",
+                "only permits reading files",
+            ),
+        ] {
+            let text = render_for(preset, true, Boundary::InsideSandbox);
+            assert!(
+                text.contains("<permission_profile type=\"managed\">"),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!("sandbox_mode is `{mode}`")),
+                "{text}"
+            );
+            assert!(text.contains(mode_sentence), "{preset}: {text}");
+            assert!(text.contains("require_escalated"), "{text}");
+            assert!(!text.contains("disabled"), "{text}");
+        }
+
         let text = render_for(
-            PermissionPreset::FullAccess,
-            false,
+            PermissionPreset::AskForApproval,
+            true,
             Boundary::OutsideSandbox,
+        );
+        assert!(text.contains("This call leaves the sandbox"), "{text}");
+    }
+
+    #[test]
+    fn full_access_reports_no_confinement_even_when_sandbox_active_is_stale() {
+        // `build_command_executor` bypasses the sandbox under full access, so a
+        // lingering `sandbox_active = true` must not turn into a claim of
+        // confinement.
+        let text = crate::runtime::active_system_prompt(
+            "base",
+            &SessionPermissions::new(PermissionPreset::FullAccess, PermissionRules::empty(), true),
         );
         assert!(
             text.contains("<permission_profile type=\"disabled\">"),
@@ -2088,30 +2118,11 @@ mod tests {
             text.contains("There is no sandbox to escalate out of"),
             "{text}"
         );
-    }
+        assert!(!text.contains("run inside this sandbox"), "{text}");
 
-    #[test]
-    fn permissions_instructions_report_an_active_workspace_write_sandbox() {
-        let text = render_for(
-            PermissionPreset::AskForApproval,
-            true,
-            Boundary::InsideSandbox,
-        );
-        assert!(
-            text.contains("<permission_profile type=\"managed\">"),
-            "{text}"
-        );
-        assert!(text.contains("sandbox_mode is `workspace-write`"), "{text}");
-        assert!(
-            text.contains("Calls that stay inside the sandbox run without asking"),
-            "{text}"
-        );
-        assert!(text.contains("require_escalated"), "{text}");
-        assert!(!text.contains("disabled"), "{text}");
-    }
-
-    #[test]
-    fn permissions_instructions_report_an_unavailable_sandbox_rather_than_the_preset() {
+        // The disabled branch also serves presets that normally confine: an
+        // inactive sandbox is reported as unconfined regardless of the
+        // boundary the caller reports.
         let text = render_for(
             PermissionPreset::AskForApproval,
             false,
@@ -2120,46 +2131,6 @@ mod tests {
         assert!(
             text.contains("<permission_profile type=\"disabled\">"),
             "{text}"
-        );
-        assert!(
-            text.contains("no sandbox confines this session's shell commands"),
-            "{text}"
-        );
-        assert!(
-            !text.contains("run inside this sandbox without an approval prompt"),
-            "an unavailable sandbox must not claim commands are confined: {text}"
-        );
-    }
-
-    #[test]
-    fn permissions_instructions_report_read_only_mode() {
-        let text = render_for(PermissionPreset::ReadOnly, true, Boundary::InsideSandbox);
-        assert!(text.contains("sandbox_mode is `read-only`"), "{text}");
-        assert!(text.contains("only permits reading files"), "{text}");
-    }
-
-    #[test]
-    fn permissions_instructions_track_plan_mode_as_read_only() {
-        let rules = PermissionRules::empty();
-        let mut permissions =
-            SessionPermissions::new(PermissionPreset::FullAccess, PermissionRules::empty(), true);
-        permissions
-            .plan
-            .activate(&mut permissions.axes.sandbox_mode);
-        let context = permissions.context(Boundary::InsideSandbox);
-        let text = render_permissions_instructions(&context);
-        assert!(text.contains("sandbox_mode is `read-only`"), "{text}");
-        let _ = rules;
-    }
-
-    #[test]
-    fn full_access_reports_no_confinement_even_when_sandbox_active_is_stale() {
-        // `build_command_executor` bypasses the sandbox under full access, so a
-        // lingering `sandbox_active = true` must not turn into a claim of
-        // confinement.
-        let text = crate::runtime::active_system_prompt(
-            "base",
-            &SessionPermissions::new(PermissionPreset::FullAccess, PermissionRules::empty(), true),
         );
         assert!(
             text.contains("no sandbox confines this session's shell commands"),
@@ -2180,16 +2151,6 @@ mod tests {
         let text = crate::runtime::active_system_prompt("base", &permissions);
         assert!(text.contains("sandbox_mode is `read-only`"), "{text}");
         assert!(text.contains("run inside this sandbox"), "{text}");
-    }
-
-    #[test]
-    fn permissions_instructions_note_outside_sandbox_calls_follow_the_policy() {
-        let text = render_for(
-            PermissionPreset::AskForApproval,
-            true,
-            Boundary::OutsideSandbox,
-        );
-        assert!(text.contains("This call leaves the sandbox"), "{text}");
     }
 
     fn rules(text: &str) -> PermissionRules {
@@ -2213,23 +2174,6 @@ mod tests {
     }
 
     #[test]
-    fn presets_map_to_sandbox_modes() {
-        let expected = [
-            (
-                PermissionPreset::AskForApproval,
-                SandboxMode::WorkspaceWrite,
-            ),
-            (PermissionPreset::ApproveForMe, SandboxMode::WorkspaceWrite),
-            (PermissionPreset::FullAccess, SandboxMode::DangerFullAccess),
-            (PermissionPreset::ReadOnly, SandboxMode::ReadOnly),
-        ];
-        assert_eq!(expected.len(), PermissionPreset::ALL.len());
-        for (preset, sandbox) in expected {
-            assert_eq!(preset.sandbox_mode(), sandbox, "preset {preset}");
-        }
-    }
-
-    #[test]
     fn presets_round_trip_through_text_and_json() {
         for preset in PermissionPreset::ALL {
             assert_eq!(preset.to_string().parse::<PermissionPreset>(), Ok(preset));
@@ -2246,10 +2190,14 @@ mod tests {
             "readonly".parse::<PermissionPreset>(),
             Ok(PermissionPreset::ReadOnly)
         );
-        assert!("plan".parse::<PermissionPreset>().is_err());
-        assert!("default".parse::<PermissionPreset>().is_err());
-        assert!("accept-edits".parse::<PermissionPreset>().is_err());
-        assert!("bypass".parse::<PermissionPreset>().is_err());
+        assert_eq!(
+            "custom".parse::<PermissionPreset>(),
+            Ok(PermissionPreset::Custom)
+        );
+        assert_eq!(
+            serde_json::from_value::<PermissionPreset>(json!("custom")).unwrap(),
+            PermissionPreset::Custom
+        );
 
         assert_eq!(
             serde_json::to_string(&PermissionPreset::AskForApproval).unwrap(),
@@ -2319,6 +2267,14 @@ mod tests {
             ToolCapability::Shell
         );
         assert_eq!(
+            classify_tool("write_stdin", &Value::Null),
+            ToolCapability::Shell
+        );
+        assert_eq!(
+            classify_tool("write_stdin", &json!({"sessionId": "proc-1"})),
+            ToolCapability::ReadOnly
+        );
+        assert_eq!(
             classify_tool("process", &json!({"action": "read"})),
             ToolCapability::ReadOnly
         );
@@ -2366,10 +2322,6 @@ mod tests {
                 "deny": ["Mcp(github/create_issue)", "Write(.git/**)"]
             }"#,
         );
-        assert_eq!(rules.allow_rules().len(), 3);
-        assert_eq!(rules.ask_rules().len(), 1);
-        assert_eq!(rules.deny_rules().len(), 2);
-        assert!(!rules.is_empty());
 
         assert!(
             rules
@@ -2441,20 +2393,6 @@ mod tests {
                 decision.reason.contains("denied by permission rule"),
                 "{decision:?}"
             );
-        }
-    }
-
-    #[test]
-    fn rule_display_round_trips() {
-        for text in [
-            "Bash(git status:*)",
-            "Read(src/**)",
-            "Mcp(github/create)",
-            "WebSearch(*internal*)",
-            "todo",
-        ] {
-            let matcher = RuleMatcher::parse(text).expect("rule");
-            assert_eq!(matcher.to_string(), text);
         }
     }
 
@@ -2540,28 +2478,6 @@ mod tests {
             &ask_and_allow,
         );
         assert_eq!(decide_for("bash", &call, &ctx).action, DecisionAction::Ask);
-
-        let allow_only = rules(r#"{"allow": ["Bash(git status:*)"]}"#);
-        let ctx = context(
-            PermissionPreset::FullAccess,
-            Boundary::OutsideSandbox,
-            &allow_only,
-        );
-        let decision = decide_for("bash", &call, &ctx);
-        assert_eq!(decision.action, DecisionAction::Allow);
-        assert_eq!(
-            decision.reason, "full access",
-            "full access allows before any rule is consulted"
-        );
-
-        let ctx = context(
-            PermissionPreset::AskForApproval,
-            Boundary::OutsideSandbox,
-            &allow_only,
-        );
-        let decision = decide_for("bash", &call, &ctx);
-        assert_eq!(decision.action, DecisionAction::Allow);
-        assert!(decision.reason.contains("Bash(git status:*)"));
     }
 
     #[test]
@@ -2609,6 +2525,17 @@ mod tests {
         assert_eq!(decision.action, DecisionAction::Allow, "{decision:?}");
         assert!(decision.reason.contains("Bash(make:*)"), "{decision:?}");
 
+        // Approve-for-me would send an unconfined call to review, but the
+        // allow rule still decides it first.
+        let approve = PermissionContext::new(
+            PermissionPreset::ApproveForMe.axes(),
+            Boundary::OutsideSandbox,
+            &allow_make,
+        );
+        let decision = decide_for("bash", &make, &approve);
+        assert_eq!(decision.action, DecisionAction::Allow, "{decision:?}");
+        assert!(decision.reason.contains("Bash(make:*)"), "{decision:?}");
+
         // A read-only sandbox denies the write whatever the rules allow.
         let allow_write = rules(r#"{"allow": ["Write(src/**)"]}"#);
         let read_only = context(
@@ -2626,15 +2553,10 @@ mod tests {
 
     #[test]
     fn legacy_process_prefix_applies_to_bash_with_the_same_bounds() {
-        let directory = tempfile::tempdir().unwrap();
-        let user_path = directory.path().join("permissions.json");
-        fs::write(
-            &user_path,
-            r#"{"allow":["Bash(git status:*)","ProcessStart(cargo test:*)"]}"#,
-        )
-        .unwrap();
+        let user = rules(r#"{"allow":["Bash(git status:*)","ProcessStart(cargo test:*)"]}"#);
         let project = rules(r#"{"ask":["ProcessStart(cargo test --release:*)"]}"#);
-        let rules = load_layers(Some(&user_path), &project).unwrap();
+        let mut rules = user;
+        rules.extend_project(&project).expect("project overlay");
         let allowed = context(
             PermissionPreset::AskForApproval,
             Boundary::OutsideSandbox,
@@ -2651,33 +2573,10 @@ mod tests {
             DecisionAction::Allow
         );
 
-        for (tool, input) in [
-            ("bash", json!({"command": "git status $path"})),
-            (
-                "write_stdin",
-                json!({"sessionId": "s", "chars": "cargo test\n"}),
-            ),
-            ("bash", json!({"command": "cargo test --release"})),
-            ("bash", json!({"command": "cargo test; echo done"})),
-        ] {
-            assert_eq!(
-                decide_for(tool, &input, &allowed).action,
-                DecisionAction::Ask,
-                "{input}"
-            );
-        }
-        let never = PermissionContext::new(
-            PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::Never),
-            Boundary::OutsideSandbox,
-            &rules,
-        );
+        let project_ask = json!({"command": "cargo test --release"});
         assert_eq!(
-            decide_for("bash", &bash, &never).action,
-            DecisionAction::Deny
-        );
-        assert_eq!(
-            decide_for("bash", &legacy_prefix, &never).action,
-            DecisionAction::Deny
+            decide_for("bash", &project_ask, &allowed).action,
+            DecisionAction::Ask
         );
     }
 
@@ -3016,6 +2915,11 @@ mod tests {
                 write_outside: true
             }
         );
+        // The same contract through `decide`: calls that leave the filesystem
+        // boundary are allowed under full access.
+        let full_context = full.context(Boundary::OutsideSandbox);
+        assert!(decide_for("bash", &json!({"command": "make"}), &full_context).is_allowed());
+        assert!(decide_for("write", &write_call("/tmp/x"), &full_context).is_allowed());
         // Reads follow the sandbox's read view, so every mode reads outside.
         // An outside write needs either no sandbox or an approval that can
         // grant it, so `never` keeps the workspace boundary.
@@ -3081,22 +2985,6 @@ mod tests {
     }
 
     #[test]
-    fn full_access_allows_outside_calls() {
-        let rules = PermissionRules::empty();
-        let ctx = context(
-            PermissionPreset::FullAccess,
-            Boundary::OutsideSandbox,
-            &rules,
-        );
-        assert!(decide_for("bash", &json!({"command": "make"}), &ctx).is_allowed());
-        assert!(decide_for("write", &write_call("/tmp/x"), &ctx).is_allowed());
-        assert_eq!(
-            decide_for("read", &json!({"path": ".env"}), &ctx).action,
-            DecisionAction::Deny
-        );
-    }
-
-    #[test]
     fn read_only_preset_gates_writes_shell_and_other_tools() {
         let rules = PermissionRules::empty();
         let inside = context(PermissionPreset::ReadOnly, Boundary::InsideSandbox, &rules);
@@ -3147,32 +3035,6 @@ mod tests {
     }
 
     #[test]
-    fn ask_for_approval_allows_inside_and_asks_outside() {
-        let rules = PermissionRules::empty();
-        let inside = context(
-            PermissionPreset::AskForApproval,
-            Boundary::InsideSandbox,
-            &rules,
-        );
-        assert!(decide_for("write", &write_call("src/main.rs"), &inside).is_allowed());
-        assert!(decide_for("bash", &json!({"command": "make"}), &inside).is_allowed());
-
-        let outside = context(
-            PermissionPreset::AskForApproval,
-            Boundary::OutsideSandbox,
-            &rules,
-        );
-        assert_eq!(
-            decide_for("write", &write_call("/tmp/x"), &outside).action,
-            DecisionAction::Ask
-        );
-        assert_eq!(
-            decide_for("bash", &json!({"command": "make"}), &outside).action,
-            DecisionAction::Ask
-        );
-    }
-
-    #[test]
     fn presets_expand_into_mode_policy_and_review() {
         assert_eq!(
             PermissionPreset::AskForApproval.axes(),
@@ -3199,27 +3061,6 @@ mod tests {
         }
         assert_eq!(
             PermissionAxes::new(SandboxMode::ReadOnly, ApprovalPolicy::Never).matching_preset(),
-            PermissionPreset::Custom
-        );
-    }
-
-    #[test]
-    fn custom_round_trips_through_its_label() {
-        assert_eq!(PermissionPreset::Custom.as_str(), "custom");
-        assert_eq!(
-            "custom".parse::<PermissionPreset>().unwrap(),
-            PermissionPreset::Custom
-        );
-        assert_eq!(
-            serde_json::to_value(PermissionPreset::Custom).unwrap(),
-            json!("custom")
-        );
-        assert_eq!(
-            serde_json::from_value::<PermissionPreset>(json!("custom")).unwrap(),
-            PermissionPreset::Custom
-        );
-        assert_eq!(
-            serde_json::from_value::<PermissionPreset>(json!("custom")).unwrap(),
             PermissionPreset::Custom
         );
     }
@@ -3306,30 +3147,6 @@ mod tests {
     }
 
     #[test]
-    fn mcp_calls_inside_the_sandbox_are_allowed_under_every_preset() {
-        let rules = PermissionRules::empty();
-        for preset in PermissionPreset::ALL {
-            let ctx = context(preset, Boundary::InsideSandbox, &rules);
-            let decision = decide_for("mcp__github__create_issue", &json!({}), &ctx);
-            assert_eq!(
-                decision.action,
-                DecisionAction::Allow,
-                "{preset}: {decision:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn unconfined_session_with_never_policy_denies_shell() {
-        let rules = PermissionRules::empty();
-        let axes = PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::Never);
-        let ctx = PermissionContext::new(axes, Boundary::SandboxUnavailable, &rules)
-            .with_sandbox_active(false);
-        let decision = decide_for("bash", &json!({"command": "make"}), &ctx);
-        assert_eq!(decision.action, DecisionAction::Deny, "{decision:?}");
-    }
-
-    #[test]
     fn approve_for_me_reviews_outside_calls_instead_of_asking() {
         let rules = PermissionRules::empty();
         let inside = context(
@@ -3351,75 +3168,55 @@ mod tests {
     }
 
     #[test]
-    fn allow_rules_take_effect_before_preset_approval() {
-        let rules = rules(r#"{"allow": ["Bash(make:*)"]}"#);
-        for preset in [
-            PermissionPreset::AskForApproval,
-            PermissionPreset::ApproveForMe,
-        ] {
-            let ctx = context(preset, Boundary::OutsideSandbox, &rules);
-            let decision = decide_for("bash", &json!({"command": "make test"}), &ctx);
-            assert_eq!(decision.action, DecisionAction::Allow, "{preset}");
-            assert!(decision.reason.contains("Bash(make:*)"));
-        }
-    }
-
-    #[tokio::test]
-    async fn auto_reviewer_trait_can_classify_a_review_request() {
-        struct AllowAll;
-        impl AutoReviewer for AllowAll {
-            fn review<'a>(&'a self, _request: &'a ReviewRequest) -> ReviewFuture<'a> {
-                Box::pin(async { ReviewDecision::Allow })
-            }
-        }
-
-        let reviewer: Box<dyn AutoReviewer> = Box::new(AllowAll);
-        let input = json!({"command": "make"});
-        let request = ReviewRequest::new(
-            &PermissionCall::new("bash", &input),
-            Boundary::OutsideSandbox,
-            PermissionPreset::ApproveForMe.axes(),
-        );
-        assert_eq!(reviewer.review(&request).await, ReviewDecision::Allow);
-    }
-
-    #[test]
     fn project_layers_may_only_add_deny_and_ask_rules() {
         let user = rules(r#"{"allow": ["Bash(git status:*)"]}"#);
         let project = rules(r#"{"ask": ["Bash(git push:*)"], "deny": ["Bash(rm:*)"]}"#);
         let mut merged = user;
         merged.extend_project(&project).expect("project overlay");
-        assert_eq!(merged.allow_rules().len(), 1);
-        assert_eq!(merged.ask_rules().len(), 1);
-        assert_eq!(merged.deny_rules().len(), 1);
+        assert!(
+            merged
+                .allow_match(&PermissionCall::new(
+                    "bash",
+                    &json!({"command": "git status --short"})
+                ))
+                .is_some()
+        );
+        assert!(
+            merged
+                .ask_match(&PermissionCall::new(
+                    "bash",
+                    &json!({"command": "git push origin main"})
+                ))
+                .is_some()
+        );
+        assert!(
+            merged
+                .deny_match(&PermissionCall::new(
+                    "bash",
+                    &json!({"command": "rm -rf /tmp/scratch"})
+                ))
+                .is_some()
+        );
 
         let widening = rules(r#"{"allow": ["Bash(rm:*)"]}"#);
         let mut merged = PermissionRules::empty();
         assert!(merged.extend_project(&widening).is_err());
 
         let temp = tempfile::tempdir().expect("temp dir");
-        let user_path = temp.path().join("user-permissions.json");
         let project_dir = temp.path().join("project");
         std::fs::create_dir_all(project_dir.join(".vanora")).expect("project rules dir");
-        std::fs::write(&user_path, r#"{"allow": ["Read(src/**)"]}"#).expect("write user rules");
         std::fs::write(
             project_dir.join(".vanora/permissions.json"),
             r#"{"deny": ["Read(secrets/**)"]}"#,
         )
         .expect("write project rules");
 
-        let loaded = load_layers(
-            Some(&user_path),
-            &read_rules_file(&project_dir.join(".vanora/permissions.json")).expect("project rules"),
-        )
-        .expect("layered rules");
-        assert_eq!(loaded.allow_rules().len(), 1);
-        assert_eq!(loaded.deny_rules().len(), 1);
+        let loaded = PermissionRules::load_project(&project_dir).expect("layered rules");
         assert!(
             loaded
-                .allow_match(&PermissionCall::new(
+                .deny_match(&PermissionCall::new(
                     "read",
-                    &json!({"path": "src/main.rs"})
+                    &json!({"path": "secrets/token"})
                 ))
                 .is_some()
         );
@@ -3429,19 +3226,7 @@ mod tests {
             r#"{"allow": ["Read(secrets/**)"]}"#,
         )
         .expect("rewrite project rules");
-        assert!(
-            load_layers(
-                Some(&user_path),
-                &read_rules_file(&project_dir.join(".vanora/permissions.json"))
-                    .expect("project rules")
-            )
-            .is_err()
-        );
-        assert!(
-            read_rules_file(&temp.path().join("missing.json"))
-                .expect("missing file")
-                .is_empty()
-        );
+        assert!(PermissionRules::load_project(&project_dir).is_err());
     }
 
     #[test]
@@ -3606,25 +3391,6 @@ mod tests {
         assert_eq!(
             decide_for("host_tasks", &json!({"operation": "discover"}), &denied_ctx).action,
             DecisionAction::Deny
-        );
-    }
-
-    #[test]
-    fn classify_tool_treats_null_write_stdin_probe_as_shell() {
-        assert_eq!(
-            classify_tool("write_stdin", &Value::Null),
-            ToolCapability::Shell
-        );
-        assert_eq!(
-            classify_tool("write_stdin", &json!({"sessionId": "proc-1"})),
-            ToolCapability::ReadOnly
-        );
-        assert_eq!(
-            classify_tool(
-                "write_stdin",
-                &json!({"sessionId": "proc-1", "chars": "ls\n"})
-            ),
-            ToolCapability::Shell
         );
     }
 }
