@@ -1,7 +1,6 @@
 [package]
 name = "vanora-channel-feishu"
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 version.workspace = true
 

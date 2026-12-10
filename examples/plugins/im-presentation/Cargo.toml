@@ -1,7 +1,6 @@
 [package]
 name = "vanora-plugin-im-presentation"
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 version.workspace = true
 description = "Reply heading for the opt-in IM presentation service of one channel instance."

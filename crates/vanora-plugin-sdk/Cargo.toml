@@ -1,7 +1,6 @@
 [package]
 name = "vanora-plugin-sdk"
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 version.workspace = true
 description = "Ergonomic Rust SDK and native test harness for Vanora Wasm plugins."

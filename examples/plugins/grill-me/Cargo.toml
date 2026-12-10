@@ -1,7 +1,6 @@
 [package]
 name = "vanora-plugin-grill-me"
 edition.workspace = true
-rust-version.workspace = true
 license.workspace = true
 version = "0.2.0"
 description = "Interactive plan stress-test interview plugin powered by WebAssembly."

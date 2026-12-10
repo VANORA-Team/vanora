@@ -8,7 +8,7 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
   root `Cargo.toml`. The root workspace contains `crates/vanora` (the default member)
   and `crates/vanora-plugin-sdk`.
   When updating the Rust version, update `rust-toolchain.toml` and the CI toolchain
-  alongside the workspace's `rust-version`.
+  together.
 - Pin dependencies exactly in `[workspace.dependencies]` and prefer
   `workspace = true` in member crates. Justify new dependencies or changes to
   pins and update `Cargo.lock` when dependency resolution changes.
