@@ -1,5 +1,8 @@
 //! The setup wizard's backend against fake platform APIs and the echo adapter.
 
+#[path = "fixtures/echo_adapter.rs"]
+mod echo_adapter;
+
 use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
 
 use axum::{
@@ -261,9 +264,10 @@ async fn a_probe_pairs_through_the_echo_adapter_and_confirms_in_the_chat() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let log = directory.path().join("actions.jsonl");
     let code = setup::pairing_code();
+    let [program, script] = echo_adapter::COMMAND;
     let mut probe = Probe::spawn(
-        env!("CARGO_BIN_EXE_vanora-channel-echo").into(),
-        Vec::new(),
+        program.into(),
+        vec![script.into()],
         BTreeMap::from([
             ("ECHO_GREETING".to_owned(), format!("/start {code}")),
             ("ECHO_LOG".to_owned(), log.display().to_string()),

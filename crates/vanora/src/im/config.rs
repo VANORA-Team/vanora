@@ -640,7 +640,7 @@ mod tests {
         serde_json::json!({
             "server": { "url": "http://127.0.0.1:7717", "tokenEnv": "VANORA_SERVER_TOKEN" },
             "owners": ["echo:owner"],
-            "channels": [{ "name": "echo", "command": ["vanora-channel-echo"] }]
+            "channels": [{ "name": "echo", "command": ["test-adapter"] }]
         })
     }
 

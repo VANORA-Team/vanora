@@ -1,14 +1,9 @@
 [package]
 name = "vanora"
-default-run = "vanora"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 version.workspace = true
-
-[[bin]]
-name = "vanora"
-path = "src/main.rs"
 
 [features]
 default = ["bedrock", "vertex"]

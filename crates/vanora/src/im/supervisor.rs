@@ -1257,7 +1257,7 @@ mod tests {
         let mut config: ImConfig = serde_json::from_value(serde_json::json!({
             "server": { "url": "http://127.0.0.1:7717", "tokenEnv": "MY_SECRET_TOKEN" },
             "owners": ["echo:owner"],
-            "channels": [{ "name": "echo", "command": ["vanora-channel-echo"] }]
+            "channels": [{ "name": "echo", "command": ["test-adapter"] }]
         }))
         .expect("config");
         let extra = crate::im::runtime::apply_server_override(

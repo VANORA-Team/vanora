@@ -1,5 +1,8 @@
 //! End-to-end bridge tests: real server, mock model, and the echo adapter.
 
+#[path = "fixtures/echo_adapter.rs"]
+mod echo_adapter;
+
 use std::{
     collections::VecDeque,
     net::Ipv4Addr,
@@ -1237,7 +1240,7 @@ impl Harness {
             .map(|instance| {
                 let mut entry = json!({
                     "name": instance,
-                    "command": [env!("CARGO_BIN_EXE_vanora-channel-echo")],
+                    "command": echo_adapter::COMMAND,
                     "env": {
                         "ECHO_INSTANCE": instance,
                         "ECHO_LOG": directory.join(format!("{instance}-actions.jsonl")),

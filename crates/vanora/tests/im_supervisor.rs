@@ -1,5 +1,8 @@
 //! Channel supervisor tests driven by the echo adapter.
 
+#[path = "fixtures/echo_adapter.rs"]
+mod echo_adapter;
+
 use std::{collections::BTreeMap, time::Duration};
 
 use serde_json::json;
@@ -13,7 +16,7 @@ use vanora::im::channel::{
 };
 use vanora::im::{ChannelConfig, ImConfig, ServerConfig, spawn_channels};
 
-fn config(program: &str) -> ImConfig {
+fn config(command: &[&str]) -> ImConfig {
     ImConfig {
         server: Some(ServerConfig {
             url: "http://127.0.0.1:7717".into(),
@@ -29,7 +32,7 @@ fn config(program: &str) -> ImConfig {
             adapter: None,
             presentation_service: None,
             behavior_service: None,
-            command: vec![program.into()],
+            command: command.iter().map(|arg| (*arg).to_owned()).collect(),
             env: BTreeMap::new(),
             enabled: true,
             inherit_env: true,
@@ -82,8 +85,7 @@ fn post_with_button(id: &str, markdown: &str, value: &str) -> BridgeRecord {
 
 #[tokio::test]
 async fn supervisor_handshakes_forwards_and_restarts_an_adapter() {
-    let program = env!("CARGO_BIN_EXE_vanora-channel-echo");
-    let config = config(program);
+    let config = config(&echo_adapter::COMMAND);
     let directory = tempfile::tempdir().expect("temp directory");
     let (inbound, mut inbound_rx) = mpsc::channel(16);
     let (shutdown, _) = watch::channel(false);
@@ -149,7 +151,7 @@ async fn supervisor_handshakes_forwards_and_restarts_an_adapter() {
 #[tokio::test]
 async fn a_duplicate_instance_is_rejected_in_the_handshake() {
     let directory = tempfile::tempdir().expect("temp directory");
-    let mut config = config(env!("CARGO_BIN_EXE_vanora-channel-echo"));
+    let mut config = config(&echo_adapter::COMMAND);
     config.channels[0].inherit_env = false;
     config.channels[0]
         .env
@@ -185,7 +187,7 @@ async fn a_duplicate_instance_is_rejected_in_the_handshake() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_broken_adapter_fails_startup() {
-    let config = config("false");
+    let config = config(&["false"]);
     let directory = tempfile::tempdir().expect("temp directory");
     let (inbound, _) = mpsc::channel(1);
     let (shutdown, _) = watch::channel(false);
@@ -215,7 +217,7 @@ fn sample_configuration_parses() {
     let config: ImConfig = serde_json::from_value(json!({
         "server": { "url": "http://127.0.0.1:7717", "tokenEnv": "VANORA_SERVER_TOKEN" },
         "owners": ["echo:owner"],
-        "channels": [{ "name": "echo", "command": ["vanora-channel-echo"] }]
+        "channels": [{ "name": "echo", "command": echo_adapter::COMMAND }]
     }))
     .expect("parse");
     config.validate().expect("validate");
