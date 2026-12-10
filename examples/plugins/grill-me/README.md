@@ -60,6 +60,24 @@ cargo build --release --locked --manifest-path examples/Cargo.toml -p vanora-plu
 cp examples/target/wasm32-wasip2/release/vanora_plugin_grill_me.wasm examples/plugins/grill-me/plugin.wasm
 ```
 
+### Verify the source-built guest in Vanora
+
+Linux CI builds the Rust guest and loads it with Vanora's `PluginManager`,
+using the component metadata supplied by the SDK. To run the same check from
+the repository root without touching the example package:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo build --locked --release --manifest-path examples/Cargo.toml \
+  -p vanora-plugin-grill-me --target wasm32-unknown-unknown --target-dir target/examples-wasm
+VANORA_GRILL_ME_CORE_WASM="$PWD/target/examples-wasm/wasm32-unknown-unknown/release/vanora_plugin_grill_me.wasm" \
+  cargo test --locked -p vanora real_grill_me_wasm_plugin_executes
+```
+
+The environment variable takes a core module, not an already encoded
+component. An invalid path or module fails the test. With the variable
+unset, the test loads the previously built component for compatibility.
+
 ## Acceptance Criteria
 
 - Slash command `grill-me` is registered by the plugin and returns the structured interview prompt.

@@ -228,10 +228,22 @@ jobs:
         with:
           toolchain: ${{ env.VANORA_RUST_TOOLCHAIN }}
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Check formatting
         run: cargo fmt --all -- --check
+
+      - name: Build the grill-me Wasm guest from source
+        run: |
+          set -euo pipefail
+          target_dir=$(mktemp -d "$RUNNER_TEMP/grill-me.XXXXXX")
+          cargo build --locked --release --manifest-path examples/Cargo.toml \
+            -p vanora-plugin-grill-me --target wasm32-unknown-unknown --target-dir "$target_dir"
+          core="$target_dir/wasm32-unknown-unknown/release/vanora_plugin_grill_me.wasm"
+          test -s "$core"
+          # The grill-me host test below encodes and exercises these exact bytes.
+          printf 'VANORA_GRILL_ME_CORE_WASM=%s\n' "$core" >> "$GITHUB_ENV"
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

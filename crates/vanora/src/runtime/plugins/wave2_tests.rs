@@ -134,6 +134,31 @@ fn test_session_run_config(workspace: &Path, transport: Arc<MockTransport>) -> R
     }
 }
 
+fn stage_source_built_grill_me(raw_manifest: &str) -> Option<tempfile::TempDir> {
+    let path = PathBuf::from(std::env::var_os("VANORA_GRILL_ME_CORE_WASM")?);
+    let core = fs::read(&path).unwrap_or_else(|err| {
+        panic!(
+            "cannot read VANORA_GRILL_ME_CORE_WASM {}: {err}",
+            path.display()
+        )
+    });
+    assert!(
+        core.starts_with(b"\0asm\x01\0\0\0"),
+        "expected a core module built for wasm32-unknown-unknown"
+    );
+    // Use the guest's own metadata: re-embedding the WIT would hide a broken SDK build.
+    let component = wit_component::ComponentEncoder::default()
+        .module(&core)
+        .expect("read the SDK guest's component metadata")
+        .validate(true)
+        .encode()
+        .expect("encode the source-built grill-me component");
+    let package = tempdir().expect("temporary plugin directory");
+    fs::write(package.path().join("plugin.json"), raw_manifest).expect("stage manifest");
+    fs::write(package.path().join("plugin.wasm"), component).expect("stage component");
+    Some(package)
+}
+
 #[tokio::test]
 async fn real_grill_me_wasm_plugin_executes_command_records_turns_and_writes_confined_markdown() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -148,9 +173,14 @@ async fn real_grill_me_wasm_plugin_executes_command_records_turns_and_writes_con
     assert_eq!(manifest.api_version, 2);
     assert_eq!(manifest.id, "grill-me");
 
+    let source_package = stage_source_built_grill_me(&raw_manifest);
+    let plugin_root = source_package
+        .as_ref()
+        .map_or(grill_dir.as_path(), tempfile::TempDir::path);
+
     let mut manager = PluginManager::empty();
     manager
-        .load_plugin(manifest, grill_dir)
+        .load_plugin(manifest, plugin_root.to_path_buf())
         .await
         .expect("load real grill-me plugin.wasm");
     assert_eq!(manager.len(), 1);
