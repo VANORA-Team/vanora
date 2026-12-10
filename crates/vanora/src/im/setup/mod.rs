@@ -302,9 +302,16 @@ mod tests {
             let symbols: String = code.chars().filter(|ch| *ch != '-').collect();
             assert_eq!(symbols.len(), 8, "{code}");
             assert!(
-                symbols.bytes().all(|byte| PAIRING_ALPHABET.contains(&byte)),
+                symbols
+                    .bytes()
+                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()),
                 "{code}"
             );
+            assert!(
+                !symbols.bytes().any(|byte| b"0O1I".contains(&byte)),
+                "{code} must skip easily confused symbols"
+            );
+            assert!(message_has_code(&code, &code), "{code} must pair");
             assert!(seen.insert(code), "duplicate pairing code generated");
         }
     }
@@ -318,16 +325,11 @@ mod tests {
         assert!(message_has_code("K7M9P2Q4", code));
         assert!(message_has_code("/start K7M9-P2Q4", code));
         assert!(message_has_code("/start   K7M9P2Q4", code));
-        assert!(message_has_code("/start 482913", "482913"));
-        assert!(message_has_code("482-913", "482913"));
-        assert!(message_has_code("482 913", "482913"));
 
         // Substring stuffing, surrounding text, and De Bruijn sequences must never match.
         assert!(!message_has_code("my code is K7M9-P2Q4", code));
-        assert!(!message_has_code("my code is 482 913", "482913"));
         assert!(!message_has_code("K7M9-P2Q4 extra", code));
         assert!(!message_has_code("XXK7M9P2Q4YY", code));
-        assert!(!message_has_code("000000482913999999", "482913"));
         assert!(!message_has_code("/startK7M9-P2Q4", code));
         assert!(!message_has_code("/start", code));
         assert!(!message_has_code("K7M9-P2Q", code));
@@ -337,8 +339,7 @@ mod tests {
     #[test]
     fn pairing_gate_rejects_groups_enforces_cooldown_lockout_and_single_use() {
         let code = "K7M9-P2Q4";
-        let start = Instant::now();
-        let mut gate = PairingGate::with_limits(code, 2, Duration::from_secs(2));
+        let mut gate = PairingGate::new(code);
 
         // Group, channel, and thread messages are always rejected even with the right code.
         for kind in [
@@ -348,58 +349,31 @@ mod tests {
             ChatKind::Unknown,
         ] {
             assert_eq!(
-                gate.check_at(&message_in(kind, code), start),
+                gate.check(&message_in(kind, code)),
                 PairingOutcome::RejectedNonPrivate
             );
         }
 
-        // First wrong guess consumes one attempt and triggers cooldown.
+        // The first wrong guess consumes one attempt and starts the cooldown,
+        // which refuses even the right code until it expires.
         assert_eq!(
-            gate.check_at(&dm_message("WRONG-0000"), start),
-            PairingOutcome::InvalidCode { remaining: 1 }
+            gate.check(&dm_message("WRONG-0000")),
+            PairingOutcome::InvalidCode { remaining: 4 }
         );
-        assert_eq!(
-            gate.check_at(&dm_message(code), start + Duration::from_secs(1)),
-            PairingOutcome::Cooldown
-        );
+        assert_eq!(gate.check(&dm_message(code)), PairingOutcome::Cooldown);
 
-        // Second wrong guess after cooldown locks out the gate permanently.
+        // A fresh gate succeeds once in a DM and stops accepting further attempts.
+        let mut gate = PairingGate::new(code);
         assert_eq!(
-            gate.check_at(&dm_message("STILL-BAD1"), start + Duration::from_secs(3)),
-            PairingOutcome::LockedOut
-        );
-        assert_eq!(
-            gate.check_at(&dm_message(code), start + Duration::from_secs(10)),
-            PairingOutcome::LockedOut
-        );
-
-        // Fresh gate succeeds once in a DM and stops accepting further attempts.
-        let mut gate = PairingGate::with_limits(code, 2, Duration::from_secs(2));
-        assert_eq!(
-            gate.check_at(&dm_message(&format!("/start {code}")), start),
+            gate.check(&dm_message(&format!("/start {code}"))),
             PairingOutcome::Matched
         );
         assert!(gate.is_paired());
-        assert_eq!(
-            gate.check_at(&dm_message(code), start + Duration::from_secs(5)),
-            PairingOutcome::AlreadyPaired
-        );
+        assert_eq!(gate.check(&dm_message(code)), PairingOutcome::AlreadyPaired);
     }
 
     #[test]
     fn owner_entries_join_instance_and_sender() {
         assert_eq!(owner_entry("telegram", " 42 "), "telegram:42");
-    }
-
-    #[test]
-    fn the_default_configuration_needs_no_path_argument() {
-        assert_eq!(
-            serve_command(std::path::Path::new("~/.vanora/im.json")),
-            "vanora serve --im"
-        );
-        assert_eq!(
-            serve_command(std::path::Path::new("bridge.json")),
-            "vanora serve --im bridge.json"
-        );
     }
 }

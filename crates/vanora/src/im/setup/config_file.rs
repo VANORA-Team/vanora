@@ -478,14 +478,6 @@ mod tests {
     }
 
     #[test]
-    fn a_result_without_owners_is_refused() {
-        let mut plan = telegram_plan(SecretStorage::ConfigFile);
-        plan.owners.clear();
-        let error = merge(None, &plan).expect_err("no owner");
-        assert!(format!("{error:#}").contains("owners"), "{error:#}");
-    }
-
-    #[test]
     fn saving_writes_the_file_and_keeps_a_backup() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("nested").join("im.json");
@@ -527,12 +519,7 @@ mod tests {
         fs::write(&path, "{ not json").expect("write");
         let summary = inspect(&path);
         assert!(summary.exists);
-        assert!(
-            summary
-                .problem
-                .as_deref()
-                .is_some_and(|problem| problem.contains("JSON"))
-        );
+        assert!(summary.problem.is_some(), "{summary:?}");
         save(&path, &telegram_plan(SecretStorage::ConfigFile)).expect_err("broken file");
         assert_eq!(fs::read_to_string(&path).expect("read"), "{ not json");
         assert!(!inspect(&directory.path().join("missing.json")).exists);

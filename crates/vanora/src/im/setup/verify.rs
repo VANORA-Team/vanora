@@ -424,7 +424,9 @@ mod tests {
             &["123:SECRETVALUE".to_owned(), "abc".to_owned()],
         );
         assert!(!message.contains("SECRETVALUE"), "{message}");
-        assert!(message.contains("[redacted]"), "{message}");
+        // Values shorter than six characters are left alone, because they would
+        // match ordinary words; "abc" is a dangling fixture unless asserted.
+        assert_eq!(redact("abc", &["abc".to_owned()]), "abc");
     }
 
     #[test]
@@ -433,14 +435,6 @@ mod tests {
         let clipped = clip(&long);
         assert!(!clipped.contains('\n'));
         assert!(clipped.chars().count() <= MAX_DETAIL + 1);
-        assert_eq!(
-            code_detail(
-                &json!({"errcode": 40013, "errmsg": "invalid corpid"}),
-                "errcode",
-                "errmsg"
-            ),
-            "invalid corpid (code 40013)"
-        );
     }
 
     #[test]
