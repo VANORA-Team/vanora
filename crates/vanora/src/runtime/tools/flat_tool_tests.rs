@@ -57,14 +57,14 @@ fn exposes_flat_orchestration_and_web_tools() {
         crate::runtime::agent::default_system_prompt(),
         &super::definitions(),
     );
+    assert!(!prompt.contains("For substantial work"), "{prompt}");
+    assert!(!prompt.contains("Use Team tools when"), "{prompt}");
     assert!(
-        prompt.contains("independent Git worktrees by default"),
-        "system prompt must guide workflow worktree isolation: {prompt}"
+        workflow
+            .description
+            .contains("Single steps default to the role")
     );
-    assert!(
-        prompt.contains("separate Git worktrees and branches"),
-        "system prompt must guide team worktree isolation: {prompt}"
-    );
+    assert!(team_list.description.contains("workspace paths"));
 }
 
 #[tokio::test]

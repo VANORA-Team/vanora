@@ -21,7 +21,7 @@ This setting is user-level only.
 - `mode`: `off` (default), `observe`, or `suggest`. `observe` records results
   without pausing tool execution. `suggest` additionally pauses duplicate reads
   when an identical request already succeeded and the local file is unchanged,
-  returning instructions to reissue the call once if needed. Settings propagate
+  reporting the reason and allowing a repeat through the normal permission checks. Settings propagate
   to worker agents and durable runs started by the host.
 - `model`: optional `provider/model` entry from Vanora's classifier catalog.
   For TypeSafe, configure provider authentication or set `TYPESAFE_API_KEY`.

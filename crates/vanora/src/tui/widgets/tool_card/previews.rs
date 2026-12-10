@@ -137,9 +137,9 @@ fn split_read_continuation_notice(output: &str) -> (&str, Option<&str>) {
     };
     let is_read_notice = !notice.contains('\n')
         && notice.starts_with('[')
-        && notice.ends_with(" to continue.]")
-        && (notice.starts_with("[Showing lines ")
-            || notice.contains(" more lines in file. Use offset="));
+        && (notice.ends_with(" to continue.]")
+            || (notice.contains(". Next offset=") && notice.ends_with(".]")))
+        && (notice.starts_with("[Showing lines ") || notice.contains(" more lines in file. "));
     if is_read_notice {
         (body, Some(notice))
     } else {

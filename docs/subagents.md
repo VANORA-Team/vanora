@@ -41,9 +41,9 @@ Read the diff and report defects. Do not edit files.
   `lsp_diagnostics`, `web_fetch`, `web_search`).
 - `permission_mode`: `default`, `accept-edits`, `plan`, or `read-only`.
 
-Child agents cannot call orchestration tools (`agent`, `task_*`, `send_message`,
-`workflow`, `list_agents`, `agent_workspaces`), including inside `codemode` or
-forked contexts; definitions listing them are rejected.
+Starting child runs, stopping them and managing Team tasks are parent-only capabilities.
+Child roles with the appropriate tools can inspect runs and send messages by task ID.
+Forking a context does not grant additional tool access.
 
 ## Role models
 
@@ -64,17 +64,19 @@ gives each child an isolated sandbox; an unconfined parent gives unconfined
 commands. Each child's system prompt reflects what its executor actually
 enforces.
 
-## Choosing roles and modes
+## Roles and execution modes
 
-- `explorer`: read-only code mapping and evidence gathering (runs in place by
-  default).
-- `worker`: bounded edits with disjoint write ownership once target files and
-  interfaces are known.
-- `reviewer`: read-only verification of changes.
-- Use `agent` for one task, `agent.tasks` for an independent parallel batch,
-  `chain` for an ordered handoff, `workflow` when a later stage inspects or
-  branches on parallel results, and Team sessions when independent top-level
-  sessions collaborate across turns.
+A child carries out work assigned by the parent. Its role supplies instructions,
+tool access and model settings. Its context can start fresh or fork from the
+parent. The built-in explorer traces code read-only in place, the worker
+implements scoped changes, and the reviewer inspects changes read-only.
+
+A single assignment uses `agent` and `task`. A `tasks` batch can overlap
+independent parts of the same request, including small investigations. This
+can save elapsed time in exchange for extra model usage and handoff. A
+`chain` passes earlier output to later assignments. A `workflow` script
+can express dependencies or branch on results. Team tools provide messaging
+and shared task ownership for existing sessions.
 
 For bug fixes, the default agent and built-in implementation roles define scope
 by the condition that failed and the paths that share it. Verification follows

@@ -225,7 +225,7 @@ pub(super) async fn grep_files(
         let mut notices = Vec::new();
         if walk_truncated {
             notices.push(format!(
-                "search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries; narrow the path or glob"
+                "search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries"
             ));
         }
         if overlong_lines_skipped > 0 {
@@ -243,10 +243,7 @@ pub(super) async fn grep_files(
     let byte_truncated = truncation.is_some();
     let mut notices = Vec::new();
     if match_limit_reached {
-        notices.push(format!(
-            "{effective_limit} matches limit reached. Use limit={} for more, or refine pattern",
-            effective_limit.saturating_mul(2)
-        ));
+        notices.push(format!("{effective_limit} matches limit reached"));
     }
     if byte_truncated {
         notices.push(format!(
@@ -256,7 +253,7 @@ pub(super) async fn grep_files(
     }
     if lines_truncated {
         notices.push(format!(
-            "Some lines truncated to {MAX_GREP_LINE_CHARS} chars. Use read tool to see full lines"
+            "Some lines truncated to {MAX_GREP_LINE_CHARS} chars. The file contains the original lines"
         ));
     }
     if overlong_lines_skipped > 0 {
@@ -264,7 +261,7 @@ pub(super) async fn grep_files(
     }
     if walk_truncated {
         notices.push(format!(
-            "search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries; narrow the path or glob"
+            "search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries"
         ));
     }
     append_notices(&mut text, &notices);
@@ -910,7 +907,7 @@ mod tests {
 
         assert_eq!(
             content,
-            "f.txt:1: needle a\nf.txt-2- needle b\n\n[1 matches limit reached. Use limit=2 for more, or refine pattern]"
+            "f.txt:1: needle a\nf.txt-2- needle b\n\n[1 matches limit reached]"
         );
         assert_eq!(details, Some(json!({"matchLimitReached": 1})));
         Ok(())

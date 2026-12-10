@@ -132,7 +132,7 @@ function __outputCount() {
 }
 function __checkOutputLimit() {
     if (__outputSize > __MAX_OUTPUT_CHARS || __outputCount() >= __MAX_OUTPUT_ITEMS) {
-        __fatalOutputError = `workflow output exceeded the limit of ${__MAX_OUTPUT_CHARS} characters or ${__MAX_OUTPUT_ITEMS} text() and console calls. Return a concise summary instead.`;
+        __fatalOutputError = `workflow output exceeded the limit of ${__MAX_OUTPUT_CHARS} characters or ${__MAX_OUTPUT_ITEMS} text() and console calls.`;
         throw new RangeError(__fatalOutputError);
     }
 }
@@ -190,7 +190,7 @@ async function parallel(tasks) {
     if (!Array.isArray(tasks)) throw new TypeError("parallel expects an array");
     for (const [index, task] of tasks.entries()) {
         if (!(task instanceof Promise)) {
-            throw new TypeError("parallel item " + (index + 1) + " must be a Promise; call agent(...) before passing it to parallel");
+            throw new TypeError("parallel item " + (index + 1) + " must be a Promise (agent(...) returns a Promise)");
         }
     }
     const results = await Promise.allSettled(tasks);
@@ -226,7 +226,6 @@ function __guard(target, label, names, hint) {
             if (close.length > 0) message += " Did you mean " + close.slice(0, 5).map((name) => label + "." + name).join(", ") + "?";
             else if (names.length <= 20) message += " Available: " + names.join(", ") + ".";
             if (hint) message += " " + hint;
-            message += ' Check for a member with "' + property + '" in ' + label + ".";
             throw new TypeError(message);
         }
     });

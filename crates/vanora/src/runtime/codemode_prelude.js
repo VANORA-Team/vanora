@@ -216,7 +216,7 @@ function __outputCount() {
 }
 function __checkOutputLimit() {
     if (__outputSize > __MAX_OUTPUT_CHARS || __outputCount() >= __MAX_OUTPUT_ITEMS) {
-        __fatalOutputError = `script output exceeded the limit of ${__MAX_OUTPUT_CHARS} characters or ${__MAX_OUTPUT_ITEMS} text(), image(), and console calls. Print a summary instead, or write large data to a file with a tool.`;
+        __fatalOutputError = `script output exceeded the limit of ${__MAX_OUTPUT_CHARS} characters or ${__MAX_OUTPUT_ITEMS} text(), image(), and console calls.`;
         throw new RangeError(__fatalOutputError);
     }
 }
@@ -275,12 +275,12 @@ function image(value) {
     const colon = url.indexOf(":");
     const scheme = colon === -1 ? "" : url.slice(0, colon).toLowerCase();
     if (scheme === "http" || scheme === "https") {
-        throw new TypeError("remote image URLs are not supported in tool outputs. Pass a base64 data URI instead");
+        throw new TypeError("remote image URLs are not supported in tool outputs. The supported encoding is a base64 data URI");
     }
     const comma = url.indexOf(",");
     const header = comma === -1 ? [] : url.slice(colon + 1, comma).split(";");
     if (scheme !== "data" || comma === -1 || header.slice(1).every((part) => part.toLowerCase() !== "base64")) {
-        throw new TypeError("invalid image output. Pass a base64 data URI instead");
+        throw new TypeError("invalid image output. The supported encoding is a base64 data URI");
     }
     const data = url.slice(comma + 1).replace(/\s+/g, "");
     if (data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
@@ -334,7 +334,6 @@ function __guard(target, label, names, hint) {
             if (close.length > 0) message += " Did you mean " + close.slice(0, 5).map((name) => label + "." + name).join(", ") + "?";
             else if (names.length <= 20) message += " Available: " + names.join(", ") + ".";
             if (hint) message += " " + hint;
-            message += ' Check for a member with "' + property + '" in ' + label + ".";
             throw new TypeError(message);
         }
     });

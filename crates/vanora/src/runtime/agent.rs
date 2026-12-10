@@ -744,7 +744,7 @@ async fn run_prompt_body(
     let mut desktop_accessibility: Option<(String, PiInputContent)> = None;
     let mut desktop_context_generation = None;
     if host_task && let Some(ask) = catalog.direct.iter_mut().find(|tool| tool.name == "ask") {
-        ask.description = "Use this tool before ending a turn that requires a user decision or clarification. It asks the user on the originating Host and waits for the answer before resuming the task.".to_owned();
+        ask.description = "Sends a question to the originating Host. This call waits for the answer before the task resumes.".to_owned();
         ask.input_schema["properties"]["blocking"]["default"] = serde_json::json!(true);
     }
     if allowed_tools.is_none()
@@ -2252,7 +2252,7 @@ async fn run_prompt_body(
                     arguments_error,
                 })?;
                 let content = format!(
-                    "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.",
+                    "Tool call \"{}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Execution requires complete arguments.",
                     call.name
                 );
                 sink(AgentEvent::ToolCallEnd {
@@ -2394,7 +2394,7 @@ async fn run_prompt_body(
                 })?;
 
                 if call.name == "goal" && call.input["action"] != "get" && request_goal_changed() {
-                    let content = "The user changed the goal during this request. Read the current goal before updating it.".to_owned();
+                    let content = "The user changed the goal during this request. The previous goal state is stale. The get action returns the current goal.".to_owned();
                     sink(AgentEvent::ToolCallEnd {
                         id: call.id.clone(),
                         name: call.name.clone(),
@@ -2959,7 +2959,7 @@ async fn run_prompt_body(
                 // then report the failure to the model as the tool result.
                 let mut state_persisted = false;
                 if call.name == "goal" && request_goal_changed() && call.input["action"] != "get" {
-                    result.content = "The user changed the goal during this request. Read the current goal before updating it.".to_owned();
+                    result.content = "The user changed the goal during this request. The previous goal state is stale. The get action returns the current goal.".to_owned();
                     result.is_error = true;
                 } else if call.name == "goal" && *goal != previous_goal {
                     match persist_goal(goal) {

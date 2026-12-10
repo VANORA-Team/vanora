@@ -19,8 +19,7 @@ pub(crate) fn tool_spec() -> ToolSpec {
         name: TOOL_NAME.to_owned(),
         description: concat!(
             "Create a self-contained interactive HTML prototype or visual comparison to the current session. ",
-            "Follow the visualize skill for preview design and validation. ",
-            "Use a new ID for a distinct preview and reuse that ID to revise it. ",
+            "A new ID creates a distinct preview. An existing ID revises its preview. ",
             "This saves the preview to the session and displays an Open preview action. ",
             "It does not modify project files."
         )
@@ -30,7 +29,7 @@ pub(crate) fn tool_spec() -> ToolSpec {
             "properties": {
                 "id": {
                     "type": "string",
-                    "description": "Stable preview ID, such as settings-layout. Up to 64 lowercase letters, digits or hyphens. Start with a letter or digit."
+                    "description": "Stable preview ID, such as settings-layout. Up to 64 lowercase letters, digits or hyphens. The first character is a letter or digit."
                 },
                 "title": {"type": "string", "description": "Short title shown to the user."},
                 "html": {"type": "string", "description": "Complete self-contained HTML page, up to 128 KiB."}

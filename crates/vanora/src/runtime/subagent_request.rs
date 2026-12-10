@@ -161,8 +161,7 @@ fn parse_task_list(value: &Value, field: &str) -> Result<Vec<SubagentTask>> {
     }
     if !unknown.is_empty() {
         bail!(
-            "Unknown subagent task fields {}. No tasks were started. Reissue the full `{field}` \
-             array with every original assignment in order. Each item requires `agent` and `task`. \
+            "Unknown subagent task fields {}. No tasks were started. Each invocation validates its full `{field}` array. Each item requires `agent` and `task`. \
              The only optional item fields are `{}`.",
             unknown.join(", "),
             OPTIONAL_TASK_FIELDS.join("`, `"),
@@ -517,7 +516,7 @@ mod tests {
             }
             assert!(error.contains("No tasks were started"), "{error}");
             assert!(
-                error.contains(&format!("Reissue the full `{field}` array")),
+                error.contains(&format!("validates its full `{field}` array")),
                 "{error}"
             );
         }

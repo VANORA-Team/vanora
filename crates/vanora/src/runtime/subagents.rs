@@ -175,7 +175,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             id: "default".to_owned(),
             name: "default".to_owned(),
             builtin: true,
-            description: "Use for independent general-purpose work only when explorer, worker, or reviewer does not fit.".to_owned(),
+            description: "General-purpose work assigned by the parent, including investigation and implementation.".to_owned(),
             tools: Vec::new(),
             model: None,
             isolation: SubagentIsolation::Worktree,
@@ -189,7 +189,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             id: "worker".to_owned(),
             name: "worker".to_owned(),
             builtin: true,
-            description: "Use for a scoped implementation or fix once target files and interfaces are known. Do not use for read-only exploration or open-ended investigation.".to_owned(),
+            description: "Implements a scoped change in the assigned working directory and reports the result to the parent.".to_owned(),
             tools: ["read", "write", "edit", "bash", "write_stdin", "grep", "find", "ls"]
                 .into_iter()
                 .map(str::to_owned)
@@ -206,7 +206,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             id: "explorer".to_owned(),
             name: "explorer".to_owned(),
             builtin: true,
-            description: "Read-only investigator. Use to locate files, map callers and tests, trace execution flows, or gather evidence before planning edits; never edits files.".to_owned(),
+            description: "Read-only investigation of files, callers, tests and execution paths.".to_owned(),
             tools: ["read", "grep", "find", "ls", "lsp", "lsp_diagnostics"]
                 .into_iter()
                 .map(str::to_owned)
@@ -223,7 +223,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             id: "reviewer".to_owned(),
             name: "reviewer".to_owned(),
             builtin: true,
-            description: "Use to review a diff or branch for correctness, regressions, and missing tests; read-only, never edits files.".to_owned(),
+            description: "Read-only review of a diff or branch for correctness, regressions and missing tests.".to_owned(),
             tools: ["read", "grep", "find", "ls"]
                 .into_iter()
                 .map(str::to_owned)
@@ -910,10 +910,9 @@ mod tests {
         let catalog = available_subagents_prompt(&builtins);
         assert!(catalog.starts_with("<available_subagents>"));
         assert!(catalog.ends_with("</available_subagents>"));
-        assert!(catalog.contains("- explorer: Read-only investigator."));
-        assert!(catalog.contains("- worker: Use for a scoped implementation"));
-        assert!(catalog.contains("Do not use for read-only exploration"));
-        assert!(catalog.contains("- reviewer: Use to review"));
+        assert!(catalog.contains("- explorer: Read-only investigation"));
+        assert!(catalog.contains("- worker: Implements a scoped change"));
+        assert!(catalog.contains("- reviewer: Read-only review"));
         assert_eq!(catalog.lines().count(), 6);
     }
 

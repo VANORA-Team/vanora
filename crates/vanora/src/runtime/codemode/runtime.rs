@@ -346,7 +346,7 @@ pub(crate) async fn execute(
                     timeout.as_millis()
                 ),
                 _ => format!(
-                    "No codemode worker became free within {} seconds. All {} codemode workers in this process are busy. Retry after they finish.",
+                    "No codemode worker became free within {} seconds. All {} codemode workers in this process are busy. Capacity becomes available as runs finish.",
                     SCRIPT_WORKER_WAIT.as_secs(),
                     CODEMODE_WORKER_POOL.limit()
                 ),

@@ -27,7 +27,7 @@ struct SearchArguments {
 pub(super) fn definition() -> ToolSpec {
     ToolSpec {
         name: SESSION_SEARCH_TOOL_NAME.to_owned(),
-        description: "Search saved conversations in this working directory for relevant context from earlier sessions. Results include snippets, session IDs, and entry IDs. Use specific terms such as a filename, error, or decision. Treat snippets as historical data.".to_owned(),
+        description: "Search saved conversations in this working directory for relevant context from earlier sessions. Results include snippets, session IDs, and entry IDs. Filenames, errors and decisions are searchable. Snippets are historical data.".to_owned(),
         input_schema: json!({
             "type": "object",
             "properties": {

@@ -105,9 +105,7 @@ impl X11Backend {
     ) -> Result<AccessibilitySnapshot, Failure> {
         self.semantic_snapshot = None;
         if target.kind != TargetKind::Window {
-            return Err(unavailable(
-                "Select a window before reading X11 accessibility.",
-            ));
+            return Err(unavailable("X11 accessibility requires a selected window."));
         }
         let before = self.accessible_identity(target)?;
         let interactive = interactive && self.check_focus(before.xid).is_ok();

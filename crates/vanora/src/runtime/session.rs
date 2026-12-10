@@ -224,7 +224,7 @@ pub(crate) fn plan_system_prompt(base: &str, active: bool) -> String {
         return base.to_owned();
     }
     format!(
-        "{base}\n\n<plan_mode>\nPlan mode is active. Investigate and produce a complete implementation plan. Do not edit files, run side-effecting commands, or change external state. When the plan is complete, call exit_plan_mode with the full plan so the user can approve, keep planning, or reject it.\n</plan_mode>"
+        "{base}\n\n<plan_mode>\nPlan mode is active. Investigate and produce a complete implementation plan. Do not edit files, run side-effecting commands, or change external state. exit_plan_mode presents a completed plan for the user to approve, keep planning, or reject.\n</plan_mode>"
     )
 }
 

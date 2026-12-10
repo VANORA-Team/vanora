@@ -230,8 +230,8 @@ pub(super) fn tool_output_schema(name: &str) -> Value {
 }
 
 const CODEMODE_DESCRIPTION_INTRO: &str = concat!(
-    "Run JavaScript in a sandbox to combine tool calls, filter or aggregate their output, or use one result to decide the next call. Call this tool with a JSON object whose `code` field is a string containing the JavaScript source (not a code fence). The source runs as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers; scripts reach the outside world only through tools and `models`.\n",
-    "- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object; check its fields. Calls still running when the script ends are cancelled.\n",
+    "Run JavaScript in a sandbox to combine tool calls, filter or aggregate their output, or use one result to decide the next call. The input is a JSON object whose `code` field contains JavaScript source as a string. The source runs as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers; scripts reach the outside world only through tools and `models`.\n",
+    "- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object, whose fields describe the outcome. Calls still running when the script ends are cancelled.\n",
     "- Optional first line of `code`: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`",
 );
 
@@ -240,7 +240,7 @@ fn describe_codemode_globals() -> String {
         "Globals:",
         "- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.",
         "- `store(key, value)` and `load(key)` keep JSON values across codemode calls.",
-        "- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, and `await describeNamespace(name)` cover tools callable from this script. Use the model's tool list or `tool_search` for top-level tools such as `workflow`.",
+        "- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, and `await describeNamespace(name)` cover tools callable from this script. Top-level tools such as `workflow` are exposed through the session catalog.",
         "- `models`: classifiers and image generation.",
     ]
     .join("\n")

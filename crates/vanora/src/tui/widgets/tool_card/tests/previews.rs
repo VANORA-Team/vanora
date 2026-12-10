@@ -32,7 +32,7 @@ fn collapsed_read_preview_strips_continuation_notice_and_marks_truncation() {
             "read",
             json!({"path": "src/session.rs", "offset": 10, "limit": 3}),
         ),
-        "line 10\nline 11\n\n\n[42 more lines in file. Use offset=13 to continue.]",
+        "line 10\nline 11\n\n\n[42 more lines in file. Next offset=13.]",
     );
     let (preview, notice) = collapsed_read_preview(&sliced, "Ctrl+O", theme::fg("toolOutput"));
     assert!(notice.is_none());

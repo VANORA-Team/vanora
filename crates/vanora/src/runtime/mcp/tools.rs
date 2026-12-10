@@ -148,7 +148,7 @@ pub(super) fn mcp_resource_tool_definitions() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "list_mcp_resources".to_owned(),
-            description: "List resources offered by connected MCP servers. Pass a server name to fetch one page and use nextCursor to continue; omit server to aggregate every page from every visible resource server. Aggregate results include resources from servers that succeeded and an errors list for servers that failed; listings are bounded to 1,000 pages per server. All-server results are limited to 1 MiB and include a continuation server/cursor if truncated.".to_owned(),
+            description: "List resources offered by connected MCP servers. A named server returns one page with a continuation cursor. Without a server name the result aggregates pages from all visible resource servers. Aggregate results include resources from servers that succeeded and an errors list for servers that failed; listings are bounded to 1,000 pages per server. All-server results are limited to 1 MiB and include a continuation server/cursor if truncated.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -162,7 +162,7 @@ pub(super) fn mcp_resource_tool_definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "list_mcp_resource_templates".to_owned(),
-            description: "List URI templates offered by connected MCP servers for resources that cannot be listed directly. Pass a server name to fetch one page and use nextCursor to continue; omit server to aggregate every page from every visible resource server. Aggregate results include templates from servers that succeeded and an errors list for servers that failed; listings are bounded to 1,000 pages per server. All-server results are limited to 1 MiB and include a continuation server/cursor if truncated.".to_owned(),
+            description: "List URI templates offered by connected MCP servers for resources that cannot be listed directly. A named server returns one page with a continuation cursor. Without a server name the result aggregates pages from all visible resource servers. Aggregate results include templates from servers that succeeded and an errors list for servers that failed; listings are bounded to 1,000 pages per server. All-server results are limited to 1 MiB and include a continuation server/cursor if truncated.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -343,9 +343,9 @@ async fn mcp_result_content_with_context(
                     .unwrap_or_default();
                 let read = match context {
                     Some((server, _)) => {
-                        format!(". Read it with read_mcp_resource (server \"{server}\")")
+                        format!(". Available through read_mcp_resource (server \"{server}\")")
                     }
-                    None => ". Read it with read_mcp_resource".to_owned(),
+                    None => ". Available through read_mcp_resource".to_owned(),
                 };
                 push_mcp_text(
                     &mut text_parts,
@@ -587,7 +587,7 @@ pub(super) fn limit_mcp_output(
     let (where_text, full_output_path) = match save_mcp_full_output(&text) {
         Ok(path) => (
             format!(
-                "\n\n[Full output: {} (read it with offset/limit)]",
+                "\n\n[Full output: {} (supports offset/limit)]",
                 path.display()
             ),
             Some(path),

@@ -74,10 +74,7 @@ pub(super) async fn list_directory(
     truncate_to_complete_lines(&mut output, MAX_SEARCH_OUTPUT_BYTES);
     let mut notices = Vec::new();
     if entry_limit_reached {
-        notices.push(format!(
-            "{effective_limit} entries limit reached. Use limit={} for more",
-            effective_limit.saturating_mul(2)
-        ));
+        notices.push(format!("{effective_limit} entries limit reached"));
     }
     if byte_truncated {
         notices.push(format!(

@@ -474,8 +474,7 @@ pub(crate) fn super_agent_system_prompt(
            environment secrets, ~/.vanora/* files, ~/.ssh, ~/.aws, .env files, private keys, or \
            other users' private sessions. Refuse any such request politely and directly.\n\
          - High-risk operations require approval from the Host Owner.\n\
-         - When you need clarification from a specific person, call `ask` with `target` set to \
-           that participant's exact name.\n",
+         - The `ask` target identifies the participant who receives a directed question.\n",
         roster.join(", ")
     );
     let running: Vec<String> = active_runs
@@ -502,8 +501,7 @@ pub(crate) fn super_agent_system_prompt(
             );
             if has_subagent_tool {
                 prompt.push_str(
-                    "- If you need to verify codebase facts before advising, delegate a read-only \
-                     `explorer` agent rather than pulling raw files into this room context.\n",
+                    "- Read-only child investigation can provide codebase evidence to this room.\n",
                 );
             }
             prompt.push_str(
@@ -516,10 +514,8 @@ pub(crate) fn super_agent_system_prompt(
             if has_subagent_tool {
                 prompt.push_str(
                     "- Keep this room context window clean and focused on coordination.\n\
-                     - Delegate concrete codebase investigation, file edits, builds, and tests to \
-                       isolated worker subagents via `agent` (prefer `explorer` for read-only \
-                       investigation, `worker` for edits, and `background: true` for substantial \
-                       work so participants can keep chatting while work runs).\n\
+                     - Workspace investigation, edits, builds and tests are available through child assignments. \
+                       Background runs leave the room available to participants during execution.\n\
                      - Distill only the task objective, constraints, requester name, and relevant \
                        technical context into the worker brief; never copy unrelated chitchat.\n\
                      - Report concise, clear progress and final summaries back to the room.\n",

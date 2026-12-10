@@ -318,7 +318,7 @@ impl CodeModeModelRuntime {
             Some("image") => Ok("image"),
             Some("classifier") => Ok("classifier"),
             Some(other) => Err(format!(
-                "Unknown model type {other:?}. Use \"chat\", \"image\", or \"classifier\"."
+                "Unknown model type {other:?}. Supported types are \"chat\", \"image\", and \"classifier\"."
             )),
             None => Err("model type must be a string".to_owned()),
         }

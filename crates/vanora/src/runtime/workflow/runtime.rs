@@ -754,7 +754,7 @@ pub(crate) async fn resume(
         };
         let Some(existing_result) = delivered.or(outcome_state) else {
             return error_result(format!(
-                "Workflow {run_id} is still running. Use workflow status or result instead."
+                "Workflow {run_id} is still running. Status and result are available for this run."
             ));
         };
         if !existing_result.is_error && !record.cancellation.is_cancelled() {
@@ -1275,7 +1275,7 @@ fn spawn_workflow_run(
                 log::warn!("vanora: could not save workflow result: {error:#}");
                 append_workflow_note(
                     &mut outcome.result,
-                    "The result could not be saved. Collect it before leaving this session.",
+                    "The result could not be saved and is available only in this session.",
                 );
             }
         }
@@ -1332,7 +1332,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                     timeout.as_millis()
                 ),
                 _ => format!(
-                    "No workflow worker became free within {} seconds. All {} workflow workers in this process are busy. Retry after they finish.",
+                    "No workflow worker became free within {} seconds. All {} workflow workers in this process are busy. Capacity becomes available as runs finish.",
                     SCRIPT_WORKER_WAIT.as_secs(),
                     WORKFLOW_WORKER_POOL.limit()
                 ),
@@ -2006,7 +2006,7 @@ async fn workflow_completion(record: Arc<WorkflowRunRecord>) -> Option<String> {
                 ""
             };
             return Some(format!(
-                "Workflow {} {status}.{notice} Use workflow result to collect its result.",
+                "Workflow {} {status}.{notice} Output is available through workflow result.",
                 record.id
             ));
         }
@@ -2057,7 +2057,7 @@ fn workflow_view(
 fn restored_workflow_result(record: &WorkflowRecord, include_results: bool) -> ToolResult {
     let Some(outcome) = &record.outcome else {
         let mut result = error_result(format!(
-            "Workflow {} was interrupted before its result was saved. Use workflow with action \"resume\" and run_id \"{}\" to resume from saved progress.",
+            "Workflow {} was interrupted before its result was saved. Saved progress is available through workflow action \"resume\" and run_id \"{}\".",
             record.id, record.id,
         ));
         result.details = Some(serde_json::json!({"run_id": record.id, "status": "interrupted"}));
@@ -2118,7 +2118,7 @@ fn format_workflow_result(
             .push_str(&format!("\nWorkflow {id} {status}."));
         if status == "cancelled" {
             result.content.push_str(&format!(
-                " Use workflow with action \"resume\" and run_id \"{id}\" to resume from saved progress."
+                " Saved progress is available through workflow action \"resume\" and run_id \"{id}\"."
             ));
         }
     }
@@ -2202,7 +2202,8 @@ fn pending_run_result(record: &WorkflowRunRecord) -> ToolResult {
     if !output.is_empty() && !output.ends_with('\n') {
         output.push('\n');
     }
-    let next_step = "Use workflow status to check progress, result to collect the result, or cancel to stop the run.";
+    let next_step =
+        "Status reports progress, result returns output, and cancel requests cancellation.";
     ToolResult {
         content: format!(
             "{heading}\nrun_id: {id}\nWall time {wall_time:.1} seconds\nOutput:\n{output}{next_step}\n"

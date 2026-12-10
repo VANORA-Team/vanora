@@ -85,7 +85,7 @@ pub(super) async fn find_files(
     if results.is_empty() {
         if scan_truncated {
             return Ok(format!(
-                "No files found matching pattern\n\n[search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries; narrow the path or pattern]"
+                "No files found matching pattern\n\n[search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries]"
             ));
         }
         return Ok("No files found matching pattern".to_owned());
@@ -106,7 +106,7 @@ pub(super) async fn find_files(
     }
     if scan_truncated {
         notices.push(format!(
-            "search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries; narrow the path or pattern"
+            "search stopped after {MAX_SEARCH_WALK_ENTRIES} filesystem entries"
         ));
     }
     append_notices(&mut output, &notices);

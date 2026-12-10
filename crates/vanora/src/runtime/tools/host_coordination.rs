@@ -14,17 +14,17 @@ pub(crate) const TOOL_NAME: &str = "host_tasks";
 pub(crate) fn definition() -> ToolSpec {
     ToolSpec {
         name: TOOL_NAME.to_owned(),
-        description: "Discover configured Vanora Hosts and their capabilities. Use select to let the user browse and choose a directory on a Host, or choose a temporary directory, without typing a path or opening a workspace tab. Select returns a selection ID and bounded, read-only code evidence for the selected location and the source. Always use that evidence to judge whether there is code at the destination and whether it is the same as the source, even if the task needs no code. State any uncertainty or scope limits; equal fingerprints only establish equality within the reported probe scope. Tell the user what you found and what you recommend doing in the conversation before calling delegate. Delegate uses that selection and asks for normal task approval. Code findings are not an admission requirement. Use the selected directory as-is: do not transfer, copy, fetch, or synchronize code as part of dispatch. Use status to follow a submitted task."
+        description: "Lists configured Hosts and their capabilities. Select opens a directory picker and returns a session selection ID and bounded read-only evidence about source and destination. Equal fingerprints establish equality only within the probe scope. Delegate submits the task for user approval in the selected directory as-is. Dispatch does not copy or synchronize code and does not require matching repositories. Status reports progress for a submitted task."
             .to_owned(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "operation": {"type": "string", "enum": ["discover", "select", "delegate", "status"]},
                 "host": {"type": "string", "description": "Required for status. Optional for select to preselect a Host in the UI."},
-                "selection": {"type": "string", "description": "Required for delegate. Use the selection ID returned by select in this session."},
-                "task": {"type": "string", "description": "Required for delegate. Give the worker concrete instructions, including what result to report."},
-                "reason": {"type": "string", "description": "Required for delegate. Explain why this Host is suited to the work."},
-                "id": {"type": "string", "description": "Required for status. Use a submitted task ID."}
+                "selection": {"type": "string", "description": "Selection ID returned by select in this session. Required for delegate."},
+                "task": {"type": "string", "description": "Required for delegate. Worker assignment and expected result."},
+                "reason": {"type": "string", "description": "Required for delegate. Reason for selecting this Host."},
+                "id": {"type": "string", "description": "Required for status. ID of the submitted task."}
             },
             "required": ["operation"],
             "additionalProperties": false
@@ -48,7 +48,7 @@ pub(crate) async fn execute(
         Err(error) => return error_result(format!("invalid Host request: {error}")),
     };
     if !can_delegate && matches!(request, HostCoordinationRequest::Delegate { .. }) {
-        return error_result("Finish planning before proposing a Host task".to_owned());
+        return error_result("Host delegation is unavailable in plan mode".to_owned());
     }
     match interaction
         .request(InteractionKind::HostCoordination { request })

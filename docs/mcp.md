@@ -139,7 +139,9 @@ descriptions, parameter schemas, built-in capability summaries, and search alias
 `exit_plan_mode` (plan mode), and `goal` (active goal) appear automatically.
 The `tool_search` description summarizes available deferred capabilities and
 connected MCP servers; LSP tools appear in trusted local workspaces with LSP
-enabled.
+enabled. Vanora-authored discovery hints, schemas, contextual descriptions and results
+describe capabilities, benefits, costs and boundaries. The model selects an
+approach from the user’s request and the facts available in that session.
 
 Loaded tools become callable starting on the next model request (not in the
 same tool-call batch) and persist in the `tool_search` result details across

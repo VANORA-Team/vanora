@@ -271,11 +271,11 @@ impl ToolShell {
         match self.kind {
             ToolShellKind::UnixBash => None,
             ToolShellKind::WindowsBash if self.is_git_bash() => Some(
-                "Use bash syntax and forward slashes; a Windows path such as C:\\repo is /c/repo or C:/repo there.",
+                "The shell accepts bash syntax and forward slashes; a Windows path such as C:\\repo is /c/repo or C:/repo there.",
             ),
-            ToolShellKind::WindowsBash => Some("Use bash syntax."),
+            ToolShellKind::WindowsBash => Some("The shell accepts bash syntax."),
             ToolShellKind::WindowsPowerShell => Some(
-                "No bash is installed, so write PowerShell, not bash: separate commands with `;` because PowerShell 5.1 has no `&&` or `||`, set environment variables with `$env:NAME = \"value\"` instead of `export`, and use cmdlets such as Get-ChildItem instead of Unix flags like `ls -la`.",
+                "PowerShell 5.1 separates commands with `;` and does not support `&&` or `||`. Environment assignments use `$env:NAME = \"value\"`. Cmdlets include Get-ChildItem.",
             ),
         }
     }
@@ -535,7 +535,10 @@ mod tests {
             sentence.contains("including those of the bash tool"),
             "{sentence}"
         );
-        assert!(sentence.contains("not bash"), "{sentence}");
+        assert!(
+            sentence.contains("run in Windows PowerShell 5.1"),
+            "{sentence}"
+        );
     }
 
     #[test]

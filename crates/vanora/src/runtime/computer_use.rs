@@ -579,7 +579,7 @@ impl DesktopTool {
                 return if input_command {
                     failure(
                         ErrorCode::DeliveryUnknown,
-                        "The desktop connection ended before an input result was confirmed. Reopen and observe before issuing more input.",
+                        "The desktop connection ended before an input result was confirmed. Delivery is uncertain. A new session can observe current desktop state.",
                     )
                 } else {
                     failure(
@@ -694,7 +694,7 @@ impl DesktopTool {
         if self.is_active() {
             return failure(
                 ErrorCode::DesktopBusy,
-                "Close the active desktop session before opening another.",
+                "Only one desktop session can be active at a time.",
             );
         }
         self.active = None;
@@ -1143,7 +1143,7 @@ fn failure(code: ErrorCode, message: impl Into<String>) -> Reply {
 fn user_paused() -> Failure {
     Failure::new(
         ErrorCode::UserPaused,
-        "The owner paused Computer Use. Wait for the owner to resume it.",
+        "The owner paused Computer Use. Only the owner can resume it.",
     )
 }
 
@@ -1338,11 +1338,11 @@ fn definition(
     ]}});
     let mut open = json!({"source":{"type":"object","oneOf":sources},"access":{"enum":["observe","control"]},"purpose":{"type":"string"}});
     if clipboard_write {
-        open["clipboardWrite"] = json!({"type":"boolean","description":"Request permission to replace the desktop clipboard. Requires control. Use the paste method only if the session advertises clipboardWrite."});
+        open["clipboardWrite"] = json!({"type":"boolean","description":"Request permission to replace the desktop clipboard. Requires control. The paste method requires an advertised clipboardWrite grant."});
     }
     let mut spec = ToolSpec {
         name: TOOL_NAME.to_owned(),
-        description: "Observe and control a graphical desktop configured for this workspace. Open an available desktop, select a target, and use a recent screenshot's frameId for mouse and keyboard input. Status reports the execution host and current grant. Use accessibility to read UI labels and visible text. If the snapshot lists invokable elements, invoke runs the chosen element's default action. Actions return an updated screenshot by default. Close the desktop when finished.".to_owned(),
+        description: "Observe and control a graphical desktop configured for this workspace. Mouse and keyboard input targets a selected desktop and requires a recent screenshot’s frameId. Status reports the execution host and current grant. Accessibility returns UI labels and visible text. If the snapshot lists invokable elements, invoke runs the chosen element's default action. Actions return an updated screenshot by default. Closing ends the desktop session.".to_owned(),
         input_schema: json!({"type":"object","oneOf":[
             action("open",open,&["source","access","purpose"]),
             action("status",json!({"desktopSessionId":session}),&["desktopSessionId"]),
@@ -1358,7 +1358,7 @@ fn definition(
         execution_mode: None,
     };
     if export {
-        spec.description.push_str(" When the user wants to keep the latest screenshot, export can save it to a new workspace PNG after user confirmation.");
+        spec.description.push_str(" Export can save the latest screenshot to a new workspace PNG after user confirmation.");
         if let Some(actions) = spec.input_schema["oneOf"].as_array_mut() {
             actions.push(action(
                 "export",

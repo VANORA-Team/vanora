@@ -69,7 +69,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             "cwd":{"type":"string"},
             "isolation":{"type":"string","enum":["direct","worktree"]},
             "owns":{"type":"array","items":{"type":"string"}},
-            "context":{"type":"string","enum":["fresh","fork"]},
+            "context":{"type":"string","enum":["fresh","fork"],"description":"fresh starts with the assignment. fork also includes the available parent conversation."},
             "schema":{"type":"object"}
         },
         "required":["agent","task"],
@@ -78,14 +78,14 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: crate::runtime::action_review::TOOL_NAME.to_owned(),
-            description: "Independently review a proposed tool action without executing it. Omit tool and arguments to list recent reviews.".to_owned(),
+            description: "Independently review a proposed tool action without executing it. Without tool or arguments it lists recent reviews.".to_owned(),
             input_schema: json!({"type":"object","properties":{"tool":{"type":"string"},"arguments":{"type":"object","additionalProperties":true}},"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema { strict: StrictSampling::Prefer }),
             execution_mode: None,
         },
         ToolSpec {
             name: "read".to_owned(),
-            description: "Read a text file or image (jpg, png, gif, webp, bmp). Images are sent as attachments. Text output is truncated to 2000 lines or 50KB (whichever is hit first); use offset and limit to continue through large files. Paths are subject to the current file access policy.".to_owned(),
+            description: "Read a text file or image (jpg, png, gif, webp, bmp). Images are sent as attachments. Text output is truncated to 2000 lines or 50KB (whichever is hit first); offset and limit select a range within the file. Paths are subject to the current file access policy.".to_owned(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)."},"offset":{"type":"number","description":"Line number to start reading from (1-indexed)."},"limit":{"type":"number","description":"Maximum number of lines to read."}},"required":["path"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
@@ -128,8 +128,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "bash".to_owned(),
-            description: format!("{} It waits up to `yieldMs` for the command to finish, and returns a session ID when the command is still running. Use write_stdin with that ID to collect output, send stdin, or terminate the process group. If a running command will send an exit notification, continue independent work instead of polling. Set `tty: true` for terminal-oriented programs; the default uses separate pipes. Optionally set a timeout in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.", shell.bash_tool_summary()),
-            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"desktopSessionId":{"anyOf":[{"type":"string","minLength":1},{"type":"null"}],"description":"Only for launching in an active, launch-enabled computer_use test desktop. Omit or use null for an ordinary shell command."},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":250,"maximum":30000,"description":"Wait before yielding a running session ID. Defaults to 10000 ms (250 to 30000 ms)."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."},"prefixRule":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":8,"description":"Optional literal command words the user can approve for reuse in this session. Include the executable and a narrow subcommand or option."}},"required":["command"],"additionalProperties":false}),
+            description: format!("{} It waits up to `yieldMs` for the command to finish, and returns a session ID when the command is still running. write_stdin accepts that ID to collect output, send input or stop the process group. A PTY supports terminal-oriented programs, while the default uses separate pipes. timeout is optional and measured in seconds; the process group is terminated when it expires. Output is limited to the last 2000 lines or 50KB; when a completed command's output is truncated, the complete output is saved in a temporary file and its path is returned.", shell.bash_tool_summary()),
+            input_schema: json!({"type":"object","properties":{"command":{"type":"string"},"desktopSessionId":{"anyOf":[{"type":"string","minLength":1},{"type":"null"}],"description":"Only for launching in an active, launch-enabled computer_use test desktop. Absent or null selects an ordinary shell command."},"timeout":{"type":"number","description":"Optional timeout in seconds; the process group is terminated when it expires. Defaults to no timeout."},"yieldMs":{"type":"integer","minimum":250,"maximum":30000,"description":"Wait before yielding a running session ID. Defaults to 10000 ms (250 to 30000 ms)."},"tty":{"type":"boolean","description":"Allocate a PTY for the command. Defaults to false (separate stdout/stderr pipes)."},"sandboxPermissions":{"type":"string","enum":["use_default","require_escalated"],"description":"use_default runs inside the current sandbox when one is active; otherwise the call is evaluated as outside it. require_escalated asks to leave the sandbox: approval (or automatic review) is required, and justification must be non-empty."},"justification":{"type":"string","description":"Why this command must leave the sandbox; required for escalation."},"prefixRule":{"type":"array","items":{"type":"string"},"minItems":2,"maxItems":8,"description":"Optional literal command words the user can approve for reuse in this session. The prefix identifies the executable and a narrow subcommand or option."}},"required":["command"],"additionalProperties":false}),
             constrained_sampling: Some(ConstrainedSampling::JsonSchema {
                 strict: StrictSampling::Prefer,
             }),
@@ -137,14 +137,14 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "write_stdin".to_owned(),
-            description: "Continue a running bash session by ID. Pass chars to write exact input, including a newline when the program expects Enter. Omit chars or pass an empty string to collect output without writing. Use terminate to stop the process group.".to_owned(),
+            description: "Accesses a running bash session by ID. chars sends exact input, including any newline. Empty or omitted chars collects output without writing. terminate stops the process group.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "sessionId": {"type": "string", "description": "Session ID returned by bash."},
                     "chars": {"type": "string", "description": "Exact input to send. Empty or omitted reads without writing."},
                     "yieldMs": {"type": "integer", "minimum": 0, "maximum": 300000, "description": "Time to wait for output (capped at 30000 ms). Defaults to 250 ms when sending chars and 1000 ms when polling."},
-                    "terminate": {"type": "boolean", "description": "Stop the process group. Omit chars and yieldMs when terminating."}
+                    "terminate": {"type": "boolean", "description": "Stops the process group. Incompatible with chars and yieldMs."}
                 },
                 "required": ["sessionId"],
                 "additionalProperties": false
@@ -302,7 +302,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "goal".to_owned(),
-            description: "Create a persistent goal only when explicitly requested. Set a token budget only when the user specifies one. The runtime continues an active goal automatically. Record progress, read the current goal, and mark it complete only when concrete evidence verifies the full objective. Include final token usage when reporting a budgeted goal complete. Block after the same impasse on three consecutive goal turns. An explicit user request is required to pause. Only the user can resume, replace or clear an unfinished goal.".to_owned(),
+            description: "A persistent goal continues automatically across turns. Creation and pausing require an explicit user request. A budget requires a user-specified token limit. Completion requires evidence for the full objective and, for budgeted goals, a final usage report. Blocking requires the same impasse on three consecutive goal turns. Only the user can resume, replace or clear an unfinished goal.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -334,7 +334,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "todo".to_owned(),
-            description: "Replace the session's TODO checklist with the full list of concrete steps. Include completed and pending steps along with the current step. Use at most one in_progress item. Pass an empty list to clear the checklist.".to_owned(),
+            description: "Replaces the full session checklist, including completed and pending steps. At most one item can be in progress. An empty list clears the checklist.".to_owned(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -362,17 +362,11 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "agent".to_owned(),
             description: concat!(
-                "Delegate a bounded task to a subagent, or resume a cancelled, interrupted, failed, or completed subagent run by passing resume with its taskId. Match the role to the task: explorer for read-only investigation, worker for scoped edits once target files and interfaces are known, reviewer for read-only review, or call list_agents to inspect configured roles. ",
-                "Explore unknown code paths before dispatching workers; do not use worker for read-only exploration or bundle open-ended investigation into a worker task. ",
-                "For substantial work, pass ready independent assignments together in one tasks batch with separate write scopes. Use agent and task for a single assignment, or chain when each assignment needs the previous result. ",
-                r#"Build fresh task objects for agent calls, even when the assignments came from a todo checklist. For example, submit {"tasks":[{"agent":"explorer","task":"Read the guide"},{"agent":"explorer","task":"Check the examples"}]}. Keep todo fields such as activeForm in the checklist. "#,
-                "When a subagent run is cancelled or interrupted, prefer calling agent with resume and its taskId (with an optional task instruction) so the subagent itself continues from its saved conversation and Git worktree instead of redoing its work in the parent session or starting from scratch. ",
-                "Give each task its own deliverable and verification criteria. Set owns for edits. ",
-                "When you need the result before you can proceed, pass background: false. ",
-                "Background runs return a taskId for task_get, send_message, task_stop, and agent resume. Find a missing control by exact name with tool_search. When a completion notification is available, keep doing independent work and collect the result after it arrives. ",
-                "Keep working on independent steps while they run, then review and integrate the results. ",
-                "explorer runs read-only in place by default (and follows cwd, including outside Git); pass isolation: worktree when read-only work needs an isolated Git snapshot away from concurrent edits. Writable roles isolate in a Git worktree by default; set cwd and isolation: direct only for intentional in-place work. ",
-                "Project-defined roles require confirmation. Child agents cannot spawn agents."
+                "Runs an assignment for the current agent in a child context. A configured role supplies instructions, tool access and optional model settings. ",
+                "A tasks batch runs independent assignments concurrently, which can reduce elapsed time. Each child adds model usage and a result to integrate. Overlapping writes can conflict. agent and task identify one assignment. A chain passes each result to the next assignment. ",
+                "Context can be fresh or forked. Explorer reads in place by default. Writable built-in roles default to isolated Git worktrees. Direct isolation works in the specified directory. ",
+                "Worktree results include the branch and diff for the parent. Project-defined roles require confirmation. Child agents cannot spawn agents. ",
+                "Background runs return a taskId. task_get reads progress and results, send_message delivers input and task_stop requests cancellation. Resume continues a saved run from its conversation and worktree.",
             ).to_owned(),
             input_schema: json!({
                 "type":"object",
@@ -380,15 +374,15 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                     "agent":{"type":"string"},
                     "task":{"type":"string"},
                     "resume":{"type":"string","minLength":1,"description":"Task ID of a cancelled, interrupted, failed, or completed subagent run to resume from its saved conversation and worktree."},
-                    "tasks":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
-                    "chain":{"type":"array","minItems":1,"maxItems":8,"items":subagent_task},
+                    "tasks":{"type":"array","description":"Concurrent assignments with one shared run ID and inbox.","minItems":1,"maxItems":8,"items":subagent_task},
+                    "chain":{"type":"array","description":"Ordered assignments. Each receives the previous output.","minItems":1,"maxItems":8,"items":subagent_task},
                     "cwd":{"type":"string"},
                     "isolation":{"type":"string","enum":["direct","worktree"]},
                     "owns":{"type":"array","items":{"type":"string","minLength":1}},
-                    "context":{"type":"string","enum":["fresh","fork"]},
+                    "context":{"type":"string","enum":["fresh","fork"],"description":"fresh starts with the assignment. fork also includes the available parent conversation."},
                     "schema":{"type":"object"},
                     "agentScope":{"type":"string","enum":["user","project","both"]},
-                    "background":{"type":"boolean","description":"Keep running after this tool returns. Defaults to true; pass false to wait for the result."}
+                    "background":{"type":"boolean","description":"true returns a task ID while the run continues (default). false waits for the result."}
                 },
                 "oneOf":[
                     {"required":["agent","task"],"not":{"anyOf":[{"required":["resume"]},{"required":["tasks"]},{"required":["chain"]}]}},
@@ -403,7 +397,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task_list".to_owned(),
-            description: "List runs started in this session and their status. Use task_get with the taskId when you need a particular result.".to_owned(),
+            description: "Lists run IDs and status for this session. Per-run progress and results are available by taskId through task_get.".to_owned(),
             input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
@@ -424,14 +418,14 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "send_message".to_owned(),
-            description: "Queue input for a running subagent (taskId) or an independent Team session (session from team_session_list). Steer redirects at a turn boundary and is the default; use follow_up to start another turn when the target would otherwise stop. Keep subagent messages within that agent's role and assigned scope—do not append new exploration work to a worker. Parallel tasks runs share one inbox (whichever running child reaches a turn boundary next consumes queued input), so start tasks separately when they may need individual steering. An idle Team session wakes automatically when a message arrives (or reads queued messages on its next run when background delivery is unavailable).".to_owned(),
+            description: "Delivers input to a child run by taskId or to an existing Team session by session ID. The default steer mode redirects at a turn boundary. follow_up can start another turn. A tasks batch shares an inbox: the next child to reach a turn boundary consumes the message. Separately started runs have individually addressable IDs. An idle Team session wakes on delivery, or reads queued messages on its next run when background delivery is unavailable.".to_owned(),
             input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1},"session":{"type":"string","minLength":1},"message":{"type":"string","minLength":1},"mode":{"type":"string","enum":["steer","follow_up"],"default":"steer"}},"required":["message"],"oneOf":[{"required":["taskId"]},{"required":["session"]}],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
         },
         ToolSpec {
             name: "list_agents".to_owned(),
-            description: "List configured subagent definitions. Call this before agent when you do not know which role fits the task.".to_owned(),
+            description: "Lists the roles configured for this session and their descriptions.".to_owned(),
             input_schema: json!({"type":"object","properties":{"agentScope":{"type":"string","enum":["user","project","both"]}},"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
@@ -445,7 +439,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "exit_plan_mode".to_owned(),
-            description: "Leave plan mode by presenting the complete implementation plan for approval. Only available while plan mode is active. The user can approve and run, approve with automatic workspace edits, keep planning, or reject the plan. Do not call this tool before the plan is complete.".to_owned(),
+            description: "Leave plan mode by presenting the complete implementation plan for approval. Only available while plan mode is active. The user can approve and run, approve with automatic workspace edits, keep planning, or reject the plan.".to_owned(),
             input_schema: json!({"type":"object","properties":{"plan":{"type":"string","minLength":1,"description":"The complete plan to execute, including the steps and files involved."}},"required":["plan"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
@@ -459,7 +453,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "web_search".to_owned(),
-            description: "Search the web and return titles, URLs, and snippets. Sends the query to the configured search service; do not include secrets or private content.".to_owned(),
+            description: "Search the web and return titles, URLs, and snippets. The configured external search service receives the query. Secrets and private content are outside its allowed scope.".to_owned(),
             input_schema: json!({"type":"object","properties":{"query":{"type":"string","minLength":1},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["query"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
@@ -473,14 +467,14 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "team_task_create".to_owned(),
-            description: "Create a shared task for coordination across independent Team sessions. Use depends_on for prerequisite task IDs. Find teammates and their workspaces with team_session_list and coordinate through send_message with session. For parallel editing work, keep each teammate in an independent Git worktree and branch instead of editing the same checkout concurrently, and record owned files, branch, or worktree expectations in details. Teammates can claim ready tasks with team_task_claim and report completion with team_task_update.".to_owned(),
+            description: "Creates a record on the shared Team task board. depends_on records prerequisite task IDs. Details can identify deliverables, files, branches and worktrees. Creating the record does not launch a session or isolate a checkout.".to_owned(),
             input_schema: json!({"type":"object","properties":{"title":{"type":"string","minLength":1},"details":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}}},"required":["title"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
         },
         ToolSpec {
             name: "team_task_update".to_owned(),
-            description: "Update a shared team task's status, owner, title, or details. When completing an editing task from an independent Git worktree, include the branch name, worktree path, and verification summary in details or a handoff message.".to_owned(),
+            description: "Updates the status, owner, title or details of a shared Team task. Details can carry branch, worktree and verification information across sessions.".to_owned(),
             input_schema: json!({"type":"object","properties":{"id":{"type":"string","minLength":1},"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]},"owner":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},"details":{"type":"string"}},"required":["id"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
@@ -502,14 +496,11 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "workflow".to_owned(),
             description: concat!(
-                "Run a multi-stage subagent workflow. The script can read files and coordinate explorer, worker, and reviewer stages under their permissions. When target files or interfaces are not yet known, run explorer agents first and pass their findings to later stages; give worker agents only bounded code changes with disjoint file scopes in task and owns, not open-ended exploration. Start all ready independent steps in a stage together. ",
-                "In a Git repository, single agent() steps honor their role's default isolation: explorer runs read-only in place (direct), while writable roles (worker, default) isolate in independent Git worktrees by default and deliver branches, worktree paths, and diffs without modifying the parent checkout (non-Git directories fall back to direct). Pass isolation: 'worktree' explicitly to require isolation, or isolation: 'direct' only for intentional in-place edits or when a reviewer inspects a worker's delivered worktree via cwd. ",
-                "For example, map unknown context with await parallel([agent({agent: 'explorer', task: 'Trace validation callers'}), agent({agent: 'explorer', task: 'Inspect config fallback tests'})]), then delegate isolated edits with await parallel([agent({agent: 'worker', isolation: 'worktree', owns: ['src/validation.rs'], task: 'Implement validation in src/validation.rs using its existing interface'}), agent({agent: 'worker', isolation: 'worktree', owns: ['src/config.rs'], task: 'Implement the fallback in src/config.rs using its existing interface'})]). ",
-                "Pass the promises from agent() to parallel before awaiting their results. Use sequential awaits or pipeline for steps that need earlier results. Use phase to label stages, and pass a short title so the workflow has a readable name. ",
-                "When review may require changes, give the reviewer a schema for actionable findings. Branch on the findings inside the script, repair the affected worker worktree with cwd and isolation: 'direct', and re-review before returning. Bound the repair rounds and report any remaining findings. ",
-                "For a single independent batch, use the top-level agent tool with tasks. For a simple ordered handoff, use chain. ",
-                "Set cwd for each step that targets another directory or project, and schema for a JSON result (when a worktree step changes files and returns a JSON object, _worktree is attached with branch, path, patch, source_snapshot, and changed_paths). The script receives args. ",
-                "Start yields a run_id. A run reports queued until it gets a worker. Use status for subagent progress, result to collect outputs, cancel to stop the run, or resume with run_id to continue a cancelled, failed, or interrupted workflow from its saved progress (reusing completed steps and resuming stopped child subagents)."
+                "Runs a multi-stage subagent workflow in a script. Independent steps can overlap. Data dependencies and branches can be expressed in the script at the cost of writing and running it. ",
+                "agent() starts a step under its role permissions. parallel accepts promises, pipeline applies an async mapper to items in order, and phase labels progress. args contains the supplied input. ",
+                "Git worktree steps return isolated output for parent integration. Single steps default to the role's isolation: explorer reads in place and writable built-in roles use worktrees in Git repositories with a commit. Without a usable repository, the default falls back to direct. Explicit isolation: 'worktree' requires Git. ",
+                "cwd selects a step's directory, including an earlier step's delivered worktree. schema describes structured output. A changed worktree step returning an object includes branch, path, patch, source_snapshot and changed_paths under _worktree. ",
+                "Start returns a run_id. Queued runs are waiting for a worker. Status reports progress, result collects output, cancel requests cancellation and resume continues saved progress.",
             ).to_owned(),
             input_schema: json!({
                 "type":"object",
@@ -548,7 +539,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "tool_search".to_owned(),
-            description: "Find tools by exact name or the action you need. Results include tools already available and load deferred matches for the next model request. Search only for capabilities relevant to the task.".to_owned(),
+            description: "Finds available tools by name or capability. Matches include active tools and deferred tools that become callable on the next model request.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{

@@ -16,19 +16,11 @@ use crate::runtime::interaction::{
 
 pub(super) fn description() -> String {
     format!(
-        "Ask the user up to {MAX_QUESTIONS} related questions together. If you need a decision \
-         or clarification before proceeding with part of the task, call this tool before ending \
-         the turn to wait for a reply. By default the questions \
-         are posted and you keep working on whatever does not depend on them; the answers arrive \
-         later as a user message naming the returned questionId. Set blocking to true when no \
-         meaningful work can proceed without the answers, and they return as this call's result. \
-         Ask only what the user has to decide. A question can offer up to {MAX_OPTIONS} options, \
-         each a short label with an optional description; put the option you recommend first and \
-         say so in its description. The user can always answer in their own words, so never add \
-         an \"Other\" option. Set multi_select when several options can apply, and give each \
-         question a header of a word or two. In a multi-user session, pass target to direct the \
-         question to a specific participant by name or ID, or \"everyone\" when any participant \
-         may answer."
+        "Presents up to {MAX_QUESTIONS} questions to the user. By default the call returns a questionId \
+         immediately and answers arrive later as a user message. With blocking enabled, answers return \
+         in the tool result. Each question supports free text and up to {MAX_OPTIONS} labeled options. \
+         multi_select allows several choices. In a multi-user session target addresses a participant \
+         by name or ID, or everyone."
     )
 }
 

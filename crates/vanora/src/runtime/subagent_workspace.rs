@@ -523,7 +523,7 @@ impl GuardedToolCommandExecutor {
             let root = root.to_string_lossy().replace('\\', "/");
             if !root.is_empty() && command.contains(&root) {
                 bail!(
-                    "subagent command references the parent checkout at {root}; use paths inside the isolated worktree"
+                    "subagent command references the parent checkout at {root}; paths outside the isolated worktree are outside this assignment"
                 );
             }
         }
@@ -540,7 +540,7 @@ impl GuardedToolCommandExecutor {
             .any(|flag| command.contains(flag))
         {
             bail!(
-                "subagent git redirection cannot be verified inside the isolated worktree; run git from the worktree instead"
+                "subagent git redirection cannot be verified inside the isolated worktree; Git operations are scoped to that worktree"
             );
         }
         Ok(())
@@ -1894,7 +1894,7 @@ fn finish_worktree(state: &WorkspaceState) -> Result<WorktreeDelivery> {
         ));
     }
     let delivery = format!(
-        "Workspace delivery:\nbranch: {branch}\npath: {}\nsource snapshot: {snapshot_commit}\nstatus:\n{}\ndiff summary:\n{}\nchanged paths:\n{}\nbranch commits:\n{}\ndiff artifact: {patch}\nNo changes were merged into the parent workspace. Review the branch or patch before applying it. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable. This is Git worktree isolation, not an OS sandbox; bash/process can still access the parent checkout, absolute paths, and external resources.",
+        "Workspace delivery:\nbranch: {branch}\npath: {}\nsource snapshot: {snapshot_commit}\nstatus:\n{}\ndiff summary:\n{}\nchanged paths:\n{}\nbranch commits:\n{}\ndiff artifact: {patch}\nNo changes were merged into the parent workspace. The branch and patch are available for review and integration. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable. This is Git worktree isolation, not an OS sandbox; bash/process can still access the parent checkout, absolute paths, and external resources.",
         worktree_root.display(),
         truncate_lines(&status, 80),
         truncate_lines(&diff_stat, 80),

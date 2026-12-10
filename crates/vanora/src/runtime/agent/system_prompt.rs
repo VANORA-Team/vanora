@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use crate::runtime::{model::ToolSpec, tools};
+use crate::runtime::model::ToolSpec;
 
 /// The default system prompt before its sentence about the shell.
 const SYSTEM_PROMPT_BEFORE_SHELL: &str = concat!(
@@ -28,64 +28,8 @@ pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> Str
     } else {
         crate::runtime::subagents::strip_subagent_catalog(base)
     };
-    if base.starts_with(default_system_prompt()) {
-        for (show, instruction) in [
-            (
-                has("tool_search"),
-                "Call tools directly when they are in the current tool list. If a capability you need is missing, use tool_search by exact name or action before using a generic workaround.",
-            ),
-            (
-                has("write_stdin"),
-                "Use write_stdin with the bash session ID to collect output, send input, or stop the command.",
-            ),
-            (
-                has("bash") || has("agent") || has("workflow"),
-                tools::BACKGROUND_COMPLETION_GUIDANCE,
-            ),
-            (
-                has("ask"),
-                "If part of the task needs a decision or clarification from the user, call ask before ending the turn to wait for a reply. Keep working on independent steps while waiting. Set blocking to true only when all meaningful work needs the answer.",
-            ),
-            (
-                has("goal"),
-                "Create a goal only when the user explicitly requests one. Track its objective and verification until it is complete.",
-            ),
-            (
-                has("todo"),
-                "Use todo when a checklist helps track concrete steps. Submit the full updated checklist and keep at most one item in progress.",
-            ),
-            (
-                has("agent") || has("workflow"),
-                "For substantial work, match each delegated task to its role: explorer for read-only investigation, worker for bounded edits once target files and interfaces are known, and reviewer for read-only verification. Explore unknown code paths before dispatching workers instead of bundling open-ended investigation into a worker task. Start ready independent assignments together early, with disjoint write scopes in isolated Git worktrees for edits, advance the critical path while they run, and verify their results.",
-            ),
-            (
-                has("workflow"),
-                concat!(
-                    "Use workflow when earlier results guide later stages, such as parallel explorer investigation feeding scoped worker edits and reviewer checks. ",
-                    "In a Git repository, workflow worker steps isolate in independent Git worktrees by default and deliver branches/diffs without modifying the parent checkout. ",
-                    "Keep that isolation for parallel or staged edits and use isolation: 'direct' for intentional in-place changes. ",
-                    "Assign worker agents bounded code changes with a clear deliverable, file scope, and checks. Leave assigned files to their workers. ",
-                    "When a reviewer stage inspects a worker's isolated output, pass the worker's delivered worktree path as cwd with isolation: 'direct' (or pass the delivered diff). ",
-                    "When review findings require changes, have the script repair and re-review the affected worktree before returning. Keep repair rounds bounded and report unresolved findings. ",
-                    "While the workflow runs, advance independent work. Collect the workflow result before dispatching dependent work from the parent. ",
-                    "As the main agent, coordinate dependencies, review and integrate worker branches/patches, and run final checks. ",
-                    "Keep direct edits for integration and tightly coupled work that cannot be handed off safely. Start independent agent calls together with parallel and await dependent steps in order.",
-                ),
-            ),
-            (
-                has("team_session_list"),
-                "Use Team tools when independent sessions need a shared mailbox or task board. Check team_session_list to see each teammate's workspace; keep parallel editing teammates on separate Git worktrees and branches (linked worktrees of the same repository share the default repository team automatically), avoid concurrent edits in the same checkout, and record the branch, worktree path, and owned files in team task details and handoff messages.",
-            ),
-            (
-                has("codemode"),
-                "Use CodeMode to combine tools or filter their output in a JavaScript sandbox.",
-            ),
-        ] {
-            if show {
-                prompt.push_str("\n\n");
-                prompt.push_str(instruction);
-            }
-        }
+    if base.starts_with(default_system_prompt()) && has("tool_search") {
+        prompt.push_str("\n\nThe session catalog describes additional capabilities, including different ways to carry out parts of a request. Matching deferred tools become callable on the next model request.");
     }
     if has(crate::runtime::html_preview::TOOL_NAME) {
         prompt.push_str("\n\n");

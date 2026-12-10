@@ -622,7 +622,7 @@ mod tests {
                 &catalog.deferred,
             )?;
             assert!(
-                result.contains("workflow (already available): Run a multi-stage"),
+                result.contains("workflow (already available): Runs a multi-stage"),
                 "{result}"
             );
             assert!(!loaded.iter().any(|name| name == "workflow"));

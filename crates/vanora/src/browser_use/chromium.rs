@@ -643,7 +643,7 @@ fn invalid_response() -> Failure {
 fn target_changed() -> Failure {
     Failure::new(
         ErrorCode::TargetChanged,
-        "The browser tab, document, or element changed. Take a new snapshot.",
+        "The browser tab, document, or element changed. Previous snapshot references are stale.",
     )
 }
 

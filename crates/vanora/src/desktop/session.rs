@@ -134,7 +134,7 @@ impl DesktopSession {
             if !capabilities.pointer && !capabilities.keyboard && !capabilities.text {
                 return Err(Failure::new(
                     ErrorCode::CapabilityUnavailable,
-                    "This desktop scope only supports observation. Open it with observe access.",
+                    "This desktop scope only supports observe access.",
                 ));
             }
         }
@@ -459,7 +459,7 @@ impl DesktopSession {
         let target = self.target.as_ref().ok_or_else(|| {
             Failure::new(
                 ErrorCode::TargetChanged,
-                "Select a desktop target before reading its accessibility tree.",
+                "An accessibility tree requires a selected desktop target.",
             )
         })?;
         let snapshot_id = Uuid::new_v4().to_string();
@@ -559,7 +559,7 @@ impl DesktopSession {
         let target = self.target.as_ref().ok_or_else(|| {
             Failure::new(
                 ErrorCode::TargetChanged,
-                "Select a desktop target before taking a screenshot.",
+                "A screenshot requires a selected desktop target.",
             )
         })?;
         let raw = self.backend.capture(target).map_err(|error| {
@@ -815,7 +815,7 @@ impl DesktopSession {
                         let (failure, delivery) = match error.downcast::<BackendInputFailure>() {
                             Ok(error) => (error.error, error.delivery),
                             Err(_) => (
-                                Failure::new(ErrorCode::DeliveryUnknown, "Desktop input delivery could not be confirmed. Take a new screenshot before trying again."),
+                                Failure::new(ErrorCode::DeliveryUnknown, "Desktop input delivery could not be confirmed. A retry can duplicate the input. A new screenshot shows the current state."),
                                 Delivery::Unknown,
                             ),
                         };
@@ -904,7 +904,7 @@ fn action_not_sent(error: Failure) -> ActResult {
 fn snapshot_stale() -> Failure {
     Failure::new(
         ErrorCode::SnapshotStale,
-        "The accessibility element is no longer available. Read a new accessibility snapshot before trying again.",
+        "The accessibility element is no longer available. A current snapshot identifies elements available for invocation.",
     )
 }
 
@@ -1015,7 +1015,7 @@ fn prepare_action(
             if text.is_empty() || text.len() > MAX_TEXT_BYTES || text.chars().any(char::is_control)
             {
                 return Err(invalid_action(
-                    "Text input is limited to 4 KiB of printable text. Use keypress for control keys.",
+                    "Text input is limited to 4 KiB of printable text. keypress supports control keys.",
                 ));
             }
             if method == TypeMethod::Paste {
@@ -1055,7 +1055,7 @@ fn cancelled_failure() -> Failure {
 pub(crate) fn user_paused_failure() -> Failure {
     Failure::new(
         ErrorCode::UserPaused,
-        "The user paused this desktop session. Wait for the user to resume it.",
+        "The user paused this desktop session. Only the user can resume it.",
     )
 }
 
@@ -1169,7 +1169,7 @@ impl FrameMapping {
 fn frame_stale() -> Failure {
     Failure::new(
         ErrorCode::FrameStale,
-        "Take a new screenshot of the current desktop target.",
+        "Input requires a current screenshot of the selected desktop target.",
     )
 }
 

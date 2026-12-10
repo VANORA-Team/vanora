@@ -124,7 +124,8 @@ pub(crate) fn coerce_call_for_known_tool(
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 
-pub(crate) const BACKGROUND_COMPLETION_GUIDANCE: &str = "When a tool confirms that it will send a completion notification, continue independent work. If the remaining work depends on that result, end the current turn. The notification can start the next turn. Do not use shell sleep or repeated polling to wait for the notification.";
+pub(crate) const BACKGROUND_COMPLETION_GUIDANCE: &str =
+    "Delivery can start a new turn while the session is idle.";
 
 const TOOL_OUTPUT_EVENT_MAX_DELTA_BYTES: usize = 8 * 1024;
 
@@ -538,13 +539,13 @@ where
                     }
                     permissions.revoke_session_grants(session_allowed_tools);
                     return finalize_tool_result(ToolResult::text(
-                        "Plan approved. Plan mode is off; continue with the work.".to_owned(),
+                        "Plan approved. Plan mode is off.".to_owned(),
                         false,
                     ));
                 }
                 PlanDecision::KeepPlanning => {
                     return finalize_tool_result(ToolResult::text(
-                        "Plan kept. Continue planning; call exit_plan_mode again when the plan is ready.".to_owned(),
+                        "Plan kept. Plan mode remains active.".to_owned(),
                         false,
                     ));
                 }
@@ -1573,7 +1574,7 @@ impl AuthorizedCall {
         if let Some(suggestion) = review.suggestion {
             let mut result = ToolResult::text(
                 format!(
-                    "Action review: {} The action was paused. Reissue the same call once to continue, or skip it.",
+                    "Action review: {} The action was paused before execution. A repeat of this call can proceed through the normal permission checks.",
                     suggestion.reason,
                 ),
                 true,
@@ -2491,7 +2492,7 @@ async fn run_subagents(
         }
         metadata.task_id = Some(task_id.clone());
         let mut content = format!(
-            "{verb} background subagent task {task_id} ({task_count} task(s)). Use `task_get` to collect its result, `send_message` to steer it, or `task_stop` to cancel it. Pass taskId `{task_id}`."
+            "{verb} background subagent task {task_id} ({task_count} task(s)). The taskId identifies this run for task_get (progress and result), send_message (input) and task_stop (cancellation)."
         );
         if let Some(target) = queue.and_then(AgentQueueHandle::background_sender)
             && target.watch(subagent_completion(manager.subscribe(), task_id))
@@ -2625,7 +2626,7 @@ async fn run_subagents(
         metadata.snapshot = Some(snapshot.clone());
         return Ok((
             format!(
-                "Subagent task {task_id} was cancelled before completion. Call `agent` with `resume: \"{task_id}\"` to continue it from its saved conversation and worktree.\n\n{}",
+                "Subagent task {task_id} was cancelled before completion. The agent tool accepts `resume: \"{task_id}\"` for its saved conversation and worktree.\n\n{}",
                 format_background_snapshot(&snapshot, true)
             ),
             true,
@@ -2700,7 +2701,7 @@ async fn subagent_completion(
             .status;
         if status.is_terminal() {
             return Some(format!(
-                "Background subagent task {task_id} is {}. Use task_get to collect its result.",
+                "Background subagent task {task_id} is {}. Its result is available through task_get.",
                 status.as_str()
             ));
         }
@@ -2839,10 +2840,10 @@ fn format_background_message_outcome(
             ),
         },
         BackgroundSubagentMessageOutcome::Interrupted => format!(
-            "Background subagent task {task_id} is interrupted and cannot receive messages; execution was not resumed after restart. Call `agent` with `resume: \"{task_id}\"` to resume it."
+            "Background subagent task {task_id} is interrupted and cannot receive messages; execution was not resumed after restart. The agent tool accepts `resume: \"{task_id}\"` to resume it."
         ),
         BackgroundSubagentMessageOutcome::NotRunning(status) => format!(
-            "Background subagent task {task_id} is {} and cannot receive messages. Call `agent` with `resume: \"{task_id}\"` to resume or continue it.",
+            "Background subagent task {task_id} is {} and cannot receive messages. The agent tool accepts `resume: \"{task_id}\"` to resume or continue it.",
             status.as_str()
         ),
     }
@@ -3513,7 +3514,7 @@ fn sibling_roster(manager: &BackgroundSubagentManager, caller_session_id: Option
         return String::new();
     }
     let mut roster = String::from(
-        "<sibling_agents>\nOther runs in this session. Use send_message with a taskId to contact one; do not spawn or stop runs.\n",
+        "<sibling_agents>\nOther runs in this session. send_message addresses a run by taskId. Starting or stopping runs is outside this role.\n",
     );
     for run in runs {
         let status = match run.status {
@@ -3710,11 +3711,11 @@ async fn run_child_agent(
             child_root.display()
         ),
         SubagentLocation::ReadOnly | SubagentLocation::Direct(true) => format!(
-            "Your task working directory is {}. Use read-only tools and report findings.",
+            "Your task working directory is {}. This assignment is read-only.",
             child_root.display()
         ),
         SubagentLocation::Direct(false) => format!(
-            "Your task working directory is {}. Apply the requested changes directly in this directory and run its checks there.",
+            "Your task working directory is {}. Changes and checks here affect this directory directly.",
             child_root.display()
         ),
     };

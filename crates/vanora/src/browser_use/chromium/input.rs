@@ -406,7 +406,7 @@ fn parse_scroll_viewport_dimensions(viewport: &Value) -> Result<(f64, f64), Fail
 fn unsupported_key() -> Failure {
     Failure::new(
         ErrorCode::UnsupportedAction,
-        "Use a single character or a named browser key, optionally with Ctrl, Alt, Shift, or Meta.",
+        "A browser key is a single character or named key, optionally with Ctrl, Alt, Shift, or Meta.",
     )
 }
 

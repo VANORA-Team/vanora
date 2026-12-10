@@ -1623,21 +1623,18 @@ pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> Strin
         approval.asks_for_approval(),
     ) {
         (true, _, _) => text.push_str(
-            "Escalation is unavailable while shell execution is blocked. Use non-shell tools or ask the user to check the sandbox settings.\n",
+            "Escalation is unavailable while shell execution is blocked. Non-shell tools retain their own permission boundaries.\n",
         ),
         (false, true, true) => text.push_str(
-            "To run one command outside the sandbox, set `sandboxPermissions` to `\"require_escalated\"` \
-             and pass a non-empty `justification` explaining why the command must leave the sandbox. \
-             Escalating without a justification is rejected. Do not escalate a command that works inside \
-             the sandbox; continue with the sandboxed result instead.\n",
+            "An exception for a command that requires execution outside the sandbox uses `sandboxPermissions` \
+             set to `\"require_escalated\"` and a non-empty `justification`. Commands that work inside \
+             the sandbox do not qualify for escalation.\n",
         ),
         (false, true, false) => text.push_str(
-            "Sandbox approvals are disabled. Run commands inside the sandbox and do not pass `sandboxPermissions: \"require_escalated\"` to request an exception.\n",
+            "Sandbox approvals are disabled. Shell commands are confined to the sandbox. Escalation requests are unavailable.\n",
         ),
         (false, false, true) => text.push_str(
-            "There is no sandbox to escalate out of. Run the command directly; permission policy either \
-             allows it or asks the user. Do not pass `sandboxPermissions: \"require_escalated\"` just to \
-             get attention.\n",
+            "There is no sandbox to escalate out of. The permission policy governs direct commands and any required approval.\n",
         ),
         (false, false, false) => text.push_str(
             "There is no sandbox to escalate out of. Sandbox approvals are disabled.\n",

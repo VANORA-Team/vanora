@@ -171,11 +171,18 @@ mod session_initialization_tests {
             assert!(guide.contains(use_case), "{guide}");
         }
         assert!(tool_names(&answers.request_body(1)).contains("todo"));
-        assert!(!first_request["system"].to_string().contains("Use todo"));
+        let activated = answers.request_body(1);
+        let todo = activated["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "todo")
+            .unwrap();
         assert!(
-            answers.request_body(1)["system"]
-                .to_string()
-                .contains("Use todo")
+            todo["description"]
+                .as_str()
+                .unwrap()
+                .contains("full session checklist")
         );
 
         let mut resumed = AgentSession::resume(config, store, id)?;

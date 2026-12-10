@@ -123,7 +123,9 @@ pub(super) async fn read_file(
             .with_context(|| format!("reopen {} for bounded negative-limit read", path.as_str()))?
         };
         if reopened.size_at_open != file_size_at_open {
-            bail!("File changed while applying a negative read limit; retry the read.");
+            bail!(
+                "File changed while applying a negative read limit. The range no longer describes a consistent snapshot."
+            );
         }
         let mut reopened_remaining = reopened.size_at_open;
         let mut reopened_reader = BufReader::with_capacity(64 * 1024, reopened.reader);
@@ -136,7 +138,9 @@ pub(super) async fn read_file(
         .await?;
         if crate::runtime::tool_image::detect_supported_image_mime_type(&reopened_prefix).is_some()
         {
-            bail!("File changed while applying a negative read limit; retry the read.");
+            bail!(
+                "File changed while applying a negative read limit. The range no longer describes a consistent snapshot."
+            );
         }
 
         let mut selection = ReadSelection::new(start_line, end_line);
@@ -152,7 +156,9 @@ pub(super) async fn read_file(
         .await?
         .expect("digest requested for negative-limit read");
         if second_digest != first_digest || selection.total_file_lines() != total_file_lines {
-            bail!("File changed while applying a negative read limit; retry the read.");
+            bail!(
+                "File changed while applying a negative read limit. The range no longer describes a consistent snapshot."
+            );
         }
         (selection, total_file_lines)
     } else {
@@ -181,17 +187,15 @@ pub(super) async fn read_file(
     if truncation.first_line_exceeds_limit {
         return Ok(ReadFileOutput {
             content: format!(
-                "[Line {start_line_display} is {}, exceeds {} limit. Use bash: sed -n '{start_line_display}p' {} | head -c {}]",
+                "[Line {start_line_display} is {}, exceeds {} limit. This line cannot be returned by a line-range read.]",
                 format_size(truncation.first_line_bytes),
                 format_size(MAX_READ_OUTPUT_BYTES),
-                path_arg,
-                MAX_READ_OUTPUT_BYTES,
             ),
             content_blocks: Vec::new(),
             details: truncation_details(
                 truncation.total_bytes,
                 Some(truncation.total_lines as usize),
-                "The full read result was not saved; request additional offset/limit ranges or inspect the long line with a bounded command.",
+                "The full read result was not saved. The byte limit applies to a single line too.",
             ),
         });
     }
@@ -201,11 +205,11 @@ pub(super) async fn read_file(
         let next_offset = end_line_display + 1.0;
         let notice = if truncation.by_lines {
             format!(
-                "[Showing lines {start_line_display}-{end_line_display} of {total_file_lines}. Use offset={next_offset} to continue.]"
+                "[Showing lines {start_line_display}-{end_line_display} of {total_file_lines}. Next offset={next_offset}.]"
             )
         } else {
             format!(
-                "[Showing lines {start_line_display}-{end_line_display} of {total_file_lines} ({} limit). Use offset={next_offset} to continue.]",
+                "[Showing lines {start_line_display}-{end_line_display} of {total_file_lines} ({} limit). Next offset={next_offset}.]",
                 format_size(MAX_READ_OUTPUT_BYTES)
             )
         };
@@ -222,7 +226,7 @@ pub(super) async fn read_file(
                         .saturating_sub(truncation.output_lines as u64)
                         as usize,
                 ),
-                "The full read result was not saved; request additional offset/limit ranges to read omitted content.",
+                "The full read result was not saved. Additional offset/limit ranges can retrieve omitted content.",
             ),
         });
     }
@@ -235,7 +239,7 @@ pub(super) async fn read_file(
             let remaining = total_file_lines as f64 - user_end_line;
             let next_offset = user_end_line + 1.0;
             return Ok(ReadFileOutput::text(format!(
-                "{}\n\n[{remaining} more lines in file. Use offset={next_offset} to continue.]",
+                "{}\n\n[{remaining} more lines in file. Next offset={next_offset}.]",
                 truncation.content
             )));
         }

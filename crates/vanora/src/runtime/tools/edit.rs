@@ -81,11 +81,11 @@ pub(super) async fn edit_file(
             if fuzzy_count > 1 {
                 if edits.len() == 1 {
                     bail!(
-                        "Found {fuzzy_count} occurrences of the text in {path_arg}. The text must be unique. Please provide more context to make it unique."
+                        "Found {fuzzy_count} occurrences of the text in {path_arg}. The text must be unique."
                     );
                 }
                 bail!(
-                    "Found {fuzzy_count} occurrences of edits[{edit_index}] in {path_arg}. Each oldText must be unique. Please provide more context to make it unique."
+                    "Found {fuzzy_count} occurrences of edits[{edit_index}] in {path_arg}. Each oldText must be unique."
                 );
             }
             (index, old_text.len())
@@ -109,11 +109,11 @@ pub(super) async fn edit_file(
             if occurrences > 1 {
                 if edits.len() == 1 {
                     bail!(
-                        "Found {occurrences} occurrences of the text in {path_arg}. The text must be unique. Please provide more context to make it unique."
+                        "Found {occurrences} occurrences of the text in {path_arg}. The text must be unique."
                     );
                 }
                 bail!(
-                    "Found {occurrences} occurrences of edits[{edit_index}] in {path_arg}. Each oldText must be unique. Please provide more context to make it unique."
+                    "Found {occurrences} occurrences of edits[{edit_index}] in {path_arg}. Each oldText must be unique."
                 );
             }
             let fuzzy_end = fuzzy_start + fuzzy_old_text.len();
