@@ -19,6 +19,13 @@ def main():
     native_paths = paths
     native_var = "CFLAGS"
     msvc = False
+    args = sys.argv[1:]
+    target = None
+    for index, arg in enumerate(args):
+        if arg == "--target" and index + 1 < len(args):
+            target = args[index + 1]
+        elif arg.startswith("--target="):
+            target = arg.split("=", 1)[1]
 
     cygpath = shutil.which("cygpath")
     if cygpath or os.name == "nt":
@@ -40,11 +47,13 @@ def main():
         rust_paths.extend([windows_paths, mixed_paths])
         version = subprocess.check_output(["rustc", "-vV"], text=True)
         host = next(line[6:] for line in version.splitlines() if line.startswith("host: "))
-        msvc = host.endswith("-windows-msvc")
+        # A cross-compiled MSVC target needs that target's CFLAGS name, not the host's.
+        effective_target = target or host
+        msvc = effective_target.endswith("-windows-msvc")
         native_paths = windows_paths if msvc else mixed_paths
         if msvc:
             # QuickJS sets generic CFLAGS on Windows. cc honors target-specific flags first.
-            native_var = "CFLAGS_" + host.replace("-", "_")
+            native_var = "CFLAGS_" + effective_target.replace("-", "_")
         excluded = [env.get("MSYS2_ENV_CONV_EXCL"), "CARGO_ENCODED_RUSTFLAGS", native_var]
         env["MSYS2_ENV_CONV_EXCL"] = ";".join(filter(None, excluded))
 
@@ -64,7 +73,7 @@ def main():
     env["CC_SHELL_ESCAPED_FLAGS"] = "1"
     env[native_var] = " ".join(filter(None, [env.get(native_var), shlex.join(native_flags)]))
     command = ["cargo", "build", "--release", "--locked", "-p", "vanora", "--bin", "vanora"]
-    return subprocess.run(command + sys.argv[1:], env=env).returncode
+    return subprocess.run(command + args, env=env).returncode
 
 
 if __name__ == "__main__":
