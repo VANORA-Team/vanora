@@ -345,7 +345,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Install Debian cross compiler
+      - name: Install Linux cross compiler
         if: matrix.packages != ''
         env:
           PACKAGES: ${{ matrix.packages }}
@@ -362,14 +362,18 @@ jobs:
             sudo apt-get update
             sudo apt-get install --yes --no-install-recommends $PACKAGES
           else
-            echo "Installing Debian cross compilers requires root or passwordless sudo." >&2
+            echo "Installing Linux cross compilers requires root or passwordless sudo." >&2
             exit 1
           fi
           target_env=$(printf '%s' "$TARGET" | tr '[:lower:]-' '[:upper:]_')
+          target_key=${TARGET//-/_}
           echo "CARGO_TARGET_${target_env}_LINKER=$LINKER" >> "$GITHUB_ENV"
-          echo "CC=$CC" >> "$GITHUB_ENV"
-          echo "CXX=$CXX" >> "$GITHUB_ENV"
-          echo "AR=$AR" >> "$GITHUB_ENV"
+          echo "CC=${CC}" >> "$GITHUB_ENV"
+          echo "CXX=${CXX}" >> "$GITHUB_ENV"
+          echo "AR=${AR}" >> "$GITHUB_ENV"
+          echo "CC_${target_key}=${CC}" >> "$GITHUB_ENV"
+          echo "CXX_${target_key}=${CXX}" >> "$GITHUB_ENV"
+          echo "AR_${target_key}=${AR}" >> "$GITHUB_ENV"
 
       - name: Build Linux release binary
         shell: bash
