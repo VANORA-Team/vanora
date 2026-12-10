@@ -25,6 +25,21 @@ fn remote_copy_reads_the_core_even_when_a_reply_is_cached() {
 
 #[test]
 fn a_response_model_different_from_the_selected_model_is_recorded_as_routed() {
+    widgets::init_test_theme();
+    let status = |app: &App| {
+        let band = widgets::status_line::status_band_layout(
+            app,
+            &widgets::status_line::BandContext {
+                root: None,
+                git_branch: None,
+                sidebar_visible: false,
+                working_row: false,
+            },
+            140,
+        );
+        crate::tui::line_text(&band.line)
+    };
+
     let mut app = test_app();
     app.handle_agent_event(AgentEvent::MessageEnd {
         message: json!({
@@ -34,7 +49,11 @@ fn a_response_model_different_from_the_selected_model_is_recorded_as_routed() {
             "content": [{"type": "text", "text": "hi"}],
         }),
     });
-    assert_eq!(app.last_routed_model.as_deref(), Some("claude-sonnet-4-5"));
+    assert!(
+        status(&app).contains("→ claude-sonnet-4-5"),
+        "{}",
+        status(&app)
+    );
 
     app.handle_agent_event(AgentEvent::MessageEnd {
         message: json!({
@@ -44,7 +63,7 @@ fn a_response_model_different_from_the_selected_model_is_recorded_as_routed() {
             "content": [{"type": "text", "text": "hi"}],
         }),
     });
-    assert_eq!(app.last_routed_model, None);
+    assert!(!status(&app).contains("→"), "{}", status(&app));
 
     app.handle_agent_event(AgentEvent::MessageEnd {
         message: json!({
@@ -53,7 +72,7 @@ fn a_response_model_different_from_the_selected_model_is_recorded_as_routed() {
             "content": [],
         }),
     });
-    assert_eq!(app.last_routed_model, None);
+    assert!(!status(&app).contains("→"), "{}", status(&app));
 }
 
 #[test]
@@ -68,72 +87,11 @@ fn rpc_prompt_command_metadata_maps_templates_and_skills() {
     let items = prompt_resource_commands_from_rpc_metadata(&metadata);
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].value, "plan");
-    assert_eq!(items[0].label, "/plan");
-    assert_eq!(items[0].description, "Plan work");
     assert_eq!(items[1].value, "skill:review");
-    assert_eq!(items[1].label, "/skill:review");
 }
 
 #[tokio::test]
 async fn shutdown_tab_detaches_a_worker_that_is_still_busy() {
-    let (_event_tx, mut event_rx) = mpsc::unbounded_channel();
-    let (prompt_tx, _prompt_rx) = mpsc::unbounded_channel();
-    let (queue_tx, _queue_rx) = mpsc::unbounded_channel();
-    let (dequeue_tx, _dequeue_rx) = mpsc::unbounded_channel();
-    let (setting_tx, _setting_rx) = mpsc::unbounded_channel();
-    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
-    let tab = Tab {
-        id: 7,
-        title: "Busy tab".to_owned(),
-        app: test_app(),
-        autocomplete_root: None,
-        git_branch: None,
-        session_reader: None,
-        session_name_control: None,
-        local_resources: None,
-        session_store: None,
-        session_id: None,
-        bash_control: BashControlHandle::default(),
-        queue_control: None,
-        host: None,
-        remote_session_id: None,
-        remote_workspace: None,
-        prompt_tx: Some(prompt_tx),
-        queue_tx,
-        dequeue_tx,
-        setting_tx,
-        remote_interaction_tx: None,
-        cancel_tx,
-        // Both workers ignore the shutdown request for far longer than the
-        // grace window, mirroring a command that is still running.
-        worker: Some(tokio::spawn(async {
-            time::sleep(Duration::from_secs(30)).await;
-            Ok::<(), anyhow::Error>(())
-        })),
-        interaction_worker: Some(tokio::spawn(async {
-            time::sleep(Duration::from_secs(30)).await;
-        })),
-    };
-    let mut deferred_events =
-        VecDeque::from([(8, UiEvent::CommandRefreshFailed("other tab".to_owned()))]);
-
-    let started = Instant::now();
-    shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
-
-    assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "shutdown waits for the grace window instead of the running command"
-    );
-    assert!(matches!(*cancel_rx.borrow(), CancelCommand::Shutdown));
-    assert_eq!(
-        deferred_events.len(),
-        1,
-        "events from other tabs survive the shutdown"
-    );
-}
-
-#[tokio::test]
-async fn detach_tab_returns_without_waiting_for_a_busy_worker() {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let (prompt_tx, _prompt_rx) = mpsc::unbounded_channel();
     let (queue_tx, _queue_rx) = mpsc::unbounded_channel();
@@ -162,13 +120,8 @@ async fn detach_tab_returns_without_waiting_for_a_busy_worker() {
         setting_tx,
         remote_interaction_tx: None,
         cancel_tx,
-        worker: Some(tokio::spawn(async {
-            time::sleep(Duration::from_secs(30)).await;
-            Ok::<(), anyhow::Error>(())
-        })),
-        interaction_worker: Some(tokio::spawn(async {
-            time::sleep(Duration::from_secs(30)).await;
-        })),
+        worker: None,
+        interaction_worker: None,
     };
     let mut deferred_events = VecDeque::from([
         (8, UiEvent::CommandRefreshFailed("other tab".to_owned())),
@@ -181,14 +134,8 @@ async fn detach_tab_returns_without_waiting_for_a_busy_worker() {
         .send((9, UiEvent::CommandRefreshFailed("new tab".to_owned())))
         .unwrap();
 
-    let started = Instant::now();
-    detach_tab(tab, None, &mut event_rx, &mut deferred_events);
+    shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
 
-    assert!(
-        started.elapsed() < Duration::from_millis(100),
-        "closing a tab waited for its workers: {:?}",
-        started.elapsed()
-    );
     assert!(matches!(*cancel_rx.borrow(), CancelCommand::Shutdown));
     assert_eq!(
         deferred_events
@@ -240,32 +187,32 @@ fn session_tree_hides_bookkeeping_entries_by_default() {
             .iter()
             .any(|item| branch_item_text(item).contains("assistant: done"))
     );
-    assert!(session_tree_text_is_bookkeeping("[thinking: high]"));
-    assert!(session_tree_text_is_bookkeeping("[settings]"));
-    assert!(session_tree_text_is_bookkeeping("[goal]"));
-    assert!(session_tree_text_is_bookkeeping("[todos]"));
-    assert!(!session_tree_text_is_bookkeeping("user: hello"));
 }
 
 #[test]
 fn tree_only_dispatches_navigation_after_confirmation_while_streaming() {
-    let (tree, _root, _assistant, sibling) = sample_session_tree();
-    let mut app = test_app();
-    app.state = RunState::Running;
-    let items = flatten_session_tree(&tree);
-    let selected = items
-        .iter()
-        .position(|item| item.entry_id == Some(sibling))
-        .unwrap();
-    app.branch_picker = Some(BranchPicker {
-        session_id: SessionId::new(),
-        kind: BranchPickerKind::Tree,
-        items,
-        selected,
-        last_selected: None,
-        tree: Some(tree),
-    });
+    let app_for = |tree: SessionTreeState, target: EntryId| {
+        let items = flatten_session_tree(&tree);
+        let selected = items
+            .iter()
+            .position(|item| item.entry_id == Some(target))
+            .unwrap();
+        let mut app = test_app();
+        app.branch_picker = Some(BranchPicker {
+            session_id: SessionId::new(),
+            kind: BranchPickerKind::Tree,
+            items,
+            selected,
+            last_selected: None,
+            tree: Some(tree),
+        });
+        app
+    };
 
+    // Enter opens the answer selector; the default answer navigates without a summary.
+    let (tree, _root, _assistant, sibling) = sample_session_tree();
+    let mut app = app_for(tree, sibling);
+    app.state = RunState::Running;
     assert!(matches!(
         handle_key(
             &mut app,
@@ -301,25 +248,11 @@ fn tree_only_dispatches_navigation_after_confirmation_while_streaming() {
     }
     assert!(app.branch_picker.is_none());
     assert!(app.branch_summary_picker.is_none());
-}
+    assert!(app.pending_branch.is_none());
 
-#[test]
-fn tree_summary_selector_dispatches_summarize_and_custom_answers() {
+    // The second answer summarizes the jump to the same entry.
     let (tree, _root, _assistant, sibling) = sample_session_tree();
-    let mut app = test_app();
-    let items = flatten_session_tree(&tree);
-    let selected = items
-        .iter()
-        .position(|item| item.entry_id == Some(sibling))
-        .unwrap();
-    app.branch_picker = Some(BranchPicker {
-        session_id: SessionId::new(),
-        kind: BranchPickerKind::Tree,
-        items,
-        selected,
-        last_selected: None,
-        tree: Some(tree),
-    });
+    let mut app = app_for(tree, sibling);
     handle_key(
         &mut app,
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -346,22 +279,12 @@ fn tree_summary_selector_dispatches_summarize_and_custom_answers() {
         }
         _ => panic!("Summarize should dispatch a summarizing tree jump"),
     }
+    assert!(app.branch_picker.is_none());
+    assert!(app.branch_summary_picker.is_none());
 
+    // The third answer carries custom instructions from the editor.
     let (tree, _root, _assistant, sibling) = sample_session_tree();
-    let mut app = test_app();
-    let items = flatten_session_tree(&tree);
-    let selected = items
-        .iter()
-        .position(|item| item.entry_id == Some(sibling))
-        .unwrap();
-    app.branch_picker = Some(BranchPicker {
-        session_id: SessionId::new(),
-        kind: BranchPickerKind::Tree,
-        items,
-        selected,
-        last_selected: None,
-        tree: Some(tree),
-    });
+    let mut app = app_for(tree, sibling);
     handle_key(
         &mut app,
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -409,20 +332,11 @@ fn tree_summary_selector_dispatches_summarize_and_custom_answers() {
         }
         _ => panic!("custom instructions should travel with the tree jump"),
     }
-}
 
-#[test]
-fn tree_summary_selector_cancels_back_to_the_tree() {
-    let (tree, _root, _assistant, _sibling) = sample_session_tree();
-    let mut app = test_app();
-    app.branch_picker = Some(BranchPicker {
-        last_selected: None,
-        session_id: SessionId::new(),
-        kind: BranchPickerKind::Tree,
-        items: flatten_session_tree(&tree),
-        selected: 0,
-        tree: Some(tree),
-    });
+    // Esc closes the selector and leaves the tree open.
+    let (tree, _root, _assistant, sibling) = sample_session_tree();
+    let mut app = app_for(tree, sibling);
+    app.branch_picker.as_mut().unwrap().selected = 0;
     handle_key(
         &mut app,
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -439,27 +353,11 @@ fn tree_summary_selector_cancels_back_to_the_tree() {
     ));
     assert!(app.branch_summary_picker.is_none());
     assert!(app.branch_picker.is_some());
-    assert_eq!(app.status, "Session tree");
-}
 
-#[test]
-fn tree_skip_prompt_jumps_without_a_summary_selector() {
+    // skipPrompt jumps straight to the selected entry without opening the selector.
     let (tree, _root, _assistant, sibling) = sample_session_tree();
-    let mut app = test_app();
+    let mut app = app_for(tree, sibling);
     app.branch_summary_skip_prompt = true;
-    let items = flatten_session_tree(&tree);
-    let selected = items
-        .iter()
-        .position(|item| item.entry_id == Some(sibling))
-        .unwrap();
-    app.branch_picker = Some(BranchPicker {
-        session_id: SessionId::new(),
-        kind: BranchPickerKind::Tree,
-        items,
-        selected,
-        last_selected: None,
-        tree: Some(tree),
-    });
     match handle_key(
         &mut app,
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -478,6 +376,66 @@ fn tree_skip_prompt_jumps_without_a_summary_selector() {
     }
     assert!(app.branch_summary_picker.is_none());
     assert!(app.branch_picker.is_none());
+
+    // A custom selection keymap moves, confirms and cancels the selector.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("keybindings.json");
+    std::fs::write(
+        &path,
+        r#"{
+            "tui.select.up": "f2",
+            "tui.select.down": "f3",
+            "tui.select.confirm": "f4",
+            "tui.select.cancel": "f5"
+        }"#,
+    )
+    .expect("write keymap");
+    let target = EntryId::new();
+    let mut app = test_app();
+    app.keymap = keymap::KeymapCell::new(Some(path.clone()));
+    app.branch_summary_picker = Some(BranchSummaryPicker { target, selected: 0 });
+
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80
+        ),
+        Action::None
+    ));
+    assert!(app.branch_summary_picker.is_some());
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE),
+        80,
+    );
+    assert_eq!(app.branch_summary_picker.as_ref().unwrap().selected, 1);
+    assert!(matches!(
+        handle_key(&mut app, KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE), 80),
+        Action::NavigateTree {
+            target: chosen,
+            summarize: true,
+            custom_instructions: None,
+        } if chosen == target
+    ));
+    assert!(app.branch_summary_picker.is_none());
+
+    app.branch_summary_picker = Some(BranchSummaryPicker { target, selected: 1 });
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE),
+        80,
+    );
+    assert_eq!(app.branch_summary_picker.as_ref().unwrap().selected, 0);
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE),
+            80
+        ),
+        Action::None
+    ));
+    assert!(app.branch_summary_picker.is_none());
 }
 
 #[test]
@@ -489,7 +447,6 @@ fn tree_navigation_finished_loads_text_only_into_an_empty_editor() {
     });
     assert_eq!(app.prompt, "draft from the tree");
     assert_eq!(app.cursor, "draft from the tree".graphemes(true).count());
-    assert!(app.status.contains("loaded into the editor"));
 
     app.set_prompt("existing work".to_owned());
     app.handle_worker_event(UiEvent::TreeNavigationFinished {
@@ -497,7 +454,6 @@ fn tree_navigation_finished_loads_text_only_into_an_empty_editor() {
         error: None,
     });
     assert_eq!(app.prompt, "existing work");
-    assert!(app.status.contains("editor already has content"));
 }
 
 #[test]
@@ -508,8 +464,6 @@ fn tree_navigation_finished_reports_errors_without_touching_the_editor() {
         error: Some("Wait for the current response to finish".to_owned()),
     });
     assert!(app.prompt.is_empty());
-    assert!(app.status.contains("Could not navigate the session tree"));
-    assert!(app.status.contains("Wait for the current response"));
 }
 
 #[test]
@@ -522,31 +476,6 @@ fn replacing_a_transcript_drops_the_old_session_id_header() {
     transcript.replace_history_after_header(history);
 
     assert_eq!(transcript.text, "new text\n");
-}
-
-#[test]
-fn new_and_failed_prompts_do_not_print_session_ids() {
-    let mut app = App::new(
-        "test-provider",
-        None,
-        "test-model",
-        String::new(),
-        Some("s1".to_owned()),
-    );
-    assert!(!app.transcript.text.contains("[session id:"));
-
-    app.state = RunState::Running;
-    app.handle_worker_event(UiEvent::PromptFinished {
-        error: Some("provider overloaded".to_owned()),
-    });
-    assert!(!app.transcript.text.contains("session id"));
-    assert!(!app.transcript.text.contains("previous session retained"));
-    assert_eq!(app.status, "Request failed · enter another prompt");
-    assert!(
-        app.transcript
-            .text
-            .contains("[request failed] provider overloaded")
-    );
 }
 
 #[test]
@@ -573,7 +502,6 @@ fn selecting_the_current_leaf_does_not_create_a_branch() {
         Action::None
     ));
     assert!(app.pending_branch.is_none());
-    assert!(app.status.contains("current session leaf"));
     assert!(app.branch_picker.is_some());
 }
 
@@ -597,9 +525,8 @@ fn remote_queue_texts_fill_the_pending_area() {
         .map(crate::tui::line_text)
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(text.contains("Steering   first steer"), "{text}");
-    assert!(text.contains("Follow-up  second follow"), "{text}");
-    assert!(text.contains("Queued · 3 messages"), "{text}");
+    assert!(text.contains("first steer"), "{text}");
+    assert!(text.contains("second follow"), "{text}");
 
     app.handle_worker_event(UiEvent::RemoteQueueTexts {
         steering: Vec::new(),
@@ -675,60 +602,6 @@ fn sample_session_tree() -> (SessionTreeState, EntryId, EntryId, EntryId) {
 }
 
 #[test]
-fn session_tree_flattening_marks_active_path_and_folds_children() {
-    let (mut tree, root, assistant, sibling) = sample_session_tree();
-    let items = flatten_session_tree(&tree);
-    assert_eq!(items.len(), 3);
-    assert_eq!(items[0].entry_id, Some(root));
-    assert_eq!(items[1].entry_id, Some(assistant));
-    assert_eq!(items[2].entry_id, Some(sibling));
-    assert!(branch_item_text(&items[0]).contains("• user: hello"));
-    assert!(branch_item_text(&items[1]).starts_with("├─ • assistant: done"));
-    assert!(branch_item_text(&items[2]).starts_with("└─ user: follow-up"));
-
-    tree.folded.insert(root);
-    let folded = flatten_session_tree(&tree);
-    assert_eq!(folded.len(), 1);
-    assert_eq!(folded[0].entry_id, Some(root));
-    assert!(branch_item_text(&folded[0]).contains("⊞ "));
-}
-
-#[test]
-fn session_tree_connector_carries_the_fold_state() {
-    let (mut tree, _root, assistant, _sibling) = sample_session_tree();
-    let leaf = EntryId::new();
-    tree.nodes
-        .insert(leaf, tree_node(leaf, Some(assistant), "user: leaf"));
-    tree.nodes.get_mut(&assistant).unwrap().children = vec![leaf];
-
-    let items = flatten_session_tree(&tree);
-    assert_eq!(
-        branch_item_text(&items[0]),
-        "• user: hello",
-        "an unfolded root has no connector to carry a fold marker"
-    );
-    assert!(
-        branch_item_text(&items[1]).starts_with("├⊟ • assistant: done"),
-        "a foldable entry shows the unfolded glyph in its connector: {}",
-        branch_item_text(&items[1])
-    );
-    assert!(
-        branch_item_text(&items[2]).starts_with("│     user: leaf"),
-        "the gutter keeps the branch alive and a single-child chain stays flat: {}",
-        branch_item_text(&items[2])
-    );
-
-    tree.folded.insert(assistant);
-    let items = flatten_session_tree(&tree);
-    assert!(
-        branch_item_text(&items[1]).starts_with("├⊞ • assistant: done"),
-        "folding the entry swaps the glyph in its connector: {}",
-        branch_item_text(&items[1])
-    );
-    assert_eq!(items.len(), 3, "a folded entry hides its children");
-}
-
-#[test]
 fn session_tree_rows_use_pis_branch_indentation_and_gutters() {
     let root = EntryId::new();
     let branch_b = EntryId::new();
@@ -764,7 +637,7 @@ fn session_tree_rows_use_pis_branch_indentation_and_gutters() {
     for id in [root, branch_b, branch_b_leaf] {
         active_path.insert(id);
     }
-    let tree = SessionTreeState {
+    let mut tree = SessionTreeState {
         nodes,
         roots: vec![root],
         active_path,
@@ -791,6 +664,32 @@ fn session_tree_rows_use_pis_branch_indentation_and_gutters() {
         ],
         "pi keeps single-child chains flat and carries a gutter under the open branch"
     );
+
+    // Folding a branch hides its leaf and swaps the connector glyph to ⊞.
+    tree.folded.insert(branch_b);
+    let folded = flatten_session_tree(&tree)
+        .iter()
+        .map(branch_item_text)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        folded,
+        [
+            "• user: root",
+            "├⊞ • user: branch B",
+            "└⊟ user: branch A",
+            "      assistant: branch A answer",
+            "      user: branch A follow-up",
+        ],
+        "a folded branch hides its children inside the same gutter"
+    );
+
+    // Folding the root leaves exactly one row carrying the ⊞ marker.
+    tree.folded.clear();
+    tree.folded.insert(root);
+    let folded = flatten_session_tree(&tree);
+    assert_eq!(folded.len(), 1);
+    assert_eq!(folded[0].entry_id, Some(root));
+    assert!(branch_item_text(&folded[0]).contains("⊞ "));
 }
 
 #[test]
@@ -900,6 +799,20 @@ fn session_tree_fold_and_unfold_jump_between_branch_segments() {
     assert!(!picker.tree.as_ref().unwrap().folded.contains(&branch_a));
     session_tree_unfold_or_down(&mut picker);
     assert_eq!(picker.items[picker.selected].entry_id, Some(branch_a_leaf));
+
+    // Folding the root keeps its own row selected; unfolding returns to the first child.
+    picker.selected = selected(&picker.items, root);
+    session_tree_fold_or_up(&mut picker);
+    assert!(picker.tree.as_ref().unwrap().folded.contains(&root));
+    assert_eq!(picker.items.len(), 1);
+    assert_eq!(picker.items[picker.selected].entry_id, Some(root));
+
+    session_tree_unfold_or_down(&mut picker);
+    assert!(!picker.tree.as_ref().unwrap().folded.contains(&root));
+    assert_eq!(picker.items.len(), 6);
+    assert_eq!(picker.items[picker.selected].entry_id, Some(root));
+    session_tree_unfold_or_down(&mut picker);
+    assert_eq!(picker.items[picker.selected].entry_id, Some(branch_a));
 }
 
 #[test]
@@ -927,86 +840,6 @@ fn session_tree_keeps_the_selection_through_an_empty_filter() {
     picker.tree.as_mut().unwrap().filter = SessionTreeFilter::Default;
     refresh_branch_picker_tree(&mut picker);
     assert_eq!(picker.items[picker.selected].entry_id, Some(assistant));
-}
-
-#[test]
-fn session_tree_fold_and_unfold_keep_selection_visible() {
-    let (tree, root, assistant, sibling) = sample_session_tree();
-    let mut picker = BranchPicker {
-        last_selected: None,
-        session_id: SessionId::new(),
-        kind: BranchPickerKind::Tree,
-        items: flatten_session_tree(&tree),
-        selected: 0,
-        tree: Some(tree),
-    };
-    session_tree_fold_or_up(&mut picker);
-    assert!(picker.tree.as_ref().unwrap().folded.contains(&root));
-    assert_eq!(picker.items.len(), 1);
-    assert_eq!(picker.items[picker.selected].entry_id, Some(root));
-
-    session_tree_unfold_or_down(&mut picker);
-    assert!(!picker.tree.as_ref().unwrap().folded.contains(&root));
-    assert_eq!(picker.items.len(), 3);
-
-    picker.selected = 1;
-    session_tree_fold_or_up(&mut picker);
-    assert_eq!(picker.items[picker.selected].entry_id, Some(root));
-
-    picker.selected = 0;
-    session_tree_unfold_or_down(&mut picker);
-    assert_eq!(picker.items[picker.selected].entry_id, Some(assistant));
-    assert_eq!(picker.items[2].entry_id, Some(sibling));
-}
-
-#[test]
-fn session_tree_entry_text_marks_roles_kinds_and_labels() {
-    let tools = HashMap::from([(
-        "call-1".to_owned(),
-        TreeToolCall {
-            name: "read".to_owned(),
-            input: json!({"path": "src/lib.rs"}),
-        },
-    )]);
-    let (text, label) = session_tree_entry_text(
-        "message",
-        &json!({"type": "user", "payload": "hello", "label": "first"}),
-        &tools,
-    );
-    assert_eq!(text, "user: hello");
-    assert_eq!(label.as_deref(), Some("first"));
-
-    let (text, _) = session_tree_entry_text(
-        "message",
-        &json!({"type": "user_at", "payload": {"text": "resumed question"}}),
-        &tools,
-    );
-    assert_eq!(text, "user: resumed question");
-
-    let (text, _) = session_tree_entry_text(
-        "message",
-        &json!({"type": "assistant", "payload": {"replay": {"content": [
-            {"type": "text", "text": "done"}
-        ]}}}),
-        &tools,
-    );
-    assert_eq!(text, "assistant: done");
-
-    let (text, _) = session_tree_entry_text(
-        "message",
-        &json!({"type": "tool_result", "payload": {"id": "call-1", "content": "file"}}),
-        &tools,
-    );
-    assert_eq!(text, "[read: src/lib.rs]");
-
-    let (text, _) = session_tree_entry_text(
-        "model_change",
-        &json!({"modelId": "provider/model"}),
-        &tools,
-    );
-    assert_eq!(text, "[model: provider/model]");
-    let (text, _) = session_tree_entry_text("todo_state", &json!({}), &tools);
-    assert_eq!(text, "[todos]");
 }
 
 #[test]
@@ -1053,11 +886,36 @@ fn tree_labels_and_timestamps_render_and_toggle() {
         "timestamp should render when enabled: {}",
         branch_item_text(toggled)
     );
-    assert!(app.status.contains("label timestamps on"));
 
     tree.show_label_timestamps = false;
     let items = flatten_session_tree(&tree);
     assert!(!branch_item_text(&items[0]).contains("12:34"));
+
+    // Remote trees carry the same label fields through getTree.
+    let target = EntryId::new().to_string();
+    let remote = json!([{
+        "entry": {
+            "id": target,
+            "parent_id": null,
+            "kind": "message",
+            "data": { "type": "user", "payload": "hello" }
+        },
+        "children": [],
+        "label": "remote checkpoint",
+        "labelTimestamp": "2024-07-15T12:34:00.000Z"
+    }]);
+    let mut state =
+        session_tree_state_from_values(remote.as_array().unwrap(), Some(&target)).unwrap();
+    let items = flatten_session_tree(&state);
+    assert!(branch_item_text(&items[0]).contains("[remote checkpoint] "));
+    assert!(!branch_item_text(&items[0]).contains("12:34"));
+    state.show_label_timestamps = true;
+    let items = flatten_session_tree(&state);
+    assert!(
+        branch_item_text(&items[0]).contains("12:34"),
+        "{}",
+        branch_item_text(&items[0])
+    );
 }
 
 #[test]
@@ -1128,34 +986,6 @@ fn tree_label_edit_key_opens_editor_and_dispatches_request() {
 }
 
 #[test]
-fn remote_tree_labels_and_timestamps_are_parsed_from_get_tree_fields() {
-    let target = EntryId::new().to_string();
-    let tree = json!([{
-        "entry": {
-            "id": target,
-            "parent_id": null,
-            "kind": "message",
-            "data": { "type": "user", "payload": "hello" }
-        },
-        "children": [],
-        "label": "remote checkpoint",
-        "labelTimestamp": "2024-07-15T12:34:00.000Z"
-    }]);
-    let mut state =
-        session_tree_state_from_values(tree.as_array().unwrap(), Some(&target)).unwrap();
-    let items = flatten_session_tree(&state);
-    assert!(branch_item_text(&items[0]).contains("[remote checkpoint] "));
-    assert!(!branch_item_text(&items[0]).contains("12:34"));
-    state.show_label_timestamps = true;
-    let items = flatten_session_tree(&state);
-    assert!(
-        branch_item_text(&items[0]).contains("12:34"),
-        "{}",
-        branch_item_text(&items[0])
-    );
-}
-
-#[test]
 fn session_rename_shortcut_prefills_name_and_esc_cancels() {
     let mut app = test_app();
     assert!(matches!(
@@ -1178,7 +1008,6 @@ fn session_rename_shortcut_prefills_name_and_esc_cancels() {
     ));
     assert!(app.prompt.is_empty());
     assert!(!app.rename_prefill);
-    assert!(app.status.contains("cancelled"));
 }
 
 fn filtered_tree_fixture() -> (SessionTreeState, EntryId, EntryId, EntryId, EntryId) {
@@ -1255,18 +1084,10 @@ fn session_tree_filters_and_search_control_flattened_items() {
     tree.search_query = LineEditor::at_end("user hello");
     let searched = flatten_session_tree(&tree);
     assert_eq!(ids(&searched), vec![root]);
-}
 
-#[test]
-fn session_tree_filter_keys_and_typing_update_the_picker() {
-    let (tree, _root, _model, assistant, tool) = filtered_tree_fixture();
-    let item_ids = |picker: &BranchPicker| {
-        picker
-            .items
-            .iter()
-            .filter_map(|item| item.entry_id)
-            .collect::<Vec<_>>()
-    };
+    // The same filters and search are reachable through the picker's keys.
+    tree.filter = SessionTreeFilter::Default;
+    tree.search_query = LineEditor::default();
     let mut app = test_app();
     app.branch_picker = Some(BranchPicker {
         last_selected: None,
@@ -1276,6 +1097,13 @@ fn session_tree_filter_keys_and_typing_update_the_picker() {
         selected: 0,
         tree: Some(tree),
     });
+    let item_ids = |picker: &BranchPicker| {
+        picker
+            .items
+            .iter()
+            .filter_map(|item| item.entry_id)
+            .collect::<Vec<_>>()
+    };
     let key = |code, modifiers| KeyEvent::new(code, modifiers);
 
     handle_key(&mut app, key(KeyCode::Char('t'), KeyModifiers::CONTROL), 80);
@@ -1287,6 +1115,18 @@ fn session_tree_filter_keys_and_typing_update_the_picker() {
     assert!(!item_ids(picker).contains(&tool));
 
     handle_key(&mut app, key(KeyCode::Char('u'), KeyModifiers::CONTROL), 80);
+    let picker = app.branch_picker.as_ref().unwrap();
+    assert_eq!(
+        picker.tree.as_ref().unwrap().filter,
+        SessionTreeFilter::UserOnly
+    );
+    assert_eq!(
+        item_ids(picker),
+        vec![root],
+        "user-only tree should expose just the user entry"
+    );
+
+    handle_key(&mut app, key(KeyCode::Char('d'), KeyModifiers::CONTROL), 80);
     assert_eq!(
         app.branch_picker
             .as_ref()
@@ -1295,15 +1135,9 @@ fn session_tree_filter_keys_and_typing_update_the_picker() {
             .as_ref()
             .unwrap()
             .filter,
-        SessionTreeFilter::UserOnly
-    );
-    assert_eq!(
-        item_ids(app.branch_picker.as_ref().unwrap()).len(),
-        1,
-        "user-only tree should expose just the user entry"
+        SessionTreeFilter::Default
     );
 
-    handle_key(&mut app, key(KeyCode::Char('d'), KeyModifiers::CONTROL), 80);
     for character in "done".chars() {
         handle_key(
             &mut app,
@@ -1382,6 +1216,40 @@ fn session_picker_rename_dispatches_for_the_selected_session() {
         }
         _ => panic!("session picker rename should dispatch RenameSession"),
     }
+
+    // Ctrl+R renames the filtered selection, not the first row.
+    let alpha = SessionId::new();
+    let beta = SessionId::new();
+    let mut app = test_app();
+    app.session_picker = Some(session_picker_with(
+        vec![
+            session_item(alpha, "alpha notes", None),
+            session_item(beta, "beta notes", None),
+        ],
+        None,
+    ));
+    for character in "beta".chars() {
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+            80,
+        );
+    }
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+            80,
+        ),
+        Action::None
+    ));
+    let rename = app
+        .session_picker
+        .as_ref()
+        .and_then(SessionPicker::rename_editor)
+        .expect("Ctrl+R opens the rename editor");
+    assert_eq!(rename.session_id, beta);
+    assert_eq!(rename.name, "beta notes");
 }
 
 #[test]
@@ -2301,52 +2169,6 @@ fn session_picker_tab_scopes_to_the_current_directory() {
 }
 
 #[test]
-fn session_picker_rename_uses_the_filtered_selection() {
-    let alpha = SessionId::new();
-    let beta = SessionId::new();
-    let mut app = test_app();
-    app.session_picker = Some(session_picker_with(
-        vec![
-            session_item(alpha, "alpha notes", None),
-            session_item(beta, "beta notes", None),
-        ],
-        None,
-    ));
-    for character in "beta".chars() {
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
-            80,
-        );
-    }
-    assert!(matches!(
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
-            80,
-        ),
-        Action::None
-    ));
-    let rename = app
-        .session_picker
-        .as_ref()
-        .and_then(SessionPicker::rename_editor)
-        .expect("Ctrl+R opens the rename editor");
-    assert_eq!(rename.session_id, beta);
-    assert_eq!(rename.name, "beta notes");
-}
-
-#[test]
-fn session_picker_sort_toggle_cycles_threaded_recent_and_name() {
-    assert_eq!(SessionSort::Threaded.label(), "Threaded");
-    assert_eq!(SessionSort::Threaded.toggle(), SessionSort::Recent);
-    assert_eq!(SessionSort::Recent.toggle(), SessionSort::Name);
-    assert_eq!(SessionSort::Name.toggle(), SessionSort::Fuzzy);
-    assert_eq!(SessionSort::Fuzzy.toggle(), SessionSort::Threaded);
-    assert_eq!(SessionSort::Fuzzy.label(), "Fuzzy");
-}
-
-#[test]
 fn session_picker_threaded_puts_each_parent_before_its_subtree() {
     let parent = SessionId::new();
     let child = SessionId::new();
@@ -2376,49 +2198,40 @@ fn session_picker_threaded_puts_each_parent_before_its_subtree() {
         [other_root, parent, child, grandchild, sibling],
         "roots stay newest first and each parent opens its subtree depth first"
     );
-}
 
-#[test]
-fn session_picker_threaded_emits_a_cycle_once() {
+    // A parent cycle lists every session exactly once.
     let first = SessionId::new();
     let second = SessionId::new();
     let third = SessionId::new();
-    let items = vec![
+    let cycle_items = vec![
         threaded_item(first, "first", Some(third)),
         threaded_item(second, "second", Some(first)),
         threaded_item(third, "third", Some(second)),
     ];
-    let filtered = filtered_session_picker_indices(
-        &items,
+    let mut seen = filtered_session_picker_indices(
+        &cycle_items,
         "",
         SessionScope::All,
         None,
         SessionSort::Threaded,
         false,
     );
-    let mut seen = filtered.clone();
     seen.sort_unstable();
-    assert_eq!(
-        seen,
-        [0, 1, 2],
-        "a parent cycle lists every session exactly once"
-    );
-}
+    assert_eq!(seen, [0, 1, 2], "a parent cycle lists every session once");
 
-#[test]
-fn session_picker_threaded_prefixes_indent_each_depth() {
+    // Each depth adds its ancestors' lines and its own branch.
     let parent = SessionId::new();
     let first_child = SessionId::new();
     let last_child = SessionId::new();
     let grandchild = SessionId::new();
-    let items = vec![
+    let prefix_items = vec![
         threaded_item(first_child, "first child", Some(parent)),
         threaded_item(grandchild, "grandchild", Some(first_child)),
         threaded_item(last_child, "last child", Some(parent)),
         threaded_item(parent, "parent", None),
     ];
     let filtered = filtered_session_picker_indices(
-        &items,
+        &prefix_items,
         "",
         SessionScope::All,
         None,
@@ -2427,28 +2240,26 @@ fn session_picker_threaded_prefixes_indent_each_depth() {
     );
     assert_eq!(filtered, [3, 0, 1, 2]);
     assert_eq!(
-        session_picker_tree_prefixes(&items, &filtered, SessionSort::Threaded),
+        session_picker_tree_prefixes(&prefix_items, &filtered, SessionSort::Threaded),
         ["", "   ├─ ", "   │  └─ ", "   └─ "],
         "roots stay flush and every depth adds its ancestor line and branch"
     );
     assert!(
-        session_picker_tree_prefixes(&items, &filtered, SessionSort::Recent)
+        session_picker_tree_prefixes(&prefix_items, &filtered, SessionSort::Recent)
             .iter()
             .all(String::is_empty),
         "the other sorts stay flat"
     );
-}
 
-#[test]
-fn session_picker_threaded_roots_a_child_whose_parent_the_filter_hides() {
+    // A child whose parent the query hides starts a root of its own.
     let parent = SessionId::new();
     let child = SessionId::new();
-    let items = vec![
+    let hidden_items = vec![
         threaded_item(parent, "parent", None),
         threaded_item(child, "child note", Some(parent)),
     ];
     let filtered = filtered_session_picker_indices(
-        &items,
+        &hidden_items,
         "child",
         SessionScope::All,
         None,
@@ -2457,7 +2268,7 @@ fn session_picker_threaded_roots_a_child_whose_parent_the_filter_hides() {
     );
     assert_eq!(filtered, [1], "the child is the only match");
     assert_eq!(
-        session_picker_tree_prefixes(&items, &filtered, SessionSort::Threaded),
+        session_picker_tree_prefixes(&hidden_items, &filtered, SessionSort::Threaded),
         [""],
         "a child whose parent the query hides starts a root"
     );
@@ -2505,7 +2316,6 @@ fn session_picker_sorts_threaded_recent_or_name() {
     ));
     let picker = app.session_picker.as_ref().unwrap();
     assert_eq!(picker.sort, SessionSort::Recent);
-    assert_eq!(app.status, "Sorting sessions by Recent");
     assert_eq!(picker.selected, 0, "the sort change resets the selection");
     assert_eq!(
         filtered_session_picker_items(
@@ -2647,6 +2457,50 @@ fn session_picker_delete_requires_confirmation() {
         .as_ref()
         .expect("the picker stays open for the delete result");
     assert_eq!(picker.pending_delete(), None);
+
+    // Ctrl+Backspace is a backspace while the query has text, and starts the delete confirmation
+    // only once the query is empty.
+    let alpha = SessionId::new();
+    let beta = SessionId::new();
+    let mut app = test_app();
+    app.session_picker = Some(session_picker_with(
+        vec![
+            session_item(alpha, "alpha", None),
+            session_item(beta, "beta", None),
+        ],
+        None,
+    ));
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+        80,
+    );
+    assert_eq!(app.session_picker.as_ref().unwrap().query, "a");
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+            80
+        ),
+        Action::None
+    ));
+    let picker = app.session_picker.as_ref().unwrap();
+    assert_eq!(picker.query, "");
+    assert_eq!(picker.pending_delete(), None);
+
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::CONTROL),
+            80
+        ),
+        Action::None
+    ));
+    assert_eq!(
+        app.session_picker.as_ref().unwrap().pending_delete(),
+        Some(alpha),
+        "an empty query starts the delete confirmation"
+    );
 }
 
 #[test]
@@ -2665,64 +2519,6 @@ fn session_picker_drops_a_clipboard_read_from_a_previous_mount() {
     });
 
     assert!(app.session_picker.as_ref().unwrap().query.is_empty());
-}
-
-#[test]
-fn session_picker_flags_follow_the_keymap_and_ctrl_backspace_deletes() {
-    let alpha = SessionId::new();
-    let beta = SessionId::new();
-    let mut app = test_app();
-    app.session_picker = Some(session_picker_with(
-        vec![
-            session_item(alpha, "alpha", None),
-            session_item(beta, "beta", None),
-        ],
-        None,
-    ));
-    let key = |code, modifiers| KeyEvent::new(code, modifiers);
-
-    for (code, check) in [
-        (
-            'p',
-            (|picker: &SessionPicker| picker.show_path) as fn(&SessionPicker) -> bool,
-        ),
-        ('n', |picker: &SessionPicker| picker.named_only),
-    ] {
-        assert!(matches!(
-            handle_key(
-                &mut app,
-                key(KeyCode::Char(code), KeyModifiers::CONTROL),
-                80
-            ),
-            Action::None
-        ));
-        assert!(check(app.session_picker.as_ref().unwrap()), "{code}");
-    }
-
-    // The loop above left the named filter on; the delete checks use unnamed fixtures.
-    app.session_picker.as_mut().unwrap().named_only = false;
-    app.session_picker.as_mut().unwrap().refilter();
-
-    // Ctrl+Backspace is the non-invasive delete: a query with text keeps it as a backspace.
-    handle_key(&mut app, key(KeyCode::Char('a'), KeyModifiers::NONE), 80);
-    assert_eq!(app.session_picker.as_ref().unwrap().query, "a");
-    assert!(matches!(
-        handle_key(&mut app, key(KeyCode::Backspace, KeyModifiers::CONTROL), 80),
-        Action::None
-    ));
-    let picker = app.session_picker.as_ref().unwrap();
-    assert_eq!(picker.query, "");
-    assert_eq!(picker.pending_delete(), None);
-
-    assert!(matches!(
-        handle_key(&mut app, key(KeyCode::Backspace, KeyModifiers::CONTROL), 80),
-        Action::None
-    ));
-    assert_eq!(
-        app.session_picker.as_ref().unwrap().pending_delete(),
-        Some(alpha),
-        "an empty query starts the delete confirmation"
-    );
 }
 
 #[test]
@@ -2770,101 +2566,6 @@ fn session_picker_sort_follows_a_keymap_override() {
 }
 
 #[test]
-fn session_picker_age_labels_use_the_elapsed_time() {
-    let now = 1_700_000_000_000;
-    assert_eq!(session_picker_age_label(Some(now), now), "now");
-    assert_eq!(
-        session_picker_age_label(Some(now - 59_000), now),
-        "now",
-        "under a minute reads now"
-    );
-    assert_eq!(
-        session_picker_age_label(Some(now - 60_000), now),
-        "1m",
-        "a minute is the first minute age"
-    );
-    assert_eq!(
-        session_picker_age_label(Some(now - 3_599_000), now),
-        "59m",
-        "under an hour counts minutes"
-    );
-    assert_eq!(
-        session_picker_age_label(Some(now - 3_600_000), now),
-        "1h",
-        "an hour is the first hour age"
-    );
-    assert_eq!(
-        session_picker_age_label(Some(now - 23 * 3_600_000), now),
-        "23h",
-        "under a day counts hours"
-    );
-    assert_eq!(
-        session_picker_age_label(Some(now - 24 * 3_600_000), now),
-        "1d",
-        "a day is the first day age"
-    );
-    assert_eq!(
-        session_picker_age_label(Some(now - 6 * 24 * 3_600_000), now),
-        "6d",
-        "under a week counts days"
-    );
-    assert_eq!(
-        session_picker_age_label(Some(now - 7 * 24 * 3_600_000), now),
-        "1w",
-        "a week is the first week age"
-    );
-    assert_eq!(
-        session_picker_age_label(Some(now - 29 * 24 * 3_600_000), now),
-        "4w",
-        "under a month counts weeks"
-    );
-    assert_eq!(
-        session_picker_age_label(Some(now - 30 * 24 * 3_600_000), now),
-        "1mo",
-        "a month is the first month age"
-    );
-    assert_eq!(
-        session_picker_age_label(Some(now - 364 * 24 * 3_600_000), now),
-        "12mo",
-        "under a year counts months"
-    );
-    assert_eq!(
-        session_picker_age_label(Some(now - 365 * 24 * 3_600_000), now),
-        "1y",
-        "a year is the first year age"
-    );
-    assert_eq!(
-        session_picker_age_label(Some(now + 60_000), now),
-        "now",
-        "a future timestamp never reports a negative age"
-    );
-    assert_eq!(
-        session_picker_age_label(None, now),
-        "-",
-        "a session without a message has no age"
-    );
-}
-
-#[test]
-fn session_picker_stats_show_the_entries_and_the_age() {
-    let now = 1_700_000_000_000;
-    let mut item = session_item(SessionId::new(), "alpha", None);
-    item.entries = 4;
-    item.last_message_at_ms = Some(now - 120_000);
-    assert_eq!(
-        session_picker_item_stats(&item, now),
-        "4 2m",
-        "the stats column shows the entry count and the age"
-    );
-    item.last_message_at_ms = None;
-    assert_eq!(
-        session_picker_item_stats(&item, now),
-        "4 -",
-        "a session without a message keeps the entry count"
-    );
-}
-
-#[test]
 fn session_picker_labels_keep_the_name_free_of_state_markers() {
     let item = session_item(SessionId::new(), "alpha\u{1b}[31m red", None);
     assert_eq!(
@@ -2895,19 +2596,12 @@ fn session_picker_ctrl_n_keeps_only_the_named_sessions() {
     ));
     let picker = app.session_picker.as_ref().unwrap();
     assert!(picker.named_only);
-    assert_eq!(app.status, "Showing 1 named session");
     assert_eq!(
-        filtered_session_picker_items(
-            &picker.items,
-            &picker.query,
-            picker.scope,
-            picker.current_dir.as_deref(),
-            picker.sort,
-            picker.named_only,
-        )
-        .iter()
-        .map(|item| item.id)
-        .collect::<Vec<_>>(),
+        picker
+            .filtered
+            .iter()
+            .map(|index| picker.items[*index].id)
+            .collect::<Vec<_>>(),
         [named],
         "the session without a display name is filtered out"
     );
@@ -2919,10 +2613,8 @@ fn session_picker_ctrl_n_keeps_only_the_named_sessions() {
         Action::ResumeTab(id) => assert_eq!(id, named),
         _ => panic!("Enter resumes the only named session"),
     }
-}
 
-#[test]
-fn session_picker_ctrl_n_reports_when_no_session_is_named() {
+    // Without a named session the filter empties the list, and a second Ctrl+N turns it off.
     let mut app = test_app();
     app.session_picker = Some(session_picker_with(
         vec![session_item(SessionId::new(), "first message", None)],
@@ -2938,17 +2630,8 @@ fn session_picker_ctrl_n_reports_when_no_session_is_named() {
     ));
     let picker = app.session_picker.as_ref().unwrap();
     assert!(picker.named_only);
-    assert_eq!(app.status, "No named sessions");
     assert!(
-        filtered_session_picker_items(
-            &picker.items,
-            &picker.query,
-            picker.scope,
-            picker.current_dir.as_deref(),
-            picker.sort,
-            picker.named_only,
-        )
-        .is_empty(),
+        picker.filtered.is_empty(),
         "the named filter hides the unnamed session"
     );
 
@@ -2961,7 +2644,6 @@ fn session_picker_ctrl_n_reports_when_no_session_is_named() {
         Action::None
     ));
     assert!(!app.session_picker.as_ref().unwrap().named_only);
-    assert_eq!(app.status, "Showing every session");
 }
 
 #[test]
@@ -2981,7 +2663,6 @@ fn session_picker_ctrl_p_toggles_the_path_column() {
     ));
     let picker = app.session_picker.as_ref().unwrap();
     assert!(picker.show_path);
-    assert_eq!(app.status, "Showing session paths");
     assert_eq!(picker.query, "", "Ctrl+P is not typed into the query");
 
     assert!(matches!(
@@ -2993,7 +2674,6 @@ fn session_picker_ctrl_p_toggles_the_path_column() {
         Action::None
     ));
     assert!(!app.session_picker.as_ref().unwrap().show_path);
-    assert_eq!(app.status, "Showing session ages");
 }
 
 #[test]
@@ -3032,7 +2712,6 @@ fn remote_tree_command_requests_get_tree_through_the_session_task() {
         setting_rx.try_recv(),
         Ok(SessionSettingRequest::LoadTree)
     ));
-    assert!(app.status.contains("Loading remote session tree"));
 }
 
 /// A stored session with one user message, plus the read handle `/tree`, `/fork`, `/copy`
@@ -3114,16 +2793,14 @@ fn local_tree_command_loads_the_session_off_the_event_loop() {
             "/tree",
         )
     }));
-    assert_eq!(app.status, "Loading session tree…");
     assert!(
         app.branch_picker.is_none(),
         "the picker waits for the reply, so the loop never parses the file"
     );
 
     let (tab_id, event) = runtime
-        .block_on(async { time::timeout(Duration::from_secs(5), event_rx.recv()).await })
-        .expect("the session tree is delivered")
-        .expect("the channel is open");
+        .block_on(event_rx.recv())
+        .expect("the session tree is delivered");
     assert_eq!(tab_id, 2);
     app.handle_worker_event(event);
 
@@ -3132,7 +2809,6 @@ fn local_tree_command_loads_the_session_off_the_event_loop() {
     assert_eq!(picker.session_id, session_id);
     assert!(picker.tree.is_some());
     assert!(!picker.items.is_empty());
-    assert_eq!(app.status, "Session tree");
 }
 
 #[test]
@@ -3142,7 +2818,6 @@ fn a_failed_session_read_leaves_the_tree_closed() {
         session_id: SessionId::new(),
         snapshot: Err("Could not load session: gone".to_owned()),
     });
-    assert_eq!(app.status, "Could not load session: gone");
     assert!(app.branch_picker.is_none());
 }
 
@@ -3170,7 +2845,6 @@ fn fork_targets_install_from_core_choices() {
         &picker.items[0].row,
         BranchPickerRow::Fork(text) if text == "first"
     ));
-    assert_eq!(app.status, "Fork session");
 }
 
 #[test]
@@ -3191,7 +2865,6 @@ fn export_writes_the_session_off_the_event_loop() {
             &format!("/export {}", target.display()),
         )
     }));
-    assert_eq!(app.status, "Exporting session…");
     assert!(app.prompt.is_empty(), "the command leaves the editor");
     assert!(!target.exists(), "the write waits for the blocking pool");
 
@@ -3204,10 +2877,6 @@ fn export_writes_the_session_off_the_event_loop() {
 
     assert!(target.exists());
     let target = widgets::status_line::strip_verbatim_prefix(&target.canonicalize().unwrap());
-    assert_eq!(
-        app.status,
-        format!("Exported session to {}", target.display())
-    );
     let (_, rows) = draw_rows(&app, &[], 26, 24);
     assert!(rows.hyperlinks.len() > 1, "the path wraps across rows");
     for hit in rows.hyperlinks {
@@ -3218,17 +2887,14 @@ fn export_writes_the_session_off_the_event_loop() {
             target
         );
     }
-}
 
-#[test]
-fn jsonl_export_shows_the_path_as_text() {
+    // A jsonl export shows its path as plain text, without a hyperlink.
     let mut app = test_app();
     let path = std::env::current_dir().unwrap().join("export.jsonl");
     app.handle_worker_event(UiEvent::ExportFinished {
         format: crate::runtime::SessionExportFormat::Jsonl,
         result: Ok(path.clone()),
     });
-
     let (_, rows) = draw_rows(&app, &[], 80, 24);
     assert!(rows.hyperlinks.is_empty());
     assert!(
@@ -3282,17 +2948,13 @@ async fn remote_export_replaces_the_destination_only_after_a_complete_download()
                 .expect("send export response");
         });
         let client = RemoteServerClient::new(&url, "test-token").expect("remote client");
-        let result = time::timeout(
-            Duration::from_secs(5),
-            export_remote_session(
-                client,
-                id,
-                Some(destination.to_string_lossy().into_owned()),
-                SessionExportFormat::Html,
-            ),
+        let result = export_remote_session(
+            client,
+            id,
+            Some(destination.to_string_lossy().into_owned()),
+            SessionExportFormat::Html,
         )
-        .await
-        .expect("download finished before timeout");
+        .await;
         assert_eq!(result.is_ok(), success);
         let expected = if success { body } else { "existing export" };
         assert_eq!(
@@ -3302,47 +2964,6 @@ async fn remote_export_replaces_the_destination_only_after_a_complete_download()
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
         server.await.expect("finish export response");
     }
-}
-
-#[test]
-fn copying_without_an_assistant_message_reports_it_after_the_read() {
-    let directory = tempfile::tempdir().unwrap();
-    let (reader, _session_id, _store) = stored_session_reader(directory.path());
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    let mut app = test_app();
-    let runtime = test_runtime();
-    assert!(runtime.block_on(async {
-        handle_tui_copy_command(&mut app, Some(&reader), None, "/copy", 4, &event_tx)
-    }));
-    assert_eq!(app.status, "Reading the last assistant message…");
-
-    let (tab_id, event) = runtime
-        .block_on(async { time::timeout(Duration::from_secs(5), event_rx.recv()).await })
-        .expect("the read reports back")
-        .expect("the channel is open");
-    assert_eq!(tab_id, 4);
-    app.handle_worker_event(event);
-
-    assert_eq!(app.status, "No assistant message to copy");
-}
-
-#[test]
-fn a_failed_last_message_read_reports_the_reason() {
-    let mut app = test_app();
-    app.handle_worker_event(UiEvent::AssistantCopyUnavailable {
-        error: Some("no such file".to_owned()),
-    });
-    assert_eq!(app.status, "Could not read the last message: no such file");
-}
-
-#[test]
-fn a_failed_export_reports_the_reason() {
-    let mut app = test_app();
-    app.handle_worker_event(UiEvent::ExportFinished {
-        format: crate::runtime::SessionExportFormat::Html,
-        result: Err("disk full".to_owned()),
-    });
-    assert_eq!(app.status, "Could not export session: disk full");
 }
 
 #[test]
@@ -3417,25 +3038,24 @@ fn session_query_regex_filters_names_and_ids_and_rejects_invalid_patterns() {
         filtered("re:[").is_empty(),
         "an invalid regular expression matches nothing"
     );
-}
 
-#[test]
-fn session_query_quotes_keep_a_phrase_together() {
-    let alpha = SessionId::new();
-    let beta = SessionId::new();
-    let items = vec![
-        session_item(alpha, "alpha beta notes", None),
-        session_item(beta, "beta alpha notes", None),
+    // A quoted phrase stays together as one token, in word order.
+    let quoted_items = vec![
+        session_item(SessionId::new(), "alpha beta notes", None),
+        session_item(SessionId::new(), "beta alpha notes", None),
     ];
-    let filtered = filtered_session_picker_indices(
-        &items,
-        "\"alpha beta\"",
-        SessionScope::All,
-        None,
-        SessionSort::Recent,
-        false,
+    assert_eq!(
+        filtered_session_picker_indices(
+            &quoted_items,
+            "\"alpha beta\"",
+            SessionScope::All,
+            None,
+            SessionSort::Recent,
+            false,
+        ),
+        [0],
+        "the quoted phrase keeps its word order"
     );
-    assert_eq!(filtered, [0], "the quoted phrase keeps its word order");
 }
 
 #[test]

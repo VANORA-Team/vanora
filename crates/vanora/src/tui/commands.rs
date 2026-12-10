@@ -8,8 +8,7 @@ mod session_tree;
 
 #[cfg(test)]
 pub(crate) use session_tree::{
-    TreeToolCall, session_tree_entry_text, session_tree_state_from_entries,
-    session_tree_text_is_bookkeeping,
+    session_tree_entry_text, session_tree_state_from_entries,
 };
 pub(crate) use session_tree::{
     flatten_session_tree, handle_tui_tree_command, install_branch_tree, refresh_branch_picker_tree,
