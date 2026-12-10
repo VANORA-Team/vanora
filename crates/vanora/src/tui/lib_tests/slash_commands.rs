@@ -214,6 +214,7 @@ fn share_confirms_the_current_session_and_blocks_session_grants() {
 
 #[test]
 fn a_shared_session_shows_a_clickable_url_in_the_transcript() {
+    init_test_theme();
     let mut app = test_app();
     let link = "https://vanora.dev/share/fixture";
     app.session_share_pending = true;
@@ -273,6 +274,7 @@ fn bug_asks_before_sending_and_defaults_to_diagnostics_only() {
 
 #[test]
 fn a_sent_bug_report_shows_the_id_in_selectable_transcript_text() {
+    init_test_theme();
     let mut app = test_app();
     app.bug_report_pending = true;
     app.handle_worker_event(UiEvent::BugReportFinished {
