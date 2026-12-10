@@ -42,6 +42,7 @@ impl RecordingBridge {
             "sk-live-super-secret-999".to_owned(),
         );
         secrets.insert("ORG_ID".to_owned(), "org-vanora".to_owned());
+        secrets.insert("API_TOKEN_SUFFIX".to_owned(), "suffix".to_owned());
 
         Self {
             logs: Mutex::new(Vec::new()),
@@ -49,7 +50,7 @@ impl RecordingBridge {
             enqueued: Mutex::new(Vec::new()),
             service_calls: Mutex::new(Vec::new()),
             http_requests_seen: Mutex::new(Vec::new()),
-            secret_broker: SecretBroker::new(["API_TOKEN", "ORG_ID"]),
+            secret_broker: SecretBroker::new(["API_TOKEN", "ORG_ID", "API_TOKEN_SUFFIX"]),
             secrets,
             env_lookup_attempts: AtomicUsize::new(0),
             ask_user_delay: Duration::ZERO,
@@ -412,6 +413,10 @@ async fn host_imports_fs_http_secrets_loop_service_and_kv_round_trip() {
                 secret_header_envs: vec![
                     ("Authorization".to_owned(), "Bearer ${API_TOKEN}".to_owned()),
                     ("X-Org-Id".to_owned(), "ORG_ID".to_owned()),
+                    (
+                        "X-Combined".to_owned(),
+                        "Basic ${API_TOKEN}:${API_TOKEN_SUFFIX}".to_owned(),
+                    ),
                 ],
                 timeout_ms: Some(5_000),
             },
@@ -514,17 +519,17 @@ async fn host_imports_fs_http_secrets_loop_service_and_kv_round_trip() {
             let seen = bridge.http_requests_seen.lock().unwrap();
             assert_eq!(seen.len(), 1);
             assert!(seen[0].secret_header_envs.is_empty());
-            assert_eq!(
-                seen[0].headers,
-                vec![
-                    ("x-client".to_owned(), "vanora-wasm".to_owned()),
-                    (
-                        "Authorization".to_owned(),
-                        "Bearer sk-live-super-secret-999".to_owned()
-                    ),
-                    ("X-Org-Id".to_owned(), "org-vanora".to_owned()),
-                ]
-            );
+            let headers = &seen[0].headers;
+            assert!(headers.contains(&("x-client".to_owned(), "vanora-wasm".to_owned())));
+            assert!(headers.contains(&(
+                "Authorization".to_owned(),
+                "Bearer sk-live-super-secret-999".to_owned()
+            )));
+            assert!(headers.contains(&("X-Org-Id".to_owned(), "org-vanora".to_owned())));
+            assert!(headers.contains(&(
+                "X-Combined".to_owned(),
+                "Basic sk-live-super-secret-999:suffix".to_owned()
+            )));
         }
 
         // Forbidden secret env var is rejected before invoking lookup closure

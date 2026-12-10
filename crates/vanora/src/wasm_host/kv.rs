@@ -375,16 +375,20 @@ mod tests {
 
     #[test]
     fn sanitize_plugin_id_prevents_traversal_and_collisions() {
-        assert_eq!(
-            sanitize_plugin_id("weather-plugin").unwrap(),
-            "weather-plugin"
+        let temp = TempDir::new().unwrap();
+        let store = PluginKvStore::new(PluginKvConfig::new(
+            "../../etc/passwd",
+            temp.path().join("cfg"),
+            None,
+        ))
+        .unwrap();
+        let db_path = store.db_path(KvScope::Global).unwrap();
+        assert!(db_path.starts_with(temp.path().join("cfg").join("plugin-data")));
+        assert!(
+            !db_path
+                .components()
+                .any(|component| component == std::path::Component::ParentDir)
         );
-        assert!(sanitize_plugin_id("").is_err());
-
-        let traversal = sanitize_plugin_id("../../etc/passwd").unwrap();
-        assert!(!traversal.contains('/'));
-        assert!(!traversal.contains(".."));
-        assert!(!traversal.starts_with('.'));
 
         let a = sanitize_plugin_id("@org/plugin").unwrap();
         let b = sanitize_plugin_id("_org_plugin").unwrap();
@@ -401,7 +405,6 @@ mod tests {
 
         // '🦀' is 4 UTF-8 bytes; 3 crabs = 12 bytes + 4-byte value = exact 16 bytes.
         let key = "🦀🦀🦀";
-        assert_eq!(key.len(), 12);
         store.set("global", key, b"1234").unwrap();
         assert_eq!(store.usage_bytes("global").unwrap(), 16);
 

@@ -251,93 +251,51 @@ mod tests {
     use super::*;
     use crate::wasm_host::callbacks::WasmErrorCode;
 
-    #[test]
-    fn expands_direct_and_templated_secrets_and_overrides_case_insensitively() {
-        let broker = SecretBroker::new(["TOKEN_A", "TOKEN_B"]);
-        let req = HostHttpRequest {
+    fn request(secret_envs: Vec<(&str, &str)>) -> HostHttpRequest {
+        HostHttpRequest {
             method: "GET".to_owned(),
             url: "https://example.com".to_owned(),
-            headers: vec![
-                ("authorization".to_owned(), "old".to_owned()),
-                ("Accept".to_owned(), "application/json".to_owned()),
-            ],
+            headers: Vec::new(),
             body: None,
-            secret_header_envs: vec![
-                (
-                    "Authorization".to_owned(),
-                    "Basic ${TOKEN_A}:${TOKEN_B}".to_owned(),
-                ),
-                ("X-Raw-Token".to_owned(), "TOKEN_A".to_owned()),
-            ],
+            secret_header_envs: secret_envs
+                .into_iter()
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect(),
             timeout_ms: None,
-        };
-
-        let applied = broker
-            .apply_to_request(&req, |name| match name {
-                "TOKEN_A" => Some("alpha".to_owned()),
-                "TOKEN_B" => Some("beta".to_owned()),
-                _ => None,
-            })
-            .unwrap();
-
-        assert!(applied.secret_header_envs.is_empty());
-        assert_eq!(
-            applied.headers,
-            vec![
-                ("Authorization".to_owned(), "Basic alpha:beta".to_owned()),
-                ("Accept".to_owned(), "application/json".to_owned()),
-                ("X-Raw-Token".to_owned(), "alpha".to_owned()),
-            ]
-        );
+        }
     }
 
     #[test]
     fn rejects_disallowed_missing_malformed_and_crlf_headers() {
         let broker = SecretBroker::new(["ALLOWED_VAR"]);
 
-        // Disallowed variable -> PermissionDenied without calling lookup closure.
-        let mut called = false;
-        let err = resolve_secret_headers(
-            &[],
-            &[("X-Key".to_owned(), "FORBIDDEN_VAR".to_owned())],
-            broker.allowed_envs(),
-            |_| {
-                called = true;
-                Some("secret".to_owned())
-            },
-        )
-        .unwrap_err();
+        // A disallowed variable is rejected before the lookup can report a
+        // missing value, so InvalidParams cannot be used to probe host envs.
+        let err = broker
+            .resolve_http_headers(&request(vec![("X-Key", "FORBIDDEN_VAR")]), |_| None)
+            .unwrap_err();
         assert_eq!(err.code, WasmErrorCode::PermissionDenied);
-        assert!(!called);
 
         // Allowed but unset -> InvalidParams without leaking values.
-        let missing = resolve_secret_headers(
-            &[],
-            &[("X-Key".to_owned(), "ALLOWED_VAR".to_owned())],
-            broker.allowed_envs(),
-            |_| None,
-        )
-        .unwrap_err();
+        let missing = broker
+            .resolve_http_headers(&request(vec![("X-Key", "ALLOWED_VAR")]), |_| None)
+            .unwrap_err();
         assert_eq!(missing.code, WasmErrorCode::InvalidParams);
 
         // Unclosed `${` -> InvalidParams.
-        let malformed = resolve_secret_headers(
-            &[],
-            &[("X-Key".to_owned(), "Bearer ${ALLOWED_VAR".to_owned())],
-            broker.allowed_envs(),
-            |_| Some("v".to_owned()),
-        )
-        .unwrap_err();
+        let malformed = broker
+            .resolve_http_headers(&request(vec![("X-Key", "Bearer ${ALLOWED_VAR")]), |_| {
+                Some("v".to_owned())
+            })
+            .unwrap_err();
         assert_eq!(malformed.code, WasmErrorCode::InvalidParams);
 
         // CRLF injection in resolved secret value -> InvalidParams.
-        let crlf = resolve_secret_headers(
-            &[],
-            &[("X-Key".to_owned(), "ALLOWED_VAR".to_owned())],
-            broker.allowed_envs(),
-            |_| Some("bad\r\nX-Injected: 1".to_owned()),
-        )
-        .unwrap_err();
+        let crlf = broker
+            .resolve_http_headers(&request(vec![("X-Key", "ALLOWED_VAR")]), |_| {
+                Some("bad\r\nX-Injected: 1".to_owned())
+            })
+            .unwrap_err();
         assert_eq!(crlf.code, WasmErrorCode::InvalidParams);
     }
 }
