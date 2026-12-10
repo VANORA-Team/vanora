@@ -774,7 +774,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workflow_deadline_also_stops_explicit_background_steps() {
+    async fn workflow_deadline_stops_background_agents_and_resume_reuses_their_checkpoints() {
         let mut host = TestHost::new();
         host.subagent_config.api_key = "test-key".to_owned();
         host.subagent_config.request_options.http_transport = Some(MockTransport::with_responses(
@@ -826,6 +826,75 @@ mod tests {
         let details = res.details.unwrap();
         assert_eq!(details["status"], "failed");
         assert_eq!(details["subagents"][0]["status"], "cancelled");
+
+        host.subagent_config.request_options.http_transport =
+            Some(MockTransport::with_responses(vec![
+                workflow_child_response(
+                    &[json!({"type":"text", "text":"completed after retry"})],
+                    "end_turn",
+                ),
+            ]));
+        let resumed = run_workflow_resume(
+            &mut host,
+            &mut session,
+            json!({"run_id": run_id, "yield_time_ms": 3000}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(!resumed.is_error, "{}", resumed.content);
+        assert!(
+            resumed.content.contains("completed after retry"),
+            "{}",
+            resumed.content
+        );
+        let resumed = resumed.details.unwrap();
+        assert_eq!(
+            resumed["subagents"][0]["taskId"],
+            details["subagents"][0]["taskId"]
+        );
+        assert_eq!(resumed["subagents"][0]["status"], "completed");
+    }
+
+    #[tokio::test]
+    async fn a_background_agent_failure_fails_the_workflow_after_its_script_returns() {
+        let mut host = TestHost::new();
+        host.subagent_config.api_key = "test-key".to_owned();
+        host.subagent_config.request_options.http_transport =
+            Some(MockTransport::with_responses(vec![
+                workflow_child_response(&[json!({"type":"text", "text":" "})], "end_turn"),
+            ]));
+        let mut session = TestSession {
+            subagents: Some(BackgroundSubagentManager::new()),
+            ..TestSession::default()
+        };
+        let result = run_workflow(
+            &mut host,
+            &mut session,
+            json!({"script":"await agent({agent:'reviewer', task:'Review this', background:true}); return 'script returned';"}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("script returned"),
+            "{}",
+            result.content
+        );
+        assert!(
+            result
+                .content
+                .contains("without a final assistant response"),
+            "{}",
+            result.content
+        );
+        let details = result.details.unwrap();
+        assert_eq!(details["subagents"][0]["status"], "failed");
+        let reference = details["subagents"][0]["agentRef"].as_str().unwrap();
+        assert!(result.content.contains(reference), "{}", result.content);
     }
 
     #[tokio::test]

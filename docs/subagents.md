@@ -311,6 +311,10 @@ on line 1 via `// @options: {"timeout_ms": 120000}`.
   to continue a `cancelled`, `interrupted`, or `failed` run in place: finished
   `agent()` steps replay saved outputs and incomplete steps resume their child
   subagents and worktrees.
+- Explicit `background: true` calls return a launch receipt to the script.
+  The workflow waits for those children before settling and reports their
+  results and failures. Replay reads the settled outcome or resumes the
+  child's saved work.
 - Actions: `status` (latest phase + child task status), `result` (supports
   `yield_time_ms` and returns completed steps while others run), `cancel`
   (also triggered by `Esc` on the initiating turn; transitions `cancelling` →

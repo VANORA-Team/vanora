@@ -183,7 +183,7 @@ impl WorkflowResumeMeta {
             .cloned()
     }
 
-    fn record_started(&self, key: String, ordinal: usize, task_id: String) {
+    fn record_started(&self, key: String, ordinal: usize, task_id: String, background: bool) {
         let updated = {
             let mut steps = self
                 .agent_steps
@@ -194,11 +194,13 @@ impl WorkflowResumeMeta {
                 .find(|step| step.key == key && step.ordinal == ordinal)
             {
                 existing.task_id = task_id;
+                existing.background = background;
             } else {
                 steps.push(WorkflowAgentStepRecord {
                     key,
                     ordinal,
                     task_id,
+                    background,
                     completed_output: None,
                     completed_value: None,
                 });
@@ -235,6 +237,7 @@ impl WorkflowResumeMeta {
                     key,
                     ordinal,
                     task_id: task_id.unwrap_or_default(),
+                    background: false,
                     completed_output: Some(output),
                     completed_value: value,
                 });
@@ -242,6 +245,25 @@ impl WorkflowResumeMeta {
             steps.clone()
         };
         self.flush_steps(&updated);
+    }
+
+    fn report_background_failure(&self, workflow: &WorkflowSubagents, result: &mut ToolResult) {
+        if result.is_error {
+            return;
+        }
+        let steps = self.snapshot_steps();
+        if workflow.snapshots().iter().any(|run| {
+            run.status != BackgroundSubagentStatus::Completed
+                && steps
+                    .iter()
+                    .any(|step| step.background && step.task_id == run.task_id)
+        }) {
+            result.is_error = true;
+            append_workflow_note(
+                result,
+                "One or more background subagents failed to complete.",
+            );
+        }
     }
 
     fn snapshot_steps(&self) -> Vec<WorkflowAgentStepRecord> {
@@ -290,6 +312,22 @@ impl WorkflowResumeMeta {
             );
         }
     }
+}
+
+fn settled_agent_output(
+    run: &crate::runtime::subagent_runtime::BackgroundSubagentSnapshot,
+) -> Option<(String, Option<Value>)> {
+    let output = run.output.clone().or_else(|| {
+        run.steps
+            .iter()
+            .any(|step| step.output.is_some() || step.value.is_some())
+            .then(|| tools::format_background_snapshot(run, true))
+    })?;
+    let value = match run.steps.as_slice() {
+        [step] => step.value.clone(),
+        _ => None,
+    };
+    Some((output, value))
 }
 
 fn canonicalize_json(value: &Value) -> Value {
@@ -1025,6 +1063,7 @@ async fn start_with_seed(
     } else {
         let shared = Arc::new(Mutex::new(WorkflowRunShared::default()));
         let workflow = job.workflow.clone();
+        let resume_meta = job.resume_meta.clone();
         let mut outcome = run_workflow_job(
             job,
             shared,
@@ -1056,6 +1095,7 @@ async fn start_with_seed(
                 workflow.wait_for_exit().await;
             }
         }
+        resume_meta.report_background_failure(&workflow, &mut outcome.result);
         let result = consume_run_outcome(outcome, true, session_allowed_tools, emit_event);
         let id = format!("wf-{}", uuid::Uuid::new_v4());
         format_workflow_result(
@@ -1252,6 +1292,7 @@ fn spawn_workflow_run(
                 task_workflow.wait_for_exit().await;
             }
         }
+        task_resume.report_background_failure(&task_workflow, &mut outcome.result);
         let settled_elapsed = elapsed_ms(started_at);
         if let Some((directory, mut saved)) = task_history {
             saved.agent_steps = task_resume.snapshot_steps();
@@ -1603,12 +1644,24 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                         current
                     };
                     if let Some(prior) = job.resume_meta.find_prior(&step_key, ordinal) {
-                        if let Some(output) = &prior.completed_output {
-                            let snapshot = job
-                                .background_subagents
-                                .as_ref()
-                                .and_then(|manager| manager.snapshot(&prior.task_id).ok())
-                                .or_else(|| job.resume_meta.find_prior_snapshot(&prior.task_id));
+                        let live = job.background_subagents.as_ref()
+                            .and_then(|manager| manager.snapshot(&prior.task_id).ok());
+                        let snapshot = live.clone()
+                            .or_else(|| job.resume_meta.find_prior_snapshot(&prior.task_id));
+                        let previously_background = prior.background || call.input.get("background")
+                            .and_then(Value::as_bool).unwrap_or(true);
+                        let cached = if previously_background {
+                            // Older records could cache the launch receipt. Only the
+                            // settled child supplies the result of a background call.
+                            snapshot.as_ref().filter(|run| run.status == BackgroundSubagentStatus::Completed)
+                                .and_then(settled_agent_output)
+                        } else if snapshot.as_ref().is_none_or(|run| run.status == BackgroundSubagentStatus::Completed) {
+                            prior.completed_output.clone().map(|output| (output, prior.completed_value.clone()))
+                                .or_else(|| snapshot.as_ref().and_then(settled_agent_output))
+                        } else {
+                            None
+                        };
+                        if let Some((output, value)) = cached {
                             if let Some(snapshot) = snapshot {
                                 job.workflow.attach_settled(snapshot);
                             }
@@ -1617,10 +1670,10 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                                 ordinal,
                                 (!prior.task_id.is_empty()).then(|| prior.task_id.clone()),
                                 output.clone(),
-                                prior.completed_value.clone(),
+                                value.clone(),
                             );
-                            let mut cached = ToolResult::text(output.clone(), false);
-                            cached.codemode_value = prior.completed_value.clone();
+                            let mut cached = ToolResult::text(output, false);
+                            cached.codemode_value = value;
                             let reply = finish_nested_result(
                                 &mut calls[record_index],
                                 cached,
@@ -1630,18 +1683,14 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                             let _ = reply_sender.send(reply);
                             continue;
                         }
-                        if !prior.task_id.is_empty()
-                            && job
-                                .background_subagents
-                                .as_ref()
-                                .is_some_and(|manager| manager.snapshot(&prior.task_id).is_ok())
-                        {
+                        if live.is_some() {
                             call.input = serde_json::json!({
                                 "resume": prior.task_id,
                                 "background": false,
                             });
                         }
                     }
+                    let background_call = call.input.get("background").and_then(Value::as_bool).unwrap_or(true);
                     let root = job.root.clone();
                     let workspace = job.workspace.clone();
                     let command_executor = Arc::clone(&job.command_executor);
@@ -1660,6 +1709,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                             step_key_for_start.clone(),
                             ordinal,
                             task_id.to_owned(),
+                            background_call,
                         );
                     }));
                     subagent_running.push(Box::pin(async move {
@@ -1679,7 +1729,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                             cancellation.clone(),
                         )
                         .await;
-                        if !result.is_error && !cancellation.is_cancelled() {
+                        if !background_call && !result.is_error && !cancellation.is_cancelled() {
                             let task_id = result
                                 .details
                                 .as_ref()
@@ -2145,7 +2195,7 @@ fn format_workflow_result(
     }
     let mut steps = Vec::new();
     for run in runs {
-        for step in &run.steps {
+        for (index, step) in run.steps.iter().enumerate() {
             if steps.is_empty() {
                 result.content.push_str("\nSubagents:");
             }
@@ -2157,12 +2207,18 @@ fn format_workflow_result(
                 step.status.as_str()
             };
             let summary = tools::format_subagent_step_progress(step, run.status);
+            let reference = if run.steps.len() == 1 {
+                run.task_id.clone()
+            } else {
+                run.subagent_ref(index)
+            };
             result
                 .content
-                .push_str(&format!("\n- {} / {} · {summary}", run.task_id, step.id));
+                .push_str(&format!("\n- {reference} · {summary}"));
             let mut item = serde_json::json!({
                 "taskId": run.task_id,
                 "stepId": step.id,
+                "agentRef": reference,
                 "agent": step.agent,
                 "cwd": step.cwd,
                 "status": status,

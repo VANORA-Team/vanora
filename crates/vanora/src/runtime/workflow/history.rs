@@ -20,6 +20,8 @@ pub(super) struct WorkflowAgentStepRecord {
     pub key: String,
     pub ordinal: usize,
     pub task_id: String,
+    #[serde(default)]
+    pub background: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

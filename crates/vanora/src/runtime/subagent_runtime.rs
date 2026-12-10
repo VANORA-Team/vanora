@@ -1586,6 +1586,62 @@ impl RunRegistry {
             .collect();
         self.runs.send_replace(runs);
     }
+
+    fn cancel(&self, reference: &str) -> Result<BackgroundSubagentSnapshot> {
+        let (task_id, child) = subagent_target(reference)?;
+        let (snapshot, changed) = {
+            let tasks = lock(&self.tasks);
+            let task = tasks
+                .get(task_id)
+                .with_context(|| format!("background subagent task {task_id:?} was not found"))?;
+            let changed = if let Some(index) = child {
+                if let Some(control) = task.children.get(index).and_then(Option::as_ref) {
+                    control.cancellation.cancel();
+                    control.inbox.clear_queue();
+                }
+                task.state.send_if_modified(|snapshot| {
+                    if let Some(step) = snapshot.steps.get_mut(index)
+                        && !step.status.is_terminal()
+                    {
+                        step.activity = Some("stopping".to_owned());
+                        return true;
+                    }
+                    false
+                })
+            } else {
+                task.cancellation.cancel();
+                for control in task.children.iter().flatten() {
+                    control.cancellation.cancel();
+                    control.inbox.clear_queue();
+                }
+                task.state.send_if_modified(|snapshot| {
+                    if snapshot.status.is_terminal() {
+                        false
+                    } else {
+                        snapshot.status = BackgroundSubagentStatus::Cancelling;
+                        for step in &mut snapshot.steps {
+                            if step.status == SubagentStepStatus::Running {
+                                step.activity = Some("stopping".to_owned());
+                            }
+                        }
+                        true
+                    }
+                })
+            };
+            let snapshot = task.state.borrow().clone();
+            if snapshot.status == BackgroundSubagentStatus::Cancelling
+                && let Some(inbox) = task.inbox.as_ref()
+            {
+                inbox.clear_queue();
+            }
+            (snapshot, changed)
+        };
+        // Frontends see the run stopping now, not only once it settles.
+        if changed {
+            self.publish();
+        }
+        snapshot.into_subagent(child)
+    }
 }
 
 impl RunHandle {
@@ -1851,7 +1907,7 @@ struct WorkflowSubagentState {
     closed: bool,
     stopping: bool,
     settled_children: Vec<BackgroundSubagentSnapshot>,
-    children: Vec<(RunHandle, CancellationToken)>,
+    children: Vec<RunHandle>,
 }
 
 impl WorkflowSubagents {
@@ -1881,11 +1937,10 @@ impl WorkflowSubagents {
             .retain(|existing| existing.task_id != reference);
         state
             .children
-            .retain(|(existing, _)| existing.reference() != reference);
-        state.children.push((
-            registration.run.without_thread_reservation(),
-            registration.cancellation.clone(),
-        ));
+            .retain(|existing| existing.reference() != reference);
+        state
+            .children
+            .push(registration.run.without_thread_reservation());
         Ok(registration)
     }
 
@@ -1896,7 +1951,7 @@ impl WorkflowSubagents {
     pub(crate) fn snapshots(&self) -> Vec<BackgroundSubagentSnapshot> {
         let state = lock(&self.0);
         let mut snapshots = state.settled_children.clone();
-        snapshots.extend(state.children.iter().map(|(run, _)| {
+        snapshots.extend(state.children.iter().map(|run| {
             run.state
                 .borrow()
                 .clone()
@@ -1912,35 +1967,16 @@ impl WorkflowSubagents {
             state.stopping = true;
             state.children.clone()
         };
-        for (run, cancellation) in children {
-            Self::stop_child(&run, &cancellation);
+        for run in children {
+            let _ = run.registry.cancel(&run.reference());
         }
-    }
-
-    fn stop_child(run: &RunHandle, cancellation: &CancellationToken) {
-        run.update(|snapshot| {
-            if let Some(index) = run.child {
-                let step = &mut snapshot.steps[index];
-                if step.status.is_terminal() {
-                    return false;
-                }
-                step.activity = Some("stopping".to_owned());
-                return true;
-            }
-            if snapshot.status != BackgroundSubagentStatus::Running {
-                return false;
-            }
-            snapshot.status = BackgroundSubagentStatus::Cancelling;
-            true
-        });
-        cancellation.cancel();
     }
 
     pub(crate) async fn wait_for_exit(&self) {
         let children = lock(&self.0)
             .children
             .iter()
-            .map(|(run, _)| (run.state.subscribe(), run.child))
+            .map(|run| (run.state.subscribe(), run.child))
             .collect::<Vec<_>>();
         for (mut state, child) in children {
             let _ = state
@@ -3235,59 +3271,7 @@ impl BackgroundSubagentManager {
     }
 
     pub(crate) fn cancel(&self, reference: &str) -> Result<BackgroundSubagentSnapshot> {
-        let (task_id, child) = subagent_target(reference)?;
-        let (snapshot, changed) = {
-            let tasks = lock(&self.tasks);
-            let task = tasks
-                .get(task_id)
-                .with_context(|| format!("background subagent task {task_id:?} was not found"))?;
-            let changed = if let Some(index) = child {
-                if let Some(control) = task.children.get(index).and_then(Option::as_ref) {
-                    control.cancellation.cancel();
-                    control.inbox.clear_queue();
-                }
-                task.state.send_if_modified(|snapshot| {
-                    if let Some(step) = snapshot.steps.get_mut(index)
-                        && !step.status.is_terminal()
-                    {
-                        step.activity = Some("stopping".to_owned());
-                        return true;
-                    }
-                    false
-                })
-            } else {
-                task.cancellation.cancel();
-                for control in task.children.iter().flatten() {
-                    control.cancellation.cancel();
-                    control.inbox.clear_queue();
-                }
-                task.state.send_if_modified(|snapshot| {
-                    if snapshot.status.is_terminal() {
-                        false
-                    } else {
-                        snapshot.status = BackgroundSubagentStatus::Cancelling;
-                        for step in &mut snapshot.steps {
-                            if step.status == SubagentStepStatus::Running {
-                                step.activity = Some("stopping".to_owned());
-                            }
-                        }
-                        true
-                    }
-                })
-            };
-            let snapshot = task.state.borrow().clone();
-            if snapshot.status == BackgroundSubagentStatus::Cancelling
-                && let Some(inbox) = task.inbox.as_ref()
-            {
-                inbox.clear_queue();
-            }
-            (snapshot, changed)
-        };
-        // Frontends see the run stopping now, not only once it settles.
-        if changed {
-            self.publish_runs();
-        }
-        snapshot.into_subagent(child)
+        self.registry().cancel(reference)
     }
 
     pub(crate) async fn wait(
