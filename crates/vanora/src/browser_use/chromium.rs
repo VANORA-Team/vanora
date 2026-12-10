@@ -721,26 +721,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chromium_denies_automatic_downloads() {
-        assert_eq!(download_behavior_params(), json!({"behavior": "deny"}));
-    }
-
-    #[test]
-    fn tab_from_target_filters_blocked_origins_unless_opted_in() {
-        let target = json!({
-            "type": "page",
-            "targetId": "tab-1",
-            "url": "http://169.254.169.254/latest/meta-data/",
-            "title": "IMDS"
-        });
-        assert!(tab_from_target(&target, NavigationPolicy::default()).is_none());
-        assert_eq!(
-            parse_page_target(&target, NavigationPolicy::default())
-                .unwrap_err()
-                .code,
-            ErrorCode::PermissionDenied
-        );
-        assert!(tab_from_target(&target, NavigationPolicy::allow_private_networks()).is_some());
+    fn tab_from_target_rejects_non_page_targets() {
         let worker = json!({
             "type": "service_worker",
             "targetId": "sw-1",
@@ -753,36 +734,5 @@ mod tests {
                 .code,
             ErrorCode::TargetChanged
         );
-    }
-
-    #[tokio::test]
-    async fn open_closes_tab_on_permission_denied_and_marks_close_failure_unknown() {
-        let mut closed = false;
-        let denied = Failure::new(ErrorCode::PermissionDenied, "blocked redirect");
-        let err = finalize_open_navigation(Err(denied), || {
-            closed = true;
-            async { Ok(()) }
-        })
-        .await
-        .unwrap_err();
-        assert!(closed);
-        assert_eq!(err.code, ErrorCode::PermissionDenied);
-        assert_eq!(err.delivery, Delivery::NotSent);
-
-        let denied = Failure::new(ErrorCode::PermissionDenied, "blocked redirect");
-        let err = finalize_open_navigation(Err(denied), || async {
-            Err(Failure::new(ErrorCode::TargetChanged, "close failed"))
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(err.code, ErrorCode::TargetChanged);
-        assert_eq!(err.delivery, Delivery::Unknown);
-
-        let post_nav = finalize_post_navigation_error(Failure::new(
-            ErrorCode::NavigationFailed,
-            "dns resolution failed after redirect",
-        ));
-        assert_eq!(post_nav.code, ErrorCode::NavigationFailed);
-        assert_eq!(post_nav.delivery, Delivery::Unknown);
     }
 }

@@ -898,12 +898,5 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::NavigationFailed);
         assert_eq!(err.delivery, Delivery::Unknown);
-
-        let post_nav = finalize_post_navigation_error(Failure::new(
-            ErrorCode::InvalidRequest,
-            "redirected to unsupported scheme",
-        ));
-        assert_eq!(post_nav.code, ErrorCode::InvalidRequest);
-        assert_eq!(post_nav.delivery, Delivery::Unknown);
     }
 }

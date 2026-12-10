@@ -317,7 +317,7 @@ mod windows {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::{path::Path, process::Stdio, time::Instant};
+    use std::{path::Path, process::Stdio};
 
     use tokio::io::AsyncReadExt;
 
@@ -332,7 +332,6 @@ mod tests {
         let mut stdout = process.child.stdout.take().unwrap();
         let mut stderr = process.child.stderr.take().unwrap();
 
-        let started = Instant::now();
         let mut out_bytes = Vec::new();
         let mut err_bytes = Vec::new();
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -345,7 +344,6 @@ mod tests {
         })
         .await
         .expect("watchdog must not hold stdout or stderr pipes open");
-        assert!(started.elapsed() < Duration::from_secs(2));
         process.child.wait().await.unwrap();
         let path = profile.path().to_owned();
         drop(profile);

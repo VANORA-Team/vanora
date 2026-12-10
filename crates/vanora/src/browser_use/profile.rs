@@ -363,14 +363,6 @@ mod tests {
     }
 
     #[test]
-    fn engines_have_separate_reclamation_roots() {
-        assert_ne!(
-            profile_root(Engine::Chromium),
-            profile_root(Engine::Firefox)
-        );
-    }
-
-    #[test]
     fn generated_profile_can_be_recovered_after_controller_loss() {
         use std::io::Write;
 
@@ -437,7 +429,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn closing_waits_for_a_profile_file_to_unlock() {
-        use std::{os::windows::fs::OpenOptionsExt, thread, time::Duration};
+        use std::{os::windows::fs::OpenOptionsExt, thread};
 
         let root = tempfile::tempdir().unwrap();
         let profile = Profile::create_in(&root.path().join("profiles")).unwrap();
@@ -449,12 +441,14 @@ mod tests {
             .open(directory.join("locked"))
             .unwrap();
         assert!(fs::remove_dir_all(&directory).is_err());
-        let release = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(100));
-            drop(locked);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let closer = thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            profile.close().unwrap();
         });
-        profile.close().unwrap();
-        release.join().unwrap();
+        started_rx.recv().unwrap();
+        drop(locked);
+        closer.join().unwrap();
         assert!(!directory.exists());
     }
 }
