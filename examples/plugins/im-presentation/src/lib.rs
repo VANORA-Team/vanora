@@ -1,4 +1,4 @@
-//! Example plugin for the opt-in, per-channel-instance IM presentation service.
+//! Example plugin for opt-in, per-channel-instance IM presentation and behavior.
 //!
 //! One `channels[]` object in `im.json` opts in by naming this plugin's
 //! published service (`"presentationService": "im.example.reply-heading"`).
@@ -11,15 +11,17 @@
 //! and accepts either `{ "markdown": "…" }` or `null`. `null` keeps the bridge's
 //! own rendering. The plugin needs no permissions: it only decorates the text
 //! the bridge already rendered, and it never reads private bridge metadata,
-//! redirects a reply, or performs any host side effect.
+//! redirects a reply, or performs any host side effect. Its separate chat-surface
+//! service demonstrates live styling, numbered replies, aliases, and group policy.
 
 use serde_json::Value;
 use vanora_plugin_sdk::{EmptyConfig, Plugin, PluginError, PluginResult, Registrar, export_plugin};
 
 /// Service name published in `plugin.json` under `provides`.
 pub const SERVICE: &str = "im.example.reply-heading";
+const CHAT_SURFACE: &str = "im.example.chat-surface";
 
-/// Only the `render` method is implemented; anything else is rejected.
+/// The reply-heading service supports only this method.
 pub const METHOD_RENDER: &str = "render";
 
 /// Heading prepended to a finished reply.
@@ -98,6 +100,9 @@ impl Plugin for ReplyHeadingPlugin {
     }
 
     fn handle_service(&self, service: &str, method: &str, payload: Value) -> PluginResult<Value> {
+        if service == CHAT_SURFACE {
+            return chat_surface(method, &payload);
+        }
         if service != SERVICE {
             return Err(PluginError::unsupported(format!(
                 "unsupported service: {service}"
@@ -114,6 +119,42 @@ impl Plugin for ReplyHeadingPlugin {
             None => Value::Null,
         })
     }
+}
+
+fn chat_surface(method: &str, payload: &Value) -> PluginResult<Value> {
+    use serde_json::json;
+    let string = |key| {
+        payload[key]
+            .as_str()
+            .ok_or_else(|| PluginError::invalid_params(format!("expected string {key}")))
+    };
+    let _instance = string("instance")?;
+    Ok(match method {
+        "render_live" => {
+            let body = string("defaultMarkdown")?;
+            if body.trim().is_empty() || body.starts_with("_streaming…_") {
+                Value::Null
+            } else {
+                json!({"markdown": format!("_streaming…_\n\n{body}")})
+            }
+        }
+        "numbered_interactions" => json!({"numbered": true}),
+        "resolve_alias" => match string("name")? {
+            "where" => json!({"command": "status"}),
+            "continue" => json!({"command": "use"}),
+            _ => Value::Null,
+        },
+        "group_input" => match payload["mentioned"].as_bool() {
+            Some(false) => json!({"chatOnly": true}),
+            Some(true) => Value::Null,
+            None => return Err(PluginError::invalid_params("expected boolean mentioned")),
+        },
+        _ => {
+            return Err(PluginError::unsupported(format!(
+                "unsupported service method: {method}"
+            )));
+        }
+    })
 }
 
 export_plugin!(ReplyHeadingPlugin);
@@ -245,6 +286,46 @@ mod tests {
                 assert_eq!(error.code, ErrorCode::InvalidParams, "payload {payload}");
             }
         });
+    }
+
+    #[test]
+    fn chat_surface_changes_only_the_selected_features() {
+        let mock = MockHost::new();
+        MockHost::scope(&mock, || {
+            let runner = plugin_runner();
+            runner.activate_default().unwrap();
+            let call = |method, mut payload: Value| {
+                payload["instance"] = json!("chat");
+                runner
+                    .handle_service(CHAT_SURFACE, method, payload)
+                    .unwrap()
+            };
+            let native = "Partial answer\n\n- read · running";
+            assert_eq!(
+                call("render_live", json!({"defaultMarkdown": native})),
+                json!({"markdown": format!("_streaming…_\n\n{native}")})
+            );
+            assert_eq!(
+                call("numbered_interactions", json!({})),
+                json!({"numbered": true})
+            );
+            assert_eq!(
+                call("resolve_alias", json!({"name": "continue"})),
+                json!({"command": "use"})
+            );
+            assert_eq!(
+                call("resolve_alias", json!({"name": "where"})),
+                json!({"command": "status"})
+            );
+            assert_eq!(call("resolve_alias", json!({"name": "abort"})), Value::Null);
+            assert_eq!(
+                call("group_input", json!({"mentioned": false})),
+                json!({"chatOnly": true})
+            );
+            assert_eq!(call("group_input", json!({"mentioned": true})), Value::Null);
+        });
+        assert!(mock.logs().is_empty());
+        assert!(mock.enqueued_prompts().is_empty());
     }
 
     #[test]

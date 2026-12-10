@@ -103,6 +103,22 @@ pub fn parse(text: &str) -> Option<ChatCommand> {
     })
 }
 
+/// Map an unknown shortcut to an existing command. Its original arguments
+/// still pass through the native parser, and callers must check the new command's role.
+pub(crate) fn resolve_alias(text: &str, canonical: &str) -> Option<ChatCommand> {
+    if !matches!(
+        canonical,
+        "help" | "new" | "use" | "sessions" | "status" | "abort" | "model"
+    ) {
+        return None;
+    }
+    let (_, args) = text
+        .trim()
+        .split_once(char::is_whitespace)
+        .unwrap_or((text, ""));
+    parse(&format!("/{canonical} {args}"))
+}
+
 fn parse_allow(arguments: &str) -> ChatCommand {
     let (index, mode) = split_index(arguments);
     let Some(index) = index else {
@@ -335,6 +351,19 @@ mod tests {
             parse("/nope"),
             Some(ChatCommand::Unknown("nope".to_owned()))
         );
+    }
+
+    #[test]
+    fn aliases_keep_native_validation_and_owner_checks() {
+        let use_session = resolve_alias("/continue@Bot abc123", "use").unwrap();
+        assert_eq!(use_session, ChatCommand::Use("abc123".to_owned()));
+        assert!(use_session.requires_owner());
+        assert!(matches!(
+            resolve_alias("/continue", "use"),
+            Some(ChatCommand::Invalid(_))
+        ));
+        assert!(resolve_alias("/continue", "allow").is_none());
+        assert!(resolve_alias("/continue", "use secret").is_none());
     }
 
     #[test]

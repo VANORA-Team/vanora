@@ -21,9 +21,9 @@ use tokio::{
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 use crate::im::{
-    binding::{self, ActorContext, ActorMessage, BindingKey},
+    binding::{self, ActorContext, ActorMessage, BindingKey, ChannelServices},
     config::{GroupConfig, ImConfig, group_for},
-    presentation::Presentation,
+    presentation::{Behavior, Presentation},
     state::State,
     supervisor::{Channel, InboundRecord},
 };
@@ -43,7 +43,7 @@ struct BridgeInner {
     /// `ownerDmChatId` back to the owning group's [`BindingKey`].
     owner_dm_tokens: Arc<Mutex<HashMap<String, BindingKey>>>,
     channels: HashMap<String, Arc<Channel>>,
-    presentations: HashMap<String, Presentation>,
+    services: HashMap<String, ChannelServices>,
     actors: Mutex<Actors>,
 }
 
@@ -80,17 +80,29 @@ impl Bridge {
                 );
             }
         }
-        let presentations = plugins.map_or_else(HashMap::new, |plugins| {
+        let services = plugins.map_or_else(HashMap::new, |plugins| {
             config
                 .channels
                 .iter()
                 .filter(|entry| entry.enabled)
                 .filter_map(|entry| {
-                    let service = entry.presentation_service.as_deref()?;
-                    Some((
-                        entry.name.clone(),
-                        Presentation::new(plugins.clone(), service),
-                    ))
+                    let presentation = entry
+                        .presentation_service
+                        .as_deref()
+                        .map(|name| Presentation::new(plugins.clone(), name));
+                    let behavior = entry
+                        .behavior_service
+                        .as_deref()
+                        .map(|name| Behavior::new(plugins.clone(), name));
+                    (presentation.is_some() || behavior.is_some()).then(|| {
+                        (
+                            entry.name.clone(),
+                            ChannelServices {
+                                presentation,
+                                behavior,
+                            },
+                        )
+                    })
                 })
                 .collect()
         });
@@ -111,7 +123,7 @@ impl Bridge {
                 groups: Arc::new(config.groups),
                 owner_dm_tokens: Arc::new(Mutex::default()),
                 channels: registry,
-                presentations,
+                services,
                 actors: Mutex::default(),
             }),
         };
@@ -329,7 +341,7 @@ impl Bridge {
                         client: self.inner.client.clone(),
                         channel: channel.clone(),
                     },
-                    self.inner.presentations.get(&channel.name).cloned(),
+                    self.inner.services.get(&channel.name).cloned(),
                     move |receiver| {
                         let Some(bridge) = bridge.upgrade() else {
                             return true;

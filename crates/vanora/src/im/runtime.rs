@@ -189,11 +189,17 @@ pub async fn run(config_path: &Path) -> Result<()> {
 }
 
 async fn load_standalone_plugins(config: &ImConfig) -> Option<Arc<PluginManager>> {
+    // Both optional selectors name ordinary user services; one manager holds
+    // every named service so a single plugin can serve both roles.
     let services: Vec<_> = config
         .channels
         .iter()
         .filter(|entry| entry.enabled)
-        .filter_map(|entry| entry.presentation_service.as_deref())
+        .flat_map(|entry| {
+            [&entry.presentation_service, &entry.behavior_service]
+                .into_iter()
+                .filter_map(|service| service.as_deref())
+        })
         .collect();
     if services.is_empty() {
         return None;

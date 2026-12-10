@@ -1037,6 +1037,7 @@ mod tests {
                 name: "test".into(),
                 adapter: None,
                 presentation_service: None,
+                behavior_service: None,
                 command: vec![
                     "sh".into(),
                     "-c".into(),
@@ -1072,6 +1073,7 @@ mod tests {
                 name: "test".into(),
                 adapter: None,
                 presentation_service: None,
+                behavior_service: None,
                 command: vec!["adapter".into()],
                 env: BTreeMap::from([
                     ("agent_token".into(), "leak".into()),
@@ -1192,6 +1194,7 @@ mod tests {
                 name: "fake".into(),
                 adapter: None,
                 presentation_service: None,
+                behavior_service: None,
                 command: vec!["sh".into(), "-c".into(), script],
                 env: BTreeMap::new(),
                 enabled: true,

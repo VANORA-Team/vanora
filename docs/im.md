@@ -99,6 +99,7 @@ Channel entry fields:
 | `adapter` | Installed plugin ID (`[a-z0-9-]+`), e.g. `telegram`, `discord`, `feishu`, `wecom`. Prefix it with `plugin:` to run an installed plugin package instead of a native binary. |
 | `command` | Alternative to `adapter`: explicit executable and arguments. |
 | `presentationService` | Optional service from an enabled Vanora plugin to replace this instance's final reply markdown. Omit it for native rendering. |
+| `behaviorService` | Optional service from an enabled Vanora plugin to customize live replies, prefer numbered interactions, add command aliases, or narrow group input to side chat. |
 | `env` | Extra environment variables for the adapter process. |
 | `enabled` | Default `true`. |
 | `inheritEnv` | Default `true`. `false` limits the adapter to `env` plus a minimal base environment. |
@@ -161,6 +162,24 @@ reply unchanged. A trapped guest is skipped until it recovers on an ordinary
 plugin call or is reloaded. This setting does not alter streaming updates, destinations,
 delivery, commands, or approvals. Only opt in with a plugin you trust to see
 that instance's final replies.
+
+### Customizing live chat on one instance
+
+The [same example plugin](../examples/plugins/im-presentation/) also provides
+`im.example.chat-surface`. Set `"behaviorService": "im.example.chat-surface"`
+on a channel independently of `presentationService`. The host passes the
+configured `instance` name and calls these optional methods:
+
+| Method | Additional input | Optional response |
+| --- | --- | --- |
+| `render_live` | `defaultMarkdown` (already routed text and tool status) | `{"markdown":"…"}` to replace live text. |
+| `numbered_interactions` | None | `{"numbered":true}` to use native numbered reply commands instead of buttons when the request stays in this chat. Private owner-DM approvals keep native routing and buttons. |
+| `resolve_alias` | `name` (the unrecognized slash command, without arguments) | `{"command":"status"}` with a native command name: `help`, `new`, `use`, `sessions`, `status`, `abort`, or `model`. Native argument parsing and owner checks still apply. |
+| `group_input` | `mentioned` (boolean) | `{"chatOnly":true}` to record ordinary input from an authorized sender in a configured group without running the model. Explicit `/chat` and `/advise` still work natively. |
+
+Return `null` to keep the default. A missing, busy, or invalid service is
+skipped. The guest does not receive chat addresses, approval tokens, or
+command arguments; it cannot redirect, authorize, or answer a request.
 
 ## Using the bot
 

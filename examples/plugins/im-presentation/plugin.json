@@ -3,7 +3,7 @@
   "id": "im-presentation-reply-heading",
   "version": "0.1.0",
   "description": "Prefixes finished IM replies with a heading through the opt-in presentation service.",
-  "provides": ["im.example.reply-heading"],
+  "provides": ["im.example.reply-heading", "im.example.chat-surface"],
   "runtime": {
     "kind": "wasm",
     "entry": "plugin.wasm"

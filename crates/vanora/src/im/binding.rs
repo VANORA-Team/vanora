@@ -18,8 +18,8 @@ use crate::im::channel::{
 };
 use crate::protocol::{
     InteractionKind, InteractionReplyStatus, InteractionRequestMessage, InteractionResponse,
-    ReplyInteractionResult, RpcCommand, RpcOutputRecord, RpcRequestEnvelope, RpcResponse,
-    SessionActiveRun, SessionListItem, commands::RPC_ISOLATED_PROMPT_RECORD_TYPE,
+    MessageIntent, ReplyInteractionResult, RpcCommand, RpcOutputRecord, RpcRequestEnvelope,
+    RpcResponse, SessionActiveRun, SessionListItem, commands::RPC_ISOLATED_PROMPT_RECORD_TYPE,
     serialized_json_size,
 };
 use anyhow::{Context, Result, bail};
@@ -37,7 +37,7 @@ use crate::im::{
     config::{GroupConfig, GroupMemberRole, ResolvedGroupMember},
     interactions::{self, InteractionCommand, PendingInteractions, TokenRegistry},
     pacing::{ChatPacer, PaceKind},
-    presentation::Presentation,
+    presentation::{Behavior, Presentation},
     render::{self, Renderer, chunk_document},
     state::{InboundMember, InboundRequest, OutboxEntry, State},
     supervisor::{Channel, InboundRecord, OutcomeUnknown},
@@ -246,9 +246,15 @@ pub fn spawn(context: ActorContext) -> mpsc::UnboundedSender<ActorMessage> {
     spawn_worker(context, None, |_| false).0
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct ChannelServices {
+    pub(crate) presentation: Option<Presentation>,
+    pub(crate) behavior: Option<Behavior>,
+}
+
 pub(crate) fn spawn_worker(
     context: ActorContext,
-    presentation: Option<Presentation>,
+    services: Option<ChannelServices>,
     retire: impl Fn(&mpsc::UnboundedReceiver<ActorMessage>) -> bool + Send + 'static,
 ) -> (mpsc::UnboundedSender<ActorMessage>, JoinHandle<()>) {
     let (sender, receiver) = mpsc::unbounded_channel();
@@ -257,7 +263,7 @@ pub(crate) fn spawn_worker(
     let state = context.state.clone();
     let report = sender.downgrade();
     let mut actor = BindingActor::new(context, receiver, outbound, report.clone());
-    actor.presentation = presentation;
+    actor.services = services.unwrap_or_default();
     let task = tokio::spawn(async move {
         let mut outbound_worker =
             std::pin::pin!(run_outbound(channel, state, report, outbound_receiver));
@@ -710,7 +716,7 @@ struct BindingActor {
     state: Arc<State>,
     client: RemoteServerClient,
     channel: Arc<Channel>,
-    presentation: Option<Presentation>,
+    services: ChannelServices,
     self_sender: mpsc::WeakUnboundedSender<ActorMessage>,
     receiver: mpsc::UnboundedReceiver<ActorMessage>,
     outbound: mpsc::UnboundedSender<OutboundRequest>,
@@ -763,7 +769,7 @@ impl BindingActor {
             state: context.state,
             client: context.client,
             channel: context.channel,
-            presentation: None,
+            services: ChannelServices::default(),
             self_sender,
             receiver,
             outbound,
@@ -1010,7 +1016,15 @@ impl BindingActor {
             }
         }
 
-        if let Some(command) = commands::parse(&message.text) {
+        let mut command = commands::parse(&message.text);
+        if let Some(ChatCommand::Unknown(name)) = &command
+            && let Some(behavior) = &self.services.behavior
+            && let Some(canonical) = behavior.resolve_alias(&self.channel.name, name).await
+            && let Some(resolved) = commands::resolve_alias(&message.text, &canonical)
+        {
+            command = Some(resolved);
+        }
+        if let Some(command) = command {
             if matches!(&sender_auth, InboundSender::Member(_)) && command.requires_owner() {
                 self.post_text("Only the Host Owner may use that command.");
                 let _ = self.complete_inbound(&message.event_id).await;
@@ -1062,8 +1076,21 @@ impl BindingActor {
             self.channel.complete_inbound_async(&message.event_id).await;
             return;
         }
+        // Group plugins may opt authorized ordinary messages out of model
+        // replies. Explicit room shortcuts still go through the native parser.
+        let intent = if self.group.is_some()
+            && !message.text.trim_start().starts_with('/')
+            && let Some(behavior) = &self.services.behavior
+            && behavior
+                .group_input(&self.channel.name, message.mention)
+                .await
+        {
+            Some(MessageIntent::ChatOnly)
+        } else {
+            None
+        };
         if let Err(error) = self
-            .send_prompt(prompt, images, &message.event_id, member)
+            .send_prompt(prompt, images, &message.event_id, member, intent)
             .await
         {
             if error.downcast_ref::<UnrecoverableInbound>().is_some()
@@ -1441,14 +1468,18 @@ impl BindingActor {
             }
             return;
         }
-        let body = if final_pass && let Some(presentation) = &self.presentation {
-            presentation
-                .render(&self.channel.name, &body)
-                .await
-                .unwrap_or(body)
+        let replacement = if final_pass {
+            match &self.services.presentation {
+                Some(presentation) => presentation.render(&self.channel.name, &body).await,
+                None => None,
+            }
         } else {
-            body
+            match &self.services.behavior {
+                Some(behavior) => behavior.render_live(&self.channel.name, &body).await,
+                None => None,
+            }
         };
+        let body = replacement.unwrap_or(body);
         if final_pass && run.edit_broken && run.interim_body.as_deref() == Some(body.as_str()) {
             if let Some(run) = self.run.as_mut() {
                 run.finalized = true;
@@ -1650,13 +1681,6 @@ impl BindingActor {
             self.tokens.forget_interaction(request.id);
             self.pending.remove(request.id);
         }
-        let mut documents = interactions::request_documents(
-            request.id,
-            &request.kind,
-            &self.capabilities,
-            &mut self.tokens,
-            &mut self.pending,
-        );
         let owner_dm_chat = self.group.as_ref().and_then(|group| {
             let is_owner_approval = matches!(
                 request.kind,
@@ -1672,6 +1696,28 @@ impl BindingActor {
                     title: None,
                 })
         });
+        // Numbered replies belong to the current binding. A private owner DM
+        // must retain its native button routing instead of losing that route.
+        let mut documents = if owner_dm_chat.is_none()
+            && self.capabilities.buttons.supported
+            && let Some(behavior) = &self.services.behavior
+            && behavior.numbered_interactions(&self.channel.name).await
+        {
+            interactions::fallback_documents(
+                request.id,
+                &request.kind,
+                &self.capabilities,
+                &mut self.pending,
+            )
+        } else {
+            interactions::request_documents(
+                request.id,
+                &request.kind,
+                &self.capabilities,
+                &mut self.tokens,
+                &mut self.pending,
+            )
+        };
         let (target_chat, dm_tokens) = if let Some(dm_chat) = owner_dm_chat {
             let mut tokens_registered = Vec::new();
             for document in &documents {
@@ -2797,6 +2843,7 @@ impl BindingActor {
         images: Vec<Value>,
         event_id: &str,
         member: Option<InboundMember>,
+        intent: Option<MessageIntent>,
     ) -> Result<()> {
         self.submit_inbound(
             event_id,
@@ -2805,7 +2852,7 @@ impl BindingActor {
                 message,
                 images,
                 streaming_behavior: None,
-                intent: None,
+                intent,
             },
             member,
         )

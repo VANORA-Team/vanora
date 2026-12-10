@@ -28,6 +28,7 @@ fn config(program: &str) -> ImConfig {
             name: "echo".into(),
             adapter: None,
             presentation_service: None,
+            behavior_service: None,
             command: vec![program.into()],
             env: BTreeMap::new(),
             enabled: true,

@@ -1,4 +1,4 @@
-# IM reply heading example
+# IM presentation and chat behavior examples
 
 This ordinary Wasm plugin publishes `im.example.reply-heading`. It reuses the
 native bridge's final markdown (including any tool status and notices) and adds
@@ -43,6 +43,20 @@ The host calls `render` with `instance` (the configured channel name),
 Return `{ "markdown": "…" }` to replace the text or `null` to keep the native
 reply. This example leaves blank and already-headed messages unchanged. The
 host still owns destinations, message sizes, delivery, and approvals.
+
+## Customize live chat behavior
+
+Set `"behaviorService": "im.example.chat-surface"` on one channel to opt in
+independently of its final reply style. This service:
+
+- Labels live updates `_streaming…_` while keeping the native text and tool status.
+- Chooses numbered replies instead of buttons for requests in the same chat; private owner-DM approvals keep their native buttons.
+- Maps `/where` to `/status` and `/continue <id>` to `/use <id>`.
+- Records unmentioned messages in configured groups as human chat, without a model reply.
+
+The bridge owns the original command arguments, verifies the caller and the
+interaction, and chooses the destination. This service cannot grant access or
+answer an interaction. Missing, busy, or invalid responses keep native behavior.
 
 Run the native checks without a Wasm target:
 

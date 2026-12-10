@@ -820,9 +820,10 @@ async fn ordinary_plugin_presentation_is_per_instance_and_disables_cleanly() {
         PermissionMode::default(),
         Vec::new(),
         &["echo", "phone"],
-        Some(HarnessPresentation {
+        Some(HarnessServices {
             instance: "phone",
-            service: SERVICE,
+            presentation: Some(SERVICE),
+            behavior: None,
             plugins: plugins.clone(),
         }),
     )
@@ -861,6 +862,262 @@ async fn ordinary_plugin_presentation_is_per_instance_and_disables_cleanly() {
     harness.stop().await;
 }
 
+const BEHAVIOR_SERVICE: &str = "im.test.behavior";
+
+async fn scripted_behavior(
+    instance: &'static str,
+    replies: &[(&str, &str)],
+) -> (HarnessServices, tempfile::TempDir) {
+    let directory = tempfile::tempdir().unwrap();
+    let mut spec = ScriptedPluginSpec::new();
+    for &(method, response) in replies {
+        spec.services.insert(
+            format!("{BEHAVIOR_SERVICE}:{method}"),
+            ScriptedAction::ok(response),
+        );
+    }
+    std::fs::write(
+        directory.path().join("plugin.wasm"),
+        build_json_scripted_component(&spec).unwrap(),
+    )
+    .unwrap();
+    let manifest = serde_json::from_value(json!({
+        "apiVersion":2, "id":"test-chat-style", "version":"0.1.0", "provides":[BEHAVIOR_SERVICE],
+        "runtime":{"kind":"wasm","entry":"plugin.wasm"},
+    }))
+    .unwrap();
+    let mut plugins = PluginManager::empty();
+    plugins
+        .load_plugin(manifest, directory.path().to_path_buf())
+        .await
+        .unwrap();
+    (
+        HarnessServices {
+            instance,
+            presentation: None,
+            behavior: Some(BEHAVIOR_SERVICE),
+            plugins: Arc::new(plugins),
+        },
+        directory,
+    )
+}
+
+fn contains_markdown(actions: &[Value], expected: &str) -> bool {
+    actions.iter().any(|action| {
+        action["document"]["markdown"]
+            .as_str()
+            .is_some_and(|text| text.contains(expected))
+    })
+}
+
+#[tokio::test]
+async fn ordinary_chat_behavior_changes_only_the_opted_in_channel() {
+    let (services, _package) = scripted_behavior(
+        "phone",
+        &[
+            ("render_live", r#"{"markdown":"Custom live progress."}"#),
+            ("resolve_alias", r#"{"command":"status"}"#),
+        ],
+    )
+    .await;
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(slow_text_reply))
+        .with_state(ModelRequests::default());
+    let mut harness = Harness::start_configured(
+        routes,
+        PermissionMode::Ask,
+        Vec::new(),
+        &["echo", "phone"],
+        Some(services),
+    )
+    .await;
+    let contains = contains_markdown;
+
+    harness.ingest("plain-alias", "/where").await;
+    harness
+        .wait_for("legacy command fallback", |actions| {
+            contains(actions, "Unknown command")
+        })
+        .await;
+    harness
+        .ingest_full(
+            "phone",
+            "owner",
+            "custom-alias",
+            "/where@BotName",
+            Vec::new(),
+        )
+        .await;
+    harness
+        .wait_for_in("phone", "an opted-in alias uses native status", |actions| {
+            contains(actions, "**Status**")
+        })
+        .await;
+
+    harness
+        .ingest_full(
+            "phone",
+            "owner",
+            "prompt",
+            "Give a streaming reply.",
+            Vec::new(),
+        )
+        .await;
+    harness
+        .wait_for_in(
+            "phone",
+            "live projection and native final reply",
+            |actions| contains(actions, "Custom live progress.") && actions.iter().any(final_text),
+        )
+        .await;
+    assert!(!contains(&harness.actions(), "Custom live progress."));
+    assert!(!contains(&harness.actions(), "**Status**"));
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn ordinary_chat_behavior_numbers_approvals_only_in_the_originating_chat() {
+    let (services, _package) = scripted_behavior(
+        "phone",
+        &[("numbered_interactions", r#"{"numbered":true}"#)],
+    )
+    .await;
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(tool_then_text_reply))
+        .with_state(ModelRequests::default());
+    let mut harness = Harness::start_configured(
+        routes,
+        PermissionMode::Ask,
+        Vec::new(),
+        &["echo", "phone"],
+        Some(services),
+    )
+    .await;
+    let file = harness.directory.join(FILE_NAME);
+    std::fs::create_dir_all(harness.directory.join(".vanora")).unwrap();
+    std::fs::write(
+        harness.directory.join(".vanora/permissions.json"),
+        format!(r#"{{"ask":["Write({FILE_NAME})"]}}"#),
+    )
+    .unwrap();
+
+    harness
+        .ingest_full("phone", "owner", "write", "Write the file.", Vec::new())
+        .await;
+    harness
+        .wait_for_in("phone", "numbered approval without buttons", |actions| {
+            actions.iter().any(|action| {
+                action["document"]["buttons"].is_null()
+                    && contains_markdown(
+                        std::slice::from_ref(action),
+                        "Request 1. Reply `/allow 1`",
+                    )
+            })
+        })
+        .await;
+    harness.ingest("wrong-chat", "/allow 1").await;
+    harness
+        .wait_for("number is not pending on the other channel", |actions| {
+            contains_markdown(actions, "request 1 is not pending")
+        })
+        .await;
+    assert!(!file.exists());
+
+    harness
+        .ingest_full("phone", "owner", "approve", "/allow 1", Vec::new())
+        .await;
+    harness
+        .wait_for_in("phone", "the approved write completes", |actions| {
+            contains_markdown(actions, "The file is written.")
+        })
+        .await;
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "spring");
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn ordinary_chat_behavior_can_narrow_group_input_but_not_grant_host_controls() {
+    use vanora::im::channel::ChatKind;
+
+    let (services, _package) = scripted_behavior(
+        "echo",
+        &[
+            ("group_input", r#"{"chatOnly":true}"#),
+            ("resolve_alias", r#"{"command":"new"}"#),
+        ],
+    )
+    .await;
+    let requests = ModelRequests::default();
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(slow_text_reply))
+        .with_state(requests.clone());
+    let mut harness = Harness::start_configured(
+        routes,
+        PermissionMode::Ask,
+        vec![json!({
+            "channel": "echo", "chatId": "team-group",
+            "members": [{"senderId":"alice", "name":"Alice"}],
+        })],
+        &["echo"],
+        Some(services),
+    )
+    .await;
+    let client = RemoteServerClient::new(&harness.server_url, OWNER_TOKEN).unwrap();
+    harness
+        .ingest_in_chat(
+            "team-group",
+            ChatKind::Group,
+            "alice",
+            "chat-only",
+            "Please run the task now.",
+            true,
+        )
+        .await;
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if client
+            .list_session_summaries()
+            .await
+            .is_ok_and(|sessions| sessions.len() == 1 && sessions[0].entry_count > 0)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "did not persist the chat-only message"
+        );
+        sleep(Duration::from_millis(40)).await;
+    }
+    harness
+        .ingest_in_chat(
+            "team-group",
+            ChatKind::Group,
+            "alice",
+            "new-alias",
+            "/another",
+            false,
+        )
+        .await;
+    harness
+        .wait_for("alias kept the native owner check", |actions| {
+            contains_markdown(actions, "Only the Host Owner may use that command.")
+        })
+        .await;
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "chat-only input must not call the model"
+    );
+    assert!(
+        harness
+            .actions()
+            .iter()
+            .all(|action| action["type"] == "post"
+                && contains_markdown(std::slice::from_ref(action), "Only the Host Owner")),
+        "chat-only input must not emit typing or replies"
+    );
+    harness.stop().await;
+}
+
 fn final_text(action: &Value) -> bool {
     action["document"]["markdown"]
         .as_str()
@@ -879,9 +1136,10 @@ struct Harness {
     server_stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-struct HarnessPresentation {
+struct HarnessServices {
     instance: &'static str,
-    service: &'static str,
+    presentation: Option<&'static str>,
+    behavior: Option<&'static str>,
     plugins: Arc<PluginManager>,
 }
 
@@ -912,7 +1170,7 @@ impl Harness {
         permission_mode: PermissionMode,
         groups: Vec<Value>,
         instances: &[&str],
-        presentation: Option<HarnessPresentation>,
+        services: Option<HarnessServices>,
     ) -> Self {
         let directory = tempfile::tempdir().expect("test directory").keep();
         let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -985,10 +1243,15 @@ impl Harness {
                         "ECHO_LOG": directory.join(format!("{instance}-actions.jsonl")),
                     },
                 });
-                if let Some(config) = &presentation
+                if let Some(config) = &services
                     && config.instance == *instance
                 {
-                    entry["presentationService"] = json!(config.service);
+                    if let Some(name) = config.presentation {
+                        entry["presentationService"] = json!(name);
+                    }
+                    if let Some(name) = config.behavior {
+                        entry["behaviorService"] = json!(name);
+                    }
                 }
                 entry
             })
@@ -1009,7 +1272,7 @@ impl Harness {
             .await
             .expect("start the echo adapter");
         let bridge =
-            Bridge::start_with_plugins(config, channels, presentation.map(|config| config.plugins))
+            Bridge::start_with_plugins(config, channels, services.map(|config| config.plugins))
                 .await
                 .expect("start bridge");
         let forward = tokio::spawn(forward_inbound(bridge.clone(), inbound_rx));

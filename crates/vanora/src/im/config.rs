@@ -134,6 +134,11 @@ pub struct ChannelConfig {
     /// Optional service from an enabled Vanora plugin to render final replies.
     #[serde(default)]
     pub presentation_service: Option<String>,
+    /// Optional service from an enabled Vanora plugin that decides small IM
+    /// behavior questions, such as live rendering, numbering, aliases, and
+    /// group addressing.
+    #[serde(default)]
+    pub behavior_service: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default = "enabled_by_default")]
@@ -304,17 +309,15 @@ impl ServerConfig {
 
 impl ChannelConfig {
     fn validate(&self) -> Result<()> {
-        if let Some(service) = &self.presentation_service
-            && (service.is_empty()
-                || service.len() > 128
-                || !service.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b':' | b'-' | b'_')
-                }))
-        {
-            bail!(
-                "channel {:?} has an invalid presentationService name",
-                self.name
-            );
+        for (field, service) in [
+            ("presentationService", &self.presentation_service),
+            ("behaviorService", &self.behavior_service),
+        ] {
+            if let Some(service) = service
+                && !is_valid_service_name(service)
+            {
+                bail!("channel {:?} has an invalid {field} name", self.name);
+            }
         }
         match (&self.adapter, self.command.first()) {
             (Some(_), Some(_)) => {
@@ -521,6 +524,16 @@ fn fallback_member_name(sender_id: &str) -> String {
     format!("Member-{suffix}")
 }
 
+/// Plugin service names are dotted identifiers with optional `:` namespacing;
+/// both `presentationService` and `behaviorService` use this grammar.
+fn is_valid_service_name(service: &str) -> bool {
+    !service.is_empty()
+        && service.len() <= 128
+        && service
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b':' | b'-' | b'_'))
+}
+
 fn validate_adapter_id(adapter: &str) -> Result<()> {
     if !adapter.split('-').all(|part| {
         !part.is_empty()
@@ -647,6 +660,10 @@ mod tests {
         config(value).expect("valid").spool_retention()
     }
 
+    fn valid_config(value: &serde_json::Value) -> ImConfig {
+        config(value.clone()).expect("valid")
+    }
+
     #[test]
     fn minimal_configuration_is_accepted() {
         let config = config(minimal()).expect("valid");
@@ -677,6 +694,32 @@ mod tests {
                 .to_string()
                 .contains("presentationService")
         );
+    }
+
+    #[test]
+    fn behavior_service_is_optional_and_shares_the_service_name_grammar() {
+        assert!(
+            valid_config(&minimal()).channels[0]
+                .behavior_service
+                .is_none()
+        );
+
+        let mut value = minimal();
+        value["channels"][0]["behaviorService"] = "im.example.behavior".into();
+        assert_eq!(
+            valid_config(&value).channels[0].behavior_service.as_deref(),
+            Some("im.example.behavior")
+        );
+        for invalid in ["", " wrong ", "im/example"] {
+            let mut value = minimal();
+            value["channels"][0]["behaviorService"] = invalid.into();
+            let error = config(value).expect_err("invalid behaviorService");
+            assert!(error.to_string().contains("behaviorService"), "{error:#}");
+        }
+        let mut value = minimal();
+        value["channels"][0]["behaviorService"] = "s".repeat(129).into();
+        let error = config(value).expect_err("oversized behaviorService");
+        assert!(error.to_string().contains("behaviorService"), "{error:#}");
     }
 
     #[test]
