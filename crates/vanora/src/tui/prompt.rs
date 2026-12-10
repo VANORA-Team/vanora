@@ -474,41 +474,39 @@ mod tests {
 
     #[test]
     fn tab_before_cjk_aligns_cursor_columns_with_sanitized_composer_rows() {
-        let prompt = "\t日本";
-        for cursor in 0..=prompt.graphemes(true).count() {
-            let layout = layout_prompt_input(prompt, cursor, 80);
-            let sanitized = sanitize_single_line(&layout.lines[layout.cursor_row]);
-            let mut valid_columns = Vec::new();
-            let mut col = 0usize;
-            for grapheme in sanitized.graphemes(true) {
-                valid_columns.push(col);
-                col = col.saturating_add(crate::tui::grapheme_width(grapheme));
-            }
-            valid_columns.push(col);
+        crate::tui::widgets::init_test_theme();
+        let tabs = vec![crate::tui::widgets::equivalence::test_tab(
+            1,
+            "Session 1",
+            RunState::Editing,
+        )];
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        app.state = RunState::Editing;
+        // The caret's cell starts a whole grapheme: the Tab takes one cell, the CJK
+        // characters two each, and the ZWJ family emoji one.
+        for (prompt, cursor, under) in [
+            ("\t日本", 1, "日"),
+            ("\t日本", 2, "本"),
+            ("\t日本", 3, " "),
+            ("👨‍👩‍👧‍👦x", 1, "x"),
+        ] {
+            app.set_prompt(prompt.to_owned());
+            app.cursor = cursor;
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(80, 24)).expect("test terminal");
+            let mut frame = terminal.get_frame();
+            let drawn = draw(&app, &tabs, 0, &mut frame, ImageProtocol::Off);
+            let (column, row) = drawn.caret.expect("the editor takes typing");
+            let cell = &frame.buffer_mut()[(column, row)];
             assert!(
-                valid_columns.contains(&layout.cursor_column),
-                "cursor={cursor} column={} not in sanitized boundaries {valid_columns:?}",
-                layout.cursor_column
+                cell.modifier.contains(Modifier::REVERSED),
+                "prompt={prompt:?} cursor={cursor}: the caret is the block cursor"
+            );
+            assert_eq!(
+                cell.symbol(),
+                under,
+                "prompt={prompt:?} cursor={cursor}: the caret starts a grapheme"
             );
         }
-
-        // Cursor between 日 and 本 sits after '\t' (1 cell) + '日' (2 cells) = column 3.
-        let between = layout_prompt_input(prompt, 2, 80);
-        assert_eq!(between.cursor_row, 0);
-        assert_eq!(between.cursor_column, 3);
-
-        // Wrapping also accounts for '\t' taking 1 cell, so "\t日" (3 cells) wraps before '本' at width 4.
-        let wrapped = layout_prompt_input(prompt, 2, 4);
-        assert_eq!(wrapped.lines, vec!["\t日", "本"]);
-        assert_eq!(wrapped.cursor_row, 1);
-        assert_eq!(wrapped.cursor_column, 0);
-    }
-
-    #[test]
-    fn zwj_emoji_cursor_column_matches_grapheme_width() {
-        let prompt = "👨‍👩‍👧‍👦x";
-        let layout = layout_prompt_input(prompt, 1, 80);
-        assert_eq!(layout.cursor_row, 0);
-        assert_eq!(layout.cursor_column, crate::tui::grapheme_width("👨‍👩‍👧‍👦"));
     }
 }

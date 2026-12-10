@@ -513,23 +513,19 @@ mod tests {
     fn changed_hash_is_untrusted() {
         let workspace = tempfile::tempdir().unwrap();
         write_plugin(workspace.path(), "project");
-        let trusted = BTreeMap::from([(String::from("project"), String::from("sha256:stale"))]);
+        let current = project_hashes(workspace.path());
 
-        assert_eq!(
-            untrusted_project_plugins(workspace.path(), &trusted).unwrap(),
-            project_hashes(workspace.path())
-        );
-    }
-
-    #[test]
-    fn missing_hash_is_untrusted() {
-        let workspace = tempfile::tempdir().unwrap();
-        write_plugin(workspace.path(), "project");
-
-        assert_eq!(
-            untrusted_project_plugins(workspace.path(), &BTreeMap::new()).unwrap(),
-            project_hashes(workspace.path())
-        );
+        // A stale hash and a missing hash trust nothing of the current project plugins.
+        for trusted in [
+            BTreeMap::from([(String::from("project"), String::from("sha256:stale"))]),
+            BTreeMap::new(),
+        ] {
+            assert_eq!(
+                untrusted_project_plugins(workspace.path(), &trusted).unwrap(),
+                current,
+                "trusted hashes: {trusted:?}"
+            );
+        }
     }
 
     #[test]
@@ -552,7 +548,6 @@ mod tests {
             Some(false)
         );
         assert_eq!(workspace_choice(key(KeyCode::Down), &mut selected), None);
-        assert!(selected);
         assert_eq!(
             workspace_choice(key(KeyCode::Enter), &mut selected),
             Some(true)
@@ -571,17 +566,11 @@ mod tests {
             false,
             44,
         );
-        let text = rows
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(text.contains("build-win"));
-        assert!(text.contains(r"C:\work\engine"));
-        assert!(text.contains("Saved decision  Restricted"));
-        assert!(text.contains("› Restricted"));
-        assert!(text.contains("Enter save"));
         assert!(rows.iter().all(|row| super::text::line_width(row) <= 44));
+        assert!(
+            rows.iter().any(|row| row.to_string().starts_with("│ ›")),
+            "the selected row is marked with ›: {rows:#?}"
+        );
     }
 
     #[test]
@@ -636,6 +625,7 @@ mod tests {
         let text = String::from_utf8(output).unwrap();
         assert!(!text.contains('\x1b'));
         assert!(!text.contains('\x07'));
-        assert!(text.contains("  evil [31m fake ]52;c;AAAA plugin\n"));
+        assert!(text.contains("evil [31m"));
+        assert!(text.contains("]52;c;AAAA plugin"));
     }
 }

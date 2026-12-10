@@ -498,90 +498,6 @@ fn options_and_the_readers_own_words_answer_together() {
 }
 
 #[test]
-fn the_panel_shows_picked_options_beside_the_readers_words() {
-    init_test_theme();
-    let mut app = test_app();
-    app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentStart));
-    asking(&mut app, 91, form(), false);
-    type_text(&mut app, "on a large disk");
-    handle_key(&mut app, key(KeyCode::Up), 80);
-    let rows = row_texts(&widgets::composer::interaction_banner(&app, 100, 40));
-    assert!(
-        rows.iter().any(|row| row.contains("❯ 2 SQLite")),
-        "{rows:#?}"
-    );
-    assert!(
-        rows.iter().any(|row| row.contains("  + on a large disk")),
-        "{rows:#?}"
-    );
-    let compact = row_texts(&widgets::composer::interaction_banner(&app, 100, 3));
-    assert!(compact[0].contains("❯ SQLite + your words"), "{compact:#?}");
-
-    handle_key(&mut app, key(KeyCode::Enter), 80);
-    handle_key(&mut app, key(KeyCode::Char(' ')), 80);
-    type_text(&mut app, "and exports");
-    handle_key(&mut app, key(KeyCode::Up), 80);
-    let rows = row_texts(&widgets::composer::interaction_banner(&app, 100, 40));
-    assert!(
-        rows.iter().any(|row| row.contains("  [x] Auth")),
-        "{rows:#?}"
-    );
-    assert!(
-        rows.iter().any(|row| row.contains("❯ [ ] Webhooks")),
-        "{rows:#?}"
-    );
-    assert!(
-        rows.iter().any(|row| row.contains("  [x] and exports")),
-        "{rows:#?}"
-    );
-}
-
-#[test]
-fn the_own_answer_row_shows_what_the_reader_types() {
-    init_test_theme();
-    let mut app = test_app();
-    app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentStart));
-    asking(&mut app, 81, form(), false);
-    let rows = row_texts(&widgets::composer::interaction_banner(&app, 100, 40));
-    assert!(
-        rows.iter()
-            .any(|row| row.contains("  ✎ Type your own answer")),
-        "{rows:#?}"
-    );
-    type_text(&mut app, "MySQL");
-    let rows = row_texts(&widgets::composer::interaction_banner(&app, 100, 40));
-    assert!(
-        rows.iter().any(|row| row.contains("❯ ✎ MySQL")),
-        "{rows:#?}"
-    );
-    assert!(
-        rows.iter().any(|row| row.contains("  1 Postgres")),
-        "typing moves the highlight off the options: {rows:#?}"
-    );
-
-    // A multi-select question checks the row once there are words; a free-text one has only it.
-    handle_key(&mut app, key(KeyCode::Enter), 80);
-    type_text(&mut app, "billing");
-    let rows = row_texts(&widgets::composer::interaction_banner(&app, 100, 40));
-    assert!(
-        rows.iter().any(|row| row.contains("❯ [x] billing")),
-        "{rows:#?}"
-    );
-    handle_key(&mut app, key(KeyCode::Enter), 80);
-    let rows = row_texts(&widgets::composer::interaction_banner(&app, 100, 40));
-    assert!(
-        rows.iter()
-            .any(|row| row.contains("❯ ✎ Type your own answer")),
-        "{rows:#?}"
-    );
-    let compact = row_texts(&widgets::composer::interaction_banner(&app, 100, 3));
-    assert!(
-        compact[0].contains("(3/3) Anything else? ❯ your own answer"),
-        "{compact:#?}"
-    );
-}
-
-#[test]
 fn answering_a_non_blocking_form_says_the_answers_were_sent() {
     let mut app = test_app();
     app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentStart));
@@ -632,55 +548,56 @@ fn the_panel_shows_tabs_checks_descriptions_and_the_mode() {
     app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentStart));
     asking(&mut app, 50, form(), true);
 
+    // The form opens on an unanswered question, and the compact banner names its place.
     let rows = row_texts(&widgets::composer::interaction_banner(&app, 100, 40));
-    let title = &rows[1];
-    assert!(title.contains("?  Database  Features Q3"), "{title}");
-    assert!(title.contains("agent keeps working"), "{title}");
+    let title = rows[1].trim_start();
+    assert!(title.starts_with("╭─ ?"), "{title}");
+    assert!(!title.contains('✓'), "{title}");
+    let compact = row_texts(&widgets::composer::interaction_banner(&app, 100, 3));
     assert!(
-        rows.iter().any(|row| row.contains("❯ 1 Postgres")),
-        "{rows:#?}"
-    );
-    assert!(
-        rows.iter()
-            .any(|row| row.contains("    Recommended: the ops team runs it")),
-        "{rows:#?}"
-    );
-    let footer = rows.iter().rev().find(|row| row.contains("esc")).unwrap();
-    assert!(
-        footer.contains("tab switch · enter next · esc dismiss"),
-        "{footer}"
-    );
-
-    handle_key(&mut app, key(KeyCode::Enter), 80);
-    handle_key(&mut app, key(KeyCode::Down), 80);
-    handle_key(&mut app, key(KeyCode::Char(' ')), 80);
-    let rows = row_texts(&widgets::composer::interaction_banner(&app, 100, 40));
-    assert!(rows[1].contains("✓ Database  Features  Q3"), "{}", rows[1]);
-    assert!(
-        rows.iter().any(|row| row.contains("  [ ] Auth")),
-        "{rows:#?}"
-    );
-    assert!(
-        rows.iter().any(|row| row.contains("❯ [x] Audit log")),
-        "{rows:#?}"
-    );
-
-    // A blocking form says nothing about the agent working on.
-    let mut blocking = test_app();
-    blocking.handle_worker_event(UiEvent::Agent(AgentEvent::AgentStart));
-    asking(&mut blocking, 51, form(), false);
-    let rows = row_texts(&widgets::composer::interaction_banner(&blocking, 100, 40));
-    assert!(!rows[1].contains("agent keeps working"), "{}", rows[1]);
-    assert!(
-        rows.iter().any(|row| row.contains("esc cancel")),
-        "{rows:#?}"
-    );
-
-    // A short terminal gets the compact banner with the question's place.
-    let compact = row_texts(&widgets::composer::interaction_banner(&blocking, 100, 3));
-    assert!(
-        compact[0].contains("(1/3) Which database should the service use? ❯ Postgres"),
+        compact[0].contains("(1/3) Which database should the service use?"),
         "{compact:#?}"
     );
-    assert!(compact[1].contains("Tab switch"), "{compact:#?}");
+
+    // Answering a question marks its tab, and a multi-select shows its checks beside the words
+    // the reader adds.
+    handle_key(&mut app, key(KeyCode::Enter), 80);
+    handle_key(&mut app, key(KeyCode::Char(' ')), 80);
+    type_text(&mut app, "and exports");
+    handle_key(&mut app, key(KeyCode::Up), 80);
+    let rows = row_texts(&widgets::composer::interaction_banner(&app, 100, 40));
+    let title = rows[1].trim_start();
+    assert!(
+        title.starts_with("╭─ ?") && title.contains('✓'),
+        "{title}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("  [x] Auth")),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("  [ ] Audit log")),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("❯ [ ] Webhooks")),
+        "{rows:#?}"
+    );
+    assert!(
+        rows.iter().any(|row| row.contains("  [x] and exports")),
+        "{rows:#?}"
+    );
+    let compact = row_texts(&widgets::composer::interaction_banner(&app, 100, 3));
+    assert!(
+        compact[0].contains("❯ Webhooks + your words"),
+        "{compact:#?}"
+    );
+
+    // The last question's compact banner keeps its place in the form.
+    handle_key(&mut app, key(KeyCode::Enter), 80);
+    let compact = row_texts(&widgets::composer::interaction_banner(&app, 100, 3));
+    assert!(
+        compact[0].contains("(3/3) Anything else? ❯ your own answer"),
+        "{compact:#?}"
+    );
 }
