@@ -650,38 +650,8 @@ mod tests {
     }
 
     #[test]
-    fn a_guide_from_changed_package_bytes_is_never_read() {
-        let user = tempdir().unwrap();
-        let id = "changed-guide";
-        let root = write_guide_plugin(
-            user.path(),
-            id,
-            json!({ "telegram": "Original guide." }),
-            None,
-        );
-        lock_plugin(user.path(), id, &root, true);
-
-        fs::write(
-            root.join("plugin.json"),
-            json!({
-                "apiVersion": 2,
-                "id": id,
-                "version": "0.1.0",
-                "description": "guide fixture",
-                "resources": { "imSetupGuides": { "telegram": "Tampered guide." } },
-                "permissions": { "seams": ["im_channel"] },
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let error = read_installed_im_setup_guide(user.path(), id, "telegram").unwrap_err();
-        assert_eq!(error.code, PluginErrorCode::TrustRequired);
-    }
-
-    #[test]
-    fn unsafe_guide_text_is_rejected_as_a_whole() {
-        assert_eq!(sanitize_im_setup_guide("  one line  ").unwrap(), "one line");
-        for raw in [
+    fn a_manifest_with_unsafe_guide_text_fails_the_whole_guide() {
+        let invalid = [
             "",
             "   ",
             "two\nlines",
@@ -694,28 +664,51 @@ mod tests {
             "paragraph separator \u{2029}next",
             "trailing newline\n",
             "trailing tab\t",
-            &"a".repeat(MAX_IM_SETUP_GUIDE_BYTES + 1),
-        ] {
-            assert!(
-                sanitize_im_setup_guide(raw).is_err(),
-                "{raw:?} must be rejected"
-            );
+        ];
+        for (index, raw) in invalid.iter().enumerate() {
+            let user = tempdir().unwrap();
+            let id = format!("unsafe-guide-{index}");
+            let root = write_guide_plugin(user.path(), &id, json!({ "telegram": raw }), None);
+            lock_plugin(user.path(), &id, &root, true);
+            let error = read_installed_im_setup_guide(user.path(), &id, "telegram").unwrap_err();
+            assert_eq!(error.code, PluginErrorCode::InvalidManifest, "{raw:?}");
         }
-        assert!(sanitize_im_setup_guide(&"a".repeat(MAX_IM_SETUP_GUIDE_BYTES)).is_ok());
-    }
 
-    #[test]
-    fn a_manifest_with_unsafe_guide_text_fails_the_whole_guide() {
         let user = tempdir().unwrap();
-        let id = "unsafe-guide";
         let root = write_guide_plugin(
             user.path(),
-            id,
-            json!({ "telegram": "Create a bot.\nThen paste \u{1b}]52;c;YQ==\u{7}." }),
+            "oversized-guide",
+            json!({ "telegram": "a".repeat(MAX_IM_SETUP_GUIDE_BYTES + 1) }),
             None,
         );
-        lock_plugin(user.path(), id, &root, true);
-        let error = read_installed_im_setup_guide(user.path(), id, "telegram").unwrap_err();
+        lock_plugin(user.path(), "oversized-guide", &root, true);
+        let error =
+            read_installed_im_setup_guide(user.path(), "oversized-guide", "telegram").unwrap_err();
         assert_eq!(error.code, PluginErrorCode::InvalidManifest);
+
+        let user = tempdir().unwrap();
+        let root = write_guide_plugin(
+            user.path(),
+            "trimmed-guide",
+            json!({ "telegram": "  one line  " }),
+            None,
+        );
+        lock_plugin(user.path(), "trimmed-guide", &root, true);
+        assert_eq!(
+            read_installed_im_setup_guide(user.path(), "trimmed-guide", "telegram")
+                .unwrap()
+                .text,
+            "one line"
+        );
+
+        let user = tempdir().unwrap();
+        let root = write_guide_plugin(
+            user.path(),
+            "max-guide",
+            json!({ "telegram": "a".repeat(MAX_IM_SETUP_GUIDE_BYTES) }),
+            None,
+        );
+        lock_plugin(user.path(), "max-guide", &root, true);
+        assert!(read_installed_im_setup_guide(user.path(), "max-guide", "telegram").is_ok());
     }
 }

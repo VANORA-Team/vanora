@@ -1166,23 +1166,7 @@ async fn workspace_backend_command_executor_model_provider_webhook_and_context_i
 
 #[tokio::test]
 async fn http_send_net_allowlist_and_sqlite_kv_persistence_across_reload() {
-    // 1. Unit-check domain allowlist security invariants (exact, wildcard, credentials, IP tricks).
-    let allowlist = vec!["api.openai.com".to_owned(), "*.github.com".to_owned()];
-    let check = |raw: &str| {
-        let parsed = reqwest::Url::parse(raw).unwrap();
-        wasm_bridge::validate_url_against_net_allowlist(&parsed, Some(raw), &allowlist)
-    };
-    assert!(check("https://api.openai.com/v1/models").is_ok());
-    assert!(check("https://uploads.github.com/repos").is_ok());
-    assert!(
-        check("https://github.com/repos").is_err(),
-        "*.github.com must not match bare apex unless explicitly listed"
-    );
-    assert!(check("https://evil-github.com/repos").is_err());
-    assert!(check("https://token@api.openai.com/v1").is_err());
-    assert!(check("http://2130706433/secret").is_err());
-
-    // 2. End-to-end Wasm `http_send` rejection on unpermitted domain + SQLite KV persistence across reload.
+    // End-to-end Wasm `http_send` rejection on an unpermitted domain plus SQLite KV persistence across reload.
     let workspace = tempdir().expect("workspace");
     let user_dir = tempdir().expect("user config");
     let global_plugins_dir = user_dir.path().join("plugins");

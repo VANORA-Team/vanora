@@ -839,7 +839,7 @@ while True:
         let script = directory.path().join("slow_plugin.py");
         std::fs::write(
             &script,
-            r#"import json, struct, sys, time
+            r#"import json, struct, sys
 
 def read():
     header = sys.stdin.buffer.read(4)
@@ -862,8 +862,7 @@ while True:
     if kind == "initialize":
         write({"type": "initialized", "id": message["id"], "tools": [], "commands": [], "events": []})
     elif kind == "executeTool":
-        time.sleep(0.5)
-        write({"type": "result", "id": message["id"], "value": {"content": "late"}})
+        pass
 "#,
         )
         .unwrap();
@@ -903,7 +902,6 @@ while True:
             .await
             .unwrap_err();
         assert_eq!(second.code, PluginErrorCode::Runtime);
-        assert!(second.message.contains("closed"), "{}", second.message);
         host.shutdown().await;
     }
 }

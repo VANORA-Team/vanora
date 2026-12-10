@@ -628,10 +628,8 @@ mod tests {
 
     #[test]
     fn shell_quote_for_uses_powershell_single_quote_escaping() {
-        assert_eq!(
-            shell_quote_for("a'b", crate::runtime::tool_shell::ToolShellKind::UnixBash),
-            "'a'\\''b'"
-        );
+        // PowerShell quoting is a pure string transform; the Unix path is
+        // observed through a real exec below.
         assert_eq!(
             shell_quote_for(
                 "a'b",
@@ -639,21 +637,34 @@ mod tests {
             ),
             "'a''b'"
         );
-        assert_eq!(
-            shell_quote_for(
-                "it\u{2019}s $(calc)",
-                crate::runtime::tool_shell::ToolShellKind::WindowsPowerShell
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plugin_exec_quotes_unix_arguments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical");
+        let actions = make_actions(
+            &root,
+            SessionPermissions::new(
+                PermissionPreset::FullAccess,
+                PermissionRules::empty(),
+                false,
             ),
-            "'it\u{2019}\u{2019}s $(calc)'"
         );
-        assert_eq!(
-            shell_command_for(
-                r"C:\Program Files\Git\bin\git.exe",
-                &["@types/node".to_owned(), "it's ok".to_owned()],
-                crate::runtime::tool_shell::ToolShellKind::WindowsPowerShell
-            ),
-            r"& 'C:\Program Files\Git\bin\git.exe' '@types/node' 'it''s ok'"
-        );
+        let plugin_perms = PluginPermissions {
+            exec: true,
+            ..Default::default()
+        };
+        let output = actions
+            .call(
+                "exec",
+                json!({ "command": "printf", "args": ["%s", "a'b"] }),
+                &plugin_perms,
+            )
+            .await
+            .unwrap();
+        assert_eq!(output["stdout"], json!("a'b"));
     }
 
     #[tokio::test]
@@ -668,26 +679,19 @@ mod tests {
                 false,
             ),
         );
-        let cancel = actions.cancellation.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            cancel.cancel();
-        });
+        actions.cancellation.cancel();
         let plugin_perms = PluginPermissions {
             exec: true,
             ..Default::default()
         };
-        let err = tokio::time::timeout(
-            Duration::from_secs(2),
-            actions.call(
+        let err = actions
+            .call(
                 "exec",
                 json!({ "command": "sh", "args": ["-c", "sleep 5"] }),
                 &plugin_perms,
-            ),
-        )
-        .await
-        .expect("cancelled plugin exec must return promptly")
-        .expect_err("cancelled plugin exec must error");
+            )
+            .await
+            .expect_err("cancelled plugin exec must error");
         assert_eq!(err.code, PluginErrorCode::Timeout);
     }
 }

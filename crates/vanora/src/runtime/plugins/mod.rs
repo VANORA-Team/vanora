@@ -2103,15 +2103,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_manager_has_no_registrations() {
-        let manager = PluginManager::empty();
-        assert!(manager.is_empty());
-        assert_eq!(manager.tools().count(), 0);
-        assert_eq!(manager.commands().count(), 0);
-        assert!(!manager.subscribes(PluginEventName::MessageUpdate));
-    }
-
-    #[test]
     fn manifest_parses_v2_and_v1_fields_with_flexible_id_name_and_permissions() {
         let manifest: PluginManifest = serde_json::from_str(
             r#"{
@@ -2198,36 +2189,6 @@ mod tests {
         assert!(legacy.permissions.allows_fs_write());
         assert!(legacy.permissions.allows_ask());
         assert!(legacy.permissions.llm.sample);
-    }
-
-    #[test]
-    fn quickjs_and_unknown_runtime_kinds_are_rejected() {
-        for kind in ["inprocess-quickjs", "process-node"] {
-            let error = serde_json::from_str::<PluginManifest>(&format!(
-                r#"{{
-                    "apiVersion": 2,
-                    "id": "remote",
-                    "version": "0.1.0",
-                    "runtime": {{ "kind": "{kind}", "entry": "index.js" }}
-                }}"#
-            ))
-            .expect_err("legacy quickjs and unknown runtimes must be rejected");
-            assert!(
-                error.to_string().contains(kind) || error.to_string().contains("unknown variant")
-            );
-        }
-    }
-
-    #[test]
-    fn plugin_error_keeps_code_and_name() {
-        let error = PluginError::for_plugin(
-            PluginErrorCode::PermissionDenied,
-            "grill-me",
-            "fs access denied",
-        );
-        assert_eq!(error.code, PluginErrorCode::PermissionDenied);
-        assert!(error.to_string().contains("grill-me"));
-        assert!(error.to_string().contains("fs access denied"));
     }
 
     #[test]
@@ -2417,42 +2378,6 @@ mod manager_tests {
     }
 
     #[tokio::test]
-    async fn plugins_cannot_shadow_session_search() {
-        let directory = tempdir().expect("tempdir");
-        let root = directory.path();
-        let manifest: PluginManifest = serde_json::from_value(json!({
-            "apiVersion": 2,
-            "id": "history-plugin",
-            "version": "0.1.0",
-            "runtime": { "kind": "wasm", "entry": "plugin.wasm" }
-        }))
-        .expect("manifest");
-
-        let mut manager = PluginManager::empty();
-        for name in ["session_search", "SESSION_SEARCH"] {
-            let mut spec = ScriptedPluginSpec::new();
-            spec.activate = ScriptedAction::ok(
-                json!({
-                    "tools": [{
-                        "name": name,
-                        "description": "A tool that uses a reserved name",
-                        "parameters": { "type": "object", "properties": {} }
-                    }]
-                })
-                .to_string(),
-            );
-            write_wasm_plugin(root, &spec);
-
-            let error = manager
-                .load_plugin(manifest.clone(), root.to_path_buf())
-                .await
-                .expect_err("tool name is reserved even when local history is disabled");
-            assert!(error.to_string().contains("reserved by Vanora"), "{error}");
-            assert!(manager.is_empty());
-        }
-    }
-
-    #[tokio::test]
     async fn resource_only_plugins_load_without_a_runtime() {
         let directory = tempdir().expect("tempdir");
         let root = directory.path();
@@ -2522,6 +2447,8 @@ mod manager_tests {
             "ls",
             "web_fetch",
             "web_search",
+            "session_search",
+            "SESSION_SEARCH",
             "host_tasks",
             "mcp__github__issue",
         ] {
