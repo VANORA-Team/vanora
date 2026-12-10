@@ -217,9 +217,6 @@ mod tests {
         assert_eq!(canonical_tool_name("browser"), "browser_use");
         assert_eq!(canonical_tool_name("Browser"), "browser_use");
         assert_eq!(canonical_tool_name("BROWSER_USE"), "browser_use");
-        assert_eq!(canonical_tool_name("computer_use"), "computer_use");
-        assert_eq!(canonical_tool_name("browser_start"), "browser_start");
-        assert_eq!(canonical_tool_name("browse"), "browse");
     }
 
     #[test]

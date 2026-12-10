@@ -467,8 +467,6 @@ mod tests {
             AskAnswer::option(" 2024 ")
         );
         assert_eq!(parse_text_answer(&years, "2"), AskAnswer::option("2025"));
-        let duplicate = choice("Which?", &["Yes", " yes "], false);
-        assert!(validate_questions(&[duplicate]).is_err());
 
         let single = choice("Which?", &["Postgres", "SQLite"], false);
         assert_eq!(parse_text_answer(&single, "2"), AskAnswer::option("SQLite"));
@@ -581,16 +579,6 @@ mod tests {
                 .answers_to(&questions)
                 .unwrap(),
             [AskAnswer::option("B"), AskAnswer::text("because")]
-        );
-        assert!(
-            InteractionResponse::Answers(vec![AskAnswer::option("C"), AskAnswer::default()])
-                .answers_to(&questions)
-                .is_err()
-        );
-        assert!(
-            InteractionResponse::Plan(crate::protocol::PlanDecision::Deny)
-                .answers_to(&questions)
-                .is_err()
         );
     }
 

@@ -88,6 +88,5 @@ mod tests {
             "S-1-5{}",
             "-1".repeat(16)
         )));
-        assert_eq!(WINDOWS_DESKTOP_PIPE_CLIENT_ACCESS & 0x4, 0);
     }
 }

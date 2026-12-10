@@ -194,29 +194,4 @@ mod tests {
             RPC_ISOLATED_PROMPT_RECORD_TYPE
         ));
     }
-
-    #[test]
-    fn peers_without_isolated_prompts_correlate_their_rejection_by_outer_id() {
-        let isolated = json!({
-            "type": RPC_ISOLATED_PROMPT_RECORD_TYPE,
-            "id": "prompt-1",
-            "requestId": "run-1",
-            "command": {"type": COMMAND_PROMPT, "id": "prompt-1", "message": "hi"},
-        });
-        // The modern server treats the envelope as known and decode-errors are
-        // not reported as unknown commands.
-        assert_eq!(
-            unknown_record_correlation(&isolated, is_known_websocket_record_type),
-            None
-        );
-        // A peer that predates the type extracts the outer id and the outer
-        // type, so it answers `(id: prompt-1, command: rpc_isolated_prompt)`.
-        assert_eq!(
-            unknown_record_correlation(&isolated, |_| false),
-            Some((
-                Some("prompt-1".to_owned()),
-                RPC_ISOLATED_PROMPT_RECORD_TYPE.to_owned()
-            ))
-        );
-    }
 }

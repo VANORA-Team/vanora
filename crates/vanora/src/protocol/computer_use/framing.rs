@@ -265,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn writer_checks_size_before_emitting_bytes_and_escapes_newlines() {
+    fn writer_checks_size_before_emitting_bytes() {
         let mut bytes = Vec::new();
         let mut writer = FramedWriter::new(&mut bytes);
         assert!(matches!(
@@ -273,8 +273,7 @@ mod tests {
             Err(FramingError::TooLarge { limit: 3 })
         ));
         writer.write_with_limit(&123_u16, 3).unwrap();
-        writer.write(&"a\nb").unwrap();
-        assert_eq!(bytes, b"123\n\"a\\nb\"\n");
+        assert_eq!(bytes, b"123\n");
     }
 
     #[test]

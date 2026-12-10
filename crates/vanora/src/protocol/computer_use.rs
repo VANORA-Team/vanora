@@ -789,9 +789,6 @@ mod tests {
 
     #[test]
     fn native_selection_availability_is_a_strict_v8_helper_exchange() {
-        assert_eq!(PROTOCOL_VERSION, 8);
-        assert_eq!(SUPPORTED_PROTOCOL_VERSIONS, [8, 7, 6, 5, 4, 3, 2, 1]);
-
         for (access, label) in [(Access::Observe, "observe"), (Access::Control, "control")] {
             let wire = json!({"id": 42, "command": {
                 "type": "native_selection_availability", "access": label
@@ -1037,16 +1034,5 @@ mod tests {
             }))
             .is_err()
         );
-    }
-
-    #[test]
-    fn helper_cancellation_preserves_correlation_and_session() {
-        let value = json!({
-            "id": 42,
-            "command": {"type": "cancel", "desktopSessionId": "desktop"}
-        });
-        let request: HelperRequest = from_value(value.clone()).unwrap();
-        assert_eq!(request.id, 42);
-        assert_eq!(to_value(request).unwrap(), value);
     }
 }

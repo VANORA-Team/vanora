@@ -2560,10 +2560,7 @@ mod tests {
             serde_json::from_value::<RpcSessionState>(wire).unwrap(),
             state
         );
-    }
 
-    #[test]
-    fn session_state_omits_and_accepts_missing_pending_message_texts() {
         let wire = serde_json::to_value(RpcSessionState::default()).unwrap();
         assert!(wire.get("pendingSteering").is_none());
         assert!(wire.get("pendingFollowUp").is_none());
