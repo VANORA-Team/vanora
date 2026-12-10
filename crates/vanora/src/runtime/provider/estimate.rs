@@ -290,6 +290,21 @@ const MIN_OUTPUT_WITH_RATIO_MARGIN: u64 = 32_768;
 /// Pi's `MIN_MAX_TOKENS`.
 const MIN_MAX_TOKENS: u64 = 1;
 
+/// The room kept free below the context window for an input the provider counts
+/// higher than estimated: Pi's fixed `CONTEXT_SAFETY_TOKENS` or
+/// `CONTEXT_SAFETY_RATIO` of the estimated input, whichever is larger.
+///
+/// Automatic compaction uses the same margin so it stops a request before the
+/// provider has to reject it for not fitting even with a minimal output.
+pub(crate) fn context_safety_margin(context_tokens: u64) -> u64 {
+    // Pi clamps the ratio margin with Math.ceil(input * 0.15).
+    let ratio_margin = context_tokens
+        .saturating_mul(CONTEXT_SAFETY_RATIO_PERCENT)
+        .saturating_add(99)
+        / 100;
+    CONTEXT_SAFETY_TOKENS.max(ratio_margin)
+}
+
 /// Pi `clampMaxTokensToContext`: fit `max_tokens` into the context window while
 /// leaving margin for an input the provider counts higher than estimated.
 pub(crate) fn clamp_max_tokens_to_context(
@@ -301,12 +316,7 @@ pub(crate) fn clamp_max_tokens_to_context(
         return max_tokens.max(MIN_MAX_TOKENS);
     }
 
-    // Pi clamps the ratio margin with Math.ceil(input * 0.15).
-    let ratio_margin = context_tokens
-        .saturating_mul(CONTEXT_SAFETY_RATIO_PERCENT)
-        .saturating_add(99)
-        / 100;
-    let margin = CONTEXT_SAFETY_TOKENS.max(ratio_margin);
+    let margin = context_safety_margin(context_tokens);
     let mut room = context_window
         .saturating_sub(context_tokens)
         .saturating_sub(margin);
@@ -342,4 +352,39 @@ pub(crate) fn resolve_base_max_tokens(
         context_tokens,
         max_tokens,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn context_safety_margin_uses_the_larger_of_the_fixed_floor_and_fifteen_percent() {
+        assert_eq!(context_safety_margin(0), CONTEXT_SAFETY_TOKENS);
+        // 15% of 27,306 is 4,095.9, ceiled to the fixed floor of 4,096.
+        assert_eq!(context_safety_margin(27_306), CONTEXT_SAFETY_TOKENS);
+        // Anything above the crossover keeps 15% of the input instead.
+        assert_eq!(context_safety_margin(27_307), 4_097);
+        assert_eq!(context_safety_margin(150_000), 22_500);
+        assert_eq!(context_safety_margin(180_000), 27_000);
+        assert_eq!(context_safety_margin(200_000), 30_000);
+    }
+
+    #[test]
+    fn clamp_max_tokens_reserves_the_context_safety_margin() {
+        const WINDOW: u64 = 200_000;
+        const MAX_OUTPUT: u64 = 32_000;
+
+        // Below the margin crossover the clamp leaves the full requested output.
+        assert_eq!(
+            clamp_max_tokens_to_context(WINDOW, 150_000, MAX_OUTPUT),
+            MAX_OUTPUT
+        );
+        assert!(150_000 + context_safety_margin(150_000) <= WINDOW);
+
+        // At 180,000 tokens the 27,000-token margin no longer fits, so the
+        // clamp can only shrink the output instead of preserving it.
+        assert!(180_000 + context_safety_margin(180_000) > WINDOW);
+        assert!(clamp_max_tokens_to_context(WINDOW, 180_000, MAX_OUTPUT) < MAX_OUTPUT);
+    }
 }

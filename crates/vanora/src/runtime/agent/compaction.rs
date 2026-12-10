@@ -18,7 +18,7 @@ use crate::runtime::{
         server_compaction_checkpoint_message,
     },
     plugins::{PluginActions, PluginEventName, PluginManager},
-    provider::ProviderClient,
+    provider::{ProviderClient, estimate::context_safety_margin},
 };
 use serde::{Deserialize, Serialize};
 
@@ -264,13 +264,20 @@ where
 
 /// The largest token count below the trigger. A percentage triggers as soon
 /// as the model reaches it, while the reserve rule uses Pi's strict comparison.
+///
+/// The default threshold leaves the same safety margin below the context
+/// window that the provider clamp reserves (see
+/// [`crate::runtime::provider::estimate::context_safety_margin`]), so a prompt
+/// below it keeps room for an input the provider counts higher than estimated.
+/// Without that margin a prompt could pass the threshold and still be rejected.
 fn compaction_threshold(
     context_window: u64,
     settings: super::CompactionSettings,
     trigger_percent: Option<u8>,
 ) -> u64 {
     let Some(percent @ 1..=100) = trigger_percent else {
-        return context_window.saturating_sub(settings.reserve_tokens);
+        let safety_margin = context_safety_margin(context_window);
+        return context_window.saturating_sub(settings.reserve_tokens.max(safety_margin));
     };
     (u128::from(context_window) * u128::from(percent))
         .div_ceil(100)
@@ -1979,3 +1986,65 @@ pub(super) async fn generate_summary_with_system(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod safety_margin_tests {
+    use super::*;
+    use crate::runtime::{
+        agent::CompactionSettings,
+        provider::estimate::{clamp_max_tokens_to_context, context_safety_margin},
+    };
+
+    const SETTINGS: CompactionSettings = CompactionSettings {
+        reserve_tokens: 16_384,
+        keep_recent_tokens: 20_000,
+    };
+    const WINDOW: u64 = 200_000;
+
+    #[test]
+    fn default_compaction_threshold_compacts_before_the_safety_margin_is_exceeded() {
+        let threshold = compaction_threshold(WINDOW, SETTINGS, None);
+
+        assert_eq!(threshold, WINDOW - context_safety_margin(WINDOW));
+        // 180k + 27k of safety margin exceeds a 200k window, so it must compact.
+        assert!(180_000 > threshold);
+        // 150k + 22.5k still fits, so it must be sent without compacting.
+        assert!(150_000 <= threshold);
+    }
+
+    #[test]
+    fn compaction_threshold_and_clamp_agree_on_the_context_safety_margin() {
+        let threshold = compaction_threshold(WINDOW, SETTINGS, None);
+        let requested_output = 32_000;
+
+        // The compaction threshold keeps exactly the margin the clamp reserves
+        // for a provider that counts the input higher than estimated.
+        assert_eq!(
+            WINDOW - threshold,
+            SETTINGS.reserve_tokens.max(context_safety_margin(WINDOW))
+        );
+        assert_eq!(
+            clamp_max_tokens_to_context(WINDOW, 150_000, requested_output),
+            requested_output
+        );
+        assert!(150_000 + context_safety_margin(150_000) <= WINDOW);
+
+        // Above the threshold, compaction is the only way to restore the
+        // margin: the clamp can only shrink output.
+        assert!(180_000 + context_safety_margin(180_000) > WINDOW);
+        assert!(clamp_max_tokens_to_context(WINDOW, 180_000, requested_output) < requested_output);
+    }
+
+    #[test]
+    fn configured_reserve_larger_than_the_safety_margin_still_wins() {
+        let settings = CompactionSettings {
+            reserve_tokens: 40_000,
+            keep_recent_tokens: 20_000,
+        };
+
+        assert_eq!(
+            compaction_threshold(WINDOW, settings, None),
+            WINDOW - settings.reserve_tokens
+        );
+    }
+}
