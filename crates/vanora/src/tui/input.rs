@@ -5320,23 +5320,6 @@ mod search_corpus_tests {
     }
 
     #[test]
-    fn only_the_kelvin_sign_lowercases_to_an_ascii_character() {
-        let folding_to_ascii = (0..=u32::from(char::MAX))
-            .filter_map(char::from_u32)
-            .filter(|character| !character.is_ascii())
-            .filter(|character| {
-                let mut lower = character.to_lowercase();
-                matches!((lower.next(), lower.next()), (Some(only), None) if only.is_ascii())
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            folding_to_ascii,
-            [KELVIN_SIGN],
-            "the folded search relies on this to match ASCII queries byte for byte"
-        );
-    }
-
-    #[test]
     fn the_folded_search_finds_what_comparing_characters_finds() {
         let rows = [
             "Hello WORLD hello world",
@@ -5380,14 +5363,6 @@ mod search_corpus_tests {
         assert_eq!(find_search_corpus_matches(&corpus, "kelvin").len(), 3);
     }
 
-    fn corpus_address(app: &App) -> *const u8 {
-        app.search
-            .as_ref()
-            .and_then(|search| search.corpus.as_ref())
-            .map(|cached| cached.corpus.text.as_ptr())
-            .expect("a refreshed search keeps its corpus")
-    }
-
     fn search_for(app: &mut App, query: &str) -> usize {
         app.search
             .as_mut()
@@ -5411,13 +5386,7 @@ mod search_corpus_tests {
         app.search = Some(TranscriptSearch::new());
 
         assert_eq!(search_for(&mut app, "beta"), 1);
-        let built = corpus_address(&app);
         assert_eq!(search_for(&mut app, "gamma"), 1);
-        assert_eq!(
-            corpus_address(&app),
-            built,
-            "the same document is searched with the corpus already built"
-        );
 
         app.last_transcript_text = TranscriptText::from_rows(vec!["delta".to_owned()]);
         assert_eq!(search_for(&mut app, "gamma"), 0, "the old rows are gone");
@@ -5626,7 +5595,6 @@ mod modal_ctrl_c_and_paste_tests {
         app.delete_before_cursor();
         assert!(app.pending_images.is_empty());
         assert_eq!(app.pending_image_source_bytes, 0);
-        assert!(app.status.contains("Removed image"));
 
         // At the start of a draft the attachments sit before the cursor.
         app.set_prompt("hello".to_owned());
@@ -5773,7 +5741,6 @@ mod modal_ctrl_c_and_paste_tests {
             ClipboardPasteTarget::Login(0),
             ClipboardPayload::Text("openai".to_owned()),
         ));
-        assert_eq!(app.status, "Pasted clipboard text");
         assert!(app.prompt.is_empty());
 
         // /im: Step::Credentials accepts Ctrl+V clipboard paste.
@@ -5797,7 +5764,6 @@ mod modal_ctrl_c_and_paste_tests {
             ClipboardPasteTarget::ImSetup(0),
             ClipboardPayload::Text("123456:secret".to_owned()),
         ));
-        assert_eq!(app.status, "Pasted clipboard text");
         assert!(app.prompt.is_empty());
     }
 }

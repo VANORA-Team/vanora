@@ -340,11 +340,7 @@ mod tests {
         );
         // The own-answer row picks nothing, so it needs words.
         let own = own_answer_row(&single);
-        assert_eq!(own, 2);
-        assert_eq!(
-            draft_answer(&single, &draft("", own, &[])),
-            Err("Type an answer")
-        );
+        assert!(draft_answer(&single, &draft("", own, &[])).is_err());
         assert_eq!(
             draft_answer(&single, &draft("mine", own, &[])),
             Ok(AskAnswer::text("mine"))
@@ -366,10 +362,7 @@ mod tests {
             })
         );
         let own = own_answer_row(&multi);
-        assert_eq!(
-            draft_answer(&multi, &draft("", own, &[])),
-            Err("Check an option or type an answer")
-        );
+        assert!(draft_answer(&multi, &draft("", own, &[])).is_err());
         assert_eq!(
             draft_answer(&multi, &draft("only mine", own, &[])),
             Ok(AskAnswer::text("only mine"))

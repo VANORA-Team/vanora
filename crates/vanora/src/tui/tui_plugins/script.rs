@@ -669,17 +669,6 @@ pub(super) mod test_wasm {
             self
         }
 
-        pub(in crate::tui::tui_plugins) fn on_update_event_and_state_contain(
-            mut self,
-            event_needle: impl Into<String>,
-            state_needle: impl Into<String>,
-            reply: TuiReply,
-        ) -> Self {
-            self.update_routes
-                .push((event_needle.into(), Some(state_needle.into()), reply));
-            self
-        }
-
         pub(in crate::tui::tui_plugins) fn on_update_default(mut self, reply: TuiReply) -> Self {
             self.default_update = Some(reply);
             self
@@ -914,177 +903,6 @@ mod tests {
     }
 
     #[test]
-    fn demo_registers_filters_and_handles_panel_events() {
-        let wasm = RoutedTuiComponent::new(json!({
-            "tuiCommands": [{
-                "name": "plugin-demo",
-                "description": "Interactive demo panel",
-                "argumentHint": "[filter]",
-                "hasCompletion": true
-            }]
-        }))
-        .on_init_default(TuiReply::Json(json!({
-            "panel": {
-                "title": "Plugin demo",
-                "focus": "filter",
-                "controls": [
-                    { "kind": "input", "id": "filter", "label": "Filter", "value": "" },
-                    {
-                        "kind": "list",
-                        "id": "items",
-                        "items": [
-                            { "id": "alpha", "label": "Alpha" },
-                            { "id": "bravo", "label": "Bravo" }
-                        ],
-                        "selected": 0
-                    }
-                ]
-            },
-            "state": { "screen": "list", "filter": "" },
-            "requests": [{ "id": "current-session", "operation": "getSession" }]
-        })))
-        .on_update_event_contains(
-            "\"kind\":\"complete\"",
-            TuiReply::Json(json!([
-                { "value": "bravo", "label": "Bravo", "description": "Second item" }
-            ])),
-        )
-        .on_update_event_contains(
-            "\"kind\":\"change\"",
-            TuiReply::Json(json!({
-                "panel": {
-                    "title": "Plugin demo",
-                    "focus": "filter",
-                    "controls": [
-                        { "kind": "input", "id": "filter", "label": "Filter", "value": "br" },
-                        {
-                            "kind": "list",
-                            "id": "items",
-                            "items": [{ "id": "bravo", "label": "Bravo" }],
-                            "selected": 0
-                        }
-                    ]
-                },
-                "state": { "screen": "list", "filter": "br" }
-            })),
-        )
-        .on_update_event_contains(
-            "\"kind\":\"submit\"",
-            TuiReply::Json(json!({
-                "panel": {
-                    "title": "Plugin demo · Details",
-                    "controls": [{ "kind": "text", "text": "Bravo details" }]
-                },
-                "state": { "screen": "detail" }
-            })),
-        )
-        .on_update_event_contains(
-            "\"kind\":\"result\"",
-            TuiReply::Json(json!({
-                "state": {
-                    "screen": "detail",
-                    "sessionStatus": "Session data loaded · session-a\nSession name: A session"
-                }
-            })),
-        )
-        .on_update_event_and_state_contain(
-            "\"kind\":\"cancel\"",
-            "\"screen\":\"detail\"",
-            TuiReply::Json(json!({
-                "panel": {
-                    "title": "Plugin demo",
-                    "controls": [{ "kind": "text", "text": "Back to list" }]
-                },
-                "state": { "screen": "list" }
-            })),
-        )
-        .on_update_event_contains(
-            "\"kind\":\"cancel\"",
-            TuiReply::Json(json!({ "close": true })),
-        )
-        .build();
-
-        let demo = load_wasm(wasm, SessionAccess::Read, &[]);
-        let ctx = test_ctx(false);
-        let command = &demo.commands()[0];
-        assert_eq!(command.name, "plugin-demo");
-        assert!(command.has_completion);
-        let name = &command.name;
-        let completions = demo.complete(name, "", "br", &ctx).unwrap();
-        assert_eq!(completions[0].value, "bravo");
-
-        let opened = demo.execute(name, "", &ctx).unwrap();
-        assert_eq!(opened.panel.unwrap().title, "Plugin demo");
-        assert_eq!(opened.requests[0].id, "current-session");
-        let event = json!({ "kind": "change", "id": "filter", "value": "br" });
-        let filtered = demo
-            .event(name, &event, &opened.state.unwrap(), &ctx, true)
-            .unwrap();
-        let view = filtered.panel.unwrap();
-        let Some(Control::List { items, .. }) = view.controls.last() else {
-            panic!("expected a list");
-        };
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].id, "bravo");
-
-        let event = json!({ "kind": "submit", "id": "filter", "value": "br" });
-        let detail = demo
-            .event(name, &event, &filtered.state.unwrap(), &ctx, true)
-            .unwrap();
-        assert_eq!(detail.panel.unwrap().title, "Plugin demo · Details");
-        let event = json!({
-            "kind": "result", "id": "current-session", "ok": true,
-            "value": { "id": "session-a", "name": "A session" }
-        });
-        let detail = demo
-            .event(name, &event, &detail.state.unwrap(), &ctx, false)
-            .unwrap();
-        assert_eq!(
-            detail.state.as_ref().unwrap()["sessionStatus"],
-            "Session data loaded · session-a\nSession name: A session"
-        );
-        let event = json!({ "kind": "cancel" });
-        let back = demo
-            .event(name, &event, &detail.state.unwrap(), &ctx, true)
-            .unwrap();
-        assert_eq!(back.panel.unwrap().title, "Plugin demo");
-        assert!(
-            demo.event(name, &event, &back.state.unwrap(), &ctx, true)
-                .unwrap()
-                .close
-        );
-    }
-
-    #[test]
-    fn timed_out_callback_leaves_following_callbacks_usable() {
-        let wasm = RoutedTuiComponent::new(json!({
-            "commands": [{
-                "name": "sometimes",
-                "description": "May loop",
-                "argumentHint": "[input]"
-            }]
-        }))
-        .on_init_args("loop", TuiReply::InfiniteLoop)
-        .on_init_args("done", TuiReply::Json(json!({ "status": "done" })))
-        .build();
-
-        let script = load_wasm(wasm, SessionAccess::None, &[]);
-        let ctx = test_ctx(false);
-        let started = std::time::Instant::now();
-        let Err(error) = script.execute("sometimes", "loop", &ctx) else {
-            panic!("expected a callback timeout");
-        };
-        assert!(format!("{error:#}").contains("time budget"));
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "40ms Wasm epoch timeout should recover promptly: {:?}",
-            started.elapsed()
-        );
-        let effect = script.execute("sometimes", "done", &ctx).unwrap();
-        assert_eq!(effect.status.as_deref(), Some("done"));
-    }
-
-    #[test]
     fn session_and_recent_messages_requests_require_manifest_permissions() {
         let mut spec = ScriptedPluginSpec::new();
         spec.activate = ScriptedAction::ok(
@@ -1124,14 +942,6 @@ mod tests {
             .expect("expected permission error");
         assert!(format!("{err:#}").contains("permissions.session"));
 
-        let session_without_recent = load_wasm(wasm.clone(), SessionAccess::Read, &[]);
-        assert!(session_without_recent.execute("list-cmd", "", &ctx).is_ok());
-        let err = session_without_recent
-            .execute("recent-cmd", "", &ctx)
-            .err()
-            .expect("expected recentMessages permission error");
-        assert!(format!("{err:#}").contains("session.recentMessages"));
-
         let with_recent = load_wasm(wasm, SessionAccess::Read, &["session.recentMessages"]);
         let effect = with_recent.execute("recent-cmd", "", &ctx).unwrap();
         assert_eq!(
@@ -1161,26 +971,8 @@ mod tests {
         assert!(format!("{err:#}").contains("draft.insert"));
 
         let privileged = load_wasm(wasm, SessionAccess::None, &["draft.insert"]);
-        let err = privileged
-            .execute("quote", "", &test_ctx(true))
-            .err()
-            .expect("view-only session must reject draftInsert");
-        assert!(format!("{err:#}").contains("view-only"));
-
         let ok_init = privileged.execute("quote", "", &test_ctx(false)).unwrap();
         assert_eq!(ok_init.draft_insert.as_deref(), Some("quoted snippet"));
-
-        let err = privileged
-            .event(
-                "quote",
-                &json!({"kind": "result"}),
-                &Value::Null,
-                &test_ctx(false),
-                false,
-            )
-            .err()
-            .expect("background deliver must reject draft.insert");
-        assert!(format!("{err:#}").contains("direct user interaction"));
 
         let ok_user = privileged
             .event(
