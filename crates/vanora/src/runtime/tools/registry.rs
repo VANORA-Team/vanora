@@ -404,14 +404,14 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "task_get".to_owned(),
-            description: "Read a subagent by taskId, including its progress and available results. An optional timeoutMs waits briefly for the result without cancelling the task.".to_owned(),
+            description: "Read a subagent or a batch by reference in taskId, including progress, results and errors. The batch lists each subagent's reference. Optional timeoutMs waits briefly for the requested result.".to_owned(),
             input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1},"timeoutMs":{"type":"integer","minimum":0,"maximum":30000}},"required":["taskId"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
         },
         ToolSpec {
             name: "task_stop".to_owned(),
-            description: "Request cancellation of a running subagent task.".to_owned(),
+            description: "Stop the selected subagent or batch by reference in taskId.".to_owned(),
             input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1}},"required":["taskId"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),

@@ -172,7 +172,10 @@ rejected on finished/cancelled/restored tasks):
   turn.
 
 Parallel runs share one inbox; whichever child reaches a boundary first
-consumes the message.
+consumes a message addressed to the batch. `task_get` also lists references
+for its children. Use a child's reference in `task_get`, `send_message`, or
+`task_stop` to read its result, direct input to its own inbox, or stop just
+that child. A child can report its result while siblings are still running.
 
 Each task in `tasks` or `chain` requires `agent` and `task`. Build new task
 objects when delegating from a checklist. A batch with unknown fields is

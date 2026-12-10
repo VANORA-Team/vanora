@@ -108,7 +108,7 @@ pub(crate) struct PromptResources {
 /// Cloneable controls for steering a session while its owner is running a
 /// prompt. The conversation itself remains owned by `AgentSession`.
 #[derive(Clone)]
-pub struct AgentQueueHandle(Arc<QueueController>);
+pub struct AgentQueueHandle(Arc<QueueController>, Option<Arc<QueueController>>);
 
 /// Input that can arrive while a conversation is idle or streaming.
 #[derive(Debug, PartialEq, Eq)]
@@ -411,6 +411,12 @@ impl AgentQueueHandle {
         Self::new(SessionDefaults::default())
     }
 
+    /// Prefer this subagent's input and let it consume unaddressed input from
+    /// its dispatch when its own inbox is empty.
+    pub(crate) fn with_dispatch_inbox(&self, dispatch: &Self) -> Self {
+        Self(self.0.clone(), Some(dispatch.0.clone()))
+    }
+
     pub(crate) fn new(defaults: SessionDefaults) -> Self {
         let state = PendingQueue {
             steering_mode: defaults.steering_mode,
@@ -418,15 +424,18 @@ impl AgentQueueHandle {
             ..PendingQueue::default()
         };
         let (updates, _) = watch::channel(queue_snapshot(&state));
-        Self(Arc::new(QueueController {
-            state: Mutex::new(state),
-            updates,
-            background_ready: Notify::new(),
-            background_runtime: OnceLock::new(),
-            prompt_resources: Mutex::default(),
-            plugins: Mutex::default(),
-            plugin_context: Mutex::default(),
-        }))
+        Self(
+            Arc::new(QueueController {
+                state: Mutex::new(state),
+                updates,
+                background_ready: Notify::new(),
+                background_runtime: OnceLock::new(),
+                prompt_resources: Mutex::default(),
+                plugins: Mutex::default(),
+                plugin_context: Mutex::default(),
+            }),
+            None,
+        )
     }
 
     /// Enable delivery of asynchronous answers and process completions.
@@ -1006,6 +1015,39 @@ impl AgentQueueHandle {
     }
 
     pub(crate) async fn take_inputs_for_turn(
+        &self,
+        allow_follow_up: bool,
+        image_resize: Option<&ModelImageResizeOptions>,
+        cancellation: &CancellationToken,
+        redactor: Option<&crate::runtime::privacy::SecretRedactor>,
+        mut collect_workflow: impl FnMut(&str) -> Option<String>,
+    ) -> Result<Vec<model::UserInput>> {
+        let inputs = self
+            .take_own_inputs(
+                allow_follow_up,
+                image_resize,
+                cancellation,
+                redactor,
+                &mut collect_workflow,
+            )
+            .await?;
+        if inputs.is_empty()
+            && let Some(dispatch) = &self.1
+        {
+            return Self(dispatch.clone(), None)
+                .take_own_inputs(
+                    allow_follow_up,
+                    image_resize,
+                    cancellation,
+                    redactor,
+                    collect_workflow,
+                )
+                .await;
+        }
+        Ok(inputs)
+    }
+
+    async fn take_own_inputs(
         &self,
         allow_follow_up: bool,
         image_resize: Option<&ModelImageResizeOptions>,

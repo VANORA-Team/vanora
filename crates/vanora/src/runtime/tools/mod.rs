@@ -55,9 +55,10 @@ use crate::runtime::{
     provider::ThinkingLevel,
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
     subagent_runtime::{
-        BackgroundSubagentManager, BackgroundSubagentMessageOutcome, BackgroundSubagentResult,
-        BackgroundSubagentSnapshot, BackgroundSubagentStart, BackgroundSubagentStatus,
-        MISSING_SUBAGENT_RESULT, RunHandle, StepProgress, execute_indexed_subagent_invocation,
+        BackgroundSubagentKind, BackgroundSubagentManager, BackgroundSubagentMessageOutcome,
+        BackgroundSubagentResult, BackgroundSubagentSnapshot, BackgroundSubagentStart,
+        BackgroundSubagentStatus, MISSING_SUBAGENT_RESULT, RunHandle, StepProgress,
+        execute_indexed_subagent_invocation,
     },
     subagent_workspace::IsolatedSubagentWorkspace,
     subagents::{SubagentDefinition, discover_agent_catalog_with_extras, strip_subagent_catalog},
@@ -2643,7 +2644,22 @@ async fn run_task_tool(
     if let Some(snapshot) = metadata.snapshot {
         let details = result.details.get_or_insert_with(|| json!({}));
         details["status"] = json!(snapshot.status);
-        details["steps"] = json!(snapshot.steps);
+        details["steps"] = json!(
+            snapshot
+                .steps
+                .iter()
+                .enumerate()
+                .map(|(index, step)| {
+                    let mut value = json!(step);
+                    value["agentRef"] = if snapshot.kind == BackgroundSubagentKind::Single {
+                        json!(snapshot.task_id)
+                    } else {
+                        json!(snapshot.subagent_ref(index))
+                    };
+                    value
+                })
+                .collect::<Vec<_>>()
+        );
     }
     Ok(finalize_tool_result(result))
 }
@@ -2818,9 +2834,24 @@ fn format_background_snapshot(
     if let Some(error) = &snapshot.error {
         output.push_str(&format!("\nError: {error}"));
     }
-    for step in &snapshot.steps {
+    for (index, step) in snapshot.steps.iter().enumerate() {
         output.push_str("\n- ");
+        if snapshot.kind != BackgroundSubagentKind::Single {
+            output.push_str(&snapshot.subagent_ref(index));
+            output.push_str(" · ");
+        }
         output.push_str(&format_subagent_step_progress(step, snapshot.status));
+        if let Some(error) = step.error.as_deref().and_then(|error| error.lines().next()) {
+            output.push_str("\n  Error: ");
+            output.extend(error.chars().take(400));
+        }
+        if include_output
+            && snapshot.output.is_none()
+            && let Some(result) = &step.output
+        {
+            output.push_str("\n  Result: ");
+            output.push_str(result);
+        }
     }
     if include_output && let Some(result) = &snapshot.output {
         output.push_str("\n\n");
@@ -2953,6 +2984,9 @@ async fn execute_subagent_work(
                         if let Some((output, _)) = completed {
                             return Ok(output);
                         }
+                        let execution = step.as_ref().and_then(|step| step.execution(inbox));
+                        let cancellation = execution.as_ref().map_or(&cancellation, |execution| execution.cancellation());
+                        let inbox = execution.as_ref().map(|execution| execution.inbox()).or(inbox);
                         let definition = definition.ok_or_else(|| {
                             anyhow::anyhow!("subagent {:?} was not found", task.agent)
                         })?;
@@ -2990,7 +3024,7 @@ async fn execute_subagent_work(
                             &config,
                             &permission,
                             interaction.as_ref(),
-                            &cancellation,
+                            cancellation,
                             inbox,
                             background_subagents.as_ref(),
                             step,
@@ -3047,6 +3081,14 @@ async fn execute_subagent_work(
                     if let Some((output, _)) = completed {
                         return Ok(output);
                     }
+                    let execution = step.as_ref().and_then(|step| step.execution(inbox));
+                    let cancellation = execution
+                        .as_ref()
+                        .map_or(&cancellation, |execution| execution.cancellation());
+                    let inbox = execution
+                        .as_ref()
+                        .map(|execution| execution.inbox())
+                        .or(inbox);
                     let definition = definition.ok_or_else(|| {
                         anyhow::anyhow!("subagent {:?} was not found", task.agent)
                     })?;
@@ -3057,7 +3099,7 @@ async fn execute_subagent_work(
                         &config,
                         &permission,
                         interaction.as_ref(),
-                        &cancellation,
+                        cancellation,
                         inbox,
                         background_subagents.as_ref(),
                         step,
@@ -3119,6 +3161,14 @@ async fn execute_unisolated_work(
             if let Some((output, _)) = completed {
                 return Ok(output);
             }
+            let execution = step.as_ref().and_then(|step| step.execution(inbox));
+            let cancellation = execution
+                .as_ref()
+                .map_or(&cancellation, |execution| execution.cancellation());
+            let inbox = execution
+                .as_ref()
+                .map(|execution| execution.inbox())
+                .or(inbox);
             let definition = definition
                 .ok_or_else(|| anyhow::anyhow!("subagent {:?} was not found", task.agent))?;
             run_one_subagent(
@@ -3131,7 +3181,7 @@ async fn execute_unisolated_work(
                 &config,
                 &permission,
                 interaction.as_ref(),
-                &cancellation,
+                cancellation,
                 inbox,
                 background_subagents.as_ref(),
                 step,

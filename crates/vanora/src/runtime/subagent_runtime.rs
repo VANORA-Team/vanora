@@ -165,6 +165,16 @@ impl SubagentStepStatus {
     pub fn is_terminal(self) -> bool {
         !matches!(self, Self::Pending | Self::Running)
     }
+
+    fn run_status(self) -> BackgroundSubagentStatus {
+        match self {
+            Self::Pending | Self::Running => BackgroundSubagentStatus::Running,
+            Self::Completed => BackgroundSubagentStatus::Completed,
+            Self::Failed | Self::Skipped => BackgroundSubagentStatus::Failed,
+            Self::Cancelled => BackgroundSubagentStatus::Cancelled,
+            Self::Interrupted => BackgroundSubagentStatus::Interrupted,
+        }
+    }
 }
 
 /// One agent or lane in a run.
@@ -1268,6 +1278,35 @@ pub struct BackgroundSubagentSnapshot {
 }
 
 impl BackgroundSubagentSnapshot {
+    pub(crate) fn subagent_ref(&self, index: usize) -> String {
+        format!("{}/{}", self.task_id, index + 1)
+    }
+
+    fn into_subagent(mut self, child: Option<usize>) -> Result<Self> {
+        let Some(index) = child else { return Ok(self) };
+        let reference = self.subagent_ref(index);
+        let step = self
+            .steps
+            .get(index)
+            .with_context(|| format!("subagent {reference:?} was not found"))?;
+        self.status = if !step.status.is_terminal()
+            && (self.status == BackgroundSubagentStatus::Cancelling
+                || step.activity.as_deref() == Some("stopping"))
+        {
+            BackgroundSubagentStatus::Cancelling
+        } else {
+            step.status.run_status()
+        };
+        self.task_id = reference;
+        self.kind = BackgroundSubagentKind::Single;
+        self.started_at_ms = step.started_at_ms.unwrap_or(self.started_at_ms);
+        self.ended_at_ms = step.ended_at_ms;
+        self.output.clone_from(&step.output);
+        self.error.clone_from(&step.error);
+        self.steps = vec![step.clone()];
+        Ok(self)
+    }
+
     fn validate_completion(&mut self) {
         if self.status == BackgroundSubagentStatus::Completed
             && self
@@ -1280,6 +1319,19 @@ impl BackgroundSubagentSnapshot {
                 .get_or_insert_with(|| "one or more subagents ended without a result".to_owned());
         }
     }
+}
+
+pub(crate) fn subagent_target(reference: &str) -> Result<(&str, Option<usize>)> {
+    let Some((dispatch, child)) = reference.split_once('/') else {
+        return Ok((reference, None));
+    };
+    let child = child
+        .parse::<usize>()
+        .ok()
+        .and_then(|number| number.checked_sub(1))
+        .filter(|_| !dispatch.is_empty())
+        .with_context(|| format!("invalid subagent reference {reference:?}"))?;
+    Ok((dispatch, Some(child)))
 }
 
 /// Final output from a background invocation. Per-agent failures are retained
@@ -1327,11 +1379,47 @@ struct BackgroundSubagentTask {
     /// Live inbox for a task started by this process. Restored and settled
     /// tasks have no inbox, so queued input is dropped with the task.
     inbox: Option<AgentQueueHandle>,
+    /// A member can keep running after a sibling is stopped or retried.
+    children: Vec<Option<std::sync::Arc<ChildControl>>>,
     /// What each agent of a run this process started did. A run restored
     /// after a restart reads this lazily from its journal.
     histories: Option<StepHistories>,
     /// Resumable conversation and worktree checkpoint for this run.
     checkpoint: Option<std::sync::Arc<Mutex<SubagentRunCheckpoint>>>,
+}
+
+struct ChildControl {
+    cancellation: CancellationToken,
+    inbox: AgentQueueHandle,
+}
+
+impl ChildControl {
+    fn new(parent: &CancellationToken) -> std::sync::Arc<Self> {
+        let cancellation = CancellationToken::new();
+        if parent.is_cancelled() {
+            cancellation.cancel();
+        } else if let Ok(runtime) = Handle::try_current() {
+            let parent = parent.clone();
+            let child = cancellation.clone();
+            runtime.spawn(async move {
+                tokio::select! {
+                    _ = parent.cancelled() => child.cancel(),
+                    _ = child.cancelled() => {}
+                }
+            });
+        }
+        std::sync::Arc::new(Self {
+            cancellation,
+            inbox: AgentQueueHandle::new_detached(),
+        })
+    }
+}
+
+impl Drop for ChildControl {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+        self.inbox.clear_queue();
+    }
 }
 
 /// The detailed history of each agent in a run, in step order.
@@ -1428,7 +1516,8 @@ struct RunRegistry {
 
 impl RunRegistry {
     fn publish(&self) {
-        let runs = lock(&self.tasks)
+        let tasks = lock(&self.tasks);
+        let runs = tasks
             .values()
             .map(|task| task.state.borrow().clone())
             .collect();
@@ -1467,7 +1556,11 @@ impl RunHandle {
     /// Change this run's snapshot and republish the session's run list when
     /// `change` says it changed anything.
     fn update(&self, change: impl FnOnce(&mut BackgroundSubagentSnapshot) -> bool) {
-        if self.state.send_if_modified(change) {
+        let changed = {
+            let _tasks = lock(&self.registry.tasks);
+            self.state.send_if_modified(change)
+        };
+        if changed {
             self.registry.publish();
         }
     }
@@ -1527,11 +1620,6 @@ impl RunHandle {
         snapshot
     }
 
-    fn publish(&self, snapshot: BackgroundSubagentSnapshot) {
-        self.state.send_replace(snapshot);
-        self.registry.publish();
-    }
-
     pub(crate) fn settle(
         &self,
         status: BackgroundSubagentStatus,
@@ -1546,14 +1634,16 @@ impl RunHandle {
         }
         {
             let mut tasks = lock(&self.registry.tasks);
-            if let Some(task) = tasks.get_mut(&self.task_id)
-                && let Some(inbox) = task.inbox.take()
-            {
-                inbox.clear_queue();
+            if let Some(task) = tasks.get_mut(&self.task_id) {
+                if let Some(inbox) = task.inbox.take() {
+                    inbox.clear_queue();
+                }
+                task.children.clear();
             }
+            self.release_threads();
+            self.state.send_replace(snapshot.clone());
         }
-        self.publish(snapshot.clone());
-        self.release_threads();
+        self.registry.publish();
         snapshot
     }
 
@@ -1692,7 +1782,61 @@ pub(crate) struct StepProgress {
     index: usize,
 }
 
+/// Keeps a child's controls available through workspace delivery, which can
+/// still be in progress after its model loop has ended.
+pub(crate) struct SubagentExecution {
+    progress: StepProgress,
+    control: std::sync::Arc<ChildControl>,
+    inbox: AgentQueueHandle,
+}
+
+impl SubagentExecution {
+    pub(crate) fn cancellation(&self) -> &CancellationToken {
+        &self.control.cancellation
+    }
+
+    pub(crate) fn inbox(&self) -> &AgentQueueHandle {
+        &self.inbox
+    }
+}
+
+impl Drop for SubagentExecution {
+    fn drop(&mut self) {
+        let mut tasks = lock(&self.progress.run.registry.tasks);
+        if let Some(task) = tasks.get_mut(self.progress.run.task_id())
+            && let Some(child) = task.children.get_mut(self.progress.index)
+            && child
+                .as_ref()
+                .is_some_and(|current| std::sync::Arc::ptr_eq(current, &self.control))
+        {
+            *child = None;
+        }
+    }
+}
+
 impl StepProgress {
+    pub(crate) fn execution(
+        &self,
+        dispatch_inbox: Option<&AgentQueueHandle>,
+    ) -> Option<SubagentExecution> {
+        let tasks = lock(&self.run.registry.tasks);
+        let control = tasks
+            .get(self.run.task_id())?
+            .children
+            .get(self.index)?
+            .as_ref()?
+            .clone();
+        let inbox = dispatch_inbox.map_or_else(
+            || control.inbox.clone(),
+            |inbox| control.inbox.with_dispatch_inbox(inbox),
+        );
+        Some(SubagentExecution {
+            progress: self.clone(),
+            control,
+            inbox,
+        })
+    }
+
     /// Change the step and republish the run when `change` says it changed.
     fn update_step(&self, change: impl FnOnce(&mut SubagentStepSnapshot) -> bool) {
         let index = self.index;
@@ -2076,6 +2220,7 @@ impl BackgroundSubagentManager {
                         cancellation: CancellationToken::new(),
                         state,
                         inbox: None,
+                        children: Vec::new(),
                         histories: None,
                         checkpoint,
                     },
@@ -2269,6 +2414,9 @@ impl BackgroundSubagentManager {
                     cancellation: cancellation.clone(),
                     state: state.clone(),
                     inbox: Some(inbox.clone()),
+                    children: (0..reserved_threads)
+                        .map(|_| Some(ChildControl::new(&cancellation)))
+                        .collect(),
                     histories: Some(histories.clone()),
                     checkpoint: Some(checkpoint.clone()),
                 },
@@ -2418,6 +2566,7 @@ impl BackgroundSubagentManager {
                         cancellation: CancellationToken::new(),
                         state,
                         inbox: None,
+                        children: Vec::new(),
                         histories: restored_histories.clone(),
                         checkpoint: Some(std::sync::Arc::new(Mutex::new(checkpoint_data.clone()))),
                     },
@@ -2491,10 +2640,14 @@ impl BackgroundSubagentManager {
             next_snapshot.ended_at_ms = None;
             next_snapshot.output = None;
             next_snapshot.error = None;
+            task.children.resize_with(step_count, || None);
             for (index, step) in next_snapshot.steps.iter_mut().enumerate() {
                 if should_run(index, step.status) {
+                    task.children[index] = Some(ChildControl::new(&cancellation));
                     step.status = SubagentStepStatus::Pending;
                     step.ended_at_ms = None;
+                    step.output = None;
+                    step.value = None;
                     step.error = None;
                     step.activity = None;
                     if let Some(history) = histories.get(index) {
@@ -2647,9 +2800,6 @@ impl BackgroundSubagentManager {
         let cancellation = registration.cancellation;
         let inbox = registration.inbox;
         let task_cancel = cancellation.clone();
-        let task_id_for_persistence = task_id.clone();
-        let task_persistence = self.persistence.clone();
-        let task_registry = self.tasks.clone();
         let context = BackgroundSubagentContext {
             cancellation: cancellation.clone(),
             inbox: inbox.clone(),
@@ -2695,22 +2845,7 @@ impl BackgroundSubagentManager {
                     Some("background subagent task panicked".to_owned()),
                 ),
             };
-            let snapshot = run_for_task.terminal_snapshot(status, output, error);
-            run_for_task.flush_checkpoint_steps(&snapshot.steps);
-            run_for_task.compact_journal();
-            if let Some(persistence) = &task_persistence {
-                persistence.settle(&task_id_for_persistence, &snapshot, now_ms());
-            }
-            {
-                let mut tasks = lock(&task_registry);
-                if let Some(task) = tasks.get_mut(&task_id_for_persistence)
-                    && let Some(inbox) = task.inbox.take()
-                {
-                    inbox.clear_queue();
-                }
-            }
-            run_for_task.publish(snapshot);
-            run_for_task.release_threads();
+            run_for_task.settle(status, output, error);
         }));
 
         Ok(task_id)
@@ -2719,12 +2854,15 @@ impl BackgroundSubagentManager {
     /// The run's current snapshot. A run this process holds reports its live
     /// state, with step progress and the untruncated result; one evicted from
     /// memory falls back to its persisted record.
-    pub(crate) fn snapshot(&self, task_id: &str) -> Result<BackgroundSubagentSnapshot> {
-        if let Some(task) = lock(&self.tasks).get(task_id) {
-            return Ok(task.state.borrow().clone());
-        }
-        self.persisted_snapshot(task_id)
-            .with_context(|| format!("background subagent task {task_id:?} was not found"))
+    pub(crate) fn snapshot(&self, reference: &str) -> Result<BackgroundSubagentSnapshot> {
+        let (task_id, child) = subagent_target(reference)?;
+        let snapshot = lock(&self.tasks)
+            .get(task_id)
+            .map(|task| task.state.borrow().clone());
+        snapshot
+            .or_else(|| self.persisted_snapshot(task_id))
+            .with_context(|| format!("background subagent task {task_id:?} was not found"))?
+            .into_subagent(child)
     }
 
     /// What the agent at `step` of the run did, from after the history
@@ -2737,6 +2875,8 @@ impl BackgroundSubagentManager {
         step: usize,
         after: Option<u64>,
     ) -> Result<SubagentHistoryPage> {
+        let (task_id, child) = subagent_target(task_id)?;
+        let step = child.unwrap_or(step);
         let held = lock(&self.tasks)
             .get(task_id)
             .map(|task| (task.state.borrow().clone(), task.histories.clone()));
@@ -2803,18 +2943,36 @@ impl BackgroundSubagentManager {
         message: impl Into<String>,
         behavior: PromptBehavior,
     ) -> Result<BackgroundSubagentMessageOutcome> {
+        let (task_id, child) = subagent_target(task_id)?;
         let tasks = lock(&self.tasks);
         let task = tasks
             .get(task_id)
             .with_context(|| format!("background subagent task {task_id:?} was not found"))?;
-        let status = task.state.borrow().status;
+        let snapshot = task.state.borrow();
+        let (status, inbox) = if let Some(index) = child {
+            let step = snapshot
+                .steps
+                .get(index)
+                .with_context(|| format!("subagent {task_id}/{} was not found", index + 1))?;
+            let control = task.children.get(index).and_then(Option::as_deref);
+            let status = if control.is_some_and(|control| control.cancellation.is_cancelled())
+                && !step.status.is_terminal()
+            {
+                BackgroundSubagentStatus::Cancelling
+            } else {
+                step.status.run_status()
+            };
+            (status, control.map(|control| &control.inbox))
+        } else {
+            (snapshot.status, task.inbox.as_ref())
+        };
         if status == BackgroundSubagentStatus::Interrupted {
             return Ok(BackgroundSubagentMessageOutcome::Interrupted);
         }
         if status != BackgroundSubagentStatus::Running {
             return Ok(BackgroundSubagentMessageOutcome::NotRunning(status));
         }
-        let Some(inbox) = task.inbox.as_ref() else {
+        let Some(inbox) = inbox else {
             return Ok(BackgroundSubagentMessageOutcome::NotRunning(status));
         };
         match behavior {
@@ -2828,26 +2986,47 @@ impl BackgroundSubagentManager {
         Ok(BackgroundSubagentMessageOutcome::Accepted)
     }
 
-    pub(crate) fn cancel(&self, task_id: &str) -> Result<BackgroundSubagentSnapshot> {
+    pub(crate) fn cancel(&self, reference: &str) -> Result<BackgroundSubagentSnapshot> {
+        let (task_id, child) = subagent_target(reference)?;
         let (snapshot, changed) = {
             let tasks = lock(&self.tasks);
             let task = tasks
                 .get(task_id)
                 .with_context(|| format!("background subagent task {task_id:?} was not found"))?;
-            task.cancellation.cancel();
-            let changed = task.state.send_if_modified(|snapshot| {
-                if snapshot.status.is_terminal() {
-                    false
-                } else {
-                    snapshot.status = BackgroundSubagentStatus::Cancelling;
-                    for step in &mut snapshot.steps {
-                        if step.status == SubagentStepStatus::Running {
-                            step.activity = Some("stopping".to_owned());
-                        }
-                    }
-                    true
+            let changed = if let Some(index) = child {
+                if let Some(control) = task.children.get(index).and_then(Option::as_ref) {
+                    control.cancellation.cancel();
+                    control.inbox.clear_queue();
                 }
-            });
+                task.state.send_if_modified(|snapshot| {
+                    if let Some(step) = snapshot.steps.get_mut(index)
+                        && !step.status.is_terminal()
+                    {
+                        step.activity = Some("stopping".to_owned());
+                        return true;
+                    }
+                    false
+                })
+            } else {
+                task.cancellation.cancel();
+                for control in task.children.iter().flatten() {
+                    control.cancellation.cancel();
+                    control.inbox.clear_queue();
+                }
+                task.state.send_if_modified(|snapshot| {
+                    if snapshot.status.is_terminal() {
+                        false
+                    } else {
+                        snapshot.status = BackgroundSubagentStatus::Cancelling;
+                        for step in &mut snapshot.steps {
+                            if step.status == SubagentStepStatus::Running {
+                                step.activity = Some("stopping".to_owned());
+                            }
+                        }
+                        true
+                    }
+                })
+            };
             let snapshot = task.state.borrow().clone();
             if snapshot.status == BackgroundSubagentStatus::Cancelling
                 && let Some(inbox) = task.inbox.as_ref()
@@ -2860,7 +3039,7 @@ impl BackgroundSubagentManager {
         if changed {
             self.publish_runs();
         }
-        Ok(snapshot)
+        snapshot.into_subagent(child)
     }
 
     pub(crate) async fn wait(
@@ -2869,6 +3048,7 @@ impl BackgroundSubagentManager {
         cancellation: &CancellationToken,
         timeout: Option<Duration>,
     ) -> Result<Option<BackgroundSubagentSnapshot>> {
+        let (task_id, child) = subagent_target(task_id)?;
         let mut state = {
             let tasks = lock(&self.tasks);
             let task = tasks
@@ -2879,7 +3059,7 @@ impl BackgroundSubagentManager {
         let deadline = timeout.map(|timeout| Instant::now() + timeout);
 
         loop {
-            let snapshot = state.borrow().clone();
+            let snapshot = state.borrow().clone().into_subagent(child)?;
             if snapshot.status.is_terminal() {
                 return Ok(Some(snapshot));
             }
@@ -2909,6 +3089,7 @@ impl BackgroundSubagentManager {
         let mut tasks = lock(&self.tasks);
         for task in tasks.values_mut() {
             task.cancellation.cancel();
+            task.children.clear();
             task.state.send_if_modified(|snapshot| {
                 if snapshot.status.is_terminal() {
                     false

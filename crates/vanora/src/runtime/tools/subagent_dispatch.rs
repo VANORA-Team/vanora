@@ -229,6 +229,14 @@ async fn execute_scoped_task(
     step_resume: Option<&crate::runtime::subagent_runtime::SubagentStepCheckpoint>,
     prompt_override: Option<String>,
 ) -> Result<ScopedOutput> {
+    let execution = step.as_ref().and_then(|step| step.execution(inbox));
+    let cancellation = execution
+        .as_ref()
+        .map_or(cancellation, |execution| execution.cancellation());
+    let inbox = execution
+        .as_ref()
+        .map(|execution| execution.inbox())
+        .or(inbox);
     let directory = root.join(task.cwd.take().unwrap_or_else(|| PathBuf::from(".")));
     let structured = task.schema.is_some();
     if let Some(step) = &step {

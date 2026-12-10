@@ -247,6 +247,130 @@ async fn subagent_batch_keeps_final_results_and_failures_after_reopen() -> Resul
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_member_has_its_own_message_stop_and_result() -> Result<()> {
+    use crate::runtime::{ProviderHttpRequest, ProviderHttpResponse};
+    use std::{future::Future, pin::Pin};
+    use tokio::sync::Notify;
+
+    struct PausedAgent {
+        inner: Arc<MockTransport>,
+        ready: Notify,
+        proceed: Notify,
+    }
+    impl ProviderTransport for PausedAgent {
+        fn send<'a>(
+            &'a self,
+            request: ProviderHttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>> {
+            Box::pin(async move {
+                let request_text = String::from_utf8_lossy(request.body.as_deref().unwrap());
+                if request_text.contains("Inspect notes")
+                    && !request_text.contains("Review the references too")
+                {
+                    self.ready.notify_one();
+                    self.proceed.notified().await;
+                }
+                self.inner.send(request).await
+            })
+        }
+    }
+    let other_ready = Arc::new(Notify::new());
+    let other_signal = other_ready.clone();
+    let transport = Arc::new(PausedAgent {
+        inner: MockTransport::with_handler(move |request| {
+            let request_text = String::from_utf8_lossy(request.body.as_deref().unwrap());
+            if request_text.contains("Inspect runtime") {
+                other_signal.notify_one();
+                MockResponse::stalled(200)
+            } else if request_text.contains("Review the references too") {
+                agent_response(
+                    json!({"type":"text", "text":"references reviewed"}),
+                    "end_turn",
+                )
+            } else {
+                agent_response(json!({"type":"text", "text":"notes reviewed"}), "end_turn")
+            }
+        }),
+        ready: Notify::new(),
+        proceed: Notify::new(),
+    });
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let workspace = ToolWorkspace::local(root)?;
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let config = sync_test_config(root, transport.clone());
+    let permissions = SessionPermissions::from_axes(
+        crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
+        PermissionRules::empty(),
+        false,
+    );
+    let manager = BackgroundSubagentManager::new();
+    let cancellation = CancellationToken::new();
+    let run_tool = async |action: &str, input: Value| {
+        run_task_tool(
+            action,
+            &input,
+            root,
+            &workspace,
+            &executor,
+            ChildPermission::inherit(&permissions),
+            None,
+            &mut HashSet::new(),
+            &config,
+            Some(&manager),
+            None,
+            &cancellation,
+        )
+        .await
+    };
+    let started = run_tool(
+        "start",
+        json!({"tasks": [
+            {"agent":"explorer", "task":"Inspect notes"},
+            {"agent":"explorer", "task":"Inspect runtime"}
+        ]}),
+    )
+    .await?;
+    let task_id = started
+        .details
+        .as_ref()
+        .and_then(|d| d["taskId"].as_str())
+        .context("batch reference")?;
+    tokio::join!(transport.ready.notified(), other_ready.notified());
+    let running = run_tool("result", json!({"taskId": task_id})).await?;
+    let steps = &running.details.as_ref().context("steps")?["steps"];
+    let notes = steps[0]["agentRef"].as_str().context("notes reference")?;
+    let runtime = steps[1]["agentRef"].as_str().context("runtime reference")?;
+    assert!(
+        !run_tool(
+            "message",
+            json!({"taskId":notes, "message":"Review the references too", "mode":"follow_up"})
+        )
+        .await?
+        .is_error
+    );
+    run_tool("cancel", json!({"taskId":runtime})).await?;
+    let stopped = manager
+        .wait(runtime, &cancellation, None)
+        .await?
+        .context("runtime outcome")?;
+    assert_eq!(stopped.status, BackgroundSubagentStatus::Cancelled);
+    assert_eq!(
+        manager.snapshot(notes)?.status,
+        BackgroundSubagentStatus::Running
+    );
+    transport.proceed.notify_one();
+    manager.wait(notes, &cancellation, None).await?;
+    let result = run_tool("result", json!({"taskId": notes})).await?;
+    assert!(
+        !result.is_error && result.content.contains("references reviewed"),
+        "{}",
+        result.content
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn direct_agent_writes_to_an_approved_non_git_directory() {
     let backend = tempfile::tempdir().unwrap();
