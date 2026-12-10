@@ -503,8 +503,12 @@ mod tests {
     fn folders_of_other_owners_and_missing_ones_are_not_the_users() -> Result<()> {
         let dir = tempfile::tempdir()?;
         assert!(!owned_by_current_user(&dir.path().join("missing")));
-        // The system folder belongs to TrustedInstaller.
-        assert!(!owned_by_current_user(&system32_tool("")));
+        // The system folder belongs to TrustedInstaller and never to the user.
+        let system32 = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32");
+        assert!(!owned_by_current_user(&system32));
         Ok(())
     }
 
