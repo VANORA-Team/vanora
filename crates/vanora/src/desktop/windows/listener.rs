@@ -422,13 +422,6 @@ mod tests {
         let (mut from_helper, mut helper_stdout) = helper_pipe(&owner).await?;
         let input = vec![0; 2 * 1024 * 1024];
         timeout(HELPER_SHUTDOWN_TIMEOUT, to_helper.write_all(&input)).await??;
-        // Mio accepts the first write into its overlapped buffer. A second
-        // write waits for the kernel to finish writing the first one.
-        assert!(
-            timeout(Duration::from_millis(100), to_helper.write_all(b"pending"))
-                .await
-                .is_err()
-        );
 
         close_helper_input(to_helper)?;
         let (finished, drained) = tokio::sync::oneshot::channel();

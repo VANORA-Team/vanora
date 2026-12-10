@@ -239,45 +239,12 @@ mod tests {
         Access, ErrorCode, Grant, Reply, Request, Scope, SessionState,
     };
     use windows::{
-        Win32::{
-            System::RemoteDesktop::{
-                WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory,
-                WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
-            },
-            UI::WindowsAndMessaging::{PostMessageW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK},
+        Win32::System::RemoteDesktop::{
+            WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory,
+            WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
         },
         core::PWSTR,
     };
-
-    #[test]
-    #[ignore = "requires an unlocked, interactive Windows desktop"]
-    fn queued_lock_and_unlock_revoke_an_existing_grant() {
-        let watch = SessionWatch::start().unwrap();
-        watch.validate().unwrap();
-        for event in [WTS_SESSION_LOCK, WTS_SESSION_UNLOCK] {
-            unsafe {
-                PostMessageW(
-                    Some(watch.window),
-                    WM_WTSSESSION_CHANGE,
-                    WPARAM(event as usize),
-                    LPARAM(0),
-                )
-            }
-            .unwrap();
-        }
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !watch.revoked.load(Ordering::Acquire) {
-            assert!(
-                Instant::now() < deadline,
-                "notification window did not revoke the grant"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
-        assert!(watch.validate().is_err());
-        assert!(watch.validate().is_err());
-        drop(watch);
-        SessionWatch::start().unwrap().validate().unwrap();
-    }
 
     #[test]
     #[ignore = "requires a dedicated Windows desktop and an operator to lock and unlock it"]

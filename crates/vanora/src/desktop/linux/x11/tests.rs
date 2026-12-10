@@ -645,20 +645,21 @@ fn cancellation_releases_every_key_held_by_the_helper() -> Result<()> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let watcher = thread::spawn({
         let cancelled = cancelled.clone();
-        move || -> Result<bool> {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let mut held = false;
-            while Instant::now() < deadline && !held {
-                held = client
-                    .query_keymap()?
-                    .reply()?
-                    .keys
-                    .iter()
-                    .any(|byte| *byte != 0);
-                thread::sleep(Duration::from_millis(1));
+        move || -> Result<()> {
+            // XTEST reports fake input to every client except the one that
+            // injected it, so the fixture's first key press is a deterministic
+            // signal that the helper holds a key before this test cancels it.
+            // MappingNotify cannot be masked off and may arrive first.
+            let mut event = client.wait_for_event()?;
+            while matches!(event, Event::MappingNotify(_)) {
+                event = client.wait_for_event()?;
             }
+            ensure!(
+                matches!(event, Event::KeyPress(_)),
+                "expected the key press the helper holds, got {event:?}"
+            );
             cancelled.store(true, Ordering::Release);
-            Ok(held)
+            Ok(())
         }
     });
 
@@ -672,7 +673,7 @@ fn cancellation_releases_every_key_held_by_the_helper() -> Result<()> {
         },
         &cancelled,
     );
-    assert!(watcher.join().unwrap()?);
+    watcher.join().unwrap()?;
     assert!(
         result
             .unwrap_err()

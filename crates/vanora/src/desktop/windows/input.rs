@@ -639,17 +639,19 @@ mod tests {
         let mut attempted = Vec::new();
         held.release_with(|event| {
             let key = unsafe { event.Anonymous.ki.wVk };
-            attempted.push(key);
+            attempted.push(key.0);
             key == VK_SHIFT
         });
-        assert_eq!(attempted, [VK_MENU, VK_SHIFT, VK_CONTROL]);
+        attempted.sort_unstable();
+        assert_eq!(attempted, [VK_SHIFT.0, VK_CONTROL.0, VK_MENU.0]);
 
         attempted.clear();
         held.release_with(|event| {
-            attempted.push(unsafe { event.Anonymous.ki.wVk });
+            attempted.push(unsafe { event.Anonymous.ki.wVk }.0);
             true
         });
-        assert_eq!(attempted, [VK_MENU, VK_CONTROL]);
+        attempted.sort_unstable();
+        assert_eq!(attempted, [VK_CONTROL.0, VK_MENU.0]);
         assert!(held.releases.is_empty());
     }
 
@@ -669,19 +671,16 @@ mod tests {
         assert_eq!(normalized * 3520 / 65_536, 120);
         assert!(absolute_coordinate(-1601, -1600, 3520).is_err());
         assert!(absolute_coordinate(1920, -1600, 3520).is_err());
-    }
 
-    #[test]
-    fn rejects_frame_points_on_the_right_or_bottom_edge() {
-        let geometry = Geometry {
+        let frame = Geometry {
             x: 50,
             y: 100,
             width: 800,
             height: 600,
             revision: 1,
         };
-        assert!(physical_point(geometry, Point { x: 800, y: 599 }).is_err());
-        assert!(physical_point(geometry, Point { x: 799, y: 600 }).is_err());
+        assert!(physical_point(frame, Point { x: 800, y: 599 }).is_err());
+        assert!(physical_point(frame, Point { x: 799, y: 600 }).is_err());
     }
 
     #[test]

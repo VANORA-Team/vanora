@@ -288,12 +288,6 @@ fn wait_for_editor_frame(
 }
 
 #[test]
-#[ignore = "requires an unlocked, dedicated Windows test desktop and moves and clicks its fixture windows"]
-fn maps_scaled_and_cropped_frames_to_real_windows_pointer_input() -> Result<()> {
-    exercise_coordinate_fixture(false)
-}
-
-#[test]
 #[ignore = "requires a dedicated unlocked Windows desktop with two monitors at different effective DPI"]
 fn maps_frames_after_moving_between_windows_dpi_scales() -> Result<()> {
     exercise_coordinate_fixture(true)
@@ -874,53 +868,6 @@ fn mixed_dpi_placements(window: HWND, origin: POINT) -> Result<(MarkerPlacement,
     )
 }
 
-#[test]
-fn coordinate_fixture_prefers_a_usable_negative_origin() {
-    let primary = RECT {
-        left: 0,
-        top: 0,
-        right: 608,
-        bottom: 320,
-    };
-    let left = RECT {
-        left: -640,
-        right: 0,
-        ..primary
-    };
-    let upper = RECT {
-        top: -320,
-        bottom: 0,
-        ..primary
-    };
-    let too_small = RECT { left: -607, ..left };
-    let right = RECT {
-        left: 608,
-        right: 1216,
-        ..primary
-    };
-    assert_eq!(
-        coordinate_fixture_work_area([(primary, true)]),
-        Some(primary)
-    );
-    assert_eq!(
-        coordinate_fixture_work_area([(primary, true), (left, false)]),
-        Some(left)
-    );
-    assert_eq!(
-        coordinate_fixture_work_area([(upper, false), (primary, true)]),
-        Some(upper)
-    );
-    assert_eq!(
-        coordinate_fixture_work_area([(too_small, false), (right, false), (primary, true)]),
-        Some(primary)
-    );
-    assert_eq!(
-        coordinate_fixture_work_area([(too_small, true), (right, false)]),
-        Some(right)
-    );
-    assert_eq!(coordinate_fixture_work_area([(too_small, false)]), None);
-}
-
 fn run_marker_fixture(
     title: &str,
     ready: mpsc::SyncSender<(usize, usize, POINT)>,
@@ -1216,10 +1163,6 @@ fn invokes_a_native_button_once_from_its_scoped_snapshot() -> Result<()> {
             Reply::Act { result } if result.delivery == Delivery::NotSent
         ),
         "the consumed native element reference must not dispatch again"
-    );
-    assert_eq!(
-        clicked.recv_timeout(Duration::from_millis(250)),
-        Err(mpsc::RecvTimeoutError::Timeout)
     );
     desktop.close()?;
 

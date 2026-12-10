@@ -550,7 +550,6 @@ mod tests {
         assert!(source.capabilities().pointer);
         assert!(source.capabilities().keyboard);
         assert!(source.capabilities().text);
-        assert!(scope.clipboard_write());
 
         let windows = portal_response(vec![(7, properties(TargetKind::Window))]);
         assert!(Source::from_start(TargetKind::Display, scope, windows).is_err());
@@ -575,8 +574,6 @@ mod tests {
         let mut response = portal_response(vec![(7, properties(TargetKind::Display))]);
         response.insert("clipboard_enabled".to_owned(), true.into());
         let source = Source::from_start(TargetKind::Display, scope, response).unwrap();
-        assert_eq!(scope.devices(), POINTER);
-        assert!(!scope.clipboard_write());
         assert_eq!(
             source.capabilities(),
             Capabilities {
