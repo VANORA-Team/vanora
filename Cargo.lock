@@ -4453,6 +4453,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
+name = "teahouse"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "crossterm",
+ "ratatui",
+ "tokio",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5013,6 +5025,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "teahouse",
  "tempfile",
  "tenon",
  "thiserror 2.0.21",
@@ -5026,7 +5039,6 @@ dependencies = [
  "url",
  "uuid",
  "vanora-plugin-sdk",
- "vanora-tui-sdk",
  "wasm-encoder 0.263.0",
  "wasmtime",
  "wat",
@@ -5054,18 +5066,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "wit-bindgen 0.63.0",
-]
-
-[[package]]
-name = "vanora-tui-sdk"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "crossterm",
- "ratatui",
- "tokio",
- "unicode-segmentation",
- "unicode-width",
 ]
 
 [[package]]

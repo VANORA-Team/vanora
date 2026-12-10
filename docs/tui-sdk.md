@@ -2,12 +2,13 @@
 
 `crates/teahouse` is a pinned Git submodule with its own Cargo manifest,
 lockfile, examples, and tests, consumed by the `vanora` package's TUI module
-(`crates/vanora/src/tui`) via a path dependency. The pinned release still
-uses the Cargo package name `vanora-tui-sdk`.
+(`crates/vanora/src/tui`) via a path dependency. The Cargo package is `teahouse`;
+Vanora keeps the `vanora-tui-sdk` dependency alias for its existing imports.
 
-The SDK provides terminal I/O, frame scheduling, rendering, and reusable
-widgets. `crates/vanora/src/tui` holds session state, transcript/composer logic, slash
-commands, and the plugin host (see [TUI plugins](tui-plugins.md)).
+The SDK provides terminal I/O, frame scheduling, a plain-text streaming
+transcript, and reusable widgets. `crates/vanora/src/tui` owns product-specific
+session state, transcript and composer logic, slash commands, and the plugin
+host (see [TUI plugins](tui-plugins.md)).
 
 ## Check out and test
 
@@ -27,10 +28,12 @@ git -c protocol.file.allow=always \
     submodule update --init -- crates/teahouse
 ```
 
-Run the example and tests using the SDK manifest:
+Run the standalone examples and tests using the SDK manifest:
 
 ```sh
 cargo run --locked --manifest-path crates/teahouse/Cargo.toml --example log_viewer
+cargo run --locked --manifest-path crates/teahouse/Cargo.toml --example single_chat
+cargo run --locked --manifest-path crates/teahouse/Cargo.toml --example multi_session
 cargo test --locked --manifest-path crates/teahouse/Cargo.toml
 ```
 
