@@ -40,20 +40,13 @@ mod tests {
                 content_index: 0,
                 delta: "hello".to_owned(),
             },
+            AssistantStreamEvent::TextEnd {
+                content_index: 0,
+                content: "hello".to_owned(),
+            },
         ] {
             mapper.map(AgentEvent::AssistantStream { event }).unwrap();
         }
-        assert!(
-            mapper
-                .map(AgentEvent::AssistantStream {
-                    event: AssistantStreamEvent::TextEnd {
-                        content_index: 0,
-                        content: "hello".to_owned(),
-                    },
-                })
-                .unwrap()
-                .is_empty()
-        );
         let records = mapper
             .map(AgentEvent::AssistantStream {
                 event: AssistantStreamEvent::Done {

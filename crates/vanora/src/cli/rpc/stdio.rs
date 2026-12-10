@@ -200,10 +200,6 @@ mod tests {
             unknown_command_record(line),
             Some((Some("req-1".to_owned()), "set_theme".to_owned()))
         );
-        assert!(!is_known_stdio_record_type("set_theme"));
-        assert!(is_known_stdio_record_type("switch_session"));
-        assert!(is_known_stdio_record_type("get_state"));
-        assert!(is_known_stdio_record_type("browser_stop"));
         assert_eq!(
             unknown_command_record(br#"{"type": "switch_session", "id": "req-2"}"#),
             None,

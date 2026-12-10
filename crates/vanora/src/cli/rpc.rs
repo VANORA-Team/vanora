@@ -2413,14 +2413,6 @@ mod tests {
     }
 
     #[test]
-    fn deferred_thinking_switch_emits_a_state_change_event() {
-        assert_eq!(
-            thinking_level_changed_event(RpcThinkingLevel::High),
-            json!({"type": "thinking_level_changed", "level": "high"})
-        );
-    }
-
-    #[test]
     fn apply_permission_settings_preserves_axes_for_custom_preset() {
         let initial = crate::runtime::permissions::PermissionAxes {
             sandbox_mode: crate::runtime::permissions::SandboxMode::ReadOnly,

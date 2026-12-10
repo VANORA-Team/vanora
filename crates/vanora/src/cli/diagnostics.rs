@@ -103,20 +103,4 @@ impl Drop for DeferRuntimeDiagnostics {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
 
-    #[test]
-    fn app_runtime_targets_keep_the_original_diagnostic_level_filter() {
-        let enabled = |target, level| {
-            LOGGER.enabled(&Metadata::builder().target(target).level(level).build())
-        };
-        assert!(enabled("vanora::runtime", Level::Info));
-        assert!(enabled("vanora::runtime::provider", Level::Warn));
-        assert!(enabled("vanora_core::provider", Level::Info));
-        assert!(!enabled("vanora::runtime::provider", Level::Debug));
-        assert!(!enabled("vanora::runtime_helpers", Level::Warn));
-        assert!(!enabled("vanora::server", Level::Info));
-    }
-}

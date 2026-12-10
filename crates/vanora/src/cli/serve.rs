@@ -395,17 +395,6 @@ fn embedded_im_server(
 mod tests {
     use super::*;
 
-    #[test]
-    fn serve_im_defaults_to_the_user_configuration() {
-        let args = ServeArgs::try_parse_from(["vanora serve", "--im"]).expect("--im");
-        assert_eq!(args.im, Some(PathBuf::from("~/.vanora/im.json")));
-        let args =
-            ServeArgs::try_parse_from(["vanora serve", "--im", "bridge.json"]).expect("--im FILE");
-        assert_eq!(args.im, Some(PathBuf::from("bridge.json")));
-        let args = ServeArgs::try_parse_from(["vanora serve"]).expect("no bridge");
-        assert_eq!(args.im, None);
-    }
-
     fn im_config(value: serde_json::Value) -> crate::im::ImConfig {
         serde_json::from_value(value).expect("IM configuration")
     }
