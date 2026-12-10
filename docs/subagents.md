@@ -76,6 +76,12 @@ enforces.
   branches on parallel results, and Team sessions when independent top-level
   sessions collaborate across turns.
 
+For bug fixes, the default agent and built-in implementation roles define scope
+by the condition that failed and the paths that share it. Verification follows
+the same regression before the fix, with the fix, and with only the fix removed.
+The reviewer assesses remaining paths to the invalid state, case-specific
+exceptions and the evidence that the regression detects the original defect.
+
 ## Team sessions
 
 Join a team via `/team join` (workspace team) or `/team join <name>` (cross-workspace

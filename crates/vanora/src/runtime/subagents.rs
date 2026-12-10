@@ -183,7 +183,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             permission_mode: None,
             max_turns: None,
             effort: None,
-            instructions: "Complete the assigned task independently. Inspect before changing, keep the diff minimal, and report what changed and how it was checked. Do not merge into the parent checkout.".to_owned(),
+            instructions: "Complete the task assigned by the parent. For a bug fix, restore the violated condition at its source across the affected paths within the assignment. Report the changed behavior, verification evidence and any related path outside the assignment. Integration into the parent checkout belongs to the parent.".to_owned(),
         },
         SubagentDefinition {
             id: "worker".to_owned(),
@@ -200,7 +200,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             permission_mode: None,
             max_turns: None,
             effort: None,
-            instructions: "Implement the assigned change in your task's working directory. Read the surrounding code first, stay within the assigned scope, keep the diff minimal, and run focused checks. Report changed files and test results.".to_owned(),
+            instructions: "Implement the assigned change in the task working directory. For a bug fix, restore the required condition where the program first creates or accepts the invalid state. Cover paths in scope that share that condition and preserve valid behavior. Report changed files, regression evidence and dependencies outside the assignment to the parent.".to_owned(),
         },
         SubagentDefinition {
             id: "explorer".to_owned(),
@@ -234,7 +234,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             permission_mode: None,
             max_turns: None,
             effort: None,
-            instructions: "Review without editing. Lead with concrete correctness, regression, and missing-test findings. Avoid style-only comments.".to_owned(),
+            instructions: "Review without editing. Lead with concrete correctness, regression and missing-test findings. For a bug fix: What prevents the invalid state, and can another affected path still reach it? Does the change eliminate a special case or add an exception for the reported example? Which regression test fails for the original defect when only the fix is removed, and what observed result supports that conclusion? Distinguish verified evidence from missing evidence. Avoid style-only comments.".to_owned(),
         },
     ]
 }

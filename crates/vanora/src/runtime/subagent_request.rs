@@ -397,7 +397,7 @@ pub(crate) fn format_owned_paths_prompt(owns: &[String]) -> Option<String> {
         block.push('\n');
     }
     block.push_str(
-        "Keep your edits within these paths when practical. If a minimal cross-file adjustment outside them is needed to keep interfaces or builds consistent, make only the necessary change and note it in your final summary.\n</owned_paths>",
+        "These paths describe expected edit ownership. Report affected paths outside the assignment to the parent. Changes across owned file boundaries follow the behavior the assignment must preserve.\n</owned_paths>",
     );
     Some(block)
 }
