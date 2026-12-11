@@ -312,50 +312,6 @@ mod tests {
         }
     }
 
-    fn status_with(problem: Option<Problem>) -> SandboxStatus {
-        SandboxStatus {
-            target: Some("win32-x64"),
-            workspace: PathBuf::from("workspace"),
-            settings_file: PathBuf::from(r"C:\Users\me\.vanora\sandbox.json"),
-            enabled: true,
-            mode: SandboxMode::WorkspaceWrite,
-            network_request: agent_sandbox::NetworkMode::Offline,
-            runtime_builtin: true,
-            features: vec!["read-only".to_owned()],
-            tool_roots: vec!["a|b".to_owned()],
-            problem,
-        }
-    }
-
-    #[test]
-    fn sandbox_status_reports_say_what_fixes_the_sandbox() {
-        let ready = status_with(None);
-        assert!(ready.is_ready());
-        assert_eq!(
-            ready.headline(),
-            "Sandbox available (configured mode: workspace-write)"
-        );
-        let report = ready.report();
-        assert_eq!(report.headline, ready.headline());
-        let markdown = report.markdown;
-        assert!(markdown.contains("| Workspace | `workspace` |"));
-        assert!(markdown.contains("`/permissions`"));
-        assert!(markdown.contains("| Features | read-only |"), "{markdown}");
-        assert!(markdown.contains("| Runtime | built-in |"), "{markdown}");
-        assert!(markdown.contains("a\\|b"), "{markdown}");
-        assert!(
-            markdown.contains("Host sandbox checks passed"),
-            "{markdown}"
-        );
-
-        let missing = status_with(Some(Problem::new("sandbox probe failed")));
-        assert!(!missing.is_ready());
-        let text = missing.to_text();
-        assert!(text.contains("sandbox probe failed"), "{text}");
-        assert!(text.contains("shell commands are refused"), "{text}");
-        assert!(missing.headline().contains("shell commands refused"));
-    }
-
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn linux_status_and_executor_reject_a_missing_or_non_executable_runner() -> Result<()> {

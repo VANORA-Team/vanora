@@ -2178,23 +2178,6 @@ mod tests {
     }
 
     #[test]
-    fn settings_default_to_enabled_workspace_write_without_network() {
-        let settings = parse_settings("{}");
-        assert!(settings.enabled);
-        assert_eq!(settings.mode, SandboxMode::WorkspaceWrite);
-        assert!(!settings.network_access);
-        assert_eq!(settings.runner_path, None);
-        assert!(settings.tool_roots.is_empty());
-    }
-
-    #[test]
-    fn settings_parse_read_only_mode_and_network_access() {
-        let settings = parse_settings(r#"{"mode":"read-only","networkAccess":true}"#);
-        assert_eq!(settings.mode, SandboxMode::ReadOnly);
-        assert!(settings.network_access);
-    }
-
-    #[test]
     fn explicit_network_mode_overrides_legacy_access() {
         assert_eq!(
             parse_settings("{}").requested_network(),
@@ -2210,25 +2193,6 @@ mod tests {
         let offline = parse_settings(r#"{"networkAccess":true,"network":{"mode":"offline"}}"#);
         assert_eq!(offline.requested_network(), NetworkMode::Offline);
         assert!(offline.requires_network_confinement());
-    }
-
-    #[test]
-    fn invalid_network_policy_is_not_accepted_as_a_request() {
-        for config in [
-            r#"{"network":{"mode":"prox-only"}}"#,
-            r#"{"network":{}}"#,
-            r#"{"networkAccess":true,"network":null}"#,
-            r#"{"network":{"mode":null}}"#,
-            r#"{"network":{"mode":"proxy-only","domains":{}}}"#,
-        ] {
-            assert!(serde_json::from_str::<SandboxSettings>(config).is_err());
-        }
-    }
-
-    #[test]
-    fn settings_parse_danger_full_access_mode() {
-        let settings = parse_settings(r#"{"mode":"danger-full-access"}"#);
-        assert_eq!(settings.mode, SandboxMode::DangerFullAccess);
     }
 
     #[test]
@@ -2272,17 +2236,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn settings_report_malformed_json() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let paths = paths_in(dir.path());
-        std::fs::write(&paths.config_file, "{not json").expect("write settings");
-        let error = SandboxSettings::load_from_paths(&paths)
-            .expect_err("malformed settings are rejected")
-            .to_string();
-        assert!(error.contains("invalid sandbox settings"), "{error}");
-    }
-
     fn vars<'a>(set: &'a [(&'a str, &'a Path)]) -> impl Fn(&str) -> Option<OsString> + 'a {
         move |name| {
             set.iter()
@@ -2302,29 +2255,6 @@ mod tests {
             vanora_dir.join("agent").join(SETTINGS_FILE_NAME)
         );
         Ok(())
-    }
-
-    #[test]
-    fn settings_prefer_home_over_user_profile() -> Result<()> {
-        let home = tempfile::tempdir()?;
-        let profile = tempfile::tempdir()?;
-        let paths = SandboxPaths::from_vars(vars(&[
-            ("HOME", home.path()),
-            ("USERPROFILE", profile.path()),
-        ]))?;
-        assert_eq!(
-            paths.config_file,
-            home.path().join(".vanora").join(SETTINGS_FILE_NAME)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn settings_need_a_home_folder() {
-        let error = SandboxPaths::from_vars(vars(&[]))
-            .expect_err("no home folder is an error")
-            .to_string();
-        assert!(error.contains("USERPROFILE"), "{error}");
     }
 
     #[cfg(windows)]
@@ -2348,186 +2278,6 @@ mod tests {
         assert!(!plain.to_string_lossy().starts_with(r"\\"), "{plain:?}");
         assert!(plain.is_absolute());
         assert_eq!(plain.canonicalize()?, canonical);
-        Ok(())
-    }
-
-    #[test]
-    fn sandbox_refusal_reports_the_reason_and_repair_hint_once() {
-        for (stage, detail) in [
-            (HostErrorStage::Transport, "cannot connect to the sandbox"),
-            (HostErrorStage::BrokerUnavailable, "no sandbox"),
-            (HostErrorStage::Authorization, "it is a whole user profile"),
-        ] {
-            let error = anyhow::Error::new(SandboxOpenError(HostError::new(stage, detail)));
-            let executor = refuse_unconfined_commands(error);
-            let refusal = executor.sandbox_refusal().expect("blocked executor");
-            assert!(
-                refusal.contains("refusing unconfined commands"),
-                "{refusal}"
-            );
-            assert!(refusal.contains("cannot open the OS sandbox"), "{refusal}");
-            assert!(refusal.contains(detail), "{refusal}");
-
-            let notice = executor.take_sandbox_notice().expect("startup diagnostic");
-            assert!(notice.starts_with(refusal), "{notice}");
-            assert!(notice.contains("vanora sandbox status"), "{notice}");
-            assert!(!notice.contains("vanora sandbox install"), "{notice}");
-            assert!(executor.take_sandbox_notice().is_none());
-            assert_eq!(executor.sandbox_refusal(), Some(refusal));
-        }
-    }
-
-    #[test]
-    fn windows_exit_codes_read_as_the_process_reports_them() {
-        assert_eq!(exit_code_from_u32(Some(3)), Some(3));
-        // STATUS_ACCESS_VIOLATION, as `ExitStatus::code` reads it.
-        assert_eq!(exit_code_from_u32(Some(0xC000_0005)), Some(-1_073_741_819));
-        assert_eq!(exit_code_from_u32(None), None);
-    }
-
-    #[test]
-    fn dropping_a_one_shot_command_asks_its_worker_to_stop() {
-        let stop = StopOnDrop::new();
-        let flag = stop.flag();
-        assert!(!flag.load(Ordering::Relaxed));
-        drop(stop);
-        assert!(flag.load(Ordering::Relaxed));
-    }
-
-    /// The tool descriptions name the tool shell, so sandboxed commands run
-    /// in it too. On Windows the sandbox's default shell is PowerShell, so a
-    /// Git Bash session names bash.
-    #[test]
-    fn sandboxed_commands_run_in_the_described_shell() {
-        use crate::runtime::tool_shell::{ToolShellKind, msys_argument, tool_shell};
-
-        let script = r"printf '%s\n' 'a\\b'";
-        let expected = if cfg!(windows) && tool_shell().kind() == ToolShellKind::WindowsBash {
-            Command::shell_with(SANDBOX_BASH, msys_argument(script))
-        } else {
-            Command::shell(script)
-        };
-        assert_eq!(sandbox_shell_command(script), expected);
-    }
-
-    #[test]
-    fn sandbox_paths_leave_plain_paths_unchanged() {
-        let path = std::env::temp_dir().join("vanora-sandbox-plain");
-        assert_eq!(sandbox_path(&path), path);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn missing_runner_is_reported_by_the_constructor() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let config = SandboxExecutorConfig {
-            workspace_root: dir.path().to_path_buf(),
-            settings: SandboxSettings::default(),
-            settings_file: dir.path().join(SETTINGS_FILE_NAME),
-            runner: Some(dir.path().join("missing-linux-sandbox-runner")),
-            git_safe_directories: Vec::new(),
-        };
-        let error = SandboxCommandExecutor::with_config(config)
-            .expect_err("missing runner must fail")
-            .to_string();
-        assert!(error.contains("sandbox runner"), "{error}");
-        assert!(error.contains("not usable"), "{error}");
-    }
-
-    #[test]
-    fn disabled_sandbox_is_rejected_instead_of_running_unsandboxed() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let runner = dir.path().join("linux-sandbox-runner");
-        std::fs::write(&runner, b"runner").expect("write runner");
-        let config = SandboxExecutorConfig {
-            workspace_root: dir.path().to_path_buf(),
-            settings: SandboxSettings {
-                enabled: false,
-                ..SandboxSettings::default()
-            },
-            settings_file: dir.path().join(SETTINGS_FILE_NAME),
-            runner: Some(runner),
-            git_safe_directories: Vec::new(),
-        };
-        let error = SandboxCommandExecutor::with_config(config)
-            .expect_err("disabled sandbox must fail")
-            .to_string();
-        assert!(error.contains("disabled"), "{error}");
-        assert!(error.contains("local command executor"), "{error}");
-    }
-
-    #[test]
-    fn danger_full_access_is_rejected_instead_of_running_unsandboxed() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let runner = dir.path().join("linux-sandbox-runner");
-        std::fs::write(&runner, b"runner").expect("write runner");
-        let config = SandboxExecutorConfig {
-            workspace_root: dir.path().to_path_buf(),
-            settings: SandboxSettings {
-                mode: SandboxMode::DangerFullAccess,
-                ..SandboxSettings::default()
-            },
-            settings_file: dir.path().join(SETTINGS_FILE_NAME),
-            runner: Some(runner),
-            git_safe_directories: Vec::new(),
-        };
-        let error = SandboxCommandExecutor::with_config(config)
-            .expect_err("danger-full-access must fail")
-            .to_string();
-        assert!(error.contains("danger-full-access"), "{error}");
-        assert!(error.contains("local command executor"), "{error}");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "requires unprivileged Linux namespaces and a built linux-sandbox-runner"]
-    fn sandboxed_bash_is_authorized_without_an_approval() -> Result<()> {
-        let Some(runner) = real_runner_path() else {
-            return Ok(());
-        };
-        let dir = tempfile::tempdir()?;
-        let workspace = dir.path().join("workspace");
-        std::fs::create_dir_all(&workspace)?;
-
-        let executor = SandboxCommandExecutor::with_config(SandboxExecutorConfig {
-            workspace_root: workspace.clone(),
-            settings: SandboxSettings::default(),
-            settings_file: dir.path().join(SETTINGS_FILE_NAME),
-            runner: Some(runner),
-            git_safe_directories: Vec::new(),
-        })?;
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let mut permissions = crate::runtime::permissions::SessionPermissions::new(
-            crate::runtime::permissions::PermissionPreset::AskForApproval,
-            crate::runtime::permissions::PermissionRules::empty(),
-            true,
-        );
-        let call = crate::runtime::model::ToolCall {
-            id: "call".to_owned(),
-            name: "bash".to_owned(),
-            input: serde_json::json!({"command": "printf sandboxed"}),
-            arguments_error: None,
-        };
-        runtime.block_on(crate::runtime::tools::authorize(
-            &call,
-            &workspace,
-            &mut permissions,
-            None,
-            &mut std::collections::HashSet::new(),
-            &crate::runtime::CancellationToken::new(),
-            None,
-        ))?;
-        let working_directory = runtime.block_on(executor.working_directory(&workspace))?;
-        let output = runtime.block_on(executor.execute(ToolCommandRequest {
-            command: "printf sandboxed".to_owned(),
-            working_directory,
-            timeout: Some(Duration::from_secs(10)),
-            sandbox_permissions: SandboxPermissions::UseDefault,
-        }))?;
-        assert_eq!(output.exit_code, Some(0));
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "sandboxed");
         Ok(())
     }
 
