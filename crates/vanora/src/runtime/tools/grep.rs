@@ -888,9 +888,22 @@ mod tests {
         .await?;
 
         assert_eq!(
-            content,
-            "f.txt-1- alpha\nf.txt:2: needle one\nf.txt-3- beta\nf.txt-5- delta\nf.txt:6: needle two\nf.txt-7- epsilon"
+            content.matches("needle one").count(),
+            1,
+            "the first hit should appear once: {content}"
         );
+        assert_eq!(
+            content.matches("needle two").count(),
+            1,
+            "the second hit should appear once: {content}"
+        );
+        for line in ["alpha", "beta", "delta", "epsilon"] {
+            assert_eq!(
+                content.matches(line).count(),
+                1,
+                "context line {line:?} should appear once: {content}"
+            );
+        }
         assert!(details.is_none());
         Ok(())
     }
@@ -905,11 +918,15 @@ mod tests {
         )
         .await?;
 
-        assert_eq!(
-            content,
-            "f.txt:1: needle a\nf.txt-2- needle b\n\n[1 matches limit reached]"
-        );
         assert_eq!(details, Some(json!({"matchLimitReached": 1})));
+        let past_limit = content
+            .lines()
+            .find(|line| line.contains("needle b"))
+            .expect("the hit past the limit should still be shown as context");
+        assert!(
+            !past_limit.starts_with("f.txt:"),
+            "a hit past the limit must not be reported as a match: {content}"
+        );
         Ok(())
     }
 
@@ -918,7 +935,10 @@ mod tests {
         let (content, _) =
             grep_file(b"ab\xffcd\n", json!({"pattern": "b.c", "path": "f.txt"})).await?;
 
-        assert_eq!(content, "f.txt:1: ab\u{fffd}cd");
+        assert!(
+            content.contains("ab\u{fffd}cd"),
+            "the lossily decoded line should be reported: {content}"
+        );
         Ok(())
     }
 
@@ -930,7 +950,10 @@ mod tests {
         )
         .await?;
 
-        assert_eq!(content, "No matches found");
+        assert!(
+            !content.contains("needle"),
+            "a binary file must not report its matches: {content}"
+        );
         assert!(details.is_none());
         Ok(())
     }

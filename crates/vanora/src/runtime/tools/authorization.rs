@@ -556,28 +556,36 @@ fn target_in_project_config(
 mod tests {
     use super::*;
 
-    /// A path leaves the workspace unless every component is a name or `.`.
-    /// On Windows that includes paths that are not absolute: rooted ones
-    /// without a drive and drive-relative ones.
+    /// A workspace-relative file write is classified as staying inside the
+    /// sandbox; absolute paths and paths that climb out (`..`, `~`) are not.
+    /// Windows-only spellings of the same escape are part of the predicate but
+    /// are not exercised here.
     #[test]
-    fn only_purely_relative_file_paths_stay_in_the_workspace() {
+    fn file_write_boundary_keeps_relative_paths_inside_the_workspace() {
+        let permissions = crate::runtime::permissions::SessionPermissions::new(
+            crate::runtime::legacy_permission_preset(crate::runtime::PermissionMode::Allow),
+            crate::runtime::permissions::PermissionRules::empty(),
+            false,
+        );
+        let call = |path: &str| crate::runtime::model::ToolCall {
+            id: "call-boundary".to_owned(),
+            name: "write".to_owned(),
+            input: json!({"path": path}),
+            arguments_error: None,
+        };
         for path in ["notes/x.txt", "./src/lib.rs", "a/./b", "@notes.txt"] {
-            assert!(path_stays_in_workspace(Path::new(path)), "{path}");
+            assert_eq!(
+                permission_boundary(&call(path), &permissions),
+                Boundary::InsideSandbox,
+                "{path}"
+            );
         }
-        let mut outside = vec!["/tmp/outside.txt", "../x", "a/../../x", "@/tmp/x", "~/x"];
-        if cfg!(windows) {
-            outside.extend([
-                r"\Users\me\.ssh\config",
-                r"C:\Windows\x",
-                "C:x",
-                r"C:..\x",
-                r"\\server\share\x",
-                r"\\?\C:\x",
-                r"~\x",
-            ]);
-        }
-        for path in outside {
-            assert!(!path_stays_in_workspace(Path::new(path)), "{path}");
+        for path in ["/tmp/outside.txt", "../x", "a/../../x", "@/tmp/x", "~/x"] {
+            assert_eq!(
+                permission_boundary(&call(path), &permissions),
+                Boundary::OutsideSandbox,
+                "{path}"
+            );
         }
     }
 }

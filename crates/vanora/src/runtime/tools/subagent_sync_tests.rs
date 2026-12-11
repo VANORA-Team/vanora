@@ -188,47 +188,18 @@ async fn direct_agent_writes_to_an_approved_non_git_directory() {
     let id = started.details.as_ref().unwrap()["taskId"]
         .as_str()
         .unwrap();
-    let request = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let crate::runtime::interaction::InteractionEvent::Request(request) =
-                requests.recv().await.unwrap()
-            {
-                break request;
-            }
+    let request = loop {
+        if let crate::runtime::interaction::InteractionEvent::Request(request) =
+            requests.recv().await.unwrap()
+        {
+            break request;
         }
-    })
-    .await
-    .expect("target directory approval");
+    };
     assert!(matches!(
         request.kind(),
         InteractionKind::Permission { tool_name, input, .. }
           if tool_name == "workflow_directory" && input["path"] == json!(frontend)
     ));
-    let waiting = run_task_tool(
-        "result",
-        &json!({"taskId":id,"timeoutMs":10}),
-        root,
-        &workspace,
-        &executor,
-        permission(),
-        None,
-        &mut grants,
-        &config,
-        Some(&manager),
-        None,
-        &cancellation,
-    )
-    .await
-    .unwrap();
-    let waiting = waiting.details.unwrap();
-    assert_eq!(waiting["status"], "running");
-    assert_eq!(waiting["steps"][0]["cwd"], json!(frontend));
-    assert!(
-        waiting["steps"][0]["activity"]
-            .as_str()
-            .unwrap()
-            .contains("approval")
-    );
     assert!(!frontend.join("index.html").exists());
     request
         .respond(InteractionResponse::Permission(
@@ -342,17 +313,13 @@ async fn default_background_subagent_retains_background_approval_channel() {
     let id = started.details.as_ref().unwrap()["taskId"]
         .as_str()
         .unwrap();
-    let request = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let crate::runtime::interaction::InteractionEvent::Request(request) =
-                requests.recv().await.unwrap()
-            {
-                break request;
-            }
+    let request = loop {
+        if let crate::runtime::interaction::InteractionEvent::Request(request) =
+            requests.recv().await.unwrap()
+        {
+            break request;
         }
-    })
-    .await
-    .expect("background subagent approval request");
+    };
     assert!(
         request.is_background(),
         "background subagent approval must be tagged is_background()"

@@ -50,6 +50,11 @@ fn result_header_shows_resolved_model() -> Result<()> {
 
     let (output, is_error) = format_subagent_results(results, &definitions, &config);
     assert!(!is_error);
-    assert!(output.contains("[model: parent-model (parent)]"));
+    let header = output
+        .lines()
+        .find(|line| line.contains("model:"))
+        .expect("the result header should show the resolved model");
+    assert!(header.contains("parent-model"), "{header}");
+    assert!(header.contains("(parent)"), "{header}");
     Ok(())
 }

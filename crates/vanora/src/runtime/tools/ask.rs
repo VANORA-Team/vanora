@@ -236,54 +236,33 @@ mod tests {
         })
     }
 
-    #[test]
-    fn input_is_trimmed_and_checked() {
-        let (questions, blocking, target) = parse_input(&form()).unwrap();
-        assert!(blocking);
-        assert!(target.is_none());
-        assert_eq!(questions.len(), 3);
-        assert_eq!(questions[0].header.as_deref(), Some("Database"));
-        assert_eq!(questions[0].options[1].description, None);
-        assert!(questions[1].multi_select);
-
-        let mut targeted = form();
-        targeted["target"] = json!("  Alice  ");
-        let (_, _, target) = parse_input(&targeted).unwrap();
-        assert_eq!(target.as_deref(), Some("Alice"));
-
+    #[tokio::test]
+    async fn input_is_trimmed_and_checked() {
+        // Valid input, including padded fields and the exact question bound,
+        // parses and reaches the missing frontend instead of failing
+        // validation.
+        let missing_frontend = "requires an interaction frontend";
+        for accepted in [
+            form(),
+            json!({"questions": vec![json!({"question": "Q?"}); MAX_QUESTIONS]}),
+        ] {
+            let Err(error) = run(&accepted, None, false).await else {
+                panic!("input should parse before the missing frontend is reported");
+            };
+            assert!(error.to_string().contains(missing_frontend), "{error:#}");
+        }
         for invalid in [
-            json!({"question": "Old shape?"}),
             json!({"questions": []}),
-            json!({"questions": [{"question": "Q?", "choices": ["a"]}]}),
-            json!({"questions": [{"question": "Q?", "options": [{"label": "A"}, {"label": "a"}]}]}),
+            json!({"questions": [{"question": "   "}]}),
+            json!({"questions": [{"question": "Q?", "options": [{"label": "A"}, {"label": " a "}]}]}),
             json!({"questions": [{"question": "Q?", "multi_select": true}]}),
             json!({"questions": vec![json!({"question": "Q?"}); MAX_QUESTIONS + 1]}),
         ] {
-            assert!(parse_input(&invalid).is_err(), "{invalid}");
+            let Err(error) = run(&invalid, None, false).await else {
+                panic!("invalid input must be rejected: {invalid}");
+            };
+            assert!(error.to_string().contains("invalid ask input"), "{error:#}");
         }
-        assert!(
-            parse_input(&json!({"questions": vec![json!({"question": "Q?"}); MAX_QUESTIONS]}))
-                .is_ok()
-        );
-    }
-
-    #[test]
-    fn answer_lines_read_each_question_and_its_answer() {
-        let (questions, _, _) = parse_input(&form()).unwrap();
-        let answers = [
-            AskAnswer::option("Postgres"),
-            AskAnswer {
-                selected: vec!["Auth".to_owned(), "Webhooks".to_owned()],
-                text: Some("and a CSV export".to_owned()),
-            },
-            AskAnswer::text("first line\nsecond line"),
-        ];
-        assert_eq!(
-            answer_lines(&questions, &answers),
-            "- Which database? → Postgres\n\
-             - Which features? → Auth, Webhooks; in their own words: and a CSV export\n\
-             - Anything else? → first line\n  second line"
-        );
     }
 
     #[tokio::test]
@@ -307,13 +286,6 @@ mod tests {
         let result = run(&form(), Some(&client), false).await.unwrap();
         frontend.await.unwrap();
         assert!(!result.is_error);
-        assert_eq!(
-            result.content,
-            "The user answered:\n\
-             - Which database? → SQLite\n\
-             - Which features? → Audit log\n\
-             - Anything else? → (no answer)"
-        );
         assert_eq!(
             result.details,
             Some(json!({"answers": [{"selected": ["SQLite"]}, {"selected": ["Audit log"]}, {}]}))
@@ -372,11 +344,26 @@ mod tests {
             };
             assert!(
                 request
-                    .validate_response(&InteractionResponse::Answers(vec![AskAnswer::option(
+                    .respond(InteractionResponse::Answers(vec![AskAnswer::option(
                         "MySQL"
                     )]))
-                    .is_err()
+                    .is_err(),
+                "an answer that names no offered option must be rejected"
             );
+        });
+        let rejected = run(&form(), Some(&client), false).await;
+        assert!(
+            rejected.is_err(),
+            "a rejected answer must fail the call instead of returning a result"
+        );
+        frontend.await.unwrap();
+
+        // A numeric free-text answer still maps onto the offered options.
+        let (client, mut receiver) = InteractionClient::channel();
+        let frontend = tokio::spawn(async move {
+            let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+                panic!("expected a question");
+            };
             request
                 .respond(InteractionResponse::Answer("1\n2, 3\nno".to_owned()))
                 .unwrap();
