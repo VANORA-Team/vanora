@@ -944,7 +944,7 @@ pub fn continuation_prompt(goal: &Goal) -> String {
          Time spent: {}s\n\n\
          Work from evidence. The current worktree, command output, test results, and external state \
          are authoritative; previous conversation only helps locate the work.\n\
-         No-progress check: classify the previous turn as progress, a verified wait, or no progress. \
+         No-progress check: classify the previous turn as concrete progress or no progress. \
          Restating status or an unexecuted plan is no progress. Three consecutive empty automatic \
          responses block the goal.\n\n\
          Completion audit: before marking the goal complete, treat completion as unproven. Derive \

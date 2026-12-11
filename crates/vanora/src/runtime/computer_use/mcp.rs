@@ -755,6 +755,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timed_desktop_actions_are_rejected_before_dispatch() {
+        let reply = desktop()
+            .execute(
+                &json!({
+                    "action":"act", "desktopSessionId":"session", "frameId":"frame",
+                    "actions":[{"type":"click","x":0,"y":0},{"type":"wait","durationMs":1}]
+                }),
+                &CancellationToken::new(),
+                None,
+                None,
+            )
+            .await;
+        assert!(matches!(reply, Reply::Error { error } if error.code == ErrorCode::InvalidRequest));
+    }
+
+    #[tokio::test]
     async fn eof_ends_the_connection_during_a_blocked_write() -> Result<()> {
         let (server, client) = duplex(64);
         let (input, output) = split(server);
@@ -971,7 +987,7 @@ mod tests {
                     2,
                     json!({
                         "action":"act","desktopSessionId":session_id,"frameId":"frame",
-                        "actions":[{"type":"wait","durationMs":10000}]
+                        "actions":[{"type":"click","x":0,"y":0}]
                     }),
                 ),
             )

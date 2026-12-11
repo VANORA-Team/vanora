@@ -5,6 +5,9 @@ test desktop or a user-selected local desktop source (native apps, web pages,
 simulators, or terminal TUIs). The helper runs on the machine owning the
 graphical session. See [Design](computer-use-design.md).
 
+Model action batches support input such as clicks, key presses, and text entry.
+A batch containing a timed `wait` is rejected before any input is sent.
+
 ## Enable a test desktop
 
 Create `~/.vanora/computer-use.json` on the execution host (or set

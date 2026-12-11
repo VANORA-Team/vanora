@@ -1,5 +1,7 @@
 //! `bash` tool: command execution, streaming output, and background sessions.
 
+mod wait;
+
 use super::{
     ToolOutputEventEmitter, ToolResult, bash_timeout, format_size, sandbox_permissions_arg,
     string_arg, truncation_details, tty_arg, validate_escalation,
@@ -215,6 +217,14 @@ pub(super) async fn run_shell(
         None
     };
     let command_text = string_arg(input, "command")?;
+    if let Some(program) = wait::explicit_wait(
+        command_text,
+        crate::runtime::tool_shell::tool_shell().kind(),
+    ) {
+        bail!(
+            "Explicit waiting with `{program}` is disabled. Take a useful action or return control."
+        );
+    }
     let timeout = bash_timeout(input)?;
     let sandbox_permissions = sandbox_permissions_arg(input)?;
     validate_escalation(input, sandbox_permissions)?;
@@ -1451,7 +1461,11 @@ mod desktop_tests {
             started: std::sync::Arc::clone(&started),
         };
         let cancel = CancellationToken::new();
-        let input = json!({ "command": "sleep 30", "yield_time_ms": 5000 });
+        let command = match crate::runtime::tool_shell::tool_shell().kind() {
+            crate::runtime::tool_shell::ToolShellKind::WindowsPowerShell => "[Console]::ReadLine()",
+            _ => "IFS= read -r line",
+        };
+        let input = json!({ "command": command, "yieldMs": 5000 });
         let mut emit = |_| Ok(());
         let mut fut = Box::pin(run_shell(
             &input,

@@ -20,7 +20,7 @@ use std::{
 };
 
 use crate::protocol::computer_use::{
-    Access, AccessibilityTree, ErrorCode, Failure, Grant, HelperCommand, HelperReply,
+    Access, AccessibilityTree, Action, ErrorCode, Failure, Grant, HelperCommand, HelperReply,
     InvokableElement, Observation, Reply, Request, Scope, SessionInfo, SessionState, Source,
     TargetKind, valid_windows_desktop_sid, windows_desktop_pipe_path,
 };
@@ -517,6 +517,16 @@ impl DesktopTool {
             Ok(request) => request,
             Err(_) => return failure(ErrorCode::InvalidRequest, "Invalid computer_use arguments."),
         };
+        if let Request::Act { actions, .. } = &request
+            && actions
+                .iter()
+                .any(|action| matches!(action, Action::Wait { .. }))
+        {
+            return failure(
+                ErrorCode::InvalidRequest,
+                "Timed desktop waits are disabled.",
+            );
+        }
         if matches!(request, Request::Open { .. }) {
             return self
                 .open(request, cancellation, interaction, image_limits)
@@ -1333,8 +1343,7 @@ fn definition(
         input("drag",json!({"path":{"type":"array","minItems":2,"maxItems":64,"items":point}}),&["path"]),
         input("scroll",json!({"x":pixel,"y":pixel,"deltaX":{"type":"integer"},"deltaY":{"type":"integer"}}),&["x","y","deltaX","deltaY"]),
         input("keypress",json!({"key":{"type":"string"},"modifiers":{"type":"array","items":{"enum":["Ctrl","Shift","Alt","Meta"]}},"holdMs":pixel}),&["key"]),
-        input("type",json!({"text":{"type":"string"},"method":{"enum":methods}}),&["text"]),
-        input("wait",json!({"durationMs":pixel}),&["durationMs"])
+        input("type",json!({"text":{"type":"string"},"method":{"enum":methods}}),&["text"])
     ]}});
     let mut open = json!({"source":{"type":"object","oneOf":sources},"access":{"enum":["observe","control"]},"purpose":{"type":"string"}});
     if clipboard_write {

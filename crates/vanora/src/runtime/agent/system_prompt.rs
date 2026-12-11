@@ -20,6 +20,12 @@ const SYSTEM_PROMPT_AFTER_SHELL: &str = concat!(
     "and do not retry a denied side effect through another tool.",
 );
 
+const NO_IDLE_WAITING: &str = concat!(
+    "Use tools for work that advances the request. Do not issue sleep commands, timed wait ",
+    "actions, or repeated status queries just to pass time. If you have no useful action ",
+    "this turn, return control.",
+);
+
 pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> String {
     let has = |name| visible_tools.iter().any(|tool| tool.name == name);
     let delegation = has("agent") || has("workflow") || has("list_agents");
@@ -35,6 +41,8 @@ pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> Str
         prompt.push_str("\n\n");
         prompt.push_str(crate::runtime::html_preview::VISUALIZE_SKILL);
     }
+    prompt.push_str("\n\n");
+    prompt.push_str(NO_IDLE_WAITING);
     prompt
 }
 

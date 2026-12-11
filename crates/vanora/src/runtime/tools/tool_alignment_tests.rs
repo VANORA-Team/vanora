@@ -715,6 +715,52 @@ async fn bash_drains_output_after_exit_before_finalizing() -> Result<()> {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn bash_rejects_explicit_wait_commands_but_allows_literal_data() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let executor = LocalToolCommandExecutor::default();
+    let cancellation = CancellationToken::new();
+    let mut emit = |_event: AgentEvent| Ok(());
+    for command in [
+        "sleep 0",
+        "wait",
+        "if true; then sleep 0; fi",
+        "bash -lc 'command sleep 0'",
+    ] {
+        let error = run_shell(
+            &json!({"command": command}),
+            &root,
+            &executor,
+            None,
+            &cancellation,
+            "explicit-wait",
+            &mut emit,
+        )
+        .await
+        .err()
+        .expect("the shell tool must reject the explicit wait");
+        assert!(
+            error.to_string().contains("Explicit waiting"),
+            "{command}: {error:#}"
+        );
+    }
+    let result = run_shell(
+        &json!({"command": "printf '%s' 'literal; sleep 0'"}),
+        &root,
+        &executor,
+        None,
+        &cancellation,
+        "literal-wait-text",
+        &mut emit,
+    )
+    .await?;
+    assert!(!result.is_error);
+    assert!(result.content.contains("literal; sleep 0"));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn bash_handoff_keeps_a_split_utf8_sequence() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;
@@ -723,7 +769,7 @@ async fn bash_handoff_keeps_a_split_utf8_sequence() -> Result<()> {
     let mut emit = |_event: AgentEvent| Ok(());
     let start = run_shell(
         &json!({
-            "command": "printf '\\342'; sleep 0.4; printf '\\202\\254'",
+            "command": "printf '\\342'; IFS= read -r line; printf '\\202\\254'",
             "yieldMs": 250
         }),
         &root,
@@ -736,6 +782,15 @@ async fn bash_handoff_keeps_a_split_utf8_sequence() -> Result<()> {
     .await?;
     let session_id = process_session_id(&start.content);
     let mut output = start.content;
+    let written = run_write_stdin(
+        &json!({"sessionId": session_id, "chars": "continue\n", "yieldMs": 0}),
+        &executor,
+        &cancellation,
+        "call-process-utf8-input",
+        &mut emit,
+    )
+    .await?;
+    output.push_str(&written.content);
     for _ in 0..5 {
         let read = run_write_stdin(
             &json!({"sessionId": session_id, "yieldMs": 250}),
@@ -872,7 +927,7 @@ async fn process_results_carry_the_session_state_as_fields() -> Result<()> {
 
     let start = run_shell(
         &json!({
-            "command": "IFS= read -r line; printf 'received: %s' \"$line\"; sleep 5",
+            "command": "IFS= read -r line; printf 'received: %s' \"$line\"; IFS= read -r line",
             "yieldMs": 250,
         }),
         &root,
@@ -949,7 +1004,7 @@ async fn bash_honors_multi_second_yield_and_stop_background_session() -> Result<
 
     // A backgrounded session can be stopped via stop_background_session.
     let bg = run_shell(
-        &json!({"command": "printf 'started\\n'; sleep 30", "yieldMs": 250}),
+        &json!({"command": "printf 'started\\n'; IFS= read -r line", "yieldMs": 250}),
         &root,
         &executor,
         None,
@@ -991,7 +1046,7 @@ async fn command_start_and_output_poll_use_bounded_waits() -> Result<()> {
     .expect("start rejects a wait below its 250 ms floor");
 
     let start = run_shell(
-        &json!({"command": "sleep 5", "yieldMs": 250}),
+        &json!({"command": "IFS= read -r line", "yieldMs": 250}),
         &root,
         &executor,
         None,

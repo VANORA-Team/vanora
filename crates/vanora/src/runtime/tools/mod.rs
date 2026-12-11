@@ -2214,8 +2214,9 @@ async fn run_subagents(
                 outcome != BackgroundSubagentMessageOutcome::Accepted,
             ));
         }
-        Some(action @ ("result" | "wait")) => {
-            validate_background_control_input(input, action)?;
+        Some("wait") => bail!("Explicit waiting for a subagent is disabled"),
+        Some("result") => {
+            validate_background_control_input(input, "result")?;
             let manager = background_subagents
                 .context("background subagent lifecycle is unavailable in this agent")?;
             let task_id = background_task_id(input)?;
@@ -2745,7 +2746,7 @@ fn validate_background_control_input(input: &Value, action: &str) -> Result<()> 
         .as_object()
         .context("subagent lifecycle input must be a JSON object")?;
     let allowed_fields: &[&str] = match action {
-        "wait" | "result" => &["action", "taskId", "timeoutMs"],
+        "result" => &["action", "taskId", "timeoutMs"],
         "message" => &["action", "taskId", "message", "mode"],
         _ => &["action", "taskId"],
     };
@@ -2759,14 +2760,6 @@ fn validate_background_control_input(input: &Value, action: &str) -> Result<()> 
         bail!("subagent lifecycle action must be {action:?}");
     }
     background_task_id(input)?;
-    if let Some(value) = object.get("timeoutMs")
-        && action == "wait"
-        && value
-            .as_u64()
-            .is_none_or(|value| value > MAX_BACKGROUND_SUBAGENT_WAIT.as_millis() as u64)
-    {
-        bail!("subagent wait timeoutMs must be an integer from 0 to 30000");
-    }
     if action == "message" {
         if object
             .get("message")
