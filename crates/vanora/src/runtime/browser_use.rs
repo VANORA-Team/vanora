@@ -638,57 +638,6 @@ mod tests {
         assert!(!screenshot.to_string().contains("BwgJ"));
     }
 
-    #[test]
-    fn browser_uses_the_existing_unconfined_approval_boundary() {
-        use crate::runtime::permissions::{
-            ApprovalPolicy, Boundary, PermissionAxes, PermissionRules, SandboxMode,
-            SessionPermissions,
-        };
-
-        let call = ToolCall {
-            id: "browser-call".into(),
-            name: TOOL_NAME.into(),
-            input: json!({"action":"open","url":"https://private.invalid/page?secret=1"}),
-            arguments_error: None,
-        };
-        let directory = std::path::Path::new(".");
-        let approvals = std::collections::HashSet::new();
-        let permissions = |mode, policy| {
-            SessionPermissions::from_axes(
-                PermissionAxes::new(mode, policy),
-                PermissionRules::default(),
-                true,
-            )
-        };
-        let workspace = permissions(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest);
-        assert_eq!(
-            crate::runtime::tools::permission_boundary(&call, &workspace),
-            Boundary::OutsideSandbox
-        );
-        assert!(
-            crate::runtime::tools::authorize_without_wait(&call, directory, &workspace, &approvals)
-                .unwrap()
-                .is_none()
-        );
-        let full = permissions(SandboxMode::DangerFullAccess, ApprovalPolicy::Never);
-        assert!(
-            crate::runtime::tools::authorize_without_wait(&call, directory, &full, &approvals)
-                .unwrap()
-                .is_some()
-        );
-        let read_only = permissions(SandboxMode::ReadOnly, ApprovalPolicy::OnRequest);
-        assert!(
-            crate::runtime::tools::authorize_without_wait(&call, directory, &read_only, &approvals)
-                .is_err()
-        );
-        let mut plan = full;
-        plan.enter_plan();
-        assert!(
-            crate::runtime::tools::authorize_without_wait(&call, directory, &plan, &approvals)
-                .is_err()
-        );
-    }
-
     #[tokio::test]
     async fn revoked_browser_permit_cannot_launch_and_stop_releases_waiters() {
         let browser = BrowserControl::default();

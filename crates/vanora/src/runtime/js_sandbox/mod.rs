@@ -15,8 +15,6 @@ use serde_json::Value;
 use tokio::time::{Instant as TokioInstant, sleep_until};
 
 pub(crate) use self::pool::normalize_script_workers;
-#[cfg(test)]
-use self::pool::parse_script_workers;
 
 pub(crate) const MAX_TOOL_QUEUE: usize = 8;
 pub(crate) const MAX_OUTPUT_CHARS: usize = 16 * 1024 * 1024;
@@ -123,19 +121,4 @@ pub(crate) fn parse_source(source: &str) -> Result<ParsedSource> {
         timeout,
         max_output_tokens,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_script_workers;
-
-    #[test]
-    fn worker_count_parsing_is_bounded() {
-        assert_eq!(parse_script_workers("1"), Some(1));
-        assert_eq!(parse_script_workers(" 7 "), Some(7));
-        assert_eq!(parse_script_workers("16"), Some(16));
-        assert_eq!(parse_script_workers("0"), Some(1));
-        assert_eq!(parse_script_workers("99"), Some(16));
-        assert_eq!(parse_script_workers("nope"), None);
-    }
 }

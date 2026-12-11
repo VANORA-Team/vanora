@@ -30,16 +30,6 @@ const DEFAULT_SYNC_CPU_LIMIT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 static TEST_SYNC_CPU_LIMIT_MS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(test)]
-pub(crate) fn set_test_sync_cpu_limit(limit: Option<Duration>) {
-    TEST_SYNC_CPU_LIMIT_MS.store(
-        limit.map_or(0, |duration| {
-            duration.as_millis().min(u128::from(u64::MAX)) as u64
-        }),
-        Ordering::Release,
-    );
-}
-
 fn sync_cpu_limit() -> Duration {
     #[cfg(test)]
     {

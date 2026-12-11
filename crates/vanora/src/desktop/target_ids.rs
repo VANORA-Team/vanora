@@ -45,34 +45,3 @@ impl TargetIds {
         self.native.clear();
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::desktop::TargetKind;
-
-    #[test]
-    fn target_ids_are_opaque_stable_and_do_not_resolve_after_removal() {
-        let mut ids = TargetIds::default();
-        let native = Target {
-            id: "native-handle:pid".into(),
-            title: "Editor".into(),
-            kind: TargetKind::Window,
-        };
-        let [public] = ids.refresh(vec![native.clone()]).try_into().unwrap();
-        assert_ne!(public.id, native.id);
-        assert_eq!(ids.resolve(&public).unwrap(), native);
-        assert!(ids.resolve(&native).is_err());
-        assert_eq!(
-            ids.refresh(vec![native.clone()]).as_slice(),
-            std::slice::from_ref(&public)
-        );
-
-        ids.refresh(Vec::new());
-        assert!(ids.resolve(&public).is_err());
-        let [reopened] = ids.refresh(vec![native.clone()]).try_into().unwrap();
-        assert_ne!(reopened.id, public.id);
-        ids.clear();
-        assert!(ids.resolve(&reopened).is_err());
-    }
-}

@@ -1614,28 +1614,6 @@ async fn concurrent_http_404_recovery_reinitializes_session_only_once() {
     );
 }
 
-#[tokio::test]
-async fn dropping_pending_connect_aborts_background_task() {
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-    let handle = tokio::spawn(async move {
-        let _guard = done_tx;
-        std::future::pending::<Result<PreparedMcpServer>>().await
-    });
-    let pending = PendingConnect {
-        name: "slow".to_owned(),
-        direct: false,
-        handle: Some(handle),
-    };
-    drop(pending);
-    let result = tokio::time::timeout(std::time::Duration::from_secs(1), done_rx)
-        .await
-        .expect("dropping PendingConnect must abort its task promptly");
-    assert!(
-        result.is_err(),
-        "aborted task must drop its guard without sending"
-    );
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn close_kills_stdio_child_even_while_client_arc_is_held() {

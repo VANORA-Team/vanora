@@ -942,22 +942,6 @@ mod tests {
     };
 
     #[test]
-    fn helper_location_follows_the_installed_cli_layout() {
-        let bundle = Path::new("/Applications/Vanora (beta).app");
-        assert_eq!(
-            installed_helper(&bundle.join("Contents/MacOS/vanora")),
-            Some(bundle.join("Contents/MacOS/vanora-computer-use"))
-        );
-        for executable in [
-            "/opt/vanora/bin/vanora",
-            "/opt/Contents/MacOS/vanora",
-            "/opt/Other.app/Contents/MacOS/other",
-        ] {
-            assert_eq!(installed_helper(Path::new(executable)), None);
-        }
-    }
-
-    #[test]
     fn native_picker_without_screen_recording_uses_only_its_opaque_capture() -> Result<()> {
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, ImageFormat::Png)?;

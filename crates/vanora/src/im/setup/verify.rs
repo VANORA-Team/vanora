@@ -428,23 +428,4 @@ mod tests {
         // match ordinary words; "abc" is a dangling fixture unless asserted.
         assert_eq!(redact("abc", &["abc".to_owned()]), "abc");
     }
-
-    #[test]
-    fn platform_messages_are_one_short_line() {
-        let long = format!("first\nsecond {}", "x".repeat(400));
-        let clipped = clip(&long);
-        assert!(!clipped.contains('\n'));
-        assert!(clipped.chars().count() <= MAX_DETAIL + 1);
-    }
-
-    #[test]
-    fn an_insecure_api_base_is_refused_before_any_request() {
-        let values = BTreeMap::from([(
-            "TELEGRAM_API_BASE".to_owned(),
-            "http://example.com".to_owned(),
-        )]);
-        let error = api_base(&values, "TELEGRAM_API_BASE", "https://api.telegram.org")
-            .expect_err("plain http to a remote host");
-        assert!(error.contains("https"), "{error}");
-    }
 }

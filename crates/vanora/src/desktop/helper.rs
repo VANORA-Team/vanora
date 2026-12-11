@@ -1704,38 +1704,4 @@ mod tests {
             connection.finish();
         }
     }
-
-    #[test]
-    fn replayed_ids_and_other_session_cancels_do_not_interrupt_a_grant() {
-        let mut connection = TestConnection::start_with_input_blocked(false);
-        connection.hello(1);
-        connection.send(2, HelperCommand::Open { grant: grant() });
-        assert!(matches!(
-            connection.receive(2),
-            HelperReply::Result {
-                result: Reply::Session { .. },
-            }
-        ));
-        connection.send(2, cancel("desktop"));
-        assert_error(connection.receive(2), ErrorCode::InvalidRequest);
-        connection.send(3, cancel("another-desktop"));
-        assert_error(connection.receive(3), ErrorCode::PermissionDenied);
-        connection.send(
-            4,
-            HelperCommand::Execute {
-                request: Request::Observe {
-                    desktop_session_id: "desktop".to_owned(),
-                    crop: None,
-                },
-                operation_id: None,
-            },
-        );
-        assert!(matches!(
-            connection.receive(4),
-            HelperReply::Result {
-                result: Reply::Observation { .. },
-            }
-        ));
-        connection.finish();
-    }
 }

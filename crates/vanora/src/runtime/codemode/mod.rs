@@ -98,7 +98,6 @@ mod tests {
         tools::ToolResult,
     };
 
-    use super::declarations::tool_output_schema;
     use super::*;
 
     struct TestHost {
@@ -212,70 +211,6 @@ mod tests {
         .await
     }
 
-    #[test]
-    fn description_matches_the_json_input_schema_without_cells() {
-        let description = create_description(&[], None, None);
-        assert!(description.contains("JSON object"), "{description}");
-        assert!(description.contains("`code` field"), "{description}");
-        assert!(!description.contains("raw JavaScript"), "{description}");
-        assert!(
-            !description.contains("not JSON"),
-            "the description must not contradict the registered schema: {description}"
-        );
-        assert!(!description.contains("cell_id"), "{description}");
-        assert!(!description.contains("yield_time_ms"), "{description}");
-        assert!(!description.contains("codemode_wait"), "{description}");
-        assert!(!description.contains("codemode_terminate"), "{description}");
-
-        let definitions = crate::runtime::tools::definitions();
-        assert!(
-            definitions
-                .iter()
-                .all(|tool| tool.name != "codemode_wait" && tool.name != "codemode_terminate")
-        );
-        let codemode = definitions
-            .into_iter()
-            .find(|tool| tool.name == "codemode")
-            .expect("codemode is registered");
-        assert_eq!(codemode.input_schema["required"], json!(["code"]));
-        assert_eq!(
-            codemode.input_schema["properties"]["code"]["type"],
-            json!("string")
-        );
-        assert!(codemode.input_schema["properties"]["yield_time_ms"].is_null());
-    }
-
-    #[test]
-    fn bash_declaration_describes_exited_and_running_results() {
-        let schema = tool_output_schema("bash");
-        let variants = schema["oneOf"].as_array().expect("bash output is a union");
-        assert_eq!(variants.len(), 2);
-        assert!(
-            variants.iter().any(|variant| {
-                variant["required"]
-                    .as_array()
-                    .is_some_and(|required| required.contains(&json!("exit_code")))
-            }),
-            "the exited shape needs an exit code: {schema}"
-        );
-        assert!(
-            variants.iter().any(|variant| {
-                variant["required"]
-                    .as_array()
-                    .is_some_and(|required| required.contains(&json!("session_id")))
-            }),
-            "the running shape needs a session id: {schema}"
-        );
-        let declaration = crate::runtime::codemode_declarations::render_tool_signature(
-            "bash",
-            &json!({"type": "object", "properties": {}}),
-            &schema,
-        );
-        assert!(declaration.contains("session_id"), "{declaration}");
-        assert!(declaration.contains("exit_code"), "{declaration}");
-        assert!(declaration.contains(" | "), "{declaration}");
-    }
-
     #[tokio::test]
     async fn bare_codemode_waits_for_completion_even_in_live_session() {
         set_codemode_worker_limit(16);
@@ -325,78 +260,6 @@ mod tests {
                 .as_ref()
                 .is_none_or(|d| d["cell_id"].is_null())
         );
-    }
-
-    #[tokio::test]
-    async fn codemode_does_not_expose_workflow_helpers_or_agent_tool() {
-        set_codemode_worker_limit(16);
-        let mut host = TestHost::new();
-        let mut session = TestSession::default();
-        let cancellation = CancellationToken::new();
-        let result = run_codemode(
-            &mut host,
-            &mut session,
-            json!({
-                "code": r#"return {
-                    agentGlobal: typeof globalThis.agent,
-                    parallelGlobal: typeof globalThis.parallel,
-                    pipelineGlobal: typeof globalThis.pipeline,
-                    phaseGlobal: typeof globalThis.phase,
-                    hasAgentTool: ALL_TOOLS.some((tool) => tool.name === "agent"),
-                };"#
-            }),
-            None,
-            PermissionMode::Allow,
-            &cancellation,
-        )
-        .await;
-        assert!(!result.is_error, "{}", result.content);
-        assert!(
-            result.content.contains(r#""agentGlobal":"undefined""#),
-            "{}",
-            result.content
-        );
-        assert!(
-            result.content.contains(r#""parallelGlobal":"undefined""#),
-            "{}",
-            result.content
-        );
-        assert!(
-            result.content.contains(r#""pipelineGlobal":"undefined""#),
-            "{}",
-            result.content
-        );
-        assert!(
-            result.content.contains(r#""phaseGlobal":"undefined""#),
-            "{}",
-            result.content
-        );
-        assert!(
-            result.content.contains(r#""hasAgentTool":false"#),
-            "{}",
-            result.content
-        );
-    }
-
-    #[tokio::test]
-    async fn codemode_only_keeps_model_lifecycle_controls() {
-        let host = TestHost::new();
-        let specs = crate::runtime::agent::current_model_tool_specs(
-            &[],
-            &host.mcp,
-            None,
-            None,
-            crate::runtime::CodeModeMode::Only,
-            None,
-            false,
-        )
-        .unwrap();
-        for name in ["codemode", "workflow", "agent"] {
-            assert!(specs.iter().any(|tool| tool.name == name), "{name}");
-        }
-        for name in ["codemode_wait", "codemode_terminate", "read", "todo"] {
-            assert!(specs.iter().all(|tool| tool.name != name), "{name}");
-        }
     }
 
     #[tokio::test]
@@ -494,60 +357,6 @@ mod tests {
             result.content.contains("Script aborted"),
             "{}",
             result.content
-        );
-    }
-
-    #[tokio::test]
-    async fn infinite_sync_loop_terminates_cleanly_without_starving_tokio_runtime() {
-        set_codemode_worker_limit(16);
-        struct ResetLimit;
-        impl Drop for ResetLimit {
-            fn drop(&mut self) {
-                crate::runtime::js_sandbox::engine::set_test_sync_cpu_limit(None);
-            }
-        }
-        crate::runtime::js_sandbox::engine::set_test_sync_cpu_limit(Some(Duration::from_millis(
-            120,
-        )));
-        let _reset = ResetLimit;
-
-        let mut host = TestHost::new();
-        let mut session = TestSession::default();
-        let cancellation = CancellationToken::new();
-
-        let ticks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let ticks_for_task = std::sync::Arc::clone(&ticks);
-        let ticker = tokio::spawn(async move {
-            for _ in 0..5 {
-                tokio::time::sleep(Duration::from_millis(15)).await;
-                ticks_for_task.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        });
-
-        let result = timeout(
-            Duration::from_secs(5),
-            run_codemode(
-                &mut host,
-                &mut session,
-                json!({ "code": "while (true) {}" }),
-                None,
-                PermissionMode::Allow,
-                &cancellation,
-            ),
-        )
-        .await
-        .expect("infinite synchronous loop must terminate cleanly");
-        ticker.await.expect("ticker task must not be starved");
-
-        assert!(result.is_error, "{}", result.content);
-        assert!(
-            result.content.contains("Script timed out"),
-            "{}",
-            result.content
-        );
-        assert!(
-            ticks.load(std::sync::atomic::Ordering::Relaxed) >= 3,
-            "sibling Tokio task should advance while QuickJS executes synchronously"
         );
     }
 

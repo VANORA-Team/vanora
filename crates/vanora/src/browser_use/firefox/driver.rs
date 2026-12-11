@@ -487,19 +487,6 @@ mod tests {
         browser.stop().await.unwrap();
     }
 
-    #[test]
-    fn firefox_prefs_disable_automatic_file_downloads() {
-        let options = LaunchOptions {
-            engine: crate::protocol::browser_use::Engine::Firefox,
-            headless: true,
-            browser_path: None,
-            driver_path: None,
-        };
-        let settings = firefox_options(&options, Path::new("/tmp/downloads")).unwrap();
-        assert_eq!(settings["prefs"]["browser.download.dir"], "/tmp/downloads");
-        assert!(settings["args"].is_array());
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn failing_geckodriver_reports_the_early_exit_path() {

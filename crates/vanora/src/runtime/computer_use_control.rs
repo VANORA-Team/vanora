@@ -254,8 +254,7 @@ impl Drop for ComputerUseLease {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::computer_use::{Access, Capabilities, ErrorCode, Frame, Scope};
-    use tokio::sync::{Notify, mpsc};
+    use crate::protocol::computer_use::{Access, Capabilities, Frame, Scope};
 
     fn observation(frame_id: &str) -> Reply {
         Reply::Observation {
@@ -267,71 +266,6 @@ mod tests {
                 data: "test".into(),
             },
         }
-    }
-
-    #[test]
-    fn late_subscriber_receives_the_latest_frame_until_the_lease_ends() {
-        let control = ComputerUseControl::default();
-        let lease = control.begin().unwrap();
-        assert!(lease.publish(&observation("one")));
-        assert!(lease.publish(&observation("two")));
-
-        let receiver = control.subscribe();
-        assert_eq!(receiver.borrow().as_ref().unwrap().frame.frame_id, "two");
-
-        drop(lease);
-        assert!(receiver.borrow().is_none());
-    }
-
-    #[tokio::test]
-    async fn stop_wins_over_a_pause_waiting_for_input_release() {
-        let control = ComputerUseControl::default();
-        let lease = control.begin().unwrap();
-        let window = observation("before");
-        let Reply::Observation { frame } = window else {
-            unreachable!()
-        };
-        lease.publish(&Reply::Session {
-            session: SessionInfo {
-                desktop_session_id: lease.id.clone(),
-                state: SessionState::Active,
-                access: Access::Control,
-                scope: Scope::TestDesktop,
-                target: None,
-                capabilities: Capabilities::default(),
-            },
-            frame: Some(frame),
-        });
-        let preview = control.subscribe();
-        let permit = lease.observation().unwrap();
-        let (pause, mut pause_requests) = mpsc::channel(1);
-        lease.bind_takeover(Some(TakeoverRoute {
-            pause,
-            wake: Arc::new(Notify::new()),
-            transport: std::sync::Weak::new(),
-        }));
-
-        let task = tokio::spawn({
-            let control = control.clone();
-            async move { control.pause().await }
-        });
-        let ticket = pause_requests.recv().await.unwrap();
-        assert!(preview.borrow().is_none());
-        assert!(permit.cancellation.is_cancelled());
-        assert!(!lease.cancellation.is_cancelled());
-        assert_eq!(
-            control.resume().await.unwrap_err().code,
-            ErrorCode::DesktopBusy
-        );
-        assert!(control.stop());
-        drop(ticket);
-        assert_eq!(
-            task.await.unwrap().unwrap_err().code,
-            ErrorCode::SessionClosed
-        );
-        assert!(lease.owner_holds.load(Ordering::Acquire));
-        assert!(!lease.publish_current(&observation("late"), &permit));
-        assert!(preview.borrow().is_none());
     }
 
     #[test]

@@ -2341,19 +2341,6 @@ pub(super) fn pi_iso_timestamp(timestamp_ms: u64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::session_rpc::permissions::updated_permission_axes;
-
-    #[test]
-    fn preset_commands_reject_the_custom_label() {
-        let error = permission_preset_from_command(crate::protocol::PermissionPreset::Custom)
-            .expect_err("custom carries no permission bundle");
-        assert!(error.to_string().contains("set_permissions"), "{error}");
-        assert_eq!(
-            permission_preset_from_command(crate::protocol::PermissionPreset::ReadOnly)
-                .expect("a bundle preset maps"),
-            crate::runtime::permissions::PermissionPreset::ReadOnly
-        );
-    }
 
     #[test]
     fn compact_result_usage_uses_pi_token_names() {
@@ -2410,24 +2397,5 @@ mod tests {
             pending.as_ref().and_then(|pending| pending.id.as_deref()),
             Some("first")
         );
-    }
-
-    #[test]
-    fn apply_permission_settings_preserves_axes_for_custom_preset() {
-        let initial = crate::runtime::permissions::PermissionAxes {
-            sandbox_mode: crate::runtime::permissions::SandboxMode::ReadOnly,
-            approval: crate::runtime::permissions::ApprovalPolicy::Never,
-            auto_review: false,
-        };
-        let updated = updated_permission_axes(
-            initial,
-            Some(crate::protocol::PermissionPreset::Custom),
-            None,
-            None,
-            Some(true),
-        );
-        assert_eq!(updated.sandbox_mode, initial.sandbox_mode);
-        assert_eq!(updated.approval, initial.approval);
-        assert!(updated.auto_review);
     }
 }

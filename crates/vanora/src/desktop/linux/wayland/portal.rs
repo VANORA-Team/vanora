@@ -559,12 +559,11 @@ mod tests {
             (8, properties(TargetKind::Display)),
         ]);
         assert!(Source::from_start(TargetKind::Display, scope, multiple).is_err());
-    }
 
-    #[test]
-    fn observe_mode_never_uses_device_bits_in_the_response() {
-        let response = portal_response(vec![(7, properties(TargetKind::Window))]);
-        let source = Source::from_start(TargetKind::Window, InputScope::Observe, response).unwrap();
+        // Observe mode never exposes device capabilities even when the portal
+        // grants them.
+        let observe = portal_response(vec![(7, properties(TargetKind::Window))]);
+        let source = Source::from_start(TargetKind::Window, InputScope::Observe, observe).unwrap();
         assert_eq!(source.capabilities(), Capabilities::default());
     }
 

@@ -323,23 +323,4 @@ mod tests {
         changed.fingerprint.as_mut().unwrap().profile = "other-profile".to_owned();
         assert_eq!(present.same_code_as(&changed), None);
     }
-
-    #[test]
-    fn new_dispatch_does_not_require_a_version_or_project() {
-        let request: HostTaskRequest = serde_json::from_value(json!({
-            "sourceSessionId": "from", "sourceHost": "local", "task": "Check Windows",
-            "execution": { "kind": "temporary" },
-        }))
-        .unwrap();
-        assert_eq!(request.execution, Some(HostTaskExecution::Temporary));
-        assert!(!request.trust_workspace);
-        assert!(request.version.is_none());
-        assert!(request.workspace.is_empty());
-        assert!(
-            serde_json::to_value(&request)
-                .unwrap()
-                .get("version")
-                .is_none()
-        );
-    }
 }

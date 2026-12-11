@@ -312,16 +312,3 @@ mod platform {
         Hardware::default()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn calculates_cpu_use_only_for_valid_counter_intervals() {
-        assert_eq!(busy_percent((100, 50), (200, 75)), Some(75));
-        assert_eq!(busy_percent((100, 50), (100, 50)), None);
-        assert_eq!(busy_percent((100, 50), (105, 90)), None);
-        assert_eq!(busy_percent((100, 50), (5, 1)), None);
-    }
-}

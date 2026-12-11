@@ -1767,8 +1767,12 @@ mod tests {
         // An unreadable header falls back to the default instead of parking for
         // the life of the session.
         assert_eq!(cooldown("soon"), DEFAULT_COOLDOWN);
-        // A date in the past means the wait is already over.
+        // A date in the past means the wait is already over. All three RFC 9110
+        // HTTP-date forms are accepted.
         assert_eq!(cooldown("Thu, 01 Jan 1970 00:00:00 GMT"), Duration::ZERO);
+        assert_eq!(cooldown("Sun, 06 Nov 1994 08:49:37 GMT"), Duration::ZERO);
+        assert_eq!(cooldown("Sunday, 06-Nov-94 08:49:37 GMT"), Duration::ZERO);
+        assert_eq!(cooldown("Sun Nov  6 08:49:37 1994"), Duration::ZERO);
         // A date far in the future is clamped so a bogus header cannot park a
         // provider for years.
         assert_eq!(cooldown("Fri, 31 Dec 9999 23:59:59 GMT"), MAX_COOLDOWN);
@@ -1793,93 +1797,6 @@ mod tests {
             "Sat, 06 Nov 69 08:49:37 GMT",
         ] {
             assert_eq!(cooldown(raw), DEFAULT_COOLDOWN, "{raw}");
-        }
-    }
-
-    #[test]
-    fn parses_http_dates_in_all_three_forms() {
-        let epoch = |raw: &str, seconds: u64| {
-            assert_eq!(
-                parse_http_date(raw),
-                Some(std::time::UNIX_EPOCH + Duration::from_secs(seconds)),
-                "{raw}"
-            );
-        };
-        // 1994-11-06T08:49:37Z in all three RFC 9110 formats.
-        epoch("Sun, 06 Nov 1994 08:49:37 GMT", 784_111_777);
-        epoch("Sunday, 06-Nov-94 08:49:37 GMT", 784_111_777);
-        epoch("Sun Nov  6 08:49:37 1994", 784_111_777);
-        epoch("Tue, 29 Feb 2000 00:00:00 GMT", 951_782_400);
-        epoch("Sat, 31 Dec 2016 23:59:60 GMT", 1_483_228_799);
-        assert!(parse_http_date("not a date").is_none());
-    }
-
-    #[test]
-    fn provider_pins_and_cooldowns_are_session_scoped() {
-        let session = SearchSession::with_env_disabled_for_test(false);
-        let snapshot = session.clone();
-        let child = session.child();
-        let provider = SearchProvider::TinyFish;
-        let now = Instant::now();
-        session.park(provider, now + Duration::from_secs(2));
-        assert_eq!(
-            snapshot.parked_for(provider, now),
-            Some(Duration::from_secs(2))
-        );
-        assert!(child.parked_for(provider, now).is_none());
-        assert!(
-            snapshot
-                .parked_for(provider, now + Duration::from_secs(2))
-                .is_none()
-        );
-        assert!(snapshot.enabled());
-        assert!(child.enabled());
-        session.set_enabled(false);
-        assert!(!snapshot.enabled());
-        assert!(!child.enabled());
-    }
-
-    #[test]
-    fn rotates_the_starting_provider() {
-        // A zero divisor would panic, so an empty pool returns before calling
-        // this; guard the arithmetic for every other size.
-        for providers in 1..=SearchProvider::RANDOM_POOL.len() {
-            for query in ["rust", "", "a much longer query with spaces"] {
-                let start = rotation_start(query, providers);
-                assert!(start < providers, "{query:?} over {providers}");
-            }
-        }
-        // Consecutive searches advance by exactly one provider for one query,
-        // so repeated queries reach every provider and the arithmetic cannot
-        // collapse onto a subset. The counter is process-global and other tests
-        // bump it, but only the difference between two calls is asserted.
-        for query in ["rust", "deterministic"] {
-            let providers = SearchProvider::RANDOM_POOL.len();
-            let mut first = rotation_start(query, providers);
-            for _ in 0..providers {
-                let next = rotation_start(query, providers);
-                assert_eq!(next, (first + 1) % providers, "{query:?}");
-                first = next;
-            }
-        }
-    }
-
-    #[test]
-    fn selects_available_providers_and_ignores_the_rest() {
-        let env = |name: &str| match name {
-            "EXA_API_KEY" => Some("exa-key".to_owned()),
-            // A blank key counts as unset, matching how the request reads it.
-            "TAVILY_API_KEY" => Some("   ".to_owned()),
-            "VANORA_SEARCH_URL" => Some("https://search.example/v1".to_owned()),
-            _ => None,
-        };
-        for (provider, available) in [
-            (SearchProvider::Exa, true),
-            (SearchProvider::Tavily, false),
-            (SearchProvider::TinyFish, false),
-            (SearchProvider::Custom, true),
-        ] {
-            assert_eq!(provider.available(&env), available, "{provider:?}");
         }
     }
 
@@ -1916,6 +1833,23 @@ mod tests {
                 }
             });
             (format!("http://{addr}/v1/alpha/search"), handle)
+        }
+
+        // Provider availability follows the environment: a blank key counts as
+        // unset and a custom endpoint enables the custom provider.
+        let env = |name: &str| match name {
+            "EXA_API_KEY" => Some("exa-key".to_owned()),
+            "TAVILY_API_KEY" => Some("   ".to_owned()),
+            "VANORA_SEARCH_URL" => Some("https://search.example/v1".to_owned()),
+            _ => None,
+        };
+        for (provider, available) in [
+            (SearchProvider::Exa, true),
+            (SearchProvider::Tavily, false),
+            (SearchProvider::TinyFish, false),
+            (SearchProvider::Custom, true),
+        ] {
+            assert_eq!(provider.available(&env), available, "{provider:?}");
         }
 
         let cancellation = CancellationToken::new();

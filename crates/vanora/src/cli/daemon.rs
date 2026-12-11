@@ -332,15 +332,13 @@ mod tests {
             .expect("read successor endpoint")
             .expect("file present");
         assert_eq!(endpoint.token, "two");
-    }
 
-    #[test]
-    fn a_guard_removes_its_own_endpoint_file() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("daemon.json");
-        let guard = DaemonEndpointFile::publish(&path, "https://127.0.0.1:1".to_owned(), "one")
-            .expect("publish our endpoint");
+        // A guard that still owns its file removes it on drop.
+        let own = directory.path().join("own.json");
+        let guard = DaemonEndpointFile::publish(&own, "https://127.0.0.1:3".to_owned(), "three")
+            .expect("publish own endpoint");
+        assert!(own.exists());
         drop(guard);
-        assert!(!path.exists(), "our own discovery file is cleaned up");
+        assert!(!own.exists(), "our own discovery file is cleaned up");
     }
 }

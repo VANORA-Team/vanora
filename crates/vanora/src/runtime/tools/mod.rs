@@ -15,8 +15,6 @@ mod session_search;
 mod subagent_dispatch;
 mod web;
 
-#[cfg(test)]
-pub(crate) use authorization::permission_boundary;
 use authorization::valid_action_review_target;
 pub(crate) use authorization::{
     authorize, authorize_without_wait, ensure_target_not_protected,
@@ -1680,8 +1678,6 @@ pub(crate) fn permission_mode_for(permissions: &SessionPermissions) -> Permissio
         crate::runtime::permissions::SandboxMode::WorkspaceWrite => PermissionMode::Ask,
     }
 }
-
-
 
 fn session_permission_key(
     call: &ToolCall,

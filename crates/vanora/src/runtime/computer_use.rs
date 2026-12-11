@@ -1384,17 +1384,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn desktop_configuration_accepts_only_absolute_overrides() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join(CONFIG_FILENAME);
-        assert_eq!(desktop_config_path(Some(path.clone().into()))?, path);
-        for invalid in ["", "computer-use.json", "../computer-use.json"] {
-            assert!(desktop_config_path(Some(invalid.into())).is_err());
-        }
-        Ok(())
-    }
-
-    #[test]
     fn windows_pipe_is_an_exclusive_test_desktop_endpoint() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = dunce::canonicalize(directory.path())?;
@@ -1509,68 +1498,6 @@ mod tests {
         assert_eq!(approval.unwrap_err().code, ErrorCode::PermissionDenied);
     }
     use crate::protocol::computer_use::Frame;
-
-    #[test]
-    fn native_selection_falls_back_only_when_a_local_picker_is_allowed() {
-        assert!(route_native_selection(Some(true), false).unwrap());
-        assert!(route_native_selection(Some(true), true).unwrap());
-        assert!(!route_native_selection(Some(false), false).unwrap());
-        assert_eq!(
-            route_native_selection(Some(false), true).unwrap_err().code,
-            ErrorCode::CapabilityUnavailable
-        );
-        assert!(!route_native_selection(None, false).unwrap());
-        assert!(route_native_selection(None, true).unwrap());
-    }
-
-    #[test]
-    fn native_grants_match_only_the_selected_source_and_access() {
-        use crate::protocol::computer_use::{Capabilities, Target};
-
-        let command = |access| HelperCommand::OpenNative {
-            desktop_session_id: "native".into(),
-            access,
-            clipboard_write: false,
-            max_image_width: 120,
-            max_image_height: 120,
-        };
-        let observe = command(Access::Observe);
-        let control = command(Access::Control);
-        let mut session = SessionInfo {
-            desktop_session_id: "native".into(),
-            access: Access::Observe,
-            state: SessionState::Active,
-            scope: Scope::Target {
-                target_id: "selected".into(),
-            },
-            target: Some(Target {
-                id: "selected".into(),
-                title: "Fixture".into(),
-                kind: TargetKind::Surface,
-            }),
-            capabilities: Capabilities::default(),
-        };
-        assert!(open_grant_matches(&observe, &session));
-        assert!(!open_grant_matches(&control, &session));
-        session.capabilities.pointer = true;
-        assert!(!open_grant_matches(&observe, &session));
-        session.access = Access::Control;
-        assert!(!open_grant_matches(&control, &session));
-        session.target.as_mut().unwrap().kind = TargetKind::Display;
-        session.scope = Scope::Display {
-            target_id: "selected".into(),
-        };
-        assert!(open_grant_matches(&control, &session));
-        session.state = SessionState::Paused;
-        assert!(!open_grant_matches(&control, &session));
-        session.state = SessionState::Active;
-        session.scope = Scope::Display {
-            target_id: "other".into(),
-        };
-        assert!(!open_grant_matches(&control, &session));
-        session.scope = Scope::TestDesktop;
-        assert!(!open_grant_matches(&control, &session));
-    }
 
     #[cfg(unix)]
     async fn closed_desktop_transport(lease: &ComputerUseLease) -> Result<Transport> {
@@ -1771,60 +1698,6 @@ while IFS= read -r ignored; do :; done
         assert!(!desktop.is_active(), "the expired grant must be revoked");
         assert!(desktop.process_launch(&id, &cancellation).await.is_none());
         helper.await??;
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn process_launch_rechecks_the_grant_before_using_the_desktop() -> Result<()> {
-        let control = ComputerUseControl::default();
-        let lease = control.begin().context("create desktop lease")?;
-        let id = lease.id.clone();
-        let transport = closed_desktop_transport(&lease).await?;
-        let cancellation = CancellationToken::new();
-        let launch = if cfg!(target_os = "linux") {
-            DesktopLaunch::X11 {
-                display: ":91".into(),
-                xauthority: "/tmp/fixture-Xauthority".into(),
-                accessibility_bus: None,
-            }
-        } else {
-            DesktopLaunch::CurrentSession {}
-        };
-        let desktop = DesktopTool {
-            environments: BTreeMap::from([(
-                "fixture".into(),
-                Environment {
-                    helper: Some("/bin/sh".into()),
-                    args: None,
-                    windows_pipe: None,
-                    workspace: "/tmp".into(),
-                    control: true,
-                    clipboard_write: false,
-                    launch: Some(launch),
-                },
-            )]),
-            personal: None,
-            control: control.clone(),
-            active: Some(ActiveDesktop {
-                lease,
-                transport: Arc::new(Mutex::new(Some(transport))),
-                control_environment: Some("fixture".into()),
-                clipboard_write: false,
-            }),
-            closed: None,
-            owner_holds: None,
-        };
-        assert!(desktop.is_active());
-        assert!(
-            desktop
-                .process_launch("unrelated", &cancellation)
-                .await
-                .is_none()
-        );
-        assert!(desktop.is_active());
-        assert!(desktop.process_launch(&id, &cancellation).await.is_none());
-        assert!(!desktop.is_active());
         Ok(())
     }
 

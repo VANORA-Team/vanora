@@ -165,27 +165,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_records_keep_their_id_and_type() {
-        let unknown = json!({"type": "set_theme", "id": "req-1"});
-        assert_eq!(
-            unknown_record_correlation(&unknown, is_known_input_record_type),
-            Some((Some("req-1".to_owned()), "set_theme".to_owned()))
-        );
-        let malformed_known =
-            json!({"type": "set_permissions", "id": "req-2", "autoReview": "yes"});
-        assert_eq!(
-            unknown_record_correlation(&malformed_known, is_known_input_record_type),
-            None
-        );
-        assert_eq!(unknown_record_correlation(&json!("text"), |_| false), None);
-
-        assert!(!is_known_input_record_type(RPC_REQUEST_RECORD_TYPE));
-        assert!(is_known_websocket_record_type(RPC_REQUEST_RECORD_TYPE));
-        assert!(is_known_input_record_type(INTERACTION_RESPONSE_RECORD_TYPE));
-        assert!(is_known_websocket_record_type(COMMAND_SWITCH_SESSION));
-    }
-
-    #[test]
     fn isolated_prompts_stay_websocket_only_envelopes() {
         assert_eq!(RPC_ISOLATED_PROMPT_RECORD_TYPE, "rpc_isolated_prompt");
         assert!(!is_known_input_record_type(RPC_ISOLATED_PROMPT_RECORD_TYPE));

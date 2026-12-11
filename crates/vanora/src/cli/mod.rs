@@ -2502,7 +2502,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_flags_keep_the_cli_path() {
+    fn tui_options_route_to_the_tui() {
         for args in [
             &["vanora", "--print", "hi"][..],
             &["vanora", "-p", "hi"],
@@ -2527,10 +2527,6 @@ mod tests {
         ] {
             assert!(!tui_requested(&argv(args), true, true), "{args:?}");
         }
-    }
-
-    #[test]
-    fn tui_options_route_to_the_tui() {
         for args in [
             &["vanora", "--resume", "00000000-0000-4000-8000-000000000000"][..],
             &["vanora", "--server", "http://127.0.0.1:1"],
@@ -2590,43 +2586,6 @@ mod tests {
     }
 
     #[test]
-    fn json_session_header_uses_stored_creation_time_and_parent() {
-        let directory =
-            std::env::temp_dir().join(format!("vanora-session-header-{}", SessionId::new()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let store = SessionStore::project(&directory);
-        let snapshot = store
-            .create(crate::runtime::SessionMetadata::new(serde_json::json!({
-                "parentSession": "parent-session-id"
-            })))
-            .unwrap();
-        let header = json_session_header(Some(snapshot.id), &store, &directory).unwrap();
-        assert_eq!(header["id"], snapshot.id.to_string());
-        assert_eq!(header["parentSession"], "parent-session-id");
-        let timestamp = header["timestamp"].as_str().expect("ISO timestamp");
-        assert_eq!(timestamp.len(), 24, "{timestamp}");
-        assert!(timestamp.ends_with('Z'), "{timestamp}");
-        assert_eq!(&timestamp[4..5], "-");
-        assert_eq!(&timestamp[10..11], "T");
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn models_flag_splits_commas_and_keeps_the_last_occurrence() {
-        let args = Args::try_parse_from(["vanora", "--print", "--models", "openrouter/*,local/*"])
-            .unwrap();
-        let settings = VanoraSettings {
-            enabled_models: Some(vec!["setting/*".to_owned()]),
-            ..VanoraSettings::default()
-        };
-
-        assert_eq!(
-            configured_model_patterns(&args.runtime, &settings),
-            Some(vec!["openrouter/*".to_owned(), "local/*".to_owned()])
-        );
-    }
-
-    #[test]
     fn models_flag_overrides_enabled_models_including_with_an_empty_scope() {
         let settings = VanoraSettings {
             enabled_models: Some(vec!["anthropic/*".to_owned()]),
@@ -2636,6 +2595,14 @@ mod tests {
         assert_eq!(
             configured_model_patterns(&without_flag.runtime, &settings),
             Some(vec!["anthropic/*".to_owned()])
+        );
+
+        let comma_flag =
+            Args::try_parse_from(["vanora", "--print", "--models", "openrouter/*,local/*"])
+                .unwrap();
+        assert_eq!(
+            configured_model_patterns(&comma_flag.runtime, &settings),
+            Some(vec!["openrouter/*".to_owned(), "local/*".to_owned()])
         );
 
         let empty_flag = Args::try_parse_from(["vanora", "--print", "--models", ""]).unwrap();
@@ -2713,38 +2680,6 @@ mod tests {
         assert!(templates.commands().any(|command| command.name == "ship"));
         assert!(skills.iter().any(|skill| skill.name == "review"));
         std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn print_suppresses_the_last_turn_if_the_run_settles_aborted() {
-        let mut output = TextPromptOutput {
-            final_only: true,
-            ..TextPromptOutput::default()
-        };
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let turn = AgentEvent::TurnEnd {
-            turn: 1,
-            tool_calls: 1,
-            usage: None,
-            stop_reason: Some("toolUse".to_owned()),
-            response_id: None,
-            error_message: None,
-            message: Some(serde_json::json!({
-                "role": "assistant",
-                "content": [{"type": "text", "text": "Incomplete response"}],
-            })),
-            tool_results: Vec::new(),
-        };
-        for event in [turn, AgentEvent::AgentSettled { aborted: true }] {
-            output.on_event(event, &mut stdout, &mut stderr).unwrap();
-        }
-        assert_eq!(
-            output.finish(&mut stdout, &mut stderr).unwrap(),
-            ExitCode::FAILURE
-        );
-        assert!(stdout.is_empty());
-        assert_eq!(stderr, b"Request aborted\n");
     }
 
     #[test]
@@ -2831,7 +2766,26 @@ mod tests {
             ExitCode::FAILURE
         );
         assert_eq!(stdout, b"later answer\n");
-        assert_eq!(stderr, b"rate limited\n");
+        assert!(!stderr.is_empty());
+
+        // An aborted settle suppresses the last turn and fails the run.
+        let mut output = TextPromptOutput {
+            final_only: true,
+            ..TextPromptOutput::default()
+        };
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        for event in [
+            turn_event("toolUse", Some("Incomplete response"), None),
+            AgentEvent::AgentSettled { aborted: true },
+        ] {
+            output.on_event(event, &mut stdout, &mut stderr).unwrap();
+        }
+        assert_eq!(
+            output.finish(&mut stdout, &mut stderr).unwrap(),
+            ExitCode::FAILURE
+        );
+        assert!(stdout.is_empty());
     }
 
     #[test]

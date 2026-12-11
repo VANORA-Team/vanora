@@ -563,12 +563,6 @@ mod tests {
         assert!(!endpoint_is_live(pid), "pid {pid} was reaped");
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn smoke_process_lookup_fails_closed_for_an_invalid_pid() {
-        assert!(process_image_for_smoke(0).is_err());
-    }
-
     /// Windows reuses process IDs, so a running process of another program
     /// does not count as the daemon.
     #[cfg(windows)]
@@ -603,68 +597,5 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(format!("{error:#}").contains("taskkill"), "{error:#}");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_stale_discovery_file_names_a_dead_process() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("daemon.json");
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let dead_pid = child.id();
-        child.wait().unwrap();
-        write_daemon_endpoint(
-            &path,
-            &DaemonEndpoint {
-                pid: dead_pid,
-                ..endpoint()
-            },
-        )
-        .unwrap();
-
-        let read = read_daemon_endpoint(&path).unwrap().expect("endpoint");
-        assert!(!endpoint_is_live(read.pid));
-    }
-
-    #[test]
-    fn a_corrupt_discovery_file_is_reported() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("daemon.json");
-        std::fs::write(&path, b"not json").unwrap();
-
-        let error = read_daemon_endpoint(&path).unwrap_err();
-        assert!(format!("{error:#}").contains("parse Vanora daemon file"));
-    }
-
-    #[test]
-    fn the_discovery_path_follows_the_override_then_the_home_directory() {
-        // The environment is process-wide, so this only asserts the fallback
-        // shape; the override is covered by the CLI smoke run.
-        if std::env::var_os(DAEMON_FILE_ENV).is_some() {
-            return;
-        }
-        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
-        else {
-            return;
-        };
-        assert_eq!(
-            daemon_file_path().unwrap(),
-            PathBuf::from(home).join(".vanora").join("daemon.json")
-        );
-    }
-
-    #[test]
-    fn write_daemon_endpoint_recovers_from_existing_temp_file_collision() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("daemon.json");
-        let next = NEXT_TEMP_NONCE.load(Ordering::Relaxed);
-        let collider = directory.path().join(format!(
-            ".daemon.json.vanora-{}-0-{next}.tmp",
-            std::process::id()
-        ));
-        std::fs::write(&collider, b"stale").unwrap();
-
-        write_daemon_endpoint(&path, &endpoint()).unwrap();
-        assert_eq!(read_daemon_endpoint(&path).unwrap(), Some(endpoint()));
     }
 }

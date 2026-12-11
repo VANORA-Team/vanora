@@ -480,10 +480,9 @@ mod tests {
                 "expected {allowed} to be allowed"
             );
         }
-    }
 
-    #[test]
-    fn explicit_opt_in_permits_localhost_but_still_blocks_non_web_schemes_and_credentials() {
+        // Explicit opt-in permits loopback but still blocks non-web schemes and
+        // embedded credentials.
         let opt_in = NavigationPolicy::allow_private_networks();
         assert!(is_controllable_url("http://127.0.0.1:8080/first", opt_in));
         assert!(is_controllable_url("http://localhost:3000/", opt_in));

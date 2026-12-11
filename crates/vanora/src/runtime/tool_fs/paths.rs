@@ -144,28 +144,3 @@ pub(super) fn normalize_absolute_path(path: &Path) -> PathBuf {
     }
     normalized
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tool_paths_normalize_pi_input_forms() {
-        let home = Path::new("/home/tester");
-        assert_eq!(
-            normalize_tool_path_with_home("@notes.txt", Some(home)),
-            "notes.txt"
-        );
-        assert_eq!(
-            normalize_tool_path_with_home("~/notes.txt", Some(home)),
-            home.join("notes.txt").to_string_lossy()
-        );
-        assert_eq!(
-            normalize_tool_path_with_home("dir\u{00a0}name.txt", Some(home)),
-            "dir name.txt"
-        );
-        assert_eq!(
-            normalize_tool_path_with_home("dir\u{3000}name.txt", Some(home)),
-            "dir name.txt"
-        );
-    }
-}

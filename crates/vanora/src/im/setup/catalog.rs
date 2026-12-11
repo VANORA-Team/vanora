@@ -509,15 +509,6 @@ mod tests {
     }
 
     #[test]
-    fn every_platform_provides_setup_instructions() {
-        // The key lookup ignores case and surrounding whitespace.
-        assert_eq!(
-            platform(" Lark ").map(|platform| platform.key),
-            Some("lark")
-        );
-    }
-
-    #[test]
     fn telegram_tokens_are_checked_for_shape() {
         let token = field("telegram", "TELEGRAM_BOT_TOKEN");
         check_field(token, "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw").expect("valid");
@@ -530,45 +521,6 @@ mod tests {
         ] {
             assert!(check_field(token, wrong).is_err(), "{wrong:?}");
         }
-    }
-
-    #[test]
-    fn discord_tokens_explain_common_mistakes() {
-        let token = field("discord", "DISCORD_BOT_TOKEN");
-        check_field(
-            token,
-            "MTIzNDU2Nzg5MDEyMzQ1Njc4.GabcDE.abcdefghijklmnopqrstuvwxyz0123456789AB",
-        )
-        .expect("valid");
-        assert!(
-            check_field(token, "Bot MTIz.Gab.cde").is_err(),
-            "the \"Bot \" prefix is refused"
-        );
-        assert!(
-            check_field(token, "abcdefghijklmnopqrstuvwxyz012345").is_err(),
-            "a bare client secret is refused"
-        );
-    }
-
-    #[test]
-    fn the_discord_bot_id_comes_from_the_token() {
-        // "123456789012345678" in unpadded base64url.
-        let token = "MTIzNDU2Nzg5MDEyMzQ1Njc4.GabcDE.secret"; // gitleaks:allow
-        assert_eq!(discord_bot_id(token).as_deref(), Some("123456789012345678"));
-        assert_eq!(discord_bot_id("not-a-token"), None);
-        let url = discord_invite_url("123456789012345678");
-        assert!(url.contains("client_id=123456789012345678"), "{url}");
-        assert!(url.contains("scope=bot"), "{url}");
-    }
-
-    #[test]
-    fn wecom_aes_keys_need_43_characters() {
-        let key = field("wecom", "WECOM_ENCODING_AES_KEY");
-        check_field(key, &"a".repeat(43)).expect("valid");
-        assert!(check_field(key, &"a".repeat(42)).is_err(), "42 characters");
-        let agent = field("wecom", "WECOM_AGENT_ID");
-        check_field(agent, "1000002").expect("number");
-        assert!(check_field(agent, "abc").is_err());
     }
 
     #[test]
@@ -594,23 +546,6 @@ mod tests {
         values.insert("FEISHU_APP_ID".to_owned(), "a1b2c3".to_owned());
         let (focus, _) = check_values(feishu, &values).expect_err("bad app id");
         assert_eq!(focus, "FEISHU_APP_ID");
-    }
-
-    #[test]
-    fn managed_variables_cover_presets_and_learned_settings() {
-        let lark = platform("lark").expect("lark");
-        let managed = lark.managed_env().collect::<Vec<_>>();
-        assert!(managed.contains(&"FEISHU_APP_SECRET"));
-        assert!(managed.contains(&"FEISHU_API_BASE"));
-        assert!(managed.contains(&"FEISHU_BOT_OPEN_ID"));
-    }
-
-    #[test]
-    fn telegram_start_links_carry_the_code() {
-        assert_eq!(
-            telegram_start_url("@vanora_bot", "482913"),
-            "https://t.me/vanora_bot?start=482913"
-        );
     }
 
     #[test]

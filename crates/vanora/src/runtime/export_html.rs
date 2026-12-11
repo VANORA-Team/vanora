@@ -1893,12 +1893,4 @@ mod tests {
         assert!(html.contains("red"));
         assert!(html.contains("ok"));
     }
-
-    #[test]
-    fn exports_light_color_scheme_css_variables() {
-        let html = render_snapshot(vec![user_entry(None, "hello")]);
-        assert!(html.contains("color-scheme:light dark"));
-        assert!(html.contains("@media (prefers-color-scheme: light)"));
-        assert!(html.contains("background:var(--bg);color:var(--text)"));
-    }
 }

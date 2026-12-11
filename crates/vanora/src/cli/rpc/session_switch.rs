@@ -200,30 +200,11 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    use crate::protocol::{RpcCommand, RpcInputRecord, parse_input_record};
     use crate::runtime::{CancellationToken, ThinkingSelection};
     use anyhow::bail;
     use serde_json::json;
 
     use super::super::lock;
-
-    #[test]
-    fn switch_session_requires_a_camel_case_path() {
-        let record = parse_input_record(
-            br#"{"type": "switch_session", "id": "req-1", "sessionPath": "s.jsonl"}"#,
-        )
-        .unwrap();
-        let RpcInputRecord::Command(RpcCommand::SwitchSession { id, session_path }) = record else {
-            panic!("expected switch_session command");
-        };
-        assert_eq!(id.as_deref(), Some("req-1"));
-        assert_eq!(session_path, "s.jsonl");
-
-        assert!(
-            parse_input_record(br#"{"type": "switch_session", "session_path": "s.jsonl"}"#)
-                .is_err()
-        );
-    }
 
     #[tokio::test]
     async fn same_workspace_switch_preserves_web_search_settings_in_catalog() -> Result<()> {

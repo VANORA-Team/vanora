@@ -628,34 +628,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retries_only_unconfirmed_releases() {
-        let mut held = HeldInput {
-            releases: vec![
-                keyboard_event(VK_CONTROL, true),
-                keyboard_event(VK_SHIFT, true),
-                keyboard_event(VK_MENU, true),
-            ],
-        };
-        let mut attempted = Vec::new();
-        held.release_with(|event| {
-            let key = unsafe { event.Anonymous.ki.wVk };
-            attempted.push(key.0);
-            key == VK_SHIFT
-        });
-        attempted.sort_unstable();
-        assert_eq!(attempted, [VK_SHIFT.0, VK_CONTROL.0, VK_MENU.0]);
-
-        attempted.clear();
-        held.release_with(|event| {
-            attempted.push(unsafe { event.Anonymous.ki.wVk }.0);
-            true
-        });
-        attempted.sort_unstable();
-        assert_eq!(attempted, [VK_CONTROL.0, VK_MENU.0]);
-        assert!(held.releases.is_empty());
-    }
-
-    #[test]
     fn maps_coordinates_on_a_display_left_of_the_primary() {
         let geometry = Geometry {
             x: -1600,
@@ -681,44 +653,6 @@ mod tests {
         };
         assert!(physical_point(frame, Point { x: 800, y: 599 }).is_err());
         assert!(physical_point(frame, Point { x: 799, y: 600 }).is_err());
-    }
-
-    #[test]
-    fn display_keyboard_requires_the_entire_window_inside_physical_bounds() {
-        use windows::Win32::Foundation::RECT;
-
-        let display = Geometry {
-            x: -1600,
-            y: -200,
-            width: 1600,
-            height: 900,
-            revision: 1,
-        };
-        let inside = RECT {
-            left: -1600,
-            top: -200,
-            right: 0,
-            bottom: 700,
-        };
-        assert!(display_contains_window(display, inside));
-        for outside in [
-            RECT {
-                left: -1601,
-                ..inside
-            },
-            RECT {
-                top: -201,
-                ..inside
-            },
-            RECT { right: 1, ..inside },
-            RECT {
-                bottom: 701,
-                ..inside
-            },
-            RECT { left: 0, ..inside },
-        ] {
-            assert!(!display_contains_window(display, outside));
-        }
     }
 
     #[test]

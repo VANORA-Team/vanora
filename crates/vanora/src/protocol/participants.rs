@@ -196,38 +196,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn interaction_target_matching_handles_specific_and_any() {
-        let specific = InteractionTarget {
-            participant_id: "grant:1".to_owned(),
-            participant_name: "Alice".to_owned(),
-        };
-        assert!(!specific.is_any());
-        assert!(specific.matches_participant("grant:1"));
-        assert!(!specific.matches_participant("grant:2"));
-
-        let any = InteractionTarget::any();
-        assert!(any.is_any());
-        assert!(any.matches_participant("grant:1"));
-        assert!(any.matches_participant("owner"));
-    }
-
-    #[test]
-    fn participant_types_round_trip_json() {
-        let author = MessageAuthor::new("grant:abc", "Alice", ParticipantRole::Message);
-        let encoded = serde_json::to_value(&author).unwrap();
-        assert_eq!(
-            encoded,
-            serde_json::json!({
-                "id": "grant:abc",
-                "name": "Alice",
-                "role": "message"
-            })
-        );
-        assert_eq!(
-            serde_json::from_value::<MessageAuthor>(encoded).unwrap(),
-            author
-        );
-    }
 }

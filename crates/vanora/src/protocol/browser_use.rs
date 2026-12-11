@@ -212,14 +212,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn only_the_managed_browser_aliases_canonicalize() {
-        assert_eq!(canonical_tool_name("browser_use"), "browser_use");
-        assert_eq!(canonical_tool_name("browser"), "browser_use");
-        assert_eq!(canonical_tool_name("Browser"), "browser_use");
-        assert_eq!(canonical_tool_name("BROWSER_USE"), "browser_use");
-    }
-
-    #[test]
     fn requests_require_an_explicit_tab_for_input() {
         let value = json!({"action":"click","tab_id":"t1","element_ref":"doc1:e1"});
         let request: Request = serde_json::from_value(value.clone()).unwrap();

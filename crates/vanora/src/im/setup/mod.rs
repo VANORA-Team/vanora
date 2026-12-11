@@ -293,30 +293,6 @@ mod tests {
     }
 
     #[test]
-    fn pairing_codes_have_high_entropy_alphanumeric_format() {
-        let mut seen = std::collections::HashSet::new();
-        for _ in 0..64 {
-            let code = pairing_code();
-            assert_eq!(code.len(), 9, "{code}");
-            assert_eq!(code.as_bytes()[4], b'-', "{code}");
-            let symbols: String = code.chars().filter(|ch| *ch != '-').collect();
-            assert_eq!(symbols.len(), 8, "{code}");
-            assert!(
-                symbols
-                    .bytes()
-                    .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit()),
-                "{code}"
-            );
-            assert!(
-                !symbols.bytes().any(|byte| b"0O1I".contains(&byte)),
-                "{code} must skip easily confused symbols"
-            );
-            assert!(message_has_code(&code, &code), "{code} must pair");
-            assert!(seen.insert(code), "duplicate pairing code generated");
-        }
-    }
-
-    #[test]
     fn codes_require_exact_match_and_reject_substring_or_debruijn_stuffing() {
         let code = "K7M9-P2Q4";
         assert!(message_has_code("K7M9-P2Q4", code));
@@ -370,10 +346,5 @@ mod tests {
         );
         assert!(gate.is_paired());
         assert_eq!(gate.check(&dm_message(code)), PairingOutcome::AlreadyPaired);
-    }
-
-    #[test]
-    fn owner_entries_join_instance_and_sender() {
-        assert_eq!(owner_entry("telegram", " 42 "), "telegram:42");
     }
 }

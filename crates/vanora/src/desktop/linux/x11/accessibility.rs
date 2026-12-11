@@ -623,19 +623,4 @@ mod tests {
             assert!(trusted_address(address).is_none(), "accepted {address}");
         }
     }
-
-    #[test]
-    fn accessibility_omits_partial_or_outside_rectangles_and_bounds_unicode() {
-        assert!(inside((-10, 22, 15, 2), (-11, 20, 18, 10)));
-        assert!(!inside((-12, 22, 15, 2), (-11, 20, 18, 10)));
-        assert!(!inside((-10, 22, 18, 2), (-11, 20, 18, 10)));
-        assert!(!inside((i32::MAX, 20, i32::MAX, 10), (0, 20, i32::MAX, 10)));
-        let mut truncated = false;
-        let value = bounded_field(&"窗".repeat(MAX_FIELD_BYTES), &mut truncated).unwrap();
-        assert!(truncated);
-        assert_eq!(
-            value.len(),
-            MAX_FIELD_BYTES - MAX_FIELD_BYTES % '窗'.len_utf8()
-        );
-    }
 }

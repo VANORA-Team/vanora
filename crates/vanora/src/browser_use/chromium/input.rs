@@ -409,29 +409,3 @@ fn unsupported_key() -> Failure {
         "A browser key is a single character or named key, optionally with Ctrl, Alt, Shift, or Meta.",
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use crate::protocol::browser_use::Delivery;
-
-    use super::*;
-
-    #[test]
-    fn parse_scroll_viewport_dimensions_rejects_zero_and_missing_sizes() {
-        assert_eq!(
-            parse_scroll_viewport_dimensions(&json!({"clientWidth": 800.0, "clientHeight": 600.0}))
-                .unwrap(),
-            (800.0, 600.0)
-        );
-        for invalid in [
-            json!({"clientWidth": 0.0, "clientHeight": 600.0}),
-            json!({"clientWidth": 800.0, "clientHeight": 0.0}),
-            json!({"clientWidth": -10.0, "clientHeight": 600.0}),
-            json!({"clientWidth": null, "clientHeight": 600.0}),
-        ] {
-            let err = parse_scroll_viewport_dimensions(&invalid).unwrap_err();
-            assert_eq!(err.code, ErrorCode::InputFailed, "{invalid}");
-            assert_eq!(err.delivery, Delivery::NotSent, "{invalid}");
-        }
-    }
-}

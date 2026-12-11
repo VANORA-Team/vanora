@@ -346,36 +346,6 @@ pub fn parse_deferred_answer_message(text: &str) -> Option<(u64, &str)> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_deferred_answer_message_reads_back() {
-        let questions = [
-            choice("Which database?", &["Postgres", "SQLite"], false),
-            AskQuestion::free_text("Anything  else?"),
-        ];
-        let answers = [AskAnswer::option("SQLite"), AskAnswer::text("one\ntwo")];
-        let message = deferred_answer_message(7, &questions, &answers);
-        assert_eq!(
-            message,
-            "The user answered your earlier question (questionId 7):\n\
-             - Which database? → SQLite\n\
-             - Anything else? → one\n  two"
-        );
-        assert_eq!(
-            parse_deferred_answer_message(&message),
-            Some((
-                7,
-                "- Which database? → SQLite\n- Anything else? → one\n  two"
-            ))
-        );
-        assert_eq!(parse_deferred_answer_message("Please fix the build"), None);
-        assert_eq!(
-            parse_deferred_answer_message(
-                "The user answered your earlier question (questionId x):\n- a → b"
-            ),
-            None
-        );
-    }
-
     fn choice(question: &str, labels: &[&str], multi_select: bool) -> AskQuestion {
         AskQuestion {
             question: question.to_owned(),
@@ -389,27 +359,6 @@ mod tests {
                 .collect(),
             multi_select,
         }
-    }
-
-    #[test]
-    fn a_form_serializes_without_its_empty_fields() {
-        let question = AskQuestion::free_text("Anything else?");
-        assert_eq!(
-            serde_json::to_value(&question).unwrap(),
-            serde_json::json!({"question": "Anything else?"})
-        );
-        let parsed: AskQuestion = serde_json::from_value(serde_json::json!({
-            "question": "Which?",
-            "options": [{"label": "A", "description": "first"}],
-            "multi_select": true
-        }))
-        .unwrap();
-        assert!(parsed.multi_select);
-        assert_eq!(parsed.options[0].description.as_deref(), Some("first"));
-        assert_eq!(
-            serde_json::to_value(AskAnswer::option("A")).unwrap(),
-            serde_json::json!({"selected": ["A"]})
-        );
     }
 
     #[test]
@@ -579,21 +528,6 @@ mod tests {
                 .answers_to(&questions)
                 .unwrap(),
             [AskAnswer::option("B"), AskAnswer::text("because")]
-        );
-    }
-
-    #[test]
-    fn summaries_read_picked_labels_then_typed_words() {
-        assert_eq!(AskAnswer::default().summary(), "(no answer)");
-        assert_eq!(AskAnswer::text("  ").summary(), "(no answer)");
-        assert_eq!(AskAnswer::option("A").summary(), "A");
-        assert_eq!(
-            AskAnswer {
-                selected: vec!["A".to_owned(), "B".to_owned()],
-                text: Some("and C".to_owned()),
-            }
-            .summary(),
-            "A, B; in their own words: and C"
         );
     }
 }

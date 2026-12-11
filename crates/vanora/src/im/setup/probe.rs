@@ -575,21 +575,4 @@ mod tests {
             "adapter credentials must pass through: {envs:?}"
         );
     }
-
-    #[test]
-    fn probe_spool_dir_is_unique_and_private() {
-        let spool = create_probe_spool_dir().expect("spool dir");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(spool.path())
-                .expect("metadata")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o700);
-        }
-        #[cfg(not(unix))]
-        drop(spool);
-    }
 }

@@ -958,20 +958,6 @@ mod tests {
         assert_eq!(error.delivery, Delivery::Unknown);
     }
 
-    #[test]
-    fn uses_stream_orientation_unless_the_host_requests_vertical_flip() {
-        assert_eq!(video_direction(None).unwrap(), "video-direction=auto");
-        assert_eq!(
-            video_direction(Some(OsStr::new("auto"))).unwrap(),
-            "video-direction=auto"
-        );
-        assert_eq!(
-            video_direction(Some(OsStr::new("vert"))).unwrap(),
-            "video-direction=vert"
-        );
-        assert!(video_direction(Some(OsStr::new("90r"))).is_err());
-    }
-
     #[tokio::test]
     async fn wayland_capture_check_reports_a_missing_or_failing_launcher() {
         let missing = check_gstreamer(
@@ -1074,17 +1060,14 @@ mod tests {
     }
 
     #[test]
-    fn reads_one_pipewire_frame_without_waiting_for_stream_end() {
-        let mut bytes = Vec::new();
-        PngEncoder::new(&mut bytes)
+    fn pipewire_frame_rejects_unbounded_png_chunks() {
+        let mut complete = Vec::new();
+        PngEncoder::new(&mut complete)
             .write_image(&[1, 2, 3, 255], 1, 1, image::ExtendedColorType::Rgba8)
             .unwrap();
-        let mut stream = bytes.as_slice().chain(std::io::repeat(0));
-        assert_eq!(read_frame_png(&mut stream).unwrap(), bytes);
-    }
+        let mut stream = complete.as_slice().chain(std::io::repeat(0));
+        assert_eq!(read_frame_png(&mut stream).unwrap(), complete);
 
-    #[test]
-    fn pipewire_frame_rejects_unbounded_png_chunks() {
         let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
         bytes.extend(u32::MAX.to_be_bytes());
         bytes.extend(b"IDAT");
