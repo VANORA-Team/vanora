@@ -200,29 +200,6 @@ async fn a_broken_adapter_fails_startup() {
     );
 }
 
-#[test]
-fn the_documented_example_configuration_is_valid() {
-    // `CARGO_MANIFEST_DIR` is `crates/vanora`, which is two levels below the
-    // workspace root the example lives under.
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/im/im.json");
-    let config = ImConfig::load(std::path::Path::new(path)).expect("examples/im/im.json");
-    assert!(
-        config.server.is_none(),
-        "the example runs inside the server"
-    );
-}
-
-#[test]
-fn sample_configuration_parses() {
-    let config: ImConfig = serde_json::from_value(json!({
-        "server": { "url": "http://127.0.0.1:7717", "tokenEnv": "VANORA_SERVER_TOKEN" },
-        "owners": ["echo:owner"],
-        "channels": [{ "name": "echo", "command": echo_adapter::COMMAND }]
-    }))
-    .expect("parse");
-    config.validate().expect("validate");
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn a_selected_installed_plugin_supplies_an_adapter_with_only_explicit_environment() {

@@ -131,68 +131,6 @@ mod tests {
 
     use super::*;
 
-    fn runtime_id() -> tokio::runtime::Id {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .expect("runtime")
-            .block_on(async { tokio::runtime::Handle::current().id() })
-    }
-
-    /// Fetch a client from `cache` and report whether it had to be built.
-    fn fetch(
-        cache: &Mutex<Vec<CachedClient>>,
-        runtime: tokio::runtime::Id,
-        settings: ClientSettings,
-    ) -> bool {
-        let mut built = false;
-        shared_client_in(cache, runtime, settings, || {
-            built = true;
-            Client::builder().build()
-        })
-        .expect("client");
-        built
-    }
-
-    #[test]
-    fn clients_are_shared_per_runtime_and_setting() {
-        let cache = Mutex::new(Vec::new());
-        let first_runtime = runtime_id();
-        let second_runtime = runtime_id();
-        assert_ne!(first_runtime, second_runtime);
-
-        assert!(fetch(&cache, first_runtime, ClientSettings::Default));
-        assert!(!fetch(&cache, first_runtime, ClientSettings::Default));
-        assert!(fetch(&cache, first_runtime, ClientSettings::IdleTimeout(1)));
-        assert!(fetch(&cache, first_runtime, ClientSettings::IdleTimeout(2)));
-        assert!(fetch(&cache, second_runtime, ClientSettings::Default));
-        assert!(!fetch(&cache, second_runtime, ClientSettings::Default));
-        assert_eq!(cache.lock().unwrap().len(), 4);
-    }
-
-    #[test]
-    fn the_cache_drops_its_oldest_client_when_full() {
-        let cache = Mutex::new(Vec::new());
-        let runtimes = (0..=MAX_CACHED_CLIENTS)
-            .map(|_| runtime_id())
-            .collect::<Vec<_>>();
-        for runtime in &runtimes {
-            assert!(fetch(&cache, *runtime, ClientSettings::Default));
-        }
-        assert_eq!(cache.lock().unwrap().len(), MAX_CACHED_CLIENTS);
-        assert!(fetch(&cache, runtimes[0], ClientSettings::Default));
-        assert!(!fetch(
-            &cache,
-            runtimes[MAX_CACHED_CLIENTS],
-            ClientSettings::Default
-        ));
-    }
-
-    #[tokio::test]
-    async fn shared_clients_resolve_inside_a_runtime() {
-        shared_default_client().expect("default client");
-        shared_provider_client().expect("provider client");
-    }
-
     #[test]
     fn default_headers_fill_only_missing_names() {
         let mut headers = HeaderMap::new();

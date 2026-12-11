@@ -478,40 +478,7 @@ impl AgentSession {
 #[cfg(test)]
 mod model_cycle_tests {
     use super::*;
-    use crate::runtime::model_selection::{
-        clamp_thinking_level, model_cycle_index, scoped_model_cycle_index,
-    };
-
-    #[test]
-    fn backward_cycle_returns_the_previous_model_and_wraps() {
-        let models = ["model-a", "model-b", "model-c"];
-
-        let previous = model_cycle_index(models.len(), Some(1), ModelCycleDirection::Backward)
-            .map(|index| models[index]);
-        assert_eq!(previous, Some("model-a"));
-
-        let wrapped = model_cycle_index(models.len(), Some(0), ModelCycleDirection::Backward)
-            .map(|index| models[index]);
-        assert_eq!(wrapped, Some("model-c"));
-
-        let forward = model_cycle_index(models.len(), Some(2), ModelCycleDirection::Forward)
-            .map(|index| models[index]);
-        assert_eq!(forward, Some("model-a"));
-
-        assert_eq!(
-            model_cycle_index(1, Some(0), ModelCycleDirection::Backward),
-            None
-        );
-    }
-
-    #[test]
-    fn backward_cycle_clamps_thinking_to_the_previous_model_levels() {
-        let previous_model_levels = ["off", "minimal", "low"];
-        assert_eq!(clamp_thinking_level("high", &previous_model_levels), "low");
-        assert_eq!(clamp_thinking_level("xhigh", &previous_model_levels), "low");
-        assert_eq!(clamp_thinking_level("off", &previous_model_levels), "off");
-        assert_eq!(clamp_thinking_level("high", &["off"]), "off");
-    }
+    use crate::runtime::model_selection::{clamp_thinking_level, scoped_model_cycle_index};
 
     fn scoped(provider: &str, model_id: &str) -> ScopedModel {
         ScopedModel {

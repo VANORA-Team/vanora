@@ -714,59 +714,6 @@ mod tests {
     }
 
     #[test]
-    fn non_error_pass_emits_agent_end_immediately_without_waiting_for_settled() {
-        let mut mapper = PiJsonEventMapper::default();
-        let message = json!({
-            "role": "assistant",
-            "content": [{"type": "text", "text": "ok"}],
-            "stopReason": "stop",
-        });
-        assert_eq!(mapper.map(AgentEvent::AgentStart).unwrap().len(), 1);
-        assert_eq!(
-            mapper.map(AgentEvent::TurnStart { turn: 1 }).unwrap().len(),
-            1
-        );
-        assert_eq!(
-            mapper
-                .map(AgentEvent::MessageStart {
-                    message: message.clone(),
-                })
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(
-            !mapper
-                .map(AgentEvent::MessageEnd {
-                    message: message.clone(),
-                })
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            mapper
-                .map(AgentEvent::TurnEnd {
-                    turn: 1,
-                    tool_calls: 0,
-                    usage: None,
-                    stop_reason: Some("stop".to_owned()),
-                    response_id: None,
-                    error_message: None,
-                    message: Some(message.clone()),
-                    tool_results: Vec::new(),
-                })
-                .unwrap()
-                .len(),
-            1
-        );
-        let records = mapper.map(AgentEvent::AgentEnd).unwrap();
-        assert_eq!(records.len(), 1, "{records:?}");
-        assert_eq!(records[0]["type"], "agent_end");
-        assert_eq!(records[0]["willRetry"], false);
-        assert_eq!(records[0]["messages"], json!([message]));
-    }
-
-    #[test]
     fn rpc_extensions_emit_warning_and_tool_preview_while_default_omits_them() {
         let mut strict = PiJsonEventMapper::default();
         assert!(

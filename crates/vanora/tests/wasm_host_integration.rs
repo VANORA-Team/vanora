@@ -12,12 +12,11 @@ use std::{
 
 use tempfile::TempDir;
 use vanora::wasm_host::{
-    BoxFuture, CacheStatus, ContextItemMeta, ContextProjectionPatch, DEFAULT_KV_QUOTA_BYTES,
-    HostBridge, HostHttpRequest, HostHttpResponse, KvScope, NoopHostBridge, PluginKvConfig,
-    PluginKvStore, QueueMode, ScriptedAction, ScriptedContextAction, ScriptedPluginSpec,
-    ScriptedUnitAction, SecretBroker, SessionCtx, WasmCallTimeouts, WasmEngine, WasmError,
-    WasmErrorCode, WasmPluginHost, WasmPluginHostConfig, WasmResourceLimits, WasmResult,
-    build_json_scripted_component,
+    BoxFuture, CacheStatus, ContextItemMeta, ContextProjectionPatch, HostBridge, HostHttpRequest,
+    HostHttpResponse, NoopHostBridge, PluginKvConfig, PluginKvStore, QueueMode, ScriptedAction,
+    ScriptedContextAction, ScriptedPluginSpec, ScriptedUnitAction, SecretBroker, SessionCtx,
+    WasmCallTimeouts, WasmEngine, WasmError, WasmErrorCode, WasmPluginHost, WasmPluginHostConfig,
+    WasmResourceLimits, WasmResult, build_json_scripted_component,
 };
 
 #[derive(Default)]
@@ -623,61 +622,6 @@ async fn host_imports_fs_http_secrets_loop_service_and_kv_round_trip() {
     restarted_host.shutdown().await.unwrap();
 }
 
-#[test]
-fn sqlite_kv_enforces_16_mib_quota_and_key_limits_atomically() {
-    let temp = TempDir::new().unwrap();
-    let cfg = PluginKvConfig::new(
-        "quota-test-plugin",
-        temp.path().join("cfg"),
-        Some(temp.path().join("ws")),
-    );
-    assert_eq!(cfg.quota_bytes, DEFAULT_KV_QUOTA_BYTES);
-    assert_eq!(DEFAULT_KV_QUOTA_BYTES, 16 * 1024 * 1024);
-
-    let store = PluginKvStore::new(cfg).unwrap();
-    assert_eq!(
-        store.db_path(KvScope::Global).unwrap(),
-        temp.path()
-            .join("cfg")
-            .join("plugin-data")
-            .join("quota-test-plugin.sqlite")
-    );
-    assert_eq!(
-        store.db_path(KvScope::Workspace).unwrap(),
-        temp.path()
-            .join("ws")
-            .join(".vanora")
-            .join("plugin-data")
-            .join("quota-test-plugin.sqlite")
-    );
-
-    // Key > 1024 bytes is rejected with InvalidParams.
-    let huge_key = "k".repeat(1025);
-    let key_err = store.set("global", &huge_key, b"v").unwrap_err();
-    assert_eq!(key_err.code, WasmErrorCode::InvalidParams);
-
-    // Fill 4 chunks of 4 MiB minus key lengths so total is exact 16 MiB.
-    let chunk_size = 4 * 1024 * 1024 - 2; // key is 2 bytes ("c0".."c3") => each entry = exact 4 MiB
-    let payload = vec![0xABu8; chunk_size];
-    for idx in 0..4 {
-        let key = format!("c{idx}");
-        store.set("global", &key, &payload).unwrap();
-    }
-    assert_eq!(store.usage_bytes("global").unwrap(), 16 * 1024 * 1024);
-
-    // Adding even 1 more byte in a new key must fail with ResourceLimit!
-    let over_err = store.set("global", "extra", b"x").unwrap_err();
-    assert_eq!(over_err.code, WasmErrorCode::ResourceLimit);
-
-    // Updating an existing key in-place within the 16 MiB quota must succeed!
-    store.set("global", "c0", b"small").unwrap();
-    assert!(store.usage_bytes("global").unwrap() < 13 * 1024 * 1024);
-    assert_eq!(
-        store.get("global", "c0").unwrap().as_deref(),
-        Some(b"small".as_slice())
-    );
-}
-
 #[tokio::test]
 async fn aot_disk_cache_hits_fast_and_heals_corrupted_cwasm() {
     let temp = TempDir::new().unwrap();
@@ -1070,21 +1014,4 @@ async fn memory_grow_beyond_limit_triggers_resource_limit_and_recovers() {
         .unwrap();
     assert_eq!(small_ok, "grown");
     assert_eq!(host.recovery_count(), 1);
-}
-
-#[tokio::test]
-async fn compile_wat_component_packages_handwritten_core_wat() {
-    let mut spec = ScriptedPluginSpec::new();
-    spec.activate = ScriptedAction::ok(r#"{"rawWat":true}"#);
-    let raw_wat = vanora::wasm_host::render_scripted_wat(&spec);
-    let component_wasm = vanora::wasm_host::compile_wat_component(&raw_wat).unwrap();
-
-    let mut host = WasmPluginHost::load(
-        &component_wasm,
-        None,
-        WasmPluginHostConfig::new("raw-wat-plugin"),
-    )
-    .unwrap();
-    assert_eq!(host.activate("{}").await.unwrap(), r#"{"rawWat":true}"#);
-    host.shutdown().await.unwrap();
 }

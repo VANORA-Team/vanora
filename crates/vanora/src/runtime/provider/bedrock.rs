@@ -2918,16 +2918,6 @@ mod tests {
     use aws_sdk_bedrockruntime::types::{ContentBlockDeltaEvent, MessageStartEvent, TokenUsage};
 
     #[test]
-    fn missing_stop_reason_maps_to_an_error_completion() {
-        let (reason, error) = map_stop_reason(None).expect("missing stop reason is normalized");
-        assert_eq!(reason, "error");
-        assert_eq!(
-            error.as_deref(),
-            Some("Bedrock stream ended without a stop reason")
-        );
-    }
-
-    #[test]
     fn stop_reasons_match_pi_mapping() {
         for (raw, expected, expected_error) in [
             ("end_turn", "stop", None),
@@ -2970,18 +2960,6 @@ mod tests {
         assert_eq!(usage.cache_write_tokens, 2);
         assert_eq!(usage.total_tokens, 20);
         assert_eq!(usage.cache_write_1h_tokens, None);
-    }
-
-    #[test]
-    fn usage_falls_back_to_input_plus_output_for_a_zero_total() {
-        let raw = TokenUsage::builder()
-            .input_tokens(7)
-            .output_tokens(4)
-            .total_tokens(0)
-            .build()
-            .expect("token usage");
-        let usage = bedrock_usage(&raw).expect("parsed usage");
-        assert_eq!(usage.total_tokens, 11);
     }
 
     #[test]

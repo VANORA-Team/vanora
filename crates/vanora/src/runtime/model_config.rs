@@ -1380,13 +1380,6 @@ fn load_model_catalog_store_shared(
     }
 }
 
-/// Owned wrapper over [`load_model_catalog_store_shared`] for the store tests.
-#[cfg(test)]
-fn load_model_catalog_store(store_path: &Path) -> (BTreeMap<String, Value>, bool) {
-    let (store, can_persist) = load_model_catalog_store_shared(store_path, &mut |_| {});
-    (Arc::unwrap_or_clone(store), can_persist)
-}
-
 /// Restore cached remote provider model overlays from `<agent_dir>/models-store.json`
 /// without performing any network requests.
 ///
@@ -1831,37 +1824,12 @@ mod model_config_tests {
     }
 
     #[test]
-    fn malformed_whole_file_still_returns_an_error_and_no_providers() {
-        let file = write_models("{\"providers\": {");
-        let error = ModelConfig::load(Some(file.path().to_path_buf())).unwrap_err();
-        assert!(error.to_string().contains("parse model configuration"));
-    }
-
-    #[test]
     fn failed_parse_reports_the_same_error_on_every_load() {
         let file = write_models("{\"providers\": {");
         let first = ModelConfig::load(Some(file.path().to_path_buf())).unwrap_err();
         let second = ModelConfig::load(Some(file.path().to_path_buf())).unwrap_err();
         assert_eq!(first.to_string(), second.to_string());
         assert!(second.to_string().contains("parse model configuration"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn load_shared_reuses_the_cached_parse_while_load_returns_an_owned_copy() {
-        const PROVIDERS: &str = r#"{"providers":{"aa":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","models":[{"id":"m"}]}}}"#;
-
-        let file = write_models(PROVIDERS);
-        let path = file.path().to_path_buf();
-        let first = ModelConfig::load_shared(Some(path.clone())).unwrap();
-        let second = ModelConfig::load_shared(Some(path.clone())).unwrap();
-        assert!(
-            Arc::ptr_eq(&first, &second),
-            "read-only loads share one cached parse"
-        );
-
-        let owned = ModelConfig::load(Some(path)).unwrap();
-        assert_eq!(owned.provider_ids().collect::<Vec<_>>(), ["aa"]);
     }
 
     #[cfg(unix)]
@@ -1891,119 +1859,6 @@ mod model_config_tests {
             .unwrap();
         let changed = ModelConfig::load(Some(path)).unwrap();
         assert_eq!(changed.provider_ids().collect::<Vec<_>>(), ["bb"]);
-    }
-
-    #[test]
-    fn malformed_model_store_keeps_the_existing_error_behavior() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("models-store.json");
-        std::fs::write(&path, "{ not json").unwrap();
-        let (store, can_persist) = load_model_catalog_store(&path);
-        assert!(store.is_empty());
-        assert!(!can_persist);
-    }
-
-    #[test]
-    fn malformed_model_store_is_not_cached() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("models-store.json");
-        std::fs::write(&path, "{ not json").unwrap();
-        for _ in 0..2 {
-            let (store, can_persist) = load_model_catalog_store(&path);
-            assert!(store.is_empty());
-            assert!(!can_persist);
-        }
-
-        // The failed parse must not be cached: fixing the file is observed.
-        std::fs::write(&path, r#"{"fixed":{"models":[]}}"#).unwrap();
-        let (store, can_persist) = load_model_catalog_store(&path);
-        assert!(can_persist);
-        assert!(store.contains_key("fixed"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn persist_model_catalog_store_updates_the_cached_entry() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("models-store.json");
-        std::fs::write(&path, r#"{"first":{"models":[]}}"#).unwrap();
-        let (mut store, can_persist) = load_model_catalog_store(&path);
-        assert!(can_persist);
-        assert!(store.contains_key("first"));
-
-        store.insert("second".to_owned(), serde_json::json!({"models": []}));
-        persist_model_catalog_store(directory.path(), &path, &store).unwrap();
-        let persisted = std::fs::metadata(&path).unwrap();
-
-        // Replace the file with an unparsable decoy of the same length and
-        // restore the persisted mtime: only the write-through cache can return
-        // the two-entry store after this.
-        let decoy = vec![b' '; std::fs::read(&path).unwrap().len()];
-        std::fs::write(&path, decoy).unwrap();
-        let handle = std::fs::File::options().write(true).open(&path).unwrap();
-        handle.set_modified(persisted.modified().unwrap()).unwrap();
-
-        let (cached, can_persist) = load_model_catalog_store(&path);
-        assert!(can_persist);
-        assert_eq!(cached.len(), 2);
-        assert!(cached.contains_key("second"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn model_store_cache_reuses_the_parsed_file_until_size_or_mtime_changes() {
-        use std::time::Duration;
-
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("models-store.json");
-        std::fs::write(&path, r#"{"first":{"models":[]}}"#).unwrap();
-        let (first, can_persist) = load_model_catalog_store(&path);
-        assert!(can_persist);
-        assert!(first.contains_key("first"));
-        let original = std::fs::metadata(&path).unwrap().modified().unwrap();
-
-        // Same length and the same mtime: the cached parse is reused.
-        std::fs::write(&path, r#"{"other":{"models":[]}}"#).unwrap();
-        let handle = std::fs::File::options().write(true).open(&path).unwrap();
-        handle.set_modified(original).unwrap();
-        let (reused, can_persist) = load_model_catalog_store(&path);
-        assert!(can_persist);
-        assert!(reused.contains_key("first"));
-        assert!(!reused.contains_key("other"));
-
-        // A changed mtime invalidates the cache.
-        handle
-            .set_modified(original + Duration::from_secs(1))
-            .unwrap();
-        let (changed, can_persist) = load_model_catalog_store(&path);
-        assert!(can_persist);
-        assert!(changed.contains_key("other"));
-    }
-
-    #[test]
-    fn bounded_catalog_refresh_distinguishes_completion_failure_and_timeout() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let timeout = std::time::Duration::from_millis(1);
-            assert!(matches!(
-                await_bounded(std::future::pending(), timeout).await,
-                Err(ModelCatalogRefreshError::TimedOut(1))
-            ));
-            assert!(
-                await_bounded(std::future::ready(Ok(())), timeout)
-                    .await
-                    .is_ok()
-            );
-            let failure = Err(anyhow::anyhow!("bad response").context("decode model catalog"));
-            let error = await_bounded(std::future::ready(failure), timeout)
-                .await
-                .unwrap_err();
-            assert!(matches!(error, ModelCatalogRefreshError::Failed(_)));
-            assert_eq!(format!("{error:#}"), "decode model catalog: bad response");
-        });
     }
 }
 

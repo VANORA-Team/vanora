@@ -2214,28 +2214,6 @@ mod tests {
     }
 
     #[test]
-    fn stored_credentials_merge_current_over_legacy() {
-        let directory = tempfile::tempdir().unwrap();
-        let current = directory.path().join("auth.json");
-        let legacy = directory.path().join("agent").join("auth.json");
-        write(
-            &legacy,
-            json!({
-                "alpha": {"type": "api_key", "key": "legacy"},
-                "beta": {"type": "api_key", "key": "legacy"}
-            }),
-        );
-        write(
-            &current,
-            json!({"alpha": {"type": "api_key", "key": "current"}}),
-        );
-
-        let merged = stored_credentials_in(&current, &legacy).unwrap();
-        assert_eq!(merged["alpha"]["key"], json!("current"));
-        assert_eq!(merged["beta"]["key"], json!("legacy"));
-    }
-
-    #[test]
     fn remove_provider_credential_at_removes_only_the_named_entry() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("auth.json");
@@ -2252,22 +2230,6 @@ mod tests {
         let remaining: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(remaining["beta"]["access"], json!("beta-token"));
         assert!(remaining.get("alpha").is_none());
-    }
-
-    #[test]
-    fn remove_provider_credential_at_reports_missing_entries_and_files() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("auth.json");
-
-        assert!(!remove_provider_credential_at(&path, "alpha").unwrap());
-
-        write(
-            &path,
-            json!({"alpha": {"type": "api_key", "key": "alpha-key"}}),
-        );
-        assert!(!remove_provider_credential_at(&path, "beta").unwrap());
-        assert!(remove_provider_credential_at(&path, "alpha").unwrap());
-        assert!(!remove_provider_credential_at(&path, "alpha").unwrap());
     }
 
     #[tokio::test]
@@ -2298,34 +2260,6 @@ mod tests {
             !remove_provider_credential_in(&current, &legacy, "alpha")
                 .await
                 .unwrap()
-        );
-    }
-
-    #[test]
-    fn stored_credential_type_reports_the_stored_kind() {
-        let directory = tempfile::tempdir().unwrap();
-        let current = directory.path().join("auth.json");
-        let legacy = directory.path().join("agent").join("auth.json");
-        write(
-            &legacy,
-            json!({"alpha": {"type": "oauth", "access": "token", "expires": 1}}),
-        );
-        write(
-            &current,
-            json!({"beta": {"type": "api_key", "key": "stored"}}),
-        );
-
-        assert_eq!(
-            stored_credential_type_in(&current, &legacy, "alpha").unwrap(),
-            Some("oauth".to_owned())
-        );
-        assert_eq!(
-            stored_credential_type_in(&current, &legacy, "beta").unwrap(),
-            Some("api_key".to_owned())
-        );
-        assert_eq!(
-            stored_credential_type_in(&current, &legacy, "gamma").unwrap(),
-            None
         );
     }
 

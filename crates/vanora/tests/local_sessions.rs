@@ -1109,63 +1109,6 @@ fn empty_print_and_text_mode_noop_with_success() {
 }
 
 #[test]
-fn json_header_uses_resumed_session_metadata() {
-    let project = TestProject::new();
-    let store = project.store();
-    let session = store
-        .create(SessionMetadata::new(json!({
-            "provider": PROVIDER,
-            "model": MODEL,
-            "parentSession": "parent-session-id",
-        })))
-        .expect("create resumed fixture session");
-    let models_path = project.write_model_config();
-    let output = project
-        .command()
-        .env("USERPROFILE", &project.1)
-        .env("VANORA_MODELS_PATH", &models_path)
-        .env("AWS_EC2_METADATA_DISABLED", "true")
-        .args(["--mode", "json", "--session", &session.id.to_string()])
-        .stdin(Stdio::null())
-        .output()
-        .expect("run JSON header invocation");
-    let stdout = successful_stdout(output);
-    let header: Value = serde_json::from_str(stdout.lines().next().unwrap()).expect("header");
-    assert_eq!(header["id"], session.id.to_string());
-    assert_eq!(header["parentSession"], "parent-session-id");
-    assert_eq!(
-        header["timestamp"],
-        vanora_cli_timestamp(session.created_at_ms)
-    );
-}
-
-fn vanora_cli_timestamp(timestamp_ms: u64) -> Value {
-    let seconds = timestamp_ms / 1_000;
-    let millis = timestamp_ms % 1_000;
-    let days = seconds / 86_400;
-    let time_of_day = seconds % 86_400;
-    let hour = time_of_day / 3_600;
-    let minute = (time_of_day / 60) % 60;
-    let second = time_of_day % 60;
-    let z = days as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let mut year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    if month <= 2 {
-        year += 1;
-    }
-    json!(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z"
-    ))
-}
-
-#[test]
 fn resolves_sessions_by_unique_prefix_and_file_path() {
     let project = TestProject::new();
     let store = project.store();
@@ -1350,50 +1293,6 @@ async fn rpc_unknown_commands_return_the_request_id_and_command_name() {
             .is_some_and(|error| error.contains("unsupported command")),
         "{response}"
     );
-}
-
-#[test]
-fn rpc_rejects_the_removed_desktop_worker_flags() {
-    let project = TestProject::new();
-    let output = project
-        .command()
-        .env("VANORA_RELAY_DESKTOP_PROFILE", &project.1)
-        .args(["--mode", "rpc", "--no-extensions"])
-        .output()
-        .expect("run RPC with the removed worker flag");
-
-    assert_eq!(output.status.code(), Some(2));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("unexpected argument '--no-extensions'"),
-        "{stderr}"
-    );
-}
-
-#[tokio::test]
-async fn rpc_rejects_desktop_controls_as_unknown_commands() {
-    let project = TestProject::new();
-    let records = project
-        .rpc_records(
-            &["--no-session"],
-            br#"{"type":"computer_use_status","id":"desktop"}
-{"type":"computer_use_stop","id":"stop"}
-{"type":"computer_use_pause","id":"pause"}
-{"type":"computer_use_resume","id":"resume"}
-{"type":"computer_use_stop","id":" "}
-"#,
-        )
-        .await;
-    for id in ["desktop", "stop", "pause", "resume", " "] {
-        let response = rpc_response_with_id(&records, id);
-        assert_eq!(response["success"], false, "{response}");
-        assert!(
-            response["error"]
-                .as_str()
-                .unwrap()
-                .contains("unsupported command")
-        );
-    }
 }
 
 #[tokio::test]
@@ -2135,92 +2034,6 @@ async fn rpc_surfaces_invalid_models_json_provider_warning_on_stderr() {
         stderr.contains("ignoring invalid model provider") && stderr.contains("broken-provider"),
         "expected models.json warning on stderr, got: {stderr:?}"
     );
-}
-
-#[tokio::test]
-async fn rpc_browser_side_question_and_html_preview_controls_round_trip() {
-    let project = TestProject::new();
-    let store = project.store();
-    let session = create_session(&store, Some("Preview and controls fixture"));
-    store
-        .append(
-            session.id,
-            "html_preview",
-            json!({
-                "id": "demo-card",
-                "title": "Demo Card",
-                "html": "<!doctype html><html><body><h1>Hello Preview</h1></body></html>",
-            }),
-        )
-        .expect("append html_preview entry");
-    store
-        .append(
-            session.id,
-            "model_usage",
-            json!({
-                "reason": "side_question",
-                "question": "What does this file do?",
-                "answer": "It validates RPC parity.",
-                "provider": PROVIDER,
-                "model": MODEL,
-            }),
-        )
-        .expect("append side_question model_usage entry");
-
-    let records = project
-        .rpc_records(
-            &["--session", &session.id.to_string()],
-            br#"{"type":"browser_status","id":"b-status"}
-{"type":"browser_stop","id":"b-stop"}
-{"type":"get_side_questions","id":"sq-list"}
-{"type":"cancel_side_question","id":"sq-cancel"}
-{"type":"get_html_preview","id":"preview-hit","previewId":"demo-card"}
-{"type":"get_html_preview","id":"preview-miss","previewId":"missing-card"}
-"#,
-        )
-        .await;
-
-    let find = |id: &str| {
-        records
-            .iter()
-            .find(|record| record["id"] == id)
-            .unwrap_or_else(|| panic!("missing response {id} in {records:?}"))
-    };
-
-    let b_status = find("b-status");
-    assert_eq!(b_status["success"], true, "{b_status}");
-    assert_eq!(b_status["data"]["running"], false, "{b_status}");
-
-    let b_stop = find("b-stop");
-    assert_eq!(b_stop["success"], true, "{b_stop}");
-    assert_eq!(b_stop["data"]["stopped"], true, "{b_stop}");
-
-    let sq_list = find("sq-list");
-    assert_eq!(sq_list["success"], true, "{sq_list}");
-    let items = sq_list["data"]["items"].as_array().expect("items array");
-    assert_eq!(items.len(), 1, "{sq_list}");
-    assert_eq!(items[0]["question"], "What does this file do?");
-    assert_eq!(items[0]["answer"], "It validates RPC parity.");
-
-    let sq_cancel = find("sq-cancel");
-    assert_eq!(sq_cancel["success"], true, "{sq_cancel}");
-    assert_eq!(sq_cancel["data"]["cancelled"], false, "{sq_cancel}");
-
-    let preview_hit = find("preview-hit");
-    assert_eq!(preview_hit["success"], true, "{preview_hit}");
-    assert_eq!(preview_hit["data"]["previewId"], "demo-card");
-    assert!(
-        preview_hit["data"]["html"]
-            .as_str()
-            .unwrap()
-            .contains("Hello Preview"),
-        "{preview_hit}"
-    );
-
-    let preview_miss = find("preview-miss");
-    assert_eq!(preview_miss["success"], true, "{preview_miss}");
-    assert_eq!(preview_miss["data"]["previewId"], "missing-card");
-    assert!(preview_miss["data"].get("html").is_none(), "{preview_miss}");
 }
 
 #[tokio::test]

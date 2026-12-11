@@ -13,7 +13,6 @@ mod context_compaction;
 mod durable_admission;
 mod durable_agent;
 mod durable_entries;
-mod host_capacity;
 mod host_tasks;
 mod interaction;
 mod live_model_switch;

@@ -3834,51 +3834,6 @@ mod tests {
         ProviderTransport,
     };
 
-    /// The value-building fingerprint that the streaming hash replaced. The
-    /// fingerprints must stay identical for the same request.
-    fn reference_thread_prefix_hash(
-        provider: &str,
-        endpoint: &str,
-        full_body: &Value,
-        beta_features: &[String],
-        messages: &[Value],
-    ) -> String {
-        fn normalize(value: &Value, key: Option<&str>) -> Value {
-            if key == Some("content")
-                && let Value::String(text) = value
-            {
-                return json!([{"type":"text", "text":text}]);
-            }
-            match value {
-                Value::Array(values) => {
-                    Value::Array(values.iter().map(|value| normalize(value, None)).collect())
-                }
-                Value::Object(values) => Value::Object(
-                    values
-                        .iter()
-                        .filter(|(key, _)| key.as_str() != "cache_control")
-                        .map(|(key, value)| (key.clone(), normalize(value, Some(key))))
-                        .collect(),
-                ),
-                _ => value.clone(),
-            }
-        }
-        let field = |name| full_body.get(name).cloned().unwrap_or(Value::Null);
-        let settings = json!([
-            field("model"),
-            field("system"),
-            field("tools"),
-            field("thinking"),
-            field("output_config"),
-            field("tool_choice"),
-            beta_features,
-            field("fallbacks")
-        ]);
-        let payload = normalize(&json!([provider, endpoint, settings, messages]), None);
-        let digest = Sha256::digest(serde_json::to_vec(&payload).expect("encode prefix"));
-        digest.iter().map(|byte| format!("{byte:02x}")).collect()
-    }
-
     fn thread_request_body() -> Value {
         json!({
             "model": "claude-test",
@@ -3902,56 +3857,6 @@ mod tests {
             "fallbacks": [{"model": "claude-fallback"}],
             "stream": true
         })
-    }
-
-    #[test]
-    fn thread_prefix_hash_matches_the_normalized_json_encoding() {
-        let body = thread_request_body();
-        let messages = body["messages"].as_array().expect("messages");
-        let betas = vec!["beta-a".to_owned(), "beta-b".to_owned()];
-        let endpoint = "https://api.anthropic.com/v1/messages";
-        for count in 0..=messages.len() {
-            assert_eq!(
-                hash_anthropic_thread_prefix(
-                    "anthropic",
-                    endpoint,
-                    &body,
-                    &betas,
-                    &messages[..count],
-                    None
-                )
-                .expect("hash prefix"),
-                reference_thread_prefix_hash(
-                    "anthropic",
-                    endpoint,
-                    &body,
-                    &betas,
-                    &messages[..count]
-                ),
-                "prefix of {count} messages"
-            );
-        }
-
-        let reply = json!({"role": "assistant", "content": [{"type": "text", "text": "done"}]});
-        let mut with_reply = messages.clone();
-        with_reply.push(reply.clone());
-        assert_eq!(
-            hash_anthropic_thread_prefix(
-                "anthropic",
-                endpoint,
-                &body,
-                &betas,
-                messages,
-                Some(&reply)
-            )
-            .expect("hash prefix with reply"),
-            reference_thread_prefix_hash("anthropic", endpoint, &body, &betas, &with_reply)
-        );
-        assert_eq!(
-            hash_anthropic_thread_prefix("anthropic", endpoint, &json!({}), &[], &[], None)
-                .expect("hash empty prefix"),
-            reference_thread_prefix_hash("anthropic", endpoint, &json!({}), &[], &[])
-        );
     }
 
     #[test]

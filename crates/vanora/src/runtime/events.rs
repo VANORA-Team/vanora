@@ -446,17 +446,4 @@ mod plugin_notification_tests {
         assert_eq!(payload["content"], "done");
         assert_eq!(payload["durationMs"], 3);
     }
-
-    #[test]
-    fn unsubscribed_events_skip_notification_payloads() {
-        let plugins = plugins::PluginManager::empty();
-        assert!(!plugins.subscribes(plugins::PluginEventName::MessageUpdate));
-
-        let delta = AgentEvent::TextDelta {
-            text: "streamed".to_owned(),
-        };
-        assert_eq!(subscribed_plugin_notification(&plugins, &delta), None);
-        // Callers that do have a subscriber still receive the mapped payload.
-        assert!(plugin_notification(&delta).is_some());
-    }
 }

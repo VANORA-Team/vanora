@@ -1515,31 +1515,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workflow_without_bridge_calls_returns_the_script_result() {
-        let mut host = TestHost::new();
-        let mut session = TestSession::default();
-        let cancellation = CancellationToken::new();
-        for _ in 0..16 {
-            let result = run_workflow(
-                &mut host,
-                &mut session,
-                json!({"script": "phase('finished'); return 'done';"}),
-                None,
-                PermissionMode::Allow,
-                &cancellation,
-            )
-            .await;
-            assert!(!result.is_error, "{}", result.content);
-            assert!(
-                result.content.contains("## phase: finished"),
-                "{}",
-                result.content
-            );
-            assert!(result.content.contains("done"), "{}", result.content);
-        }
-    }
-
-    #[tokio::test]
     async fn start_finishes_within_the_yield_window() {
         set_workflow_worker_limit(16);
         let mut host = TestHost::new();

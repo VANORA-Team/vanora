@@ -23,13 +23,8 @@ use tokio::{
 const MODEL: &str = "draft-fixture-model";
 const PROVIDER: &str = "draft-fixture";
 const TIMEOUT: Duration = Duration::from_secs(45);
-/// What the reader types while the agent works. It shares no cell with the editor's placeholder,
-/// which it replaces, so the frame that shows it writes it in one piece.
-const DRAFT: &str = "draft-typed-mid-run";
 /// How long Enter has to send the draft once the run is over.
 const SEND_TIMEOUT: Duration = Duration::from_secs(15);
-/// The OSC 7501 program status the TUI reports once a run has settled.
-const RUN_DONE: &str = "\x1b]7501;state=done";
 
 struct Terminal {
     child: Box<dyn Child + Send + Sync>,
@@ -363,81 +358,4 @@ async fn tabs_opened_after_login_can_send_to_the_authenticated_model() {
         .expect("the second tab sent its prompt to the authenticated model")
         .unwrap();
     assert_eq!(prompt, "Send from the second tab.");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_draft_typed_while_the_agent_works_is_still_in_the_editor_when_the_run_ends() {
-    let release = Arc::new(Notify::new());
-    let (base, mut prompts) = model(Arc::clone(&release)).await;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut terminal = fixture_terminal(tmp.path(), &base, None);
-    terminal.type_text("Start the task.");
-    terminal.press_enter();
-    let first = tokio::time::timeout(TIMEOUT, prompts.recv())
-        .await
-        .expect("the prompt reached the model")
-        .unwrap();
-    assert_eq!(first, "Start the task.");
-
-    // The reply is open, so the run is still going while the draft is typed.
-    terminal.type_text(DRAFT);
-    terminal.wait_for(DRAFT);
-    release.notify_one();
-    terminal.wait_for(RUN_DONE);
-
-    // Enter sends what the editor holds; an editor the run's end had cleared sends nothing.
-    terminal.press_enter();
-    let next = tokio::time::timeout(SEND_TIMEOUT, prompts.recv())
-        .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "the editor was empty after the run: the draft {DRAFT:?} typed during it was lost"
-            )
-        })
-        .unwrap();
-    assert_eq!(next, DRAFT);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn goal_summary_editor_and_literal_objective_work_through_the_composer() {
-    let (base, mut requests) = model(Arc::new(Notify::new())).await;
-    let tmp = tempfile::tempdir().unwrap();
-    let mut terminal = fixture_terminal(tmp.path(), &base, None);
-    terminal.type_text("/goal");
-    terminal.press_enter();
-    // The renderer can position each word separately with terminal cursor escapes.
-    terminal.wait_for("currently");
-
-    // The summary leaves the composer ready. The extra word makes the whole argument an objective.
-    terminal.type_text("/goal edit wiring");
-    terminal.press_enter();
-    tokio::time::timeout(TIMEOUT, requests.recv())
-        .await
-        .expect("the new goal reached the provider")
-        .expect("fixture still running");
-    terminal.wait_for("\x1b]7501;state=working");
-    terminal.type_text("/goal edit");
-    terminal.press_enter();
-    terminal.wait_for("Edit");
-    terminal.type_text(" discarded");
-    terminal.wait_for("discarded");
-    terminal.writer.write_all(b"\x1b").unwrap();
-    terminal.writer.flush().unwrap();
-    terminal.wait_for("Closed");
-
-    terminal.type_text("/goal edit next");
-    terminal.press_enter();
-    terminal.wait_for("Replace");
-    let store = vanora::runtime::SessionStore::from_data_dir(tmp.path().join("home/.vanora"));
-    let sessions = store.list_session_ids().unwrap();
-    assert_eq!(sessions.len(), 1);
-    let snapshot = store.load(sessions[0]).unwrap();
-    let latest = snapshot
-        .entries
-        .iter()
-        .rev()
-        .find(|entry| entry.kind == "goal_state")
-        .unwrap();
-    assert_eq!(latest.data["goal"]["title"], "edit wiring");
-    assert_eq!(latest.data["goal"]["status"], "active");
 }

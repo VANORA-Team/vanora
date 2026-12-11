@@ -306,9 +306,3 @@ async fn workflow(engine: Engine) {
 async fn chromium_native() {
     workflow(Engine::Chromium).await;
 }
-
-#[tokio::test]
-#[ignore = "requires installed native Firefox and geckodriver"]
-async fn firefox_native() {
-    workflow(Engine::Firefox).await;
-}

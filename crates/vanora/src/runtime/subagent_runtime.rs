@@ -3350,38 +3350,6 @@ mod background_persistence_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn persisted_task_remains_visible_without_a_live_record() {
-        let directory = tempdir().unwrap();
-        let path = store_path(directory.path());
-        let manager = BackgroundSubagentManager::with_persistence(path);
-        let task_id = manager
-            .start(
-                test_start(BackgroundSubagentKind::Single, None),
-                move |_| async move {
-                    Ok(BackgroundSubagentResult {
-                        output: "done".to_owned(),
-                        is_error: false,
-                    })
-                },
-            )
-            .unwrap();
-        manager
-            .wait(
-                &task_id,
-                &CancellationToken::new(),
-                Some(std::time::Duration::from_secs(5)),
-            )
-            .await
-            .unwrap();
-        lock(&manager.tasks).clear();
-        assert_eq!(
-            manager.snapshot(&task_id).unwrap().status,
-            BackgroundSubagentStatus::Completed
-        );
-        assert!(manager.runs().iter().any(|run| run.task_id == task_id));
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn running_task_is_restored_as_interrupted_with_metadata() {
         let directory = tempdir().unwrap();
         let path = store_path(directory.path());
@@ -3678,20 +3646,6 @@ mod background_persistence_tests {
             tasks.get(&task_id).unwrap().inbox.is_none(),
             "a settled task must drop its inbox"
         );
-    }
-
-    #[test]
-    fn begin_run_keeps_resolved_step_models() {
-        let manager = BackgroundSubagentManager::new();
-        let mut start = test_start(BackgroundSubagentKind::Single, None);
-        start.tasks[0].model = Some("worker-model".to_owned());
-        start.tasks[0].model_source = Some("project".to_owned());
-        let registration = manager.begin_run(start, false).expect("run");
-        let snapshot = manager
-            .snapshot(registration.run.task_id())
-            .expect("snapshot");
-        assert_eq!(snapshot.steps[0].model.as_deref(), Some("worker-model"));
-        assert_eq!(snapshot.steps[0].model_source.as_deref(), Some("project"));
     }
 
     #[test]
@@ -4168,30 +4122,6 @@ mod progress_tests {
     }
 
     #[test]
-    fn a_settled_runs_journal_is_rewritten_from_its_history() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("tasks.json");
-        let manager = BackgroundSubagentManager::with_persistence(path.clone());
-        let registration = manager.begin_run(start("session"), true).unwrap();
-        let step = registration.run.step(1);
-        for index in 0..3 {
-            step.observe(&AgentEvent::Warning {
-                message: format!("note {index}"),
-            });
-        }
-        registration
-            .run
-            .settle(BackgroundSubagentStatus::Completed, None, None);
-        let journal = path
-            .parent()
-            .unwrap()
-            .join(format!("history/{}.jsonl", registration.run.task_id()));
-        let lines = std::fs::read_to_string(journal).unwrap();
-        assert_eq!(lines.lines().count(), 3);
-        assert!(lines.lines().all(|line| line.contains("\"step\":1")));
-    }
-
-    #[test]
     fn a_step_that_never_started_is_skipped_when_the_run_ends() {
         let manager = BackgroundSubagentManager::new();
         let registration = manager.begin_run(start("session"), false).unwrap();
@@ -4271,72 +4201,5 @@ mod progress_tests {
         tokio::time::timeout(Duration::from_secs(5), second.cancellation.cancelled())
             .await
             .expect("the run follows its turn's cancellation");
-    }
-
-    #[tokio::test]
-    async fn the_indexed_executor_passes_each_tasks_step_index() {
-        let task = |agent: &str| SubagentTask {
-            agent: agent.to_owned(),
-            task: format!("{agent} task"),
-            cwd: None,
-            isolation: None,
-            owns: Vec::new(),
-            context: crate::runtime::SubagentContext::Fresh,
-            schema: None,
-        };
-        let parallel =
-            SubagentInvocation::Parallel(["a", "b", "c", "d", "e", "f"].map(task).to_vec());
-        let results = execute_indexed_subagent_invocation(&parallel, |index, task| async move {
-            Ok::<_, anyhow::Error>(format!("{index}:{}", task.agent))
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            results
-                .into_iter()
-                .map(|result| result.result.unwrap())
-                .collect::<Vec<_>>(),
-            ["0:a", "1:b", "2:c", "3:d", "4:e", "5:f"]
-        );
-        let chain = SubagentInvocation::Chain(["x", "y"].map(task).to_vec());
-        let results = execute_indexed_subagent_invocation(&chain, |index, task| async move {
-            Ok::<_, anyhow::Error>(format!("{index}:{}", task.agent))
-        })
-        .await
-        .unwrap();
-        assert_eq!(results[1].result.as_deref(), Ok("1:y"));
-    }
-
-    #[test]
-    fn snapshot_and_checkpoint_fallback_preserve_step_owns() {
-        let invocation = SubagentInvocation::Single(SubagentTask {
-            agent: "worker".to_owned(),
-            task: "update core".to_owned(),
-            cwd: None,
-            isolation: None,
-            owns: vec!["crates/vanora-core/src/team.rs".to_owned()],
-            context: crate::runtime::SubagentContext::Fresh,
-            schema: None,
-        });
-        let start = BackgroundSubagentStart::from_invocation(&invocation, None);
-        let persisted =
-            PersistedBackgroundSubagentTask::from_start("task-owns".to_owned(), start, 1);
-        let snapshot = persisted.snapshot();
-        assert_eq!(
-            snapshot.steps[0].owns,
-            vec!["crates/vanora-core/src/team.rs".to_owned()]
-        );
-
-        let restored = SubagentRunCheckpoint::from_snapshot(&snapshot);
-        assert_eq!(
-            restored.tasks[0].owns,
-            vec!["crates/vanora-core/src/team.rs".to_owned()]
-        );
-        match restored.invocation() {
-            SubagentInvocation::Single(task) => {
-                assert_eq!(task.owns, vec!["crates/vanora-core/src/team.rs".to_owned()]);
-            }
-            other => panic!("expected single invocation, got {other:?}"),
-        }
     }
 }

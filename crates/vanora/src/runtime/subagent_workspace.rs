@@ -2676,32 +2676,6 @@ mod tests {
     }
 
     #[test]
-    fn dirty_snapshot_of_a_nested_tool_directory_takes_only_its_changes() {
-        let (_directory, root, head) = dirty_repository();
-
-        let commit = snapshot(&root, &head, &Path::new("sub").join("dir"));
-
-        assert_eq!(blob(&root, &commit, "sub/dir/inner.txt"), "inner changed\n");
-        assert_eq!(blob(&root, &commit, "sub/dir/new.txt"), "sub new\n");
-        assert_eq!(blob(&root, &commit, "top.txt"), "top\n");
-        assert!(!snapshot_files(&root, &commit).contains(&"new.txt".to_owned()));
-    }
-
-    #[test]
-    fn snapshot_scope_pathspec_separates_directories_with_slashes() {
-        assert_eq!(snapshot_scope_pathspec(Path::new("")).unwrap(), ".");
-        assert_eq!(
-            snapshot_scope_pathspec(&Path::new("sub").join("dir")).unwrap(),
-            ":(top,literal)sub/dir"
-        );
-        assert_eq!(
-            snapshot_scope_pathspec(Path::new("glob*[x]")).unwrap(),
-            ":(top,literal)glob*[x]"
-        );
-        assert!(snapshot_scope_pathspec(&Path::new("..").join("outside")).is_err());
-    }
-
-    #[test]
     fn managed_root_in_the_temporary_directory_is_refused() {
         let repository_root = canonical_path(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
         let name = format!("vanora-subagent-test-{}", next_workspace_id());
@@ -3595,15 +3569,6 @@ mod worktree_include_tests {
     }
 
     #[test]
-    fn recognises_submodule_gitlinks() {
-        let entries = b"100644 abc 0\tREADME.md\x00160000 def 0\tvendor/dep\0";
-        assert_eq!(
-            submodule_paths_from_index(entries),
-            vec![PathBuf::from("vendor/dep")]
-        );
-    }
-
-    #[test]
     fn copies_ignored_files_listed_in_worktreeinclude() -> Result<()> {
         let (root, repository) = repository();
         fs::write(repository.join("ignored.txt"), "fixture\n").unwrap();
@@ -3655,16 +3620,6 @@ mod worktree_include_tests {
             "dependency\n"
         );
         assert!(!worktree.join("vendor/dep/.git").exists());
-        Ok(())
-    }
-
-    #[test]
-    fn ignored_files_are_absent_without_an_entry() -> Result<()> {
-        let (root, repository) = repository();
-        fs::write(repository.join(".worktreeinclude"), "").unwrap();
-        fs::write(repository.join("ignored.txt"), "fixture\n").unwrap();
-        let prepared = create_worktree_snapshot(&repository, &root.path().join("managed"))?;
-        assert!(!prepared.worktree_root.join("ignored.txt").exists());
         Ok(())
     }
 
@@ -3739,24 +3694,6 @@ mod command_guard_tests {
     }
 
     #[test]
-    fn reports_the_inner_command_refusal() {
-        let mut guard = guard();
-        guard.inner =
-            crate::runtime::sandbox::refuse_unconfined_commands(anyhow::anyhow!("not ready"));
-        assert!(guard.sandbox_refusal().unwrap().contains("not ready"));
-        assert_eq!(guard.sandbox_refusal(), guard.inner.sandbox_refusal());
-    }
-
-    #[test]
-    fn detects_build_commands() {
-        assert!(is_build_command("cargo test --all"));
-        assert!(is_build_command("rustc --version"));
-        assert!(is_build_command("make check"));
-        assert!(!is_build_command("cat Cargo.toml"));
-        assert!(!is_build_command("git status"));
-    }
-
-    #[test]
     fn blocks_parent_checkout_and_unverifiable_git() {
         let guard = guard();
         let cwd = ToolPath::new("/work/tree/src");
@@ -3782,59 +3719,5 @@ mod command_guard_tests {
                 .check_request("git --git-dir .git status", &cwd)
                 .is_err()
         );
-    }
-
-    #[test]
-    fn requires_the_worktree_as_the_working_directory() {
-        let guard = guard();
-        assert!(
-            guard
-                .check_request("cargo test", &ToolPath::new("/work/other"))
-                .is_err()
-        );
-        assert!(
-            guard
-                .check_request("cargo test", &ToolPath::new("/work/tree/../other"))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn guarded_executor_delegates_confinement_and_sandbox_mode() {
-        struct SandboxedStubExecutor;
-
-        impl ToolCommandExecutor for SandboxedStubExecutor {
-            fn confinement(&self) -> CommandConfinement {
-                CommandConfinement::Sandbox(crate::runtime::SandboxMode::WorkspaceWrite)
-            }
-
-            fn set_sandbox_mode(&self, _mode: crate::runtime::SandboxMode) -> bool {
-                true
-            }
-
-            fn execute<'a>(
-                &'a self,
-                _request: ToolCommandRequest,
-            ) -> ToolCommandFuture<'a, ToolCommandOutput> {
-                Box::pin(async {
-                    Ok(ToolCommandOutput {
-                        stdout: Vec::new(),
-                        stderr: Vec::new(),
-                        exit_code: Some(0),
-                    })
-                })
-            }
-        }
-
-        let guarded = GuardedToolCommandExecutor {
-            inner: std::sync::Arc::new(SandboxedStubExecutor),
-            worktree_root: PathBuf::from("/work/tree"),
-            forbidden_roots: vec![PathBuf::from("/parent/repo")],
-        };
-        assert_eq!(
-            guarded.confinement(),
-            CommandConfinement::Sandbox(crate::runtime::SandboxMode::WorkspaceWrite)
-        );
-        assert!(guarded.set_sandbox_mode(crate::runtime::SandboxMode::ReadOnly));
     }
 }

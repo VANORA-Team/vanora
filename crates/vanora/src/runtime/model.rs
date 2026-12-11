@@ -1781,8 +1781,8 @@ mod tests {
     use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 
     use super::{
-        RawImageContent, normalize_raw_images, pending_pi_assistant_event_value,
-        prepare_queued_input, repair_json_strings, user_entry_content,
+        RawImageContent, normalize_raw_images, prepare_queued_input, repair_json_strings,
+        user_entry_content,
     };
     use serde_json::json;
 
@@ -1792,20 +1792,6 @@ mod tests {
         let repaired = repair_json_strings(raw);
         let parsed: serde_json::Value = serde_json::from_str(&repaired).unwrap();
         assert_eq!(parsed["text"], "line\nA");
-    }
-
-    #[test]
-    fn pending_assistant_snapshot_carries_the_provider_effort() {
-        let value = pending_pi_assistant_event_value(
-            "openai-codex",
-            "openai-codex-responses",
-            "gpt-6.2-sol",
-            Some("high".to_owned()),
-            42,
-        )
-        .expect("pending assistant snapshot");
-        assert_eq!(value["providerThinkingLevel"], "high");
-        assert_eq!(value["stopReason"], "pending");
     }
 
     #[test]

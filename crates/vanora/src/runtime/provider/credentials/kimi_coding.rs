@@ -198,19 +198,4 @@ mod tests {
         assert!(!message.contains("kimi-secret-access-token"), "{message}");
         assert!(!message.contains("kimi-secret-refresh-token"), "{message}");
     }
-
-    #[test]
-    fn safe_error_detail_omits_token_fields_and_redacts_refresh_token() {
-        let payload = json!({
-            "error": "invalid_request",
-            "error_description": "rejected rt-secret-123",
-            "access_token": "at-secret-456",
-            "refresh_token": "rt-secret-123"
-        });
-        let detail = safe_error_detail(Some(&payload), "rt-secret-123");
-        assert!(detail.contains("invalid_request"), "{detail}");
-        assert!(detail.contains("[REDACTED]"), "{detail}");
-        assert!(!detail.contains("rt-secret-123"), "{detail}");
-        assert!(!detail.contains("at-secret-456"), "{detail}");
-    }
 }

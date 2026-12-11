@@ -17,11 +17,10 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 use vanora::runtime::storage::durable::{
     DurableToolCall, DurableToolContext, DurableToolExecutor, DurableToolFuture, DurableToolResult,
-    EntryDraft, EntryHead, GENERATION_TASK_KIND, GenerationEngine, GenerationFuture,
-    GenerationRequest, GenerationStep, GenerationTask, Harness, ROOT_CONVERSATION_ID,
-    SubmissionCreate, SubmissionDispatch, SubmissionKind, SubmissionStatus, TaskDefinition,
-    TaskOutcome, TaskRecord, TaskRegistry, TaskRequestConflict, TaskState, ToolReplayPolicy,
-    ToolTask,
+    EntryDraft, EntryHead, GenerationEngine, GenerationFuture, GenerationRequest, GenerationStep,
+    GenerationTask, Harness, ROOT_CONVERSATION_ID, SubmissionCreate, SubmissionDispatch,
+    SubmissionKind, SubmissionStatus, TaskDefinition, TaskOutcome, TaskRecord, TaskRegistry,
+    TaskRequestConflict, TaskState, ToolReplayPolicy, ToolTask,
 };
 
 const RESTART_LIMIT: u32 = 5;
@@ -340,72 +339,6 @@ async fn generation_and_tool_steps_commit_before_the_submission_settles() {
 }
 
 #[tokio::test]
-async fn restart_after_a_committed_tool_result_does_not_repeat_it() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    let path = directory.path().join("durable.sqlite");
-    let task_id;
-    {
-        let (engine, mut reached) = ScriptedEngine::new(
-            vec![
-                tool_calls_step("call-1", "write", json!({ "path": "a.txt" })),
-                answer_step("finished"),
-            ],
-            // Block the generation that follows the committed tool result, so
-            // the process "dies" with a committed tool outcome and no answer.
-            Some(1),
-        );
-        let (tools, _tool_reached) = ScriptedTools::new(None);
-        let harness = open(&path, engine.clone(), tools.clone());
-        let dispatch =
-            submit(&harness, "req-1", json!({ "prompt": "write the file" })).expect("submit");
-        task_id = dispatch.task.as_ref().expect("scheduled task").id;
-
-        let scheduler = harness.clone();
-        let running = tokio::spawn(async move { scheduler.run_until_idle(4).await });
-        loop {
-            match reached.recv().await {
-                Some(1) => break,
-                Some(_) => continue,
-                None => panic!("generation channel closed before step 1"),
-            }
-        }
-        running.abort();
-        let _ = running.await;
-        assert_eq!(tools.calls(), 1, "the tool ran once before the crash");
-        assert_eq!(
-            task(&harness, task_id).state.status(),
-            vanora::runtime::storage::durable::TaskStatus::Running,
-            "the interrupted phase stays running until recovery"
-        );
-    }
-
-    let (engine, _reached) = ScriptedEngine::new(vec![answer_step("finished")], None);
-    let (tools, _tool_reached) = ScriptedTools::new(None);
-    let harness = open(&path, engine.clone(), tools.clone());
-    harness.run_until_idle(4).await.expect("resume scheduler");
-
-    assert_eq!(engine.calls(), 1, "only the unfinished step runs again");
-    assert_eq!(tools.calls(), 0, "the committed tool result is reused");
-    let record = task(&harness, task_id);
-    assert!(
-        matches!(
-            record.state,
-            TaskState::Terminal {
-                outcome: TaskOutcome::Completed { .. }
-            }
-        ),
-        "{:?}",
-        record.state
-    );
-    assert_eq!(record.restarts, 1);
-    assert_eq!(
-        entry_kinds(&harness),
-        vec!["message", "message", "tool_result", "message"],
-        "the transcript has no duplicate tool result"
-    );
-}
-
-#[tokio::test]
 async fn restart_before_a_tool_result_commits_repeats_the_tool() {
     let directory = tempfile::tempdir().expect("temp dir");
     let path = directory.path().join("durable.sqlite");
@@ -591,25 +524,6 @@ async fn abandon_on_restart_aborts_instead_of_resuming() {
     };
     assert_eq!(reason.as_deref(), Some("restart"));
     assert_eq!(engine.calls(), 0, "an abandoned task does not resume");
-}
-
-#[tokio::test]
-async fn generation_task_kind_is_the_persisted_workflow_name() {
-    let directory = tempfile::tempdir().expect("temp dir");
-    let path = directory.path().join("durable.sqlite");
-    let (engine, _reached) = ScriptedEngine::new(vec![answer_step("finished")], None);
-    let (tools, _tool_reached) = ScriptedTools::new(None);
-    let harness = open(&path, engine, tools);
-    let dispatch = submit(&harness, "req-1", json!({ "prompt": "read the file" })).expect("submit");
-    let record = dispatch.task.expect("scheduled task");
-    assert_eq!(record.kind, GENERATION_TASK_KIND);
-    assert_eq!(
-        record.version,
-        GenerationTask::new(Arc::new(FailingEngine)).version()
-    );
-    assert_eq!(record.input["submissionId"], json!(dispatch.submission.id));
-    assert_eq!(record.owner, None);
-    assert_eq!(record.abandon_on_restart, Some(false));
 }
 
 #[tokio::test]

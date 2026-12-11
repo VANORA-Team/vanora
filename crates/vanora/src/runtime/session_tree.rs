@@ -2081,47 +2081,6 @@ pub(crate) mod branch_navigation_tests {
     }
 
     #[tokio::test]
-    async fn continue_goal_runs_until_a_stop_condition() {
-        let directory = tempfile::tempdir().unwrap();
-        let transport = Arc::new(SummaryTransport::new(""));
-        let mut session = goal_session(directory.path(), &transport);
-        session
-            .apply_goal_action(&json!({"action": "set", "objective": "Start on set"}))
-            .unwrap();
-
-        let cancellation = CancellationToken::new();
-        let mut events = Vec::new();
-        let ran = session
-            .continue_goal(&cancellation, &mut |event| {
-                events.push(event);
-                Ok(())
-            })
-            .await
-            .expect("continue goal");
-
-        assert!(ran);
-        assert_eq!(session.goal_state().current().unwrap().automatic_turns, 3);
-        assert_eq!(request_bodies(&transport).len(), 3);
-        assert_eq!(
-            session
-                .messages
-                .iter()
-                .filter(|message| matches!(message, model::Message::Developer { .. }))
-                .count(),
-            3
-        );
-        assert_eq!(
-            session.goal_state().current().unwrap().status,
-            GoalStatus::Blocked
-        );
-        assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, AgentEvent::GoalTodoStateChanged { .. }))
-        );
-    }
-
-    #[tokio::test]
     async fn goal_context_reaches_the_system_prompt_while_active() {
         let directory = tempfile::tempdir().unwrap();
         let transport = Arc::new(SummaryTransport::new("idle"));

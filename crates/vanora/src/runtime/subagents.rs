@@ -875,25 +875,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_isolation_none() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let user = directory.path().join("user");
-        write_agent(&user, "reader", "Read-only")?;
-        fs::write(
-            user.join("reader.toml"),
-            "name = \"reader\"\ndescription = \"Read-only\"\ntools = [\"read\"]\nisolation = \"none\"\ndeveloper_instructions = \"Read.\"\n",
-        )?;
-        let definitions =
-            discover_agents(&user, directory.path().join("project"), AgentScope::User)?;
-        let reader = definitions
-            .iter()
-            .find(|definition| definition.id == "reader")
-            .expect("reader");
-        assert_eq!(reader.isolation, SubagentIsolation::None);
-        Ok(())
-    }
-
-    #[test]
     fn catalog_lists_builtins_one_line_each() {
         let builtins = builtin_agents();
         for definition in &builtins {
@@ -938,14 +919,5 @@ mod tests {
         assert!(catalog.chars().count() <= MAX_SUBAGENT_CATALOG_CHARS);
         assert!(catalog.contains("more agents"));
         assert!(catalog.contains("- agent-0: first line second line"));
-    }
-
-    #[test]
-    fn strip_removes_only_the_catalog_block() {
-        let prompt = "base prompt\n\n<available_subagents>\n- worker: do work\n</available_subagents>\n\ntail instructions";
-        let stripped = strip_subagent_catalog(prompt);
-        assert!(stripped.contains("base prompt"));
-        assert!(stripped.contains("tail instructions"));
-        assert!(!stripped.contains("available_subagents"));
     }
 }

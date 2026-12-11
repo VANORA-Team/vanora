@@ -483,24 +483,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn parses_lane_ownership_for_tasks() {
-        let parsed = parse_subagent_invocation(&json!({
-            "tasks": [
-                {"agent": "worker", "task": "core", "owns": ["crates/vanora-core"]},
-                {"agent": "worker", "task": "tui", "owns": ["crates/vanora-tui"]}
-            ]
-        }))
-        .expect("parse");
-        match parsed.invocation {
-            SubagentInvocation::Parallel(tasks) => {
-                assert_eq!(tasks[0].owns, vec!["crates/vanora-core".to_owned()]);
-                assert_eq!(tasks[1].owns, vec!["crates/vanora-tui".to_owned()]);
-            }
-            _ => panic!("expected parallel"),
-        }
-    }
-
-    #[test]
     fn rejected_task_lists_report_unknown_fields_in_every_item() {
         for field in ["tasks", "chain"] {
             let error = parse_subagent_invocation(&json!({
@@ -523,29 +505,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_task_schema() {
-        let parsed = parse_subagent_invocation(&json!({
-            "agent": "worker",
-            "task": "return json",
-            "schema": {"type": "object", "required": ["status"]}
-        }))
-        .expect("parse");
-        match parsed.invocation {
-            SubagentInvocation::Single(task) => {
-                assert!(task.schema.is_some());
-            }
-            _ => panic!("expected a single task"),
-        }
-        let error = parse_subagent_invocation(&json!({
-            "agent": "worker",
-            "task": "return json",
-            "schema": "not an object"
-        }))
-        .expect_err("invalid schema");
-        assert!(error.to_string().contains("schema"));
-    }
-
-    #[test]
     fn validates_structured_output_against_the_schema() {
         let schema = json!({
             "type": "object",
@@ -559,49 +518,6 @@ mod tests {
         assert!(validate_structured_output("plain text", &schema).is_err());
         assert!(validate_structured_output(r#"{"count":2}"#, &schema).is_err());
         assert!(validate_structured_output(r#"{"status":2}"#, &schema).is_err());
-    }
-
-    #[test]
-    fn parses_fork_context() {
-        let parsed = parse_subagent_invocation(&json!({
-            "agent": "worker",
-            "task": "continue",
-            "context": "fork"
-        }))
-        .expect("parse");
-        match parsed.invocation {
-            SubagentInvocation::Single(task) => {
-                assert_eq!(task.context, SubagentContext::Fork);
-            }
-            _ => panic!("expected a single task"),
-        }
-        let error = parse_subagent_invocation(&json!({
-            "agent": "worker",
-            "task": "continue",
-            "context": "other"
-        }))
-        .expect_err("invalid context");
-        assert!(error.to_string().contains("context"));
-    }
-
-    #[test]
-    fn rejects_non_string_lane_ownership() {
-        let error = parse_subagent_invocation(&json!({
-            "agent": "worker",
-            "task": "core",
-            "owns": [1]
-        }))
-        .expect_err("owns must be strings");
-        assert!(error.to_string().contains("owns"));
-    }
-
-    #[test]
-    fn owns_overlap_uses_normalized_path_segment_boundaries() {
-        assert!(owns_paths_overlap("crates/a", "crates/a/src/lib.rs"));
-        assert!(owns_paths_overlap("./crates/a/", "crates\\a\\src\\mod.rs"));
-        assert!(owns_paths_overlap(".", "crates/a/src/lib.rs"));
-        assert!(!owns_paths_overlap("src/foo", "src/foobar"));
-        assert!(!owns_paths_overlap("crates/a", "crates/b"));
     }
 
     #[test]

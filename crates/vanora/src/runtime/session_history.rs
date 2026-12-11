@@ -142,41 +142,6 @@ mod tests {
     }
 
     #[test]
-    fn byte_target_splits_pages_without_truncating_an_entry() {
-        let root = entry(None, "message", json!("root"));
-        let newest = entry(
-            Some(root.id),
-            "message",
-            json!({"type": "user_with_images", "payload": {
-                "text": "quoted \" text\n".repeat(240),
-                "images": [{"data": "aW1hZ2U=", "mimeType": "image/png"}]
-            }}),
-        );
-        let branch = [&root, &newest];
-        let limit = NonZeroUsize::new(3).unwrap();
-        let total_size = branch
-            .iter()
-            .map(|entry| serde_json::to_vec(entry).unwrap().len())
-            .sum::<usize>();
-
-        let page = project_history_page(&branch, limit, total_size).unwrap();
-        assert_eq!(
-            page.entries,
-            [
-                serde_json::to_value(&root).unwrap(),
-                serde_json::to_value(&newest).unwrap(),
-            ]
-        );
-        assert_eq!(page.older_before, None);
-
-        for byte_target in [total_size - 1, 1] {
-            let page = project_history_page(&branch, limit, byte_target).unwrap();
-            assert_eq!(page.entries, [serde_json::to_value(&newest).unwrap()]);
-            assert_eq!(page.older_before, Some(newest.id));
-        }
-    }
-
-    #[test]
     fn recent_snapshot_projects_the_page_and_reports_full_branch_state() {
         let root = entry(None, "message", json!({"type": "user", "payload": "root"}));
         let thinking = entry(

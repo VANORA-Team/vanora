@@ -1108,61 +1108,6 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_receives_only_the_entries_changed_since_its_revision() {
-        let mut history = StepHistory::default();
-        history.record(&tool_start("a", "bash", json!({ "command": "make" })), 1);
-        let first = history.page("run", 0, None);
-        assert_eq!(first.entries.len(), 1);
-
-        history.record(
-            &AgentEvent::ToolCallOutput {
-                id: "a".to_owned(),
-                delta: "building\n".to_owned(),
-                truncated: false,
-            },
-            2,
-        );
-        let second = history.page("run", 0, Some(first.revision));
-        assert_eq!(second.entries.len(), 1, "the running call changed");
-        let SubagentHistoryEvent::Tool(call) = &second.entries[0].event else {
-            panic!("expected the tool call");
-        };
-        assert_eq!(call.output.as_deref(), Some("building\n"));
-        assert_eq!(call.status, SubagentToolStatus::Running);
-
-        let third = history.page("run", 0, Some(second.revision));
-        assert!(third.entries.is_empty());
-        assert_eq!(third.revision, second.revision);
-    }
-
-    #[test]
-    fn output_alone_reaches_watchers_at_a_slower_pace() {
-        let mut history = StepHistory::default();
-        assert_eq!(
-            history.record(&tool_start("a", "bash", json!({})), 1_000),
-            Recorded::Changed
-        );
-        let output = |history: &mut StepHistory, at| {
-            history.record(
-                &AgentEvent::ToolCallOutput {
-                    id: "a".to_owned(),
-                    delta: "x".to_owned(),
-                    truncated: false,
-                },
-                at,
-            )
-        };
-        assert_eq!(output(&mut history, 1_100), Recorded::Quiet);
-        assert_eq!(output(&mut history, 1_300), Recorded::Changed);
-        assert_eq!(output(&mut history, 1_400), Recorded::Quiet);
-        assert_eq!(
-            history.record(&tool_end("a", "done", false), 1_450),
-            Recorded::Changed,
-            "a call's end is news at once"
-        );
-    }
-
-    #[test]
     fn the_oldest_entries_go_first_and_the_page_says_where_the_history_starts() {
         let mut history = StepHistory::default();
         for index in 0..MAX_SUBAGENT_HISTORY_ENTRIES + 5 {

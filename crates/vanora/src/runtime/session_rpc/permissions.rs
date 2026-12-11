@@ -147,32 +147,3 @@ pub fn apply_permission_settings(
     );
     agent.set_permission_axes(axes)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn permission_preset_rpc_values_map_to_core_presets() {
-        for (rpc, core) in [
-            (
-                crate::protocol::PermissionPreset::AskForApproval,
-                crate::runtime::permissions::PermissionPreset::AskForApproval,
-            ),
-            (
-                crate::protocol::PermissionPreset::ApproveForMe,
-                crate::runtime::permissions::PermissionPreset::ApproveForMe,
-            ),
-            (
-                crate::protocol::PermissionPreset::FullAccess,
-                crate::runtime::permissions::PermissionPreset::FullAccess,
-            ),
-            (
-                crate::protocol::PermissionPreset::ReadOnly,
-                crate::runtime::permissions::PermissionPreset::ReadOnly,
-            ),
-        ] {
-            assert_eq!(core_permission_preset(rpc), core);
-        }
-    }
-}

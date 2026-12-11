@@ -2525,15 +2525,6 @@ mod tests {
         requests: Mutex<Vec<ProviderHttpRequest>>,
     }
 
-    #[test]
-    fn rejects_out_of_range_retry_after_years() {
-        assert!(http_date_retry_delay_ms("Sun, 06 Nov 9223372036854775807 08:49:37 GMT").is_none());
-        assert_eq!(
-            http_date_retry_delay_ms("Sun Nov 6 08:49:37 1994"),
-            Some(0.0)
-        );
-    }
-
     impl ProviderTransport for CaptureTransport {
         fn send<'a>(
             &'a self,

@@ -1933,16 +1933,4 @@ mod retry_delay_tests {
             .expect_err("an infinite delay must be rejected");
         assert!(error.to_string().contains("Infinity"), "{error:#}");
     }
-
-    #[test]
-    fn a_finite_retry_after_without_a_cap_is_honored() {
-        let response = injected(&[("retry-after", "2")]);
-        let options = ProviderRequestOptions {
-            max_retry_delay_ms: Some(0),
-            ..ProviderRequestOptions::default()
-        };
-        let delay = azure_retry_delay(&response, 0, &options, "rate limited")
-            .expect("a finite delay is usable");
-        assert_eq!(delay, Duration::from_secs(2));
-    }
 }

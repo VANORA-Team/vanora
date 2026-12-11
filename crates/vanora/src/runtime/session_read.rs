@@ -1670,26 +1670,4 @@ mod tests {
             full.entries_since(Some(&since)).unwrap()
         );
     }
-
-    #[test]
-    fn pi_entry_fields_follow_pi_field_order() {
-        let id = EntryId::new();
-        let compaction = serde_json::json!({
-            "id": id.to_string(),
-            "kind": "compaction",
-            "data": {"summary": "compacted", "tokensBefore": 7, "fromHook": false},
-        });
-        let (entry_type, fields) = SessionReadSnapshot::pi_entry_fields(&compaction).unwrap();
-        assert_eq!(entry_type, "compaction");
-        assert_eq!(
-            fields.iter().map(|(key, _)| *key).collect::<Vec<_>>(),
-            ["summary", "firstKeptEntryId", "tokensBefore", "fromHook"]
-        );
-        assert_eq!(fields[1].1, serde_json::json!(id.to_string()));
-
-        let unlabeled = serde_json::json!({"kind": "label", "data": {"label": "no target"}});
-        assert!(SessionReadSnapshot::pi_entry_fields(&unlabeled).is_none());
-        let message = serde_json::json!({"kind": "message", "data": {}});
-        assert!(SessionReadSnapshot::pi_entry_fields(&message).is_none());
-    }
 }

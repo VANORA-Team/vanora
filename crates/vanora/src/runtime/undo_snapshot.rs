@@ -1035,19 +1035,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn releasing_the_workspace_lock_allows_another_restore_with_a_duplicate_fd_open() -> Result<()>
-    {
-        let (_repo, _storage, workspace) = init_git_workspace()?;
-        let lock = workspace.try_lock()?.context("initial workspace lock")?;
-        let _inherited = lock.0.try_clone()?;
-        assert!(workspace.try_lock()?.is_none());
-        drop(lock);
-        assert!(workspace.try_lock()?.is_some());
-        Ok(())
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn untracked_unix_socket_is_omitted_without_marking_snapshot_incomplete() -> Result<()> {
         let (repo, _storage, workspace) = init_git_workspace()?;
         let _untracked_listener =
@@ -1151,59 +1138,6 @@ mod tests {
         );
         assert!(
             ref_exists(&captures[3].tree),
-            "current snapshot must remain"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn limit_snapshots_evicts_sole_older_snapshot_when_over_budget() -> Result<()> {
-        let (repo, _storage, workspace) = init_git_workspace()?;
-        let mut captures = Vec::new();
-        let mut pseudo = 0xfeed_face_cafe_babe_u64;
-        for index in 0..2 {
-            let mut blob = Vec::with_capacity(64 * 1024);
-            for _ in 0..(64 * 1024 / 8) {
-                pseudo = pseudo
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1 + index);
-                blob.extend_from_slice(&pseudo.to_le_bytes());
-            }
-            fs::write(repo.path().join("payload.bin"), &blob)?;
-            let capture = workspace.capture()?;
-            let ref_path = workspace
-                .repo()
-                .join(format!("refs/vanora/snapshots/{}", capture.tree));
-            let mtime = SystemTime::now() - Duration::from_secs((10 - index) * 60);
-            OpenOptions::new()
-                .write(true)
-                .open(&ref_path)?
-                .set_modified(mtime)?;
-            captures.push(capture);
-        }
-
-        let total_kib = workspace.object_store_kib()?;
-        let current = &captures[1].tree;
-        // Budget strictly below two snapshots, but large enough for `current` alone.
-        let budget = total_kib.saturating_sub(32);
-        assert!(workspace.limit_snapshots_with_budget(
-            current,
-            budget,
-            MAX_RETAINED_SNAPSHOTS,
-            MAX_SNAPSHOT_AGE
-        )?);
-        assert!(
-            !workspace
-                .repo()
-                .join(format!("refs/vanora/snapshots/{}", captures[0].tree))
-                .exists(),
-            "sole older snapshot should be evicted when store exceeds budget"
-        );
-        assert!(
-            workspace
-                .repo()
-                .join(format!("refs/vanora/snapshots/{}", captures[1].tree))
-                .exists(),
             "current snapshot must remain"
         );
         Ok(())

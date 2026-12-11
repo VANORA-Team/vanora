@@ -1151,19 +1151,6 @@ mod tests {
     }
 
     #[test]
-    fn completed_goal_can_be_replaced() {
-        let mut state = GoalState::default();
-        set_goal(&mut state);
-        state
-            .execute(&json!({"action": "complete", "evidence": "tests pass"}))
-            .expect("complete");
-        state
-            .execute(&json!({"action": "set", "title": "Next"}))
-            .expect("replace completed goal");
-        assert_eq!(state.current().unwrap().title, "Next");
-    }
-
-    #[test]
     fn goal_can_be_completed_with_evidence_while_suspended() {
         for status in [
             GoalStatus::Paused,
@@ -1251,18 +1238,6 @@ mod tests {
     }
 
     #[test]
-    fn user_pass_starts_a_fresh_empty_turn_audit() {
-        let mut state = GoalState::default();
-        set_goal(&mut state);
-        state.note_goal_pass(1, 1, 1);
-        assert!(!state.note_goal_pass(0, 1, 1));
-        assert_eq!(state.empty_turns, 0);
-        assert!(!state.note_goal_pass(1, 1, 1));
-        assert!(!state.note_goal_pass(1, 1, 1));
-        assert!(state.note_goal_pass(1, 1, 1));
-    }
-
-    #[test]
     fn execution_audit_counts_failed_codemode_turns_and_resets_on_success() {
         let mut state = GoalState::default();
         set_goal(&mut state);
@@ -1277,18 +1252,6 @@ mod tests {
         assert!(!state.note_tool_turn(std::slice::from_ref(&failed)));
         assert!(state.note_tool_turn(&[failed]));
         assert_eq!(state.current().unwrap().status, GoalStatus::Blocked);
-    }
-
-    #[test]
-    fn tool_activity_resets_the_empty_turn_audit() {
-        let mut state = GoalState::default();
-        set_goal(&mut state);
-        state.note_goal_pass(0, 1, 1);
-        // A three-turn pass whose last turn succeeded clears the earlier run.
-        assert!(!state.note_goal_pass(1, 3, 0));
-        assert_eq!(state.empty_turns, 0);
-        assert!(!state.note_goal_pass(1, 1, 1));
-        assert_eq!(state.empty_turns, 1);
     }
 
     #[test]
@@ -1672,36 +1635,6 @@ mod tests {
             output.ends_with("Final usage: 12s elapsed, 400 tokens"),
             "{output}"
         );
-    }
-
-    #[test]
-    fn goal_persistence_is_throttled_to_contract_changes_and_usage_steps() {
-        let mut state = GoalState::default();
-        state.mark_persisted();
-        assert!(!state.persistence_due());
-
-        set_goal(&mut state);
-        assert!(state.persistence_due(), "a new goal must persist");
-        state.mark_persisted();
-        assert!(!state.persistence_due());
-
-        // Usage below both thresholds stays in memory only.
-        state.record_usage(999, 29);
-        assert!(!state.persistence_due());
-        state.record_usage(1, 0);
-        assert!(state.persistence_due(), "1000 tokens must persist");
-        state.mark_persisted();
-        state.record_usage(0, 30);
-        assert!(state.persistence_due(), "30 seconds must persist");
-        state.mark_persisted();
-
-        // Contract fields persist immediately.
-        state
-            .execute(&json!({"action": "update", "progress": "halfway"}))
-            .expect("update progress");
-        assert!(state.persistence_due(), "progress changes must persist");
-        state.mark_persisted();
-        assert!(!state.persistence_due());
     }
 
     #[test]

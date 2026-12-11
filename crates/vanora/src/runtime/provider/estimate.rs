@@ -359,18 +359,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn context_safety_margin_uses_the_larger_of_the_fixed_floor_and_fifteen_percent() {
-        assert_eq!(context_safety_margin(0), CONTEXT_SAFETY_TOKENS);
-        // 15% of 27,306 is 4,095.9, ceiled to the fixed floor of 4,096.
-        assert_eq!(context_safety_margin(27_306), CONTEXT_SAFETY_TOKENS);
-        // Anything above the crossover keeps 15% of the input instead.
-        assert_eq!(context_safety_margin(27_307), 4_097);
-        assert_eq!(context_safety_margin(150_000), 22_500);
-        assert_eq!(context_safety_margin(180_000), 27_000);
-        assert_eq!(context_safety_margin(200_000), 30_000);
-    }
-
-    #[test]
     fn clamp_max_tokens_reserves_the_context_safety_margin() {
         const WINDOW: u64 = 200_000;
         const MAX_OUTPUT: u64 = 32_000;

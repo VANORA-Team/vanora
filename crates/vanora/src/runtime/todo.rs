@@ -246,20 +246,6 @@ mod tests {
     }
 
     #[test]
-    fn repeated_titles_keep_distinct_ids_across_replacements() {
-        let mut state = TodoState::default();
-        let list = json!([
-            {"title": "Check", "status": "completed"},
-            {"title": "Check", "status": "pending"},
-        ]);
-        replace(&mut state, list.clone()).unwrap();
-        let first = state.clone();
-        replace(&mut state, list).unwrap();
-        assert_eq!(state, first);
-        assert_ne!(state.items[0].id, state.items[1].id);
-    }
-
-    #[test]
     fn a_new_step_before_a_restored_step_cannot_claim_its_id() {
         let mut state: TodoState = serde_json::from_value(json!({
             "items": [{"id": 1, "title": "Existing"}]

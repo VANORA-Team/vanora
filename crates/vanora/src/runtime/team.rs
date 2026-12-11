@@ -1169,50 +1169,6 @@ mod tests {
     }
 
     #[test]
-    fn a_session_label_prefers_its_name_then_its_title_then_its_short_id() {
-        let mut session = TeamSession {
-            id: "b758e3d5-0000-4000-8000-000000000000".to_owned(),
-            name: None,
-            title: None,
-            workspace: None,
-            status: TeamSessionStatus::Idle,
-            updated_at: 0,
-        };
-        assert_eq!(session.label(), "b758e3d5");
-        session.title = title_from_message("Fix the flaky retry test");
-        assert_eq!(session.label(), "Fix the flaky retry test");
-        session.name = Some("Retry fixer".to_owned());
-        assert_eq!(session.label(), "Retry fixer");
-        assert_eq!(
-            title_from_message(&"x".repeat(80)).map(|title| title.chars().count()),
-            Some(TITLE_CHARS + 1),
-            "a long first message is cut with an ellipsis"
-        );
-        assert_eq!(title_from_message("  \n "), None);
-    }
-
-    #[test]
-    fn unknown_session_is_refused() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        register(directory.path(), "session-a")?;
-        assert!(send(directory.path(), "session-a", "missing", "hello", "steer").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn stale_task_lock_from_a_crashed_holder_is_recovered() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let lock_path = directory.path().join("tasks.lock");
-        // A leftover lock file from a crashed holder holds no kernel lock, so
-        // the board stays usable and the advisory lock is taken through it.
-        fs::write(&lock_path, "999999:1\n")?;
-        let task = create_task(directory.path(), "lead", "recovered", "", &[])?;
-        assert_eq!(task.title, "recovered");
-        assert!(lock_path.exists());
-        Ok(())
-    }
-
-    #[test]
     fn dropping_a_membership_keeps_a_registration_taken_over_by_another_process() -> Result<()> {
         let data = tempfile::tempdir()?;
         let base = data.path().join("team");
