@@ -1222,7 +1222,7 @@ fn run_on_core<R>(
                 listener,
                 manager,
                 OWNER.to_owned(),
-                data.join("grants.sqlite"),
+                data.join("state.sqlite"),
             ));
             test(RemoteServerClient::new(&url, OWNER).unwrap(), url).await
         })

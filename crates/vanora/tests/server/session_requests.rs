@@ -759,7 +759,7 @@ async fn retry_finishes_a_reserved_session_after_restart() {
     // Check the state between reservation and session-file creation.
     let reserved = {
         let database = Connection::open_with_flags(
-            directory.path().join(".vanora/rpc-requests.sqlite"),
+            directory.path().join(".vanora/state.sqlite"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .expect("open persisted request store");
@@ -917,7 +917,7 @@ impl TestServer {
                             sessions.clone(),
                             durable,
                             OWNER_TOKEN.to_owned(),
-                            directory.join("grants.sqlite"),
+                            directory.join(".vanora/state.sqlite"),
                         ) => panic!("test server stopped early: {result:?}"),
                         _ = stopping => {},
                     }
