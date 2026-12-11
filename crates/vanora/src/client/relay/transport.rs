@@ -1,7 +1,7 @@
 //! Relay WebSocket routing for opaque Core TLS streams.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -14,7 +14,6 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::Url;
 use ring::{
     digest::{SHA256, digest},
-    hkdf,
     signature::{Ed25519KeyPair, KeyPair as _},
 };
 use serde::{Deserialize, Serialize};
@@ -46,18 +45,17 @@ const TLS_CHUNK: usize = 16 * 1024;
 const MAX_CONNECTIONS: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 type RelaySocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type DeviceAllowlist = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct RelayHostIdentity {
     device_seed: [u8; 32],
-    circle_seed: [u8; 32],
 }
 
 impl RelayHostIdentity {
     pub fn generate() -> Result<Self> {
         Ok(Self {
             device_seed: random_bytes()?,
-            circle_seed: random_bytes()?,
         })
     }
 
@@ -75,7 +73,7 @@ impl RelayHostIdentity {
         let key = signing_key(&self.device_seed)?;
         let token_hash = HEXLOWER.encode(digest(&SHA256, access_token.as_bytes()).as_ref());
         let body_hash = HEXLOWER.encode(digest(&SHA256, body).as_ref());
-        let binding = format!("shared-circle-publication-v1\n{circle}\n{token_hash}\n{body_hash}");
+        let binding = format!("circle-publication-v1\n{circle}\n{token_hash}\n{body_hash}");
         let proof_id = HEXLOWER.encode(digest(&SHA256, binding.as_bytes()).as_ref());
         proof(
             headers,
@@ -90,7 +88,6 @@ impl RelayHostIdentity {
 pub(super) struct Route {
     pub(super) relay: String,
     pub(super) host_id: String,
-    circle_seed: [u8; 32],
 }
 
 pub(crate) struct Task(AbortHandle);
@@ -118,16 +115,16 @@ struct InviteRegistration {
 }
 
 impl RelayHost {
-    pub async fn start(
+    pub(crate) async fn start(
         settings: RelaySettings,
         identity: RelayHostIdentity,
         local: SocketAddr,
         resolve_account_token: RelayAccountToken,
+        allow_device: DeviceAllowlist,
     ) -> Result<Self> {
         let endpoint = Arc::new(Endpoint::new(
             &settings,
             &identity.device_seed,
-            Some(&identity.circle_seed),
             resolve_account_token,
         )?);
         let host_id = fingerprint(&endpoint.device);
@@ -135,13 +132,20 @@ impl RelayHost {
         let route = Route {
             relay: endpoint.url.to_string(),
             host_id: host_id.clone(),
-            circle_seed: identity.circle_seed,
         };
         let (ready_tx, ready) = watch::channel(true);
         let (registrations, mut registration_rx) = mpsc::channel(1);
         let task = tokio::spawn(async move {
             loop {
-                serve_control(&endpoint, &host_id, local, control, &mut registration_rx).await;
+                serve_control(
+                    &endpoint,
+                    &host_id,
+                    local,
+                    control,
+                    &mut registration_rx,
+                    Some(&allow_device),
+                )
+                .await;
                 ready_tx.send_replace(false);
                 loop {
                     sleep(Duration::from_secs(2)).await;
@@ -209,7 +213,7 @@ pub(super) async fn pairing_listener(
     resolve_account_token: RelayAccountToken,
 ) -> Result<(SocketAddr, Task)> {
     validate_host_id(host_id)?;
-    let endpoint = Endpoint::new(settings, device_seed, None, resolve_account_token)?;
+    let endpoint = Endpoint::new(settings, device_seed, resolve_account_token)?;
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
     let remote = endpoint
@@ -230,12 +234,7 @@ pub(super) fn client_listener(
     resolve_account_token: RelayAccountToken,
 ) -> Result<(SocketAddr, Task)> {
     validate_host_id(&route.host_id)?;
-    let endpoint = Arc::new(Endpoint::new(
-        settings,
-        seed,
-        Some(&route.circle_seed),
-        resolve_account_token,
-    )?);
+    let endpoint = Arc::new(Endpoint::new(settings, seed, resolve_account_token)?);
     ensure!(
         endpoint.url.as_str() == route.relay,
         "invitation uses a different Relay than this Vanora instance"
@@ -270,7 +269,6 @@ struct Endpoint {
     url: Url,
     authorization: Authorization,
     device: Ed25519KeyPair,
-    circle: Option<Ed25519KeyPair>,
     connector: Option<Connector>,
 }
 
@@ -312,7 +310,6 @@ impl Endpoint {
             url,
             authorization: Authorization::Shared(ticket),
             device: signing_key(seed)?,
-            circle: None,
             connector,
         })
     }
@@ -320,7 +317,6 @@ impl Endpoint {
     fn new(
         settings: &RelaySettings,
         device_seed: &[u8; 32],
-        circle_seed: Option<&[u8; 32]>,
         resolve_account_token: RelayAccountToken,
     ) -> Result<Self> {
         let url = super::service_url(&settings.url)?;
@@ -333,7 +329,6 @@ impl Endpoint {
             );
             Authorization::Account(resolve_account_token)
         };
-        let circle = circle_seed.map(circle_signing_key).transpose()?;
         let connector = (url.scheme() == "wss")
             .then(|| build_websocket_tls_config(&[]).map(Connector::Rustls))
             .transpose()?;
@@ -341,7 +336,6 @@ impl Endpoint {
             url,
             authorization,
             device: signing_key(device_seed)?,
-            circle,
             connector,
         })
     }
@@ -432,20 +426,6 @@ impl Endpoint {
                     connection,
                 ],
             )?;
-        } else if !matches!(self.authorization, Authorization::Shared(_)) {
-            let circle = self.circle.as_ref().context("missing Relay Circle key")?;
-            proof(
-                headers,
-                "circle",
-                circle,
-                &[
-                    "vanora-relay-circle-v1",
-                    &fingerprint(circle),
-                    purpose,
-                    host_id,
-                    connection,
-                ],
-            )?;
         }
         let config = WebSocketConfig::default()
             .max_message_size(Some(64 * 1024))
@@ -488,7 +468,7 @@ pub(crate) fn shared_host(
                 return;
             }
             if let Ok(control) = endpoint.connect(Role::Host, &host_id, "").await {
-                serve_control(&endpoint, &host_id, local, control, &mut receiver).await;
+                serve_control(&endpoint, &host_id, local, control, &mut receiver, None).await;
             }
             sleep(Duration::from_secs(2)).await;
         }
@@ -525,15 +505,6 @@ pub(super) async fn shared_client(
         }
     });
     Ok((address, Task(task.abort_handle())))
-}
-
-fn circle_signing_key(seed: &[u8; 32]) -> Result<Ed25519KeyPair> {
-    let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]).extract(seed);
-    let mut circle_key = [0; 32];
-    prk.expand(&[b"vanora-circle-ed25519-v1"], hkdf::HKDF_SHA256)
-        .and_then(|key| key.fill(&mut circle_key))
-        .map_err(|_| anyhow::anyhow!("derive Relay Circle key"))?;
-    signing_key(&circle_key)
 }
 
 pub(super) fn signing_key(seed: &[u8; 32]) -> Result<Ed25519KeyPair> {
@@ -590,10 +561,14 @@ enum Control {
         #[serde(rename = "connectionId")]
         id: String,
         mode: Option<String>,
+        #[serde(rename = "peerHostId")]
+        peer_host_id: Option<String>,
     },
     Sync {
         #[serde(rename = "connectionIds")]
         ids: Vec<String>,
+        #[serde(default, rename = "peerHostIds")]
+        peers: HashMap<String, String>,
     },
     #[serde(rename = "pair_invite_registered")]
     InviteRegistered {
@@ -614,6 +589,7 @@ async fn serve_control(
     local: SocketAddr,
     mut control: RelaySocket,
     registrations: &mut mpsc::Receiver<InviteRegistration>,
+    allow_device: Option<&DeviceAllowlist>,
 ) {
     let mut keepalive = interval(Duration::from_secs(20));
     let mut silence = Box::pin(sleep(Duration::from_secs(60)));
@@ -659,14 +635,25 @@ async fn serve_control(
             .reset(tokio::time::Instant::now() + Duration::from_secs(60));
         let ids = match incoming {
             Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
-                Ok(Control::Connected { id, mode: None }) => vec![(id, Role::Host)],
+                Ok(Control::Connected {
+                    id,
+                    mode: None,
+                    peer_host_id,
+                }) => vec![(id, Role::Host, peer_host_id)],
                 Ok(Control::Connected {
                     id,
                     mode: Some(mode),
-                }) if mode == "pair" => {
-                    vec![(id, Role::PairingHost)]
+                    ..
+                }) if mode == "pair" && allow_device.is_some() => {
+                    vec![(id, Role::PairingHost, None)]
                 }
-                Ok(Control::Sync { ids }) => ids.into_iter().map(|id| (id, Role::Host)).collect(),
+                Ok(Control::Sync { ids, mut peers }) => ids
+                    .into_iter()
+                    .map(|id| {
+                        let peer = peers.remove(&id);
+                        (id, Role::Host, peer)
+                    })
+                    .collect(),
                 Ok(Control::InviteRegistered {
                     id,
                     lookup_available,
@@ -706,10 +693,33 @@ async fn serve_control(
             Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
             _ => continue,
         };
-        for (id, role) in ids {
-            if id.is_empty() || active.len() >= MAX_CONNECTIONS || !active.insert(id.clone()) {
+        for (id, role, peer_host_id) in ids {
+            if id.is_empty() || active.len() >= MAX_CONNECTIONS || active.contains(&id) {
                 continue;
             }
+            if let (Role::Host, Some(allow)) = (role, allow_device) {
+                let allow = Arc::clone(allow);
+                let peer = peer_host_id.clone();
+                let permitted =
+                    tokio::task::spawn_blocking(move || peer.is_some_and(|peer| allow(&peer)))
+                        .await
+                        .unwrap_or(false);
+                if !permitted {
+                    let reject = serde_json::json!({"type":"reject_client", "connectionId":id, "peerHostId":peer_host_id});
+                    if !matches!(
+                        timeout(
+                            CONNECT_TIMEOUT,
+                            control.send(Message::text(reject.to_string()))
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            active.insert(id.clone());
             let endpoint = Arc::clone(endpoint);
             let host_id = host_id.to_owned();
             tunnels.spawn(async move {

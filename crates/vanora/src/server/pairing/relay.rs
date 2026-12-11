@@ -97,9 +97,17 @@ async fn invite(
     {
         let path = relay.identity.clone();
         let identity = blocking(move || relay_host_identity(&path)).await?;
+        let grants = Arc::clone(&state.grants);
         let host = RelayHost::start(settings, identity, discovery.address, || {
             Box::pin(crate::runtime::resolve_vanora_relay_token())
-        })
+        }, Arc::new(move |fingerprint| {
+            grants.connection().and_then(|connection| {
+                Ok(connection.query_row(
+                    "SELECT EXISTS (SELECT 1 FROM relay_paired_devices r JOIN lan_devices d ON d.id=r.device_id WHERE r.fingerprint=?1)",
+                    [fingerprint], |row| row.get::<_, bool>(0),
+                )?)
+            }).unwrap_or(false)
+        }))
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
         *hosting = Some(Arc::new(host));
@@ -191,7 +199,7 @@ async fn pair(
     }
     let digest = token_digest(challenge);
     let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
-    let (deadline, approval) = {
+    let (deadline, approval, fingerprint) = {
         let mut active = mutex_lock(&discovery.relay.active);
         let invite = active
             .as_mut()
@@ -212,13 +220,13 @@ async fn pair(
                 device: RelayPendingDevice {
                     id: Uuid::new_v4().to_string(),
                     name: name.clone(),
-                    fingerprint,
+                    fingerprint: fingerprint.clone(),
                 },
                 reply,
             });
             approval = Some(receiver);
         }
-        (invite.deadline, approval)
+        (invite.deadline, approval, fingerprint)
     };
     if let Some(approval) = approval {
         let allowed = tokio::time::timeout_at(deadline, approval)
@@ -238,8 +246,14 @@ async fn pair(
         }) else {
             return Ok(None);
         };
-        let connection = state.grants.connection()?;
-        let device = insert_device(&connection, name)?;
+        let mut connection = state.grants.connection()?;
+        let transaction = connection.transaction()?;
+        let device = insert_device(&transaction, name)?;
+        transaction.execute(
+            "INSERT INTO relay_paired_devices VALUES (?1, ?2)",
+            rusqlite::params![device.device.id, fingerprint],
+        )?;
+        transaction.commit()?;
         let grant = invite.host.pairing_grant(device);
         *active = None;
         Ok(Some(grant))

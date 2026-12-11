@@ -481,12 +481,15 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
 
     let (wan, wan_name) = clients.pop().context("missing Relay credentials")?;
     revoke(wan_name)?;
-    expired(
-        wan.client(&settings)?
-            .list_sessions()
-            .await
-            .err()
-            .context("revoked Relay credentials worked")?,
+    let rejected = wan
+        .client(&settings)?
+        .list_sessions()
+        .await
+        .err()
+        .context("revoked Relay credentials worked")?;
+    assert!(
+        rejected.downcast_ref::<RemoteServerHttpError>().is_none(),
+        "Relay should close a revoked device's tunnel before forwarding HTTP: {rejected:#}"
     );
 
     relay.kill().await?;
