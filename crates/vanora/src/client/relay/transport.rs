@@ -60,6 +60,30 @@ impl RelayHostIdentity {
             circle_seed: random_bytes()?,
         })
     }
+
+    pub(crate) fn host_id(&self) -> Result<String> {
+        Ok(fingerprint(&signing_key(&self.device_seed)?))
+    }
+
+    pub(crate) fn sign_publication(
+        &self,
+        headers: &mut reqwest::header::HeaderMap,
+        circle: &str,
+        access_token: &str,
+        body: &[u8],
+    ) -> Result<()> {
+        let key = signing_key(&self.device_seed)?;
+        let token_hash = HEXLOWER.encode(digest(&SHA256, access_token.as_bytes()).as_ref());
+        let body_hash = HEXLOWER.encode(digest(&SHA256, body).as_ref());
+        let binding = format!("shared-circle-publication-v1\n{circle}\n{token_hash}\n{body_hash}");
+        let proof_id = HEXLOWER.encode(digest(&SHA256, binding.as_bytes()).as_ref());
+        proof(
+            headers,
+            "host",
+            &key,
+            &["vanora-relay-host-v1", &fingerprint(&key), &proof_id],
+        )
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -69,7 +93,7 @@ pub(super) struct Route {
     circle_seed: [u8; 32],
 }
 
-pub(super) struct Task(AbortHandle);
+pub(crate) struct Task(AbortHandle);
 
 impl Drop for Task {
     fn drop(&mut self) {
@@ -253,6 +277,7 @@ struct Endpoint {
 enum Authorization {
     Account(RelayAccountToken),
     Static(HeaderValue),
+    Shared(watch::Receiver<Option<String>>),
 }
 
 fn bearer_header(token: &str) -> Result<HeaderValue> {
@@ -274,6 +299,24 @@ enum Role<'a> {
 }
 
 impl Endpoint {
+    fn shared(
+        relay: &str,
+        seed: &[u8; 32],
+        ticket: watch::Receiver<Option<String>>,
+    ) -> Result<Self> {
+        let url = super::service_url(relay)?;
+        let connector = (url.scheme() == "wss")
+            .then(|| build_websocket_tls_config(&[]).map(Connector::Rustls))
+            .transpose()?;
+        Ok(Self {
+            url,
+            authorization: Authorization::Shared(ticket),
+            device: signing_key(seed)?,
+            circle: None,
+            connector,
+        })
+    }
+
     fn new(
         settings: &RelaySettings,
         device_seed: &[u8; 32],
@@ -342,6 +385,14 @@ impl Endpoint {
         let bearer = match &self.authorization {
             Authorization::Account(resolve) => bearer_header(&resolve().await?)?,
             Authorization::Static(bearer) => bearer.clone(),
+            Authorization::Shared(ticket) => {
+                let ticket = ticket.borrow();
+                bearer_header(
+                    ticket
+                        .as_deref()
+                        .context("no current shared-circle ticket")?,
+                )?
+            }
         };
         headers.insert(AUTHORIZATION, bearer);
         headers.insert(
@@ -381,7 +432,7 @@ impl Endpoint {
                     connection,
                 ],
             )?;
-        } else {
+        } else if !matches!(self.authorization, Authorization::Shared(_)) {
             let circle = self.circle.as_ref().context("missing Relay Circle key")?;
             proof(
                 headers,
@@ -416,6 +467,64 @@ impl Endpoint {
         );
         Ok(socket)
     }
+}
+
+pub(crate) fn shared_host(
+    relay: &str,
+    identity: &RelayHostIdentity,
+    mut ticket: watch::Receiver<Option<String>>,
+    local: SocketAddr,
+) -> Result<Task> {
+    let endpoint = Arc::new(Endpoint::shared(
+        relay,
+        &identity.device_seed,
+        ticket.clone(),
+    )?);
+    let host_id = identity.host_id()?;
+    let task = tokio::spawn(async move {
+        let (_registrations, mut receiver) = mpsc::channel(1);
+        loop {
+            if ticket.wait_for(Option::is_some).await.is_err() {
+                return;
+            }
+            if let Ok(control) = endpoint.connect(Role::Host, &host_id, "").await {
+                serve_control(&endpoint, &host_id, local, control, &mut receiver).await;
+            }
+            sleep(Duration::from_secs(2)).await;
+        }
+    });
+    Ok(Task(task.abort_handle()))
+}
+
+pub(super) async fn shared_client(
+    relay: &str,
+    host_id: &str,
+    ticket: String,
+) -> Result<(SocketAddr, Task)> {
+    validate_host_id(host_id)?;
+    let (_ticket, receiver) = watch::channel(Some(ticket));
+    let endpoint = Arc::new(Endpoint::shared(relay, &random_bytes()?, receiver)?);
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let address = listener.local_addr()?;
+    let host_id = host_id.to_owned();
+    let task = tokio::spawn(async move {
+        let mut tunnels = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = tunnels.join_next(), if !tunnels.is_empty() => {}
+                incoming = listener.accept(), if tunnels.len() < MAX_CONNECTIONS => {
+                    let Ok((local, _)) = incoming else { break };
+                    let endpoint = Arc::clone(&endpoint);
+                    let host_id = host_id.clone();
+                    tunnels.spawn(async move {
+                        let socket = endpoint.connect(Role::Client, &host_id, "").await?;
+                        bridge(local, socket).await
+                    });
+                }
+            }
+        }
+    });
+    Ok((address, Task(task.abort_handle())))
 }
 
 fn circle_signing_key(seed: &[u8; 32]) -> Result<Ed25519KeyPair> {

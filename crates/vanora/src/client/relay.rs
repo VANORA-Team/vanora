@@ -18,6 +18,7 @@ pub use pairing::{
     RelayPairingRequest, RelayPendingDevice,
 };
 pub use transport::{RelayHost, RelayHostIdentity};
+pub(crate) use transport::{Task as SharedRelayTask, shared_host};
 
 const OFFICIAL_RELAY_URL: &str = "wss://relay.vanora.dev";
 
@@ -184,6 +185,23 @@ fn relay_client(
         binding: format!("{}/{}", route.relay, route.host_id),
     }));
     Ok(client)
+}
+
+pub(crate) async fn shared_circle_client(
+    relay: &str,
+    host_id: &str,
+    certificate: &str,
+    ticket: String,
+) -> Result<(reqwest::Client, String, SharedRelayTask)> {
+    let tls = tls::pinned_loopback_tls(certificate)?;
+    let (address, forwarder) = transport::shared_client(relay, host_id, ticket).await?;
+    let client = super::http_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(25))
+        .use_preconfigured_tls((*tls).clone())
+        .build()?;
+    Ok((client, format!("https://{address}"), forwarder))
 }
 
 #[cfg(test)]

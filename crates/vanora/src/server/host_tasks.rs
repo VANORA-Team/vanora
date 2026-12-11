@@ -60,6 +60,7 @@ pub(crate) struct HostTasks {
     execution: Arc<Semaphore>,
     inspections: Arc<Semaphore>,
     preparations: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    circle_hosts: Arc<shared_circle::relay::CircleHosts>,
 }
 
 impl HostTasks {
@@ -87,6 +88,7 @@ impl HostTasks {
             execution: Arc::new(Semaphore::new(MAX_CONCURRENT_TASKS)),
             inspections: Arc::new(Semaphore::new(MAX_PARALLEL_INSPECTIONS)),
             preparations: Arc::default(),
+            circle_hosts: Arc::default(),
         })
     }
 

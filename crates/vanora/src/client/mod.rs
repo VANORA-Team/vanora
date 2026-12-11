@@ -269,7 +269,7 @@ type SessionSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type SessionSocketWriter = SplitSink<SessionSocket, Message>;
 type SessionSocketReader = SplitStream<SessionSocket>;
 
-fn http_client_builder() -> reqwest::ClientBuilder {
+pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     HttpClient::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(HTTP_READ_TIMEOUT)
