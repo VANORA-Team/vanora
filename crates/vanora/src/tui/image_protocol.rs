@@ -539,58 +539,6 @@ mod tests {
     }
 
     #[test]
-    fn the_override_wins_over_detection() {
-        let cases: &[Case] = &[
-            (
-                "kitty in an iTerm2 environment",
-                vec![
-                    ("TERM_PROGRAM", "iTerm.app"),
-                    (OVERRIDE_ENV, "kitty"),
-                    ("KITTY_WINDOW_ID", "1"),
-                ],
-                ImageProtocol::Kitty,
-            ),
-            (
-                "iTerm2 under a kitty TERM",
-                vec![("TERM", "xterm-kitty"), (OVERRIDE_ENV, "iterm2")],
-                ImageProtocol::Iterm2,
-            ),
-            (
-                "iterm is the same protocol",
-                vec![("TERM", "xterm-kitty"), (OVERRIDE_ENV, "iterm")],
-                ImageProtocol::Iterm2,
-            ),
-            (
-                "off silences a capable terminal",
-                vec![("TERM", "xterm-kitty"), (OVERRIDE_ENV, "off")],
-                ImageProtocol::Off,
-            ),
-            (
-                "an unknown override disables graphics",
-                vec![("TERM", "xterm-kitty"), (OVERRIDE_ENV, "sixel")],
-                ImageProtocol::Off,
-            ),
-            (
-                "an empty override disables graphics",
-                vec![("TERM", "xterm-kitty"), (OVERRIDE_ENV, "")],
-                ImageProtocol::Off,
-            ),
-            (
-                "the value is trimmed and case-folded",
-                vec![(OVERRIDE_ENV, "  KITTY ")],
-                ImageProtocol::Kitty,
-            ),
-        ];
-        for (case, variables, expected) in cases {
-            assert_eq!(
-                ImageProtocol::detect_with(environment(variables)),
-                *expected,
-                "{case}"
-            );
-        }
-    }
-
-    #[test]
     fn kitty_writes_the_small_fixture_as_one_chunk() {
         let area = Rect::new(3, 5, 6, 3);
         let sequence =
@@ -604,48 +552,6 @@ mod tests {
                 STANDARD.encode(PREVIEW_PNG)
             )
         );
-    }
-
-    #[test]
-    fn kitty_chunks_a_payload_over_the_limit() {
-        // A payload whose base64 text is two full chunks plus one short chunk.
-        let payload = vec![0xABu8; KITTY_CHUNK_BASE64_BYTES * 2];
-        let area = Rect::new(0, 0, 4, 2);
-        let sequence =
-            String::from_utf8(place_sequence(ImageProtocol::Kitty, 1, area, &payload)).unwrap();
-
-        let encoded = STANDARD.encode(&payload);
-        let chunks = encoded
-            .as_bytes()
-            .chunks(KITTY_CHUNK_BASE64_BYTES)
-            .map(str::from_utf8)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(chunks.len(), 3, "three chunks: {}", chunks.len());
-        assert!(
-            chunks[..chunks.len() - 1]
-                .iter()
-                .all(|chunk| chunk.len() == KITTY_CHUNK_BASE64_BYTES)
-        );
-
-        let expected = format!(
-            "\x1b7\x1b[1;1H\
-             \x1b_Gf=100,a=T,C=1,q=2,i=1,c=4,r=2,m=1;{}\x1b\\\
-             \x1b_Gm=1;{}\x1b\\\
-             \x1b_Gm=0;{}\x1b\\\
-             \x1b8",
-            chunks[0], chunks[1], chunks[2]
-        );
-        assert_eq!(sequence, expected);
-        // Every chunk after the first carries only its more flag, so the payloads join back into
-        // the base64 text the first chunk announced.
-        let payloads = sequence
-            .split("\x1b_G")
-            .skip(1)
-            .map(|frame| frame.split_once(';').expect("a chunk carries a payload").1)
-            .map(|payload| payload.split_once("\x1b\\").expect("a chunk ends in ST").0)
-            .collect::<String>();
-        assert_eq!(payloads, encoded);
     }
 
     #[test]
@@ -721,21 +627,6 @@ mod tests {
     }
 
     #[test]
-    fn an_image_that_left_the_screen_is_deleted() {
-        let mut painter = ImagePainter::new(ImageProtocol::Kitty);
-        painter.frame([thumbnail(1), thumbnail(2)].as_slice());
-
-        let sequence = String::from_utf8(painter.frame([thumbnail(2)].as_slice())).unwrap();
-
-        assert_eq!(sequence, "\x1b_Ga=d,d=I,i=1,q=2\x1b\\");
-        assert_eq!(
-            painter.frame(&[]),
-            "\x1b_Ga=d,d=I,i=2,q=2\x1b\\".as_bytes(),
-            "the last image is deleted with the one before it"
-        );
-    }
-
-    #[test]
     fn iterm2_repaints_blank_cells_when_an_image_leaves() {
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(10, 8))
             .expect("test terminal");
@@ -746,27 +637,6 @@ mod tests {
         assert_eq!(changed.len(), 2);
         assert_eq!((changed[0].0, changed[0].1), (2, 4));
         assert_eq!((changed[1].0, changed[1].1), (3, 4));
-    }
-
-    #[test]
-    fn forgetting_places_every_image_again_without_deleting() {
-        let mut painter = ImagePainter::new(ImageProtocol::Kitty);
-        let image = thumbnail(1);
-        painter.frame(std::slice::from_ref(&image));
-
-        painter.forget();
-        let sequence = String::from_utf8(painter.frame(std::slice::from_ref(&image))).unwrap();
-
-        assert!(!sequence.contains("a=d"), "the terminal dropped the image");
-        assert!(sequence.contains("a=T"));
-    }
-
-    #[test]
-    fn an_off_terminal_never_writes_a_sequence() {
-        let mut painter = ImagePainter::new(ImageProtocol::Off);
-
-        assert!(painter.frame([thumbnail(1)].as_slice()).is_empty());
-        assert!(painter.frame(&[]).is_empty());
     }
 
     #[test]

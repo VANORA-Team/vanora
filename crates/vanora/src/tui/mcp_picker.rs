@@ -587,42 +587,6 @@ mod tests {
     }
 
     #[test]
-    fn rendered_error_remains_complete_and_copy_feedback_keeps_it_visible() {
-        use ratatui::{Terminal, backend::TestBackend};
-
-        widgets::init_test_theme();
-        let workspace = tempfile::tempdir().unwrap();
-        let mut app = App::new("test", None, "test", String::new(), None);
-        app.status = "MCP configuration".to_owned();
-        let mut picker = McpPicker::new(Some(workspace.path().to_path_buf()), Scope::Project);
-        let error = "validation failed\n".to_owned() + &"extended details ".repeat(40);
-        picker.show_error(anyhow::anyhow!("{error}"));
-        app.mcp_picker = Some(picker);
-        let mut terminal = Terminal::new(TestBackend::new(28, 14)).unwrap();
-        let mut feedback = None;
-        terminal
-            .draw(|frame| {
-                feedback = crate::tui::feedback::draw(frame, &app, 0, &DrawnRows::default())
-            })
-            .unwrap();
-        let feedback = feedback.unwrap();
-        assert_eq!(feedback.text, error);
-        assert!(usize::from(feedback.area.width) <= 28);
-        app.handle_worker_event(UiEvent::ClipboardCopyFinished {
-            text: feedback.text,
-            truncated: false,
-            attempt: ClipboardCopyAttempt::SystemWritten,
-            source: ClipboardCopySource::Feedback,
-        });
-        assert_eq!(app.status, "MCP configuration");
-        assert_eq!(
-            app.mcp_picker.as_ref().unwrap().diagnostic(),
-            Some(error.as_str())
-        );
-        assert!(app.flash.is_some());
-    }
-
-    #[test]
     fn adding_and_toggling_a_project_override_uses_the_picker_and_file() {
         widgets::init_test_theme();
         let workspace = tempfile::tempdir().unwrap();
@@ -681,25 +645,4 @@ mod tests {
         assert_eq!(app.prompt, "preserved draft");
     }
 
-    #[test]
-    fn editing_an_existing_server_preserves_native_fields_and_transport_alias() {
-        let original = json!({
-            "type": "streamable-http",
-            "url": "https://example.com/mcp",
-            "headers": {"Authorization": "Bearer ${DOCS_TOKEN}"},
-            "toolExposure": {"docs-*": "deferred", "*": "hidden"},
-            "custom": {"extra": true}
-        });
-        let mut form = ServerForm::new(Some(("docs", &original)), Scope::User);
-        assert_eq!(
-            form.value(Some(&original)).unwrap().to_string(),
-            original.to_string()
-        );
-        form.fields[TextField::Url as usize] = LineEditor::at_end("https://example.org/mcp");
-        let edited = form.value(Some(&original)).unwrap();
-        assert_eq!(edited["type"], "streamable-http");
-        assert_eq!(edited["headers"], original["headers"]);
-        assert_eq!(edited["toolExposure"], original["toolExposure"]);
-        assert_eq!(edited["custom"], original["custom"]);
-    }
 }

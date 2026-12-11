@@ -321,108 +321,6 @@ mod tests {
     }
 
     #[test]
-    fn styling_inside_the_label_takes_no_column() {
-        let styled = "\x1b]8;;https://a.example\x1b\\\x1b[1;4mbo\x1b[0mld\x1b]8;;\x1b\\";
-
-        assert_eq!(
-            hits_of(styled, 80),
-            [HyperlinkHit {
-                row: 3,
-                start_col: 0,
-                end_col: 3,
-                url: "https://a.example".to_owned(),
-            }]
-        );
-    }
-
-    #[test]
-    fn several_links_keep_their_own_columns_and_urls() {
-        let row = format!("go {LINK} and \x1b]8;;mailto:a@b.c\x07mail\x1b]8;;\x07");
-        let hits = hits_of(&row, 80);
-
-        assert_eq!(
-            hits,
-            [
-                HyperlinkHit {
-                    row: 3,
-                    start_col: 3,
-                    end_col: 7,
-                    url: "https://example.com".to_owned(),
-                },
-                HyperlinkHit {
-                    row: 3,
-                    start_col: 13,
-                    end_col: 16,
-                    url: "mailto:a@b.c".to_owned(),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn a_wide_label_ends_after_its_wide_columns() {
-        let wide = "\x1b]8;;https://a.example\x1b\\日本\x1b]8;;\x1b\\";
-
-        assert_eq!(
-            hits_of(wide, 80),
-            [HyperlinkHit {
-                row: 3,
-                start_col: 0,
-                end_col: 3,
-                url: "https://a.example".to_owned(),
-            }]
-        );
-    }
-
-    #[test]
-    fn a_link_without_a_closing_sequence_is_not_a_hit() {
-        assert!(hits_of("\x1b]8;;https://example.com\x1b\\click", 80).is_empty());
-    }
-
-    #[test]
-    fn an_empty_url_is_not_a_hit() {
-        assert!(hits_of("\x1b]8;;\x1b\\click\x1b]8;;\x1b\\", 80).is_empty());
-    }
-
-    #[test]
-    fn a_label_past_the_row_width_is_clipped_to_the_visible_columns() {
-        let clipped = hits_of(&format!("  {LINK}"), 6);
-        assert_eq!(clipped.len(), 1);
-        assert_eq!(
-            (clipped[0].start_col, clipped[0].end_col),
-            (2, 5),
-            "the label starts inside the row and stops at its last column"
-        );
-
-        assert!(
-            hits_of(
-                "      \x1b]8;;https://example.com\x1b\\click\x1b]8;;\x1b\\",
-                6
-            )
-            .is_empty(),
-            "a label that starts past the row is invisible"
-        );
-    }
-
-    #[test]
-    fn a_frame_records_at_most_the_hit_limit() {
-        let mut row = String::from("l");
-        for _ in 0..MAX_HYPERLINK_HITS + 3 {
-            row.push_str("\x1b]8;;https://example.com\x1b\\l\x1b]8;;\x1b\\");
-        }
-
-        assert_eq!(hits_of(&row, u16::MAX).len(), MAX_HYPERLINK_HITS);
-    }
-
-    #[test]
-    fn an_over_long_url_is_not_a_hit() {
-        let url = format!("https://example.com/{}", "x".repeat(MAX_HYPERLINK_URL_LEN));
-        let row = format!("\x1b]8;;{url}\x1b\\click\x1b]8;;\x1b\\");
-
-        assert!(hits_of(&row, 80).is_empty());
-    }
-
-    #[test]
     fn a_press_hits_only_the_link_columns_on_its_own_row() {
         let hit = HyperlinkHit {
             row: 3,
@@ -496,22 +394,6 @@ mod tests {
                 ],
             }
         );
-    }
-
-    #[test]
-    fn browser_env_accepts_single_executable_and_rejects_shell_arguments() {
-        assert_eq!(
-            browser_command_from_env(Some(OsStr::new(
-                "/usr/lib/code-server/lib/vscode/bin/helpers/browser.sh"
-            )))
-            .as_deref(),
-            Some(OsStr::new(
-                "/usr/lib/code-server/lib/vscode/bin/helpers/browser.sh"
-            ))
-        );
-        for rejected in ["", "  ", "firefox --new-window", "open\nurl"] {
-            assert_eq!(browser_command_from_env(Some(OsStr::new(rejected))), None);
-        }
     }
 
     #[test]

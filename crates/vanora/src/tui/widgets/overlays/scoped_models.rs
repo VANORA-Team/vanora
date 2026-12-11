@@ -1,7 +1,5 @@
 //! Editor for the session model list.
 
-#[cfg(test)]
-use super::block::block;
 use super::picker::{PickerBlock, PickerHint, SELECT_CURSOR, hint_content, muted_row};
 use super::rows::{RowRun, clip_runs, query_row_runs, row_run, runs_row};
 use crate::tui::{
@@ -9,8 +7,6 @@ use crate::tui::{
     filtered_scoped_models_indices, keymap, model_with_provider, sanitize_single_line,
     scoped_selection_is_enabled,
 };
-#[cfg(test)]
-use ratatui::text::Line;
 
 /// The scoped-models editor's subtitle: what the list edits, without repeating the footer keys.
 fn scoped_models_subtitle(app: &App) -> String {
@@ -126,11 +122,6 @@ fn scoped_models_hints(can_save: bool) -> Vec<PickerHint> {
     }
     hints.push((&[keymap::SELECT_CANCEL], "close"));
     hints
-}
-
-#[cfg(test)]
-pub(super) fn scoped_models_editor(app: &App, width: u16) -> Vec<Line<'static>> {
-    block(scoped_models_editor_block(app, width).rows)
 }
 
 pub(super) fn scoped_models_editor_block(app: &App, width: u16) -> PickerBlock {

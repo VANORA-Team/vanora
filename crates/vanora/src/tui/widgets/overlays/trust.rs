@@ -1,14 +1,10 @@
 //! Project trust picker.
 
 use super::block::blank_row;
-#[cfg(test)]
-use super::block::block;
 use super::picker::{PickerBlock, dim_row, muted_row, primary_display_keys, select_keys_display};
 use super::rows::{RowRun, clip_runs, row_run, runs_row};
 use crate::tui::widgets::text;
 use crate::tui::{App, TRUST_PICKER_OPTIONS, keymap, sanitize_single_line};
-#[cfg(test)]
-use ratatui::text::Line;
 
 /// The trust picker title, bold in the accent colour like pi's `Project trust`.
 fn trust_title_runs() -> Vec<RowRun> {
@@ -137,9 +133,4 @@ pub(super) fn trust_picker_block(app: &App, width: u16) -> PickerBlock {
     rows.push(blank_row());
     rows.push(runs_row(trust_hint_runs(app, width)));
     rows
-}
-
-#[cfg(test)]
-pub(super) fn trust_picker(app: &App, width: u16) -> Vec<Line<'static>> {
-    block(trust_picker_block(app, width).rows)
 }

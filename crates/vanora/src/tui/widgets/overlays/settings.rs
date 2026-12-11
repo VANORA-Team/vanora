@@ -1,8 +1,6 @@
 //! Settings and warnings pickers.
 
 use super::block::blank_row;
-#[cfg(test)]
-use super::block::block;
 use super::picker::{
     PickerBlock, PickerHint, SELECT_CURSOR, dim_row, header_row, hint_row, primary_display_keys,
     select_row,
@@ -100,11 +98,6 @@ fn settings_hint_content(app: &App) -> String {
         primary_display_keys(&keymap, keymap::SELECT_CONFIRM),
         primary_display_keys(&keymap, keymap::SELECT_CANCEL),
     )
-}
-
-#[cfg(test)]
-pub(super) fn settings_picker(app: &App, width: u16) -> Vec<Line<'static>> {
-    block(settings_picker_block(app, width).rows)
 }
 
 pub(super) fn settings_picker_block(app: &App, width: u16) -> PickerBlock {

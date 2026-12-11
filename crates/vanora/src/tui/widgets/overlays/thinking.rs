@@ -1,14 +1,10 @@
 //! Session and per-model thinking pickers.
 
-#[cfg(test)]
-use super::block::block;
 use super::picker::{PickerBlock, PickerHint, header_row, hint_row, muted_row, select_row};
 use crate::tui::{
     App, ModelThinkingLevelChoice, ModelThinkingStage, ThinkingSelection, keymap,
     model_thinking_level_choices, thinking_selection_label,
 };
-#[cfg(test)]
-use ratatui::text::Line;
 
 /// pi's one-line description for a thinking level, shown beside the level in the picker.
 fn thinking_level_description(level: &str) -> &'static str {
@@ -31,11 +27,6 @@ fn thinking_picker_hints() -> Vec<PickerHint> {
         (&[keymap::THINKING_SAVE], "default"),
         (&[keymap::SELECT_CANCEL], "cancel"),
     ]
-}
-
-#[cfg(test)]
-pub(super) fn thinking_picker(app: &App, width: u16) -> Vec<Line<'static>> {
-    block(thinking_picker_block(app, width).rows)
 }
 
 pub(super) fn thinking_picker_block(app: &App, width: u16) -> PickerBlock {

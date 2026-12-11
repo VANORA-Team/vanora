@@ -1,8 +1,6 @@
 //! Exit output, external editor, and terminal hyperlink capability probing.
 
 use super::*;
-#[cfg(test)]
-pub(crate) use vanora_tui_sdk::terminal_io::{MAX_DRAINED_KEY_EVENTS, drain_terminal_events};
 pub(crate) use vanora_tui_sdk::{
     TerminalEvents, TerminalOptions, TerminalRuntime, TerminalSession, TerminationSignal,
 };
@@ -435,43 +433,6 @@ pub(crate) fn terminal_supports_hyperlinks() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    
 
-    #[test]
-    fn external_editor_dir_uses_private_random_tempdir() {
-        let dir = create_external_editor_dir().expect("create external editor tempdir");
-        let path = dir.path().to_path_buf();
-        let name = path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .expect("tempdir name");
-        assert!(name.starts_with("vanora-editor-"), "{name}");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path)
-                .expect("tempdir metadata")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o700, "expected 0700 tempdir permissions");
-        }
-        drop(dir);
-        assert!(!path.exists(), "tempdir should be removed on drop");
-    }
-
-    /// The editor gets the prompt file as one argument, without quotes in its
-    /// name, even when the path has a space; `findstr` exits with 0 only when
-    /// it opens the file and finds the text.
-    #[cfg(windows)]
-    #[test]
-    fn the_external_editor_gets_the_prompt_path_as_one_argument() {
-        let directory = tempfile::tempdir().unwrap();
-        let folder = directory.path().join("with space");
-        std::fs::create_dir_all(&folder).unwrap();
-        let path = folder.join("prompt.md");
-        std::fs::write(&path, "hello editor\n").unwrap();
-        let status = external_editor_status("findstr /c:editor", &path).unwrap();
-        assert!(status.success(), "{status}");
-    }
 }

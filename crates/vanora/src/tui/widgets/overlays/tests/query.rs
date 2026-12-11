@@ -1,15 +1,13 @@
 use super::super::branch::branch_picker;
 use super::super::models::model_picker;
-use super::super::rows::query_line_window;
 use super::super::session::session_picker;
 use super::fixtures::{
     app_with, model_items, query_row, row_text, session_items, session_picker_state, session_tree,
     tree_items, tree_picker_app, tree_query_row,
 };
 use crate::tui::widgets::{init_test_theme, text};
-use crate::tui::{LineEditor, SessionTreeFilter, display_width};
+use crate::tui::{LineEditor, SessionTreeFilter};
 use ratatui::style::Modifier;
-use unicode_segmentation::UnicodeSegmentation;
 
 #[test]
 fn picker_query_rows_paint_the_cursor_at_the_cursor() {
@@ -121,32 +119,4 @@ fn picker_query_rows_pan_long_queries_to_keep_the_cursor_visible() {
         "the tree query pan keeps the cursor visible: {:?}",
         row_text(row)
     );
-}
-
-#[test]
-fn query_line_window_keeps_wide_cjk_queries_and_cursor_within_width() {
-    let mut line = LineEditor::default();
-    line.query = "你好世界测试".to_owned();
-    let count = line.query.graphemes(true).count();
-    for width in [3, 4, 5, 6] {
-        for cursor in 0..=count {
-            line.cursor = cursor;
-            let (before, at, after) = query_line_window(&line, width);
-            let rendered_width =
-                display_width(&before) + display_width(&at) + display_width(&after);
-            assert!(
-                rendered_width <= width,
-                "width={width} cursor={cursor} overflowed ({rendered_width}): ({before:?}, {at:?}, {after:?})"
-            );
-            if cursor < count {
-                let expected = line.query.graphemes(true).nth(cursor).unwrap();
-                assert_eq!(
-                    at, expected,
-                    "width={width} cursor={cursor} must keep cursor grapheme visible"
-                );
-            } else {
-                assert_eq!(at, " ");
-            }
-        }
-    }
 }

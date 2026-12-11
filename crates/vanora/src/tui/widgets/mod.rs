@@ -27,9 +27,6 @@ pub(crate) mod tool_card;
 #[cfg(test)]
 pub(crate) mod equivalence;
 
-#[cfg(test)]
-pub(crate) mod markdown_legacy;
-
 /// Initializes the built-in dark theme once for the widget tests.
 #[cfg(test)]
 pub(crate) fn init_test_theme() {

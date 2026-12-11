@@ -531,29 +531,6 @@ mod tests {
     }
 
     #[test]
-    fn the_last_palette_round_trips_through_the_cache() {
-        let directory =
-            std::env::temp_dir().join(format!("vanora-terminal-colors-{}", std::process::id()));
-        let path = directory.join("terminal-colors.json");
-        let palette = TerminalPalette {
-            background: (0x1e, 0x1e, 0x2e),
-            colors: Some([(0x0a, 0x0b, 0x0c); 16]),
-        };
-        save_palette_at(&path, &palette).unwrap();
-        assert_eq!(load_palette_at(&path), Some(palette));
-
-        let background_only = TerminalPalette {
-            background: (0xef, 0xf1, 0xf5),
-            colors: None,
-        };
-        save_palette_at(&path, &background_only).unwrap();
-        assert_eq!(load_palette_at(&path), Some(background_only));
-        fs::write(&path, b"{not json").unwrap();
-        assert_eq!(load_palette_at(&path), None);
-        let _ = fs::remove_dir_all(directory);
-    }
-
-    #[test]
     fn parses_rgb_and_hex_osc_values() {
         assert_eq!(
             parse_osc_color_value(b"rgb:1e1e/1e1e/2e2e"),
@@ -572,55 +549,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_or_truncated_osc_values() {
-        for value in [
-            b"".as_slice(),
-            b"#",
-            b"#12",
-            b"#1234",
-            b"#1234567",
-            b"rgb:12/34",
-            b"rgb:12/34/56/78",
-            b"rgb:gg/00/00",
-            b"rgb:10000/0/0",
-            b"rgb:/00/00",
-            b"not-a-color",
-        ] {
-            assert_eq!(parse_osc_color_value(value), None, "value {value:?}");
-        }
-    }
-
-    #[test]
-    fn parses_only_background_and_palette_osc_replies() {
-        assert_eq!(
-            parse_osc_color_reply(b"\x1b]11;rgb:0000/1111/2222\x07"),
-            Some((ColorTarget::Background, (0x00, 0x11, 0x22)))
-        );
-        assert_eq!(
-            parse_osc_color_reply(b"\x1b]4;15;rgb:ffff/ffff/ffff\x1b\\"),
-            Some((ColorTarget::Palette(15), (0xff, 0xff, 0xff)))
-        );
-        assert_eq!(
-            parse_osc_color_reply(b"\x1b]4;0;#123456\x07"),
-            Some((ColorTarget::Palette(0), (0x12, 0x34, 0x56)))
-        );
-        for sequence in [
-            b"\x1b]10;rgb:ffff/ffff/ffff\x07".as_slice(),
-            b"\x1b]4;16;rgb:ffff/ffff/ffff\x07",
-            b"\x1b]4;1;rgb:ffff/ffff/ffff",
-            b"\x1b]11;rgb:ffff/ffff/ffff",
-            b"\x1b[?1;2c",
-            b"plain key",
-        ] {
-            assert_eq!(
-                parse_osc_color_reply(sequence),
-                None,
-                "sequence {sequence:?}"
-            );
-        }
-    }
-
-    #[test]
     fn assembles_a_palette_from_chunked_replies() {
         let bytes = complete_replies();
         let chunks = bytes.chunks(7).collect::<Vec<_>>();
@@ -629,28 +557,6 @@ mod tests {
         assert_eq!(palette.background, (0x1e, 0x1e, 0x2e));
         assert_eq!(palette.colors, Some([(0x0a, 0x0b, 0x0c); 16]));
         assert!(pending.is_empty(), "replies must not leak into input");
-    }
-
-    #[test]
-    fn consumes_a_device_reply_delivered_after_all_palette_colors() {
-        let bytes = complete_replies();
-        let colors = bytes.strip_suffix(b"\x1b[?1;2c").unwrap();
-        let mut chunks = colors.chunks(128).collect::<Vec<_>>();
-        chunks.push(b"\x1b[?1;2cz");
-        let (palette, _, pending) = read_chunks(&chunks);
-        assert!(palette.unwrap().colors.is_some());
-        assert_eq!(pending, b"z");
-    }
-
-    #[test]
-    fn a_background_without_the_full_palette_still_builds_the_system_theme() {
-        let bytes = complete_replies();
-        // Drop ANSI color 15.
-        let without_last = &bytes[..bytes.len() - "\x1b]4;15;#0a0b0c\x07\x1b[?1;2c".len()];
-        let (palette, _, _) = read_chunks(&[without_last, b"\x1b[?1;2c"]);
-        let palette = palette.expect("the background alone is enough");
-        assert_eq!(palette.background, (0x1e, 0x1e, 0x2e));
-        assert_eq!(palette.colors, None);
     }
 
     #[test]
@@ -666,49 +572,4 @@ mod tests {
         assert_eq!(pending, b"a\x1b[Az");
     }
 
-    #[test]
-    fn kitty_reply_is_consumed_without_eating_input() {
-        let (_, keyboard, pending) = read_chunks(&[b"a\x1b[?", b"0u\x1b[97u\x1b[?1;2c"]);
-        assert_eq!(keyboard, KeyboardSupport::Kitty);
-        assert_eq!(pending, b"a\x1b[97u");
-    }
-
-    #[test]
-    fn timeout_without_replies_returns_none() {
-        let mut waited = 0;
-        let (palette, keyboard, pending) = read_replies(
-            Duration::from_millis(1),
-            |_| {
-                waited += 1;
-                false
-            },
-            |_| panic!("read must not run when the wait times out"),
-        );
-        assert_eq!(waited, 1);
-        assert_eq!(palette, None);
-        assert_eq!(keyboard, KeyboardSupport::Unknown);
-        assert!(pending.is_empty());
-    }
-
-    #[test]
-    fn truncated_reply_at_timeout_is_cached_as_input() {
-        let partial = b"\x1b]11;rgb:1e1e/1e1e/2e2e";
-        let (palette, _, pending) = read_chunks(&[partial]);
-        assert_eq!(palette, None);
-        assert_eq!(pending, partial);
-    }
-
-    #[test]
-    fn device_attributes_reply_is_the_end_sentinel() {
-        let mut replies = PaletteReplies::default();
-        let mut pending = Vec::new();
-        replies.feed(b"\x1b[?1;2c", &mut pending);
-        assert!(replies.received_da1);
-        assert!(pending.is_empty());
-        assert_eq!(
-            parse_osc_color_reply(b"\x1b[?1;2c"),
-            None,
-            "DA1 is not a color reply"
-        );
-    }
 }

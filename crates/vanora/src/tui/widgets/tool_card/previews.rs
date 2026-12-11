@@ -263,19 +263,6 @@ pub(super) fn collapsed_read_preview_state(
     (preview, notice, false)
 }
 
-/// The collapsed read card's body: on success, one row naming how many lines and bytes the call
-/// read (or the loaded image summary) and the key that opens it; on error, up to ten lines of
-/// output highlighted when the path names a known language.
-#[cfg(test)]
-pub(super) fn collapsed_read_preview(
-    detail: &ToolCallDetails,
-    tool_details_key: &str,
-    style: Style,
-) -> (Vec<Line<'static>>, Option<String>) {
-    let (preview, notice, _) = collapsed_read_preview_state(detail, tool_details_key, style);
-    (preview, notice)
-}
-
 /// The `+`/`-`/context lines of an edit call's input diff, capped at the preview length.
 ///
 /// Returns the rows and how many the cap hides, or `None` when the input carries no replacement.

@@ -1,13 +1,12 @@
-use crate::tui::widgets::{init_test_theme, text};
+use crate::tui::widgets::init_test_theme;
 use crate::tui::{
     App, BranchPicker, BranchPickerItem, BranchPickerKind, BranchPickerRow, EntryId, LineEditor,
     PromptAutocompleteItem, ScopedModel, ScopedModelsEditorItem, SessionId, SessionPicker,
     SessionPickerItem, SessionPickerMode, SessionRenameEditor, SessionTreeFilter, SessionTreeState,
-    StreamingToolCall, ThinkingPicker, TreeRow, TreeTextRun, TrustPicker, display_width,
-    scoped_model_key,
+    StreamingToolCall, ThinkingPicker, TreeRow, TreeTextRun, scoped_model_key,
 };
 use ratatui::text::Line;
-use std::{collections::HashMap, collections::HashSet, path::PathBuf};
+use std::{collections::HashMap, collections::HashSet};
 
 /// The list positions every picker case covers.
 pub(super) const SELECTIONS: [(&str, usize); 3] = [("first", 0), ("middle", 1), ("last", 2)];
@@ -27,21 +26,6 @@ pub(super) fn app_with(build: impl FnOnce(&mut App)) -> App {
     let mut app = test_app();
     build(&mut app);
     app
-}
-
-pub(super) fn trust_picker_state(
-    plugins: &[(&str, &str)],
-    trusted: &[(&str, &str)],
-) -> TrustPicker {
-    let plugins = plugins
-        .iter()
-        .map(|(name, hash)| ((*name).to_owned(), (*hash).to_owned()))
-        .collect();
-    let trusted = trusted
-        .iter()
-        .map(|(name, hash)| ((*name).to_owned(), (*hash).to_owned()))
-        .collect();
-    TrustPicker::new(PathBuf::from("/work/vanora"), plugins, &trusted)
 }
 
 pub(super) fn model_item(value: &str, description: &str) -> PromptAutocompleteItem {
@@ -212,14 +196,6 @@ pub(super) fn rows_text(rows: &[Line<'static>]) -> Vec<String> {
     rows.iter().map(row_text).collect()
 }
 
-/// A selected row's text with the `selectedBg` padding it carries out to `width` columns.
-pub(super) fn selected_row_text(content: String, width: usize) -> String {
-    format!(
-        "{content}{}",
-        " ".repeat(width.saturating_sub(display_width(&content)))
-    )
-}
-
 /// The query row of a picker: the first row whose text opens with the shared `> ` prompt.
 pub(super) fn query_row<'a>(rows: &'a [Line<'a>]) -> &'a Line<'a> {
     rows.iter()
@@ -232,27 +208,6 @@ pub(super) fn tree_query_row<'a>(rows: &'a [Line<'a>]) -> &'a Line<'a> {
     rows.iter()
         .find(|row| row_text(row).starts_with("  Type to search: "))
         .expect("the tree paints its search row")
-}
-
-/// Asserts the second-to-last row of a picker block is its footer hint and that every
-/// expected key or step is on it, with the block's trailing blank row still after it.
-pub(super) fn assert_panel_hint(label: &str, rows: &[Line<'_>], expected: &[&str]) {
-    assert!(
-        rows.len() >= 2,
-        "{label}: a panel paints a footer row before its trailing blank row"
-    );
-    let footer = row_text(&rows[rows.len() - 2]);
-    for hint in expected {
-        assert!(
-            footer.contains(hint),
-            "{label}: the footer {footer:?} carries {hint:?}"
-        );
-    }
-    assert_eq!(
-        text::line_width(&rows[rows.len() - 1]),
-        0,
-        "{label}: the footer sits before the block's trailing blank row"
-    );
 }
 
 pub(super) fn row_text(line: &Line<'_>) -> String {

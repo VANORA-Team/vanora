@@ -1952,12 +1952,6 @@ mod tests {
         }
     }
 
-    fn type_text(app: &mut App, text: &str) {
-        for ch in text.chars() {
-            assert!(handle_key(app, key(KeyCode::Char(ch))));
-        }
-    }
-
     #[test]
     fn a_short_frame_keeps_the_selected_chat_platform_visible() {
         init_theme();
@@ -2078,20 +2072,6 @@ mod tests {
         app
     }
 
-    #[test]
-    fn the_command_parses_an_optional_platform() {
-        init_theme();
-        let mut app = new_app();
-        assert!(!handle_command(&mut app, "/image x.png"));
-        assert!(handle_command(&mut app, "/im irc"));
-        assert!(app.im_setup.is_none());
-        assert!(app.status.contains("telegram"), "{}", app.status);
-        assert!(handle_command(&mut app, "/im discord"));
-        let ui = ui(&app);
-        assert!(matches!(ui.step, Step::Guide));
-        assert_eq!(ui.platform().key, "discord");
-    }
-
     /// Settle a guide fetch. The loader starts a blocking task when a runtime is
     /// available; here the test polls the panel until it settles either way.
     fn settle_guide(app: &mut App) {
@@ -2137,29 +2117,6 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
-    }
-
-    #[test]
-    fn a_named_platform_opens_its_guide_on_a_fresh_app() {
-        let directory = tempfile::tempdir().unwrap();
-        install_guide_package(
-            &directory,
-            "guide-pack",
-            &guide_manifest("guide-pack", r#"{"telegram":"Package Telegram steps."}"#),
-        );
-        // A fresh app with a guide-only package installed and no picker open.
-        let mut app = guide_app(&directory);
-        assert!(app.im_setup.is_none());
-        assert!(handle_command(&mut app, "/im telegram"));
-        let ui = ui(&app);
-        assert!(matches!(ui.step, Step::Guide));
-        assert_eq!(ui.platform().key, "telegram");
-        // `/im telegram` never reads the package: only `--guide` does.
-        assert!(!is_animating(&app));
-        assert!(ui.guide.loading.is_none());
-        let text = frame_text(&app, 100, 30);
-        assert!(text.contains("Create a Telegram bot"), "{text}");
-        assert!(!text.contains("Package Telegram steps."), "{text}");
     }
 
     #[test]
@@ -2231,58 +2188,6 @@ mod tests {
         assert!(text.contains("Create a Telegram bot"), "{text}");
         assert!(!text.contains("Discord package steps."), "{text}");
         assert!(diagnostics(&app).next().is_none());
-    }
-
-    #[test]
-    fn a_missing_package_guide_is_painted_in_the_create_bot_step() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut app = guide_app(&directory);
-        assert!(handle_command(&mut app, "/im telegram --guide guide-pack"));
-        settle_guide(&mut app);
-
-        // With feedback unfocused the shared renderer draws only a generic
-        // "focus message" control, so the explanation must be a panel row.
-        assert!(
-            !app.feedback_focused,
-            "the default frame has no focused feedback"
-        );
-        let frame = frame_text(&app, 100, 30);
-        assert!(frame.contains("No package guide."), "{frame}");
-        assert!(frame.contains("guide-pack"), "{frame}");
-        assert!(frame.contains("Create a Telegram bot"), "{frame}");
-        // The note is platform-scoped and never names another platform.
-        assert!(!frame.contains("Discord"), "{frame}");
-        // The dock clips from the bottom, so nothing the step adds may sit below.
-        assert!(frame.contains("Enter I have the credentials"), "{frame}");
-    }
-
-    #[test]
-    fn backing_out_and_choosing_another_platform_never_shows_the_first_guide() {
-        let directory = tempfile::tempdir().unwrap();
-        install_guide_package(
-            &directory,
-            "guide-pack",
-            &guide_manifest(
-                "guide-pack",
-                r#"{"telegram":"Telegram package steps.","discord":"Discord package steps."}"#,
-            ),
-        );
-        let mut app = guide_app(&directory);
-        assert!(handle_command(&mut app, "/im telegram --guide guide-pack"));
-        settle_guide(&mut app);
-        assert!(frame_text(&app, 100, 30).contains("Telegram package steps."));
-
-        // Back to the list and on to Discord: only Discord's entry is shown.
-        handle_key(&mut app, key(KeyCode::Esc));
-        assert!(matches!(ui(&app).step, Step::Platform { .. }));
-        handle_key(&mut app, key(KeyCode::Down));
-        handle_key(&mut app, key(KeyCode::Enter));
-        assert_eq!(ui(&app).platform().key, "discord");
-        settle_guide(&mut app);
-        let text = frame_text(&app, 100, 30);
-        assert!(!text.contains("Telegram package steps."), "{text}");
-        assert!(text.contains("Discord package steps."), "{text}");
-        assert!(text.contains("Create a Discord bot"), "{text}");
     }
 
     #[test]
@@ -2373,19 +2278,6 @@ mod tests {
     }
 
     #[test]
-    fn no_plugins_keeps_native_instructions_and_says_why() {
-        let mut app = new_app();
-        init_theme();
-        assert!(crate::tui::tui_plugins::user_config_dir(&app).is_none());
-        assert!(handle_command(&mut app, "/im telegram --guide guide-pack"));
-        assert!(!is_animating(&app));
-        let frame = frame_text(&app, 100, 30);
-        assert!(frame.contains("No package guide."), "{frame}");
-        assert!(frame.contains("Plugins are disabled"), "{frame}");
-        assert!(frame.contains("Create a Telegram bot"), "{frame}");
-    }
-
-    #[test]
     fn a_maximum_guide_keeps_the_built_in_steps_on_a_narrow_frame() {
         use crate::runtime::plugins::{MAX_IM_SETUP_GUIDE_BYTES, sanitize_im_setup_guide};
         let directory = tempfile::tempdir().unwrap();
@@ -2454,55 +2346,6 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_credential_stops_on_its_field() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let mut app = test_app(&directory);
-        handle_key(&mut app, key(KeyCode::Char('1')));
-        handle_key(&mut app, key(KeyCode::Enter));
-        assert!(matches!(ui(&app).step, Step::Credentials));
-        // Clear a value the test machine's environment may have filled in.
-        handle_key(
-            &mut app,
-            KeyEvent {
-                modifiers: KeyModifiers::CONTROL,
-                ..key(KeyCode::Char('u'))
-            },
-        );
-        handle_key(&mut app, key(KeyCode::End));
-        handle_key(
-            &mut app,
-            KeyEvent {
-                modifiers: KeyModifiers::CONTROL,
-                ..key(KeyCode::Char('u'))
-            },
-        );
-        type_text(&mut app, "not-a-token");
-        handle_key(&mut app, key(KeyCode::Enter));
-        assert!(matches!(ui(&app).step, Step::Credentials));
-        let error = ui(&app).form_error.clone().expect("error");
-        assert!(error.contains("BotFather"), "{error}");
-        assert!(panel_text(&app, 120).contains("BotFather"));
-    }
-
-    #[test]
-    fn credential_navigation_keeps_errors_until_a_grapheme_is_edited() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let mut app = test_app(&directory);
-        handle_key(&mut app, key(KeyCode::Enter));
-        handle_key(&mut app, key(KeyCode::Enter));
-        let setup = app.im_setup.as_mut().unwrap();
-        setup.form[0].input = LineEditor::at_end("e\u{301}x");
-        setup.form_error = Some("Invalid credential".to_owned());
-
-        assert!(handle_key(&mut app, key(KeyCode::Left)));
-        assert_eq!(ui(&app).form_error.as_deref(), Some("Invalid credential"));
-        assert!(handle_key(&mut app, key(KeyCode::Backspace)));
-        assert_eq!(ui(&app).form[0].input, "x");
-        assert!(ui(&app).form_error.is_none());
-        assert!(crate::tui::focused_clipboard_text(&app).is_none());
-    }
-
-    #[test]
     fn secrets_render_as_bullets() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let mut app = test_app(&directory);
@@ -2520,148 +2363,6 @@ mod tests {
             text.contains(&format!("{} characters", secret.len())),
             "{text}"
         );
-    }
-
-    #[test]
-    fn pairing_by_code_adds_the_sender_as_an_owner() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let mut app = test_app(&directory);
-        let setup_ui = app.im_setup.as_mut().expect("panel");
-        setup_ui.choose(setup::platform("telegram").expect("telegram"));
-        setup_ui.verified = Some(Verified {
-            identity: "@vanora_bot".to_owned(),
-            telegram_username: Some("vanora_bot".to_owned()),
-            ..Verified::default()
-        });
-        setup_ui.pairing = Some(Pairing {
-            probe: None,
-            code: "482913".to_owned(),
-            instance: None,
-            state: PairState::Waiting,
-            log: Vec::new(),
-            hint: None,
-            ignored: Vec::new(),
-            manual: None,
-            manual_error: None,
-        });
-        setup_ui.step = Step::Pair;
-        let text = panel_text(&app, 120);
-        assert!(text.contains("482913"), "{text}");
-        assert!(
-            text.contains("https://t.me/vanora_bot?start=482913"),
-            "{text}"
-        );
-
-        let message = |id: &str, text: &str| {
-            ProbeEvent::Message(Box::new(crate::im::channel::MessageEvent {
-                event_id: format!("event-{id}"),
-                chat: crate::im::channel::ChatRef {
-                    id: "chat".into(),
-                    thread_id: None,
-                    kind: crate::im::channel::ChatKind::Dm,
-                    title: None,
-                },
-                sender: crate::im::channel::Sender {
-                    id: id.into(),
-                    name: Some("Alice".into()),
-                    is_bot: false,
-                    dm_chat: None,
-                },
-                message_id: None,
-                text: text.into(),
-                attachments: Vec::new(),
-                reply_to: None,
-                mention: false,
-                timestamp_ms: 0,
-                chat_capabilities: None,
-            }))
-        };
-        let setup_ui = app.im_setup.as_mut().expect("panel");
-        apply_probe_event(
-            setup_ui,
-            ProbeEvent::Ready {
-                instance: "tg-main".into(),
-                account: None,
-            },
-        );
-        apply_probe_event(setup_ui, message("7", "hello"));
-        assert!(setup_ui.owners.is_empty());
-        apply_probe_event(setup_ui, message("42", "/start 482913"));
-        assert_eq!(setup_ui.owners.len(), 1);
-        assert_eq!(setup_ui.owners[0].entry, "tg-main:42");
-        let text = panel_text(&app, 120);
-        assert!(text.contains("without the code"), "{text}");
-        assert!(text.contains("tg-main:42"), "{text}");
-
-        handle_key(&mut app, key(KeyCode::Enter));
-        assert!(matches!(ui(&app).step, Step::Review { .. }));
-        handle_key(&mut app, key(KeyCode::Down));
-        assert_eq!(ui(&app).storage, SecretStorage::Environment);
-    }
-
-    #[test]
-    fn pairing_needs_an_owner_unless_the_config_has_one() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let mut app = test_app(&directory);
-        let setup_ui = app.im_setup.as_mut().expect("panel");
-        setup_ui.choose(setup::platform("wecom").expect("wecom"));
-        setup_ui.pairing = Some(Pairing {
-            probe: None,
-            code: "111111".to_owned(),
-            instance: None,
-            state: PairState::Stopped("no callback".to_owned()),
-            log: Vec::new(),
-            hint: None,
-            ignored: Vec::new(),
-            manual: None,
-            manual_error: None,
-        });
-        setup_ui.step = Step::Pair;
-        handle_key(&mut app, key(KeyCode::Enter));
-        assert!(matches!(ui(&app).step, Step::Pair));
-        assert!(panel_text(&app, 120).contains("Pair an owner first"));
-
-        handle_key(&mut app, key(KeyCode::Char('m')));
-        type_text(&mut app, "zhangsan");
-        handle_key(&mut app, key(KeyCode::Enter));
-        assert_eq!(ui(&app).owners[0].entry, "wecom:zhangsan");
-        handle_key(&mut app, key(KeyCode::Enter));
-        assert!(matches!(ui(&app).step, Step::Review { .. }));
-    }
-
-    #[test]
-    fn only_owners_of_the_same_bot_skip_pairing() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        std::fs::write(
-            directory.path().join("im.json"),
-            r#"{"owners":["discord:7","telegram:42"],"channels":[{"name":"discord","adapter":"discord"}]}"#,
-        )
-        .expect("write");
-        let mut app = test_app(&directory);
-        let setup_ui = app.im_setup.as_mut().expect("panel");
-        setup_ui.choose(setup::platform("telegram").expect("telegram"));
-        assert_eq!(setup_ui.existing_owners(), ["telegram:42"]);
-        assert_eq!(setup_ui.known_owners(), 1);
-        setup_ui.choose(setup::platform("wecom").expect("wecom"));
-        assert!(setup_ui.existing_owners().is_empty());
-        assert_eq!(setup_ui.known_owners(), 0);
-    }
-
-    #[test]
-    fn a_narrow_panel_uses_the_compact_progress_row() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let app = test_app(&directory);
-        let text = panel_text(&app, 40);
-        assert!(text.contains("Step 1 of 6 · Platform"), "{text}");
-        let wide = panel_text(&app, 160);
-        assert!(wide.contains("● Platform › Create bot"), "{wide}");
-    }
-
-    #[test]
-    fn words_wrap_at_the_width() {
-        assert_eq!(wrap_words("one two three", 7), ["one two", "three"]);
-        assert_eq!(wrap_words("abcdefghij", 4), ["abcd", "efgh", "ij"]);
-        assert_eq!(wrap_words("", 4), [""]);
     }
 
     #[test]

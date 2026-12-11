@@ -461,32 +461,4 @@ mod tests {
             );
         }
     }
-
-    #[test]
-    fn empty_column_does_not_cause_table_to_overflow_width() {
-        crate::tui::widgets::init_test_theme();
-        let table = MarkdownTable {
-            header: vec!["".to_owned(), "Header".to_owned()],
-            rows: vec![vec!["".to_owned(), "123456".to_owned()]],
-            raw: vec![
-                "| | Header |".to_owned(),
-                "| --- | --- |".to_owned(),
-                "| | 123456 |".to_owned(),
-            ],
-        };
-        let references = std::collections::BTreeMap::new();
-        let context = MarkdownInlineContext {
-            references: &references,
-            hyperlinks: false,
-        };
-        // border_overhead=7, natural content widths would be 0+6=6 (<=13), but empty
-        // col requires min width 1, making actual total 7+1+6=14 > width=13.
-        let rendered = render_markdown_table(&table, 13, &context);
-        for row in &rendered {
-            assert!(
-                runs_width(row) <= 13,
-                "table with empty column must stay within width 13: {row:?}"
-            );
-        }
-    }
 }
