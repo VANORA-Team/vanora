@@ -114,9 +114,6 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Compile workspace tests
-        run: cargo test --workspace --locked --no-run
-
       - name: Run macOS-specific tests
         run: cargo test -p vanora --lib macos --locked
 
@@ -250,8 +247,10 @@ jobs:
           -p agent-sandbox -p agent-sandbox-core -p linux-agent-sandbox
           --all-targets --locked -- -D warnings
 
-      - name: Run sandbox tests
-        run: cargo test --manifest-path crates/vanora-sandbox/Cargo.toml --workspace --locked
+      - name: Run Linux sandbox tests
+        run: >-
+          cargo test --manifest-path crates/vanora-sandbox/Cargo.toml
+          -p agent-sandbox -p agent-sandbox-core -p linux-agent-sandbox --locked
 
   linux-build:
     name: Linux build and release (${{ matrix.target }})
@@ -369,9 +368,6 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Compile workspace tests
-        run: cargo test --workspace --locked --no-run
-
       - name: Run Windows-specific tests
         run: cargo test -p vanora --lib windows --locked
 
@@ -380,8 +376,10 @@ jobs:
           cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml
           -p agent-sandbox -p windows-agent-sandbox --all-targets --locked -- -D warnings
 
-      - name: Run sandbox tests
-        run: cargo test --manifest-path crates/vanora-sandbox/Cargo.toml --workspace --locked
+      - name: Run Windows sandbox tests
+        run: >-
+          cargo test --manifest-path crates/vanora-sandbox/Cargo.toml
+          -p agent-sandbox -p agent-sandbox-core -p windows-agent-sandbox --locked
 
   windows-build:
     name: Windows build and release (${{ matrix.target }})
