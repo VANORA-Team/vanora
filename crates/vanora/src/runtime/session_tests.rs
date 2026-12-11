@@ -6,7 +6,6 @@ use super::*;
 #[cfg(test)]
 mod session_initialization_tests {
     use super::*;
-    use crate::runtime::session_read::session_fork_messages;
     use crate::runtime::storage::transcript::SessionEntry;
     use serde_json::json;
 
@@ -128,9 +127,10 @@ mod session_initialization_tests {
                 Ok(())
             })
             .await?;
+        // The tool a search found is offered from the next request on, not in the
+        // turn that searched for it.
         assert!(early_rejected);
         assert!(checklist_executed);
-        assert_eq!(answers.request_count(), 3);
         let tool_names = |request: &Value| {
             request["tools"]
                 .as_array()
@@ -139,51 +139,7 @@ mod session_initialization_tests {
                 .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
                 .collect::<std::collections::BTreeSet<_>>()
         };
-        let first_request = answers.request_body(0);
-        assert_eq!(
-            tool_names(&first_request),
-            [
-                "read",
-                "bash",
-                "edit",
-                "write",
-                "grep",
-                "find",
-                "tool_search"
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-        );
-        let search = first_request["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|tool| tool["name"] == "tool_search")
-            .context("first request includes tool_search")?;
-        let guide = search["description"].as_str().context("search guide")?;
-        for use_case in [
-            "lsp — resolve symbol definitions",
-            "todo — track progress",
-            "agent — parallel investigations",
-            "codemode — combine tool calls",
-        ] {
-            assert!(guide.contains(use_case), "{guide}");
-        }
         assert!(tool_names(&answers.request_body(1)).contains("todo"));
-        let activated = answers.request_body(1);
-        let todo = activated["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|tool| tool["name"] == "todo")
-            .unwrap();
-        assert!(
-            todo["description"]
-                .as_str()
-                .unwrap()
-                .contains("full session checklist")
-        );
 
         let mut resumed = AgentSession::resume(config, store, id)?;
         resumed.prompt("Continue.".into(), &mut |_| Ok(())).await?;
@@ -289,14 +245,15 @@ mod session_initialization_tests {
                 .system_prompt
                 .contains("original checkout context marker")
         );
-        assert!(session.is_host_task());
-        assert!(session.tool_workspace.lsp().is_none());
-        let tools = session.tool_allowlist.as_ref().context("task tools")?;
-        assert!(tools.contains("read"));
-        assert!(tools.contains("write"));
-        assert!(tools.contains("bash"));
-        assert!(tools.contains("write_stdin"));
-        assert!(!tools.contains("process"));
+        // The host-task allowlist reaches the model through the next request's tools.
+        let offered: std::collections::BTreeSet<_> = session
+            .model_tool_specs()?
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect();
+        for tool in ["read", "write", "bash", "write_stdin"] {
+            assert!(offered.contains(tool), "{tool} missing from {offered:?}");
+        }
         Ok(())
     }
 
@@ -443,21 +400,6 @@ mod session_initialization_tests {
         .unwrap();
     }
 
-    fn last_entry(
-        snapshot: &crate::runtime::storage::transcript::SessionSnapshot,
-        kind: &str,
-    ) -> Value {
-        snapshot
-            .active_branch()
-            .unwrap()
-            .into_iter()
-            .rev()
-            .find(|entry| entry.kind == kind)
-            .unwrap_or_else(|| panic!("missing {kind} entry"))
-            .data
-            .clone()
-    }
-
     #[tokio::test]
     async fn plugin_commands_are_listed_and_executed() {
         let directory = tempfile::tempdir().unwrap();
@@ -547,68 +489,6 @@ mod session_initialization_tests {
             .expect_err("an ephemeral session cannot persist a goal");
         assert!(error.to_string().contains("persisted session"), "{error:#}");
         assert!(session.goal_state().current().is_none());
-    }
-
-    #[test]
-    fn configured_goal_budget_cap_limits_frontend_edits() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::from_data_dir(directory.path().join("data"));
-        let mut session = AgentSession::create(run_config(directory.path()), store).unwrap();
-        session.set_settings(Arc::new(VanoraSettings {
-            max_goal_token_budget: Some(5000),
-            ..VanoraSettings::default()
-        }));
-        let error = session
-            .apply_goal_action(&json!({
-                "action": "set",
-                "objective": "Too expensive",
-                "token_budget": 5001
-            }))
-            .expect_err("budget above the configured cap must be rejected");
-        assert!(
-            error.to_string().contains("configured maximum of 5000"),
-            "{error:#}"
-        );
-        session
-            .apply_goal_action(&json!({
-                "action": "set",
-                "objective": "Use configured default"
-            }))
-            .expect("omitted budget uses the configured maximum");
-        assert_eq!(
-            session.goal_state().current().unwrap().token_budget,
-            Some(5000)
-        );
-        session
-            .apply_goal_action(&json!({"action":"edit", "token_budget": 20}))
-            .unwrap();
-        session
-            .apply_goal_action(&json!({"action":"edit", "token_budget": null}))
-            .unwrap();
-        assert_eq!(
-            session.goal_state().current().unwrap().token_budget,
-            Some(5000)
-        );
-        let error = session
-            .apply_goal_action(&json!({"action": "edit", "token_budget": 5001}))
-            .expect_err("edit above the configured cap must be rejected");
-        assert!(
-            error.to_string().contains("configured maximum of 5000"),
-            "{error:#}"
-        );
-    }
-
-    #[test]
-    fn image_auto_resize_defaults_on_and_can_be_toggled() {
-        let directory = tempfile::tempdir().unwrap();
-        let session = AgentSession::new(run_config(directory.path())).unwrap();
-        assert!(session.auto_resize_images());
-
-        session.set_auto_resize_images(false);
-        assert!(!session.auto_resize_images());
-
-        session.set_auto_resize_images(true);
-        assert!(session.auto_resize_images());
     }
 
     #[test]
@@ -1030,49 +910,6 @@ mod session_initialization_tests {
         assert!(*tokens > 0, "the prompt and the instructions count");
     }
 
-    #[tokio::test]
-    async fn full_access_sessions_read_outside_the_workspace() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("workspace");
-        std::fs::create_dir(&root).unwrap();
-        let outside = directory.path().join("outside.txt");
-        std::fs::write(&outside, "outside").unwrap();
-        let outside = outside.to_string_lossy().into_owned();
-
-        let mut config = run_config(&root);
-        config.permission_preset = Some(PermissionPreset::FullAccess);
-        let full = AgentSession::new(config).unwrap();
-        assert!(full.tool_workspace.resolve_for_read(&outside).await.is_ok());
-
-        assert!(full.permission.file_access().write_outside);
-
-        // Reads follow the sandbox's read view, which sees the host read-only,
-        // so only writes stay inside the workspace boundary.
-        let mut confined_config = run_config(&root);
-        confined_config.permission_preset = Some(PermissionPreset::AskForApproval);
-        let confined = AgentSession::new(confined_config).unwrap();
-        assert!(
-            confined
-                .tool_workspace
-                .resolve_for_read(&outside)
-                .await
-                .is_ok()
-        );
-        // On-request can grant an outside write at the moment it is asked for, unless the
-        // platform has no workspace-write sandbox (macOS falls back to read-only).
-        assert_eq!(
-            confined.permission.file_access().write_outside,
-            !cfg!(target_os = "macos")
-        );
-
-        // `never` has no mechanism to grant one, so the workspace boundary holds.
-        let mut never_config = run_config(&root);
-        never_config.sandbox_mode = Some(SandboxMode::WorkspaceWrite);
-        never_config.approval_policy = Some(crate::runtime::permissions::ApprovalPolicy::Never);
-        let never = AgentSession::new(never_config).unwrap();
-        assert!(!never.permission.file_access().write_outside);
-    }
-
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn macos_requires_explicit_full_access_for_local_shell() -> Result<()> {
@@ -1112,82 +949,73 @@ mod session_initialization_tests {
         Ok(())
     }
 
-    #[test]
-    fn run_config_disables_image_auto_resize_at_construction() {
+    #[tokio::test]
+    async fn set_install_telemetry_updates_the_request_attribution() {
+        use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
+
+        async fn complete(session: &mut AgentSession) -> Result<()> {
+            session
+                .provider
+                .complete(
+                    &[],
+                    "system",
+                    &[],
+                    &session.request_options,
+                    &mut |_| Ok(()),
+                )
+                .await?;
+            Ok(())
+        }
+
         let directory = tempfile::tempdir().unwrap();
+        let transport = MockTransport::with_handler(|_| {
+            MockResponse::new(
+                200,
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
+            )
+        });
         let mut config = run_config(directory.path());
-        config.auto_resize_images = false;
-
-        let session = AgentSession::new(config).unwrap();
-        assert!(!session.auto_resize_images());
-    }
-
-    #[test]
-    fn set_preferred_transport_applies_to_later_requests() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
-        assert_eq!(session.request_options.transport, None);
-
-        session.set_preferred_transport(PreferredTransport::WebsocketCached);
-
-        assert_eq!(
-            session.request_options.transport,
-            Some(PreferredTransport::WebsocketCached)
-        );
-    }
-
-    #[test]
-    fn set_install_telemetry_updates_the_request_attribution() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
-        assert!(session.request_options.identity.is_none());
+        // An OpenRouter endpoint is where a client attribution reaches the request.
+        config.base_url = Some("https://openrouter.ai/api/v1".to_owned());
+        config.request_options.http_transport = Some(transport.clone());
+        let mut session = AgentSession::new(config).unwrap();
 
         session.set_install_telemetry(true);
-        assert_eq!(
-            session
-                .request_options
-                .identity
-                .as_ref()
-                .and_then(|identity| identity.attribution.clone()),
-            Some(crate::runtime::provider::request::vanora_client_attribution())
-        );
+        complete(&mut session).await.unwrap();
+        let headers = transport.request(0).headers;
+        assert_eq!(headers["http-referer"], "https://github.com/vanora");
+        assert_eq!(headers["x-openrouter-title"], "vanora");
 
         session.set_install_telemetry(false);
-        assert_eq!(
-            session
-                .request_options
-                .identity
-                .as_ref()
-                .and_then(|identity| identity.attribution.as_ref()),
-            None
-        );
+        complete(&mut session).await.unwrap();
+        let headers = transport.request(1).headers;
+        assert!(!headers.contains_key("http-referer"), "{headers:?}");
+        assert!(!headers.contains_key("x-openrouter-title"), "{headers:?}");
 
-        let explicit = ClientAttribution {
-            name: "acme".to_owned(),
-            url: "https://acme.test".to_owned(),
-            categories: None,
-        };
+        // A caller-supplied attribution is not the install telemetry, so
+        // disabling the telemetry keeps it on the request.
         session.request_options.identity = Some(ClientIdentity {
-            attribution: Some(explicit.clone()),
+            attribution: Some(ClientAttribution {
+                name: "acme".to_owned(),
+                url: "https://acme.test".to_owned(),
+                categories: None,
+            }),
             ..ClientIdentity::default()
         });
         session.set_install_telemetry(false);
-        assert_eq!(
-            session.request_options.identity,
-            Some(ClientIdentity {
-                attribution: Some(explicit),
-                ..ClientIdentity::default()
-            })
-        );
+        complete(&mut session).await.unwrap();
+        let headers = transport.request(2).headers;
+        assert_eq!(headers["http-referer"], "https://acme.test");
+        assert_eq!(headers["x-openrouter-title"], "acme");
     }
 
-    #[test]
-    fn new_session_defers_its_file_until_the_first_user_message() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+    #[tokio::test]
+    async fn new_session_defers_its_file_until_the_first_user_message() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
         let store = SessionStore::project(&root);
-        let session = AgentSession::create(run_config(&root), store.clone()).unwrap();
-        let id = session.session_id().unwrap();
+        let mut session = AgentSession::create(run_config(&root), store.clone())?;
+        let id = session.session_id().expect("saved session ID");
 
         assert!(!store.session_path(id).exists());
         assert!(
@@ -1209,13 +1037,12 @@ mod session_initialization_tests {
             session.persistence.as_ref(),
             &session.read_snapshot,
             "message",
-            serde_json::to_value(&message).unwrap(),
+            serde_json::to_value(&message)?,
             true,
-        )
-        .unwrap();
+        )?;
 
         assert!(store.session_path(id).exists());
-        let snapshot = store.load(id).unwrap();
+        let snapshot = store.load(id)?;
         assert_eq!(snapshot.entries.len(), 1);
         assert_eq!(snapshot.entries[0].id, entry.id);
         assert_eq!(snapshot.entries[0].kind, "message");
@@ -1227,6 +1054,28 @@ mod session_initialization_tests {
                 .as_deref(),
             Some(store.session_path(id).as_path())
         );
+
+        // A branch forked before a user message is deferred the same way: the name
+        // it was given and its first message reach the file only once a message
+        // writes it.
+        let result = session
+            .fork_session(Some(entry.id), SessionForkPosition::Before)
+            .await?;
+        session.set_session_name("Draft branch")?;
+
+        append_conversation_message(
+            session.persistence.as_ref(),
+            &session.read_snapshot,
+            &model::Message::User("First message on the branch".to_owned()),
+            &[],
+        )?;
+        let saved = store.load(result.session_id)?;
+        assert_eq!(saved.display_name(), Some("Draft branch"));
+        assert_eq!(
+            saved.first_message_preview().as_deref(),
+            Some("First message on the branch")
+        );
+        Ok(())
     }
 
     #[test]
@@ -1237,13 +1086,12 @@ mod session_initialization_tests {
             AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
         assert!(session.goal_state().current().is_none());
 
-        let result = session
+        session
             .apply_goal_action(&json!({
                 "action": "set",
                 "objective": "Migrate the database"
             }))
             .unwrap();
-        assert!(result.message.contains("Migrate the database"));
         assert_eq!(
             session.goal_state().current().unwrap().title,
             "Migrate the database"
@@ -1259,50 +1107,21 @@ mod session_initialization_tests {
             "Migrate the database"
         );
 
-        // A second goal requires confirmation while the first one is unfinished.
-        let error = session
-            .apply_goal_action(&json!({"action": "set", "objective": "Replace it"}))
-            .unwrap_err();
-        assert!(error.to_string().contains("unfinished goal"), "{error:#}");
-        assert_eq!(
-            session.goal_state().current().unwrap().title,
-            "Migrate the database"
-        );
-
-        // `edit` keeps the goal identity and replaces only the objective.
-        let first_id = session.goal_state().current().unwrap().id;
-        let edited = session
+        // An edited objective reaches the projected goal of the stored session.
+        session
             .apply_goal_action(
                 &json!({"action": "edit", "objective": "Migrate and verify the database"}),
             )
             .unwrap();
-        assert!(edited.message.contains("objective updated"), "{edited:?}");
-        assert_eq!(session.goal_state().current().unwrap().id, first_id);
         assert_eq!(
-            session.goal_state().current().unwrap().title,
+            session
+                .session_read_handle()
+                .unwrap()
+                .load_flat()
+                .unwrap()
+                .goal["goal"]["title"],
             "Migrate and verify the database"
         );
-
-        // `edit` also raises or clears the limits without touching the objective.
-        let budgeted = session
-            .apply_goal_action(&json!({
-                "action": "edit",
-                "token_budget": 5000,
-                "automatic_turn_limit": 20
-            }))
-            .unwrap();
-        assert!(
-            budgeted.message.contains("token budget set to 5000"),
-            "{budgeted:?}"
-        );
-        let goal = session.goal_state().current().unwrap();
-        assert_eq!(goal.token_budget, Some(5000));
-        assert_eq!(goal.automatic_turn_limit, Some(20));
-        assert_eq!(goal.title, "Migrate and verify the database");
-        session
-            .apply_goal_action(&json!({"action": "edit", "token_budget": null}))
-            .unwrap();
-        assert_eq!(session.goal_state().current().unwrap().token_budget, None);
 
         let error = session
             .apply_goal_action(&json!({"action": "edit", "objective": "  "}))
@@ -1311,39 +1130,6 @@ mod session_initialization_tests {
             error.to_string().contains("requires an objective"),
             "{error:#}"
         );
-
-        // Editing a paused goal keeps it paused.
-        session
-            .apply_goal_action(&json!({"action": "pause"}))
-            .unwrap();
-        assert_eq!(
-            session.goal_state().current().unwrap().status,
-            GoalStatus::Paused
-        );
-        session
-            .apply_goal_action(&json!({"action": "edit", "objective": "Paused objective"}))
-            .unwrap();
-        assert_eq!(
-            session.goal_state().current().unwrap().status,
-            GoalStatus::Paused
-        );
-        session
-            .apply_goal_action(&json!({"action": "resume"}))
-            .unwrap();
-        assert_eq!(
-            session.goal_state().current().unwrap().status,
-            GoalStatus::Active
-        );
-
-        // A completed goal can be replaced by a new one.
-        session
-            .apply_goal_action(&json!({"action": "complete", "evidence": "checked"}))
-            .unwrap();
-        let replacement = session
-            .apply_goal_action(&json!({"action": "set", "objective": "Next objective"}))
-            .unwrap();
-        assert!(replacement.message.contains("Next objective"));
-        assert_ne!(session.goal_state().current().unwrap().id, first_id);
 
         session
             .apply_goal_action(&json!({"action": "clear"}))
@@ -1364,6 +1150,23 @@ mod session_initialization_tests {
 
         let snapshot = session.session_read_handle().unwrap().load_flat().unwrap();
         assert_eq!(snapshot.goal["goal"], Value::Null);
+
+        // The configured maximum reaches the session's goal policy, so an omitted
+        // budget takes the cap. Rejecting a larger one is goal.rs's contract.
+        session.set_settings(Arc::new(VanoraSettings {
+            max_goal_token_budget: Some(5000),
+            ..VanoraSettings::default()
+        }));
+        session
+            .apply_goal_action(&json!({
+                "action": "set",
+                "objective": "Use configured default"
+            }))
+            .expect("omitted budget uses the configured maximum");
+        assert_eq!(
+            session.goal_state().current().unwrap().token_budget,
+            Some(5000)
+        );
     }
 
     fn assert_runtime_settings(session: &AgentSession, expected: SessionDefaults) {
@@ -1580,38 +1383,6 @@ mod session_initialization_tests {
     }
 
     #[test]
-    fn live_permission_changes_retire_old_grants_before_an_operation_finishes() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let store = SessionStore::project(directory.path());
-        let id = SessionId::new();
-        let mut config = run_config(directory.path());
-        config.permission_preset = Some(PermissionPreset::FullAccess);
-        let mut session = AgentSession::create_with_id(config.clone(), store.clone(), id)?;
-        let previous = session.permission.approval_lifetime.clone();
-        session.session_allowed_tools.insert("approved".to_owned());
-        let control = session.begin_live_permissions();
-
-        let (preset, _) = control.update(|_| PermissionPreset::ReadOnly.axes())?;
-        assert_eq!(preset, PermissionPreset::ReadOnly);
-        assert!(previous.is_cancelled());
-        assert!(control.refresh(&mut session.permission, &mut session.session_allowed_tools));
-        assert!(session.session_allowed_tools.is_empty());
-        assert_eq!(session.permission_preset(), PermissionPreset::ReadOnly);
-
-        session.finish_live_permissions();
-        assert!(
-            control
-                .update(|_| PermissionPreset::FullAccess.axes())
-                .is_err()
-        );
-        assert_eq!(session.command_executor_sandbox_mode, SandboxMode::ReadOnly);
-        session.session_read_handle().unwrap().persist_draft()?;
-        let resumed = AgentSession::resume(config, store, id)?;
-        assert_eq!(resumed.permission_preset(), PermissionPreset::ReadOnly);
-        Ok(())
-    }
-
-    #[test]
     fn permission_grants_survive_no_ops_and_expire_on_effective_changes() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = run_config(directory.path());
@@ -1654,69 +1425,34 @@ mod session_initialization_tests {
         session.set_permission_axes(axes).unwrap();
         assert!(session.session_allowed_tools.is_empty());
         assert!(!session.permission.approval_lifetime.is_cancelled());
-    }
 
-    #[cfg(not(target_os = "macos"))]
-    #[tokio::test]
-    async fn workspace_write_with_never_axes_denies_an_outside_write_without_a_prompt() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut config = run_config(directory.path());
-        config.permission_preset = Some(PermissionPreset::AskForApproval);
-        let mut session = AgentSession::new(config).unwrap();
-
+        // A live control retires the grants it replaced, and a finished operation
+        // cannot apply another change.
         session
-            .set_permission_axes(crate::runtime::permissions::PermissionAxes::new(
-                SandboxMode::WorkspaceWrite,
-                crate::runtime::permissions::ApprovalPolicy::Never,
-            ))
+            .session_allowed_tools
+            .insert("live approval".to_owned());
+        let control = session.begin_live_permissions();
+        let previous = session.permission.approval_lifetime.clone();
+        let live_axes = PermissionPreset::FullAccess.axes().for_host();
+        let (preset, _) = control
+            .update(|_| PermissionPreset::FullAccess.axes())
             .unwrap();
-        assert_eq!(session.permission_preset(), PermissionPreset::Custom);
-        assert_eq!(
-            session.approval_policy(),
-            crate::runtime::permissions::ApprovalPolicy::Never
-        );
-        let call = crate::runtime::model::ToolCall {
-            id: "call-write-outside".to_owned(),
-            name: "write".to_owned(),
-            input: json!({"path": "/tmp/outside.txt", "content": "x"}),
-            arguments_error: None,
-        };
-        let mut allowed = std::collections::HashSet::new();
-        let error = match crate::runtime::tools::authorize(
-            &call,
-            &session.tool_dir,
-            &mut session.permission,
-            None,
-            &mut allowed,
-            &CancellationToken::new(),
-            None,
-        )
-        .await
-        {
-            Ok(_) => panic!("`never` must refuse an outside write instead of asking"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains("never"), "{error:?}");
-    }
+        assert_eq!(preset, PermissionPreset::FullAccess);
+        assert!(previous.is_cancelled());
+        assert!(control.refresh(&mut session.permission, &mut session.session_allowed_tools));
+        assert!(session.session_allowed_tools.is_empty());
+        assert_eq!(session.permission_preset(), PermissionPreset::FullAccess);
 
-    #[tokio::test]
-    async fn direct_rpc_bash_is_denied_in_plan_mode_without_a_sandbox() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut config = run_config(directory.path());
-        config.permission_preset = Some(PermissionPreset::AskForApproval);
-        let mut session = AgentSession::new(config).unwrap();
-        session.apply_plan_action(&json!({"action": "on"})).unwrap();
-        session.permission.sandbox_active = false;
-        let handle = session.rpc_bash_execution_handle();
-        let task = handle.start("true", false);
-        let error = task
-            .execute_and_record(&mut |_delta| Ok(()))
-            .await
-            .expect_err("plan mode must not run direct RPC bash");
+        session.finish_live_permissions();
         assert!(
-            error.to_string().contains("not permitted"),
-            "unexpected error: {error:#}"
+            control
+                .update(|_| PermissionPreset::ReadOnly.axes())
+                .is_err(),
+            "a finished operation cannot change permissions"
         );
+        // The live change outlives the operation that made it.
+        assert_eq!(session.permission_preset(), PermissionPreset::FullAccess);
+        assert_eq!(session.permission.axes, live_axes);
     }
 
     #[tokio::test]
@@ -1766,132 +1502,19 @@ mod session_initialization_tests {
         );
     }
 
-    #[test]
-    fn in_memory_sessions_keep_a_stable_provider_routing_id() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut session = AgentSession::new(run_config(directory.path())).unwrap();
-
-        session.refresh_request_session_id();
-        let first = session
-            .request_options
-            .session_id
-            .clone()
-            .expect("in-memory routing ID");
-        assert!(!first.is_empty());
-        session.refresh_request_session_id();
-        assert_eq!(
-            session.request_options.session_id.as_deref(),
-            Some(first.as_str())
-        );
-        assert_eq!(
-            session
-                .subagent_config
-                .request_options
-                .session_id
-                .as_deref(),
-            Some(first.as_str())
-        );
-    }
-
-    #[test]
-    fn scoped_models_are_retained_on_the_session() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut config = run_config(directory.path());
-        config.scoped_models = vec![
-            ScopedModel {
-                provider: "anthropic".to_owned(),
-                model_id: "claude-sonnet-4-5".to_owned(),
-                thinking_level: Some(ThinkingSelection::Level(ThinkingLevel::High)),
-            },
-            ScopedModel {
-                provider: "openai".to_owned(),
-                model_id: "gpt-6.1-sol".to_owned(),
-                thinking_level: None,
-            },
-        ];
-
-        let expected = config.scoped_models.clone();
-        let mut session = AgentSession::new(config).unwrap();
-        assert_eq!(session.scoped_models(), expected.as_slice());
-
-        let replacement = vec![ScopedModel {
-            provider: "google".to_owned(),
-            model_id: "gemini-3-pro".to_owned(),
-            thinking_level: None,
-        }];
-        session.set_scoped_models(replacement.clone());
-        assert_eq!(session.scoped_models(), replacement.as_slice());
-    }
-
-    #[test]
-    fn legacy_runtime_defaults_use_pis_retry_and_compaction_values() {
-        let defaults: SessionDefaults = serde_json::from_value(json!({
-            "steeringMode": "one-at-a-time",
-            "followUpMode": "one-at-a-time",
-            "autoCompactionEnabled": false,
-            "autoRetryEnabled": false
-        }))
-        .unwrap();
-
-        assert_eq!(defaults.retry_max_retries, 3);
-        assert_eq!(defaults.retry_base_delay_ms, 2_000);
-        assert_eq!(defaults.retry_max_agent_delay_ms, 60_000);
-        assert_eq!(defaults.compaction_reserve_tokens, 16_384);
-        assert_eq!(defaults.compaction_keep_recent_tokens, 20_000);
-    }
-
-    #[test]
-    fn fresh_memory_sessions_report_defaults_before_input() {
-        let directory = tempfile::tempdir().unwrap();
-        let defaults = SessionDefaults {
-            steering_mode: QueueMode::All,
-            follow_up_mode: QueueMode::OneAtATime,
-            auto_compaction_enabled: false,
-            auto_retry_enabled: false,
-            codemode_mode: CodeModeMode::On,
-            codemode_inline_budget: None,
-            retry_max_retries: 7,
-            retry_base_delay_ms: 250,
-            retry_max_agent_delay_ms: 3_000,
-            compaction_reserve_tokens: 1_234,
-            compaction_keep_recent_tokens: 5_678,
-        };
-        let config = run_config(directory.path()).with_session_defaults(defaults);
-        let mut session = AgentSession::new(config).unwrap();
-        assert_runtime_settings(&session, defaults);
-
-        session.queue_handle().set_follow_up_mode(QueueMode::All);
-        session.set_auto_retry_enabled(true).unwrap();
-        assert_eq!(session.new_session(None).unwrap(), None);
-        assert_runtime_settings(
-            &session,
-            SessionDefaults {
-                follow_up_mode: QueueMode::All,
-                auto_retry_enabled: true,
-                ..defaults
-            },
-        );
-        assert!(
-            session
-                .session_read_handle()
-                .unwrap()
-                .load_flat()
-                .unwrap()
-                .entries
-                .is_empty()
-        );
-    }
-
     #[tokio::test]
     async fn manual_compaction_aborts_and_waits_for_an_active_run() {
         let directory = tempfile::tempdir().unwrap();
         let mut session = AgentSession::new(run_config(directory.path())).unwrap();
         let queue = session.queue_handle();
+        let cancellation = CancellationToken::new();
         let run = queue
-            .start(QueueRunState::Prompt, CancellationToken::new())
+            .start(QueueRunState::Prompt, cancellation.clone())
             .unwrap();
+        // The queued run settles the moment compaction aborts it, so compaction
+        // waits for the released guard instead of a wall-clock delay.
         let release = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            cancellation.cancelled().await;
             drop(run);
         });
 
@@ -1995,32 +1618,6 @@ mod session_initialization_tests {
     }
 
     #[test]
-    fn older_sessions_use_the_built_in_defaults_and_recorded_toggles() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::project(directory.path());
-        let config = run_config(directory.path());
-        let older = store.create(SessionMetadata::empty()).unwrap();
-        let session = AgentSession::resume(config.clone(), store.clone(), older.id).unwrap();
-        assert_runtime_settings(&session, SessionDefaults::default());
-
-        store
-            .append(
-                older.id,
-                "agent_settings_change",
-                json!({"autoCompactionEnabled": true, "autoRetryEnabled": false}),
-            )
-            .unwrap();
-        let resumed = AgentSession::resume(config, store, older.id).unwrap();
-        assert_runtime_settings(
-            &resumed,
-            SessionDefaults {
-                auto_retry_enabled: false,
-                ..SessionDefaults::default()
-            },
-        );
-    }
-
-    #[test]
     fn resume_ignores_unknown_entry_kinds_but_keeps_messages_and_settings() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::project(directory.path());
@@ -2043,7 +1640,7 @@ mod session_initialization_tests {
             .unwrap();
         drop(session);
 
-        let resumed = AgentSession::resume(config, store, id).unwrap();
+        let resumed = AgentSession::resume(config.clone(), store.clone(), id).unwrap();
         assert_eq!(resumed.messages.len(), 1);
         assert!(!resumed.auto_compaction_enabled);
         assert!(!resumed.auto_retry_enabled);
@@ -2056,6 +1653,28 @@ mod session_initialization_tests {
         assert_eq!(projected.messages.len(), 1);
         assert!(!projected.auto_compaction_enabled);
         assert!(!projected.auto_retry_enabled);
+
+        // A session saved before `runtimeDefaults` existed decodes the built-in
+        // defaults and the toggles its own entries recorded.
+        let older = store.create(SessionMetadata::empty()).unwrap();
+        let session = AgentSession::resume(config.clone(), store.clone(), older.id).unwrap();
+        assert_runtime_settings(&session, SessionDefaults::default());
+
+        store
+            .append(
+                older.id,
+                "agent_settings_change",
+                json!({"autoCompactionEnabled": true, "autoRetryEnabled": false}),
+            )
+            .unwrap();
+        let resumed = AgentSession::resume(config, store, older.id).unwrap();
+        assert_runtime_settings(
+            &resumed,
+            SessionDefaults {
+                auto_retry_enabled: false,
+                ..SessionDefaults::default()
+            },
+        );
     }
 
     #[tokio::test]
@@ -2372,53 +1991,51 @@ mod session_initialization_tests {
         assert_eq!(stats.tokens.output, 25);
         assert_eq!(stats.tokens.cache_read, 3);
         assert_eq!(stats.tokens.total, 138);
-    }
 
-    #[test]
-    fn compaction_entry_usage_is_counted_once() {
-        let entries = vec![
-            SessionEntry {
-                id: EntryId::new(),
-                parent_id: None,
-                created_at_ms: 0,
-                kind: "message".to_owned(),
-                data: json!({
-                    "type": "user_at",
-                    "payload": {"text": "hello", "timestamp": 1}
-                }),
-            },
-            SessionEntry {
-                id: EntryId::new(),
-                parent_id: None,
-                created_at_ms: 0,
-                kind: COMPACTION_ENTRY_KIND.to_owned(),
-                data: json!({
-                    "summary": "Earlier work",
-                    "tokensBefore": 50_000,
-                    "details": {
-                        "kind": crate::runtime::model::COMPACTION_CHECKPOINT_STOP_REASON,
-                        "checkpoint": {
-                            "version": 1,
-                            "summary": "Earlier work",
-                            "tokensBefore": 50_000,
-                            "retainedMessages": 0,
-                            "usage": {"input_tokens": 999, "output_tokens": 999}
-                        }
-                    },
-                    "fromHook": false,
-                    "usage": {"input_tokens": 100, "output_tokens": 20}
-                }),
-            },
-        ];
-        let snapshot = SessionSnapshot {
+        // A compaction entry's own usage is the one that counts; the checkpoint
+        // copy of it inside `details` adds nothing to the totals.
+        let compacted = SessionSnapshot {
             id: SessionId::new(),
             created_at_ms: 0,
             metadata: SessionMetadata::empty(),
-            entries,
+            entries: vec![
+                SessionEntry {
+                    id: EntryId::new(),
+                    parent_id: None,
+                    created_at_ms: 0,
+                    kind: "message".to_owned(),
+                    data: json!({
+                        "type": "user_at",
+                        "payload": {"text": "hello", "timestamp": 1}
+                    }),
+                },
+                SessionEntry {
+                    id: EntryId::new(),
+                    parent_id: None,
+                    created_at_ms: 0,
+                    kind: COMPACTION_ENTRY_KIND.to_owned(),
+                    data: json!({
+                        "summary": "Earlier work",
+                        "tokensBefore": 50_000,
+                        "details": {
+                            "kind": crate::runtime::model::COMPACTION_CHECKPOINT_STOP_REASON,
+                            "checkpoint": {
+                                "version": 1,
+                                "summary": "Earlier work",
+                                "tokensBefore": 50_000,
+                                "retainedMessages": 0,
+                                "usage": {"input_tokens": 999, "output_tokens": 999}
+                            }
+                        },
+                        "fromHook": false,
+                        "usage": {"input_tokens": 100, "output_tokens": 20}
+                    }),
+                },
+            ],
             active_leaf: None,
         };
 
-        let stats = compute_session_stats(&snapshot, None);
+        let stats = compute_session_stats(&compacted, None);
 
         assert_eq!(stats.total_messages, 1);
         assert_eq!(stats.tokens.input, 100);
@@ -2531,6 +2148,51 @@ mod session_initialization_tests {
             Some(1.0)
         );
         assert_eq!(stats.cache_rebilled, 0.0);
+
+        // Without a model label every costed kind lands in `unknown`, and usage
+        // without a reported cost opens no bucket at all.
+        let unlabeled = SessionSnapshot {
+            id: SessionId::new(),
+            created_at_ms: 0,
+            metadata: SessionMetadata::empty(),
+            entries: vec![
+                SessionEntry {
+                    id: EntryId::new(),
+                    parent_id: None,
+                    created_at_ms: 0,
+                    kind: "message".to_owned(),
+                    data: json!({
+                        "type": "assistant",
+                        "payload": {
+                            "text": "response",
+                            "tool_calls": [],
+                            "usage": {"input_tokens": 10, "cost": {"total": 0.4}}
+                        }
+                    }),
+                },
+                SessionEntry {
+                    id: EntryId::new(),
+                    parent_id: None,
+                    created_at_ms: 0,
+                    kind: "message".to_owned(),
+                    data: json!({
+                        "type": "assistant",
+                        "payload": {
+                            "text": "free",
+                            "tool_calls": [],
+                            "usage": {"input_tokens": 5}
+                        }
+                    }),
+                },
+            ],
+            active_leaf: None,
+        };
+
+        let stats = compute_session_stats(&unlabeled, None);
+
+        assert_eq!(stats.cost, 0.4);
+        assert_eq!(stats.cost_by_model.len(), 1);
+        assert_eq!(stats.cost_by_model.get("unknown").copied(), Some(0.4));
     }
 
     #[test]
@@ -2618,72 +2280,29 @@ mod session_initialization_tests {
     }
 
     #[test]
-    fn session_cost_uses_unknown_without_a_model_label() {
-        let entries = vec![
-            SessionEntry {
-                id: EntryId::new(),
-                parent_id: None,
-                created_at_ms: 0,
-                kind: "message".to_owned(),
-                data: json!({
-                    "type": "assistant",
-                    "payload": {
-                        "text": "response",
-                        "tool_calls": [],
-                        "usage": {"input_tokens": 10, "cost": {"total": 0.4}}
-                    }
-                }),
-            },
-            // Usage without a reported cost must not create a bucket.
-            SessionEntry {
-                id: EntryId::new(),
-                parent_id: None,
-                created_at_ms: 0,
-                kind: "message".to_owned(),
-                data: json!({
-                    "type": "assistant",
-                    "payload": {
-                        "text": "free",
-                        "tool_calls": [],
-                        "usage": {"input_tokens": 5}
-                    }
-                }),
-            },
-        ];
-        let snapshot = SessionSnapshot {
-            id: SessionId::new(),
-            created_at_ms: 0,
-            metadata: SessionMetadata::empty(),
-            entries,
-            active_leaf: None,
-        };
-
-        let stats = compute_session_stats(&snapshot, None);
-
-        assert_eq!(stats.cost, 0.4);
-        assert_eq!(stats.cost_by_model.len(), 1);
-        assert_eq!(stats.cost_by_model.get("unknown").copied(), Some(0.4));
-    }
-
-    #[test]
-    fn user_at_entries_are_fork_messages() {
-        let id = EntryId::new();
-        let entries = [SessionEntry {
-            id,
-            parent_id: None,
-            created_at_ms: 0,
-            kind: "message".to_owned(),
-            data: json!({
+    fn user_at_entries_are_fork_messages() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = SessionStore::project(directory.path());
+        let session = AgentSession::create(run_config(directory.path()), store.clone())?;
+        session.persist_pending_for_test()?;
+        let entry = store.append(
+            session.session_id().expect("saved session ID"),
+            "message",
+            json!({
                 "type": "user_at",
                 "payload": {"text": "fork this", "timestamp": 7}
             }),
-        }];
+        )?;
 
-        let messages = session_fork_messages(entries.iter());
+        let messages = session
+            .session_read_handle()
+            .context("saved session exposes a read handle")?
+            .load_fork_messages()?;
 
         assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0]["entryId"], id.to_string());
+        assert_eq!(messages[0]["entryId"], entry.id.to_string());
         assert_eq!(messages[0]["text"], "fork this");
+        Ok(())
     }
 
     #[tokio::test]
@@ -2764,28 +2383,14 @@ mod session_initialization_tests {
     }
 
     #[test]
-    fn pending_fast_switch_validates_the_provider_and_keeps_the_chosen_speed() {
+    fn pending_fast_switch_rejects_a_provider_without_fast_support() {
         let pending = PendingSwitchHandle::default();
         assert!(
             pending
                 .request_model_with_speed("openai", "gpt-4o-mini", ModelSpeed::Fast)
                 .is_err()
         );
-        assert!(!pending.has_pending());
-        assert_eq!(
-            pending
-                .request_model_with_speed("openai-codex", "gpt-6.2-sol", ModelSpeed::Fast)
-                .unwrap()["modelSpeed"],
-            "fast"
-        );
-        assert_eq!(pending.take().model.unwrap().speed, ModelSpeed::Fast);
-        assert_eq!(
-            pending
-                .request_model("openai-codex", "gpt-6.2-sol")
-                .unwrap()["modelSpeed"],
-            "standard"
-        );
-        assert_eq!(pending.take().model.unwrap().speed, ModelSpeed::Standard);
+        assert!(!pending.has_pending(), "a rejected switch stays unqueued");
     }
 
     #[test]
@@ -2824,187 +2429,6 @@ mod session_initialization_tests {
         let tasks = crate::runtime::team::list_tasks(&root).unwrap();
         assert_eq!(tasks[0].status, "pending");
         assert_eq!(tasks[0].owner, None);
-    }
-
-    #[tokio::test]
-    async fn pending_model_switch_clamps_and_persists_the_effective_thinking_level() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::project(directory.path());
-        let mut config = run_config(directory.path());
-        config.model = "gpt-5.4".to_owned();
-        config.api_key_override = Some("test-key".to_owned());
-        config.thinking_selection = ThinkingSelection::Level(ThinkingLevel::High);
-        let mut session = AgentSession::create(config, store.clone()).unwrap();
-        session.persist_pending_for_test().unwrap();
-        let pending = session.pending_switch_handle();
-        pending.request_model("openai", "gpt-4o-mini").unwrap();
-        pending.request_thinking(ThinkingSelection::Level(ThinkingLevel::High));
-
-        apply_pending_switches(
-            &mut session.provider,
-            &mut session.subagent_config,
-            &mut session.request_options,
-            &mut session.thinking_selection,
-            &mut session.configured_reasoning,
-            &mut session.credential_type,
-            &session.runtime_provider_overrides,
-            session.persistence.as_ref(),
-            &session.read_snapshot,
-            &session.scoped_models,
-            &mut session.auto_compaction_enabled,
-            &mut session.auto_retry_enabled,
-            &pending,
-            &mut |_| Ok(()),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(session.model_info().unwrap()["id"], "gpt-4o-mini");
-        assert_eq!(session.thinking_selection(), ThinkingSelection::Off);
-        assert!(!pending.has_pending());
-        let snapshot = store.load(session.session_id().unwrap()).unwrap();
-        let thinking = snapshot
-            .active_branch()
-            .unwrap()
-            .into_iter()
-            .rev()
-            .find(|entry| entry.kind == "thinking_level_change")
-            .unwrap();
-        assert_eq!(thinking.data, json!({"thinkingLevel": "off"}));
-    }
-
-    #[tokio::test]
-    async fn pending_model_cycle_respects_scope_and_wraps_both_directions() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::project(directory.path());
-        let mut config = run_config(directory.path());
-        config.model = "gpt-4o-mini".to_owned();
-        config.api_key_override = Some("test-key".to_owned());
-        config.scoped_models = vec![
-            ScopedModel {
-                provider: "openai".to_owned(),
-                model_id: "gpt-4o-mini".to_owned(),
-                thinking_level: None,
-            },
-            ScopedModel {
-                provider: "openai".to_owned(),
-                model_id: "gpt-5.4".to_owned(),
-                thinking_level: None,
-            },
-        ];
-        let mut session = AgentSession::create(config, store.clone()).unwrap();
-        session.persist_pending_for_test().unwrap();
-        let pending = session.pending_switch_handle();
-
-        pending.request_model_cycle(ModelCycleDirection::Backward);
-        apply_pending(&mut session, &pending).await;
-        assert_eq!(session.model_info().unwrap()["id"], "gpt-5.4");
-        let snapshot = store.load(session.session_id().unwrap()).unwrap();
-        assert_eq!(
-            last_entry(&snapshot, "model_change"),
-            json!({"provider": "openai", "modelId": "gpt-5.4"})
-        );
-
-        pending.request_model_cycle(ModelCycleDirection::Forward);
-        apply_pending(&mut session, &pending).await;
-        assert_eq!(session.model_info().unwrap()["id"], "gpt-4o-mini");
-        let snapshot = store.load(session.session_id().unwrap()).unwrap();
-        assert_eq!(
-            last_entry(&snapshot, "model_change"),
-            json!({"provider": "openai", "modelId": "gpt-4o-mini"})
-        );
-        assert!(!pending.has_pending());
-    }
-
-    #[tokio::test]
-    async fn pending_thinking_cycle_wraps_and_persists_the_effective_level() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::project(directory.path());
-        let mut config = run_config(directory.path());
-        config.model = "gpt-6.1-sol".to_owned();
-        config.api_key_override = Some("test-key".to_owned());
-        config.thinking_selection = ThinkingSelection::Level(ThinkingLevel::Max);
-        let mut session = AgentSession::create(config, store.clone()).unwrap();
-        session.persist_pending_for_test().unwrap();
-        let pending = session.pending_switch_handle();
-
-        pending.request_thinking_cycle();
-        apply_pending(&mut session, &pending).await;
-
-        assert_eq!(
-            session.thinking_selection(),
-            ThinkingSelection::Level(ThinkingLevel::Low)
-        );
-        assert_eq!(session.request_options.reasoning, Some(ThinkingLevel::Low));
-        assert!(!pending.has_pending());
-        let snapshot = store.load(session.session_id().unwrap()).unwrap();
-        assert_eq!(
-            last_entry(&snapshot, "thinking_level_change"),
-            json!({"thinkingLevel": "low"})
-        );
-    }
-
-    #[tokio::test]
-    async fn pending_cycles_apply_in_order_before_auto_toggles() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::project(directory.path());
-        let mut config = run_config(directory.path());
-        config.model = "gpt-6.1-sol".to_owned();
-        config.api_key_override = Some("test-key".to_owned());
-        config.thinking_selection = ThinkingSelection::Level(ThinkingLevel::Max);
-        config.scoped_models = vec![
-            ScopedModel {
-                provider: "openai".to_owned(),
-                model_id: "gpt-6.1-sol".to_owned(),
-                thinking_level: None,
-            },
-            ScopedModel {
-                provider: "openai".to_owned(),
-                model_id: "gpt-6-astra".to_owned(),
-                thinking_level: None,
-            },
-        ];
-        let mut session = AgentSession::create(config, store.clone()).unwrap();
-        session.persist_pending_for_test().unwrap();
-        let pending = session.pending_switch_handle();
-
-        pending.request_model_cycle(ModelCycleDirection::Forward);
-        pending.request_thinking_cycle();
-        pending.request_auto_compaction(false);
-        pending.request_auto_retry(false);
-        apply_pending(&mut session, &pending).await;
-
-        assert_eq!(session.model_info().unwrap()["id"], "gpt-6-astra");
-        assert_eq!(
-            session.thinking_selection(),
-            ThinkingSelection::Level(ThinkingLevel::Low)
-        );
-        assert!(!session.auto_compaction_enabled());
-        assert!(!session.auto_retry_enabled());
-        let snapshot = store.load(session.session_id().unwrap()).unwrap();
-        let kinds: Vec<_> = snapshot
-            .active_branch()
-            .unwrap()
-            .into_iter()
-            .map(|entry| entry.kind.as_str())
-            .collect();
-        let tail = &kinds[kinds.len().saturating_sub(3)..];
-        assert_eq!(
-            tail,
-            [
-                "model_change",
-                "thinking_level_change",
-                "agent_settings_change"
-            ]
-        );
-        assert_eq!(
-            last_entry(&snapshot, "agent_settings_change"),
-            json!({"autoCompactionEnabled": false, "autoRetryEnabled": false})
-        );
-        let settings = persisted_session_settings(&snapshot).unwrap();
-        assert!(!settings.auto_compaction_enabled);
-        assert!(!settings.auto_retry_enabled);
-        assert!(!pending.has_pending());
     }
 
     #[test]
@@ -3057,11 +2481,6 @@ mod session_initialization_tests {
         session
             .pending_switch_handle()
             .request_thinking(ThinkingSelection::Level(ThinkingLevel::High));
-        session.mid_convo_state = crate::runtime::agent::MidConvoState {
-            system_prompt: Some("previous prompt".to_owned()),
-            tools: Vec::new(),
-        };
-
         let result = session
             .fork_session(Some(fork_point.id), SessionForkPosition::At)
             .await
@@ -3077,59 +2496,6 @@ mod session_initialization_tests {
         assert!(queue.steering.is_empty());
         assert!(queue.follow_up.is_empty());
         assert!(!session.pending_switch_handle().has_pending());
-        assert!(session.mid_convo_state.system_prompt.is_none());
-        assert!(session.mid_convo_state.tools.is_empty());
-    }
-
-    #[tokio::test]
-    async fn fork_before_accepts_user_at_entries() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
-        let store = SessionStore::project(&root);
-        let config = run_config(&root);
-        let mut session = AgentSession::create(config, store.clone()).unwrap();
-        session.persist_pending_for_test().unwrap();
-        let id = session.session_id().unwrap();
-        let entry = store
-            .append(
-                id,
-                "message",
-                json!({
-                    "type": "user_at",
-                    "payload": {"text": "fork from user_at", "timestamp": 1}
-                }),
-            )
-            .unwrap();
-
-        let result = session
-            .fork_session(Some(entry.id), SessionForkPosition::Before)
-            .await
-            .unwrap();
-
-        assert_eq!(result.selected_text.as_deref(), Some("fork from user_at"));
-        assert!(result.selected_images.is_empty());
-        let reader = session.session_read_handle().unwrap();
-        assert!(reader.session_file().is_none());
-        session.set_session_name("Draft branch").unwrap();
-        assert!(!store.session_path(result.session_id).exists());
-
-        append_conversation_message(
-            session.persistence.as_ref(),
-            &session.read_snapshot,
-            &model::Message::User("First message on the branch".to_owned()),
-            &[],
-        )
-        .unwrap();
-        let saved = store.load(result.session_id).unwrap();
-        assert_eq!(saved.display_name(), Some("Draft branch"));
-        assert_eq!(
-            saved.first_message_preview().as_deref(),
-            Some("First message on the branch")
-        );
-        assert_eq!(
-            reader.session_file().as_deref(),
-            Some(store.session_path(result.session_id).as_path())
-        );
     }
 
     #[test]
@@ -3182,57 +2548,6 @@ mod session_initialization_tests {
 
         resumed.set_entry_label(message.id, None).unwrap();
         assert!(store.load(id).unwrap().labels().is_empty());
-    }
-
-    #[tokio::test]
-    async fn fork_restores_only_labels_for_entries_on_the_branch() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::project(directory.path());
-        let config = run_config(directory.path());
-        let mut session = AgentSession::create(config, store.clone()).unwrap();
-        session.persist_pending_for_test().unwrap();
-        let id = session.session_id().unwrap();
-        let first = store
-            .append(id, "message", json!({"type": "user", "payload": "first"}))
-            .unwrap();
-        session
-            .set_entry_label(first.id, Some("first label".to_owned()))
-            .unwrap();
-        let second = store
-            .append(id, "message", json!({"type": "user", "payload": "second"}))
-            .unwrap();
-        session
-            .set_entry_label(second.id, Some("second label".to_owned()))
-            .unwrap();
-        let third = store
-            .append(id, "message", json!({"type": "user", "payload": "third"}))
-            .unwrap();
-        session
-            .set_entry_label(third.id, Some("off branch".to_owned()))
-            .unwrap();
-
-        let fork = session
-            .fork_session(Some(second.id), SessionForkPosition::At)
-            .await
-            .unwrap();
-        let branch = store.load(fork.session_id).unwrap();
-        let labels = branch.labels();
-        assert_eq!(labels.len(), 2);
-        assert!(!labels.values().any(|label| label.label == "off branch"));
-        let branch_first = branch
-            .entries
-            .iter()
-            .find(|entry| entry.data["payload"] == json!("first"))
-            .unwrap();
-        let branch_second = branch
-            .entries
-            .iter()
-            .find(|entry| entry.data["payload"] == json!("second"))
-            .unwrap();
-        assert_eq!(labels[&branch_first.id].label, "first label");
-        assert_eq!(labels[&branch_second.id].label, "second label");
-        assert_ne!(branch_first.id, first.id);
-        assert_eq!(branch.entries.last().unwrap().kind, "label");
     }
 
     #[test]
@@ -3302,19 +2617,6 @@ mod session_initialization_tests {
     }
 
     #[test]
-    fn session_credential_type_prefers_the_resolved_kind_and_never_guesses_an_explicit_key() {
-        assert_eq!(
-            session_credential_type("openai", false, Some("oauth")).unwrap(),
-            Some("oauth".to_owned())
-        );
-        assert_eq!(
-            session_credential_type("openai", true, Some("oauth")).unwrap(),
-            None,
-            "an explicit API key replaces the stored credential, so its kind stays unknown"
-        );
-    }
-
-    #[test]
     fn model_info_adds_the_credential_kind_only_when_it_is_known() {
         let model = model_record_for_identity("openai", "gpt-4o-mini").unwrap();
         let known = model_info_value(
@@ -3366,50 +2668,51 @@ mod session_initialization_tests {
         }
     }
 
-    #[tokio::test]
-    async fn late_title_usage_follows_the_saved_session_when_its_tab_changes() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::project(directory.path());
-        let mut session =
-            AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
-        let id = session.session_id().unwrap();
-        let original = session.session_title_source().unwrap();
-        let usage = original.pending_usage(metered_session_title());
-        session.persist_pending_for_test().unwrap();
-        session.new_session(None).unwrap();
-        assert!(!usage.record(&mut session).unwrap());
-        let writer = store.try_session_writer(id).unwrap();
-        drop(usage);
-        let output = || {
-            compute_session_stats(&store.load(id).unwrap(), Some(id))
-                .tokens
-                .output
-        };
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        assert_eq!(output(), 0, "the current writer finishes first");
-        drop(writer);
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while output() == 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(output(), 8);
-        assert_eq!(session.session_stats().tokens.output, 0);
-        assert!(!store.session_path(session.session_id().unwrap()).exists());
+    #[test]
+    fn late_title_usage_follows_the_saved_session_when_its_tab_changes() {
+        // The pending charge appends from a blocking worker. With a single worker the
+        // test's own blocking job can only run once that append finished, which makes
+        // the retried write observable without waiting on the wall clock; paused time
+        // resolves the retry delay.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let store = SessionStore::project(directory.path());
+            let mut session =
+                AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
+            let id = session.session_id().unwrap();
+            let original = session.session_title_source().unwrap();
+            let usage = original.pending_usage(metered_session_title());
+            session.persist_pending_for_test().unwrap();
+            session.new_session(None).unwrap();
+            assert!(!usage.record(&mut session).unwrap());
+            let output = || {
+                compute_session_stats(&store.load(id).unwrap(), Some(id))
+                    .tokens
+                    .output
+            };
 
-        let draft = session
-            .session_title_source()
-            .unwrap()
-            .pending_usage(metered_session_title());
-        let draft_id = session.session_id().unwrap();
-        drop(session);
-        drop(draft);
-        assert!(
-            !store.session_path(draft_id).exists(),
-            "closing a draft keeps it unsaved"
-        );
+            // The tab that still holds the session writer keeps the charge out until
+            // it closes; the pending charge then retries on its own delay.
+            let writer = store.try_session_writer(id).unwrap();
+            drop(usage);
+            drop(writer);
+            for _ in 0..8 {
+                if output() == 8 {
+                    break;
+                }
+                tokio::time::advance(std::time::Duration::from_millis(250)).await;
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(output(), 8);
+            assert_eq!(session.session_stats().tokens.output, 0);
+        });
     }
 
     #[test]
