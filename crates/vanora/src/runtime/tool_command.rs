@@ -2480,24 +2480,25 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    async fn wait_for_session_state(
+        session: &LocalCommandSession,
+        ready: impl Fn(&LocalCommandSessionState) -> bool,
+    ) {
+        loop {
+            let changed = session.notify.notified();
+            {
+                let state = session.state.lock().await;
+                if ready(&state) {
+                    return;
+                }
+            }
+            changed.await;
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn background_handoff_keeps_a_split_utf8_sequence() -> Result<()> {
-        async fn wait_for_change(
-            session: &LocalCommandSession,
-            ready: impl Fn(&LocalCommandSessionState) -> bool,
-        ) {
-            loop {
-                let changed = session.notify.notified();
-                {
-                    let state = session.state.lock().await;
-                    if ready(&state) {
-                        return;
-                    }
-                }
-                changed.await;
-            }
-        }
-
         let executor = LocalToolCommandExecutor::default();
         let directory = tempfile::tempdir()?;
         let started = executor
@@ -2514,7 +2515,7 @@ mod tests {
         let session = executor.get_session(&id).await?;
         // The shell keeps the rest of the character behind a read from stdin.
         let prefix = if started.stdout.is_empty() {
-            wait_for_change(&session, |state| {
+            wait_for_session_state(&session, |state| {
                 state.has_buffered_output() || state.exit_code.is_some()
             })
             .await;
@@ -2536,7 +2537,7 @@ mod tests {
                 .as_deref()
                 .context("write output")?,
         );
-        wait_for_change(&session, |state| {
+        wait_for_session_state(&session, |state| {
             state.exit_code.is_some() && state.readers_remaining == 0
         })
         .await;
@@ -2584,10 +2585,10 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let process = executor
             .start_session(ToolCommandSessionStart {
-                command: "exec sleep 10".to_owned(),
+                command: "IFS= read -r line".to_owned(),
                 working_directory: executor.working_directory(directory.path()).await?,
                 initial_wait: Duration::ZERO,
-                timeout: Some(Duration::from_secs(10)),
+                timeout: None,
                 tty: false,
                 sandbox_permissions: SandboxPermissions::UseDefault,
             })
@@ -2604,7 +2605,9 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn revoking_desktop_kills_descendants_after_the_launcher_exits() -> Result<()> {
+    async fn revoking_desktop_kills_the_process_group_after_the_launcher_exits() -> Result<()> {
+        use std::os::unix::process::ExitStatusExt;
+
         let executor = LocalToolCommandExecutor::default();
         let directory = tempfile::tempdir()?;
         let working_directory = executor.working_directory(directory.path()).await?;
@@ -2614,11 +2617,10 @@ mod tests {
             accessibility_bus: None,
         };
         let lease = CancellationToken::new();
-        let mut snapshot = executor
+        let launcher = executor
             .start_session_with_desktop(
                 ToolCommandSessionStart {
-                    command: "sleep 15 </dev/null >/dev/null 2>&1 & printf '%s\\n' \"$!\""
-                        .to_owned(),
+                    command: "IFS= read -r line".to_owned(),
                     working_directory: working_directory.clone(),
                     initial_wait: Duration::ZERO,
                     timeout: None,
@@ -2628,33 +2630,30 @@ mod tests {
                 Some((&desktop, &lease)),
             )
             .await?;
-        let id = snapshot.id.clone();
-        let mut output = snapshot.combined_output_text.take().unwrap_or_default();
-        timeout(Duration::from_secs(3), async {
-            while snapshot.status == ToolCommandSessionStatus::Running {
-                snapshot = executor.read_session(&id, POST_EXIT_OUTPUT_IDLE).await?;
-                output.push_str(snapshot.combined_output_text.as_deref().unwrap_or_default());
-            }
-            anyhow::Ok(())
+        let session = executor.get_session(&launcher.id).await?;
+        let process_group = i32::try_from(session.process_id.context("desktop launcher PID")?)?;
+        // Keep a wait handle to a real member of the launcher's process group.
+        let mut member = Command::new("cat")
+            .process_group(process_group)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        executor
+            .write_session(&launcher.id, b"exit\n".to_vec())
+            .await?;
+        wait_for_session_state(&session, |state| {
+            state.exit_code.is_some() && state.readers_remaining == 0
         })
-        .await??;
+        .await;
         assert_eq!(
-            snapshot.status,
+            executor
+                .read_session(&launcher.id, Duration::ZERO)
+                .await?
+                .status,
             ToolCommandSessionStatus::Exited { exit_code: Some(0) }
         );
-        let pid = output.trim().parse::<u32>()?;
-        let descendant_running = || -> Result<bool> {
-            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                Ok(status) => Ok(!status
-                    .rsplit_once(')')
-                    .context("parse process status")?
-                    .1
-                    .starts_with(" Z ")),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(error) => Err(error.into()),
-            }
-        };
-        assert!(descendant_running()?);
 
         // Another command prunes exited sessions with drained pipes. Desktop
         // cleanup must still own the launcher and its descendants afterward.
@@ -2668,12 +2667,12 @@ mod tests {
                 sandbox_permissions: SandboxPermissions::UseDefault,
             })
             .await?;
-        assert!(descendant_running()?);
+        assert!(member.try_wait()?.is_none());
         lease.cancel();
-        // The settle boundary terminates the group and waits for its desktop
-        // scope to be released, so the descendant is gone when it returns.
         executor.settle_sessions().await?;
-        assert!(!descendant_running()?);
+        // Closing stdin lets the child exit normally if the executor missed it.
+        drop(member.stdin.take());
+        assert_eq!(member.wait().await?.signal(), Some(libc::SIGKILL));
         Ok(())
     }
 
