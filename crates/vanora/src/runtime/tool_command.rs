@@ -2479,7 +2479,7 @@ fn configure_process_group(_command: &mut Command) {}
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     async fn wait_for_session_state(
         session: &LocalCommandSession,
         ready: impl Fn(&LocalCommandSessionState) -> bool,
@@ -2772,19 +2772,30 @@ mod tests {
         };
         let executor = LocalToolCommandExecutor::default();
         let directory = tempfile::tempdir()?;
-        let mut snapshot = executor
+        let started = executor
             .start_session(ToolCommandSessionStart {
                 command: command.to_owned(),
                 working_directory: ToolPath::new(directory.path().to_string_lossy().into_owned()),
-                initial_wait: Duration::from_secs(10),
+                initial_wait: Duration::ZERO,
                 timeout: Some(Duration::from_secs(60)),
                 tty: true,
                 sandbox_permissions: SandboxPermissions::UseDefault,
             })
             .await?;
-        let id = snapshot.id.clone();
-        let text = snapshot.combined_output_text.clone().unwrap_or_default();
-        let _ = executor.terminate_session(&id).await;
+        let session = executor.get_session(&started.id).await?;
+        // ConPTY may emit terminal setup sequences before the shell writes its output.
+        wait_for_session_state(&session, |state| {
+            state.exit_code.is_some() && state.readers_remaining == 0
+        })
+        .await;
+        let finished = executor.read_session(&started.id, Duration::ZERO).await?;
+        let mut text = started.combined_output_text.unwrap_or_default();
+        text.push_str(finished.combined_output_text.as_deref().unwrap_or_default());
+        assert_eq!(
+            finished.status,
+            ToolCommandSessionStatus::Exited { exit_code: Some(0) },
+            "tty output was {text:?}"
+        );
         let expected = match tool_shell().kind() {
             ToolShellKind::WindowsBash => "tty:",
             _ => "tty:Desktop",
