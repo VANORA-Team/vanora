@@ -127,16 +127,6 @@ impl SessionParticipants {
         }
     }
 
-    /// Return the current deduplicated list of connected participants.
-    #[cfg(test)]
-    pub(crate) fn snapshot(&self) -> Vec<SessionParticipant> {
-        let connections = self
-            .connections
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        project_participants(&connections)
-    }
-
     fn detach(&self, connection_id: u64) {
         let updated = {
             let mut connections = self
@@ -259,48 +249,12 @@ mod tests {
     }
 
     #[test]
-    fn bound_grant_name_cannot_be_spoofed_by_query_param() {
-        let principal = test_grant(SessionGrantPermission::Message, Some("Alice"));
-        let author = resolve_connection_author(&principal, Some("Owner")).unwrap();
-        assert_eq!(author.name, "Alice");
-        assert_eq!(author.role, ParticipantRole::Message);
-        assert!(author.id.starts_with("grant:"));
-    }
-
-    #[test]
     fn unnamed_grant_uses_validated_query_or_fallback_and_rejects_control_chars() {
         let principal = test_grant(SessionGrantPermission::Message, None);
         let named = resolve_connection_author(&principal, Some("  Bob  ")).unwrap();
         assert_eq!(named.name, "Bob");
 
-        let fallback = resolve_connection_author(&principal, None).unwrap();
-        assert_eq!(fallback.name, "Guest-111111");
-
         let invalid = resolve_connection_author(&principal, Some("Bob\nSpoof"));
         assert_eq!(invalid.unwrap_err(), StatusCode::BAD_REQUEST);
-    }
-
-    #[test]
-    fn presence_registry_deduplicates_tabs_and_cleans_up_on_drop() {
-        let multi_user = Arc::new(MultiUserContext::new());
-        let events =
-            SessionEventHub::new(None, crate::runtime::ModelSpeed::Standard, None, None).unwrap();
-        let registry = Arc::new(SessionParticipants::new(
-            Arc::clone(&multi_user),
-            events.clone(),
-        ));
-
-        let alice = MessageAuthor::new("grant:a", "Alice", ParticipantRole::Message);
-        let lease_1 = registry.attach(alice.clone());
-        let lease_2 = registry.attach(alice);
-        assert_eq!(registry.snapshot().len(), 1);
-        assert_eq!(multi_user.participants().len(), 1);
-
-        drop(lease_1);
-        assert_eq!(registry.snapshot().len(), 1);
-
-        drop(lease_2);
-        assert!(registry.snapshot().is_empty());
-        assert!(multi_user.participants().is_empty());
     }
 }

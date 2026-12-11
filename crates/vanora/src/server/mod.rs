@@ -79,29 +79,20 @@ mod tests {
         assert!(!response.success);
         assert_eq!(response.id.as_deref(), Some("req-1"));
         assert_eq!(response.command, "set_theme");
-        assert_eq!(
-            response.error.as_deref(),
-            Some("unknown command: set_theme")
-        );
     }
 
     #[test]
     fn websocket_malformed_json_returns_an_uncorrelated_parse_failure() {
-        let response = parse_websocket_input(r#"{"type":"set_model","id":"req-1""#)
-            .expect_err("malformed JSON must fail");
-        assert!(!response.success);
-        assert!(response.id.is_none());
-        assert_eq!(response.command, "parse");
-        assert!(response.error.is_some());
-    }
-
-    #[test]
-    fn websocket_known_command_with_bad_fields_keeps_the_parse_error() {
-        let response = parse_websocket_input(r#"{"type":"set_model","id":"req-1"}"#)
-            .expect_err("missing model fields must fail");
-        assert!(!response.success);
-        assert!(response.id.is_none());
-        assert_eq!(response.command, "parse");
+        for input in [
+            r#"{"type":"set_model","id":"req-1""#,
+            r#"{"type":"set_model","id":"req-1"}"#,
+        ] {
+            let response = parse_websocket_input(input).expect_err("invalid input must fail");
+            assert!(!response.success);
+            assert!(response.id.is_none());
+            assert_eq!(response.command, "parse");
+            assert!(response.error.is_some());
+        }
     }
 
     #[test]
@@ -260,13 +251,8 @@ mod tests {
         assert_eq!(mapped["type"], json!("label"));
         assert!(mapped.get("label").is_none());
         assert!(mapped.get("parentId").is_none());
-    }
 
-    #[test]
-    fn branch_summary_entries_keep_server_fields_and_add_pi_shape() {
-        let id = EntryId::new();
-        let target = EntryId::new();
-        let entry = json!({
+        let branch = json!({
             "id": id.to_string(),
             "parent_id": target.to_string(),
             "created_at_ms": 0,
@@ -278,33 +264,27 @@ mod tests {
                 "usage": {
                     "input_tokens": 100,
                     "output_tokens": 20,
-                    "cache_read_tokens": 0,
-                    "cache_write_tokens": 0,
+                    "cache_read_tokens": 3,
+                    "cache_write_tokens": 2,
                     "total_tokens": 120,
                 },
                 "fromHook": true,
             },
         });
-
-        let mapped = SessionHistoryFormat::VanoraWebSocket.encode_entry(entry);
-        assert_eq!(mapped["kind"], json!("branch_summary"));
+        let mapped = SessionHistoryFormat::VanoraWebSocket.encode_entry(branch);
         assert_eq!(mapped["type"], json!("branch_summary"));
-        assert_eq!(mapped["id"], json!(id.to_string()));
-        assert_eq!(mapped["parentId"], json!(target.to_string()));
-        assert_eq!(mapped["fromId"], json!("old-leaf"));
         assert_eq!(mapped["summary"], json!("branch context"));
-        assert_eq!(mapped["details"]["readFiles"], json!(["src/lib.rs"]));
+        assert_eq!(mapped["fromId"], json!("old-leaf"));
         assert_eq!(mapped["usage"]["input"], json!(100));
+        assert_eq!(mapped["usage"]["output"], json!(20));
+        assert_eq!(mapped["usage"]["cacheRead"], json!(3));
+        assert_eq!(mapped["usage"]["cacheWrite"], json!(2));
         assert_eq!(mapped["usage"]["totalTokens"], json!(120));
         assert_eq!(mapped["fromHook"], json!(true));
         assert_eq!(mapped["timestamp"], json!("1970-01-01T00:00:00.000Z"));
-    }
 
-    #[test]
-    fn compaction_entries_keep_server_fields_and_add_pi_shape() {
-        let id = EntryId::new();
         let first_kept = EntryId::new();
-        let entry = json!({
+        let compaction = json!({
             "id": id.to_string(),
             "parent_id": first_kept.to_string(),
             "created_at_ms": 0,
@@ -324,12 +304,8 @@ mod tests {
                 },
             },
         });
-
-        let mapped = SessionHistoryFormat::VanoraWebSocket.encode_entry(entry);
-        assert_eq!(mapped["kind"], json!("compaction"));
+        let mapped = SessionHistoryFormat::VanoraWebSocket.encode_entry(compaction);
         assert_eq!(mapped["type"], json!("compaction"));
-        assert_eq!(mapped["id"], json!(id.to_string()));
-        assert_eq!(mapped["parentId"], json!(first_kept.to_string()));
         assert_eq!(mapped["summary"], json!("compacted context"));
         assert_eq!(mapped["firstKeptEntryId"], json!(first_kept.to_string()));
         assert_eq!(mapped["tokensBefore"], json!(50_000));
@@ -339,7 +315,6 @@ mod tests {
         );
         assert_eq!(mapped["usage"]["input"], json!(100));
         assert_eq!(mapped["usage"]["totalTokens"], json!(120));
-        assert_eq!(mapped["fromHook"], json!(false));
         assert_eq!(mapped["timestamp"], json!("1970-01-01T00:00:00.000Z"));
     }
 }

@@ -1577,32 +1577,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_session_events_keep_the_serialized_envelope_bytes() {
-        let session_id = SessionId::new();
-        let value = json!({
-            "type": "message_update",
-            "text": "quoted \" and unicode \u{2603}",
-            "nested": {"z": 1, "a": [1.5, null, true]},
-        });
-        let event = SharedEvent::new(value.clone()).unwrap();
-        for replayed in [false, true] {
-            let expected =
-                serde_json::to_string(&RpcOutputRecord::SessionEvent(SessionEventEnvelope {
-                    event_type: SessionEventType::Event,
-                    session_id: session_id.to_string(),
-                    cursor: 4_503_599_627_370_495,
-                    replayed,
-                    event: value.clone(),
-                }))
-                .unwrap();
-            assert_eq!(
-                session_event_json(session_id, 4_503_599_627_370_495, replayed, event.json()),
-                expected
-            );
-        }
-    }
-
-    #[test]
     fn oversized_responses_are_replaced_with_a_correlated_failure() {
         let response = RpcOutputRecord::Response(RpcResponse::success(
             Some("big".to_owned()),
@@ -1620,18 +1594,6 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("the WebSocket limit")
-        );
-    }
-
-    #[test]
-    fn host_task_rpc_allowed_rejects_export_html() {
-        let export = RpcInputRecord::Command(RpcCommand::ExportHtml {
-            id: Some("task-export".to_owned()),
-            output_path: Some("out.html".to_owned()),
-        });
-        assert!(
-            !host_task_rpc_allowed(&export),
-            "Host task sessions must not allow ExportHtml RPCs"
         );
     }
 

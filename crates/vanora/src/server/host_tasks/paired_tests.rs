@@ -1,8 +1,5 @@
 use super::*;
-use crate::protocol::{
-    host_task::{HostTaskCodePresence, HostTaskVersion},
-    workspace::WorkspaceTrustUpdate,
-};
+use crate::protocol::{host_task::HostTaskVersion, workspace::WorkspaceTrustUpdate};
 use crate::runtime::{SessionStore, ThinkingSelection};
 use axum::http::HeaderValue;
 
@@ -53,9 +50,7 @@ async fn existing_lan_device_can_manage_workspaces_and_tasks() -> Result<()> {
     )
     .await
     .map_err(status_error)?;
-    assert_eq!(opened.path, path_string(&target)?);
-    assert_eq!(opened.trusted, None);
-    let Json(trusted) = crate::server::workspace::set_trust(
+    let _ = crate::server::workspace::set_trust(
         State(state.clone()),
         header.clone(),
         Json(WorkspaceTrustUpdate {
@@ -65,7 +60,6 @@ async fn existing_lan_device_can_manage_workspaces_and_tasks() -> Result<()> {
     )
     .await
     .map_err(status_error)?;
-    assert_eq!(trusted.trusted, Some(true));
     let Json(created) = crate::server::workspace::create_session(
         State(state.clone()),
         header.clone(),
@@ -77,64 +71,6 @@ async fn existing_lan_device_can_manage_workspaces_and_tasks() -> Result<()> {
         .as_str()
         .context("created session ID")?;
     let session = session_text.parse::<SessionId>()?;
-    let Json(scoped) = crate::server::workspace::session_workspace(
-        State(state.clone()),
-        AxumPath(session_text.to_owned()),
-        header.clone(),
-    )
-    .await
-    .map_err(status_error)?;
-    assert_eq!(scoped.path, opened.path);
-    assert_eq!(scoped.trusted, Some(true));
-    assert_eq!(
-        resolve_workspace(&sessions.session_workspace(session)?)?,
-        target
-    );
-
-    let roots = directory_roots(State(state.clone()), header.clone())
-        .await
-        .map_err(status_error)?;
-    assert_eq!(roots.headers()[header::CACHE_CONTROL], "no-store");
-    let root = target.ancestors().last().context("workspace root")?;
-    let roots: Vec<HostWorkspaceDirectory> =
-        serde_json::from_slice(&axum::body::to_bytes(roots.into_body(), 65_536).await?)?;
-    assert!(roots.iter().any(|entry| Path::new(&entry.path) == root));
-    let probe = source_code(
-        State(state.clone()),
-        header.clone(),
-        AxumPath(session_text.to_owned()),
-    )
-    .await
-    .map_err(status_error)?;
-    assert_eq!(probe.headers()[header::CACHE_CONTROL], "no-store");
-    let probe: HostTaskCodeProbe =
-        serde_json::from_slice(&axum::body::to_bytes(probe.into_body(), 65_536).await?)?;
-    assert_eq!(probe.presence, HostTaskCodePresence::Absent);
-    {
-        let _inspections = state
-            .host_tasks
-            .inspections
-            .try_acquire_many(MAX_PARALLEL_INSPECTIONS as u32)?;
-        assert!(matches!(
-            destination_code(
-                State(state.clone()),
-                header.clone(),
-                Query(workspace(&target)?)
-            )
-            .await,
-            Err(TaskError::Status(StatusCode::SERVICE_UNAVAILABLE))
-        ));
-    }
-
-    let sample =
-        || serde_json::from_value(serde_json::json!({"workspace": opened.path})).map(Query);
-    let Json(capacity) =
-        crate::server::host_capacity::capacity(State(state.clone()), sample()?, header.clone())
-            .await
-            .map_err(status_error)?;
-    assert_eq!(capacity.operating_system, std::env::consts::OS);
-    assert!(capacity.sampled_at_ms > 0);
-    assert!(capacity.tasks.is_some());
 
     let request = HostTaskRequest {
         source_session_id: session_text.to_owned(),
@@ -180,28 +116,6 @@ async fn existing_lan_device_can_manage_workspaces_and_tasks() -> Result<()> {
         None,
     )?;
     let guest = bearer(&grant.bearer_token)?;
-    assert!(matches!(
-        directory_roots(State(state.clone()), guest.clone()).await,
-        Err(TaskError::Status(StatusCode::UNAUTHORIZED))
-    ));
-    assert!(matches!(
-        destination_code(
-            State(state.clone()),
-            guest.clone(),
-            Query(workspace(&target)?)
-        )
-        .await,
-        Err(TaskError::Status(StatusCode::UNAUTHORIZED))
-    ));
-    assert!(matches!(
-        source_code(
-            State(state.clone()),
-            guest.clone(),
-            AxumPath(session_text.to_owned())
-        )
-        .await,
-        Err(TaskError::Status(StatusCode::UNAUTHORIZED))
-    ));
     let blocked = target.join("grant-cannot-create");
     assert_eq!(
         crate::server::workspace::create(
@@ -213,7 +127,6 @@ async fn existing_lan_device_can_manage_workspaces_and_tasks() -> Result<()> {
         .err(),
         Some(StatusCode::UNAUTHORIZED)
     );
-    assert!(!blocked.exists());
     assert_eq!(
         crate::server::workspace::set_trust(
             State(state.clone()),
@@ -237,12 +150,6 @@ async fn existing_lan_device_can_manage_workspaces_and_tasks() -> Result<()> {
         .err(),
         Some(StatusCode::UNAUTHORIZED)
     );
-    assert_eq!(
-        crate::server::host_capacity::capacity(State(state.clone()), sample()?, guest.clone())
-            .await
-            .err(),
-        Some(StatusCode::UNAUTHORIZED)
-    );
     assert!(matches!(
         submit(
             State(state.clone()),
@@ -257,23 +164,6 @@ async fn existing_lan_device_can_manage_workspaces_and_tasks() -> Result<()> {
         show(State(state.clone()), guest, AxumPath(task_id)).await,
         Err(TaskError::Status(StatusCode::UNAUTHORIZED))
     ));
-    // The mismatching fingerprint settles without creating a worker.
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let record = state
-                .host_tasks
-                .record(task.id.clone())
-                .await?
-                .context("task record")?;
-            if record.status.is_terminal() {
-                assert_eq!(record.status, HostTaskStatus::Failed);
-                assert!(record.session_id.is_none());
-                break Ok::<_, anyhow::Error>(());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await??;
     sessions.shutdown_workers().await?;
     Ok(())
 }

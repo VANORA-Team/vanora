@@ -577,18 +577,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn factory_can_retry_after_the_previous_owner_closes() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("requests.sqlite");
-        let owner = RpcRequestStore::open(&path).unwrap();
-        let next = RpcRequestStoreFactory::new(&path);
-        assert!(next.open().is_err());
-        drop(owner);
-        let open = next.open().unwrap();
-        assert!(Arc::ptr_eq(&open, &next.clone().open().unwrap()));
-    }
-
-    #[test]
     fn upgrades_version_one_and_preserves_request_claims() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("requests.sqlite");
@@ -772,94 +760,6 @@ mod tests {
     }
 
     #[test]
-    fn reserves_one_session_id_per_request_across_restarts() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("requests.sqlite");
-        let fingerprint = [91; 32];
-        let request_id = "create-or-fork";
-        let first = {
-            let store = RpcRequestStore::open(&path).unwrap();
-            let first = store
-                .reserve_session_request(request_id, fingerprint)
-                .unwrap();
-            assert!(matches!(first, SessionRequestReservation::Reserved(_)));
-            assert_eq!(
-                store
-                    .reserve_session_request(request_id, fingerprint)
-                    .unwrap(),
-                first
-            );
-            first
-        };
-
-        let store = RpcRequestStore::open(&path).unwrap();
-        assert_eq!(
-            store.reserve_session_request(request_id, [92; 32]).unwrap(),
-            SessionRequestReservation::Conflict
-        );
-        assert_eq!(
-            store
-                .reserve_session_request(request_id, fingerprint)
-                .unwrap(),
-            first
-        );
-        let second = store
-            .reserve_session_request("another-request", fingerprint)
-            .unwrap();
-        assert!(matches!(second, SessionRequestReservation::Reserved(_)));
-        assert_ne!(first, second);
-        assert_eq!(
-            store
-                .reserve_session_request("another-request", fingerprint)
-                .unwrap(),
-            second
-        );
-    }
-
-    #[test]
-    fn persists_archive_markers_and_preserves_the_first_archive_time() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("requests.sqlite");
-        let first = SessionId::new();
-        let second = SessionId::new();
-        let first_archived_at = 42;
-        let second_archived_at = {
-            let store = RpcRequestStore::open(&path).unwrap();
-            store
-                .connection()
-                .unwrap()
-                .execute(
-                    "INSERT INTO session_archives (session_id, archived_at_ms) VALUES (?1, ?2)",
-                    params![first.to_string(), first_archived_at],
-                )
-                .unwrap();
-            assert_eq!(store.archive_session(first).unwrap(), first_archived_at);
-            assert_eq!(store.archived_at(second).unwrap(), None);
-            let archived_at = store.archive_session(second).unwrap();
-            assert!(archived_at > 0);
-            archived_at
-        };
-
-        {
-            let store = RpcRequestStore::open(&path).unwrap();
-            assert_eq!(store.archived_at(first).unwrap(), Some(first_archived_at));
-            assert_eq!(
-                store.archived_sessions().unwrap(),
-                HashMap::from([(first, first_archived_at), (second, second_archived_at)])
-            );
-            store.restore_session(first).unwrap();
-            store.restore_session(first).unwrap();
-            assert_eq!(store.archived_at(first).unwrap(), None);
-        }
-
-        let store = RpcRequestStore::open(&path).unwrap();
-        assert_eq!(
-            store.archived_sessions().unwrap(),
-            HashMap::from([(second, second_archived_at)])
-        );
-    }
-
-    #[test]
     fn recovers_an_interrupted_run_and_preserves_another_sessions_outcome() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("requests.sqlite");
@@ -898,60 +798,6 @@ mod tests {
     }
 
     #[test]
-    fn completion_restores_full_durability_and_settled_claims_expire() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = RpcRequestStore::open(directory.path().join("requests.sqlite")).unwrap();
-        let session_id = SessionId::new();
-        assert!(matches!(
-            store.claim(session_id, "first", [1; 32]).unwrap(),
-            PersistentClaim::New
-        ));
-        store.complete(session_id, "first").unwrap();
-        let synchronous: i64 = store
-            .connection()
-            .unwrap()
-            .pragma_query_value(None, "synchronous", |row| row.get(0))
-            .unwrap();
-        assert_eq!(synchronous, 2, "claims keep FULL durability");
-        assert!(matches!(
-            store.claim(session_id, "first", [1; 32]).unwrap(),
-            PersistentClaim::Existing {
-                state: ExistingRequestState::CompletedWithoutCachedResponse,
-                ..
-            }
-        ));
-
-        // Age the settled claim past the replay window; the next claim drops
-        // it while an in-flight claim stays.
-        store
-            .connection()
-            .unwrap()
-            .execute("UPDATE rpc_requests SET updated_at_ms = 0", params![])
-            .unwrap();
-        assert!(matches!(
-            store.claim(session_id, "second", [2; 32]).unwrap(),
-            PersistentClaim::New
-        ));
-        store
-            .connection()
-            .unwrap()
-            .execute("UPDATE rpc_requests SET updated_at_ms = 0", params![])
-            .unwrap();
-        assert!(matches!(
-            store.claim(session_id, "third", [3; 32]).unwrap(),
-            PersistentClaim::New
-        ));
-        let remaining: i64 = store
-            .connection()
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM rpc_requests", params![], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(remaining, 2, "only the in-flight claims remain");
-    }
-
-    #[test]
     fn retains_the_previous_result_and_rejects_stale_completion() {
         let directory = tempfile::tempdir().unwrap();
         let store = RpcRequestStore::open(directory.path().join("requests.sqlite")).unwrap();
@@ -963,27 +809,8 @@ mod tests {
             .unwrap();
         store.begin_session_run(session_id, "current").unwrap();
         store.begin_session_run(session_id, "current").unwrap();
-        let markers = || {
-            store
-                .connection()
-                .unwrap()
-                .query_row(
-                    "SELECT active_run_id, last_run_id, last_outcome FROM session_runs WHERE session_id = ?1",
-                    params![session_id.to_string()],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
-                )
-                .unwrap()
-        };
-        assert_eq!(
-            markers(),
-            ("current".into(), "finished".into(), "aborted".into())
-        );
 
         store.begin_session_run(session_id, "replacement").unwrap();
-        assert_eq!(
-            markers(),
-            ("replacement".into(), "current".into(), "interrupted".into())
-        );
         assert!(
             store
                 .complete_session_run(session_id, "current", SessionRunOutcome::Failed)

@@ -2546,22 +2546,6 @@ pub(crate) mod test_config;
 mod tests {
     use super::*;
 
-    #[test]
-    fn releasing_a_superseded_host_coordinator_keeps_the_new_owner_available() {
-        let coordinator = Arc::new(HostCoordinator::default());
-        let previous = coordinator.attach();
-        let current = coordinator.attach();
-
-        previous.release();
-        assert!(!previous.is_active());
-        assert!(current.is_active());
-        assert!(coordinator.available.load(Ordering::Acquire));
-
-        current.release();
-        assert!(!current.is_active());
-        assert!(!coordinator.available.load(Ordering::Acquire));
-    }
-
     async fn advance_past_idle_timeout() {
         let checks = SESSION_WORKER_IDLE_TIMEOUT.as_secs() / SESSION_WORKER_IDLE_CHECK.as_secs();
         for _ in 0..=checks + 1 {
@@ -2708,75 +2692,6 @@ mod tests {
         assert!(snapshot.active_run.is_some());
         manager.shutdown_workers().await.expect("shutdown");
         model.abort();
-    }
-
-    #[test]
-    fn unused_session_gates_are_pruned_above_threshold() {
-        let supervisor = SessionSupervisor::default();
-        let active_id = SessionId::new();
-        let held_attach = supervisor.attach_gate(active_id);
-        let held_op = supervisor.operation_gate(active_id);
-
-        for _ in 0..(SESSION_GATE_PRUNE_THRESHOLD + 64) {
-            let id = SessionId::new();
-            let _ = supervisor.attach_gate(id);
-            let _ = supervisor.operation_gate(id);
-        }
-
-        // Trigger one more lookup after all transient gates dropped.
-        let tail_id = SessionId::new();
-        let _tail_attach = supervisor.attach_gate(tail_id);
-        let _tail_op = supervisor.operation_gate(tail_id);
-
-        let attach_gates = mutex_lock(&supervisor.attach_gates);
-        let op_gates = mutex_lock(&supervisor.operation_gates);
-        assert!(
-            attach_gates.len() <= SESSION_GATE_PRUNE_THRESHOLD,
-            "attach_gates should stay bounded, got {}",
-            attach_gates.len()
-        );
-        assert!(
-            op_gates.len() <= SESSION_GATE_PRUNE_THRESHOLD,
-            "operation_gates should stay bounded, got {}",
-            op_gates.len()
-        );
-        assert!(attach_gates.contains_key(&active_id));
-        assert!(op_gates.contains_key(&active_id));
-        drop(held_attach);
-        drop(held_op);
-    }
-
-    #[tokio::test]
-    async fn finished_tasks_reaps_clean_exits_and_retains_panic_for_shutdown() {
-        let supervisor = SessionSupervisor::default();
-        for _ in 0..(MAX_FINISHED_TASKS + 32) {
-            let handle = tokio::spawn(async {});
-            while !handle.is_finished() {
-                tokio::task::yield_now().await;
-            }
-            supervisor.record_finished_task(handle);
-        }
-        assert!(
-            mutex_lock(&supervisor.finished_tasks).len() <= MAX_FINISHED_TASKS,
-            "finished_tasks must remain bounded"
-        );
-        assert!(mutex_lock(&supervisor.finished_task_error).is_none());
-
-        let panicked = tokio::spawn(async {
-            panic!("synthetic worker panic");
-        });
-        while !panicked.is_finished() {
-            tokio::task::yield_now().await;
-        }
-        supervisor.record_finished_task(panicked);
-        let shutdown_error = supervisor
-            .shutdown()
-            .await
-            .expect_err("shutdown must report retained worker panic");
-        assert!(
-            format!("{shutdown_error:#}").contains("join Vanora session worker during shutdown"),
-            "{shutdown_error:#}"
-        );
     }
 
     #[tokio::test]

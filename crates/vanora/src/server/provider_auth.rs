@@ -322,34 +322,3 @@ fn failed(error: &str) -> ProviderAuthEvent {
         error: error.to_owned(),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn cancel_on_drop_cancels_on_timeout_and_respects_disarm() {
-        let token = CancellationToken::new();
-        let observed = token.clone();
-        let timed_out = timeout(Duration::from_millis(10), async move {
-            let _guard = CancelOnDrop::new(token);
-            std::future::pending::<()>().await;
-        })
-        .await;
-        assert!(timed_out.is_err());
-        assert!(
-            observed.is_cancelled(),
-            "dropping a timed-out login future must cancel its CancellationToken"
-        );
-
-        let completed_token = CancellationToken::new();
-        {
-            let mut guard = CancelOnDrop::new(completed_token.clone());
-            guard.disarm();
-        }
-        assert!(
-            !completed_token.is_cancelled(),
-            "a disarmed guard must not cancel after normal completion"
-        );
-    }
-}

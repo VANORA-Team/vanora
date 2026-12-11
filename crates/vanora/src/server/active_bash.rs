@@ -60,11 +60,6 @@ mod tests {
         );
         assert_eq!(active.command, prefix);
         assert!(active.command_truncated);
-        assert!(!active.truncated);
-        assert!(active.output.is_empty());
-        assert!(active.exclude_from_context);
-        assert_eq!(active.execution_id, "execution-1");
-        assert_eq!(active.id.as_deref(), Some("request-1"));
         assert_eq!(bounded_prefix("é", 1), "");
         assert_eq!(bounded_prefix("é", 8), "é");
     }

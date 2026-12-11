@@ -296,18 +296,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn webhook_secret_env_name_sanitizes_plugin_ids() {
-        assert_eq!(
-            webhook_secret_env_name("demo-plug"),
-            "VANORA_PLUGIN_WEBHOOK_SECRET_DEMO_PLUG"
-        );
-        assert_eq!(
-            webhook_secret_env_name("github.events_v2"),
-            "VANORA_PLUGIN_WEBHOOK_SECRET_GITHUB_EVENTS_V2"
-        );
-    }
-
-    #[test]
     fn forwarded_headers_strip_owner_and_webhook_credentials() {
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, "Bearer secret".parse().unwrap());

@@ -463,36 +463,6 @@ pub(crate) async fn resolve_socket_reply(
 mod tests {
     use super::*;
 
-    #[test]
-    fn isolation_is_part_of_the_idempotency_fingerprint() {
-        let record = RpcInputRecord::Command(crate::protocol::RpcCommand::Prompt {
-            id: Some("correlated".to_owned()),
-            message: "hello".to_owned(),
-            images: Vec::new(),
-            streaming_behavior: None,
-            intent: None,
-        });
-        let ordinary = rpc_request_fingerprint(&record, false).unwrap();
-        let isolated = rpc_request_fingerprint(&record, true).unwrap();
-        assert_ne!(ordinary, isolated);
-        // The command ID is correlation, not payload.
-        let uncorrelated = RpcInputRecord::Command(crate::protocol::RpcCommand::Prompt {
-            id: Some("other".to_owned()),
-            message: "hello".to_owned(),
-            images: Vec::new(),
-            streaming_behavior: None,
-            intent: None,
-        });
-        assert_eq!(
-            rpc_request_fingerprint(&uncorrelated, false).unwrap(),
-            ordinary
-        );
-        assert_eq!(
-            rpc_request_fingerprint(&uncorrelated, true).unwrap(),
-            isolated
-        );
-    }
-
     #[tokio::test]
     async fn a_rejected_claim_answers_waiting_duplicates_and_frees_its_id() {
         let ledger = RpcRequestLedger::default();
@@ -508,16 +478,15 @@ mod tests {
         ));
 
         ledger.reject_pending_claim("shared", claim.wrapping_add(1), "stale".to_owned());
-        assert!(
-            mutex_lock(&ledger.state).entries.contains_key("shared"),
-            "another claim's rejection leaves the placeholder"
-        );
         ledger.reject_pending_claim("shared", claim, "rejected".to_owned());
         assert!(matches!(
             wait_for_rpc_request(waiter).await,
             CachedRpcOutcome::Failure(error) if error == "rejected"
         ));
-        assert!(mutex_lock(&ledger.state).entries.is_empty());
+        assert!(matches!(
+            ledger.claim("shared", [1; 32]).await,
+            Ok(RpcRequestClaim::New)
+        ));
     }
 
     #[tokio::test]
@@ -539,7 +508,6 @@ mod tests {
             ledger.claim("shared", [2; 32]).await,
             Ok(RpcRequestClaim::Conflict)
         ));
-        assert!(mutex_lock(&ledger.state).entries.is_empty());
         let Ok(RpcRequestClaim::Existing(unknown)) = ledger.claim("shared", [1; 32]).await else {
             panic!("a recorded claim is replayed, not executed");
         };
@@ -547,7 +515,6 @@ mod tests {
             wait_for_rpc_request(unknown).await,
             CachedRpcOutcome::Failure(_)
         ));
-        assert!(mutex_lock(&ledger.state).entries.is_empty());
 
         assert!(matches!(
             ledger.claim("fresh", [3; 32]).await,

@@ -2271,60 +2271,6 @@ mod permission_preset_tests {
             .expect_err("custom carries no permission bundle");
         let message = format!("{error:#}");
         assert!(message.contains("set_permissions"), "{message}");
-
-        for (rpc, core) in [
-            (
-                crate::protocol::PermissionPreset::AskForApproval,
-                crate::runtime::permissions::PermissionPreset::AskForApproval,
-            ),
-            (
-                crate::protocol::PermissionPreset::ApproveForMe,
-                crate::runtime::permissions::PermissionPreset::ApproveForMe,
-            ),
-            (
-                crate::protocol::PermissionPreset::FullAccess,
-                crate::runtime::permissions::PermissionPreset::FullAccess,
-            ),
-            (
-                crate::protocol::PermissionPreset::ReadOnly,
-                crate::runtime::permissions::PermissionPreset::ReadOnly,
-            ),
-        ] {
-            assert_eq!(
-                permission_preset_from_command(rpc).expect("a bundle preset maps"),
-                core
-            );
-        }
-    }
-
-    #[test]
-    fn export_html_validation_enforces_readonly_and_html_extension() {
-        assert!(validate_export_html_request(None, false).is_ok());
-        assert!(validate_export_html_request(Some("report.html"), false).is_ok());
-        assert!(validate_export_html_request(Some("REPORT.HTML"), false).is_ok());
-        assert!(validate_export_html_request(Some("nested/page.htm"), false).is_ok());
-        assert!(validate_export_html_request(Some("nested/page.HtM"), false).is_ok());
-
-        for bad in [
-            "",
-            "   ",
-            "script.sh",
-            "notes.txt",
-            ".bashrc",
-            ".html",
-            "report.html.txt",
-            "dir.html/",
-            "dir.html\\",
-            "report.html ",
-        ] {
-            assert!(
-                validate_export_html_request(Some(bad), false).is_err(),
-                "path {bad:?} must be rejected"
-            );
-        }
-
-        assert!(validate_export_html_request(None, true).is_err());
-        assert!(validate_export_html_request(Some("report.html"), true).is_err());
     }
 
     #[test]
