@@ -17,18 +17,20 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::IntoResponse,
-    routing::{post, put},
+    routing::{get, post, put},
 };
 use axum_server::tls_rustls::RustlsConfig;
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Mutex, watch},
-    task::AbortHandle,
+    task::{AbortHandle, JoinSet},
 };
 use uuid::Uuid;
 
 use crate::{
-    client::relay::{RelayHostIdentity, SharedRelayTask, service_url, shared_host},
+    client::relay::{
+        CircleAuthority, RelayHostIdentity, SharedRelayTask, service_url, shared_host,
+    },
     protocol::shared_circle::{SharedCirclePublication, SharedWorkspacePublication},
     server::access::{authorize, bearer},
 };
@@ -38,6 +40,112 @@ use super::{ServerState, TaskError, apply_publication, scoped_routes};
 #[derive(Default)]
 pub(in crate::server::host_tasks) struct CircleHosts {
     entries: Mutex<HashMap<Uuid, Arc<Host>>>,
+    managed: Mutex<BTreeMap<Uuid, CircleAuthority>>,
+}
+
+pub(crate) struct HeadlessCircles {
+    pub(crate) ids: BTreeSet<Uuid>,
+    pub(crate) authority: CircleAuthority,
+}
+
+impl HeadlessCircles {
+    pub(crate) fn start(config: Option<Self>, state: &ServerState) -> JoinSet<()> {
+        let mut tasks = JoinSet::new();
+        let state = state.clone();
+        tasks.spawn(async move {
+            let configured = config.map_or_else(BTreeMap::new, |config| {
+                config
+                    .ids
+                    .into_iter()
+                    .map(|id| (id, config.authority.clone()))
+                    .collect()
+            });
+            match saved_sync_settings(&state).await {
+                Ok(saved) => {
+                    let mut managed = state.host_tasks.circle_hosts.managed.lock().await;
+                    for (circle, authority) in saved {
+                        managed.entry(circle).or_insert(authority);
+                    }
+                }
+                Err(error) => eprintln!("vanora: could not restore shared-circle sync: {error:#}"),
+            }
+            let mut last_errors = BTreeMap::new();
+            loop {
+                let mut circles = state.host_tasks.circle_hosts.managed.lock().await.clone();
+                circles.extend(configured.clone());
+                let results = futures_util::future::join_all(circles.into_iter().map(
+                    |(circle, authority)| {
+                        let state = &state;
+                        async move { (circle, refresh_headless(state, &authority, circle).await) }
+                    },
+                ))
+                .await;
+                for (circle, result) in results {
+                    if let Err(error) = result {
+                        let error = format!("{error:#}");
+                        if last_errors.insert(circle, error.clone()).as_ref() != Some(&error) {
+                            eprintln!("vanora: could not refresh shared circle {circle}: {error}");
+                        }
+                    } else {
+                        last_errors.remove(&circle);
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        tasks
+    }
+}
+
+async fn saved_sync_settings(state: &ServerState) -> Result<BTreeMap<Uuid, CircleAuthority>> {
+    let mut result = BTreeMap::new();
+    let mut files = tokio::fs::read_dir(&state.host_tasks.control_dir).await?;
+    while let Some(file) = files.next_entry().await? {
+        let file_name = file.file_name();
+        let Some(circle) = file_name.to_str().and_then(|name| {
+            let id = name.strip_prefix("shared-circle-")?.strip_suffix(".json")?;
+            id.parse().ok()
+        }) else {
+            continue;
+        };
+        let value = async {
+            let bytes = tokio::fs::read(file.path()).await?;
+            let saved: SavedPublication = serde_json::from_slice(&bytes)?;
+            saved
+                .automatic_sync
+                .map(|sync| CircleAuthority::new(Some(&saved.relay_url), sync.token_file))
+                .transpose()
+        }
+        .await;
+        match value {
+            Ok(Some(authority)) => {
+                result.insert(circle, authority);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("vanora: could not restore shared-circle sync for {circle}: {error:#}")
+            }
+        }
+    }
+    Ok(result)
+}
+
+async fn refresh_headless(
+    state: &ServerState,
+    authority: &CircleAuthority,
+    circle: Uuid,
+) -> Result<()> {
+    // A watcher can start before the first publish. Only the owner explicitly
+    // publishes a workspace, so restarting Core cannot undo a withdrawal.
+    if !tokio::fs::try_exists(settings_file(state, circle)).await? {
+        return Ok(());
+    }
+    let token = authority.access_token().await?;
+    refresh_publication(state, circle, authority.relay().clone(), token)
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("host refresh returned {}", error.into_response().status())
+        })
 }
 
 struct Host {
@@ -75,6 +183,22 @@ struct Identity {
 struct SavedPublication {
     relay_url: String,
     workspaces: BTreeMap<Uuid, SharedWorkspacePublication>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    automatic_sync: Option<AutomaticSync>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AutomaticSync {
+    token_file: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceSelection {
+    id: Option<Uuid>,
+    name: String,
+    path: String,
 }
 
 #[derive(Deserialize)]
@@ -83,7 +207,8 @@ struct Publish {
     relay_url: String,
     access_token: String,
     name: String,
-    workspaces: Vec<SharedWorkspacePublication>,
+    workspaces: Option<Vec<WorkspaceSelection>>,
+    automatic_sync: Option<AutomaticSync>,
 }
 
 #[derive(Deserialize)]
@@ -98,7 +223,8 @@ struct Refresh {
 struct Update {
     revision: u64,
     member_account_ids: BTreeSet<Uuid>,
-    workspace_ids: Vec<Uuid>,
+    workspace_ids: Option<Vec<Uuid>>,
+    withdrawn: bool,
 }
 
 #[derive(Deserialize)]
@@ -125,12 +251,58 @@ struct CheckedTicket {
 
 pub(super) fn owner_routes(router: Router<ServerState>) -> Router<ServerState> {
     router
+        .route(
+            "/v2/relay-workspaces",
+            get(get_relay_workspaces).put(put_relay_workspaces),
+        )
         .route("/v2/shared-circle-relay/{circle}", put(publish))
         .route("/v2/shared-circle-relay/{circle}/refresh", post(refresh))
         .route(
             "/v2/shared-circle-relay/{circle}/request",
             post(member::request),
         )
+}
+
+async fn get_relay_workspaces(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, TaskError> {
+    authorize(&headers, &state.owner_token)?;
+    let workspaces = state
+        .host_tasks
+        .db(|store| store.relay_workspaces())
+        .await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(workspaces)))
+}
+
+async fn put_relay_workspaces(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(workspaces): Json<Vec<WorkspaceSelection>>,
+) -> Result<impl IntoResponse, TaskError> {
+    authorize(&headers, &state.owner_token)?;
+    if workspaces.len() > 64 {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+    let selections = workspaces
+        .into_iter()
+        .map(|workspace| (workspace.name, workspace.path))
+        .collect();
+    let workspaces = tokio::spawn(async move {
+        let control_dir = state.host_tasks.control_dir.clone();
+        let (workspaces, revoked) = state
+            .host_tasks
+            .db(move |store| store.set_relay_workspaces(selections, &control_dir))
+            .await
+            .map_err(|error| TaskError::Invalid(error.to_string()))?;
+        for record in revoked {
+            state.host_tasks.stop_circle_task(&state.sessions, &record);
+        }
+        Ok::<_, TaskError>(workspaces)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(workspaces)))
 }
 
 async fn publish(
@@ -140,30 +312,51 @@ async fn publish(
     Json(request): Json<Publish>,
 ) -> Result<impl IntoResponse, TaskError> {
     authorize(&headers, &state.owner_token)?;
-    if !(1..=64).contains(&request.workspaces.len()) {
+    if request
+        .workspaces
+        .as_ref()
+        .is_some_and(|workspaces| !(1..=64).contains(&workspaces.len()))
+    {
         return Err(StatusCode::BAD_REQUEST.into());
     }
     let target = service_url(&request.relay_url)?;
-    let workspaces = request.workspaces.clone();
-    let control_dir = state.host_tasks.control_dir.clone();
-    state
-        .host_tasks
-        .db(move |store| store.validate_circle_workspaces(circle, workspaces, &control_dir))
-        .await
-        .map_err(|error| TaskError::Invalid(error.to_string()))?;
+    let automatic_sync = request
+        .automatic_sync
+        .map(|sync| CircleAuthority::new(Some(target.as_str()), sync.token_file))
+        .transpose()?;
+    if request.workspaces.is_none()
+        && state
+            .host_tasks
+            .db(|store| store.relay_workspaces())
+            .await?
+            .is_none()
+    {
+        return Err(TaskError::Invalid(
+            "Configure this device's Relay workspaces before publishing with inherited access"
+                .into(),
+        ));
+    }
+    let selections = request.workspaces.as_deref().unwrap_or_default();
+    let previous = saved(&state, circle, &target).await?;
+    let mut workspaces = select_workspaces(&previous, selections)?;
+    validate_workspaces(&state, circle, &workspaces).await?;
     let host = ensure_host(&state, circle, target, request.access_token).await?;
     let mut current = host.inner.lock().await;
     let mut stored = current.settings.clone();
-    for workspace in &request.workspaces {
-        // Historical revisions refer to these IDs. Keep a path immutable for an ID.
-        if stored
-            .workspaces
-            .get(&workspace.id)
-            .is_some_and(|old| old != workspace)
-        {
-            return Err(StatusCode::CONFLICT.into());
-        }
-        stored.workspaces.insert(workspace.id, workspace.clone());
+    if stored.workspaces != previous.workspaces {
+        // Another publication may have assigned IDs while this one was being validated.
+        workspaces = select_workspaces(&stored, selections)?;
+        validate_workspaces(&state, circle, &workspaces).await?;
+    }
+    stored.workspaces.extend(
+        workspaces
+            .iter()
+            .map(|workspace| (workspace.id, workspace.clone())),
+    );
+    if let Some(authority) = &automatic_sync {
+        stored.automatic_sync = Some(AutomaticSync {
+            token_file: authority.token_file().map(FilePath::to_owned),
+        });
     }
     // Persist the paths before the authority can reference their IDs, including after a lost response.
     let file = settings_file(&state, circle);
@@ -174,11 +367,20 @@ async fn publish(
     .await
     .context("save shared-circle workspaces")??;
     current.settings = stored;
+    if let Some(authority) = automatic_sync {
+        state
+            .host_tasks
+            .circle_hosts
+            .managed
+            .lock()
+            .await
+            .insert(circle, authority);
+    }
     let host_id = host.identity.relay.host_id()?;
     let payload = serde_json::to_vec(&serde_json::json!({
         "name": request.name,
         "certificate": host.identity.certificate,
-        "workspaceIds": request.workspaces.iter().map(|workspace| workspace.id).collect::<Vec<_>>(),
+        "workspaceIds": request.workspaces.as_ref().map(|_| workspaces.iter().map(|workspace| workspace.id).collect::<Vec<_>>()),
     }))
     .context("encode device publication")?;
     let mut proof = HeaderMap::new();
@@ -204,6 +406,57 @@ async fn publish(
     ))
 }
 
+fn select_workspaces(
+    saved: &SavedPublication,
+    selections: &[WorkspaceSelection],
+) -> Result<Vec<SharedWorkspacePublication>, TaskError> {
+    selections
+        .iter()
+        .map(|selection| {
+            let id = selection
+                .id
+                .or_else(|| {
+                    saved
+                        .workspaces
+                        .values()
+                        .find(|workspace| {
+                            workspace.name == selection.name && workspace.path == selection.path
+                        })
+                        .map(|workspace| workspace.id)
+                })
+                .unwrap_or_else(Uuid::new_v4);
+            let workspace = SharedWorkspacePublication {
+                id,
+                name: selection.name.clone(),
+                path: selection.path.clone(),
+            };
+            // Historical revisions refer to these IDs. Keep a path immutable for an ID.
+            if saved
+                .workspaces
+                .get(&id)
+                .is_some_and(|old| old != &workspace)
+            {
+                return Err(StatusCode::CONFLICT.into());
+            }
+            Ok(workspace)
+        })
+        .collect()
+}
+
+async fn validate_workspaces(
+    state: &ServerState,
+    circle: Uuid,
+    workspaces: &[SharedWorkspacePublication],
+) -> Result<(), TaskError> {
+    let workspaces = workspaces.to_vec();
+    let control_dir = state.host_tasks.control_dir.clone();
+    state
+        .host_tasks
+        .db(move |store| store.validate_circle_workspaces(circle, workspaces, &control_dir))
+        .await
+        .map_err(|error| TaskError::Invalid(error.to_string()))
+}
+
 async fn refresh(
     State(state): State<ServerState>,
     headers: HeaderMap,
@@ -212,16 +465,25 @@ async fn refresh(
 ) -> Result<StatusCode, TaskError> {
     authorize(&headers, &state.owner_token)?;
     let url = service_url(&request.relay_url)?;
-    if !tokio::fs::try_exists(settings_file(&state, circle))
+    refresh_publication(&state, circle, url, request.access_token).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn refresh_publication(
+    state: &ServerState,
+    circle: Uuid,
+    url: url::Url,
+    access_token: String,
+) -> Result<(), TaskError> {
+    if !tokio::fs::try_exists(settings_file(state, circle))
         .await
         .context("check shared-circle workspaces")?
     {
         return Err(StatusCode::NOT_FOUND.into());
     }
-    let host = ensure_host(&state, circle, url, request.access_token).await?;
+    let host = ensure_host(state, circle, url, access_token).await?;
     let mut current = host.inner.lock().await;
-    synchronize(&state, &host, &mut current, circle).await?;
-    Ok(StatusCode::NO_CONTENT)
+    synchronize(state, &host, &mut current, circle).await
 }
 
 async fn member_credential(
@@ -234,10 +496,7 @@ async fn member_credential(
     let host = host.upgrade().ok_or(StatusCode::NOT_FOUND)?;
     let verified: CheckedTicket = read_json(
         host.http
-            .post(endpoint(
-                &host.relay_url,
-                &["shared-circles", "tickets", "check"],
-            )?)
+            .post(endpoint(&host.relay_url, &["circles", "tickets", "check"])?)
             .bearer_auth(token),
     )
     .await?;
@@ -369,8 +628,11 @@ async fn synchronize(
             break;
         }
         for update in updates {
+            let follow_relay_workspaces = !update.withdrawn && update.workspace_ids.is_none();
             let workspaces = update
                 .workspace_ids
+                .filter(|_| !update.withdrawn)
+                .unwrap_or_default()
                 .iter()
                 .map(|id| {
                     current.settings.workspaces.get(id).cloned().ok_or_else(|| {
@@ -385,19 +647,21 @@ async fn synchronize(
                 circle,
                 SharedCirclePublication {
                     revision: update.revision,
-                    member_account_ids: update.member_account_ids,
+                    member_account_ids: if update.withdrawn {
+                        BTreeSet::new()
+                    } else {
+                        update.member_account_ids
+                    },
                     workspaces,
                 },
+                follow_relay_workspaces,
             )
             .await?;
             revision = update.revision;
         }
     }
     let circle_text = circle.to_string();
-    let issue_url = endpoint(
-        &host.relay_url,
-        &["shared-circles", &circle_text, "tickets"],
-    )?;
+    let issue_url = endpoint(&host.relay_url, &["circles", &circle_text, "tickets"])?;
     let response = host
         .http
         .post(issue_url)
@@ -446,6 +710,7 @@ async fn saved(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(SavedPublication {
             relay_url: relay_url.to_string(),
             workspaces: BTreeMap::new(),
+            automatic_sync: None,
         }),
         Err(error) => Err(anyhow::Error::from(error).into()),
     }
@@ -503,7 +768,7 @@ fn endpoint(base: &url::Url, path: &[&str]) -> Result<url::Url, TaskError> {
 fn device_url(relay_url: &url::Url, circle: Uuid, host: &str) -> Result<url::Url, TaskError> {
     endpoint(
         relay_url,
-        &["shared-circles", &circle.to_string(), "devices", host],
+        &["circles", &circle.to_string(), "devices", host],
     )
 }
 

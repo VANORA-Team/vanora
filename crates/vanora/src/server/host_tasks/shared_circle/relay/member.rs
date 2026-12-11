@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     client::relay::{service_url, shared_circle_client},
-    protocol::shared_circle::SharedCircleCredential,
+    protocol::shared_circle::{CircleTaskRequest, SharedCircleCredential},
     server::access::authorize,
 };
 
@@ -24,30 +24,7 @@ pub(super) struct Request {
     relay_url: String,
     access_token: String,
     host_id: String,
-    operation: Operation,
-}
-
-#[derive(Deserialize)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-enum Operation {
-    Workspaces,
-    Tasks,
-    Status {
-        task_id: Uuid,
-    },
-    Run {
-        workspace_id: Uuid,
-        task_id: Uuid,
-        prompt: String,
-    },
-    Cancel {
-        task_id: Uuid,
-    },
+    operation: CircleTaskRequest,
 }
 
 #[derive(Deserialize)]
@@ -70,10 +47,7 @@ pub(super) async fn request(
     let authority = authority_client()?;
     let devices: Vec<Device> = read_json(
         authority
-            .get(endpoint(
-                &relay,
-                &["shared-circles", &circle_text, "devices"],
-            )?)
+            .get(endpoint(&relay, &["circles", &circle_text, "devices"])?)
             .bearer_auth(&request.access_token),
     )
     .await?;
@@ -83,10 +57,7 @@ pub(super) async fn request(
         .ok_or(StatusCode::NOT_FOUND)?;
     let ticket: Ticket = read_json(
         authority
-            .post(endpoint(
-                &relay,
-                &["shared-circles", &circle_text, "tickets"],
-            )?)
+            .post(endpoint(&relay, &["circles", &circle_text, "tickets"])?)
             .bearer_auth(&request.access_token)
             .json(&json!({"kind":"connect","hostId":device.host_id})),
     )
@@ -108,17 +79,17 @@ pub(super) async fn request(
     )
     .await?;
     let call = match request.operation {
-        Operation::Workspaces => http.get(format!("{base}/workspaces")),
-        Operation::Tasks => http.get(format!("{base}/tasks")),
-        Operation::Status { task_id } => http.get(format!("{base}/tasks/{task_id}")),
-        Operation::Run {
+        CircleTaskRequest::Workspaces => http.get(format!("{base}/workspaces")),
+        CircleTaskRequest::Tasks => http.get(format!("{base}/tasks")),
+        CircleTaskRequest::Status { task_id } => http.get(format!("{base}/tasks/{task_id}")),
+        CircleTaskRequest::Run {
             workspace_id,
             task_id,
             prompt,
         } => http
             .put(format!("{base}/workspaces/{workspace_id}/tasks/{task_id}"))
             .json(&json!({"prompt":prompt})),
-        Operation::Cancel { task_id } => http.delete(format!("{base}/tasks/{task_id}")),
+        CircleTaskRequest::Cancel { task_id } => http.delete(format!("{base}/tasks/{task_id}")),
     };
     let body: Value = read_json(call.bearer_auth(credential.bearer_token)).await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(body)))

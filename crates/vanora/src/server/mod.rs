@@ -47,10 +47,12 @@ pub use sessions::{
 /// them here keeps those paths working after the implementation was split
 /// across modules.
 pub(crate) use access::authenticate;
+pub(crate) use host_tasks::HeadlessCircles;
 pub(crate) use http::{
-    ServerState, SessionHttpError, authorize_http_session_id, created_session_response,
-    fork_session_http_error, forked_session_response, read_http_session_snapshot,
-    read_saved_http_session, saved_session_access_error, session_http_error_response,
+    ServeOptions, ServerState, SessionHttpError, authorize_http_session_id,
+    created_session_response, fork_session_http_error, forked_session_response,
+    read_http_session_snapshot, read_saved_http_session, saved_session_access_error, serve_inner,
+    session_http_error_response,
 };
 pub(crate) use sessions::{EVENT_JOURNAL_MAX_RECORD_BYTES, SessionAccessError, select_fork_target};
 

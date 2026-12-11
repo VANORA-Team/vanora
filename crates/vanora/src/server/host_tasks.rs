@@ -5,6 +5,8 @@ mod paired_tests;
 mod shared_circle;
 mod store;
 
+pub(crate) use shared_circle::relay::HeadlessCircles;
+
 use std::{
     collections::{HashMap, HashSet},
     fs,

@@ -51,6 +51,30 @@ pub struct SharedCircleTaskRequest {
     pub prompt: String,
 }
 
+/// An operation on a published device through the local owner API.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub(crate) enum CircleTaskRequest {
+    Workspaces,
+    Tasks,
+    Status {
+        task_id: Uuid,
+    },
+    Run {
+        workspace_id: Uuid,
+        task_id: Uuid,
+        prompt: String,
+    },
+    Cancel {
+        task_id: Uuid,
+    },
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SharedCircleTask {

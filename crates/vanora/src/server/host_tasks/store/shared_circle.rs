@@ -29,6 +29,10 @@ const CREDENTIAL_PREFIX: &str = "vsc_";
 const CREDENTIAL_LIFETIME_MS: u64 = 5 * 60 * 1000;
 
 pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS relay_workspace_policy (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    workspaces TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS shared_circle_publications (
     circle_id TEXT PRIMARY KEY NOT NULL,
     publication TEXT NOT NULL
@@ -51,14 +55,16 @@ CREATE INDEX IF NOT EXISTS shared_circle_tasks_by_member
     ON shared_circle_tasks(circle_id, account_id, workspace_id);
 ";
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Publication {
     revision: u64,
+    #[serde(default)]
+    follow_relay_workspaces: bool,
     members: BTreeSet<Uuid>,
     workspaces: BTreeMap<Uuid, Workspace>,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Workspace {
     name: String,
     path: String,
@@ -96,12 +102,95 @@ impl Store {
         Ok(())
     }
 
+    pub(in crate::server::host_tasks) fn relay_workspaces(
+        &self,
+    ) -> Result<Option<Vec<SharedWorkspacePublication>>> {
+        let connection = mutex_lock(&self.connection);
+        Ok(read_relay_workspaces(&connection)?.map(|workspaces| {
+            workspaces
+                .into_iter()
+                .map(|(id, workspace)| SharedWorkspacePublication {
+                    id,
+                    name: workspace.name,
+                    path: workspace.path,
+                })
+                .collect()
+        }))
+    }
+
+    pub(in crate::server::host_tasks) fn set_relay_workspaces(
+        &self,
+        selections: Vec<(String, String)>,
+        control_dir: &Path,
+    ) -> Result<(Vec<SharedWorkspacePublication>, Vec<HostTaskRecord>)> {
+        let mut connection = mutex_lock(&self.connection);
+        let transaction = connection.transaction()?;
+        let previous = read_relay_workspaces(&transaction)?;
+        let mut seen = BTreeSet::new();
+        let shares = selections
+            .into_iter()
+            .map(|(name, path)| {
+                let canonical = path_string(&target_directory(&path)?)?;
+                anyhow::ensure!(
+                    seen.insert(canonical.clone()),
+                    "duplicate Relay workspace directory"
+                );
+                let id = previous
+                    .iter()
+                    .flatten()
+                    .find_map(|(id, workspace)| (workspace.path == canonical).then_some(*id))
+                    .unwrap_or_else(Uuid::new_v4);
+                Ok(SharedWorkspacePublication {
+                    id,
+                    name,
+                    path: canonical,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let next = prepare_publication(
+            SharedCirclePublication {
+                revision: 0,
+                member_account_ids: BTreeSet::new(),
+                workspaces: shares.clone(),
+            },
+            None,
+            control_dir,
+        )?
+        .workspaces;
+        let mut revoked = Vec::new();
+        {
+            let mut statement = transaction
+                .prepare("SELECT circle_id, publication FROM shared_circle_publications")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let circle = row.get::<_, String>(0)?.parse()?;
+                let publication: Publication = serde_json::from_str(&row.get::<_, String>(1)?)?;
+                let before = publication.clone().effective(previous.as_ref());
+                let after = publication.effective(Some(&next));
+                revoked.extend(tasks::cancel_revoked(
+                    &transaction,
+                    circle,
+                    Some(&before),
+                    &after,
+                )?);
+            }
+        }
+        transaction.execute(
+            "INSERT INTO relay_workspace_policy VALUES (1, ?1)
+             ON CONFLICT(singleton) DO UPDATE SET workspaces=excluded.workspaces",
+            [serde_json::to_string(&next)?],
+        )?;
+        transaction.commit()?;
+        Ok((shares, revoked))
+    }
+
     /// Preserve the latest revision even when a circle has no shares. This
     /// prevents an earlier controller update from re-publishing a removed host.
     pub(in crate::server::host_tasks) fn publish_circle(
         &self,
         circle: Uuid,
         request: SharedCirclePublication,
+        follow_relay_workspaces: bool,
         control_dir: &Path,
     ) -> Result<std::result::Result<PublicationChange, TaskError>> {
         let mut connection = mutex_lock(&self.connection);
@@ -115,10 +204,16 @@ impl Store {
         }) {
             return Ok(Ok(PublicationChange::Conflict));
         }
-        let publication = match prepare_publication(request, previous.as_ref(), control_dir) {
+        let mut publication = match prepare_publication(request, previous.as_ref(), control_dir) {
             Ok(publication) => publication,
             Err(error) => return Ok(Err(TaskError::Invalid(format!("{error:#}")))),
         };
+        publication.follow_relay_workspaces = follow_relay_workspaces;
+        let policy = read_relay_workspaces(&transaction)?;
+        let previous_effective = previous
+            .clone()
+            .map(|record| record.effective(policy.as_ref()));
+        let effective = publication.clone().effective(policy.as_ref());
         if let Some(previous) = &previous {
             if publication.revision == previous.revision && &publication != previous {
                 return Ok(Ok(PublicationChange::Conflict));
@@ -130,7 +225,7 @@ impl Store {
                 )?;
             }
         }
-        if publication.workspaces.is_empty() {
+        if effective.workspaces.is_empty() {
             transaction.execute(
                 "DELETE FROM shared_circle_credentials WHERE circle_id=?1",
                 [circle.to_string()],
@@ -141,7 +236,12 @@ impl Store {
              ON CONFLICT (circle_id) DO UPDATE SET publication=excluded.publication",
             params![circle.to_string(), serde_json::to_string(&publication)?],
         )?;
-        let revoked = tasks::cancel_revoked(&transaction, circle, previous.as_ref(), &publication)?;
+        let revoked = tasks::cancel_revoked(
+            &transaction,
+            circle,
+            previous_effective.as_ref(),
+            &effective,
+        )?;
         transaction.commit()?;
         Ok(Ok(PublicationChange::Applied(revoked)))
     }
@@ -155,6 +255,8 @@ impl Store {
         let Some(publication) = read_publication(&connection, circle)? else {
             return Ok(None);
         };
+        let policy = read_relay_workspaces(&connection)?;
+        let publication = publication.effective(policy.as_ref());
         if publication.workspaces.is_empty() || !publication.members.contains(&account) {
             return Ok(None);
         }
@@ -210,6 +312,34 @@ impl Store {
     }
 }
 
+impl Publication {
+    fn effective(mut self, policy: Option<&BTreeMap<Uuid, Workspace>>) -> Self {
+        if self.follow_relay_workspaces {
+            self.workspaces = policy.cloned().unwrap_or_default();
+        } else if let Some(policy) = policy {
+            self.workspaces.retain(|_, workspace| {
+                policy.values().any(|allowed| {
+                    allowed.path == workspace.path && allowed.identity == workspace.identity
+                })
+            });
+        }
+        self
+    }
+}
+
+fn read_relay_workspaces(connection: &Connection) -> Result<Option<BTreeMap<Uuid, Workspace>>> {
+    let stored: Option<String> = connection
+        .query_row(
+            "SELECT workspaces FROM relay_workspace_policy WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    stored
+        .map(|policy| Ok(serde_json::from_str(&policy)?))
+        .transpose()
+}
+
 fn prepare_publication(
     request: SharedCirclePublication,
     previous: Option<&Publication>,
@@ -251,6 +381,7 @@ fn prepare_publication(
     }
     Ok(Publication {
         revision: request.revision,
+        follow_relay_workspaces: false,
         members: request.member_account_ids,
         workspaces,
     })
@@ -281,7 +412,9 @@ fn authorize(
     let account = account
         .parse()
         .context("invalid stored member account ID")?;
+    let policy = read_relay_workspaces(connection)?;
     Ok(read_publication(connection, circle)?
+        .map(|publication| publication.effective(policy.as_ref()))
         .filter(|publication| publication.members.contains(&account))
         .map(|publication| (account, publication)))
 }
@@ -325,7 +458,7 @@ mod tests {
                 }],
             };
             let result = store
-                .publish_circle(circle, publication, root.path())?
+                .publish_circle(circle, publication, false, root.path())?
                 .map_err(|_| anyhow::anyhow!("could not publish circle"))?;
             Ok::<_, anyhow::Error>(matches!(result, PublicationChange::Applied(_)))
         };

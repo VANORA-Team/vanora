@@ -184,8 +184,7 @@ pub async fn serve(
         Some(durable),
         owner_token,
         grants_database,
-        None,
-        false,
+        ServeOptions::default(),
     )
     .await
 }
@@ -206,8 +205,7 @@ pub async fn serve_without_durable(
         None,
         owner_token,
         grants_database,
-        None,
-        false,
+        ServeOptions::default(),
     )
     .await
 }
@@ -230,8 +228,10 @@ pub async fn serve_tls(
         Some(durable),
         owner_token,
         grants_database,
-        Some(tls),
-        false,
+        ServeOptions {
+            tls: Some(tls),
+            ..ServeOptions::default()
+        },
     )
     .await
 }
@@ -250,8 +250,10 @@ pub async fn serve_tls_without_durable(
         None,
         owner_token,
         grants_database,
-        Some(tls),
-        false,
+        ServeOptions {
+            tls: Some(tls),
+            ..ServeOptions::default()
+        },
     )
     .await
 }
@@ -271,21 +273,35 @@ pub async fn serve_lan(
         durable,
         owner_token,
         grants_database,
-        Some(tls),
-        true,
+        ServeOptions {
+            tls: Some(tls),
+            lan_pairing: true,
+            ..ServeOptions::default()
+        },
     )
     .await
 }
 
-async fn serve_inner(
+#[derive(Default)]
+pub(crate) struct ServeOptions {
+    pub(crate) tls: Option<TlsConfig>,
+    pub(crate) lan_pairing: bool,
+    pub(crate) shared_circles: Option<super::host_tasks::HeadlessCircles>,
+}
+
+pub(crate) async fn serve_inner(
     listener: TcpListener,
     sessions: SessionManager,
     durable: Option<DurableManager>,
     owner_token: String,
     grants_database: impl AsRef<std::path::Path>,
-    tls: Option<TlsConfig>,
-    lan_pairing: bool,
+    options: ServeOptions,
 ) -> Result<()> {
+    let ServeOptions {
+        tls,
+        lan_pairing,
+        shared_circles,
+    } = options;
     let address = listener
         .local_addr()
         .context("read Vanora server listener address")?;
@@ -295,6 +311,7 @@ async fn serve_inner(
             || crate::protocol::lan::is_direct_ip(address.ip()),
         "device pairing requires a private or loopback address"
     );
+    anyhow::ensure!(!lan_pairing || tls.is_some(), "LAN pairing requires TLS");
     if !address.ip().is_loopback() && tls.is_none() {
         bail!("Vanora server requires HTTPS/TLS for non-loopback listeners, got {address}");
     }
@@ -324,6 +341,7 @@ async fn serve_inner(
         saved_sessions: Arc::new(Mutex::new(SavedSessionCache::default())),
     };
     let shutdown_signal = shutdown_signal()?;
+    let _shared_circle_tasks = super::HeadlessCircles::start(shared_circles, &state);
     let mut app = Router::new()
         .route("/v2/health", get(health))
         .route(

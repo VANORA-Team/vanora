@@ -46,13 +46,14 @@ async fn publish(
     Json(request): Json<SharedCirclePublication>,
 ) -> Result<StatusCode, TaskError> {
     authorize(&headers, &state.owner_token)?;
-    apply_publication(state, circle, request).await
+    apply_publication(state, circle, request, false).await
 }
 
 async fn apply_publication(
     state: ServerState,
     circle: Uuid,
     request: SharedCirclePublication,
+    follow_relay_workspaces: bool,
 ) -> Result<StatusCode, TaskError> {
     if request.revision == 0
         || request.member_account_ids.len() > 256
@@ -66,7 +67,9 @@ async fn apply_publication(
         let control_dir = state.host_tasks.control_dir.clone();
         let updated = state
             .host_tasks
-            .db(move |store| store.publish_circle(circle, request, &control_dir))
+            .db(move |store| {
+                store.publish_circle(circle, request, follow_relay_workspaces, &control_dir)
+            })
             .await??;
         match updated {
             PublicationChange::Applied(revoked) => {
