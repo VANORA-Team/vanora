@@ -1146,7 +1146,9 @@ mod tests {
         let collision = boundary_avoiding(0x1f, &[b"x".as_slice(), &payload]);
         assert_ne!(collision, boundary);
         assert!(
-            !String::from_utf8(payload).expect("utf-8").contains(&collision),
+            !String::from_utf8(payload)
+                .expect("utf-8")
+                .contains(&collision),
             "a boundary collision must pick a new boundary"
         );
     }

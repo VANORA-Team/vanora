@@ -890,9 +890,7 @@ mod tests {
         );
 
         tokio::time::advance(adapter.callback_fallback + Duration::from_millis(1)).await;
-        let call = mock
-            .wait_for_call("answerCallbackQuery", |_| true)
-            .await;
+        let call = mock.wait_for_call("answerCallbackQuery", |_| true).await;
         assert_eq!(call.body, json!({ "callback_query_id": "cb-1" }));
         assert_eq!(mock.calls_to("answerCallbackQuery").len(), 1);
     }

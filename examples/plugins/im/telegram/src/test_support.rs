@@ -158,11 +158,7 @@ impl MockTelegram {
     }
 
     /// Wait until a call to `method` matching `matches` has arrived.
-    pub async fn wait_for_call(
-        &self,
-        method: &str,
-        matches: impl Fn(&Call) -> bool,
-    ) -> Call {
+    pub async fn wait_for_call(&self, method: &str, matches: impl Fn(&Call) -> bool) -> Call {
         loop {
             let notified = self.state.calls_changed.notified();
             tokio::pin!(notified);

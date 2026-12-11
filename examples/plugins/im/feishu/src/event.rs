@@ -971,7 +971,10 @@ mod tests {
     #[test]
     fn unsupported_message_types_carry_a_note() {
         for (message_type, content) in [
-            ("file", json!({ "file_key": "f", "file_name": "report.pdf" })),
+            (
+                "file",
+                json!({ "file_key": "f", "file_name": "report.pdf" }),
+            ),
             ("media", json!({ "file_key": "f" })),
             ("audio", json!({ "file_key": "f" })),
             ("sticker", json!({})),

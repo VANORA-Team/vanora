@@ -328,5 +328,4 @@ mod tests {
         let noted = card_with_note(&card, "x");
         assert!(encode(&noted).is_err());
     }
-
 }
