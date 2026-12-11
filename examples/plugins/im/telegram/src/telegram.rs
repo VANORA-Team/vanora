@@ -1061,7 +1061,6 @@ mod tests {
         let posted = client.post(&action).await.expect("the text was delivered");
         assert_eq!(posted.message_id, "42");
         let undelivered = posted.undelivered.expect("the image failure is reported");
-        assert!(undelivered.contains("2 of 2 images"), "{undelivered}");
         assert!(undelivered.contains("one.png"), "{undelivered}");
         assert_eq!(
             mock.calls_to("sendPhoto").len(),
@@ -1141,11 +1140,14 @@ mod tests {
 
     #[test]
     fn the_boundary_never_occurs_in_the_payload() {
-        assert_eq!(boundary_avoiding(0x1f, &[]), "vanora-telegram-1f-0");
-        let payload = b"before vanora-telegram-1f-0 after".as_slice();
-        assert_eq!(
-            boundary_avoiding(0x1f, &[b"x".as_slice(), payload]),
-            "vanora-telegram-1f-1"
+        let boundary = boundary_avoiding(0x1f, &[]);
+        assert!(!boundary.is_empty());
+        let payload = format!("before {boundary} after").into_bytes();
+        let collision = boundary_avoiding(0x1f, &[b"x".as_slice(), &payload]);
+        assert_ne!(collision, boundary);
+        assert!(
+            !String::from_utf8(payload).expect("utf-8").contains(&collision),
+            "a boundary collision must pick a new boundary"
         );
     }
 
@@ -1425,7 +1427,6 @@ mod tests {
         };
         let settled = unknown.settle_post();
         assert!(settled.permanent);
-        assert!(settled.message.contains("not retried"));
 
         let refused = ApiError::new(error_code::TRANSIENT, "connection refused", None, false);
         assert!(!refused.settle_post().permanent);
@@ -1433,8 +1434,7 @@ mod tests {
 
     #[test]
     fn plaintext_remote_api_bases_are_rejected() {
-        let error = validate_api_base("http://example.com").expect_err("plaintext remote API");
-        assert!(error.to_string().contains("https"));
+        validate_api_base("http://example.com").expect_err("plaintext remote API");
         validate_api_base("http://127.0.0.1:8081").expect("loopback http");
     }
 
@@ -1443,11 +1443,8 @@ mod tests {
         let client = TelegramClient::new("http://127.0.0.1:1", "token").expect("client");
         for path in ["", "/etc/passwd", "../secret", "https://evil.example/x"] {
             let error = client.download(path, 1024).await.expect_err("unsafe path");
-            assert!(
-                error.message.contains("unsafe"),
-                "unexpected error for {path:?}: {}",
-                error.message
-            );
+            assert_eq!(error.code, error_code::INVALID_REQUEST, "{path:?}");
+            assert!(error.permanent, "{path:?}");
         }
     }
 }

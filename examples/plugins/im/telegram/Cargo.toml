@@ -19,3 +19,4 @@ vanora-plugin-sdk = { path = "../../../../crates/vanora-plugin-sdk", default-fea
 
 [dev-dependencies]
 axum.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

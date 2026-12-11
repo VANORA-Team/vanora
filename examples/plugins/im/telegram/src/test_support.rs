@@ -74,6 +74,7 @@ struct MockState {
     calls: Arc<Mutex<Vec<Call>>>,
     script: Arc<Mutex<Script>>,
     fallback: Scripted,
+    calls_changed: Arc<tokio::sync::Notify>,
 }
 
 /// A Bot API stand-in on a loopback port.
@@ -93,6 +94,7 @@ impl MockTelegram {
                 body,
                 delay: Duration::ZERO,
             },
+            calls_changed: Arc::default(),
         };
         let app = Router::new()
             .route("/bot{token}/{method}", post(api))
@@ -155,6 +157,27 @@ impl MockTelegram {
             .collect()
     }
 
+    /// Wait until a call to `method` matching `matches` has arrived.
+    pub async fn wait_for_call(
+        &self,
+        method: &str,
+        matches: impl Fn(&Call) -> bool,
+    ) -> Call {
+        loop {
+            let notified = self.state.calls_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(call) = self
+                .calls()
+                .into_iter()
+                .find(|call| call.method == method && matches(call))
+            {
+                return call;
+            }
+            notified.await;
+        }
+    }
+
     fn script(&self) -> std::sync::MutexGuard<'_, Script> {
         self.state.script.lock().expect("script")
     }
@@ -177,6 +200,7 @@ async fn api(State(state): State<MockState>, uri: Uri, body: Bytes) -> Response 
         body: serde_json::from_slice(&body).unwrap_or(Value::Null),
         raw: body.to_vec(),
     });
+    state.calls_changed.notify_waiters();
     tokio::time::sleep(reply.delay).await;
     (reply.status, Json(reply.body)).into_response()
 }

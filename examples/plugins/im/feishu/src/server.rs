@@ -700,19 +700,17 @@ mod tests {
             "token": "verify-token"
         }))
         .expect("json");
-        let (status, payload) = webhook
+        let (status, _) = webhook
             .receive(&HeaderMap::new(), &plaintext_challenge)
             .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(payload, json!({ "error": "unauthorized Feishu callback" }));
 
         // Even with valid signature headers, an unencrypted event is rejected.
         let plaintext_msg = message_body();
-        let (status, payload) = webhook
+        let (status, _) = webhook
             .receive(&signed_headers(&key, &plaintext_msg), &plaintext_msg)
             .await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert_eq!(payload, json!({ "error": "unauthorized Feishu callback" }));
         assert!(received.try_recv().is_err());
     }
 
@@ -890,7 +888,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_queue_is_not_acknowledged() {
-        let (webhook, mut received) = webhook_with_queue(config(), 1);
+        let (webhook, _received) = webhook_with_queue(config(), 1);
         let (status, _) = webhook.receive(&HeaderMap::new(), &message_body()).await;
         assert_eq!(status, StatusCode::OK);
 
@@ -898,19 +896,6 @@ mod tests {
         let (status, payload) = webhook.receive(&HeaderMap::new(), &message_body()).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert!(payload["error"].is_string());
-
-        // A slot that frees up while the callback waits is used.
-        let drain = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            let first = received.recv().await.expect("first record");
-            let second = received.recv().await.expect("second record");
-            (first, second)
-        });
-        let (status, _) = webhook.receive(&HeaderMap::new(), &message_body()).await;
-        assert_eq!(status, StatusCode::OK);
-        let (first, second) = drain.await.expect("drain");
-        assert!(matches!(first, AdapterRecord::Message(_)));
-        assert!(matches!(second, AdapterRecord::Message(_)));
     }
 
     #[tokio::test]

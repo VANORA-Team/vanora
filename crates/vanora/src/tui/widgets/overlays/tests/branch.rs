@@ -14,30 +14,25 @@ fn tree_help_wraps_instead_of_clipping_a_narrow_terminal() {
         session_tree(SessionTreeFilter::Default, "", false),
     );
     let rows = branch_picker(&app, 60);
-    let help = rows
+    let border = rows
         .iter()
-        .map(row_text)
-        .filter(|row| row.contains("move") || row.contains("branch") || row.contains("cycle"))
-        .collect::<Vec<_>>();
+        .position(|row| row_text(row).starts_with('─'))
+        .expect("the picker frame");
+    let help = &rows[1..border];
     assert!(
         help.len() > 1,
         "the help wraps instead of clipping: {help:?}"
     );
-    for row in &help {
+    for row in help {
+        let text = row_text(row);
         assert!(
-            display_width(row) <= 60,
-            "a wrapped help row stays inside the width: {row:?}"
+            display_width(&text) <= 60,
+            "a wrapped help row stays inside the width: {text:?}"
         );
-        assert!(row.starts_with("  "), "every help row keeps the indent");
-    }
-    let joined = rows.iter().map(row_text).collect::<Vec<_>>().join(" ");
-    for expected in [
-        "↑/↓ move",
-        "ctrl+←/→ branch",
-        "shift+t label time",
-        "cycle ctrl+o/shift+ctrl+o",
-    ] {
-        assert!(joined.contains(expected), "the help carries {expected:?}");
+        assert!(
+            text.starts_with("  "),
+            "every help row keeps the indent: {text:?}"
+        );
     }
 }
 

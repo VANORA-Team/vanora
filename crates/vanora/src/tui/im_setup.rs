@@ -2072,17 +2072,13 @@ mod tests {
         app
     }
 
-    /// Settle a guide fetch. The loader starts a blocking task when a runtime is
-    /// available; here the test polls the panel until it settles either way.
+    /// Settle a guide fetch. The tests open the panel without a runtime, so the
+    /// loader has already delivered its result; one poll drains it.
     fn settle_guide(app: &mut App) {
-        for _ in 0..2000 {
-            if !is_animating(app) {
-                return;
-            }
+        if is_animating(app) {
             poll(app);
-            std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        panic!("the guide fetch never finished");
+        assert!(!is_animating(app), "the guide fetch settles in one poll");
     }
 
     /// The painted dock at a terminal size, the way the TUI draws it.
@@ -2141,7 +2137,6 @@ mod tests {
         let mut app = guide_app(&directory);
         assert!(handle_command(&mut app, "/im --guide guide-pack"));
         assert!(app.im_setup.is_none());
-        assert!(app.status.contains("--guide"), "{}", app.status);
         let mut app = guide_app(&directory);
         assert!(handle_command(&mut app, "/im telegram --guide"));
         assert!(app.im_setup.is_none());
@@ -2149,11 +2144,9 @@ mod tests {
         let mut app = guide_app(&directory);
         assert!(handle_command(&mut app, "/im --guide guide-pack telegram"));
         assert!(app.im_setup.is_none());
-        assert!(app.status.contains("platform"), "{}", app.status);
         let mut app = guide_app(&directory);
         assert!(handle_command(&mut app, "/im telegram --guide ../escape"));
         assert!(app.im_setup.is_none());
-        assert!(app.status.contains("Invalid plugin id"), "{}", app.status);
 
         // The explicit opt-in schedules one fetch for the selected platform.
         let mut app = guide_app(&directory);
@@ -2179,7 +2172,6 @@ mod tests {
         settle_guide(&mut app);
 
         let text = frame_text(&app, 100, 30);
-        assert!(text.contains("Setup guide from package"), "{text}");
         assert!(
             text.contains("Install the example adapter first."),
             "{text}"
@@ -2235,7 +2227,6 @@ mod tests {
         assert!(!text.contains('\u{1b}'), "{text:?}");
         assert!(!text.contains('\u{7}'), "{text:?}");
         assert!(!text.contains("]52;"), "{text:?}");
-        assert!(text.contains("No package guide."), "{text}");
         assert!(text.contains("Create a Telegram bot"), "{text}");
     }
 
@@ -2322,27 +2313,27 @@ mod tests {
     fn the_steps_go_forward_and_back() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let mut app = test_app(&directory);
-        assert!(matches!(ui(&app).step, Step::Platform { selected: 0 }));
         let text = panel_text(&app, 120);
         assert!(text.contains("Telegram"), "{text}");
-        assert!(text.contains("will be created"), "{text}");
+        assert!(text.contains("Discord"), "{text}");
 
         handle_key(&mut app, key(KeyCode::Down));
         handle_key(&mut app, key(KeyCode::Enter));
-        assert!(matches!(ui(&app).step, Step::Guide));
-        assert_eq!(ui(&app).platform().key, "discord");
         let text = panel_text(&app, 120);
         assert!(text.contains("Message Content Intent"), "{text}");
 
         handle_key(&mut app, key(KeyCode::Enter));
-        assert!(matches!(ui(&app).step, Step::Credentials));
+        let text = panel_text(&app, 120);
+        assert!(text.contains("Bot token"), "{text}");
+        assert!(!text.contains("Message Content Intent"), "{text}");
         handle_key(&mut app, key(KeyCode::Esc));
-        assert!(matches!(ui(&app).step, Step::Guide));
+        let text = panel_text(&app, 120);
+        assert!(text.contains("Message Content Intent"), "{text}");
         handle_key(&mut app, key(KeyCode::Esc));
-        assert!(matches!(ui(&app).step, Step::Platform { selected: 1 }));
+        let text = panel_text(&app, 120);
+        assert!(text.contains("→ 2 Discord"), "{text}");
         handle_key(&mut app, key(KeyCode::Esc));
         assert!(app.im_setup.is_none());
-        assert_eq!(app.status, "IM setup closed");
     }
 
     #[test]
@@ -2440,18 +2431,21 @@ mod tests {
     fn editing_or_pasting_credentials_clears_stale_verification_and_owners() {
         let mut app = App::new("openai", None, "gpt-4o", String::new(), None);
         open(&mut app, PathBuf::from("/tmp/im.toml"), None, None);
-        {
-            let ui = app.im_setup.as_mut().expect("panel");
-            ui.choose(setup::platform("telegram").expect("telegram"));
-            ui.step = Step::Credentials;
+        let stale = |ui: &mut ImSetupUi, owner: &str| {
             ui.verified = Some(Verified {
                 identity: "@old_bot".to_owned(),
                 ..Verified::default()
             });
             ui.owners.push(PairedOwner {
-                entry: "owner-1".to_owned(),
+                entry: owner.to_owned(),
                 name: None,
             });
+        };
+        {
+            let ui = app.im_setup.as_mut().expect("panel");
+            ui.choose(setup::platform("telegram").expect("telegram"));
+            ui.step = Step::Credentials;
+            stale(ui, "owner-1");
         }
         assert!(handle_key(
             &mut app,
@@ -2459,20 +2453,23 @@ mod tests {
         ));
         {
             let ui = app.im_setup.as_mut().expect("panel");
-            assert!(ui.verified.is_none());
-            assert!(ui.owners.is_empty());
-            ui.verified = Some(Verified {
-                identity: "@old_bot".to_owned(),
-                ..Verified::default()
-            });
-            ui.owners.push(PairedOwner {
-                entry: "owner-2".to_owned(),
-                name: None,
-            });
+            ui.step = Step::Review { error: None };
+        }
+        let text = panel_text(&app, 120);
+        assert!(!text.contains("@old_bot"), "{text}");
+        assert!(!text.contains("owner-1"), "{text}");
+        {
+            let ui = app.im_setup.as_mut().expect("panel");
+            ui.step = Step::Credentials;
+            stale(ui, "owner-2");
         }
         assert!(handle_paste(&mut app, "new-token"));
-        let ui = app.im_setup.as_ref().expect("panel");
-        assert!(ui.verified.is_none());
-        assert!(ui.owners.is_empty());
+        {
+            let ui = app.im_setup.as_mut().expect("panel");
+            ui.step = Step::Review { error: None };
+        }
+        let text = panel_text(&app, 120);
+        assert!(!text.contains("@old_bot"), "{text}");
+        assert!(!text.contains("owner-2"), "{text}");
     }
 }

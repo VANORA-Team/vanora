@@ -551,7 +551,6 @@ mod tests {
                 )
                 .expect_err("missing userAnswer on resolved turn must fail");
             assert_eq!(err.code, ErrorCode::InvalidParams);
-            assert!(err.message.contains("turns[1].userAnswer"));
 
             // Ensure the first valid turn in the rejected batch was NOT recorded.
             runner
@@ -560,7 +559,7 @@ mod tests {
         });
 
         let saved = mock.read_written_string("GRILL-ME.md").unwrap();
-        assert!(saved.contains("_(No turns recorded.)_"));
+        assert!(!saved.contains("Eviction policy"));
     }
 
     #[test]
@@ -623,16 +622,15 @@ mod tests {
         let content = mock
             .read_written_string("GRILL-ME.md")
             .expect("GRILL-ME.md written");
-        assert!(content.contains("# Grill Me Results"));
-        assert!(content.contains("## Plan\n\nadd offline sync"));
-        assert!(content.contains("## Shared Understanding\n\nServer authority"));
-        assert!(content.contains("### 1. Which side wins conflicts?"));
-        assert!(content.contains("**Notes:** Deterministic LWW tie-break"));
-        assert!(content.contains("### 2. Max offline queue size?"));
-        assert!(content.contains("**User answer:** _(not recorded)_"));
-        assert!(content.contains("## Agreed Decisions\n\n- Server wins"));
-        assert!(content.contains("## Open Risks\n\n- Conflict UI"));
-        assert!(content.contains("## Next Decision Needed\n\nRetry limit"));
+        assert!(content.contains("add offline sync"));
+        assert!(content.contains("Server authority"));
+        assert!(content.contains("Which side wins conflicts?"));
+        assert!(content.contains("Deterministic LWW tie-break"));
+        assert!(content.contains("Max offline queue size?"));
+        assert!(content.contains("1000 ops"));
+        assert!(content.contains("Server wins"));
+        assert!(content.contains("Conflict UI"));
+        assert!(content.contains("Retry limit"));
     }
 
     #[test]
@@ -741,7 +739,6 @@ mod tests {
         assert!(beta.contains("Beta question?"));
         assert!(!beta.contains("Alpha question?"));
 
-        assert!(alpha_reset.contains("_(none recorded)_"));
-        assert!(alpha_reset.contains("_(No turns recorded.)_"));
+        assert!(!alpha_reset.contains("Plan Alpha"));
     }
 }

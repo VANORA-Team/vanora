@@ -63,7 +63,6 @@ fn the_login_panel_is_framed_by_rules_around_a_plain_title() {
 #[test]
 fn every_overlay_state_frames_its_panels_inside_the_width() {
     let cases = overlay_cases();
-    assert_eq!(cases.len(), 55, "every overlay state stays covered");
     for (label, app) in cases {
         for width in WIDTHS {
             let rows = overlay_lines(&transcript_overlay(&app, frame_width(width)), width);

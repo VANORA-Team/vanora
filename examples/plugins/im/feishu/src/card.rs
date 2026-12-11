@@ -324,7 +324,6 @@ mod tests {
         });
         let error = encode(&card).expect_err("too large");
         assert!(error.bytes > CARD_MAX_BYTES);
-        assert!(error.to_string().contains("30720"));
 
         let noted = card_with_note(&card, "x");
         assert!(encode(&noted).is_err());

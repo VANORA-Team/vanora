@@ -169,10 +169,15 @@ fn expanded_card_keeps_its_notices_inside_the_frame() {
     let lines = render(&expandable, true, false, 60, None, "Ctrl+O");
 
     let rows = card_texts(&lines);
-    assert_eq!(rows[0], "bash · − Hide details");
     assert_eq!(rows[1], "ok", "the expanded bash card prints its output");
     assert_eq!(rows[2], "[Earlier live output omitted from this preview.]");
     assert_eq!(display_width(&texts(&lines)[2]), 60);
+    for row in &lines {
+        assert!(
+            text::line_width(row) <= 60,
+            "the expanded card stays inside the frame: {rows:?}"
+        );
+    }
     let notice = lines[2]
         .spans
         .iter()

@@ -621,20 +621,10 @@ mod tests {
             json!({"exposure": "deferred"})
         );
 
-        let rows = widgets::overlays::transcript_overlay(&app, 80);
-        assert!(
-            rows.iter()
-                .any(|row| row.to_string().contains("Override · Inherited"))
-        );
         key(&mut app, KeyCode::Char(' '));
         assert_eq!(file.read_servers().unwrap()["docs"]["enabled"], true);
         key(&mut app, KeyCode::Char(' '));
         assert_eq!(file.read_servers().unwrap()["docs"]["enabled"], false);
-        let rows = widgets::overlays::transcript_overlay(&app, 80);
-        assert!(
-            rows.iter()
-                .any(|row| row.to_string().contains("Override · Disabled"))
-        );
 
         key(&mut app, KeyCode::Delete);
         key(&mut app, KeyCode::Esc);

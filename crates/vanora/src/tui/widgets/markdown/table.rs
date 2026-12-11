@@ -418,34 +418,25 @@ mod tests {
     #[test]
     fn narrow_wide_grapheme_tables_keep_grapheme_floor_and_fall_back_when_impossible() {
         crate::tui::widgets::init_test_theme();
-        let table = MarkdownTable {
-            header: vec!["列".to_owned(), "值".to_owned()],
-            rows: vec![vec!["中文测试".to_owned(), "数据内容".to_owned()]],
-            raw: vec![
-                "| 列 | 值 |".to_owned(),
-                "| --- | --- |".to_owned(),
-                "| 中文测试 | 数据内容 |".to_owned(),
-            ],
-        };
-        let references = std::collections::BTreeMap::new();
-        let context = MarkdownInlineContext {
-            references: &references,
-            hyperlinks: false,
-        };
+        let markdown = "| 列 | 值 |\n| --- | --- |\n| 中文测试 | 数据内容 |";
         // Width 10 has border_overhead=7, leaving only 3 cells for two width-2 columns -> raw fallback.
-        let fallback = render_markdown_table(&table, 10, &context);
+        let mut layout = MarkdownLayout::default();
+        let fallback = markdown_lines(markdown, &mut layout, 10);
         let fallback_text: String = fallback
+            .lines
             .iter()
-            .flat_map(|row| row.iter().map(|span| span.content.as_ref()))
+            .flat_map(|row| row.spans.iter().map(|span| span.content.as_ref()))
             .collect();
         assert!(fallback_text.contains("中文测试"), "{fallback_text}");
         assert!(!fallback_text.contains('┌'), "{fallback_text}");
 
         // Width 11 has available_for_cells=4 (exactly 2 per column): table renders without dropping CJK cells.
-        let rendered = render_markdown_table(&table, 11, &context);
+        let mut layout = MarkdownLayout::default();
+        let rendered = markdown_lines(markdown, &mut layout, 11);
         let rendered_text: String = rendered
+            .lines
             .iter()
-            .flat_map(|row| row.iter().map(|span| span.content.as_ref()))
+            .flat_map(|row| row.spans.iter().map(|span| span.content.as_ref()))
             .collect();
         assert!(rendered_text.contains('┌'), "{rendered_text}");
         for ch in ['列', '值', '中', '文', '测', '试', '数', '据', '内', '容'] {
@@ -454,9 +445,9 @@ mod tests {
                 "missing {ch} in {rendered_text}"
             );
         }
-        for row in &rendered {
+        for row in &rendered.lines {
             assert!(
-                runs_width(row) <= 11,
+                row.width() <= 11,
                 "rendered row overflowed width 11: {row:?}"
             );
         }

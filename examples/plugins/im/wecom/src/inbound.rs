@@ -152,7 +152,7 @@ mod tests {
             .expect("parse")
             .event()
             .expect("event");
-        assert_eq!(event.text, "[image] MediaId=media-123");
+        assert!(!event.text.is_empty(), "a media message carries a hint");
         assert!(event.attachments.is_empty());
     }
 

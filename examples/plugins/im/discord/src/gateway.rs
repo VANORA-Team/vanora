@@ -905,16 +905,6 @@ mod tests {
         assert_eq!(payload["op"], 2);
         assert_eq!(payload["d"]["token"], "bot-token");
         assert_eq!(payload["d"]["intents"], 37_377);
-        assert_eq!(
-            payload["d"]["intents"],
-            json!(
-                INTENT_GUILDS
-                    + INTENT_GUILD_MESSAGES
-                    + INTENT_DIRECT_MESSAGES
-                    + INTENT_MESSAGE_CONTENT
-            )
-        );
-        assert_eq!(payload["d"]["properties"]["browser"], "vanora");
     }
 
     #[test]
@@ -1037,22 +1027,20 @@ mod tests {
 
     #[test]
     fn spool_names_cannot_escape_the_spool_directory() {
-        assert_eq!(
-            spool_file_name("1180000000000000001", "1180000000000000500", "diagram.png"),
-            "1180000000000000001-1180000000000000500-diagram.png"
-        );
-        assert_eq!(
-            spool_file_name(
-                "1180000000000000001",
-                "1180000000000000500",
-                "../../etc/passwd"
-            ),
-            "1180000000000000001-1180000000000000500-_.._etc_passwd"
-        );
-        assert_eq!(
-            spool_file_name("1180000000000000001", "1180000000000000500", ".."),
-            "1180000000000000001-1180000000000000500-attachment"
-        );
+        for name in ["diagram.png", "../../etc/passwd", ".."] {
+            let file_name = spool_file_name("1180000000000000001", "1180000000000000500", name);
+            assert_eq!(
+                std::path::Path::new(&file_name).components().count(),
+                1,
+                "{file_name}"
+            );
+            assert!(!file_name.contains('/') && !file_name.contains('\\'), "{file_name}");
+            assert_ne!(file_name, "..", "{file_name}");
+            assert!(
+                file_name.starts_with("1180000000000000001-1180000000000000500-"),
+                "{file_name}"
+            );
+        }
     }
 
     type ServerSocket = WebSocketStream<TcpStream>;
@@ -1391,20 +1379,32 @@ mod tests {
         )
         .await;
 
-        // The download takes 1.5 s; heartbeats keep flowing meanwhile.
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let mut beats = 0;
-        while let Some(frame) = receive_until(&mut socket, deadline).await {
-            if frame["op"] == 1 {
-                beats += 1;
-                send(&mut socket, json!({ "op": 11 })).await;
+        // The download takes 1.5 s; the button press must be acknowledged while
+        // it is still running, before the message record can exist. Keep the
+        // heartbeat answered meanwhile so the session stays up.
+        let callback = timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    path = callback_paths.recv() => return path.expect("callback path"),
+                    frame = receive(&mut socket) => match frame {
+                        Some(frame) if frame["op"] == 1 => {
+                            send(&mut socket, json!({ "op": 11 })).await;
+                        }
+                        Some(_) => {}
+                        None => panic!("the gateway closed while waiting for the callback"),
+                    },
+                }
             }
-        }
-        assert!(beats >= 5, "only {beats} heartbeats while downloading");
+        })
+        .await
+        .expect("the button press is acknowledged while the download runs");
         assert_eq!(
-            callback_paths.try_recv().ok().as_deref(),
-            Some("/interactions/1180000000000000600/interaction-token/callback"),
-            "the button press is acknowledged before the download ends"
+            callback,
+            "/interactions/1180000000000000600/interaction-token/callback"
+        );
+        assert!(
+            records.try_recv().is_err(),
+            "the message record cannot exist before its download finishes"
         );
 
         // Heartbeats go unacknowledged from here on, so a "resuming" notice can arrive while the

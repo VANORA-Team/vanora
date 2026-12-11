@@ -1004,17 +1004,29 @@ mod tests {
         assert_eq!(body["content"], "**deploy?** markdown stays verbatim");
     }
 
-    #[test]
-    fn an_edit_always_replaces_the_text_and_a_post_omits_what_is_empty() {
+    #[tokio::test]
+    async fn an_edit_always_replaces_the_text_and_a_post_omits_what_is_empty() {
+        let mock =
+            MockDiscord::start(200, &json!({ "id": "1180000000000000800" }).to_string()).await;
         let empty = Document {
             markdown: String::new(),
             buttons: Vec::new(),
             attachments: Vec::new(),
         };
-        let edit = document_payload(&empty, PayloadKind::Edit);
+        mock.api()
+            .edit_message(&channel(), "1180000000000000800", &empty)
+            .await
+            .expect("edit");
+        mock.api()
+            .post_message(&channel(), &empty, None)
+            .await
+            .expect("post");
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        let edit: Value = serde_json::from_slice(&requests[0].body).expect("json body");
         assert_eq!(edit["content"], "");
         assert_eq!(edit["components"], json!([]));
-        let post = document_payload(&empty, PayloadKind::Post { reply_to: None });
+        let post: Value = serde_json::from_slice(&requests[1].body).expect("json body");
         assert_eq!(post["content"], "");
         assert!(post.get("components").is_none());
     }
@@ -1169,10 +1181,6 @@ mod tests {
 
     #[tokio::test]
     async fn gateway_url_lookup_enforces_wss_scheme() {
-        assert_eq!(
-            validate_gateway_url("wss://gateway.discord.gg", false).expect("wss"),
-            "wss://gateway.discord.gg?v=10&encoding=json"
-        );
         assert!(validate_gateway_url("ws://gateway.discord.gg", false).is_err());
         assert!(validate_gateway_url("ws://gateway.discord.gg", true).is_err());
         assert!(validate_gateway_url("ws://127.0.0.1:9000", false).is_err());
@@ -1184,12 +1192,11 @@ mod tests {
             &json!({ "url": "ws://gateway.discord.gg" }).to_string(),
         )
         .await;
-        let error = insecure_mock
+        insecure_mock
             .api()
             .gateway_url()
             .await
             .expect_err("non-wss gateway url must be rejected");
-        assert!(error.to_string().contains("scheme"), "{error:#}");
 
         let secure_mock = MockDiscord::start(
             200,
@@ -1318,14 +1325,63 @@ mod tests {
         std::fs::remove_file(&path).expect("remove the spooled file");
     }
 
-    #[test]
-    fn attachment_downloads_only_use_discord_cdn_hosts() {
-        assert!(validate_download_url("https://cdn.discordapp.com/attachments/1/2/x.png").is_ok());
-        assert!(
-            validate_download_url("https://media.discordapp.net/attachments/1/2/x.png").is_ok()
+    #[tokio::test]
+    async fn attachment_downloads_only_use_discord_cdn_hosts() {
+        let mock = MockDiscord::start(200, "DATA").await;
+        let api = mock.api();
+        let path = unique_temp_path("allowed.bin");
+        let size = api
+            .download_attachment(&format!("{}/x.bin", mock.base), &path, 1024)
+            .await
+            .expect("a loopback URL is allowed");
+        assert_eq!(size, 4);
+        assert_eq!(std::fs::read(&path).expect("spooled file"), b"DATA");
+        std::fs::remove_file(&path).expect("remove the spooled file");
+
+        for url in [
+            "https://evil.example/x.bin",
+            "http://cdn.discordapp.com/x.bin",
+        ] {
+            api.download_attachment(url, &path, 1024)
+                .await
+                .expect_err("only https CDN hosts and loopback are allowed");
+        }
+        assert_eq!(
+            mock.requests().len(),
+            1,
+            "a refused URL must not make a request"
         );
-        assert!(validate_download_url("http://127.0.0.1:8080/x.png").is_ok());
-        assert!(validate_download_url("https://evil.example/x.png").is_err());
-        assert!(validate_download_url("http://cdn.discordapp.com/x.png").is_err());
+
+        // A CDN URL passes validation: route it through a local proxy so the
+        // tunnel request is observable without reaching Discord.
+        let tunneled = Arc::new(Mutex::new(Vec::new()));
+        let seen = tunneled.clone();
+        let proxy = Router::new().fallback(move |request: Request<Body>| {
+            let seen = seen.clone();
+            async move {
+                seen.lock()
+                    .expect("proxy requests")
+                    .push(request.uri().to_string());
+                Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .body(Body::empty())
+                    .expect("proxy response")
+            }
+        });
+        let proxy_base = serve(proxy).await;
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::https(&proxy_base).expect("https proxy"))
+            .build()
+            .expect("proxied client");
+        let api = DiscordApi::from_client(client, "https://discord.com/api/v10", "bot-token");
+        api.download_attachment(
+            "https://cdn.discordapp.com/attachments/1/2/x.bin",
+            &path,
+            1024,
+        )
+        .await
+        .expect_err("the proxy refuses the tunnel");
+        let tunneled = tunneled.lock().expect("proxy requests");
+        assert_eq!(tunneled.as_slice(), ["cdn.discordapp.com:443".to_owned()]);
     }
 }

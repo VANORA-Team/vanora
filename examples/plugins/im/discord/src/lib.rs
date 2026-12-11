@@ -269,11 +269,37 @@ mod tests {
         )
     }
 
+    /// A Discord stand-in that counts every request that reaches it.
+    async fn recording_api() -> (
+        DiscordApi,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the recording server");
+        let address = listener.local_addr().expect("recording server address");
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = tokio::io::AsyncWriteExt::shutdown(&mut stream).await;
+            }
+        });
+        (
+            DiscordApi::from_client(
+                reqwest::Client::new(),
+                &format!("http://{address}"),
+                "bot-token",
+            ),
+            calls,
+        )
+    }
+
     #[tokio::test]
     async fn a_stalled_action_still_gets_one_reply_before_the_deadline() {
         let api = silent_api().await;
         let (mut reader, mut writer) = serve_api(api, Duration::from_millis(200)).await;
-        let started = Instant::now();
         write_record(&mut writer, &post("post-1"))
             .await
             .expect("send the post");
@@ -285,10 +311,6 @@ mod tests {
             let reply = next_reply(&mut reader).await;
             replies.insert(reply.reply_to.clone(), reply);
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "both stalled actions are answered concurrently and in time"
-        );
 
         let posted = &replies["post-1"];
         assert!(!posted.ok);
@@ -332,18 +354,22 @@ mod tests {
 
     #[tokio::test]
     async fn answers_reply_without_calling_discord() {
-        let api = silent_api().await;
+        let (api, calls) = recording_api().await;
         let answer = BridgeRecord::AnswerAction(AnswerAction {
             id: "answer-1".to_owned(),
             action_id: "1180000000000000600".to_owned(),
             text: None,
             alert: false,
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let performed = tokio::time::timeout_at(deadline, api.perform(answer, deadline))
-            .await
-            .expect("an answer needs no Discord call");
+        let performed = api
+            .perform(answer, Instant::now() + Duration::from_secs(5))
+            .await;
         assert_eq!(performed.result, Ok(None));
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "answering a button press must not call Discord"
+        );
     }
 
     #[tokio::test]

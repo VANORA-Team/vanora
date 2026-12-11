@@ -1260,27 +1260,58 @@ mod tests {
 
     #[test]
     fn tree_keeps_errored_and_aborted_tool_call_only_assistant_entries_visible() {
-        let errored = json!({
-            "kind": "message",
-            "data": {
-                "type": "assistant",
-                "payload": {
-                    "text": "",
-                    "stop_reason": "error"
+        let id = |value: u128| uuid::Uuid::from_u128(value).to_string();
+        let assistant = |id: &str, stop_reason: &str| {
+            json!({
+                "id": id,
+                "kind": "message",
+                "data": {
+                    "type": "assistant",
+                    "payload": { "text": "", "stop_reason": stop_reason }
                 }
-            }
-        });
-        assert!(!session_tree_entry_is_tool_call_only(&errored));
-        let normal = json!({
-            "kind": "message",
-            "data": {
-                "type": "assistant",
-                "payload": {
-                    "text": "",
-                    "stop_reason": "tool_use"
-                }
-            }
-        });
-        assert!(session_tree_entry_is_tool_call_only(&normal));
+            })
+        };
+        let errored = id(1);
+        let aborted = id(2);
+        let normal = id(3);
+        let snapshot = crate::runtime::SessionReadSnapshot {
+            session_id: None,
+            session_name: None,
+            message_count: 3,
+            stats: Default::default(),
+            model: None,
+            thinking_selection: crate::runtime::ThinkingSelection::Unspecified,
+            auto_compaction_enabled: false,
+            auto_retry_enabled: false,
+            goal: Value::Null,
+            todos: Value::Null,
+            plan: Value::Null,
+            messages: Vec::new(),
+            fork_messages: Vec::new(),
+            entries: vec![
+                assistant(&errored, "error"),
+                assistant(&aborted, "aborted"),
+                assistant(&normal, "tool_use"),
+            ],
+            labels: HashMap::new(),
+            active_leaf: None,
+            last_assistant_text: None,
+        };
+        let mut app = App::new("test", None, "model", String::new(), None);
+        install_branch_tree(&mut app, crate::runtime::SessionId::new(), Ok(snapshot));
+
+        let picker = app.branch_picker.as_ref().expect("branch picker");
+        let tree = picker.tree.as_ref().expect("session tree");
+        let visible = flatten_session_tree(tree)
+            .into_iter()
+            .filter_map(|item| item.entry_id)
+            .collect::<Vec<_>>();
+        let entry = |value: &str| value.parse::<crate::runtime::EntryId>().expect("entry id");
+        assert!(visible.contains(&entry(&errored)), "an errored row stays visible");
+        assert!(visible.contains(&entry(&aborted)), "an aborted row stays visible");
+        assert!(
+            !visible.contains(&entry(&normal)),
+            "a plain tool-call-only row stays hidden"
+        );
     }
 }

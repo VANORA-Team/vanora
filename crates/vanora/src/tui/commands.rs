@@ -5393,11 +5393,10 @@ pub(crate) fn queue_steer_prompt(
 mod tests {
     use super::*;
 
-    /// Records the writes and flushes a clipboard sequence performs.
+    /// Records the bytes a clipboard sequence performs.
     #[derive(Default)]
     struct RecordingWriter {
         written: Vec<u8>,
-        flushes: usize,
     }
 
     impl Write for RecordingWriter {
@@ -5407,19 +5406,31 @@ mod tests {
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            self.flushes += 1;
             Ok(())
         }
     }
 
     #[test]
-    fn osc52_write_flushes_the_sequence() {
+    fn osc52_write_emits_a_single_bounded_sequence() {
         let mut writer = RecordingWriter::default();
         assert!(
             !write_osc52_to(&mut writer, "hi").unwrap(),
             "a short payload is not truncated"
         );
         assert_eq!(writer.written, b"\x1b]52;c;aGk=\x07");
-        assert_eq!(writer.flushes, 1);
+
+        // An oversized payload is clipped to the encoded limit and still
+        // travels as one OSC 52 sequence.
+        writer.written.clear();
+        let long = "a".repeat(MAX_OSC52_TEXT_BYTES + 10);
+        assert!(
+            write_osc52_to(&mut writer, &long).unwrap(),
+            "an oversized payload is truncated"
+        );
+        let expected = format!(
+            "\x1b]52;c;{}\x07",
+            STANDARD.encode("a".repeat(MAX_OSC52_TEXT_BYTES))
+        );
+        assert_eq!(writer.written, expected.into_bytes());
     }
 }

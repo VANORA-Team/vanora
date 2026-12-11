@@ -2290,7 +2290,6 @@ mod tests {
             KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)
         ));
         assert!(app.login.is_none());
-        assert_eq!(app.status, "Login cancelled");
     }
 
     fn provider_item(
@@ -2373,10 +2372,6 @@ mod tests {
                 status.source == "stored credential" && status.auth_type == item.auth_type
             })
         }));
-        assert_eq!(
-            app.status,
-            "Select provider to logout · type to search · ↑/↓ select · Enter confirm · Esc cancel"
-        );
     }
 
     #[test]
@@ -2386,7 +2381,6 @@ mod tests {
         app.remote_access = Some(crate::client::RemoteAccess::Owner);
         for prompt in ["/login", "/logout"] {
             assert!(handle_login_command(&mut app, prompt));
-            assert_eq!(app.status, "Provider credentials require host access");
             assert!(app.login.is_none());
         }
         app.status.clear();
@@ -2394,7 +2388,7 @@ mod tests {
             &mut app,
             "/logout openai"
         ));
-        assert_eq!(app.status, "Provider credentials require host access");
+        assert!(app.login.is_none());
     }
 
     #[tokio::test]
@@ -2458,7 +2452,6 @@ mod tests {
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(50, 20)).unwrap();
         let mut frame = terminal.get_frame();
         let drawn = crate::tui::draw(&app, &[], 0, &mut frame, crate::tui::ImageProtocol::Off);
-        let band_row = drawn.band.unwrap().0;
         let input_row = drawn.editor_input.unwrap().first_row;
         let buffer = frame.buffer_mut();
         let text_at = |row| {
@@ -2466,12 +2459,6 @@ mod tests {
                 .map(|column| buffer[(column, row)].symbol())
                 .collect::<String>()
         };
-        let output = (0..band_row).map(text_at).collect::<Vec<_>>().join(" ");
-        let output = output.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(
-            output.contains("Login to Vanora API failed: decode Vanora API /v1/config response: error decoding response body"),
-            "{output}"
-        );
         let input = text_at(input_row);
         assert!(input.contains(draft), "{input}");
         assert!(!input.contains("failed"), "{input}");

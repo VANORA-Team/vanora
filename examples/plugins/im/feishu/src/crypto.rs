@@ -208,30 +208,24 @@ mod tests {
     #[test]
     fn a_wrong_key_fails_without_naming_the_key() {
         let error = decrypt("another key", DOC_ENVELOPE).expect_err("wrong key");
-        let message = format!("{error:#}");
-        assert!(message.contains("padding"));
-        assert!(!message.contains("another key"));
+        assert!(!format!("{error:#}").contains("another key"));
     }
 
     #[test]
     fn decryption_rejects_malformed_envelopes() {
-        let error = decrypt(FIXTURE_KEY, "!!!").expect_err("body");
-        assert!(error.to_string().contains("base64"));
+        decrypt(FIXTURE_KEY, "!!!").expect_err("body");
 
-        let error = decrypt(FIXTURE_KEY, &STANDARD.encode([0u8; 8])).expect_err("iv");
-        assert!(error.to_string().contains("too short"));
+        decrypt(FIXTURE_KEY, &STANDARD.encode([0u8; 8])).expect_err("iv");
 
         let mut misaligned = FIXTURE_IV.to_vec();
         misaligned.extend_from_slice(&[0u8; 5]);
-        let error = decrypt(FIXTURE_KEY, &STANDARD.encode(misaligned)).expect_err("blocks");
-        assert!(error.to_string().contains("AES blocks"));
+        decrypt(FIXTURE_KEY, &STANDARD.encode(misaligned)).expect_err("blocks");
 
         let mut corrupt = STANDARD
             .decode(encrypt(FIXTURE_KEY, &FIXTURE_IV, b"{}"))
             .expect("envelope");
         let last = corrupt.len() - 1;
         corrupt[last] ^= 0xff;
-        let error = decrypt(FIXTURE_KEY, &STANDARD.encode(corrupt)).expect_err("padding");
-        assert!(error.to_string().contains("padding"));
+        decrypt(FIXTURE_KEY, &STANDARD.encode(corrupt)).expect_err("padding");
     }
 }

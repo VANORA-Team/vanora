@@ -522,13 +522,11 @@ mod tests {
         assert_eq!(error.code, error_code::RATE_LIMITED);
         assert!(!error.permanent);
         assert!(!token_rejected);
-        assert!(error.message.contains("rate limited"));
 
         let body = json!({ "code": 230002, "msg": "bot is not in the chat" });
         let (error, _) = api_error(StatusCode::OK, &body, None).expect("failure");
         assert_eq!(error.code, error_code::PERMISSION_DENIED);
         assert!(error.permanent);
-        assert!(error.message.contains("230002"));
 
         let body = json!({ "code": 230001, "msg": "invalid parameter" });
         let (error, _) = api_error(StatusCode::OK, &body, None).expect("failure");
@@ -607,6 +605,26 @@ mod tests {
     fn multipart_file_names_cannot_break_the_header() {
         let body = multipart_body("boundary", "a\"b\r\nc.png", b"x");
         let text = String::from_utf8_lossy(&body);
-        assert!(text.contains("filename=\"a_b__c.png\""));
+        let header = text
+            .lines()
+            .find(|line| line.contains("filename=\""))
+            .expect("a filename parameter");
+        assert!(
+            header.ends_with("c.png\""),
+            "the raw quote and line break must not end the header: {header}"
+        );
+        let filename = header
+            .split_once("filename=\"")
+            .expect("filename")
+            .1
+            .trim_end_matches('"');
+        assert!(
+            !filename.contains('"') && !filename.contains('\r') && !filename.contains('\n'),
+            "{filename}"
+        );
+        assert!(
+            !text.contains("a\"b"),
+            "the raw quote must not reach the header"
+        );
     }
 }

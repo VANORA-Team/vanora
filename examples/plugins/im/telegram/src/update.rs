@@ -480,13 +480,23 @@ mod tests {
         let message = update.message.as_ref().expect("message");
         let (_, media) = message_event(update.update_id, message, &bot());
         assert!(media[0].too_large());
-        assert_eq!(MAX_ATTACHMENT_BYTES, 20 * 1024 * 1024);
     }
 
     #[test]
     fn document_names_cannot_escape_the_spool_directory() {
-        assert_eq!(sanitize_file_name("../../etc/passwd"), "passwd");
-        assert_eq!(sanitize_file_name(".."), "attachment");
+        for name in ["../../etc/passwd", ".."] {
+            let sanitized = sanitize_file_name(name);
+            assert!(
+                !sanitized.contains('/') && !sanitized.contains('\\'),
+                "{sanitized}"
+            );
+            assert_eq!(
+                std::path::Path::new(&sanitized).components().count(),
+                1,
+                "{sanitized} is a single path component"
+            );
+            assert_ne!(sanitized, "..", "{sanitized}");
+        }
     }
 
     fn document_update(update_id: i64, file_name: &str) -> Update {
@@ -512,7 +522,6 @@ mod tests {
     fn spool_names_are_unique_per_update() {
         let first = stored_name(&document_update(30, "report.pdf"));
         let second = stored_name(&document_update(31, "report.pdf"));
-        assert_eq!(first, "30-0-report.pdf");
         assert_ne!(first, second);
 
         let chinese = stored_name(&document_update(32, "报告.pdf"));

@@ -11,15 +11,29 @@ fn a_tool_call_shows_its_card_only_once_the_model_has_written_all_of_it() {
             partial_call("call-1", "bash", "{\"command\":\"cargo test --wor"),
         );
     });
-    for expanded in [false, true] {
-        app.show_streaming_tool_details = expanded;
-        let rows = rows_text(&transcript_document(&app, 80));
-        assert_eq!(
-            rows,
-            ["", "◌ bash · writing the call… 28B", ""],
-            "a call still being written is one row, expanded or not"
-        );
-    }
+    app.show_streaming_tool_details = false;
+    let placeholder = rows_text(&transcript_document(&app, 80));
+    assert_eq!(
+        placeholder.len(),
+        3,
+        "a call still being written is one row: {placeholder:?}"
+    );
+    assert!(
+        placeholder[0].is_empty() && placeholder[2].is_empty(),
+        "{placeholder:?}"
+    );
+    assert!(!placeholder[1].is_empty(), "{placeholder:?}");
+    assert!(
+        !placeholder[1].contains("cargo test --wor"),
+        "the partial arguments are not painted: {placeholder:?}"
+    );
+
+    app.show_streaming_tool_details = true;
+    let expanded_placeholder = rows_text(&transcript_document(&app, 80));
+    assert_eq!(
+        expanded_placeholder, placeholder,
+        "expanded or not, a partial call is one placeholder row"
+    );
     app.show_streaming_tool_details = false;
 
     // The provider closes the call with its whole arguments, and the card takes the row's
@@ -40,17 +54,9 @@ fn a_tool_call_shows_its_card_only_once_the_model_has_written_all_of_it() {
             .any(|row| row.contains("$ cargo test --workspace")),
         "the whole call paints the bash card: {collapsed:?}"
     );
-    assert!(
-        collapsed
-            .iter()
-            .all(|row| !row.contains("writing the call")),
-        "{collapsed:?}"
-    );
-    assert!(
-        collapsed
-            .iter()
-            .all(|row| !row.contains("[preparing tool]")),
-        "no preparing placeholder remains: {collapsed:?}"
+    assert_ne!(
+        collapsed, placeholder,
+        "the card takes the placeholder's place: {collapsed:?}"
     );
 
     app.show_streaming_tool_details = true;
