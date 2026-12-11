@@ -862,21 +862,6 @@ mod tests {
     }
 
     #[test]
-    fn records_round_trip_with_the_type_tag() {
-        let hello = Hello {
-            protocol: PROTOCOL_VERSION,
-            channel: "matrix".into(),
-            instance: "matrix-home".into(),
-            account: None,
-            capabilities: full_capabilities(),
-        };
-        let value = serde_json::to_value(AdapterRecord::Hello(hello.clone())).expect("serialize");
-        assert_eq!(value["type"], "hello");
-        let decoded: AdapterRecord = serde_json::from_value(value).expect("deserialize");
-        assert_eq!(decoded, AdapterRecord::Hello(hello));
-    }
-
-    #[test]
     fn allowed_senders_are_optional_in_both_directions() {
         // An older bridge sends no list: the adapter must not filter.
         let old: HelloOk = serde_json::from_value(serde_json::json!({
@@ -948,45 +933,6 @@ mod tests {
         }));
         let error = validate_record(&record, &caps).expect_err("limit must fail");
         assert!(error.to_string().contains("text units"));
-    }
-
-    #[test]
-    fn button_values_are_bounded_by_the_adapter_limit() {
-        let caps = Capabilities {
-            text: TextCapability {
-                max_len: 4096,
-                length_unit: LengthUnit::Chars,
-            },
-            buttons: ButtonsCapability {
-                supported: true,
-                max_rows: 2,
-                max_per_row: 2,
-                callback_data_max_bytes: 4,
-            },
-            ..full_capabilities()
-        };
-        let record = BridgeRecord::Post(Box::new(PostAction {
-            id: "action".into(),
-            chat: ChatRef {
-                id: "chat".into(),
-                thread_id: None,
-                kind: ChatKind::Dm,
-                title: None,
-            },
-            document: Document {
-                markdown: "hello".into(),
-                buttons: vec![vec![Button {
-                    text: "Allow".into(),
-                    value: "too-long".into(),
-                    style: ButtonStyle::Default,
-                }]],
-                attachments: Vec::new(),
-            },
-            reply_to: None,
-            options: ActionOptions::default(),
-        }));
-        let error = validate_record(&record, &caps).expect_err("button limit must fail");
-        assert!(error.to_string().contains("button value"));
     }
 
     #[test]

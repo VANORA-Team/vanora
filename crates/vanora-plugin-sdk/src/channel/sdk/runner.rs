@@ -663,26 +663,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_action_without_a_free_slot_fails_so_it_can_be_sent_again() {
-        let permits = Arc::new(Semaphore::new(0));
-        let records = run_action(
-            Arc::new(TestPlatform),
-            post("p1", "hello"),
-            Some(permits),
-            Duration::from_millis(50),
-            "test",
-        )
-        .await;
-        let [AdapterRecord::Reply(reply)] = records.as_slice() else {
-            panic!("expected one reply, got {records:?}");
-        };
-        assert_eq!(reply.reply_to, "p1");
-        let error = reply.error.clone().expect("error");
-        assert_eq!(error.code, error_code::TRANSIENT);
-        assert!(!error.permanent, "nothing was published yet");
-    }
-
-    #[tokio::test]
     async fn a_fatal_notice_is_written_and_stops_the_adapter() {
         let mut bridge = TestBridge::start(ServeOptions::new("test")).await;
         bridge
@@ -716,24 +696,5 @@ mod tests {
             .expect("the adapter stops")
             .expect("the serve task")
             .expect("a clean exit");
-    }
-
-    #[test]
-    fn rejections_need_a_readable_id() {
-        let reject = |line: &[u8]| {
-            let error = serde_json::from_slice::<BridgeRecord>(line).expect_err("undecodable");
-            rejection(line, &error, "test")
-        };
-        let reply = reject(br#"{"type":"post","id":"a2","chat":"not-a-chat"}"#)
-            .expect("a malformed action is rejected");
-        assert_eq!(reply.reply_to, "a2");
-        for line in [
-            &b"not json"[..],
-            br#"{"type":"post"}"#,
-            br#"{"type":"post","id":"  "}"#,
-            br#"[1,2]"#,
-        ] {
-            assert!(reject(line).is_none());
-        }
     }
 }

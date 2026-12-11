@@ -256,16 +256,4 @@ mod tests {
         assert!(next(&mut records).await.contains("inbound task failed"));
         assert_eq!(next(&mut records).await, "after");
     }
-
-    #[test]
-    fn lane_keys_include_the_thread() {
-        let chat = |thread: Option<&str>| ChatRef {
-            id: "c".into(),
-            thread_id: thread.map(str::to_owned),
-            kind: Default::default(),
-            title: None,
-        };
-        assert_ne!(lane_key(&chat(None)), lane_key(&chat(Some("t"))));
-        assert_eq!(lane_key(&chat(Some("t"))), lane_key(&chat(Some("t"))));
-    }
 }

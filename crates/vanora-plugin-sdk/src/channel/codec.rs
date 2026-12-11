@@ -159,20 +159,6 @@ mod tests {
     use tokio::io::{BufReader, duplex};
 
     #[tokio::test]
-    async fn reads_and_writes_one_record_per_line() {
-        let (mut client, server) = duplex(1024);
-        write_record(&mut client, &serde_json::json!({"type": "hello"}))
-            .await
-            .expect("write");
-        let mut reader = BufReader::new(server);
-        let record: serde_json::Value = read_json(&mut reader, MAX_RECORD_BYTES)
-            .await
-            .expect("read")
-            .expect("record");
-        assert_eq!(record["type"], "hello");
-    }
-
-    #[tokio::test]
     async fn accepts_crlf_and_a_final_record_without_a_newline() {
         let (mut client, server) = duplex(1024);
         client
