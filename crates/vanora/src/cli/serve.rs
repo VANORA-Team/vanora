@@ -25,6 +25,8 @@ use crate::cli::{
     workspace_resource_options,
 };
 
+use super::shared_circle::HostArgs;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "vanora serve",
@@ -72,6 +74,9 @@ struct ServeArgs {
 
     #[arg(long, requires = "tls_cert", hide = true)]
     lan_pairing: bool,
+
+    #[command(flatten)]
+    shared_circles: HostArgs,
 }
 
 pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> {
@@ -102,6 +107,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
         .as_deref()
         .map(crate::im::ImConfig::load)
         .transpose()?;
+    let shared_circles = args.shared_circles.into_options()?;
 
     let tls = match (args.tls_cert.as_ref(), args.tls_key.as_ref()) {
         (Some(cert), Some(key)) => Some(crate::server::TlsConfig::from_pem_files(cert, key).await?),
@@ -316,48 +322,19 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
     };
 
     let grants_database = user_config_dir.join("grants.sqlite");
-    let result = match (tls, durable, args.lan_pairing) {
-        (Some(tls), durable, true) => {
-            crate::server::serve_lan(
-                listener,
-                sessions,
-                durable,
-                owner_token,
-                grants_database,
-                tls,
-            )
-            .await
-        }
-        (Some(tls), Some(durable), false) => {
-            crate::server::serve_tls(
-                listener,
-                sessions,
-                durable,
-                owner_token,
-                grants_database,
-                tls,
-            )
-            .await
-        }
-        (Some(tls), None, false) => {
-            crate::server::serve_tls_without_durable(
-                listener,
-                sessions,
-                owner_token,
-                grants_database,
-                tls,
-            )
-            .await
-        }
-        (None, Some(durable), false) => {
-            crate::server::serve(listener, sessions, durable, owner_token, grants_database).await
-        }
-        (None, None, false) => {
-            crate::server::serve_without_durable(listener, sessions, owner_token, grants_database)
-                .await
-        }
-        (None, _, true) => bail!("LAN pairing requires TLS"),
-    };
+    let result = crate::server::serve_inner(
+        listener,
+        sessions,
+        durable,
+        owner_token,
+        grants_database,
+        crate::server::ServeOptions {
+            tls,
+            lan_pairing: args.lan_pairing,
+            shared_circles,
+        },
+    )
+    .await;
     if let Some(im_bridge) = im_bridge {
         im_bridge.stop().await;
     }

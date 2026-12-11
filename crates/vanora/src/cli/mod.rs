@@ -39,6 +39,9 @@ mod plugin_cmd;
 mod remote_control;
 mod rpc;
 mod serve;
+mod shared_circle;
+
+pub(crate) use remote_control::start_circle_core;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum RunMode {
@@ -244,7 +247,7 @@ impl RuntimeArgs {
     name = "vanora",
     version,
     about = "Rust coding agent: TUI by default, headless CLI and server available",
-    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --host <name> [--workspace <path>], --server <url>, --server-token <token>, --participant-name <name>, --session <id>, --new-session, --use-theme <name>.\nSaved history: vanora search [QUERY] [--tool-dir PATH]\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\nBackground host: vanora remote-control [start|status|stop|tasks]\nWorkspace trust: vanora workspace-trust [status|trust|restrict|list] [PATH]\nChat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. Type /im in the TUI for guided setup, or see docs/im.md.\nModel catalogs: vanora update --models.\nOS sandbox: vanora sandbox status.",
+    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --host <name> [--workspace <path>], --server <url>, --server-token <token>, --participant-name <name>, --session <id>, --new-session, --use-theme <name>.\nSaved history: vanora search [QUERY] [--tool-dir PATH]\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\nBackground host: vanora remote-control [start|status|stop|tasks]\nDevice circles: vanora circle --help\nWorkspace trust: vanora workspace-trust [status|trust|restrict|list] [PATH]\nChat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. Type /im in the TUI for guided setup, or see docs/im.md.\nModel catalogs: vanora update --models.\nOS sandbox: vanora sandbox status.",
     group(ArgGroup::new("offline_session_action")
         .args(["list_sessions", "export"])
         .conflicts_with_all([
@@ -615,6 +618,13 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
     if argv.get(1).is_some_and(|argument| argument == "daemon") {
         let program = argv.first().cloned().unwrap_or_else(|| "vanora".into());
         return daemon::run(std::iter::once(program).chain(argv.into_iter().skip(2))).await;
+    }
+
+    if argv.get(1).is_some_and(|argument| argument == "circle") {
+        return shared_circle::run(shared_circle::CircleArgs::parse_from(
+            argv.into_iter().skip(1),
+        ))
+        .await;
     }
 
     if argv

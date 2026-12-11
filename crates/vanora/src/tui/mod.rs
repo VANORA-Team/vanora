@@ -158,7 +158,7 @@ use widgets::{markdown::MarkdownLayout, status::SearchButton, text};
 
 pub(crate) use draw::*;
 pub(crate) use history_search::run_history_search;
-pub(crate) use hosts::{HostTransport, PairingInvite, RemoteOptions};
+pub(crate) use hosts::{HostTransport, PairingInvite, RemoteOptions, pair_relay_host_from_cli};
 pub(crate) use pairing_qr::PairingQr;
 pub(crate) use pickers::{permission_settings, permission_settings_description};
 pub(crate) use run::{resume_local_session, run};

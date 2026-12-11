@@ -24,6 +24,8 @@ use crossterm::{
 };
 use url::{Host, Url};
 
+use super::shared_circle::HostArgs;
+
 #[derive(Debug, Parser)]
 #[command(
     bin_name = "vanora remote-control",
@@ -38,7 +40,7 @@ pub(super) struct RemoteControlArgs {
 enum Command {
     /// Start the host Core as a detached process.
     #[command(visible_alias = "enable")]
-    Start(StartArgs),
+    Start(Box<StartArgs>),
     /// Show the host Core's URL and process ID.
     Status,
     /// Print a one-time invitation to this Core.
@@ -47,6 +49,12 @@ enum Command {
         #[arg(long)]
         relay: bool,
         /// Host name shown to the paired device. Defaults to the system hostname.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Read a Relay pairing code from stdin and save the paired host for --host.
+    PairWith {
+        /// Name that the host will see while approving this device.
         #[arg(long)]
         name: Option<String>,
     },
@@ -95,6 +103,8 @@ struct StartArgs {
     /// Set the host approval policy for new sessions.
     #[arg(long, value_name = "POLICY")]
     approval_policy: Option<crate::runtime::permissions::ApprovalPolicy>,
+    #[command(flatten)]
+    shared_circles: HostArgs,
 }
 
 pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
@@ -104,7 +114,7 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
             if args.lan && args.listen.is_none() {
                 args.listen = RemoteOptions::load()?.listen_address()?;
             }
-            start(&path, args, false).await?;
+            start(&path, *args, false).await?;
             crate::cli::daemon::daemon_status(&path)
         }
         Command::Status => crate::cli::daemon::daemon_status(&path),
@@ -119,6 +129,18 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
         Command::Pair { relay: false, name } => {
             let invite = create_invitation(&path, name.or(RemoteOptions::load()?.hostname)).await?;
             print_invitation(&invite)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::PairWith { name } => {
+            let mut code = String::new();
+            if io::stdin().is_terminal() {
+                eprintln!("Enter the Relay pairing code:");
+            }
+            io::stdin().read_line(&mut code)?;
+            let device =
+                name.unwrap_or_else(|| gethostname::gethostname().to_string_lossy().into_owned());
+            let host = crate::tui::pair_relay_host_from_cli(code.trim(), device).await?;
+            println!("{host}");
             Ok(ExitCode::SUCCESS)
         }
         Command::Devices => {
@@ -318,6 +340,7 @@ async fn start(path: &Path, mut args: StartArgs, allow_loopback_pairing: bool) -
             forwarded.extend([flag.into(), value]);
         }
     }
+    args.shared_circles.forward(&mut forwarded)?;
     crate::cli::daemon::start_daemon(path, &forwarded, Some(&expected)).await?;
     if args.lan {
         let (_, _, client) = pairing_admin(path)?;
@@ -474,17 +497,55 @@ fn pairing_admin(path: &Path) -> Result<(String, String, RemoteServerClient)> {
     let ip = host_ip(&Url::parse(&endpoint.url)?)?;
     let pem = fs::read_to_string(identity_path(path, ip))
         .context("start the host with `vanora remote-control start --lan`")?;
-    let marker = "-----END CERTIFICATE-----";
-    let (public, _) = pem
-        .split_once(marker)
-        .context("invalid LAN identity file")?;
-    let certificate = format!("{public}{marker}\n");
+    let certificate = pairing_certificate(&pem)?;
     let client = RemoteServerClient::with_core_pairing_certificate(
         &endpoint.url,
         endpoint.token,
         &certificate,
     )?;
     Ok((endpoint.url, certificate, client))
+}
+
+fn pairing_certificate(pem: &str) -> Result<String> {
+    let marker = "-----END CERTIFICATE-----";
+    let (public, _) = pem
+        .split_once(marker)
+        .context("invalid LAN identity file")?;
+    Ok(format!("{public}{marker}\n"))
+}
+
+pub(super) fn local_owner_client(path: &Path) -> Result<RemoteServerClient> {
+    let endpoint = crate::cli::daemon::live_daemon_endpoint(path)?
+        .context("start the local Core with `vanora remote-control start`")?;
+    let url = Url::parse(&endpoint.url)?;
+    if url.scheme() == "https"
+        && let Ok(ip) = host_ip(&url)
+    {
+        let identity = identity_path(path, ip);
+        if identity.try_exists()? {
+            let certificate = pairing_certificate(&fs::read_to_string(identity)?)?;
+            return RemoteServerClient::with_additional_ca_pem(
+                &endpoint.url,
+                endpoint.token,
+                certificate.as_bytes(),
+            );
+        }
+    }
+    RemoteServerClient::new(&endpoint.url, endpoint.token)
+}
+
+pub(crate) async fn start_circle_core(workspace: &Path) -> Result<RemoteServerClient> {
+    let path = crate::runtime::daemon::daemon_file_path()?;
+    if crate::cli::daemon::live_daemon_endpoint(&path)?.is_none() {
+        let args = [
+            "--listen".into(),
+            "127.0.0.1:0".into(),
+            "--tool-dir".into(),
+            workspace.as_os_str().into(),
+        ];
+        crate::cli::daemon::start_daemon(&path, &args, None).await?;
+    }
+    local_owner_client(&path)
 }
 
 pub(super) fn advertised_url(raw: &str) -> Result<String> {

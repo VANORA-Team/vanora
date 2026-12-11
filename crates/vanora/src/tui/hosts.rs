@@ -1510,29 +1510,15 @@ impl Hosts {
                 let device = env::var("COMPUTERNAME")
                     .or_else(|_| env::var("HOSTNAME"))
                     .unwrap_or_else(|_| "Vanora TUI".to_owned());
-                let (name, credentials) = match transport {
+                match transport {
                     HostTransport::Lan => {
                         let invitation = LanInvitation::from_pairing_input(&link).await?;
                         let name = invitation.name.clone();
-                        (name, PairedHost::Lan(invitation.pair(device).await?))
+                        let credentials = PairedHost::Lan(invitation.pair(device).await?);
+                        save_pairing(name, credentials, reserved).await
                     }
-                    HostTransport::Relay => {
-                        let options = RemoteOptions::load()?;
-                        let settings =
-                            RelaySettings::from_configured_url(options.relay_url.as_deref())?;
-                        let (name, credentials) = RelayPairingCode::parse(&link)?
-                            .pair(&settings, device, || {
-                                Box::pin(crate::runtime::resolve_vanora_relay_token())
-                            })
-                            .await?;
-                        (name, PairedHost::Relay(credentials))
-                    }
-                };
-                tokio::task::spawn_blocking(move || {
-                    let name = save_paired_host(name, &credentials, &reserved)?;
-                    Ok::<_, anyhow::Error>((name, credentials))
-                })
-                .await?
+                    HostTransport::Relay => pair_relay_host(&link, device, reserved).await,
+                }
             }
             .await
             .map_err(|error| {
@@ -1727,6 +1713,42 @@ fn save_paired_host(
     staged.as_file().sync_all()?;
     staged.persist(&path).context("save paired host")?;
     Ok(name)
+}
+
+pub(crate) async fn pair_relay_host_from_cli(link: &str, device: String) -> Result<String> {
+    let reserved = load_profiles()?
+        .into_iter()
+        .filter_map(|(name, profile)| matches!(profile, HostProfile::Configured(_)).then_some(name))
+        .collect();
+    let (name, _) = pair_relay_host(link, device, reserved).await?;
+    Ok(name)
+}
+
+async fn pair_relay_host(
+    link: &str,
+    device: String,
+    reserved: HashSet<String>,
+) -> Result<(String, PairedHost)> {
+    let options = RemoteOptions::load()?;
+    let settings = RelaySettings::from_configured_url(options.relay_url.as_deref())?;
+    let (name, credentials) = RelayPairingCode::parse(link)?
+        .pair(&settings, device, || {
+            Box::pin(crate::runtime::resolve_vanora_relay_token())
+        })
+        .await?;
+    save_pairing(name, PairedHost::Relay(credentials), reserved).await
+}
+
+async fn save_pairing(
+    name: String,
+    credentials: PairedHost,
+    reserved: HashSet<String>,
+) -> Result<(String, PairedHost)> {
+    tokio::task::spawn_blocking(move || {
+        let name = save_paired_host(name, &credentials, &reserved)?;
+        Ok((name, credentials))
+    })
+    .await?
 }
 
 fn validate_host_url(raw: &str) -> Result<()> {
