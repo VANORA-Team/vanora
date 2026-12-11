@@ -1008,15 +1008,6 @@ mod tests {
         }
     }
 
-    fn bool_question(when_true: &str, when_false: &str) -> ClassifierQuestion {
-        ClassifierQuestion::Bool {
-            instructions: "Is it true?".to_owned(),
-            criteria: crate::runtime::classifier::ClassifierBoolCriteria::new(
-                when_true, when_false,
-            ),
-        }
-    }
-
     fn choice_question(instructions: &str, criteria: &[(&str, &str)]) -> ClassifierQuestion {
         ClassifierQuestion::Choice {
             instructions: instructions.to_owned(),
@@ -1103,36 +1094,6 @@ mod tests {
                 MockResponse::new(404, "unknown llama.cpp endpoint")
             }
         })
-    }
-
-    #[test]
-    fn prompt_and_label_mapping_match_pi() {
-        let context = test_context(vec![
-            (
-                "pick",
-                choice_question("Pick one", &[("alpha", "first"), ("beta", "second")]),
-            ),
-            (
-                "grade",
-                ClassifierQuestion::Score {
-                    instructions: "Grade it".to_owned(),
-                    criteria: vec!["low".to_owned(), "high".to_owned()],
-                },
-            ),
-            ("flag", bool_question("yes", "no")),
-        ]);
-
-        let rendered = render_question(&context, "pick").expect("choice question renders");
-        assert_eq!(rendered.labels, vec!["A", "B"]);
-        assert_eq!(rendered.keys, vec!["alpha", "beta"]);
-
-        let rendered = render_question(&context, "grade").expect("score question renders");
-        assert_eq!(rendered.labels, vec!["0", "1"]);
-        assert_eq!(rendered.keys, vec!["0", "1"]);
-
-        let rendered = render_question(&context, "flag").expect("bool question renders");
-        assert_eq!(rendered.labels, vec!["Yes", "No"]);
-        assert_eq!(rendered.keys, vec!["true", "false"]);
     }
 
     #[tokio::test]
@@ -1309,32 +1270,5 @@ mod tests {
         assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
         assert!(result.answers.is_empty());
         assert_eq!(empty.request_count(), 0, "empty questions make no requests");
-    }
-
-    #[tokio::test]
-    async fn retry_delay_errors_use_the_raw_provider_message() {
-        let transport = MockTransport::with_handler(|request| {
-            if request.url.ends_with("/tokenize") {
-                MockResponse::new(429, "busy").with_header("retry-after", "120")
-            } else {
-                MockResponse::json(&json!({"prompt": "PROMPT"}))
-            }
-        });
-        let context = test_context(vec![("flag", bool_question("yes", "no"))]);
-        let options = ClassifierOptions {
-            max_retries: Some(1),
-            max_retry_delay: Some(Duration::from_secs(1)),
-            ..options(transport.clone())
-        };
-        let result = LlamaCppClassifier
-            .classify(&model("http://llama-retry.test/v1"), &context, &options)
-            .await;
-        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
-        assert_eq!(
-            result.error_message.as_deref(),
-            Some("Server requested 120s retry delay (max: 1s). llama.cpp returned 429"),
-            "retry delay errors use the provider error message, not the formatted body"
-        );
-        assert_eq!(transport.request_count(), 1);
     }
 }

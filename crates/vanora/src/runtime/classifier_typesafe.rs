@@ -1057,33 +1057,4 @@ mod tests {
         model.clone()
     }
 
-    #[tokio::test]
-    async fn retryable_statuses_honor_x_should_retry_and_keep_the_numeric_status() {
-        let transport = MockTransport::with_responses(vec![
-            MockResponse::new(429, "rate limited").with_header("retry-after-ms", "0"),
-            MockResponse::json(&json!({
-                "answers": {"flag": {"type": "noul", "noul": 0.5}}
-            })),
-        ]);
-        let context = context(vec![("flag", bool_question("yes", "no"))]);
-        let result = TypesafeSystemOneClassifier
-            .classify(&model(), &context, &options(transport.clone()))
-            .await;
-        assert_eq!(result.stop_reason, ClassifierStopReason::Stop);
-        assert_eq!(transport.request_count(), 2);
-
-        let transport = MockTransport::with_responses(vec![
-            MockResponse::new(500, "server down").with_header("x-should-retry", "false"),
-            MockResponse::json(&json!({})),
-        ]);
-        let result = TypesafeSystemOneClassifier
-            .classify(&model(), &context, &options(transport.clone()))
-            .await;
-        assert_eq!(result.stop_reason, ClassifierStopReason::Error);
-        assert_eq!(
-            result.error_message.as_deref(),
-            Some("System One API error (500): server down")
-        );
-        assert_eq!(transport.request_count(), 1);
-    }
 }

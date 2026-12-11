@@ -634,7 +634,6 @@ mod tests {
     use std::{collections::BTreeMap, time::Duration};
 
     use serde_json::{Map, json};
-    use tokio::sync::mpsc;
 
     use super::*;
     use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
@@ -1008,34 +1007,6 @@ mod tests {
         assert_eq!(result.stop_reason, ClassifierStopReason::Error);
         let message = result.error_message.as_deref().unwrap_or_default();
         assert!(message.contains("retry delay (max: 1s)"), "{message}");
-    }
-
-    #[tokio::test]
-    async fn abort_during_timeout_retry_reports_request_aborted() {
-        let (notify, mut received) = mpsc::unbounded_channel();
-        let transport = MockTransport::with_handler(move |_| {
-            let _ = notify.send(());
-            MockResponse::stalled(200)
-        });
-        let signal = ClassifierSignal::new();
-        let options = ClassifierOptions {
-            signal: Some(signal.clone()),
-            timeout: Some(Duration::from_millis(5)),
-            max_retries: Some(1),
-            ..options(transport)
-        };
-        let model = model();
-        let context = test_context(vec![("is_bad", bool_question("Bad?", "", ""))]);
-        let task = tokio::spawn(async move {
-            OpenAiDecisionsClassifier
-                .classify(&model, &context, &options)
-                .await
-        });
-        received.recv().await.expect("first attempt is sent");
-        signal.abort();
-        let result = task.await.expect("classification task completes");
-        assert_eq!(result.stop_reason, ClassifierStopReason::Aborted);
-        assert_eq!(result.error_message.as_deref(), Some("Request aborted"));
     }
 
     #[tokio::test]

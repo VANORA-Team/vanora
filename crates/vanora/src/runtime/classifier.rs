@@ -871,11 +871,6 @@ pub(crate) mod test_support {
             self
         }
 
-        pub(crate) fn with_body_error(mut self, message: impl Into<String>) -> Self {
-            self.body_error = Some(message.into());
-            self
-        }
-
         /// Keep the response body open without producing chunks until the caller times out or
         /// aborts.
         pub(crate) fn stalled(status: u16) -> Self {
