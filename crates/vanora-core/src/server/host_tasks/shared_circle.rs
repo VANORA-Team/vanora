@@ -1,5 +1,7 @@
 //! Owner-authorized publication and account-scoped access to shared workspaces.
 
+pub(super) mod relay;
+
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -18,9 +20,13 @@ use super::store::shared_circle::PublicationChange;
 use super::{ServerState, TaskError};
 
 pub(super) fn routes(router: Router<ServerState>) -> Router<ServerState> {
-    router
+    scoped_routes(relay::owner_routes(router))
         .route("/v2/shared-circles/{circle}/publication", put(publish))
         .route("/v2/shared-circles/{circle}/credentials", post(credential))
+}
+
+fn scoped_routes(router: Router<ServerState>) -> Router<ServerState> {
+    router
         .route("/v2/shared-circles/{circle}/workspaces", get(workspaces))
         .route("/v2/shared-circles/{circle}/tasks", get(tasks))
         .route(
@@ -40,6 +46,14 @@ async fn publish(
     Json(request): Json<SharedCirclePublication>,
 ) -> Result<StatusCode, TaskError> {
     authorize(&headers, &state.owner_token)?;
+    apply_publication(state, circle, request).await
+}
+
+async fn apply_publication(
+    state: ServerState,
+    circle: Uuid,
+    request: SharedCirclePublication,
+) -> Result<StatusCode, TaskError> {
     if request.revision == 0
         || request.member_account_ids.len() > 256
         || request.workspaces.len() > 64

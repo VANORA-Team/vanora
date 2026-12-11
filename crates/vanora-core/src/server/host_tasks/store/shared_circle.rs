@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::protocol::host_task::HostTaskRecord;
 use crate::protocol::shared_circle::{
-    SharedCircleCredential, SharedCirclePublication, SharedWorkspace,
+    SharedCircleCredential, SharedCirclePublication, SharedWorkspace, SharedWorkspacePublication,
 };
 use crate::server::{grants::token_digest, sync::mutex_lock};
 
@@ -71,6 +71,31 @@ pub(in crate::server::host_tasks) enum PublicationChange {
 }
 
 impl Store {
+    pub(in crate::server::host_tasks) fn circle_revision(&self, circle: Uuid) -> Result<u64> {
+        let connection = mutex_lock(&self.connection);
+        Ok(read_publication(&connection, circle)?.map_or(0, |publication| publication.revision))
+    }
+
+    pub(in crate::server::host_tasks) fn validate_circle_workspaces(
+        &self,
+        circle: Uuid,
+        workspaces: Vec<SharedWorkspacePublication>,
+        control_dir: &Path,
+    ) -> Result<()> {
+        let connection = mutex_lock(&self.connection);
+        let previous = read_publication(&connection, circle)?;
+        prepare_publication(
+            SharedCirclePublication {
+                revision: 0,
+                member_account_ids: Default::default(),
+                workspaces,
+            },
+            previous.as_ref(),
+            control_dir,
+        )?;
+        Ok(())
+    }
+
     /// Preserve the latest revision even when a circle has no shares. This
     /// prevents an earlier controller update from re-publishing a removed host.
     pub(in crate::server::host_tasks) fn publish_circle(
@@ -275,7 +300,6 @@ fn read_publication(connection: &Connection, circle: Uuid) -> Result<Option<Publ
 
 #[cfg(test)]
 mod tests {
-    use crate::protocol::shared_circle::SharedWorkspacePublication;
 
     use super::*;
 
