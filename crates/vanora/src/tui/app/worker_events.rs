@@ -112,6 +112,11 @@ impl App {
                     list.update(*update);
                 }
             }
+            UiEvent::HostCircleDevices(request, result) => {
+                if let Some(hosts::HostPicker::List(list)) = &mut self.host_picker {
+                    list.deliver(request, result);
+                }
+            }
             UiEvent::RelayPairingPending {
                 invitation_id,
                 device,

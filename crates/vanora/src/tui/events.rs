@@ -29,6 +29,10 @@ pub(crate) enum UiEvent {
         u64,
         Box<std::result::Result<shared_circles::Completion, String>>,
     ),
+    HostCircleDevices(
+        u64,
+        std::result::Result<hosts::directory::CircleDevices, String>,
+    ),
     HostTask(Box<host_tasks::Event>),
     PromptAutocompleteResults {
         request_id: u64,
@@ -869,6 +873,7 @@ pub(crate) enum Action {
     Respond(InteractionResponse),
     NewTab,
     OpenHost(String),
+    OpenCircleDevice(Box<shared_circles::Device>),
     HostTask(host_tasks::TaskAction),
     HostWorkspace(crate::tui::hosts::HostWorkspaceAction),
     OpenRemote,

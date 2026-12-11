@@ -2165,6 +2165,10 @@ async fn run_with_args(
                             .await;
                         continue;
                     }
+                    if let Action::OpenCircleDevice(device) = action {
+                        shared_circles::open_device(&mut tabs[active_tab], *device, &event_tx);
+                        continue;
+                    }
                     if let Action::HostTask(action) = action {
                         if matches!(action, host_tasks::TaskAction::Command(_)) {
                             tabs[active_tab].app.clear_prompt_text();
@@ -3786,6 +3790,7 @@ async fn run_with_args(
                             }
                         },
                         Action::OpenHost(_)
+                        | Action::OpenCircleDevice(_)
                         | Action::HostTask(_)
                         | Action::HostWorkspace(_)
                         | Action::PairHost(..)

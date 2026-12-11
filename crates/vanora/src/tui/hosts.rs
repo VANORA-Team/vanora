@@ -18,6 +18,7 @@ use super::{trust_prompt::WorkspaceTrustMode, *};
 
 mod advanced;
 pub(crate) mod devices;
+pub(crate) mod directory;
 pub(crate) use advanced::Advanced;
 pub use advanced::RemoteOptions;
 
@@ -83,11 +84,7 @@ struct RelayApproval {
 }
 
 pub(crate) enum HostPicker {
-    List {
-        names: Vec<String>,
-        selected: usize,
-        can_review: bool,
-    },
+    List(Box<directory::Picker>),
     RemoteMenu {
         selected: usize,
     },
@@ -187,28 +184,13 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
         return None;
     }
     match picker {
-        HostPicker::List {
-            names,
-            selected,
-            can_review,
-        } => match key.code {
-            KeyCode::Up => *selected = selected.saturating_sub(1),
-            KeyCode::Down => {
-                *selected =
-                    (*selected + 1).min((names.len() + usize::from(*can_review)).saturating_sub(1))
+        HostPicker::List(list) => {
+            let action = list.handle_key(key.code);
+            if matches!(action, Action::OpenHost(_) | Action::HostWorkspace(_)) {
+                app.host_picker = None;
             }
-            KeyCode::Enter => {
-                if let Some(name) = names.get(*selected).cloned() {
-                    app.host_picker = None;
-                    return Some(Action::OpenHost(name));
-                }
-                if *can_review {
-                    app.host_picker = None;
-                    return Some(Action::HostWorkspace(HostWorkspaceAction::ReviewCurrent));
-                }
-            }
-            _ => {}
-        },
+            return Some(action);
+        }
         HostPicker::RemoteMenu { selected } => match key.code {
             KeyCode::Up => *selected = selected.saturating_sub(1),
             KeyCode::Down => *selected = (*selected + 1).min(REMOTE_ADVANCED),
@@ -517,36 +499,7 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
     let mut feedback_rows = None;
     let mut mouse_rows = Vec::new();
     match picker {
-        HostPicker::List {
-            names,
-            selected,
-            can_review,
-        } => {
-            let visible = max_rows.saturating_sub(rows.len()).clamp(1, 7);
-            for (index, name) in names
-                .iter()
-                .map(String::as_str)
-                .chain(can_review.then_some("Workspace trust…"))
-                .enumerate()
-                .skip(selected.saturating_sub(visible - 1))
-                .take(visible)
-            {
-                let (token, prefix) = if index == *selected {
-                    ("accent", "› ")
-                } else {
-                    ("text", "  ")
-                };
-                rows.push(row(token, &format!("{prefix}{name}")));
-            }
-            if names.is_empty() && !can_review {
-                rows.push(row(
-                    "dim",
-                    "No saved hosts · Use /remote to pair · Esc close",
-                ));
-            } else {
-                rows.push(row("dim", "↑/↓ select · Enter open · Esc close"));
-            }
-        }
+        HostPicker::List(list) => return list.render(width, max_rows),
         HostPicker::RemoteMenu { selected } => {
             rows[1] = row("accent", "── Remote connections ──");
             let menu_rows = REMOTE_ADVANCED + 1;
@@ -1253,19 +1206,18 @@ impl Hosts {
         event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {
         if name.is_empty() {
-            tabs[*active].app.cancel_prompt_autocomplete();
-            tabs[*active].app.host_picker = Some(HostPicker::List {
-                names: self
-                    .autocomplete
-                    .iter()
-                    .map(|item| item.value.clone())
-                    .collect(),
-                selected: 0,
-                can_review: tabs[*active].local_resources.is_some()
-                    || (tabs[*active].remote_workspace.is_some()
-                        && matches!(self.mode(&tabs[*active]), SessionMode::Remote(remote)
-                        if remote.access.session_id().is_none())),
-            });
+            let tab = &mut tabs[*active];
+            tab.app.cancel_prompt_autocomplete();
+            let can_review = tab.local_resources.is_some()
+                || (tab.remote_workspace.is_some()
+                    && matches!(self.mode(tab), SessionMode::Remote(remote)
+                    if remote.access.session_id().is_none()));
+            let mut list = directory::Picker::new(
+                self.autocomplete.iter().map(|item| item.value.clone()),
+                can_review,
+            );
+            list.load_circles(tab, event_tx);
+            tab.app.host_picker = Some(HostPicker::List(Box::new(list)));
             return;
         }
         let (name, path) = name
