@@ -764,58 +764,6 @@ async fn bash_rejects_explicit_wait_commands_but_allows_literal_data() -> Result
 
 #[cfg(unix)]
 #[tokio::test]
-async fn bash_handoff_keeps_a_split_utf8_sequence() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let root = directory.path().canonicalize()?;
-    let executor = LocalToolCommandExecutor::default();
-    let cancellation = CancellationToken::new();
-    let mut emit = |_event: AgentEvent| Ok(());
-    let start = run_shell(
-        &json!({
-            "command": "printf '\\342'; IFS= read -r line; printf '\\202\\254'",
-            "yieldMs": 250
-        }),
-        &root,
-        &executor,
-        None,
-        &cancellation,
-        "call-bash-utf8",
-        &mut emit,
-    )
-    .await?;
-    let session_id = process_session_id(&start.content);
-    let mut output = start.content;
-    let written = run_write_stdin(
-        &json!({"sessionId": session_id, "chars": "continue\n", "yieldMs": 0}),
-        &executor,
-        &cancellation,
-        "call-process-utf8-input",
-        &mut emit,
-    )
-    .await?;
-    output.push_str(&written.content);
-    // The final bytes are read once after the write that releases the shell;
-    // the first byte was decoded in an earlier read, so this still covers a
-    // UTF-8 sequence split across reads.
-    let read = run_write_stdin(
-        &json!({"sessionId": session_id, "yieldMs": 5000}),
-        &executor,
-        &cancellation,
-        "call-process-utf8",
-        &mut emit,
-    )
-    .await?;
-    output.push_str(&read.content);
-    assert!(output.contains('€'), "decoded output was {output:?}");
-    assert!(
-        !output.contains('\u{fffd}'),
-        "decoded output was {output:?}"
-    );
-    Ok(())
-}
-
-#[cfg(unix)]
-#[tokio::test]
 async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?;

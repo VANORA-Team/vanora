@@ -2479,6 +2479,78 @@ fn configure_process_group(_command: &mut Command) {}
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_handoff_keeps_a_split_utf8_sequence() -> Result<()> {
+        async fn wait_for_change(
+            session: &LocalCommandSession,
+            ready: impl Fn(&LocalCommandSessionState) -> bool,
+        ) {
+            loop {
+                let changed = session.notify.notified();
+                {
+                    let state = session.state.lock().await;
+                    if ready(&state) {
+                        return;
+                    }
+                }
+                changed.await;
+            }
+        }
+
+        let executor = LocalToolCommandExecutor::default();
+        let directory = tempfile::tempdir()?;
+        let started = executor
+            .start_session(ToolCommandSessionStart {
+                command: r"printf '\342'; IFS= read -r line; printf '\202\254'".to_owned(),
+                working_directory: executor.working_directory(directory.path()).await?,
+                initial_wait: Duration::ZERO,
+                timeout: None,
+                tty: false,
+                sandbox_permissions: SandboxPermissions::UseDefault,
+            })
+            .await?;
+        let id = started.id.clone();
+        let session = executor.get_session(&id).await?;
+        // The shell keeps the rest of the character behind a read from stdin.
+        let prefix = if started.stdout.is_empty() {
+            wait_for_change(&session, |state| {
+                state.has_buffered_output() || state.exit_code.is_some()
+            })
+            .await;
+            executor.read_session(&id, Duration::ZERO).await?
+        } else {
+            started
+        };
+        assert!(
+            !prefix.stdout.is_empty(),
+            "the shell did not emit the prefix"
+        );
+        let mut output = prefix.combined_output_text.context("foreground output")?;
+
+        executor.mark_session_backgrounded(&id);
+        let written = executor.write_session(&id, b"continue\n".to_vec()).await?;
+        output.push_str(
+            written
+                .combined_output_text
+                .as_deref()
+                .context("write output")?,
+        );
+        wait_for_change(&session, |state| {
+            state.exit_code.is_some() && state.readers_remaining == 0
+        })
+        .await;
+        let final_read = executor.read_session(&id, Duration::ZERO).await?;
+        output.push_str(
+            final_read
+                .combined_output_text
+                .as_deref()
+                .context("final output")?,
+        );
+        assert_eq!(output, "€");
+        Ok(())
+    }
+
     #[test]
     fn x11_accessibility_bus_requires_a_single_local_endpoint() {
         for (address, accepted) in [
