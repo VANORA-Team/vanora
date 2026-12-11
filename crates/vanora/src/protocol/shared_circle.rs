@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::host_task::HostTaskStatus;
 
-/// The trusted host controller applies newer revisions after verifying the
+/// The trusted host controller applies consecutive revisions after verifying
 /// circle membership with the official service. Empty sets unpublish a circle.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

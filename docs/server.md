@@ -186,11 +186,11 @@ The host controller calls these routes using the Core owner token:
 | `PUT /v2/shared-circles/{circle}/publication` | `revision`, `memberAccountIds`, `workspaces` containing `id`, `name`, and a canonical local `path` for each published workspace. |
 | `POST /v2/shared-circles/{circle}/credentials` | `accountId` of the verified member. Returns a five-minute `bearerToken` and `expiresAtMs`. |
 
-Use UUIDs for circle, account, workspace, and task IDs. Send the complete host
-publication at a strictly increasing revision. Retrying the current revision
-with the same content is safe. Publish an empty workspace list to withdraw the
-whole device from that circle. Core retains the revision to reject replayed
-updates.
+Use UUIDs for circle, account, workspace, and task IDs. Increment the revision
+by one for each change after the initial publication. Send updates in order so
+Core can apply every revocation even if a member later rejoins. Retrying the
+current revision with the same content is safe. Publish an empty workspace list
+to withdraw the whole device from that circle.
 
 The member calls these routes using the issued circle bearer token:
 
