@@ -82,10 +82,12 @@ impl Store {
         let mut connection = mutex_lock(&self.connection);
         let transaction = connection.transaction()?;
         let previous = read_publication(&transaction, circle)?;
-        if previous
-            .as_ref()
-            .is_some_and(|previous| request.revision < previous.revision)
-        {
+        // After the initial publication, apply changes in order. A revision
+        // that removes a member must take effect even if the member rejoins.
+        if previous.as_ref().is_some_and(|previous| {
+            request.revision != previous.revision
+                && previous.revision.checked_add(1) != Some(request.revision)
+        }) {
             return Ok(Ok(PublicationChange::Conflict));
         }
         let publication = match prepare_publication(request, previous.as_ref(), control_dir) {
@@ -323,6 +325,7 @@ mod tests {
                 .circle_workspaces(Uuid::new_v4(), &bob_token)?
                 .is_none()
         );
+        assert!(!publish(&store, 3, &[alice, bob])?);
         assert!(publish(&store, 2, &[bob])?);
         assert!(store.circle_workspaces(circle, &alice_token)?.is_none());
         assert!(store.circle_workspaces(circle, &bob_token)?.is_some());
