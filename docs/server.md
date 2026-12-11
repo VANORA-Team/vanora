@@ -48,9 +48,11 @@ in **Advanced…** or `VANORA_RELAY_URL` on both machines. Set
 - **Client** — choose **Pair with a Relay host**, enter the code, and press
   **Enter**. Vanora checks the code on the configured Relay with the client's
   local credentials.
-- **Headless host** — `vanora remote-control pair --relay` prints the code.
+- **Headless host** — `vanora remote-control pair --relay` prints the code. On the controller, run `vanora remote-control pair-with` and enter the code. This saves the host profile for `vanora --host <name>`.
   `vanora remote-control pending` shows the incoming request ID. Use
   `vanora remote-control approve <id>` or `vanora remote-control decline <id>`.
+
+Devices paired through the retired Relay personal-circle protocol need a fresh pairing code after upgrading the host and controller.
 
 On the official Relay, setting `"relay_auto_approve_same_account": true` in
 the host's `~/.vanora/remote.json` automatically approves requests from the
@@ -171,9 +173,9 @@ Host-task HTTP API (owner or paired device):
 - `GET /v2/host-tasks/{id}` (record + pending interactions) and
   `DELETE /v2/host-tasks/{id}` (request cancellation)
 
-### Shared circle host API
+### Device circle host API
 
-Core can publish individual workspaces to multiple shared circles. The trusted
+Core can publish this computer to multiple device circles with independently scoped workspaces. The trusted
 host controller supplies each circle's verified Vanora account IDs and the
 workspaces the device owner chose to share. Core scopes task access to the
 circle and account. The same account can use a fresh credential on another
@@ -210,9 +212,63 @@ become a shared workspace.
 Removing a member, withdrawing a workspace, or replacing its path stops
 affected tasks when Core receives the updated publication.
 A member's lost connection or expired credential leaves already-running tasks active.
-Desktop uses the configured Relay and OAuth deployment for invitations and ordered publication updates.
-The local owner-only `/v2/shared-circle-relay/{circle}` API publishes a selection, `/refresh` applies pending updates, and `/request` makes an encrypted request to a published device.
+Vanora uses the configured Relay for membership and ordered publication updates. Cross-account invitations require OAuth.
+The local owner-only `/v2/shared-circle-relay/{circle}` API publishes this computer, `/refresh` applies pending updates, and `/request` makes an encrypted request to a published device. `GET /v2/relay-workspaces` reads the local Relay workspace settings and `PUT` replaces them with an array of `{name, path}`. The host keeps the paths locally and checks the resulting permissions on every workspace and task request.
 The device's tunnel exposes the scoped workspace and task routes through a certificate-pinned TLS connection.
+
+#### Device circles in the TUI
+
+Sign in with `/login vanora`, then open `/circle`. To use a self-hosted Relay, open `/circle <relay-url> <token-file>` with either the static Token or the OAuth access token for that deployment. Core rereads that file for new requests and synchronization.
+
+- Open **Device default folders** and enter the directories this device can share across circles, one per line. An empty list closes access to all directories after you save it.
+- Open a circle and choose **Add this device** to add or update this computer in that circle:
+  - Choose **Use device default** to follow this device's complete default folder list automatically as it changes (ideal for a personal development circle).
+  - Choose **Choose specific folders for this circle** (or **Choose folders for this circle** before defaults are set) to share only selected paths in a team circle. When device defaults are set, the circle can use only directories that also appear in the default list; removing a directory from the default list applies to both circles and stops affected tasks.
+- Any circle member can generate a one-use invitation for another OAuth account. Joining grants access to the folders devices share in that circle. The TUI highlights invitations that grant access to devices using device defaults. Static-only Relay deployments use one account.
+- Select another member and choose **Remove member** to revoke their access and withdraw their devices from the circle. Choose **Leave circle** to remove your own account. The circle closes when the last member leaves.
+- Select a device you published and choose **Withdraw device** to stop sharing its folders in that circle.
+
+Select an online device to browse its workspaces and manage tasks. The circle and device screens refresh after Relay sends an online, offline, or publication event. Core keeps published devices synchronized in the background after the TUI closes.
+
+`/host` also lists published devices from your circles. Look for `[Circle]` and the circle name next to each device. If a device is shared in two circles, select the entry for the workspaces and tasks you want to access. Press Esc from the device menu to return to the host list. To list devices from a self-hosted Relay, open `/circle <relay-url> <token-file>` in the same tab first.
+
+#### Run a circle from the terminal
+
+Run `vanora circle list` to find joined circles and `vanora circle create "Team"` to create one. Run `vanora circle invite <circle-id>` and `vanora circle join <invitation>` to add an OAuth account. To restrict a code to one account, append its ID to the invite command. Use `--confirm-inherited-access` to explicitly approve an invitation that includes devices following their Relay workspace settings or to publish with inherited access in a circle that has other members.
+
+For a self-hosted Relay, pass `--relay URL --token-file FILE` to the circle commands that contact Relay. Save the deployment's static Token or current OAuth access token in `FILE`.
+
+On the host, start Core and set its local workspace permissions.
+
+```sh
+vanora remote-control start
+vanora circle relay-workspaces allowed-workspaces.json
+vanora circle publish <personal-circle-id>
+vanora circle publish <team-circle-id> team.json
+```
+
+`allowed-workspaces.json` contains the local list, for example `[{"name":"Project","path":"/absolute/path/to/project"}]`. Run `vanora circle relay-workspaces` without a file to inspect the list. Publishing without a manifest uses the computer’s name and follows the local list. Pass a manifest like `{"name":"Build machine"}` to use a custom name. To allow only one directory in the team circle, use this `team.json` manifest.
+
+```json
+{
+  "name": "Build machine",
+  "workspaces": [{"name":"Project","path":"/absolute/path/to/project"}]
+}
+```
+
+Core assigns stable workspace IDs and keeps paths on the host. To change the team selection, edit its manifest and publish it again. Core persists the sync settings after successful publication. To explicitly manage circles when running `vanora serve` or `vanora remote-control start`, you can repeat `--circle <circle-id>` and set `--circle-relay URL --circle-token-file FILE` for a self-hosted Relay. For CLI access to a foreground Core, set `VANORA_DAEMON_FILE` and pass the same path to `serve --daemon-file`.
+
+On a member's machine, `vanora circle devices <circle-id>` lists published devices and their online status. Add `--watch` for updates as they happen. Start a local Core with `vanora remote-control start` to access a device.
+
+```sh
+vanora circle device <circle-id> <host-id> workspaces
+vanora circle device <circle-id> <host-id> run <workspace-id> "Review this workspace"
+vanora circle device <circle-id> <host-id> tasks
+vanora circle device <circle-id> <host-id> status <task-id>
+vanora circle device <circle-id> <host-id> cancel <task-id>
+```
+
+Choose an explicit `--task-id <uuid>` when you want to retry a submission with the same ID and prompt after losing its response. Use `vanora circle withdraw <circle-id> <host-id>` to stop sharing a device.
 
 ### Remote provider credentials
 
