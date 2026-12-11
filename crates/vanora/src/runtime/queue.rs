@@ -120,27 +120,64 @@ pub enum BackgroundInput {
         author: Option<crate::protocol::MessageAuthor>,
     },
     Notification(String),
+    ProcessCompleted {
+        session_id: String,
+        exit_code: Option<i32>,
+        timed_out: bool,
+        output: String,
+        output_truncated: bool,
+    },
+    WorkflowCompleted(String),
 }
 
 impl BackgroundInput {
-    pub(crate) fn into_model_input(self) -> model::UserInput {
-        match self {
-            Self::Answer(text) => model::UserInput::text(text),
-            Self::AuthoredAnswer { text, author } => model::UserInput {
-                text,
-                images: Vec::new(),
-                kind: model::UserInputKind::User,
-                author,
-                intent: crate::protocol::MessageIntent::Command,
-            },
-            Self::Notification(text) => model::UserInput {
-                text,
-                images: Vec::new(),
-                kind: model::UserInputKind::Notification,
-                author: None,
-                intent: crate::protocol::MessageIntent::Command,
-            },
-        }
+    pub(crate) fn into_model_input(
+        self,
+        redactor: Option<&crate::runtime::privacy::SecretRedactor>,
+        collect_workflow: impl FnOnce(&str) -> Option<String>,
+    ) -> Option<model::UserInput> {
+        let redact = |text: String| match redactor {
+            Some(redactor) => redactor.redact_text(&text),
+            None => text,
+        };
+        let text = match self {
+            Self::Answer(text) => return Some(model::UserInput::text(text)),
+            Self::AuthoredAnswer { text, author } => {
+                return Some(model::UserInput {
+                    text,
+                    images: Vec::new(),
+                    kind: model::UserInputKind::User,
+                    author,
+                    intent: crate::protocol::MessageIntent::Command,
+                });
+            }
+            Self::Notification(text) => redact(text),
+            Self::ProcessCompleted {
+                session_id,
+                exit_code,
+                timed_out,
+                output,
+                output_truncated,
+            } => {
+                let result = serde_json::json!({
+                    "sessionId": session_id,
+                    "status": "exited",
+                    "exitCode": exit_code,
+                    "timedOut": timed_out,
+                    "output": redact(output),
+                    "outputTruncated": output_truncated,
+                });
+                format!("Background process finished:\n{result}")
+            }
+            Self::WorkflowCompleted(run_id) => redact(collect_workflow(&run_id)?),
+        };
+        Some(model::UserInput {
+            text,
+            images: Vec::new(),
+            kind: model::UserInputKind::Notification,
+            author: None,
+            intent: crate::protocol::MessageIntent::Command,
+        })
     }
 }
 
@@ -205,7 +242,7 @@ impl BackgroundInputSender {
 
     pub(crate) fn watch(
         self,
-        completion: impl Future<Output = Option<String>> + Send + 'static,
+        completion: impl Future<Output = Option<BackgroundInput>> + Send + 'static,
     ) -> bool {
         let Some(activity) = self.start_task() else {
             return false;
@@ -213,7 +250,7 @@ impl BackgroundInputSender {
         let runtime = self.runtime.clone();
         runtime.spawn(async move {
             if let Some(input) = completion.await {
-                let _ = self.send(BackgroundInput::Notification(input));
+                let _ = self.send(input);
             }
             drop(activity);
         });
@@ -973,6 +1010,8 @@ impl AgentQueueHandle {
         allow_follow_up: bool,
         image_resize: Option<&ModelImageResizeOptions>,
         cancellation: &CancellationToken,
+        redactor: Option<&crate::runtime::privacy::SecretRedactor>,
+        mut collect_workflow: impl FnMut(&str) -> Option<String>,
     ) -> Result<Vec<model::UserInput>> {
         let mut updates = self.subscribe();
         'select_inputs: loop {
@@ -982,11 +1021,16 @@ impl AgentQueueHandle {
                     return Ok(Vec::new());
                 }
                 if !cancellation.is_cancelled() && !state.background_input.is_empty() {
-                    return Ok(state
-                        .background_input
-                        .drain(..)
-                        .map(BackgroundInput::into_model_input)
-                        .collect());
+                    let background = std::mem::take(&mut state.background_input);
+                    drop(state);
+                    let inputs: Vec<_> = background
+                        .into_iter()
+                        .filter_map(|input| input.into_model_input(redactor, &mut collect_workflow))
+                        .collect();
+                    if inputs.is_empty() {
+                        continue 'select_inputs;
+                    }
+                    return Ok(inputs);
                 }
                 let (behavior, mode) = if allow_follow_up && state.steering.is_empty() {
                     (PromptBehavior::FollowUp, state.follow_up_mode)
@@ -1177,7 +1221,7 @@ mod tests {
         let run = queue.start(QueueRunState::Prompt, cancellation.clone())?;
         assert!(
             queue
-                .take_inputs_for_turn(true, None, &cancellation)
+                .take_inputs_for_turn(true, None, &cancellation, None, |_| None)
                 .await?
                 .is_empty()
         );
@@ -1195,7 +1239,7 @@ mod tests {
         );
         for text in ["earlier steering", "later follow-up"] {
             let drained = queue
-                .take_inputs_for_turn(true, None, &cancellation)
+                .take_inputs_for_turn(true, None, &cancellation, None, |_| None)
                 .await?;
             assert_eq!(drained.len(), 1);
             assert_eq!(drained[0].text, text);
@@ -1278,7 +1322,7 @@ mod tests {
         queue.steer("then continue");
         assert_eq!(queue.snapshot().steering, [command, "then continue"]);
         let inputs = queue
-            .take_inputs_for_turn(false, None, &CancellationToken::new())
+            .take_inputs_for_turn(false, None, &CancellationToken::new(), None, |_| None)
             .await?;
         assert_eq!(
             inputs

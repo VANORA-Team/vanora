@@ -859,7 +859,8 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
     .await?;
     let event = queue.next_background_input().await;
     let message = event
-        .into_model_input()
+        .into_model_input(None, |_| None)
+        .context("process completion input")?
         .into_message_with_class(None)
         .pi_event_value(0)?;
     assert_eq!(message["role"], "custom");
@@ -868,10 +869,11 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
         crate::runtime::RUNTIME_NOTIFICATION_TYPE
     );
     let event = message["content"].as_str().context("completion text")?;
-    assert!(
-        event.contains(id) && event.contains("\"exitCode\":7"),
-        "{event}"
-    );
+    let (_, payload) = event.split_once('\n').context("completion JSON")?;
+    let payload: Value = serde_json::from_str(payload)?;
+    assert_eq!(payload["sessionId"], id);
+    assert_eq!(payload["exitCode"], 7);
+    assert_eq!(payload["output"], "kept output");
     // Inspecting background snapshots does not drain the buffered output for write_stdin.
     let snapshots = executor.background_processes();
     assert_eq!(snapshots.len(), 1);

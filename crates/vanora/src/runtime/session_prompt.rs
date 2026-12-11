@@ -260,7 +260,20 @@ impl AgentSession {
         let _run = self
             .queue
             .start(QueueRunState::Prompt, cancellation.clone())?;
-        let input = input.into_model_input();
+        let redactor = self
+            .multi_user
+            .is_privacy_enforced()
+            .then_some(self.redactor.as_ref());
+        let Some(input) = input.into_model_input(redactor, |run_id| {
+            crate::runtime::workflow::collect_completion(
+                &self.workflows,
+                run_id,
+                &mut self.session_allowed_tools,
+                &mut *sink,
+            )
+        }) else {
+            return Ok(());
+        };
         self.run_prepared_prompt_authored(
             input.text,
             input.images,
@@ -1630,7 +1643,7 @@ mod queue_tests {
             .prompt("/greet Ada", Some(PromptBehavior::Steer))
             .unwrap();
         let ready = queue
-            .take_inputs_for_turn(true, None, &cancellation)
+            .take_inputs_for_turn(true, None, &cancellation, None, |_| None)
             .await
             .unwrap();
         assert_eq!(ready.len(), 1);
@@ -1684,7 +1697,7 @@ mod queue_tests {
                     .follow_up_with_raw_images("Clear this", vec![image.clone()])
                     .await
                     .unwrap();
-                let prepare = queue.take_inputs_for_turn(true, None, &cancellation);
+                let prepare = queue.take_inputs_for_turn(true, None, &cancellation, None, |_| None);
                 tokio::pin!(prepare);
                 assert!(futures_util::poll!(prepare.as_mut()).is_pending());
                 assert_eq!(queue.clear_queue().follow_up, ["Clear this"]);
@@ -1701,7 +1714,7 @@ mod queue_tests {
                     .follow_up_with_raw_images("Keep this", vec![image])
                     .await
                     .unwrap();
-                let prepare = queue.take_inputs_for_turn(true, None, &cancellation);
+                let prepare = queue.take_inputs_for_turn(true, None, &cancellation, None, |_| None);
                 tokio::pin!(prepare);
                 assert!(futures_util::poll!(prepare.as_mut()).is_pending());
                 cancellation.cancel();

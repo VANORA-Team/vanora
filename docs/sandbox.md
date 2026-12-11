@@ -34,6 +34,11 @@ process tree whose background processes terminate with it. Cancelled,
 timed-out, or failed commands release their sandbox session, and idle sandboxes
 close after 10 minutes or when the session ends.
 
+The model's `bash` tool rejects explicit delay commands such as `sleep` and
+standalone `wait`. For a running command, use `write_stdin` to inspect available
+output or send input. Sessions with completion delivery enabled receive the
+exit status and retained output automatically.
+
 Only shell commands run inside the OS sandbox; language servers run as the host
 user and request approval before starting in sandboxed sessions (see
 [lsp.md](lsp.md)). Windows AppContainers have no network capabilities, so

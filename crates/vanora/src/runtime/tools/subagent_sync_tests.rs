@@ -284,6 +284,8 @@ async fn default_background_subagent_retains_background_approval_channel() {
     let mut config = sync_test_config(&root, transport);
     config.agent_user_dir = fixture.path().join("data/agents");
     let manager = BackgroundSubagentManager::new();
+    let queue = AgentQueueHandle::new_detached();
+    queue.enable_background_input();
     let (interaction, mut requests) = InteractionClient::channel();
     let permission = || {
         ChildPermission::inherit(&SessionPermissions::new(
@@ -305,7 +307,7 @@ async fn default_background_subagent_retains_background_approval_channel() {
         &mut grants,
         &config,
         Some(&manager),
-        None,
+        Some(&queue),
         &cancellation,
     )
     .await
@@ -329,11 +331,12 @@ async fn default_background_subagent_retains_background_approval_channel() {
             PermissionDecision::AllowOnce,
         ))
         .unwrap();
-    let settled = manager
-        .wait(id, &cancellation, Some(Duration::from_secs(5)))
-        .await
-        .unwrap()
-        .unwrap();
+    let completion = queue.next_background_input().await;
+    let input = completion
+        .into_model_input(None, |_| None)
+        .expect("subagent completion input");
+    assert!(input.text.contains("bash finished"), "{}", input.text);
+    let settled = manager.snapshot(id).unwrap();
     assert_eq!(settled.status, BackgroundSubagentStatus::Completed);
     assert_eq!(settled.steps[0].output.as_deref(), Some("bash finished"));
 }

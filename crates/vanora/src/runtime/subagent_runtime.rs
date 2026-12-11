@@ -3612,13 +3612,13 @@ mod background_persistence_tests {
                     job_release.notified().await;
 
                     let steering = inbox
-                        .take_inputs_for_turn(false, None, &cancellation)
+                        .take_inputs_for_turn(false, None, &cancellation, None, |_| None)
                         .await?
                         .into_iter()
                         .map(|input| input.text)
                         .collect::<Vec<_>>();
                     let follow_up = inbox
-                        .take_inputs_for_turn(true, None, &cancellation)
+                        .take_inputs_for_turn(true, None, &cancellation, None, |_| None)
                         .await?
                         .into_iter()
                         .map(|input| input.text)

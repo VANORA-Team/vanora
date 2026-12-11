@@ -875,6 +875,15 @@ async fn run_prompt_body(
                         allow_follow_up,
                         image_resize_options(provider, auto_resize_images),
                         cancellation,
+                        redactor,
+                        |run_id| {
+                            crate::runtime::workflow::collect_completion(
+                                workflows,
+                                run_id,
+                                session_allowed_tools,
+                                &mut *sink,
+                            )
+                        },
                     )
                     .await?;
             }
@@ -2159,6 +2168,15 @@ async fn run_prompt_body(
                             true,
                             image_resize_options(provider, auto_resize_images),
                             cancellation,
+                            redactor,
+                            |run_id| {
+                                crate::runtime::workflow::collect_completion(
+                                    workflows,
+                                    run_id,
+                                    session_allowed_tools,
+                                    &mut *sink,
+                                )
+                            },
                         )
                         .await?;
                     if queued_for_turn.is_empty() {

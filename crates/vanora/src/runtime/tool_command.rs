@@ -171,25 +171,27 @@ pub enum ToolCommandSessionStatus {
     Exited { exit_code: Option<i32> },
 }
 
-/// Sends a terminal process status to the conversation that started it.
+/// Sends a terminal process result to the conversation that started it.
 pub struct ToolCommandCompletion(pub(crate) BackgroundInputSender);
 
 impl ToolCommandCompletion {
-    /// Watch for exit without reading or draining the command's output.
-    pub fn watch(
+    /// Use the retained output on exit without draining the command session.
+    pub(crate) fn watch(
         self,
         id: String,
+        tracker: BackgroundProcessTracker,
         exit: impl Future<Output = (Option<i32>, bool)> + Send + 'static,
     ) -> bool {
         self.0.watch(async move {
             let (exit_code, timed_out) = exit.await;
-            let status = serde_json::json!({
-                "sessionId": id,
-                "status": "exited",
-                "exitCode": exit_code,
-                "timedOut": timed_out,
-            });
-            Some(format!("Background process finished:\n{status}"))
+            let (output, output_truncated) = tracker.retained_output(&id);
+            Some(crate::runtime::BackgroundInput::ProcessCompleted {
+                session_id: id,
+                exit_code,
+                timed_out,
+                output,
+                output_truncated,
+            })
         })
     }
 }
@@ -604,6 +606,20 @@ impl BackgroundProcessTracker {
             .filter(|entry| entry.backgrounded)
             .with_context(|| format!("unknown background process {id:?}"))?;
         Ok(entry.exit_code.is_none())
+    }
+
+    fn retained_output(&self, id: &str) -> (String, bool) {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        inner
+            .entries
+            .get(id)
+            .map(|entry| {
+                (
+                    decode_preview_tail(&entry.preview, entry.truncated_front),
+                    entry.truncated_front,
+                )
+            })
+            .unwrap_or_default()
     }
 
     pub(crate) fn snapshots(&self) -> Vec<crate::protocol::BackgroundProcessSnapshot> {
@@ -1032,18 +1048,24 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
     ) -> ToolCommandFuture<'a, bool> {
         Box::pin(async move {
             let session = self.get_session(id).await?;
-            Ok(completion.watch(id.to_owned(), async move {
-                loop {
-                    let changed = session.notify.notified();
-                    {
-                        let state = session.state.lock().await;
-                        if let Some(exit_code) = state.exit_code {
-                            return (exit_code, state.timed_out);
+            Ok(
+                completion.watch(id.to_owned(), session.tracker.clone(), async move {
+                    let exit = loop {
+                        let changed = session.notify.notified();
+                        {
+                            let state = session.state.lock().await;
+                            if let Some(exit_code) = state.exit_code {
+                                break (exit_code, state.timed_out);
+                            }
                         }
-                    }
-                    changed.await;
-                }
-            }))
+                        changed.await;
+                    };
+                    // An exit can reach the watcher before the pipe readers publish
+                    // their last bytes to the retained output.
+                    wait_for_exit_readers(&session).await;
+                    exit
+                }),
+            )
         })
     }
 

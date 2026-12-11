@@ -124,8 +124,7 @@ pub(crate) fn coerce_call_for_known_tool(
 
 const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 
-pub(crate) const BACKGROUND_COMPLETION_GUIDANCE: &str =
-    "Delivery can start a new turn while the session is idle.";
+pub(crate) const BACKGROUND_COMPLETION_GUIDANCE: &str = "The result will be delivered to this session on completion and can start a new turn while idle.";
 
 const TOOL_OUTPUT_EVENT_MAX_DELTA_BYTES: usize = 8 * 1024;
 
@@ -1236,9 +1235,7 @@ async fn register_process_completion(
         .unwrap_or(false);
     if registered {
         details["completionNotification"] = json!(true);
-        result
-            .content
-            .push_str("\nAn exit notification will arrive in this session. ");
+        result.content.push('\n');
         result.content.push_str(BACKGROUND_COMPLETION_GUIDANCE);
     }
 }
@@ -2465,7 +2462,7 @@ async fn run_subagents(
         if let Some(target) = queue.and_then(AgentQueueHandle::background_sender)
             && target.watch(subagent_completion(manager.subscribe(), task_id))
         {
-            content.push_str(" A completion notification will arrive in this session. ");
+            content.push(' ');
             content.push_str(BACKGROUND_COMPLETION_GUIDANCE);
         }
         if let Some(warning) = &owns_warning {
@@ -2660,18 +2657,16 @@ async fn run_task_tool(
 async fn subagent_completion(
     mut runs: tokio::sync::watch::Receiver<Vec<BackgroundSubagentSnapshot>>,
     task_id: String,
-) -> Option<String> {
+) -> Option<crate::runtime::BackgroundInput> {
     loop {
-        let status = runs
-            .borrow_and_update()
-            .iter()
-            .find(|run| run.task_id == task_id)?
-            .status;
-        if status.is_terminal() {
-            return Some(format!(
-                "Background subagent task {task_id} is {}. Its result is available through task_get.",
-                status.as_str()
-            ));
+        {
+            let snapshots = runs.borrow_and_update();
+            let snapshot = snapshots.iter().find(|run| run.task_id == task_id)?;
+            if snapshot.status.is_terminal() {
+                return Some(crate::runtime::BackgroundInput::Notification(limit_output(
+                    format_background_snapshot(snapshot, true),
+                )));
+            }
         }
         runs.changed().await.ok()?;
     }

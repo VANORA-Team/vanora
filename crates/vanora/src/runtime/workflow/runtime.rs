@@ -28,8 +28,8 @@ use super::{
     history::{self, WorkflowAgentStepRecord, WorkflowOutcome, WorkflowRecord},
 };
 use crate::runtime::{
-    AgentEvent, AgentQueueHandle, CancellationToken, InteractionClient, SubagentConfig,
-    ToolCommandExecutor, ToolWorkspace,
+    AgentEvent, AgentQueueHandle, BackgroundInput, CancellationToken, InteractionClient,
+    SubagentConfig, ToolCommandExecutor, ToolWorkspace,
     codemode_declarations::to_codemode_identifier,
     js_sandbox::{
         MAX_OUTPUT_CHARS, MAX_OUTPUT_ITEMS, MAX_TOOL_QUEUE, ParsedSource, STALLED_CHECK_INTERVAL,
@@ -131,7 +131,6 @@ struct WorkflowRunShared {
     finished_elapsed_ms: Option<u64>,
     effects_applied: bool,
     delivered: Option<ToolResult>,
-    save_failed: bool,
 }
 
 #[derive(Clone)]
@@ -1014,9 +1013,6 @@ async fn start_with_seed(
                 {
                     result
                         .content
-                        .push_str("The session will receive a completion notification. ");
-                    result
-                        .content
                         .push_str(tools::BACKGROUND_COMPLETION_GUIDANCE);
                     result.content.push('\n');
                     if let Some(details) = &mut result.details {
@@ -1228,7 +1224,6 @@ fn spawn_workflow_run(
         };
         drop(run);
 
-        let mut save_failed = false;
         task_workflow.close();
         if outcome.result.is_error || task_cancellation.is_cancelled() {
             task_workflow.cancel();
@@ -1271,7 +1266,6 @@ fn spawn_workflow_run(
                 .context("workflow save task failed")
                 .and_then(|result| result)
             {
-                save_failed = true;
                 log::warn!("vanora: could not save workflow result: {error:#}");
                 append_workflow_note(
                     &mut outcome.result,
@@ -1284,7 +1278,6 @@ fn spawn_workflow_run(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.finished_elapsed_ms = Some(settled_elapsed);
         state.outcome = Some(Arc::new(outcome));
-        state.save_failed = save_failed;
         drop(state);
         task_notify.notify_waiters();
     });
@@ -1985,30 +1978,58 @@ fn elapsed_ms(started_at: StdInstant) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-async fn workflow_completion(record: Arc<WorkflowRunRecord>) -> Option<String> {
+/// Use the same result and one-time effects as an explicit result read. Calls
+/// made after a manual collection have no further model input to deliver.
+pub(crate) fn collect_completion(
+    registry: &WorkflowRegistry,
+    run_id: &str,
+    session_allowed_tools: &mut HashSet<String>,
+    mut emit_event: impl FnMut(AgentEvent) -> Result<()>,
+) -> Option<String> {
+    let record = registry.get(run_id)?;
+    let (outcome, apply_effects) = claim_run_outcome(&record)?;
+    if !apply_effects {
+        return None;
+    }
+    let result = consume_run_outcome(outcome, true, session_allowed_tools, &mut emit_event);
+    let result = tools::finalize_tool_result(remember_run_result(&record, result, true));
+    let status = if result.is_error {
+        "failed"
+    } else {
+        "finished"
+    };
+    let mut content = format!("Workflow {run_id} {status}.\n\n{}", result.content);
+    if let Some(path) = result
+        .details
+        .as_ref()
+        .and_then(|details| details["fullOutputPath"].as_str())
+    {
+        content.push_str(&format!("\nFull output: {path}"));
+    }
+    if result
+        .ordered_content
+        .iter()
+        .flatten()
+        .chain(result.content_blocks.iter())
+        .any(|block| matches!(block, crate::runtime::model::PiInputContent::Image(_)))
+    {
+        content.push_str("\nUse workflow result to retrieve the images from this completed run.");
+    }
+    Some(content)
+}
+
+async fn workflow_completion(record: Arc<WorkflowRunRecord>) -> Option<BackgroundInput> {
     loop {
         let notified = record.notify.notified();
-        let completion = {
+        let completed = {
             let state = record
                 .shared
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            state
-                .outcome
-                .as_ref()
-                .map(|outcome| (outcome.result.is_error, state.save_failed))
+            state.outcome.is_some()
         };
-        if let Some((is_error, save_failed)) = completion {
-            let status = if is_error { "failed" } else { "finished" };
-            let notice = if save_failed {
-                " Its result could not be saved and is available in this live session."
-            } else {
-                ""
-            };
-            return Some(format!(
-                "Workflow {} {status}.{notice} Output is available through workflow result.",
-                record.id
-            ));
+        if completed {
+            return Some(BackgroundInput::WorkflowCompleted(record.id.clone()));
         }
         tokio::select! {
             _ = record.cancellation.cancelled() => return None,

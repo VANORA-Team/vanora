@@ -129,8 +129,8 @@ argument strings at 8,000 chars.
 
 `task_get` returns status, effective `cwd`, `owns` paths, current activity,
 last event, and completed steps; optional `timeoutMs` (capped at 1,000 ms)
-waits briefly without cancelling the task. Live parent sessions receive a
-completion notification for background tasks started from the agent loop.
+waits briefly without cancelling the task. Live parent sessions receive the
+output or error when a background subagent started from the agent loop settles.
 Worktree branch/path metadata lives in the `subagent-worktrees` delivery
 manifest.
 
@@ -300,6 +300,8 @@ on line 1 via `// @options: {"timeout_ms": 120000}`.
   `yield_time_ms` and returns completed steps while others run), `cancel`
   (also triggered by `Esc` on the initiating turn; transitions `cancelling` →
   `cancelled` while retaining collected results).
+- Live sessions receive the workflow's completed text or error automatically.
+  Use `result` to retrieve images from a completed run.
 
 ### `web_fetch` and `web_search`
 

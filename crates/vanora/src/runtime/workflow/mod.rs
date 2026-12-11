@@ -10,8 +10,8 @@ mod runtime;
 use crate::runtime::tools::ToolResult;
 
 pub(crate) use self::runtime::{
-    WorkflowRegistry, cancel, result, resume, set_workflow_worker_limit, start, status,
-    workflow_runs,
+    WorkflowRegistry, cancel, collect_completion, result, resume, set_workflow_worker_limit, start,
+    status, workflow_runs,
 };
 pub use self::runtime::{WorkflowRunSnapshot, WorkflowRuns};
 
@@ -211,11 +211,16 @@ mod tests {
     async fn workflow_yield_returns_wf_prefixed_run_id_and_isolates_codemode_globals() {
         set_workflow_worker_limit(16);
         let mut host = TestHost::new();
-        let mut session = TestSession::default();
+        let queue = crate::runtime::AgentQueueHandle::new_detached();
+        queue.enable_background_input();
+        let mut session = TestSession {
+            queue: Some(queue.clone()),
+            ..Default::default()
+        };
         let started = run_workflow(
             &mut host,
             &mut session,
-            json!({"yield_time_ms": 0, "script": "return 7;"}),
+            json!({"yield_time_ms": 0, "script": "return 'workflow completion payload';"}),
             None,
             PermissionMode::Allow,
             &CancellationToken::new(),
@@ -227,6 +232,17 @@ mod tests {
         assert!(run_id.starts_with("wf-"), "{run_id}");
         let st = super::status(&session.workflows, &json!({"run_id": run_id}));
         assert!(!st.is_error, "{}", st.content);
+        let notification = queue.next_background_input().await;
+        let input = notification
+            .into_model_input(None, |id| {
+                super::collect_completion(&session.workflows, id, &mut session.allowed, |_| Ok(()))
+            })
+            .expect("completed run provides model input");
+        assert!(
+            input.text.contains("workflow completion payload"),
+            "{}",
+            input.text
+        );
 
         let globals = run_workflow(
             &mut host,
@@ -320,11 +336,11 @@ mod tests {
                 .find(|run| run.id == id)
                 .is_some_and(|run| run.started_at_ms > 0)
         );
-        let notification = timeout(Duration::from_secs(5), queue.next_background_input()).await?;
-        assert!(matches!(
+        let notification = queue.next_background_input().await;
+        assert_eq!(
             notification,
-            crate::runtime::BackgroundInput::Notification(text) if text.contains(&format!("{id} finished"))
-        ));
+            crate::runtime::BackgroundInput::WorkflowCompleted(id.to_owned())
+        );
         drop(live);
 
         let mut reopened = TestSession::default();

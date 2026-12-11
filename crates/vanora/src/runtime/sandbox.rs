@@ -960,18 +960,20 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         }
         Box::pin(async move {
             let shared = Arc::clone(&self.session(id)?.shared);
-            Ok(completion.watch(id.to_owned(), async move {
-                loop {
-                    let changed = shared.notify.notified();
-                    {
-                        let state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let ToolCommandSessionStatus::Exited { exit_code } = state.status {
-                            return (exit_code, state.timed_out);
+            Ok(
+                completion.watch(id.to_owned(), shared.tracker.clone(), async move {
+                    loop {
+                        let changed = shared.notify.notified();
+                        {
+                            let state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            if let ToolCommandSessionStatus::Exited { exit_code } = state.status {
+                                return (exit_code, state.timed_out);
+                            }
                         }
+                        changed.await;
                     }
-                    changed.await;
-                }
-            }))
+                }),
+            )
         })
     }
 
