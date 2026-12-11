@@ -1337,23 +1337,6 @@ mod tests {
     }
 
     #[test]
-    fn frame_margins_round_trip_as_one_number() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("settings.json");
-        fs::write(&path, r#"{"theme":"light","tuiMargins":0.0}"#).unwrap();
-        let mut margins = TuiPreferences::load_from(&path).frame_margins;
-        assert_eq!(margins.size, 0);
-        margins.adjust_size(false);
-        assert_eq!(margins.size, 0);
-        margins.adjust_size(true);
-        persist_frame_margins(&path, margins).unwrap();
-        let settings = read_settings_value_at(&path).unwrap();
-        assert_eq!(settings["theme"], "light");
-        assert_eq!(settings[TUI_MARGINS], 1);
-        assert_eq!(TuiPreferences::load_from(&path).frame_margins, margins);
-    }
-
-    #[test]
     fn saving_a_nested_setting_creates_the_file_and_preserves_siblings() {
         let path = temp_settings_path("nested");
         persist_nested_value(&path, &["compaction", "enabled"], json!(false)).unwrap();

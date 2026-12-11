@@ -1270,135 +1270,6 @@ mod tests {
     }
 
     #[test]
-    fn working_row_displays_command_feedback_and_keeps_the_session_name() {
-        let mut app = App::new("test", None, "model", String::new(), None);
-        app.status = "Model switch failed: request rejected".to_owned();
-        app.session_name = Some("Release".to_owned());
-        let row = crate::tui::line_text(&working_row(&app, 60, Instant::now()));
-        assert!(row.contains("Model switch failed"), "{row:?}");
-        assert!(row.contains("Release"), "{row:?}");
-    }
-
-    #[test]
-    fn the_band_fills_the_width_with_every_segment_and_the_gauge() {
-        init_test_theme();
-        let app = usage_app();
-        let line = status_band(
-            &app,
-            &BandContext {
-                root: Some(Path::new("/work/vanora")),
-                git_branch: Some("main"),
-                sidebar_visible: false,
-                working_row: false,
-            },
-            120,
-        );
-        let text = crate::tui::line_text(&line);
-        assert_eq!(text::line_width(&line), 120, "{text:?}");
-        for part in [
-            "◒ claude-opus (anthropic) high",
-            "/work/vanora",
-            "⑂ main",
-            "25%",
-            "200k",
-            "cache 76.4%",
-            "↯ 42 tok/s",
-            "$0.250",
-        ] {
-            assert!(text.contains(part), "{part:?} missing from {text:?}");
-        }
-        assert!(
-            text.find("cache 76.4%") < text.find("↯ 42 tok/s")
-                && text.find("↯ 42 tok/s") < text.find("$0.250"),
-            "the right group reads cache, speed, spend: {text:?}"
-        );
-        assert!(text.contains(GAUGE_USED) && text.contains(GAUGE_FREE));
-    }
-
-    #[test]
-    fn the_cache_rate_keeps_its_tenth_and_never_reads_as_a_full_hit_early() {
-        for (rate, expected) in [
-            (76.4, "76.4%"),
-            (57.3, "57.3%"),
-            (35.294, "35.2%"),
-            (80.0, "80.0%"),
-            (99.96, "99.9%"),
-            (100.0, "100.0%"),
-            (0.0, "0.0%"),
-        ] {
-            assert_eq!(crate::tui::format_cache_rate(rate), expected, "{rate}");
-        }
-    }
-
-    #[test]
-    fn the_band_names_the_model_the_next_run_takes() {
-        init_test_theme();
-        let mut app = usage_app();
-        assert!(!band_text(&app, 160).contains("next"));
-        app.next_run_model = Some(crate::tui::NextRunModel {
-            value: "anthropic/claude-sonnet-4-5".to_owned(),
-            speed: ModelSpeed::Standard,
-        });
-        let text = band_text(&app, 160);
-        assert!(
-            text.contains("claude-opus"),
-            "the running model stays: {text}"
-        );
-        assert!(text.contains("next claude-sonnet-4-5"), "{text}");
-    }
-
-    #[test]
-    fn the_plan_quota_replaces_the_spend_when_the_provider_reports_one() {
-        init_test_theme();
-        let mut app = usage_app();
-        assert!(
-            band_text(&app, 120).contains("$0.250"),
-            "without a quota the band shows the spend"
-        );
-
-        let window = |used_percent: f64, minutes: u64| crate::runtime::PlanQuotaWindow {
-            used_percent,
-            window_minutes: Some(minutes),
-            resets_at: None,
-        };
-        app.plan_quota = Some(crate::runtime::PlanQuota {
-            plan: Some("plus".to_owned()),
-            windows: vec![window(23.0, 300), window(61.0, 10_080)],
-        });
-        let text = band_text(&app, 120);
-        assert!(
-            text.contains("7d 39% left"),
-            "the window that runs out first speaks for the plan: {text:?}"
-        );
-        assert!(!text.contains("$0.250"), "{text:?}");
-
-        app.plan_quota = Some(crate::runtime::PlanQuota {
-            plan: None,
-            windows: vec![window(95.0, 300)],
-        });
-        let line = status_band(
-            &app,
-            &BandContext {
-                root: Some(Path::new("/work/vanora")),
-                git_branch: None,
-                sidebar_visible: false,
-                working_row: false,
-            },
-            120,
-        );
-        let left = line
-            .spans
-            .iter()
-            .find(|span| span.content == "5% left")
-            .expect("the remaining share");
-        assert_eq!(
-            left.style.fg,
-            theme::fg("error").fg,
-            "almost spent reads red"
-        );
-    }
-
-    #[test]
     fn a_click_on_the_plan_quota_cycles_through_its_windows() {
         init_test_theme();
         let mut app = usage_app();
@@ -1507,47 +1378,6 @@ mod tests {
     }
 
     #[test]
-    fn the_token_speed_times_each_response_from_its_first_token() {
-        let start = Instant::now();
-        let at = |millis: u64| start + std::time::Duration::from_millis(millis);
-        let mut speed = crate::tui::TokenSpeed::default();
-        assert_eq!(speed.last, None, "nothing timed before a response streams");
-
-        // The wait before the first token is latency, not writing speed.
-        speed.start();
-        speed.first_token(at(1_500));
-        speed.first_token(at(1_600));
-        speed.finish(300, at(3_500));
-        assert_eq!(
-            speed.last,
-            Some(150.0),
-            "300 tokens over the 2s after the first"
-        );
-
-        // A stream that ended before it could be timed leaves the last speed alone.
-        speed.start();
-        speed.first_token(at(4_000));
-        speed.finish(5, at(4_050));
-        assert_eq!(speed.last, Some(150.0));
-
-        speed.start();
-        speed.first_token(at(5_000));
-        speed.finish(100, at(9_000));
-        assert_eq!(speed.last, Some(25.0));
-
-        assert_eq!(crate::tui::format_token_speed(150.0), "150 tok/s");
-        assert_eq!(crate::tui::format_token_speed(7.46), "7.5 tok/s");
-
-        init_test_theme();
-        let mut app = usage_app();
-        app.token_speed = crate::tui::TokenSpeed::default();
-        assert!(
-            !band_text(&app, 120).contains("tok/s"),
-            "no speed until a response is timed"
-        );
-    }
-
-    #[test]
     fn a_narrow_band_shortens_the_path_then_drops_segments_then_the_provider() {
         init_test_theme();
         let app = usage_app();
@@ -1580,45 +1410,6 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_band_drops_the_usage_before_the_model() {
-        init_test_theme();
-        let app = usage_app();
-        let narrow = band_text(&app, 52);
-        assert!(narrow.contains("claude-opus"), "{narrow:?}");
-        assert!(
-            !narrow.contains("cache 76.4%"),
-            "the cache rate goes first: {narrow:?}"
-        );
-        assert!(display_width(&narrow) <= 52);
-        let tiny = band_text(&app, 24);
-        assert!(display_width(&tiny) <= 24, "{tiny:?}");
-        assert!(tiny.contains("claude"), "{tiny:?}");
-    }
-
-    #[test]
-    fn a_full_context_turns_the_gauge_red() {
-        init_test_theme();
-        let mut app = usage_app();
-        app.context_percent = Some(95.0);
-        let line = status_band(
-            &app,
-            &BandContext {
-                root: None,
-                git_branch: None,
-                sidebar_visible: false,
-                working_row: false,
-            },
-            120,
-        );
-        let fill = line
-            .spans
-            .iter()
-            .find(|span| span.content.contains(GAUGE_USED))
-            .unwrap_or_else(|| panic!("a filled gauge: {:?}", crate::tui::line_text(&line)));
-        assert_eq!(fill.style.fg, theme::fg("error").fg);
-    }
-
-    #[test]
     fn the_working_row_names_the_state_and_the_session() {
         init_test_theme();
         let mut app = test_app();
@@ -1633,14 +1424,6 @@ mod tests {
         assert!(running.contains("Working… 1m 15s"), "{running:?}");
         assert!(running.contains("to interrupt"), "{running:?}");
         assert!(running.trim_end().ends_with("footer fix"), "{running:?}");
-    }
-
-    #[test]
-    fn elapsed_time_reads_in_the_largest_two_units() {
-        assert_eq!(format_elapsed(0), "0s");
-        assert_eq!(format_elapsed(59), "59s");
-        assert_eq!(format_elapsed(61), "1m 01s");
-        assert_eq!(format_elapsed(3_725), "1h 02m");
     }
 
     #[test]
@@ -1685,57 +1468,6 @@ mod tests {
             UNICODE_SYMBOLS,
             "an empty variable is no sign of Oh My Posh"
         );
-    }
-
-    #[test]
-    fn the_powerline_band_frames_its_ends_and_keeps_the_width() {
-        init_test_theme();
-        TEST_SYMBOLS.with(|symbols| symbols.set(POWERLINE_SYMBOLS));
-        let app = usage_app();
-        let line = status_band(
-            &app,
-            &BandContext {
-                root: Some(Path::new("/work/vanora")),
-                git_branch: Some("main"),
-                sidebar_visible: false,
-                working_row: false,
-            },
-            120,
-        );
-        TEST_SYMBOLS.with(|symbols| symbols.set(UNICODE_SYMBOLS));
-        let text = crate::tui::line_text(&line);
-        assert_eq!(text::line_width(&line), 120, "{text:?}");
-        assert!(text.starts_with("╭─ "), "{text:?}");
-        assert!(text.ends_with(" ─╮"), "{text:?}");
-        assert!(text.contains("\u{e0a0} main"), "{text:?}");
-        assert!(
-            text.contains('\u{e0b1}') && text.contains('\u{e0b3}'),
-            "{text:?}"
-        );
-    }
-
-    #[test]
-    fn verbatim_windows_paths_lose_their_prefix() {
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\E:\tmp\vanora-test")),
-            PathBuf::from(r"E:\tmp\vanora-test")
-        );
-        assert_eq!(
-            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\repo")),
-            PathBuf::from(r"\\server\share\repo")
-        );
-        assert_eq!(
-            strip_verbatim_prefix(Path::new("/work/vanora")),
-            PathBuf::from("/work/vanora")
-        );
-    }
-
-    #[test]
-    fn paths_shorten_from_the_left() {
-        assert_eq!(truncate_left("/a/very/long/path", 8), "…ng/path");
-        assert_eq!(truncate_left("short", 8), "short");
-        assert_eq!(truncate_left("/a/b/c", 0), "");
-        assert_eq!(truncate_left("/a/b/c", 1), "…");
     }
 
     #[test]

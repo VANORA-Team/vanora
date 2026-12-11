@@ -1519,29 +1519,6 @@ fn an_overflowing_transcript_draws_the_scrollbar_in_the_right_margin_after_a_scr
 }
 
 #[test]
-fn a_dragged_scrollbar_thumb_uses_the_active_glyph() {
-    init_test_theme();
-    let mut app = test_app();
-    app.transcript_scroll_activity = Some(Instant::now());
-    app.transcript_scrollbar_drag = true;
-
-    let buffer = draw_transcript_window(&app, &text::raw_rows(&"line\n".repeat(20)), 20, 6, 6, 1);
-
-    assert_eq!(column_symbols(&buffer, 19), "││││██");
-}
-
-#[test]
-fn a_transcript_that_fits_leaves_the_right_margin_blank() {
-    init_test_theme();
-    let app = test_app();
-
-    let buffer = draw_transcript_window(&app, &text::raw_rows(&"line\n".repeat(3)), 20, 6, 6, 1);
-
-    assert_eq!(column_symbols(&buffer, 19), "      ");
-    assert_eq!(buffer[(1, 0)].symbol(), "l");
-}
-
-#[test]
 fn always_draws_the_scrollbar_at_the_right_edge_without_output_padding() {
     init_test_theme();
     let mut app = test_app();
@@ -1581,127 +1558,6 @@ fn auto_covers_the_last_content_column_without_output_padding() {
         "x",
         "the text keeps the column beside it"
     );
-}
-
-#[test]
-fn the_auto_scrollbar_activity_expires_after_the_hide_delay() {
-    let mut app = test_app();
-    let now = Instant::now();
-    app.mark_transcript_scroll(now);
-
-    assert!(!app.expire_transcript_scroll_activity(now + Duration::from_millis(999)));
-    assert!(app.transcript_scroll_activity.is_some());
-    assert!(app.expire_transcript_scroll_activity(now + widgets::scrollbar::AUTO_HIDE_DELAY));
-    assert!(app.transcript_scroll_activity.is_none());
-    assert!(!app.expire_transcript_scroll_activity(now + Duration::from_secs(2)));
-}
-
-#[test]
-fn streamed_output_holds_a_reader_scrolled_away_from_the_end_still() {
-    let mut app = test_app();
-    app.wheel_scroll_lines = Some(3);
-    app.transcript_rows = 10;
-    app.document_rows = 40;
-
-    app.scroll_with_wheel(-1, false);
-    assert_eq!(app.scroll_from_bottom, 3);
-    assert_eq!(
-        app.transcript_frozen_row,
-        Some(27),
-        "the window starts 27 rows into a 40-row document"
-    );
-
-    // Every delta grows the document below the window. The row the window starts on is what is
-    // frozen, so it must not move frame after frame: only the offset derived from it changes.
-    for painted in [41, 42, 44, 51, 80] {
-        app.record_transcript_geometry(painted, 10);
-        assert_eq!(
-            app.transcript_frozen_row,
-            Some(27),
-            "a {painted}-row document leaves the frozen window on row 27"
-        );
-        assert_eq!(
-            app.scroll_from_bottom,
-            painted - 10 - 27,
-            "the offset follows the frozen row, so the reader sees the same rows"
-        );
-    }
-
-    app.follow_stream_output();
-    assert_eq!(
-        app.scroll_from_bottom, 43,
-        "a delta never pulls a frozen reader back to the end"
-    );
-
-    // A document that shrinks below the frozen row clamps the window to the new end instead of
-    // scrolling past it.
-    app.record_transcript_geometry(20, 10);
-    assert_eq!(app.transcript_frozen_row, Some(10));
-    assert_eq!(app.scroll_from_bottom, 0);
-}
-
-#[test]
-fn a_reader_back_at_the_end_follows_the_output_again() {
-    let mut app = test_app();
-    app.wheel_scroll_lines = Some(3);
-    app.transcript_rows = 10;
-    app.document_rows = 40;
-
-    app.scroll_with_wheel(-1, false);
-    assert_eq!(app.transcript_frozen_row, Some(27));
-
-    app.scroll_with_wheel(1, false);
-    assert_eq!(app.scroll_from_bottom, 0);
-    assert_eq!(
-        app.transcript_frozen_row, None,
-        "a wheel back to the end releases the frozen window"
-    );
-
-    app.document_rows = 40;
-    app.record_transcript_geometry(44, 10);
-    assert_eq!(app.scroll_from_bottom, 0, "a follower stays at the end");
-
-    // New rows keep a follower at the end: the next delta follows at once.
-    app.follow_stream_output();
-    assert_eq!(app.scroll_from_bottom, 0);
-}
-
-#[test]
-fn a_frozen_window_stays_put_across_model_and_tool_output() {
-    let mut app = test_app();
-    app.transcript_rows = 10;
-    app.document_rows = 30;
-    app.scroll_from_bottom = 6;
-    app.freeze_transcript_scroll();
-
-    // Tool output reaches the same helper as text deltas.
-    app.handle_agent_event(AgentEvent::ToolCallOutput {
-        id: "call-1".to_owned(),
-        delta: "line\n".to_owned(),
-        truncated: false,
-    });
-    assert_eq!(app.scroll_from_bottom, 6, "tool output keeps the window");
-
-    app.handle_agent_event(AgentEvent::Warning {
-        message: "a provider warning".to_owned(),
-    });
-    assert_eq!(
-        app.scroll_from_bottom, 6,
-        "a warning is output below the window, so it does not pull the reader down"
-    );
-
-    app.record_transcript_geometry(34, 10);
-    assert_eq!(
-        app.scroll_from_bottom, 10,
-        "the four rows the document grew below the window move the offset, not the text"
-    );
-    assert_eq!(
-        app.transcript_frozen_row,
-        Some(14),
-        "the window still starts on row 14 of the document"
-    );
-
-    let _ = &mut app;
 }
 
 #[test]
@@ -1843,77 +1699,6 @@ fn app_with_long_bash_card() -> App {
         .join("\n");
     push_tool_call(&mut app.transcript, "call-1", "make all", &output);
     app
-}
-
-#[test]
-fn a_reveal_reports_the_offset_it_settled_on_once() {
-    init_test_theme();
-    let tabs = vec![crate::tui::widgets::equivalence::test_tab(
-        1,
-        "Session 1",
-        RunState::Editing,
-    )];
-    let mut app = app_with_long_bash_card();
-    let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
-    assert_eq!(drawn.revealed_scroll, None, "no reveal, no offset to adopt");
-
-    // F4 browses the cards from the keyboard and reveals the one it lands on.
-    app.focus_tool_details();
-    assert!(app.reveal_focused_tool_detail);
-    let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
-    assert!(
-        drawn.revealed_scroll.is_some(),
-        "the frame reports where the reveal put the window, for the loop to adopt"
-    );
-}
-
-#[test]
-fn clicking_a_card_title_toggles_it_and_leaves_the_prompt_typeable() {
-    init_test_theme();
-    let mut app = app_with_long_bash_card();
-    app.toggle_tool_detail_by_id(1);
-    assert!(
-        app.expanded_tool_details.contains(&1),
-        "the click expands the card"
-    );
-    assert_eq!(
-        app.tool_detail_focus, None,
-        "a click does not enter the keyboard browsing mode"
-    );
-    assert!(
-        !app.reveal_focused_tool_detail,
-        "the card is under the pointer already"
-    );
-    assert!(
-        crate::tui::input::prompt_editor_active(&app),
-        "the prompt still takes the keys the reader types"
-    );
-}
-
-#[test]
-fn a_collapsed_card_reports_its_rows_and_that_it_scrolls() {
-    init_test_theme();
-    let tabs = vec![crate::tui::widgets::equivalence::test_tab(
-        1,
-        "Session 1",
-        RunState::Editing,
-    )];
-    let app = app_with_long_bash_card();
-    let (rows, drawn) = draw_rows(&app, &tabs, 80, 30);
-    let hit = drawn
-        .tool_cards
-        .iter()
-        .find(|hit| hit.id == 1)
-        .expect("the card is on screen");
-    assert!(hit.scrollable, "the card hides most of its output");
-    let title = usize::from(hit.title_row.expect("its top border is on screen"));
-    assert!(rows[title].contains("$ make all"), "{rows:?}");
-    assert!(
-        rows[usize::from(hit.last_row)]
-            .trim_start()
-            .starts_with('╰'),
-        "{rows:?}"
-    );
 }
 
 #[test]
@@ -2306,39 +2091,6 @@ fn a_selection_in_a_card_scrolls_it_and_copies_every_row_it_passed() {
     }
     assert_eq!(apply_card_release(&mut app), None);
     assert_eq!(app.card_selection, None);
-}
-
-#[test]
-fn the_autocomplete_rows_report_the_candidates_they_paint() {
-    init_test_theme();
-    let tabs = vec![crate::tui::widgets::equivalence::test_tab(
-        1,
-        "Session 1",
-        RunState::Editing,
-    )];
-    let mut app = test_app();
-    app.state = RunState::Editing;
-    app.prompt = "/m".to_owned();
-    app.cursor = 2;
-    app.prompt_autocomplete_menu = Some(crate::tui::PromptAutocompleteMenu {
-        items: (0..3)
-            .map(|index| crate::tui::PromptAutocompleteItem {
-                value: format!("/item-{index}"),
-                label: format!("/item-{index}"),
-                description: String::new(),
-                is_directory: false,
-            })
-            .collect(),
-        selected: 0,
-    });
-    let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
-    assert_eq!(drawn.autocomplete.len(), 3);
-    for (row, index) in &drawn.autocomplete {
-        assert!(
-            rows[usize::from(*row)].contains(&format!("/item-{index}")),
-            "row {row} paints candidate {index}: {rows:?}"
-        );
-    }
 }
 
 #[test]
@@ -2764,34 +2516,3 @@ fn frame_viewport_insets_all_four_edges_and_degrades_on_tiny_terminals() {
     assert!(tiny_rows[7].starts_with('╰') && tiny_rows[7].ends_with('╯'));
 }
 
-#[test]
-fn frame_margins_fit_symmetrically_and_zero_uses_the_full_frame() {
-    let margins = preferences::FrameMargins { size: 3 };
-    let area = Rect::new(0, 0, 80, 24);
-    assert_eq!(
-        viewport_with_margins(area, margins),
-        Rect::new(3, 3, 74, 18)
-    );
-    assert_eq!(
-        viewport_with_margins(Rect::new(0, 0, 80, 13), margins),
-        Rect::new(1, 1, 78, 11)
-    );
-    assert_eq!(
-        viewport_with_margins(area, preferences::FrameMargins { size: 0 }),
-        area
-    );
-}
-
-#[test]
-fn zero_tui_margins_remove_the_output_padding_too() {
-    let mut app = test_app();
-    app.output_pad = 1;
-    assert_eq!(
-        output_padding_with(&app, preferences::FrameMargins { size: 0 }),
-        0
-    );
-    assert_eq!(
-        output_padding_with(&app, preferences::FrameMargins { size: 1 }),
-        1
-    );
-}

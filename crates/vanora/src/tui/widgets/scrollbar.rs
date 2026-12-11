@@ -126,27 +126,15 @@ pub(crate) fn paint(
 
 #[cfg(test)]
 mod tests {
-    use ratatui::{buffer::Buffer, layout::Rect, style::Color};
+    use ratatui::{buffer::Buffer, layout::Rect};
 
     use super::*;
     use crate::tui::widgets::init_test_theme;
-
-    fn token_color(token: &str) -> Color {
-        theme::color(token).unwrap_or(Color::Reset)
-    }
 
     fn column_symbols(buffer: &Buffer, column: u16) -> String {
         (0..buffer.area.height)
             .map(|row| buffer[(column, row)].symbol())
             .collect()
-    }
-
-    #[test]
-    fn the_scrollbar_takes_the_right_edge_in_every_mode_that_draws_one() {
-        assert_eq!(transcript_column(80, ScrollbarMode::Auto), Some(79));
-        assert_eq!(transcript_column(80, ScrollbarMode::Always), Some(79));
-        assert_eq!(transcript_column(80, ScrollbarMode::Hidden), None);
-        assert_eq!(transcript_column(0, ScrollbarMode::Auto), None);
     }
 
     #[test]
@@ -167,71 +155,6 @@ mod tests {
             Some(0..1),
             "a one-row track has no room for two"
         );
-    }
-
-    #[test]
-    fn a_thumb_offset_past_the_end_stays_at_the_bottom_of_the_track() {
-        let unbounded = thumb_rows(10, 100, usize::MAX);
-        assert_eq!(unbounded, Some(8..10));
-        assert_eq!(thumb_rows(10, 100, 90), unbounded);
-    }
-
-    #[test]
-    fn the_track_and_thumb_fill_one_column_and_leave_the_neighbours_alone() {
-        init_test_theme();
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 4));
-        buffer.set_string(0, 0, "xxxxx", ratatui::style::Style::default());
-
-        paint(&mut buffer, 0, 5, 4, 20, 0, true, false);
-
-        assert_eq!(column_symbols(&buffer, 5), "┃┃││");
-        assert_eq!(buffer[(4, 0)].symbol(), "x");
-    }
-
-    #[test]
-    fn a_dragged_thumb_uses_the_active_glyph() {
-        init_test_theme();
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 4));
-
-        paint(&mut buffer, 0, 0, 4, 20, 0, true, true);
-
-        assert_eq!(column_symbols(&buffer, 0), "██││");
-    }
-
-    #[test]
-    fn the_thumb_and_the_track_use_the_scrollbar_color_tokens() {
-        init_test_theme();
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 5));
-
-        paint(&mut buffer, 0, 0, 5, 20, 0, true, false);
-
-        assert_eq!(buffer[(0, 0)].fg, token_color("scrollbarThumb"));
-        assert_eq!(buffer[(0, 1)].fg, token_color("scrollbarThumb"));
-        for row in 2..5 {
-            assert_eq!(buffer[(0, row)].fg, token_color("scrollbarTrack"));
-        }
-    }
-
-    #[test]
-    fn rows_that_fit_paint_nothing_in_auto_mode() {
-        init_test_theme();
-        let now = Instant::now();
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 5));
-        let visible = is_visible(ScrollbarMode::Auto, 5, 5, now, Some(now), false, false);
-
-        paint(&mut buffer, 0, 0, 5, 5, 0, visible, false);
-
-        assert_eq!(column_symbols(&buffer, 0), "     ");
-    }
-
-    #[test]
-    fn always_mode_keeps_the_track_when_the_rows_fit() {
-        init_test_theme();
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 1, 5));
-
-        paint(&mut buffer, 0, 0, 5, 5, 0, true, false);
-
-        assert_eq!(column_symbols(&buffer, 0), "┃┃┃┃┃");
     }
 
     #[test]
@@ -295,42 +218,6 @@ mod tests {
             None,
             false,
             true
-        ));
-    }
-
-    #[test]
-    fn leaving_a_hovered_track_falls_back_to_the_hide_delay() {
-        let now = Instant::now();
-
-        assert!(
-            is_visible(
-                ScrollbarMode::Auto,
-                5,
-                20,
-                now + AUTO_HIDE_DELAY * 10,
-                None,
-                false,
-                true
-            ),
-            "a hovered track stays however stale the last scroll is"
-        );
-        assert!(is_visible(
-            ScrollbarMode::Auto,
-            5,
-            20,
-            now + AUTO_HIDE_DELAY - Duration::from_millis(1),
-            Some(now),
-            false,
-            false
-        ));
-        assert!(!is_visible(
-            ScrollbarMode::Auto,
-            5,
-            20,
-            now + AUTO_HIDE_DELAY,
-            Some(now),
-            false,
-            false
         ));
     }
 

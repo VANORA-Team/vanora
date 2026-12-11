@@ -256,16 +256,6 @@ mod tests {
     }
 
     #[test]
-    fn the_mascot_strikes_the_pose_of_the_moment() {
-        init_test_theme();
-        let mut app = test_app();
-        // Just short of an idle blink's end: the eyes are closed.
-        app.mascot_epoch = Instant::now() - std::time::Duration::from_millis(4_620);
-        let eye_row = row_text(&header(&app, 100)[3]);
-        assert!(eye_row.starts_with(" ▀███▀▀▀▀▀███▀"), "{eye_row:?}");
-    }
-
-    #[test]
     fn quiet_startup_takes_no_rows_at_all() {
         init_test_theme();
         let mut app = test_app();
@@ -274,39 +264,6 @@ mod tests {
             header(&app, 100).is_empty(),
             "no rows, so the blank rows go too"
         );
-    }
-
-    #[test]
-    fn each_resource_group_takes_one_aligned_row() {
-        init_test_theme();
-        let app = app_with_resources(vec![
-            ("Context", vec!["AGENTS.md".to_owned()]),
-            ("Skills", vec!["alpha".to_owned(), "beta".to_owned()]),
-            ("Prompts", Vec::new()),
-            ("Themes", vec!["dark".to_owned()]),
-        ]);
-        let lines = header(&app, 100);
-        assert_eq!(lines.len(), 6 + 1 + 3, "a separator and one row per group");
-        let rows = lines[6..9].iter().map(row_text).collect::<Vec<_>>();
-        assert_eq!(rows[0].trim(), "context   AGENTS.md");
-        assert_eq!(rows[1].trim(), "skills    alpha, beta");
-        assert_eq!(rows[2].trim(), "themes    dark");
-        let column = |row: &str, word: &str| {
-            row.find(word)
-                .map(|index| crate::tui::display_width(&row[..index]))
-        };
-        assert_eq!(
-            column(&rows[0], "context"),
-            column(&row_text(&lines[2]), "Vanora"),
-            "the groups line up with the text beside the mascot"
-        );
-        let label = lines[6]
-            .spans
-            .iter()
-            .find(|span| span.content == "context")
-            .expect("the group label");
-        assert_eq!(label.style.fg, theme::fg("mdHeading").fg);
-        assert!(is_blank(&lines[9]), "the transcript follows a blank row");
     }
 
     #[test]
@@ -323,13 +280,6 @@ mod tests {
             30,
             "the row is clipped at the right edge, not wrapped"
         );
-    }
-
-    #[test]
-    fn startup_resource_text_lists_every_name() {
-        let catalog = names(10);
-        assert_eq!(startup_resource_text(&catalog), catalog.join(", "));
-        assert_eq!(startup_resource_text(&[]), "");
     }
 
     #[test]

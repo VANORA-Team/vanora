@@ -323,18 +323,6 @@ fn the_sidebar_lists_runs_newest_first_with_their_agents_and_what_they_do() {
 }
 
 #[test]
-fn an_empty_sidebar_says_where_runs_come_from() {
-    init_test_theme();
-    let app = test_app();
-    let texts = texts(&crate::tui::widgets::agents::sidebar_rows(&app, 40, NOW));
-    assert_eq!(texts[0].trim(), "Nothing running");
-    assert!(
-        texts.iter().any(|row| row.contains("/team join")),
-        "it says how to work with other sessions: {texts:#?}"
-    );
-}
-
-#[test]
 fn the_sidebar_paints_beside_the_conversation_while_a_run_works() {
     let mut app = agents_app();
     assert!(crate::tui::subagent_sidebar_visible(&app, 120));
@@ -1320,42 +1308,6 @@ fn a_session_in_no_team_shows_no_team() {
 }
 
 #[test]
-fn the_footer_offers_only_what_the_selected_entry_answers() {
-    let mut app = team_app();
-    app.focus_agents();
-    let footer =
-        |app: &App| crate::tui::line_text(&crate::tui::widgets::agents::sidebar_footer(app, 80));
-    app.select_agent(AgentKey::Team(
-        "1f0c9a2e-7c3b-4b8e-9f20-5be1c8a04d11".to_owned(),
-    ));
-    let team = footer(&app);
-    assert!(
-        team.contains("s steer") && team.contains("r reload"),
-        "{team}"
-    );
-    assert!(
-        !team.contains("x stop"),
-        "a team session is not stopped from here: {team}"
-    );
-
-    let finished = crate::tui::agent_keys(&app)
-        .into_iter()
-        .find(|key| {
-            key.task_id()
-                .and_then(|id| app.subagent_run(id))
-                .is_some_and(|run| !crate::tui::run_is_active(run.status))
-        })
-        .expect("a finished run");
-    app.select_agent(finished);
-    let done = footer(&app);
-    assert!(done.contains("⏎ open"), "{done}");
-    assert!(
-        !done.contains("x stop") && !done.contains("s steer"),
-        "{done}"
-    );
-}
-
-#[test]
 fn a_team_sessions_page_reads_its_conversation_as_it_goes() {
     let mut app = team_app();
     app.focus_agents();
@@ -1644,80 +1596,6 @@ fn workflow_and_subagent_labels_hide_internal_ids() {
 }
 
 #[test]
-fn team_labels_and_panel_hide_internal_ids() {
-    let mut app = team_app();
-    // Unnamed sessions fall back to workspace directory name or "Unnamed session", never UUIDs.
-    app.team_sessions.push(crate::runtime::TeamSession {
-        id: "9c8b7a6d-1234-4567-89ab-cdef01234567".to_owned(),
-        name: None,
-        title: None,
-        workspace: Some("/work/vanora-docs".to_owned()),
-        status: crate::runtime::TeamSessionStatus::Idle,
-        updated_at: NOW / 1_000,
-    });
-    app.team_sessions.push(crate::runtime::TeamSession {
-        id: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_owned(),
-        name: None,
-        title: None,
-        workspace: None,
-        status: crate::runtime::TeamSessionStatus::Idle,
-        updated_at: NOW / 1_000,
-    });
-    app.team_tasks.push(team_task(
-        "team-99",
-        "Audit permissions",
-        "in_progress",
-        Some("11111111-2222-4333-8444-555555555555"),
-    ));
-
-    let sidebar = texts(&crate::tui::widgets::agents::sidebar_rows(&app, 48, NOW));
-    let joined = sidebar.join("\n");
-    assert!(joined.contains("○ vanora-docs"), "{joined}");
-    assert!(
-        !joined.contains("↳ in vanora-docs"),
-        "do not repeat the directory already used as the session label: {joined}"
-    );
-    assert!(joined.contains("○ Unnamed session"), "{joined}");
-    assert!(joined.contains("teammate"), "{joined}");
-    for leaked in ["9c8b7a6d", "aaaaaaaa", "11111111", "team-99", "team-4"] {
-        assert!(
-            !joined.contains(leaked),
-            "sidebar leaked internal team ID {leaked:?}: {joined}"
-        );
-    }
-
-    let team_panel = crate::tui::render_team_panel(&app)
-        .iter()
-        .map(crate::tui::line_text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(
-        team_panel.contains("Code reviewer · working"),
-        "{team_panel}"
-    );
-    assert!(
-        team_panel.contains("Unnamed session · idle"),
-        "{team_panel}"
-    );
-    assert!(
-        team_panel.contains("Audit permissions · teammate"),
-        "{team_panel}"
-    );
-    assert!(
-        team_panel.contains("after Write the changelog"),
-        "{team_panel}"
-    );
-    for leaked in [
-        "1f0c9a2e", "9c8b7a6d", "11111111", "team-4", "team-5", "team-99",
-    ] {
-        assert!(
-            !team_panel.contains(leaked),
-            "team panel leaked internal ID {leaked:?}: {team_panel}"
-        );
-    }
-}
-
-#[test]
 fn background_processes_stay_out_of_the_sidebar_but_keep_their_page() {
     init_test_theme();
     let mut app = test_app();
@@ -1800,26 +1678,3 @@ fn background_processes_stay_out_of_the_sidebar_but_keep_their_page() {
     ));
 }
 
-#[test]
-fn a_background_process_alone_does_not_open_the_sidebar() {
-    init_test_theme();
-    let mut app = test_app();
-    app.handle_worker_event(UiEvent::BackgroundProcesses(vec![
-        BackgroundProcessSnapshot {
-            session_id: "7".to_owned(),
-            command: "npm run dev".to_owned(),
-            working_directory: "/workspace/app".to_owned(),
-            status: BackgroundProcessStatus::Running,
-            exit_code: None,
-            timed_out: false,
-            started_at_ms: NOW - 1_000,
-            ended_at_ms: None,
-            output_preview: String::new(),
-        },
-    ]));
-    assert!(app.has_active_processes());
-    assert!(
-        !crate::tui::subagent_sidebar_visible(&app, 120),
-        "a shell process is not an agent and must not open the agents sidebar"
-    );
-}

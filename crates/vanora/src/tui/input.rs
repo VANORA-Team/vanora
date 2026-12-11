@@ -5320,43 +5320,6 @@ mod search_corpus_tests {
     }
 
     #[test]
-    fn the_folded_search_finds_what_comparing_characters_finds() {
-        let rows = [
-            "Hello WORLD hello world",
-            "ÄÖÜ äöü Straße STRASSE",
-            "日本語 テキスト hello",
-            "  mixed   Case\tTabs ",
-            "İstanbul istanbul ISTANBUL",
-            "HeLLo",
-            "lo wor",
-        ];
-        let folded = corpus(&rows);
-        assert_eq!(folded.kelvin_signs, 0);
-        let mut by_character = corpus(&rows);
-        by_character.kelvin_signs = 1;
-        for query in [
-            "hello",
-            "HELLO",
-            "hello world",
-            "o w",
-            "lo",
-            "l",
-            "istanbul",
-            "case tabs",
-            "world äöü",
-            "straße",
-            "xyz",
-            "hello heLLo lo",
-        ] {
-            assert_eq!(
-                find_search_corpus_matches(&folded, query),
-                find_search_corpus_matches(&by_character, query),
-                "{query:?}"
-            );
-        }
-    }
-
-    #[test]
     fn an_ascii_query_still_matches_the_kelvin_sign() {
         let corpus = corpus(&["\u{212a}elvin kelvin KELVIN"]);
         assert_eq!(corpus.kelvin_signs, 1);

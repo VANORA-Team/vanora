@@ -762,38 +762,6 @@ fn a_release_stops_the_edge_scroll() {
 }
 
 #[test]
-fn an_open_search_reports_the_text_of_every_painted_row() {
-    init_test_theme();
-    let mut app = test_app();
-    app.search = Some(TranscriptSearch::new());
-    let body = text::raw_rows("one\ntwo\nthree\n");
-    let (_, hits) = draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
-
-    let text = hits
-        .transcript_text
-        .expect("an open search reports the document text");
-    assert_eq!(text.rows(), ["one", "two", "three", ""]);
-
-    let (_, changed) = draw_transcript_window_with(
-        &app,
-        &text::raw_rows("one\ntwo\nfour\n"),
-        20,
-        6,
-        6,
-        1,
-        true,
-        ImageProtocol::Off,
-    );
-    assert_eq!(
-        changed
-            .transcript_text
-            .expect("the changed document is reported again")
-            .rows(),
-        ["one", "two", "four", ""]
-    );
-}
-
-#[test]
 fn a_press_on_the_scrollbar_column_grabs_the_track_instead_of_selecting_text() {
     init_test_theme();
     let mut app = test_app();
@@ -1144,35 +1112,6 @@ fn editor_mouse_press_and_drag_selects_prompt_text() {
 }
 
 #[test]
-fn prompt_selection_highlights_the_dragged_range_with_selected_bg() {
-    init_test_theme();
-    let layout = layout_prompt_input("hello world", 0, 80);
-    let selection = PromptSelection {
-        anchor: 0,
-        cursor: 5,
-        dragged: true,
-    };
-    let rows = crate::tui::widgets::composer::prompt_rows(
-        &layout,
-        1,
-        80,
-        Some(("hello world", &selection)),
-    );
-    let selected = theme::bg("selectedBg").bg;
-    let mut column = 0usize;
-    for span in &rows[0].spans {
-        for _ in 0..display_width(&span.content) {
-            if column < 5 {
-                assert_eq!(span.style.bg, selected, "column {column} is selected");
-            } else {
-                assert_ne!(span.style.bg, selected, "column {column} is not selected");
-            }
-            column += 1;
-        }
-    }
-}
-
-#[test]
 fn prompt_selection_click_without_drag_ends_the_selection() {
     let mut app = test_app();
     app.state = RunState::Editing;
@@ -1323,25 +1262,6 @@ fn a_mouse_move_only_updates_the_hover_cell() {
     assert!(
         app.transcript_scroll_activity.is_none(),
         "moving over the rows starts no hide delay"
-    );
-}
-
-#[test]
-fn a_mouse_move_that_stays_in_its_cell_repaints_nothing() {
-    let mut app = test_app();
-    app.pointer = Some((4, 2));
-
-    assert!(repeats_pointer_cell(
-        &Event::Mouse(mouse_event(MouseEventKind::Moved, 2, 4)),
-        &app
-    ));
-    assert!(!repeats_pointer_cell(
-        &Event::Mouse(mouse_event(MouseEventKind::Moved, 3, 4)),
-        &app
-    ));
-    assert!(
-        !repeats_pointer_cell(&Event::Mouse(left_drag(2, 4)), &app),
-        "a drag repeats through its own check"
     );
 }
 

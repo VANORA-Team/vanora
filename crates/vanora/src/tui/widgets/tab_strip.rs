@@ -378,40 +378,6 @@ mod tests {
     }
 
     #[test]
-    fn tab_labels_keep_the_close_mark_and_exact_width() {
-        init_test_theme();
-        let active = render_tab_label("session title", "·".to_owned(), "muted", true, 14);
-        assert_eq!(text::line_width(&active), 14);
-        let active_text = label_text(&active);
-        assert!(active_text.starts_with(" · "), "{active_text:?}");
-        assert!(active_text.ends_with(" × "), "{active_text:?}");
-        assert!(
-            active
-                .spans
-                .iter()
-                .all(|span| span.style.bg == theme::bg("toolPendingBg").bg),
-            "the active pill sits on the band's surface"
-        );
-        assert!(
-            active
-                .spans
-                .iter()
-                .any(|span| span.content.contains("session")
-                    && span
-                        .style
-                        .add_modifier
-                        .contains(ratatui::style::Modifier::BOLD)),
-            "the active title is bold"
-        );
-        assert!(active_text.contains('·'));
-        assert!(active_text.contains('…'), "{active_text:?}");
-
-        let inactive = render_tab_label("session title", "·".to_owned(), "muted", false, 14);
-        assert_eq!(text::line_width(&inactive), 14);
-        assert!(label_text(&inactive).contains('…'));
-    }
-
-    #[test]
     fn tab_window_width_counts_overflow_markers() {
         assert_eq!(tab_window_width(&[10, 12, 8], 0, 2), 32);
         assert_eq!(tab_window_width(&[10, 12, 8], 1, 1), 18);

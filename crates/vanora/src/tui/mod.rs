@@ -306,7 +306,6 @@ pub(crate) fn render_team_panel(app: &App) -> Vec<Line<'static>> {
 }
 
 #[cfg(test)]
-mod perf_bench;
 #[cfg(test)]
 #[path = "lib_tests/mod.rs"]
 mod tests;

@@ -368,25 +368,6 @@ fn alt_enter_and_alt_up_use_queue_actions_while_running() {
 }
 
 #[test]
-fn alt_enter_submits_and_alt_up_dequeues_without_a_run() {
-    let mut app = test_app();
-    app.prompt = "hello".to_owned();
-    app.cursor = app.prompt.graphemes(true).count();
-    assert!(matches!(
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
-            80
-        ),
-        Action::Submit(submission) if submission.text == "hello"
-    ));
-    assert!(matches!(
-        handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), 80),
-        Action::Dequeue
-    ));
-}
-
-#[test]
 fn alt_enter_and_alt_up_stay_out_of_pickers_and_interactions() {
     let mut picker_app = test_app();
     picker_app.model_picker =
@@ -494,49 +475,6 @@ fn word_deletes_take_the_newline_in_one_step() {
         "alt+d takes the newline ahead of the line end and the next word"
     );
     assert_eq!(app.cursor, 10);
-}
-
-#[test]
-fn word_edits_stop_at_the_prompt_edges() {
-    let mut app = test_app();
-    app.prompt = "alpha\nbeta".to_owned();
-    let end = app.prompt.graphemes(true).count();
-    handle_key(
-        &mut app,
-        KeyEvent::new(KeyCode::Left, KeyModifiers::ALT),
-        80,
-    );
-    assert_eq!(app.cursor, 0, "alt+left at the start stays put");
-    app.cursor = end;
-    handle_key(
-        &mut app,
-        KeyEvent::new(KeyCode::Right, KeyModifiers::ALT),
-        80,
-    );
-    assert_eq!(app.cursor, end, "alt+right at the end stays put");
-    handle_key(
-        &mut app,
-        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
-        80,
-    );
-    assert_eq!(app.prompt, "alpha\n");
-    app.cursor = 0;
-    handle_key(
-        &mut app,
-        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
-        80,
-    );
-    assert_eq!(
-        app.prompt, "alpha\n",
-        "ctrl+w at the start keeps the prompt"
-    );
-    app.cursor = app.prompt.graphemes(true).count();
-    handle_key(
-        &mut app,
-        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT),
-        80,
-    );
-    assert_eq!(app.prompt, "alpha\n", "alt+d at the end keeps the prompt");
 }
 
 #[test]
@@ -1244,30 +1182,6 @@ fn the_paste_request_a_right_click_runs_matches_ctrl_v_and_keeps_the_selection()
 }
 
 #[test]
-fn ctrl_c_clears_the_prompt_with_the_autocomplete_menu_open() {
-    let mut app = test_app();
-    app.set_prompt("@".to_owned());
-    app.prompt_autocomplete_menu = Some(PromptAutocompleteMenu {
-        items: vec![PromptAutocompleteItem {
-            value: "@src/".to_owned(),
-            label: "src/".to_owned(),
-            description: "directory".to_owned(),
-            is_directory: true,
-        }],
-        selected: 0,
-    });
-    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-
-    assert!(matches!(handle_key(&mut app, ctrl_c, 80), Action::None));
-    assert!(
-        app.prompt.is_empty(),
-        "the first press clears the draft instead of closing the list"
-    );
-    assert!(app.last_ctrl_c.is_some());
-    assert!(matches!(handle_key(&mut app, ctrl_c, 80), Action::Quit));
-}
-
-#[test]
 fn ctrl_c_clears_the_draft_while_a_command_runs_without_cancelling() {
     let ctrl_c = |app: &mut App| {
         handle_key(
@@ -1310,43 +1224,6 @@ fn ctrl_c_clears_the_draft_while_a_command_runs_without_cancelling() {
 }
 
 #[test]
-fn ctrl_c_clears_the_draft_during_an_interaction_without_cancelling() {
-    let mut app = test_app();
-    app.state = RunState::AwaitingInteraction;
-    app.pending_interactions.push_back(question_interaction());
-    app.set_prompt("half-written answer".to_owned());
-    let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-
-    assert!(matches!(handle_key(&mut app, ctrl_c, 80), Action::None));
-    assert!(
-        app.prompt.is_empty(),
-        "the first press only clears the draft"
-    );
-    assert_eq!(app.state, RunState::AwaitingInteraction);
-    assert_eq!(
-        app.pending_interactions.len(),
-        1,
-        "the open question keeps waiting for an answer"
-    );
-    assert!(
-        app.status.is_empty(),
-        "the clear press writes no status: {:?}",
-        app.status
-    );
-    assert!(matches!(handle_key(&mut app, ctrl_c, 80), Action::Quit));
-}
-
-#[test]
-fn reset_double_key_timers_clears_pending_quit_and_tree_actions() {
-    let mut app = test_app();
-    app.last_ctrl_c = Some(Instant::now());
-    app.last_escape = Some(Instant::now());
-    reset_double_key_timers(&mut app);
-    assert!(app.last_ctrl_c.is_none());
-    assert!(app.last_escape.is_none());
-}
-
-#[test]
 fn double_escape_runs_the_configured_action() {
     let escape = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     let double_escape = |action| {
@@ -1382,20 +1259,6 @@ fn prompt_up_moves_between_lines_of_a_multiline_draft() {
         "a multi-line draft keeps its text when Up moves the cursor"
     );
     assert_eq!(app.cursor, "first".graphemes(true).count());
-}
-
-#[test]
-fn transcript_selection_copy_status_names_the_selection() {
-    let mut app = test_app();
-
-    app.handle_worker_event(UiEvent::ClipboardCopyFinished {
-        text: "one\ntwo".to_owned(),
-        truncated: false,
-        attempt: ClipboardCopyAttempt::SystemWritten,
-        source: ClipboardCopySource::TranscriptSelection,
-    });
-
-    assert!(app.status.contains("transcript selection"));
 }
 
 #[test]

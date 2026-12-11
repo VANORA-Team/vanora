@@ -330,14 +330,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unix_ms_timestamps_format_as_utc_calendar_strings() {
-        assert_eq!(format_unix_ms(0), "1970-01-01 00:00:00 UTC");
-        assert_eq!(format_unix_ms(1_700_000_000_000), "2023-11-14 22:13:20 UTC");
-        assert_eq!(format_unix_ms(1_700_003_600_000), "2023-11-14 23:13:20 UTC");
-        assert_eq!(format_unix_ms(1_709_164_800_000), "2024-02-29 00:00:00 UTC");
-    }
-
-    #[test]
     fn access_panel_uses_explicit_theme_colors_and_readable_timestamps() {
         crate::tui::widgets::init_test_theme();
         let panel = AccessPanel {

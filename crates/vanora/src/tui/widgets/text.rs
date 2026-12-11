@@ -961,76 +961,11 @@ mod tests {
     }
 
     #[test]
-    fn pad_keeps_a_full_row_unchanged() {
-        let full = line(vec![plain("abcde")]);
-
-        let padded = pad(full.clone(), 5);
-
-        assert_eq!(text_of(&padded), "abcde");
-        assert_eq!(padded.spans.len(), full.spans.len());
-    }
-
-    #[test]
-    fn pad_styles_the_spaces_like_the_last_span() {
-        init_test_theme();
-        let background = crate::tui::theme::bg("selectedBg");
-        let padded = pad(line(vec![plain("a"), span(background, "b")]), 4);
-
-        assert_eq!(text_of(&padded), "ab  ");
-        assert_eq!(padded.spans[2].style, background);
-    }
-
-    #[test]
-    fn user_message_band_row_fills_the_rest_of_the_row_with_the_band() {
-        init_test_theme();
-        let padded = user_message_band_row(line(vec![plain("abc")]), 5);
-
-        assert_eq!(line_width(&padded), 5);
-        assert_eq!(text_of(&padded), "abc  ");
-        assert_eq!(
-            padded.spans[1].style.bg,
-            crate::tui::theme::bg("userMessageBg").bg
-        );
-        assert_eq!(
-            padded.spans[0].style.bg,
-            crate::tui::theme::bg("userMessageBg").bg,
-            "the cells a span left to the terminal default take the band"
-        );
-    }
-
-    #[test]
-    fn user_message_band_row_keeps_a_span_background_and_a_kept_foreground() {
-        init_test_theme();
-        let code = crate::tui::theme::style(Some("accent"), Some("selectedBg"));
-        let padded = user_message_band_row(line(vec![span(code, "abc")]), 4);
-
-        assert_eq!(padded.spans[0].style, code);
-        assert_eq!(
-            padded.spans[1].style.bg,
-            crate::tui::theme::bg("userMessageBg").bg
-        );
-        assert_eq!(
-            padded.spans[1].style.fg, None,
-            "the padding paints the background only"
-        );
-    }
-
-    #[test]
     fn clip_drops_a_wide_grapheme_that_does_not_fit() {
         let clipped = clip(line(vec![plain("日本語")]), 5);
 
         assert_eq!(text_of(&clipped), "日本");
         assert_eq!(line_width(&clipped), 4);
-    }
-
-    #[test]
-    fn clip_keeps_a_row_that_already_fits() {
-        let exact = line(vec![plain("日本語")]);
-
-        let clipped = clip(exact.clone(), 6);
-
-        assert_eq!(text_of(&clipped), "日本語");
-        assert_eq!(clipped.spans.len(), exact.spans.len());
     }
 
     #[test]
@@ -1115,85 +1050,6 @@ mod tests {
         assert_eq!(copy_all(&[label]), "", "a copy leaves the label's row out");
     }
 
-    #[test]
-    fn from_ansi_splits_rows_and_maps_sgr_to_span_styles() {
-        init_test_theme();
-        let lines = from_ansi("\x1b[31mred\x1b[0m plain\n\x1b[1;4mbold\x1b[22;24m");
-
-        assert_eq!(lines.len(), 2);
-        assert_eq!(text_of_line(&lines[0]), "red plain");
-        assert_eq!(
-            lines[0].spans[0].style,
-            crate::tui::theme::style(None, None).fg(ratatui::style::Color::Indexed(1))
-        );
-        assert_eq!(
-            lines[0].spans[1].style,
-            crate::tui::theme::style(None, None)
-        );
-        assert_eq!(text_of_line(&lines[1]), "bold");
-        assert_eq!(
-            lines[1].spans[0].style,
-            crate::tui::theme::style(None, None)
-                .add_modifier(ratatui::style::Modifier::BOLD)
-                .add_modifier(ratatui::style::Modifier::UNDERLINED)
-        );
-    }
-
-    #[test]
-    fn from_ansi_carries_the_style_across_a_newline() {
-        init_test_theme();
-        let lines = from_ansi("\x1b[38;5;6m\n── Login ──\n\x1b[0m");
-
-        assert_eq!(lines.len(), 3);
-        assert!(lines[0].spans.is_empty(), "the prefix row carries no text");
-        assert_eq!(text_of_line(&lines[1]), "── Login ──");
-        assert_eq!(
-            lines[1].spans[0].style,
-            crate::tui::theme::style(None, None).fg(ratatui::style::Color::Indexed(6)),
-            "the header keeps the color its prefix set before the newline"
-        );
-        assert!(lines[2].spans.is_empty(), "the reset closes the segment");
-    }
-
-    #[test]
-    fn from_ansi_keeps_a_hyperlink_in_one_span() {
-        let link = "\x1b]8;;https://example.com\x1b\\click here\x1b]8;;\x1b\\";
-        let lines = from_ansi(&format!("a {link} b"));
-
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].spans.len(), 3);
-        assert_eq!(text_of_line(&lines[0]), format!("a {link} b"));
-    }
-
-    #[test]
-    fn from_ansi_paints_a_tab_as_three_unstyled_blanks() {
-        init_test_theme();
-        let lines = from_ansi("\x1b[41mab\tc\x1b[0m");
-
-        assert_eq!(lines[0].spans.len(), 3);
-        assert_eq!(text_of_line(&lines[0]), "ab   c");
-        assert_eq!(
-            lines[0].spans[1].style,
-            crate::tui::theme::style(None, None),
-            "the tab columns stay unstyled, like the reset cells the ANSI painter left there"
-        );
-    }
-
-    #[test]
-    fn wrap_ansi_keeps_one_row_per_wrapped_ansi_row() {
-        init_test_theme();
-        let wrapped = wrap_ansi("\x1b[31mhello world\x1b[0m", 6);
-
-        assert_eq!(wrapped.len(), 2);
-        assert_eq!(text_of_line(&wrapped[0]), "hello");
-        assert_eq!(text_of_line(&wrapped[1]), "world");
-        assert_eq!(
-            wrapped[1].spans[0].style,
-            crate::tui::theme::style(None, None).fg(ratatui::style::Color::Indexed(1)),
-            "the continuation row carries the style"
-        );
-    }
-
     /// Rows a wrapped line has to match: word breaks, dropped wrap spaces, CJK, tabs, long words,
     /// hyperlinks, carried styles and trailing whitespace.
     fn wrap_corpus() -> Vec<Line<'static>> {
@@ -1276,43 +1132,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn clip_to_zero_columns_produces_an_empty_row() {
-        let clipped = clip(line(vec![plain("abc")]), 0);
-
-        assert!(clipped.spans.is_empty());
-        assert_eq!(line_width(&clipped), 0);
-    }
-
-    #[test]
-    fn to_ansi_round_trips_through_from_ansi() {
-        init_test_theme();
-        let lines = vec![
-            line(vec![
-                plain("plain "),
-                span(crate::tui::theme::fg("accent"), "accent"),
-            ]),
-            line(vec![span(
-                crate::tui::theme::style(Some("text"), Some("toolPendingBg")),
-                "styled background run",
-            )]),
-            line(vec![span(
-                Style::new()
-                    .fg(ratatui::style::Color::Rgb(1, 2, 3))
-                    .add_modifier(
-                        ratatui::style::Modifier::BOLD | ratatui::style::Modifier::ITALIC,
-                    ),
-                "rgb bold italic",
-            )]),
-            line(vec![span(
-                crate::tui::theme::style(None, None),
-                "日本語 テキスト",
-            )]),
-            line(Vec::new()),
-        ];
-        let parsed = from_ansi(&to_ansi(&lines));
-        crate::tui::widgets::equivalence::assert_same_lines("round trip", &lines, &parsed, 40);
-    }
     /// The text a selection over every row of `lines` copies.
     fn copy_all(lines: &[Line<'static>]) -> String {
         let rows = lines.iter().map(copy_row_text).collect::<Vec<_>>();

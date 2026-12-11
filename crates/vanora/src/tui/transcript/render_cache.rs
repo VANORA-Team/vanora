@@ -560,21 +560,6 @@ impl Transcript {
         block.set_lines(key.width, is_last);
     }
 
-    /// The card rows of one tool detail.
-    ///
-    /// A card renders again whenever its block is rebuilt, and a full layout (a new width, a theme
-    /// or preference change) rebuilds every block, so the rows are not kept between layouts. The
-    /// collapsed card reads only the output rows it shows, which keeps a full layout cheap.
-    #[cfg(test)] // The perf bench measures the cards one at a time.
-    pub(crate) fn tool_card_rows(
-        &self,
-        detail_id: u64,
-        detail: &ToolCallDetails,
-        key: &RenderKey,
-    ) -> Arc<Vec<Line<'static>>> {
-        Arc::new(self.tool_card(detail_id, detail, key).lines)
-    }
-
     /// One tool card as `key` shows it: expanded, collapsed, or scrolled in its viewport. A
     /// viewport keeps its whole wrapped body, for copying text selected inside it.
     pub(crate) fn tool_card(
