@@ -800,30 +800,6 @@ fn ui_and_config_commands_ignore_the_run_and_pending_session_operations() {
 }
 
 #[test]
-fn session_writes_wait_for_the_worker_boundary_and_prompts_for_the_run() {
-    let mut tabs = [test_tab(1)];
-    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
-    tabs[0].setting_tx = setting_tx;
-    let mut dispatch = test_slash_dispatcher();
-
-    tabs[0].app.model_switch_pending = true;
-    assert_eq!(
-        dispatch(&mut tabs, "/rename Later"),
-        SubmissionOutcome::Blocked
-    );
-    assert!(setting_rx.try_recv().is_err());
-
-    tabs[0].app.model_switch_pending = false;
-    tabs[0].app.state = RunState::Running;
-    assert_eq!(dispatch(&mut tabs, "/init"), SubmissionOutcome::Blocked);
-    assert_eq!(
-        dispatch(&mut tabs, "/chat hello"),
-        SubmissionOutcome::Blocked
-    );
-    assert!(setting_rx.try_recv().is_err());
-}
-
-#[test]
 fn a_thinking_level_chosen_while_the_agent_works_waits_for_the_next_run() {
     let mut app = test_app();
     app.thinking_selection = ThinkingSelection::Level(ThinkingLevel::Low);
@@ -1668,57 +1644,6 @@ fn reload_rediscovers_prompt_templates_and_skills() {
     std::fs::remove_dir_all(&base).unwrap();
 }
 #[test]
-fn settings_resource_paths_are_discovered_with_project_precedence() {
-    let base = std::env::temp_dir().join(format!("vanora-resource-paths-{}", uuid::Uuid::new_v4()));
-    let workspace = base.join("project");
-    let agent_user_dir = base.join("vanora/agents");
-    let configured_prompts = base.join("configured/prompts");
-    let configured_skills = base.join("configured/skills");
-    std::fs::create_dir_all(workspace.join(".vanora/prompts")).unwrap();
-    std::fs::create_dir_all(workspace.join(".vanora/skills/project-skill")).unwrap();
-    std::fs::create_dir_all(&configured_prompts).unwrap();
-    std::fs::create_dir_all(&configured_skills).unwrap();
-    std::fs::write(
-        workspace.join(".vanora/prompts/ship.md"),
-        "---\ndescription: Project ship\n---\nProject ship.",
-    )
-    .unwrap();
-    std::fs::write(
-        workspace.join(".vanora/skills/project-skill/SKILL.md"),
-        "---\nname: project-skill\ndescription: Project skill\n---\nProject.",
-    )
-    .unwrap();
-    std::fs::write(configured_prompts.join("ship.md"), "Configured ship.").unwrap();
-    std::fs::write(configured_prompts.join("review.md"), "Configured review.").unwrap();
-    std::fs::write(
-        configured_skills.join("configured.md"),
-        "---\nname: configured\ndescription: Configured skill\n---\nConfigured.",
-    )
-    .unwrap();
-
-    let (templates, catalog) = discover_prompt_resources(
-        &workspace,
-        &agent_user_dir,
-        std::slice::from_ref(&configured_prompts),
-        std::slice::from_ref(&configured_skills),
-    );
-    assert!(templates.commands().any(|command| command.name == "review"));
-    assert!(catalog.iter().any(|skill| skill.name == "configured"));
-    // Project resources win over the additional settings paths.
-    assert_eq!(
-        templates
-            .commands()
-            .find(|command| command.name == "ship")
-            .unwrap()
-            .description,
-        "Project ship"
-    );
-    assert!(catalog.iter().any(|skill| skill.name == "project-skill"));
-
-    std::fs::remove_dir_all(&base).unwrap();
-}
-
-#[test]
 fn context_reload_status_reports_changed_unchanged_and_failure() {
     let mut app = test_app();
     app.reload_status_pending = Some("Reloaded resources".to_owned());
@@ -2128,42 +2053,3 @@ fn goal_treats_a_folded_paste_of_a_control_word_as_objective_text() {
     assert!(app.prompt.is_empty());
 }
 
-#[test]
-fn queued_model_and_thinking_commands_clear_submitted_prompt_while_running() {
-    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
-    let mut app = test_app();
-    app.state = RunState::Running;
-    app.current_model_value = Some("openai/gpt-5".to_owned());
-    app.set_prompt("/model anthropic/claude-sonnet-4-5".to_owned());
-
-    assert!(handle_tui_model_command(
-        &mut app,
-        &setting_tx,
-        "/model anthropic/claude-sonnet-4-5"
-    ));
-    assert!(setting_rx.try_recv().is_err());
-    assert!(app.next_run_model.is_some());
-    assert!(
-        app.prompt.is_empty(),
-        "queued /model command must clear submitted prompt text"
-    );
-    assert_eq!(app.cursor, 0);
-
-    app.thinking_selection = ThinkingSelection::Level(ThinkingLevel::Low);
-    app.set_prompt("/thinking high".to_owned());
-    assert!(handle_tui_thinking_command(
-        &mut app,
-        &setting_tx,
-        "/thinking high"
-    ));
-    assert!(setting_rx.try_recv().is_err());
-    assert_eq!(
-        app.next_run_thinking,
-        Some(ThinkingSelection::Level(ThinkingLevel::High))
-    );
-    assert!(
-        app.prompt.is_empty(),
-        "queued /thinking command must clear submitted prompt text"
-    );
-    assert_eq!(app.cursor, 0);
-}

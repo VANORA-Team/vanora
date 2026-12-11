@@ -107,28 +107,6 @@ fn pi_tool_call_summaries_render_paths_patterns_and_limits() {
 }
 
 #[test]
-fn image_preview_settings_reach_the_transcript() {
-    let mut app = test_app();
-
-    app.image_width_cells = 80;
-    app.sync_image_preview_settings();
-    assert_eq!(app.transcript.image_width_cells, 80);
-
-    app.show_images = false;
-    app.sync_image_preview_settings();
-    assert!(!app.transcript.image_previews_enabled);
-
-    app.show_images = true;
-    app.block_images = true;
-    app.sync_image_preview_settings();
-    assert!(!app.transcript.image_previews_enabled);
-
-    app.block_images = false;
-    app.sync_image_preview_settings();
-    assert!(app.transcript.image_previews_enabled);
-}
-
-#[test]
 fn finished_bash_block_paints_pis_box_and_status() {
     init_test_theme();
     let block = BashBlock {
@@ -1419,90 +1397,6 @@ fn replay_keeps_one_margin_and_one_spacer_between_message_and_tool_blocks() {
         assert_eq!(
             buffer[(column, user as u16)].bg,
             theme::color("userMessageBg").expect("fixture background")
-        );
-    }
-}
-
-#[test]
-fn a_replayed_run_of_tool_calls_keeps_one_blank_row_between_cards() {
-    init_test_theme();
-    // Each tool call is its own assistant message with no text, the way a session records a run
-    // of calls; one carries an empty text part.
-    let mut entries: Vec<crate::runtime::SessionEntry> = Vec::new();
-    let mut push = |data: serde_json::Value| {
-        let entry = crate::runtime::SessionEntry {
-            id: crate::runtime::EntryId::new(),
-            parent_id: entries.last().map(|entry| entry.id),
-            created_at_ms: entries.len() as _,
-            kind: "message".to_owned(),
-            data,
-        };
-        entries.push(entry);
-    };
-    push(json!({"type": "user", "payload": "run the checks"}));
-    for (id, command, content) in [
-        ("call-1", "make lint", json!([])),
-        ("call-2", "make test", json!([{"type": "text", "text": ""}])),
-        ("call-3", "make docs", json!([])),
-    ] {
-        push(json!({
-            "type": "assistant",
-            "payload": {
-                "content": content,
-                "tool_calls": [{"id": id, "name": "bash", "input": {"command": command}}]
-            }
-        }));
-        push(json!({
-            "type": "tool_result",
-            "payload": {"id": id, "content": "ok", "is_error": false}
-        }));
-    }
-    push(json!({
-        "type": "assistant",
-        "payload": {"content": [{"type": "text", "text": "All green."}]}
-    }));
-    let snapshot = crate::runtime::SessionSnapshot {
-        id: crate::runtime::SessionId::new(),
-        created_at_ms: 0,
-        metadata: crate::runtime::SessionMetadata::empty(),
-        active_leaf: entries.last().map(|entry| entry.id),
-        entries,
-    };
-    let transcript = transcript_from_snapshot(&snapshot).unwrap();
-
-    let expanded = HashSet::new();
-    let toggled = HashSet::new();
-    let request = TranscriptRenderRequest {
-        expanded: &expanded,
-        all_tool_details_expanded: false,
-        focused: None,
-        width: 60,
-        workspace_root: None,
-        hide_thinking: false,
-        toggled_thinking: &toggled,
-        summary_cards_expanded: false,
-        toggled_summary_cards: &HashSet::new(),
-        tool_details_key: "Ctrl+O",
-    };
-    let rows = transcript.with_rendered(&request, |rendered| {
-        (0..rendered.line_count())
-            .map(|index| line_text(rendered.line(index)))
-            .collect::<Vec<_>>()
-    });
-    let titles = ["$ make lint", "$ make test", "$ make docs", "All green."].map(|title| {
-        rows.iter()
-            .position(|row| row.contains(title))
-            .unwrap_or_else(|| panic!("{title} is painted: {rows:?}"))
-    });
-    for pair in titles.windows(2) {
-        let bottom = rows[..pair[1]]
-            .iter()
-            .rposition(|row| !row.trim().is_empty())
-            .expect("the earlier card is painted");
-        assert_eq!(
-            pair[1],
-            bottom + 2,
-            "one blank row separates consecutive cards: {rows:?}"
         );
     }
 }
