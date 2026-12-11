@@ -78,7 +78,7 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
       - name: Check TUI SDK formatting
         run: cargo fmt --manifest-path crates/teahouse/Cargo.toml --all -- --check
       - name: Run TUI SDK Clippy
