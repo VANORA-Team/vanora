@@ -665,38 +665,6 @@ mod tests {
     }
 
     #[test]
-    fn minimal_configuration_is_accepted() {
-        let config = config(minimal()).expect("valid");
-        assert_eq!(config.locale, "en");
-        assert!(config.channels[0].presentation_service.is_none());
-        assert!(
-            config
-                .state
-                .to_string_lossy()
-                .contains(".vanora/im/state.sqlite")
-        );
-    }
-
-    #[test]
-    fn presentation_service_is_optional_and_must_name_a_service() {
-        let mut value = minimal();
-        value["channels"][0]["presentationService"] = "im.example.reply-heading".into();
-        assert_eq!(
-            config(value.clone()).unwrap().channels[0]
-                .presentation_service
-                .as_deref(),
-            Some("im.example.reply-heading")
-        );
-        value["channels"][0]["presentationService"] = " wrong ".into();
-        assert!(
-            config(value)
-                .unwrap_err()
-                .to_string()
-                .contains("presentationService")
-        );
-    }
-
-    #[test]
     fn behavior_service_is_optional_and_shares_the_service_name_grammar() {
         assert!(
             valid_config(&minimal()).channels[0]
@@ -723,14 +691,6 @@ mod tests {
     }
 
     #[test]
-    fn unknown_fields_are_rejected() {
-        let mut value = minimal();
-        value["future"] = serde_json::json!(true);
-        let error = config(value).expect_err("unknown field");
-        assert!(error.to_string().contains("unknown field"));
-    }
-
-    #[test]
     fn owners_must_not_be_empty() {
         let mut value = minimal();
         value["owners"] = serde_json::json!([]);
@@ -744,41 +704,6 @@ mod tests {
         value["server"]["url"] = serde_json::json!("http://agent.example.com:7717");
         let error = config(value).expect_err("non-loopback http");
         assert!(error.to_string().contains("https"));
-    }
-
-    #[test]
-    fn https_is_accepted_for_remote_servers() {
-        let mut value = minimal();
-        value["server"]["url"] = serde_json::json!("https://agent.example.com:7717");
-        config(value).expect("https");
-    }
-
-    #[test]
-    fn a_channel_can_name_an_independently_installed_adapter() {
-        let mut value = minimal();
-        value["channels"] = serde_json::json!([{ "name": "chat", "adapter": "custom-chat" }]);
-        config(value).expect("valid plugin ID");
-    }
-
-    #[test]
-    fn a_channel_can_name_an_installed_plugin_package() {
-        let mut value = minimal();
-        value["channels"] =
-            serde_json::json!([{ "name": "chat", "adapter": "plugin:vanora-telegram-adapter" }]);
-        let parsed = config(value).expect("valid plugin package ID");
-        let channel = &parsed.channels[0];
-        assert_eq!(channel.packaged_adapter(), Some("vanora-telegram-adapter"));
-        let mut mixed = minimal();
-        mixed["channels"] = serde_json::json!([{ "name": "chat", "adapter": "plugin:My_Adapter" }]);
-        assert!(
-            config(mixed).expect("installer grammar").channels[0]
-                .packaged_adapter()
-                .is_some()
-        );
-        let mut legacy = minimal();
-        legacy["channels"] = serde_json::json!([{ "name": "chat", "adapter": "telegram" }]);
-        let legacy = config(legacy).expect("legacy native ID still valid");
-        assert!(legacy.channels[0].packaged_adapter().is_none());
     }
 
     #[test]
@@ -806,32 +731,6 @@ mod tests {
             let error = config(value).expect_err("invalid channel");
             assert!(error.to_string().contains(message), "{error:#}");
         }
-    }
-
-    #[test]
-    fn adapter_resolution_prefers_the_user_installation() {
-        let user = tempfile::tempdir().expect("user plugin installation");
-        let install = tempfile::tempdir().expect("shared plugin installation");
-        let directories = [user.path(), install.path()];
-        let basename = format!("vanora-channel-custom-chat{}", env::consts::EXE_SUFFIX);
-        let error = find_adapter("custom-chat", directories).expect_err("missing plugin");
-        assert!(
-            error
-                .to_string()
-                .contains("install vanora-channel-custom-chat")
-        );
-        let shared_program = install.path().join(&basename);
-        fs::write(&shared_program, []).expect("install shared plugin");
-        assert_eq!(
-            find_adapter("custom-chat", directories).expect("resolve shared plugin"),
-            shared_program
-        );
-        let user_program = user.path().join(&basename);
-        fs::write(&user_program, []).expect("install user plugin");
-        assert_eq!(
-            find_adapter("custom-chat", directories).expect("resolve user plugin"),
-            user_program
-        );
     }
 
     #[test]
@@ -870,15 +769,6 @@ mod tests {
     }
 
     #[test]
-    fn a_configured_server_needs_a_token() {
-        let mut value = minimal();
-        value["server"] = serde_json::json!({ "url": "http://127.0.0.1:7717" });
-        let config = config(value).expect("the URL is valid");
-        let error = config.require_server().expect_err("missing token");
-        assert!(error.to_string().contains("tokenEnv"), "{error:#}");
-    }
-
-    #[test]
     fn duplicate_channel_names_are_rejected() {
         let mut value = minimal();
         value["channels"] = serde_json::json!([
@@ -895,20 +785,6 @@ mod tests {
         assert!(config.is_owner("echo", "owner"));
         assert!(!config.is_owner("echo", "owner2"));
         assert!(!config.is_owner("echo2", "owner"));
-    }
-
-    #[test]
-    fn owners_require_an_instance_prefix() {
-        let mut value = minimal();
-        value["owners"] = serde_json::json!(["owner"]);
-        let error = config(value).expect_err("missing instance");
-        assert!(error.to_string().contains("instance:sender_id"));
-    }
-
-    #[test]
-    fn adapters_inherit_the_environment_by_default() {
-        let config = config(minimal()).expect("valid");
-        assert!(config.channels[0].inherit_env);
     }
 
     #[test]

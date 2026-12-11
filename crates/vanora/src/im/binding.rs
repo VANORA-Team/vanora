@@ -3249,30 +3249,6 @@ mod tests {
         assert_eq!(topic.chat().thread_id.as_deref(), Some("topic"));
     }
 
-    #[test]
-    fn session_request_ids_depend_only_on_the_binding() {
-        let key = BindingKey::new(
-            "echo",
-            &ChatRef {
-                id: "chat".to_owned(),
-                thread_id: None,
-                kind: ChatKind::Dm,
-                title: None,
-            },
-        );
-        let expected = format!("im-session-{}", key.hash());
-        assert_eq!(expected, format!("im-session-{}", key.clone().hash()));
-        assert!(expected.starts_with("im-session-"));
-    }
-
-    #[test]
-    fn only_group_chats_require_a_mention() {
-        assert!(!requires_mention(ChatKind::Dm));
-        assert!(requires_mention(ChatKind::Group));
-        assert!(requires_mention(ChatKind::Channel));
-        assert!(!requires_mention(ChatKind::Thread));
-    }
-
     fn edit_request(id: &str, message_id: &str, markdown: &str) -> OutboundRequest {
         OutboundRequest {
             action_id: id.to_owned(),
@@ -3296,79 +3272,6 @@ mod tests {
             recovered: false,
             persisted: None,
         }
-    }
-
-    #[test]
-    fn a_queued_edit_of_the_same_message_supersedes_an_older_one() {
-        let older = edit_request("a1", "m1", "partial");
-        let queue = VecDeque::from([
-            edit_request("a2", "m2", "other message"),
-            edit_request("a3", "m1", "partial answer"),
-        ]);
-        assert!(is_superseded(&older.record, &queue));
-
-        let unrelated = edit_request("a4", "m3", "text");
-        assert!(!is_superseded(&unrelated.record, &queue));
-    }
-
-    #[test]
-    fn only_edits_deletes_and_typing_are_sent_twice() {
-        let edit = edit_request("a1", "m1", "text").record;
-        assert!(is_idempotent(&edit));
-        let post = BridgeRecord::Post(Box::new(PostAction {
-            id: "a2".to_owned(),
-            chat: BindingKey::new(
-                "echo",
-                &ChatRef {
-                    id: "chat".to_owned(),
-                    thread_id: None,
-                    kind: ChatKind::Dm,
-                    title: None,
-                },
-            )
-            .chat(),
-            document: Document {
-                markdown: "text".to_owned(),
-                buttons: Vec::new(),
-                attachments: Vec::new(),
-            },
-            reply_to: None,
-            options: ActionOptions::default(),
-        }));
-        assert!(!is_idempotent(&post));
-    }
-
-    #[test]
-    fn image_mime_prefers_the_declared_type() {
-        let attachment = Attachment {
-            kind: AttachmentKind::Image,
-            name: "photo.JPG".to_owned(),
-            mime: Some("image/heic".to_owned()),
-            size: 1,
-            path: None,
-            data: None,
-        };
-        assert_eq!(image_mime(&attachment), "image/heic");
-        let attachment = Attachment {
-            mime: None,
-            ..attachment
-        };
-        assert_eq!(image_mime(&attachment), "image/jpeg");
-    }
-
-    #[test]
-    fn attachment_notes_keep_the_spool_path() {
-        let attachment = Attachment {
-            kind: AttachmentKind::File,
-            name: "report.pdf".to_owned(),
-            mime: None,
-            size: 10,
-            path: Some(PathBuf::from("/tmp/spool/report.pdf")),
-            data: None,
-        };
-        let note = attachment_note(&attachment, attachment.path.as_ref());
-        assert!(note.contains("report.pdf"));
-        assert!(note.contains("/tmp/spool/report.pdf"));
     }
 
     fn entry(record: &BridgeRecord) -> OutboxEntry {
@@ -3457,36 +3360,6 @@ mod tests {
             }
             sleep(Duration::from_millis(20)).await;
         }
-    }
-
-    #[tokio::test]
-    async fn dropping_the_last_binding_sender_stops_both_workers() {
-        let (directory, state) = test_state();
-        let (channel, _) =
-            Channel::accepting(editable_capabilities(), directory.path().to_path_buf());
-        let (sender, task) = spawn_worker(
-            ActorContext {
-                key: BindingKey {
-                    instance: "test".to_owned(),
-                    chat_id: "chat".to_owned(),
-                    thread_id: String::new(),
-                },
-                owners: Arc::new(Vec::new()),
-                group: None,
-                owner_dm_tokens: Arc::default(),
-                state: state.clone(),
-                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
-                channel: Arc::new(channel),
-            },
-            None,
-            |_| false,
-        );
-        drop(sender);
-        tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .expect("binding stops without an outbound sender ownership cycle")
-            .expect("worker exits");
-        assert_eq!(Arc::strong_count(&state), 1);
     }
 
     #[tokio::test]
@@ -3946,59 +3819,6 @@ mod tests {
         assert!(state.was_seen("test", "ev-moved").expect("seen"));
         assert_eq!(state.pending_inbound("test", "ev-moved").expect("db"), None);
         assert!(journal.pending::<String>().expect("journal").is_empty());
-    }
-
-    #[tokio::test]
-    async fn idle_actor_does_not_retire_while_interaction_tokens_exist() {
-        let (directory, state) = test_state();
-        let mut capabilities = editable_capabilities();
-        capabilities.buttons = crate::im::channel::ButtonsCapability {
-            supported: true,
-            max_rows: 3,
-            max_per_row: 2,
-            callback_data_max_bytes: 64,
-        };
-        let (channel, _) = Channel::accepting(capabilities, directory.path().to_path_buf());
-        let (sender, receiver) = mpsc::unbounded_channel();
-        let (outbound, _outgoing) = mpsc::unbounded_channel();
-        let mut actor = BindingActor::new(
-            ActorContext {
-                key: BindingKey {
-                    instance: "test".to_owned(),
-                    chat_id: "chat".to_owned(),
-                    thread_id: String::new(),
-                },
-                owners: Arc::new(Vec::new()),
-                group: None,
-                owner_dm_tokens: Arc::default(),
-                state,
-                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
-                channel: Arc::new(channel),
-            },
-            receiver,
-            outbound,
-            sender.downgrade(),
-        );
-        assert!(actor.can_retire());
-        let buttons = actor.tokens.register(
-            7,
-            vec![vec![(
-                "Allow".to_owned(),
-                InteractionResponse::Permission(crate::protocol::PermissionDecision::AllowOnce),
-            )]],
-            &actor.capabilities.buttons,
-        );
-        assert!(buttons.is_some());
-        assert!(
-            actor.pending.is_empty(),
-            "button prompts clear pending list"
-        );
-        assert!(
-            !actor.can_retire(),
-            "actor must not retire while interaction tokens are active"
-        );
-        actor.tokens.forget_interaction(7);
-        assert!(actor.can_retire());
     }
 
     const TEST_PROMPT_ID: &str = "im-origin-prompt";

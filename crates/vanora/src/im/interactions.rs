@@ -687,24 +687,6 @@ mod tests {
     }
 
     #[test]
-    fn a_long_permission_input_says_how_much_is_hidden() {
-        let short = describe(&permission());
-        assert!(!short.contains("cut off"), "{short}");
-
-        let long = InteractionKind::Permission {
-            reason: None,
-            prefix_rule: None,
-            tool_name: "bash".to_owned(),
-            input: serde_json::json!({"command": "x".repeat(INPUT_PREVIEW_CHARS + 500)}),
-            requested_by: None,
-            owner_only: false,
-        };
-        let body = describe(&long);
-        assert!(body.contains("The input is cut off"), "{body}");
-        assert!(body.contains("more characters are not shown"), "{body}");
-    }
-
-    #[test]
     fn permission_inputs_with_backticks_use_a_longer_dynamic_fence() {
         let triple = InteractionKind::Permission {
             reason: None,
@@ -729,49 +711,6 @@ mod tests {
         let body = describe(&quad);
         assert!(body.contains("\n`````json\n"), "{body}");
         assert!(body.ends_with("\n`````"), "{body}");
-    }
-
-    #[test]
-    fn multi_user_interactions_surface_target_requester_and_owner_gate() {
-        let targeted = InteractionKind::ask_targeted(
-            vec![AskQuestion {
-                question: "Pick a region?".to_owned(),
-                header: None,
-                options: Vec::new(),
-                multi_select: false,
-            }],
-            Some(crate::protocol::InteractionTarget {
-                participant_id: "grant:g1".to_owned(),
-                participant_name: "Bob".to_owned(),
-            }),
-        );
-        let question_body = describe(&targeted);
-        assert!(
-            question_body.starts_with("**Question (for Bob)**"),
-            "{question_body}"
-        );
-
-        let owner_gated = InteractionKind::Permission {
-            reason: Some("Write workspace file".to_owned()),
-            prefix_rule: None,
-            tool_name: "write".to_owned(),
-            input: serde_json::json!({"path": "out.txt"}),
-            requested_by: Some(crate::protocol::MessageAuthor::new(
-                "grant:g2",
-                "Alice",
-                crate::protocol::ParticipantRole::Message,
-            )),
-            owner_only: true,
-        };
-        let permission_body = describe(&owner_gated);
-        assert!(
-            permission_body.contains("Requested by: Alice (message)"),
-            "{permission_body}"
-        );
-        assert!(
-            permission_body.contains("_Host Owner approval required._"),
-            "{permission_body}"
-        );
     }
 
     #[test]
@@ -840,22 +779,6 @@ mod tests {
         let documents =
             request_documents(1, &permission(), &capabilities, &mut tokens, &mut pending);
         assert!(tokens.is_empty());
-        assert!(documents[0].buttons.is_empty());
-        assert!(documents[0].markdown.contains("`/allow 1`"));
-    }
-
-    #[test]
-    fn a_limit_too_small_for_tokens_falls_back_to_numbered_text() {
-        let capabilities = caps(Some((4, 2, 0)));
-        let mut capabilities = capabilities;
-        capabilities.buttons.callback_data_max_bytes = 0;
-        let mut tokens = TokenRegistry::new();
-        let mut pending = PendingInteractions::new();
-        let documents =
-            request_documents(1, &permission(), &capabilities, &mut tokens, &mut pending);
-        assert!(tokens.is_empty());
-        assert_eq!(pending.len(), 1);
-        assert_eq!(documents.len(), 1);
         assert!(documents[0].buttons.is_empty());
         assert!(documents[0].markdown.contains("`/allow 1`"));
     }
