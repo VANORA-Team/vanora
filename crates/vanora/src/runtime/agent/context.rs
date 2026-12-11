@@ -211,11 +211,6 @@ impl LiveContextUsage {
     }
 }
 
-#[cfg(test)]
-mod live_context_usage_tests {
-    use super::*;
-}
-
 pub(super) enum OverflowRecoveryOutcome {
     Retry,
     Cancelled,
