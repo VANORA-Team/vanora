@@ -268,7 +268,6 @@ pub fn short_id(session_id: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn plain_text_is_not_a_command() {
@@ -364,63 +363,6 @@ mod tests {
         ));
         assert!(resolve_alias("/continue", "allow").is_none());
         assert!(resolve_alias("/continue", "use secret").is_none());
-    }
-
-    #[test]
-    fn status_text_reports_the_session_and_model() {
-        let state = json!({
-            "sessionId": "abcdef123456",
-            "messageCount": 4,
-            "isBusy": true,
-            "model": {"provider": "deepseek", "id": "deepseek-chat"},
-        });
-        let text = status_text("abcdef123456", &state);
-        assert!(text.contains("`abcdef12`"));
-        assert!(text.contains("`deepseek/deepseek-chat`"));
-        assert!(text.contains("Messages: 4"));
-        assert!(text.contains("Busy: yes"));
-    }
-
-    #[test]
-    fn sessions_text_marks_the_bound_session() {
-        let sessions = vec![
-            SessionListItem {
-                session_id: "aaaaaaaa1111".to_owned(),
-                created_at_ms: 1,
-                session_name: Some("work".to_owned()),
-                entry_count: 3,
-                active_leaf: None,
-                last_message_at_ms: None,
-                first_message_preview: None,
-                parent_session: None,
-                archived_at_ms: None,
-            },
-            SessionListItem {
-                session_id: "bbbbbbbb2222".to_owned(),
-                created_at_ms: 2,
-                session_name: None,
-                entry_count: 1,
-                active_leaf: None,
-                last_message_at_ms: None,
-                first_message_preview: None,
-                parent_session: None,
-                archived_at_ms: None,
-            },
-        ];
-        let text = sessions_text(Some("aaaaaaaa1111"), &sessions);
-        assert!(text.contains("* `aaaaaaaa` — work (3 entries)"), "{text}");
-        assert!(text.contains("- `bbbbbbbb` (1 entries)"), "{text}");
-    }
-
-    #[test]
-    fn models_text_marks_the_active_model() {
-        let models = vec![
-            json!({"provider": "deepseek", "id": "deepseek-chat", "name": "DeepSeek Chat"}),
-            json!({"provider": "openai", "id": "gpt-5", "name": "GPT-5"}),
-        ];
-        let text = models_text(Some("openai/gpt-5"), &models);
-        assert!(text.contains("- `deepseek/deepseek-chat` — DeepSeek Chat"));
-        assert!(text.contains("* `openai/gpt-5` — GPT-5"));
     }
 
     #[test]

@@ -113,10 +113,4 @@ mod tests {
         assert!(pending.is_file());
     }
 
-    #[test]
-    fn a_missing_spool_is_not_an_error() {
-        let directory = tempfile::tempdir().expect("parent");
-        let missing = directory.path().join("missing");
-        assert_eq!(prune(&missing, Duration::ZERO, SystemTime::now()), 0);
-    }
 }

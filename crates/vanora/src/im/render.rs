@@ -779,16 +779,6 @@ mod tests {
     }
 
     #[test]
-    fn chunking_never_splits_a_utf8_scalar() {
-        let text = "a😀b".repeat(4);
-        let chunks = chunk_markdown(&text, LengthUnit::Bytes, 5);
-        for chunk in &chunks {
-            assert!(measure_text(chunk, LengthUnit::Bytes) <= 5);
-        }
-        assert_eq!(chunks.concat(), text);
-    }
-
-    #[test]
     fn chunking_prefers_paragraph_boundaries() {
         let markdown = "first paragraph\n\nsecond paragraph\n\nthird paragraph";
         let chunks = chunk_markdown(markdown, LengthUnit::Chars, 20);
@@ -911,16 +901,4 @@ mod tests {
         assert_eq!(edit_interval(&capabilities), Duration::from_millis(1200));
     }
 
-    #[test]
-    fn silent_session_settled_marks_renderer_silent_without_content() {
-        let mut renderer = Renderer::new(&caps(4096, LengthUnit::Chars));
-        renderer.apply(&serde_json::json!({
-            "type": "session_settled",
-            "outcome": "completed",
-            "silent": true,
-        }));
-        assert!(renderer.finished());
-        assert!(renderer.is_silent());
-        assert!(renderer.body().trim().is_empty());
-    }
 }

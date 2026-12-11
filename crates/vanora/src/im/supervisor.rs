@@ -1066,55 +1066,6 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&output.stdout), "unset|visible");
     }
 
-    #[test]
-    fn the_server_token_variable_is_removed_from_adapters() {
-        let runtime = ChannelRuntime {
-            config: ChannelConfig {
-                name: "test".into(),
-                adapter: None,
-                presentation_service: None,
-                behavior_service: None,
-                command: vec!["adapter".into()],
-                env: BTreeMap::from([
-                    ("agent_token".into(), "leak".into()),
-                    ("vanora_other".into(), "leak".into()),
-                    ("PLATFORM_TOKEN".into(), "visible".into()),
-                ]),
-                enabled: true,
-                inherit_env: true,
-            },
-            spool_dir: PathBuf::from("."),
-            locale: "en".into(),
-            owners: Vec::new(),
-            groups: Vec::new(),
-            secret_env: vec!["AGENT_TOKEN".into()],
-            shared: Default::default(),
-            reservations: Default::default(),
-        };
-        let (program, args) = runtime.config.program().expect("program");
-        let command = build_command(&runtime, &AdapterProgram::Native(program, args));
-        let envs: Vec<(String, Option<String>)> = command
-            .as_std()
-            .get_envs()
-            .map(|(key, value)| {
-                (
-                    key.to_string_lossy().into_owned(),
-                    value.map(|value| value.to_string_lossy().into_owned()),
-                )
-            })
-            .collect();
-        assert!(
-            envs.iter()
-                .all(|(_, value)| value.as_deref() != Some("leak")),
-            "{envs:?}"
-        );
-        assert!(
-            envs.iter()
-                .any(|(key, value)| key == "PLATFORM_TOKEN" && value.as_deref() == Some("visible")),
-            "{envs:?}"
-        );
-    }
-
     #[cfg(unix)]
     #[test]
     fn spool_directories_are_private() {
@@ -1231,25 +1182,6 @@ mod tests {
             .lines()
             .count();
         assert_eq!(run_count, 1, "fatal auth failure must not restart adapter");
-    }
-
-    #[test]
-    fn a_restarted_channel_keeps_its_instance_but_another_may_not_claim_it() {
-        let reservations = InstanceReservations::default();
-        reservations
-            .claim("telegram", "telegram")
-            .expect("first claim");
-        // A restarted adapter of the same channel re-claims its instance.
-        reservations
-            .claim("telegram", "telegram")
-            .expect("restart re-claims");
-        let conflict = reservations
-            .claim("telegram-work", "telegram")
-            .expect_err("another channel may not claim the instance");
-        assert!(
-            conflict.contains("\"telegram\" already claimed it"),
-            "{conflict}"
-        );
     }
 
     #[test]

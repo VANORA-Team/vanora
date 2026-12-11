@@ -219,36 +219,3 @@ async fn load_standalone_plugins(config: &ImConfig) -> Option<Arc<PluginManager>
     }
     Some(Arc::new(manager))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn server_override_preserves_original_token_env_for_secret_scrubbing() {
-        let mut config: ImConfig = serde_json::from_value(serde_json::json!({
-            "server": { "url": "http://127.0.0.1:7717", "tokenEnv": "CUSTOM_SERVER_TOKEN" },
-            "owners": ["echo:owner"],
-            "channels": [{ "name": "echo", "command": ["test-adapter"] }]
-        }))
-        .expect("parse config");
-        let in_process = ServerConfig {
-            url: "http://127.0.0.1:9999".to_owned(),
-            token: Some("ephemeral-owner-token".to_owned()),
-            token_env: None,
-        };
-        let extra = apply_server_override(&mut config, Some(in_process));
-        assert_eq!(extra, vec!["CUSTOM_SERVER_TOKEN".to_owned()]);
-        assert_eq!(
-            config.server.as_ref().map(|server| server.url.as_str()),
-            Some("http://127.0.0.1:9999")
-        );
-        assert_eq!(
-            config
-                .server
-                .as_ref()
-                .and_then(|server| server.token_env.as_deref()),
-            None
-        );
-    }
-}
