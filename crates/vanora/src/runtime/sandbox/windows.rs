@@ -363,7 +363,7 @@ mod tests {
     /// that are never the user's are checked here.
     #[cfg(windows)]
     #[test]
-    fn folders_of_other_owners_and_missing_ones_are_not_the_users() -> Result<()> {
+    fn folders_of_other_owners_and_missing_ones_are_not_the_users() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         assert!(!owned_by_current_user(&dir.path().join("missing")));
         // The system folder belongs to TrustedInstaller and never to the user.

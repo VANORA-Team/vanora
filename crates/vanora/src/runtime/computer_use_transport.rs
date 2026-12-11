@@ -19,7 +19,6 @@ use tokio::{
 
 use crate::runtime::{CancellationToken, DesktopLaunch};
 
-#[cfg(test)]
 #[cfg(windows)]
 mod registered_windows;
 
