@@ -145,13 +145,10 @@ async fn perform_action(api: &DiscordApi, action: BridgeRecord) -> Performed {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use tokio::io::{DuplexStream, ReadHalf, WriteHalf, duplex, split};
     use vanora_plugin_sdk::channel::{
-        ActionOptions, ActionReply, AdapterRecord, AnswerAction, ChatKind, ChatRef, Document,
-        EditAction, HelloOk, MAX_RECORD_BYTES, PROTOCOL_VERSION, PostAction, RecordReader,
-        write_record,
+        ActionReply, AdapterRecord, AnswerAction, ChatKind, ChatRef, HelloOk, MAX_RECORD_BYTES,
+        PROTOCOL_VERSION, RecordReader, write_record,
     };
 
     use super::*;
@@ -222,34 +219,6 @@ mod tests {
         }
     }
 
-    fn document() -> Document {
-        Document {
-            markdown: "hello".to_owned(),
-            buttons: Vec::new(),
-            attachments: Vec::new(),
-        }
-    }
-
-    fn post(id: &str) -> BridgeRecord {
-        BridgeRecord::Post(Box::new(PostAction {
-            id: id.to_owned(),
-            chat: chat(),
-            document: document(),
-            reply_to: None,
-            options: ActionOptions::default(),
-        }))
-    }
-
-    fn edit(id: &str) -> BridgeRecord {
-        BridgeRecord::Edit(Box::new(EditAction {
-            id: id.to_owned(),
-            chat: chat(),
-            message_id: "1180000000000000800".to_owned(),
-            document: document(),
-            options: ActionOptions::default(),
-        }))
-    }
-
     /// A Discord stand-in that accepts connections and never answers.
     async fn silent_api() -> DiscordApi {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -270,10 +239,7 @@ mod tests {
     }
 
     /// A Discord stand-in that counts every request that reaches it.
-    async fn recording_api() -> (
-        DiscordApi,
-        Arc<std::sync::atomic::AtomicUsize>,
-    ) {
+    async fn recording_api() -> (DiscordApi, Arc<std::sync::atomic::AtomicUsize>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind the recording server");

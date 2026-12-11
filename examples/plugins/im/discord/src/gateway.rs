@@ -889,7 +889,7 @@ mod tests {
     use axum::{
         Router,
         body::Body,
-        http::{Request, Response, StatusCode},
+        http::{Request, Response},
     };
     use tokio::{net::TcpListener, task::JoinHandle};
     use tokio_tungstenite::tungstenite::handshake::server;
@@ -1034,7 +1034,10 @@ mod tests {
                 1,
                 "{file_name}"
             );
-            assert!(!file_name.contains('/') && !file_name.contains('\\'), "{file_name}");
+            assert!(
+                !file_name.contains('/') && !file_name.contains('\\'),
+                "{file_name}"
+            );
             assert_ne!(file_name, "..", "{file_name}");
             assert!(
                 file_name.starts_with("1180000000000000001-1180000000000000500-"),
@@ -1403,5 +1406,4 @@ mod tests {
         task.abort();
         let _ = std::fs::remove_dir_all(&spool);
     }
-
 }

@@ -98,5 +98,4 @@ mod tests {
         assert_eq!(hello.channel, "discord");
         assert_eq!(hello.instance, "discord-home");
     }
-
 }
