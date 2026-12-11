@@ -987,10 +987,48 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn channel_names_are_sanitized_for_spool_directories() {
-        assert_eq!(sanitize_name("tg-main_1"), "tg-main_1");
-        assert_eq!(sanitize_name("../escape"), ".._escape");
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn channel_names_are_sanitized_for_spool_directories() {
+        let directory = tempfile::tempdir().expect("temp dir");
+        let spool_root = directory.path().join("spool");
+        let hello = serde_json::to_string(&AdapterRecord::Hello(crate::im::channel::Hello {
+            protocol: PROTOCOL_VERSION,
+            channel: "fake".into(),
+            instance: "fake".into(),
+            account: None,
+            capabilities: Capabilities::minimal(1024),
+        }))
+        .expect("hello json");
+        let script = format!("printf '%s\\n' '{hello}'; read line");
+        let config: ImConfig = serde_json::from_value(serde_json::json!({
+            "server": { "url": "http://127.0.0.1:7717", "tokenEnv": "MY_SECRET_TOKEN" },
+            "owners": ["fake:owner"],
+            "channels": [{ "name": "../escape", "command": ["sh", "-c", script] }]
+        }))
+        .expect("config");
+        let (inbound, _inbound_rx) = mpsc::channel(8);
+        let (shutdown, _shutdown_rx) = watch::channel(false);
+        let channels =
+            spawn_channels_with_extra_secrets(&config, &[], inbound, &shutdown, &spool_root)
+                .await
+                .expect("channel starts");
+        // A channel name must never decide that its spool directory lives
+        // outside the shared spool root.
+        let spool_dir = &channels[0].spool_dir;
+        assert_eq!(
+            spool_dir.parent(),
+            Some(spool_root.as_path()),
+            "spool directory escaped the root: {}",
+            spool_dir.display()
+        );
+        assert!(spool_dir.is_dir(), "{}", spool_dir.display());
+        assert!(
+            spool_dir
+                .canonicalize()
+                .expect("canonical spool directory")
+                .starts_with(spool_root.canonicalize().expect("canonical spool root"))
+        );
     }
 
     #[test]
@@ -1090,15 +1128,15 @@ mod tests {
             backoff = next_backoff(backoff, Duration::from_secs(1));
             seen.push(backoff);
         }
-        assert_eq!(seen[0], Duration::from_millis(500));
-        assert_eq!(seen[1], Duration::from_secs(1));
-        assert_eq!(seen[2], Duration::from_secs(2));
-        assert_eq!(seen[3], Duration::from_secs(4));
-        assert_eq!(seen[4], Duration::from_secs(8));
-        assert_eq!(seen[5], Duration::from_secs(16));
-        assert_eq!(seen[6], Duration::from_secs(32));
-        assert_eq!(seen[7], Duration::from_secs(60));
-        assert_eq!(seen[8], Duration::from_secs(60));
+        // Every unhealthy run doubles the wait until it reaches the cap.
+        for pair in seen.windows(2) {
+            assert_eq!(
+                pair[1],
+                (pair[0] * 2).min(MAX_BACKOFF),
+                "backoff must double up to the cap: {seen:?}"
+            );
+        }
+        assert_eq!(seen.last().copied(), Some(MAX_BACKOFF));
         assert_eq!(next_backoff(backoff, HEALTHY_RUN), INITIAL_BACKOFF);
     }
 

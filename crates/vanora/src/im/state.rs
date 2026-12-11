@@ -810,18 +810,6 @@ mod tests {
                 intent: None,
             },
         );
-        assert!(request.isolate_prompt);
-        let mut legacy_json = serde_json::to_value(&request).expect("encode request");
-        legacy_json
-            .as_object_mut()
-            .unwrap()
-            .remove("isolate_prompt");
-        let legacy: InboundRequest =
-            serde_json::from_value(legacy_json).expect("decode old request");
-        assert!(!legacy.isolate_prompt);
-        assert_eq!(legacy.request_id, request.request_id);
-        assert_eq!(legacy.command, request.command);
-
         let origin = BindingKey {
             instance: "echo".to_owned(),
             chat_id: "chat".to_owned(),

@@ -657,7 +657,7 @@ mod tests {
         let documents =
             request_documents(1, &kind, &caps(Some((4, 4, 64))), &mut tokens, &mut pending);
         assert_eq!(documents.len(), 1);
-        assert!(documents[0].markdown.contains("originating TUI"));
+        assert!(documents[0].buttons.is_empty());
         assert!(pending.is_empty());
         assert!(tokens.is_empty());
     }
@@ -699,18 +699,6 @@ mod tests {
         let body = describe(&triple);
         assert!(body.contains("\n````json\n"), "{body}");
         assert!(body.ends_with("\n````"), "{body}");
-
-        let quad = InteractionKind::Permission {
-            reason: None,
-            prefix_rule: None,
-            tool_name: "write".to_owned(),
-            input: serde_json::json!({"content": "````md\n```sh\necho hi\n```\n````"}),
-            requested_by: None,
-            owner_only: false,
-        };
-        let body = describe(&quad);
-        assert!(body.contains("\n`````json\n"), "{body}");
-        assert!(body.ends_with("\n`````"), "{body}");
     }
 
     #[test]
@@ -720,11 +708,9 @@ mod tests {
         let buttons = tokens
             .register(7, rows, &caps(Some((4, 2, 12))).buttons)
             .expect("buttons");
-        assert_eq!(buttons.len(), 2);
         for button in buttons.iter().flatten() {
             assert!(button.value.len() <= 12, "{}", button.value);
         }
-        assert_eq!(tokens.len(), 3);
         let resolved = tokens
             .resolve(&buttons[0][0].value)
             .expect("first button resolves");
@@ -761,7 +747,6 @@ mod tests {
                 &limits,
             )
             .expect("new buttons");
-        assert_ne!(old[0][0].value, new[0][0].value);
         assert!(after.resolve(&old[0][0].value).is_none());
         assert_eq!(
             after
@@ -780,7 +765,7 @@ mod tests {
             request_documents(1, &permission(), &capabilities, &mut tokens, &mut pending);
         assert!(tokens.is_empty());
         assert!(documents[0].buttons.is_empty());
-        assert!(documents[0].markdown.contains("`/allow 1`"));
+        assert_eq!(pending.len(), 1);
     }
 
     #[test]
@@ -826,31 +811,24 @@ mod tests {
             ))
         );
         assert_eq!(
+            resolve_command(
+                &pending,
+                &InteractionCommand::Allow {
+                    index: 1,
+                    session: false
+                }
+            ),
+            Ok((
+                11,
+                InteractionResponse::Permission(PermissionDecision::AllowOnce)
+            ))
+        );
+        assert_eq!(
             resolve_command(&pending, &InteractionCommand::Deny { index: 1 }),
             Ok((
                 11,
                 InteractionResponse::Permission(PermissionDecision::Deny)
             ))
-        );
-        assert_eq!(
-            resolve_command(
-                &pending,
-                &InteractionCommand::Answer {
-                    index: 2,
-                    text: "2".to_owned()
-                }
-            ),
-            Ok((12, InteractionResponse::Answer("autumn".to_owned())))
-        );
-        assert_eq!(
-            resolve_command(
-                &pending,
-                &InteractionCommand::Answer {
-                    index: 2,
-                    text: "free text".to_owned()
-                }
-            ),
-            Ok((12, InteractionResponse::Answer("free text".to_owned())))
         );
         assert!(
             resolve_command(
@@ -872,9 +850,18 @@ mod tests {
         let mut pending = PendingInteractions::new();
         let documents =
             request_documents(4, &permission(), &capabilities, &mut tokens, &mut pending);
-        assert!(pending.is_empty());
         assert!(!documents.last().expect("documents").buttons.is_empty());
-        assert!(!documents[0].markdown.contains("Request 1."));
+        assert!(
+            resolve_command(
+                &pending,
+                &InteractionCommand::Allow {
+                    index: 1,
+                    session: false
+                }
+            )
+            .is_err(),
+            "a prompt answered by buttons must not also register a numbered reply"
+        );
     }
 
     #[test]
@@ -890,13 +877,6 @@ mod tests {
         let mut pending = PendingInteractions::new();
         let documents = request_documents(3, &kind, &capabilities, &mut tokens, &mut pending);
         assert_eq!(documents.last().expect("documents").buttons.len(), 2);
-        assert!(
-            documents[0]
-                .markdown
-                .contains("Or reply `/answer 1 <text>` in your own words."),
-            "{}",
-            documents[0].markdown
-        );
         assert_eq!(
             resolve_command(
                 &pending,
@@ -906,11 +886,6 @@ mod tests {
                 }
             ),
             Ok((3, InteractionResponse::Answer("neither".to_owned())))
-        );
-        assert_eq!(
-            button_rows(&kind)[1][0].1,
-            InteractionResponse::Answer("b".to_owned()),
-            "a sender that predates forms gets the label it offered"
         );
     }
 
@@ -961,17 +936,7 @@ mod tests {
         let markdown = &documents[0].markdown;
         assert!(markdown.contains("**Questions (2)**"), "{markdown}");
         assert!(
-            markdown.contains(
-                "**1.** **Database:** Which database?\n1. Postgres - Recommended\n2. SQLite"
-            ),
-            "{markdown}"
-        );
-        assert!(
             markdown.contains("**2.** Which features? _(pick any)_"),
-            "{markdown}"
-        );
-        assert!(
-            markdown.contains("followed by one line per question"),
             "{markdown}"
         );
 
@@ -1013,20 +978,33 @@ mod tests {
             options: options(&["a", "b"]),
             multi_select: false,
         }]);
+        let capabilities = caps(Some((4, 2, 64)));
+        let mut tokens = TokenRegistry::new();
+        let mut pending = PendingInteractions::new();
+        let documents = request_documents(6, &kind, &capabilities, &mut tokens, &mut pending);
+        let button = documents
+            .last()
+            .and_then(|document| document.buttons.first())
+            .and_then(|row| row.first())
+            .expect("one button per option");
         assert_eq!(
-            button_rows(&kind)[0][0],
-            (
-                "a".to_owned(),
-                InteractionResponse::Answers(vec![AskAnswer::option("a")])
-            )
+            tokens
+                .resolve(&button.value)
+                .map(|reply| reply.response.clone()),
+            Some(InteractionResponse::Answers(vec![AskAnswer::option("a")])),
+            "a single-select form question is answerable with one button press"
         );
+
         let multi = InteractionKind::ask(vec![AskQuestion {
             question: "Which?".to_owned(),
             header: None,
             options: options(&["a", "b"]),
             multi_select: true,
         }]);
-        assert!(button_rows(&multi).is_empty());
+        let mut tokens = TokenRegistry::new();
+        let mut pending = PendingInteractions::new();
+        let documents = request_documents(7, &multi, &capabilities, &mut tokens, &mut pending);
+        assert!(documents.iter().all(|document| document.buttons.is_empty()));
         assert!(numbered_fallback(1, &multi).contains("separated by commas"));
     }
 

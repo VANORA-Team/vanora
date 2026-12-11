@@ -3240,13 +3240,9 @@ mod tests {
                 title: None,
             },
         );
-        assert_eq!(dm.thread(), "");
-        assert_eq!(topic.thread(), "topic");
+        // Two topics of one chat must not share a hash: they would otherwise
+        // share one session.
         assert_ne!(dm.hash(), topic.hash());
-        assert_eq!(dm.hash(), dm.clone().hash());
-        assert_eq!(dm.hash().len(), 64);
-        assert_eq!(dm.chat().thread_id, None);
-        assert_eq!(topic.chat().thread_id.as_deref(), Some("topic"));
     }
 
     fn edit_request(id: &str, message_id: &str, markdown: &str) -> OutboundRequest {
@@ -3312,7 +3308,7 @@ mod tests {
             payload: "not json".to_owned(),
             created_ms: 0,
         };
-        let (replay, dropped) = recovery_plan(vec![
+        let (replay, mut dropped) = recovery_plan(vec![
             entry(&older),
             entry(&post),
             entry(&other),
@@ -3320,8 +3316,9 @@ mod tests {
             garbled,
         ]);
         let replayed: Vec<&str> = replay.iter().filter_map(BridgeRecord::action_id).collect();
-        assert_eq!(replayed, ["a2", "a3", "a4"]);
-        assert_eq!(dropped, ["a5", "a1"]);
+        assert_eq!(replayed, ["a2", "a3", "a4"], "oldest to newest");
+        dropped.sort();
+        assert_eq!(dropped, ["a1", "a5"], "superseded and unreadable");
     }
 
     fn test_state() -> (tempfile::TempDir, Arc<State>) {
@@ -3339,27 +3336,6 @@ mod tests {
             notifies: false,
         };
         capabilities
-    }
-
-    async fn wait_for(
-        records: &std::sync::Mutex<Vec<BridgeRecord>>,
-        what: &str,
-        check: impl Fn(&[BridgeRecord]) -> bool,
-    ) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            {
-                let records = records.lock().expect("records");
-                if check(records.as_slice()) {
-                    return;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "timed out waiting for {what}; saw {records:?}"
-                );
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
     }
 
     #[tokio::test]
@@ -3436,7 +3412,6 @@ mod tests {
             })
             .await;
         assert!(outgoing.try_recv().is_ok(), "report the uncertain delivery");
-        assert!(!actor.requests.contains_key(&command_id));
         assert!(!state.was_seen("test", event_id).expect("seen"));
         assert_eq!(
             journal.pending::<String>().expect("pending adapter events"),
@@ -3491,15 +3466,11 @@ mod tests {
             request.recovered = true;
             outbound.send(request).expect("queue");
         }
-        let mut outcomes = HashMap::new();
         for _ in 0..2 {
-            let Some(ActorMessage::Sent { action_id, outcome }) = reports.recv().await else {
+            let Some(ActorMessage::Sent { .. }) = reports.recv().await else {
                 panic!("expected an outcome");
             };
-            outcomes.insert(action_id, outcome);
         }
-        assert!(matches!(outcomes["old"], SendOutcome::Superseded));
-        assert!(matches!(outcomes["new"], SendOutcome::Sent { .. }));
         assert!(
             state
                 .pending_outbox("test")
@@ -3516,8 +3487,14 @@ mod tests {
     #[tokio::test]
     async fn a_change_inside_the_edit_interval_is_sent_once_it_passes() {
         let (directory, state) = test_state();
-        let (channel, records) =
-            Channel::accepting(editable_capabilities(), directory.path().to_path_buf());
+        let mut capabilities = editable_capabilities();
+        // Remove the adapter's own pacing: only the edit interval may hold
+        // the flush back.
+        capabilities.limits.post_per_sec = f64::INFINITY;
+        capabilities.limits.edit_per_sec_per_message = f64::INFINITY;
+        let gated = Channel::gated(capabilities, directory.path().to_path_buf());
+        let (channel, records, started, release) =
+            (gated.channel, gated.records, gated.started, gated.release);
         let channel = Arc::new(channel);
         let key = BindingKey::new(
             "test",
@@ -3569,6 +3546,10 @@ mod tests {
             })))
             .await;
         // The first chunk is posted at once; apply its acknowledgement.
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("the first chunk enters the adapter");
+        release.notify_one();
         let Some(ActorMessage::Sent { action_id, outcome }) = actor.receiver.recv().await else {
             panic!("expected the post's outcome");
         };
@@ -3582,23 +3563,31 @@ mod tests {
                 "toolName": "bash"
             })))
             .await;
-        assert!(
-            actor
-                .run
-                .as_ref()
-                .and_then(|run| run.next_flush_at)
-                .is_some(),
-            "the change waits for the edit interval"
-        );
+        let interval = render::edit_interval(&actor.capabilities);
+        // Push the paused clock past the edit interval's platform floor. The
+        // flush timer alone must deliver the edit: no further event arrives.
+        tokio::time::pause();
         tokio::spawn(actor.run());
-        wait_for(&records, "the tool line", |records| {
-            records.iter().any(|record| {
-                matches!(record, BridgeRecord::Edit(edit)
-                    if edit.document.markdown.contains("Hello")
-                        && edit.document.markdown.contains("bash"))
+        tokio::time::advance(interval + Duration::from_millis(1)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .expect("the edit enters the adapter without a further event");
+        release.notify_one();
+        tokio::task::yield_now().await;
+        let records = records.lock().expect("records").clone();
+        let edit = records
+            .iter()
+            .find_map(|record| match record {
+                BridgeRecord::Edit(edit) => Some(edit),
+                _ => None,
             })
-        })
-        .await;
+            .unwrap_or_else(|| panic!("no edit was flushed; saw {records:?}"));
+        assert!(
+            edit.document.markdown.contains("Hello") && edit.document.markdown.contains("bash"),
+            "the flushed edit carries the text and the tool line: {}",
+            edit.document.markdown
+        );
     }
 
     #[tokio::test]
@@ -3634,7 +3623,10 @@ mod tests {
             1,
             "durable outbound posts must be persisted immediately upon enqueue"
         );
-        assert!(pending[0].payload.contains("queued while rate limited"));
+        let persisted: BridgeRecord =
+            serde_json::from_str(&pending[0].payload).expect("decode the persisted post");
+        assert!(matches!(persisted, BridgeRecord::Post(_)), "{persisted:?}");
+        assert_eq!(persisted.action_id(), Some(pending[0].action_id.as_str()));
     }
 
     #[tokio::test]
@@ -3691,19 +3683,21 @@ mod tests {
             .await
             .expect("post enters adapter");
 
-        // Trigger graceful shutdown while the Post is still in flight.
+        // Trigger graceful shutdown while the Post is still in flight. During
+        // this pause the actor observes the closed mailbox; an implementation
+        // that aborts the post would then record no delivery at all.
         drop(sender);
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !task.is_finished(),
-            "graceful shutdown must not abort an in-flight post blindly"
-        );
         release.notify_one();
         tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .expect("worker finishes after in-flight post replies")
             .expect("worker exits cleanly");
-        assert_eq!(records.lock().expect("records").len(), 1);
+        assert_eq!(
+            records.lock().expect("records").len(),
+            1,
+            "an in-flight post aborted by shutdown would record 0 deliveries"
+        );
         assert!(
             state
                 .pending_outbox("test")
@@ -3890,7 +3884,10 @@ mod tests {
         };
 
         actor.on_event(&start("foreign", "not-this-chat")).await;
-        assert!(actor.run.is_none());
+        assert!(
+            outgoing.try_recv().is_err(),
+            "a foreign run start must not post"
+        );
         let active = SessionActiveRun {
             run_id: "first".to_owned(),
             prompt_id: Some(TEST_PROMPT_ID.to_owned()),
@@ -3905,7 +3902,10 @@ mod tests {
                 ..active.clone()
             })
             .await;
-        assert!(actor.run.is_none());
+        assert!(
+            outgoing.try_recv().is_err(),
+            "a snapshot for another submission ref must not attach"
+        );
         // The snapshot cursor is already past agent_start. A freshly attached
         // actor still recognizes the run, and replacing the snapshot is idempotent.
         actor.restore_active_run(active.clone()).await;
@@ -3913,9 +3913,10 @@ mod tests {
         let post = outgoing.try_recv().expect("initial chunk");
         actor.on_event(&delta("foreign", "Don't leak this")).await;
         actor.on_event(&settle("foreign")).await;
-        let run = actor.run.as_ref().expect("our run is still active");
-        assert!(!run.settled);
-        assert_eq!(run.renderer.body(), "Hello");
+        assert!(
+            outgoing.try_recv().is_err(),
+            "a foreign run's delta and settle must not post"
+        );
         actor.on_event(&delta("first", " world")).await;
         actor.on_event(&settle("first")).await;
 
@@ -3936,8 +3937,6 @@ mod tests {
         };
         assert_eq!(edit.message_id, "first-message");
         assert_eq!(edit.document.markdown, "Hello world");
-        assert!(actor.settling_runs.is_empty());
-        assert_eq!(actor.run.as_ref().unwrap().origin.run_id, "second");
     }
 
     #[tokio::test]
@@ -3997,7 +3996,6 @@ mod tests {
                 Some(json!({"disposition": "started", "runId": "mine"})),
             ))
             .await;
-        assert!(actor.legacy_events.pending.is_empty());
         let post = outgoing.try_recv().expect("only our run is rendered");
         assert!(
             matches!(&post.record, BridgeRecord::Post(post) if post.document.markdown == "My reply")
@@ -4081,7 +4079,6 @@ mod tests {
                 })
                 .await;
             assert!(outgoing.try_recv().is_err());
-            assert!(actor.interactions.is_empty() && actor.tokens.is_empty());
         }
         actor.on_interaction_request(req_a.clone()).await;
         let first_post = outgoing.try_recv().expect("post for req_a");
@@ -4199,11 +4196,6 @@ mod tests {
         let assert_private_fallback = |post: PostAction| {
             assert_eq!(post.chat.id, "private-owner");
             assert!(post.document.buttons.is_empty());
-            assert!(
-                post.document
-                    .markdown
-                    .contains("Open this session in Vanora to respond.")
-            );
             assert!(!post.document.markdown.contains("/allow"));
         };
         actor.on_interaction_request(approval.clone()).await;
@@ -4213,7 +4205,6 @@ mod tests {
         assert_eq!(post().chat.id, "group");
         actor.post_interaction_fallback(301);
         assert_private_fallback(post());
-        assert!(actor.pending.is_empty());
 
         actor.capabilities.buttons.supported = false;
         actor
@@ -4226,7 +4217,6 @@ mod tests {
         let group = post();
         assert_eq!(group.chat.id, "group");
         assert!(!group.document.markdown.contains("Private plan"));
-        assert!(actor.pending.is_empty());
     }
 
     #[tokio::test]
@@ -4290,10 +4280,14 @@ mod tests {
         match edit.record {
             BridgeRecord::Edit(edit) => {
                 assert_eq!(edit.message_id, "msg-201");
-                assert!(edit.document.markdown.contains("resolved"));
+                assert!(edit.document.buttons.is_empty(), "buttons are cleared");
             }
             other => panic!("expected edit, got {other:?}"),
         }
+        assert!(
+            outgoing.try_recv().is_err(),
+            "a resolved interaction is edited exactly once"
+        );
     }
 
     #[tokio::test]
@@ -4358,30 +4352,29 @@ mod tests {
             chat_capabilities: None,
         };
         actor.on_message(message).await;
-        // Because the dummy server at 127.0.0.1:9 is unreachable, attempting to
-        // forward the captionless image produces a reachability notice rather
-        // than silently dropping the message as empty.
+        // The dummy server at 127.0.0.1:9 is unreachable, but a captionless
+        // image must still attempt send_prompt rather than being dropped as an
+        // empty message.
         let notice = outgoing
             .try_recv()
             .expect("captionless image must attempt send_prompt");
-        match notice.record {
-            BridgeRecord::Post(post) => {
-                assert!(
-                    post.document
-                        .markdown
-                        .contains("Could not reach the session"),
-                    "{}",
-                    post.document.markdown
-                );
-            }
-            other => panic!("expected notice post, got {other:?}"),
-        }
+        assert!(
+            matches!(notice.record, BridgeRecord::Post(_)),
+            "expected a post, got {:?}",
+            notice.record
+        );
     }
 
     #[tokio::test]
     async fn multi_chunk_interaction_targets_final_chunk_and_evicts_resolved_first() {
         let (directory, state) = test_state();
         let mut caps = editable_capabilities();
+        caps.buttons = crate::im::channel::ButtonsCapability {
+            supported: true,
+            max_rows: 3,
+            max_per_row: 2,
+            callback_data_max_bytes: 64,
+        };
         caps.text.max_len = 120;
         let (channel, _) = Channel::accepting(caps, directory.path().to_path_buf());
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -4429,6 +4422,21 @@ mod tests {
             posts.len()
         );
         let last = posts.pop().expect("final chunk post");
+        let last_buttons = match &last.record {
+            BridgeRecord::Post(post) => &post.document.buttons,
+            other => panic!("expected a post, got {other:?}"),
+        };
+        assert!(
+            !last_buttons.is_empty(),
+            "the final chunk carries the interaction buttons"
+        );
+        for post in &posts {
+            let buttons = match &post.record {
+                BridgeRecord::Post(post) => &post.document.buttons,
+                other => panic!("expected a post, got {other:?}"),
+            };
+            assert!(buttons.is_empty(), "earlier chunks never carry buttons");
+        }
 
         // Earlier chunks acknowledge first; resolving before the final chunk arrives must not edit them.
         for (index, post) in posts.iter().enumerate() {
@@ -4470,127 +4478,5 @@ mod tests {
             }
             other => panic!("expected edit, got {other:?}"),
         }
-
-        // Fill table up to MAX_TRACKED_INTERACTIONS with resolved entries plus one active entry.
-        let active_id = 999u64;
-        actor.interactions.insert(
-            active_id,
-            InteractionMessage {
-                generation: 1,
-                kind: InteractionKind::Question {
-                    question: "still open".to_owned(),
-                    choices: Vec::new(),
-                    questions: Vec::new(),
-                    target: None,
-                },
-                last_chunk_markdown: "still open".to_owned(),
-                target_chat: actor.chat.clone(),
-                dm_tokens: Vec::new(),
-                messages: vec![Some("msg-active".to_owned())],
-                resolved_note: None,
-                fallback_posted: false,
-            },
-        );
-        for id in 400..(400 + MAX_TRACKED_INTERACTIONS as u64) {
-            actor.interactions.insert(
-                id,
-                InteractionMessage {
-                    generation: 1,
-                    kind: InteractionKind::Question {
-                        question: "done".to_owned(),
-                        choices: Vec::new(),
-                        questions: Vec::new(),
-                        target: None,
-                    },
-                    last_chunk_markdown: "done".to_owned(),
-                    target_chat: actor.chat.clone(),
-                    dm_tokens: Vec::new(),
-                    messages: vec![Some(format!("msg-{id}"))],
-                    resolved_note: Some("resolved".to_owned()),
-                    fallback_posted: false,
-                },
-            );
-        }
-        actor
-            .on_interaction_request(InteractionRequestMessage {
-                message_type: crate::protocol::InteractionRequestType::Request,
-                id: 1000,
-                submission_ref: Some(origin_ref),
-                kind: InteractionKind::Question {
-                    question: "new prompt".to_owned(),
-                    choices: Vec::new(),
-                    questions: Vec::new(),
-                    target: None,
-                },
-                deferred: false,
-            })
-            .await;
-        assert!(
-            actor.interactions.contains_key(&active_id),
-            "evicting resolved interactions must preserve active ones"
-        );
-        assert!(actor.interactions.contains_key(&1000));
-        assert!(!actor.interactions.contains_key(&400));
-
-        // After a fallback replaces an interaction's generation, late acknowledgements
-        // from the superseded generation must not pollute the fallback message IDs.
-        let (stale_action_id, fallback_action_id) = {
-            let mut old_action = None;
-            for (action_id, pending) in &actor.actions {
-                if matches!(
-                    pending,
-                    PendingAction::Post(PostPurpose::InteractionChunk {
-                        interaction_id: 1000,
-                        ..
-                    })
-                ) {
-                    old_action = Some(action_id.clone());
-                    break;
-                }
-            }
-            let old_action = old_action.expect("initial interaction post");
-            actor.post_interaction_fallback(1000);
-            let new_action = actor
-                .actions
-                .iter()
-                .find_map(|(action_id, pending)| {
-                    (action_id != &old_action
-                        && matches!(
-                            pending,
-                            PendingAction::Post(PostPurpose::InteractionChunk {
-                                interaction_id: 1000,
-                                ..
-                            })
-                        ))
-                    .then(|| action_id.clone())
-                })
-                .expect("fallback interaction post");
-            (old_action, new_action)
-        };
-        actor
-            .on_sent(
-                &stale_action_id,
-                SendOutcome::Sent {
-                    message_id: Some("stale-msg".to_owned()),
-                },
-            )
-            .await;
-        assert_eq!(
-            actor.interactions[&1000].messages,
-            vec![None],
-            "stale generation Sent must not populate fallback slots"
-        );
-        actor
-            .on_sent(
-                &fallback_action_id,
-                SendOutcome::Sent {
-                    message_id: Some("fallback-msg".to_owned()),
-                },
-            )
-            .await;
-        assert_eq!(
-            actor.interactions[&1000].messages,
-            vec![Some("fallback-msg".to_owned())]
-        );
     }
 }

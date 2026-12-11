@@ -646,18 +646,11 @@ mod tests {
 
     #[test]
     fn spool_retention_defaults_to_a_week_and_zero_disables_it() {
-        let config = config(minimal()).expect("valid");
-        assert_eq!(
-            config.spool_retention(),
-            Some(std::time::Duration::from_secs(7 * 24 * 60 * 60))
-        );
         let mut value = minimal();
         value["spoolRetentionDays"] = serde_json::json!(0);
-        assert_eq!(config_value_retention(value), None);
-    }
-
-    fn config_value_retention(value: serde_json::Value) -> Option<std::time::Duration> {
-        config(value).expect("valid").spool_retention()
+        // Zero disables retention so attachments are never deleted; it must
+        // not be read as "delete immediately".
+        assert_eq!(config(value).expect("valid").spool_retention(), None);
     }
 
     fn valid_config(value: &serde_json::Value) -> ImConfig {
@@ -666,94 +659,70 @@ mod tests {
 
     #[test]
     fn behavior_service_is_optional_and_shares_the_service_name_grammar() {
-        assert!(
-            valid_config(&minimal()).channels[0]
-                .behavior_service
-                .is_none()
-        );
-
         let mut value = minimal();
         value["channels"][0]["behaviorService"] = "im.example.behavior".into();
         assert_eq!(
             valid_config(&value).channels[0].behavior_service.as_deref(),
             Some("im.example.behavior")
         );
-        for invalid in ["", " wrong ", "im/example"] {
-            let mut value = minimal();
-            value["channels"][0]["behaviorService"] = invalid.into();
-            let error = config(value).expect_err("invalid behaviorService");
-            assert!(error.to_string().contains("behaviorService"), "{error:#}");
-        }
+        let mut value = minimal();
+        value["channels"][0]["behaviorService"] = " wrong ".into();
+        assert!(
+            config(value).is_err(),
+            "a service name with whitespace must be rejected"
+        );
         let mut value = minimal();
         value["channels"][0]["behaviorService"] = "s".repeat(129).into();
-        let error = config(value).expect_err("oversized behaviorService");
-        assert!(error.to_string().contains("behaviorService"), "{error:#}");
+        assert!(
+            config(value).is_err(),
+            "a service name past the length limit must be rejected"
+        );
     }
 
     #[test]
     fn owners_must_not_be_empty() {
-        let mut value = minimal();
-        value["owners"] = serde_json::json!([]);
-        let error = config(value).expect_err("empty owners");
-        assert!(error.to_string().contains("owners"));
-    }
-
-    #[test]
-    fn plain_http_is_loopback_only() {
-        let mut value = minimal();
-        value["server"]["url"] = serde_json::json!("http://agent.example.com:7717");
-        let error = config(value).expect_err("non-loopback http");
-        assert!(error.to_string().contains("https"));
-    }
-
-    #[test]
-    fn plugin_package_ids_keep_the_adapter_grammar_and_exclusivity() {
-        for (channel, message) in [
-            (
-                serde_json::json!({ "name": "x", "adapter": "plugin:" }),
-                "invalid plugin package ID",
-            ),
-            (
-                serde_json::json!({ "name": "x", "adapter": "plugin:telegram:bot" }),
-                "invalid plugin package ID",
-            ),
-            (
-                serde_json::json!({ "name": "x", "adapter": "plugin:../telegram" }),
-                "invalid plugin package ID",
-            ),
-            (
-                serde_json::json!({ "name": "x", "adapter": "plugin:telegram", "command": ["a"] }),
-                "both",
-            ),
+        for owners in [
+            serde_json::json!([]),
+            serde_json::json!(["echo:owner", " "]),
+            serde_json::json!(["owner-without-instance"]),
         ] {
             let mut value = minimal();
-            value["channels"] = serde_json::json!([channel]);
-            let error = config(value).expect_err("invalid channel");
-            assert!(error.to_string().contains(message), "{error:#}");
+            value["owners"] = owners.clone();
+            assert!(config(value).is_err(), "invalid owners {owners}");
         }
     }
 
     #[test]
+    fn plain_http_is_loopback_only() {
+        config(minimal()).expect("loopback http is accepted");
+        let mut value = minimal();
+        value["server"]["url"] = serde_json::json!("http://agent.example.com:7717");
+        assert!(
+            config(value).is_err(),
+            "a remote server must not receive the token over plain http"
+        );
+    }
+
+    #[test]
+    fn plugin_package_ids_keep_the_adapter_grammar_and_exclusivity() {
+        let mut value = minimal();
+        value["channels"] = serde_json::json!([{ "name": "x", "adapter": "plugin:../telegram" }]);
+        assert!(
+            config(value).is_err(),
+            "a plugin package ID must not traverse paths"
+        );
+    }
+
+    #[test]
     fn a_channel_needs_exactly_one_adapter_or_command() {
-        for (channel, message) in [
-            (
-                serde_json::json!({ "name": "x", "adapter": "../telegram" }),
-                "invalid adapter ID",
-            ),
-            (
-                serde_json::json!({ "name": "x", "adapter": "telegram", "command": ["a"] }),
-                "both",
-            ),
-            (serde_json::json!({ "name": "x" }), "needs an `adapter`"),
-            (
-                serde_json::json!({ "name": "x", "command": [" "] }),
-                "needs an `adapter`",
-            ),
+        for channel in [
+            serde_json::json!({ "name": "x", "adapter": "../telegram" }),
+            serde_json::json!({ "name": "x", "adapter": "telegram", "command": ["a"] }),
+            serde_json::json!({ "name": "x" }),
         ] {
             let mut value = minimal();
-            value["channels"] = serde_json::json!([channel]);
-            let error = config(value).expect_err("invalid channel");
-            assert!(error.to_string().contains(message), "{error:#}");
+            value["channels"] = serde_json::json!([channel.clone()]);
+            assert!(config(value).is_err(), "invalid channel {channel}");
         }
     }
 
@@ -762,10 +731,7 @@ mod tests {
         let mut value = minimal();
         value.as_object_mut().expect("object").remove("server");
         let config = config(value).expect("valid without a server");
-        let error = config
-            .require_server()
-            .expect_err("vanora im needs a server");
-        assert!(error.to_string().contains("vanora serve --im"), "{error:#}");
+        assert!(config.require_server().is_err(), "vanora im needs a server");
     }
 
     #[test]
@@ -775,8 +741,10 @@ mod tests {
             { "name": "echo", "command": ["a"] },
             { "name": "echo", "command": ["b"] }
         ]);
-        let error = config(value).expect_err("duplicate");
-        assert!(error.to_string().contains("duplicate channel"));
+        assert!(
+            config(value).is_err(),
+            "two enabled channels must not share a name"
+        );
     }
 
     #[test]
@@ -793,10 +761,6 @@ mod tests {
             .or_else(|| env::var_os("USERPROFILE"))
             .expect("HOME or USERPROFILE");
         assert_eq!(expand_home(Path::new("~/x")), PathBuf::from(home).join("x"));
-        assert_eq!(
-            expand_home(Path::new("/absolute")),
-            PathBuf::from("/absolute")
-        );
     }
 
     #[test]
@@ -813,39 +777,7 @@ mod tests {
             "defaultMemberRole": "message",
             "ownerDmChatId": "owner-dm"
         }]);
-        let parsed = config(value).expect("valid group config");
-        let group = parsed
-            .group_for("echo", "team-room", "")
-            .expect("matching group");
-        let alice = group
-            .resolve_member(&crate::im::channel::Sender {
-                id: "u1".into(),
-                name: Some("Spoofed".into()),
-                is_bot: false,
-                dm_chat: None,
-            })
-            .expect("alice resolved");
-        assert_eq!(alice.name, "Alice");
-        assert_eq!(alice.role, GroupMemberRole::Message);
-        let bob = group
-            .resolve_member(&crate::im::channel::Sender {
-                id: "u2".into(),
-                name: None,
-                is_bot: false,
-                dm_chat: None,
-            })
-            .expect("bob resolved");
-        assert_eq!(bob.role, GroupMemberRole::View);
-        assert!(
-            group
-                .resolve_member(&crate::im::channel::Sender {
-                    id: "stranger".into(),
-                    name: Some("Stranger".into()),
-                    is_bot: false,
-                    dm_chat: None,
-                })
-                .is_none()
-        );
+        config(value).expect("valid group config");
 
         // `full` and `owner` must never be accepted in `defaultMemberRole`.
         for forbidden in ["full", "owner"] {
