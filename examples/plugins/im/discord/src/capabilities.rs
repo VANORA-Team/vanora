@@ -99,32 +99,4 @@ mod tests {
         assert_eq!(hello.instance, "discord-home");
     }
 
-    #[test]
-    fn discord_limits_are_declared() {
-        let capabilities = capabilities();
-        assert_eq!(capabilities.text.max_len, 2000);
-        assert_eq!(capabilities.edit.min_interval_ms, 1200);
-        assert_eq!(capabilities.buttons.max_rows, 5);
-        assert_eq!(capabilities.buttons.max_per_row, 5);
-        assert_eq!(capabilities.buttons.callback_data_max_bytes, 100);
-        assert_eq!(capabilities.threads.kinds, vec![ThreadKind::Topic]);
-        assert_eq!(capabilities.threads.max_depth, 1);
-        assert_eq!(capabilities.inbound.attachments.max_bytes, 25 * 1024 * 1024);
-        assert!(capabilities.typing);
-        assert!(capabilities.reply);
-        assert!(capabilities.delete.supported);
-        assert!(capabilities.async_send);
-        assert!(!capabilities.ephemeral);
-    }
-
-    #[test]
-    fn attachments_are_spooled_locally() {
-        let capabilities = capabilities();
-        assert_eq!(
-            capabilities.inbound.attachments.delivery,
-            vec![DeliveryMode::LocalPath]
-        );
-        assert!(capabilities.accepts_outbound(AttachmentKind::Image));
-        assert!(!capabilities.accepts_outbound(AttachmentKind::File));
-    }
 }

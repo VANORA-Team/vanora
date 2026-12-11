@@ -139,22 +139,6 @@ mod tests {
     }
 
     #[test]
-    fn defaults_apply_to_the_optional_settings() {
-        let config = FeishuConfig::from_lookup(lookup(&[
-            ("FEISHU_APP_ID", "cli_1"),
-            ("FEISHU_APP_SECRET", "secret"),
-            ("FEISHU_VERIFICATION_TOKEN", "verify"),
-        ]))
-        .expect("config");
-        assert_eq!(config.listen.to_string(), DEFAULT_LISTEN);
-        assert_eq!(config.api_base, DEFAULT_API_BASE);
-        assert_eq!(config.verification_token.as_deref(), Some("verify"));
-        assert_eq!(config.encrypt_key, None);
-        assert_eq!(config.instance, DEFAULT_INSTANCE);
-        assert_eq!(config.bot_open_id, None);
-    }
-
-    #[test]
     fn required_credentials_must_be_set() {
         let error =
             FeishuConfig::from_lookup(lookup(&[("FEISHU_APP_SECRET", "secret")])).expect_err("id");

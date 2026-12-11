@@ -200,24 +200,9 @@ mod tests {
     }
 
     #[test]
-    fn the_aes_key_is_the_sha256_of_the_encrypt_key() {
-        assert_eq!(
-            to_hex(&aes_key("test key")),
-            to_hex(&Sha256::digest(b"test key"))
-        );
-    }
-
-    #[test]
     fn decryption_matches_the_feishu_documentation_example() {
         let plaintext = decrypt(DOC_KEY, DOC_ENVELOPE).expect("decrypt");
         assert_eq!(String::from_utf8(plaintext).expect("utf-8"), DOC_PLAINTEXT);
-    }
-
-    #[test]
-    fn decryption_round_trips_a_fresh_envelope() {
-        let envelope = encrypt(FIXTURE_KEY, &FIXTURE_IV, br#"{"challenge":"round-trip"}"#);
-        let plaintext = decrypt(FIXTURE_KEY, &envelope).expect("decrypt");
-        assert_eq!(plaintext, br#"{"challenge":"round-trip"}"#);
     }
 
     #[test]

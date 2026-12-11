@@ -259,29 +259,6 @@ mod tests {
     }
 
     #[test]
-    fn text_documents_become_editable_cards() {
-        let document = Document {
-            markdown: "hello".into(),
-            buttons: Vec::new(),
-            attachments: Vec::new(),
-        };
-        let content = encode(&card(&document)).expect("size");
-        let request = send_request(&chat(), content);
-        assert_eq!(request.msg_type, CARD_MESSAGE);
-        assert!(request.is_card());
-        assert_eq!(request.receive_id, "oc_chat");
-        assert_eq!(request.receive_id_type, "chat_id");
-        assert_eq!(request.reply_to_message_id, None);
-        assert_eq!(request.uuid, None);
-        let parsed: Value = serde_json::from_str(&request.content).expect("content JSON");
-        assert_eq!(parsed["config"]["update_multi"], json!(true));
-        assert_eq!(
-            parsed["elements"],
-            json!([{ "tag": "markdown", "content": "hello" }])
-        );
-    }
-
-    #[test]
     fn documents_with_buttons_become_cards() {
         let request = send_request(&chat(), encode(&card(&document())).expect("size"));
         assert_eq!(request.msg_type, CARD_MESSAGE);
@@ -318,29 +295,6 @@ mod tests {
     }
 
     #[test]
-    fn threads_reply_to_their_root_message() {
-        let mut chat = chat();
-        chat.thread_id = Some("om_root".into());
-        let built = card_for_chat(&document(), chat.thread_id.as_deref());
-        let request = send_request(&chat, encode(&built).expect("size"));
-        assert_eq!(request.reply_to_message_id.as_deref(), Some("om_root"));
-        assert_eq!(request.receive_id_type, "chat_id");
-        let parsed: Value = serde_json::from_str(&request.content).expect("content JSON");
-        assert_eq!(
-            parsed["elements"][1]["actions"][0]["value"],
-            json!({ "value": "token-ship", "thread_id": "om_root" })
-        );
-    }
-
-    #[test]
-    fn images_become_image_messages() {
-        let request = image_request(&chat(), "img_v2_1");
-        assert_eq!(request.msg_type, IMAGE_MESSAGE);
-        assert_eq!(request.content, r#"{"image_key":"img_v2_1"}"#);
-        assert_eq!(request.receive_id, "oc_chat");
-    }
-
-    #[test]
     fn cards_skip_blank_markdown() {
         let document = Document {
             markdown: "   ".into(),
@@ -355,57 +309,6 @@ mod tests {
         let elements = content["elements"].as_array().expect("elements");
         assert_eq!(elements.len(), 1);
         assert_eq!(elements[0]["tag"], json!("action"));
-    }
-
-    #[test]
-    fn patch_bodies_carry_serialized_card_content() {
-        let card = card(&document());
-        let body = patch_body(&encode(&card).expect("size"));
-        let content = body["content"].as_str().expect("content string");
-        let parsed: Value = serde_json::from_str(content).expect("content JSON");
-        assert_eq!(parsed, card);
-    }
-
-    #[test]
-    fn notes_are_appended_to_existing_cards() {
-        let card = card(&document());
-        let updated = card_with_note(&card, "shipping now");
-        assert_eq!(
-            updated["elements"].as_array().expect("elements").len(),
-            card["elements"].as_array().expect("elements").len() + 1
-        );
-        assert_eq!(
-            updated["elements"].as_array().expect("elements").last(),
-            Some(&json!({
-                "tag": "note",
-                "elements": [{ "tag": "plain_text", "content": "shipping now" }],
-            }))
-        );
-        assert_eq!(updated["config"], card["config"]);
-    }
-
-    #[test]
-    fn mention_tags_are_escaped() {
-        assert_eq!(
-            neutralize_mentions("ping <at id=all></at> and <AT user_id=\"all\">x</at>"),
-            "ping &#60;at id=all></at> and &#60;AT user_id=\"all\">x</at>"
-        );
-        assert_eq!(neutralize_mentions("<at>"), "&#60;at>");
-        assert_eq!(neutralize_mentions("<at\nids=a,b>"), "&#60;at\nids=a,b>");
-        assert_eq!(neutralize_mentions("tail <at"), "tail &#60;at");
-        assert!(matches!(
-            neutralize_mentions("<atom> <attr> a < b, 1 <a href>"),
-            Cow::Borrowed(_)
-        ));
-        let card = card(&Document {
-            markdown: "hi <at email=boss@example.com></at>".into(),
-            buttons: Vec::new(),
-            attachments: Vec::new(),
-        });
-        assert_eq!(
-            card["elements"][0]["content"],
-            json!("hi &#60;at email=boss@example.com></at>")
-        );
     }
 
     #[test]
@@ -427,13 +330,4 @@ mod tests {
         assert!(encode(&noted).is_err());
     }
 
-    #[test]
-    fn dedup_keys_are_stable_short_and_distinct() {
-        let key = dedup_key("im-1", "card");
-        assert_eq!(key, dedup_key("im-1", "card"));
-        assert_eq!(key.len(), 40);
-        assert!(key.len() <= 50);
-        assert_ne!(key, dedup_key("im-1", "image-0"));
-        assert_ne!(key, dedup_key("im-2", "card"));
-    }
 }

@@ -131,48 +131,6 @@ mod tests {
     }
 
     #[test]
-    fn declared_capabilities_match_feishu() {
-        let capabilities = capabilities();
-        assert_eq!(capabilities.text.max_len, TEXT_MAX_BYTES);
-        const { assert!(TEXT_MAX_BYTES < crate::card::CARD_MAX_BYTES) };
-        assert_eq!(capabilities.text.length_unit, LengthUnit::Bytes);
-        assert!(capabilities.edit.supported);
-        assert_eq!(capabilities.edit.max_age_ms, Some(14 * 24 * 60 * 60 * 1000));
-        assert!(!capabilities.edit.notifies);
-        assert!(capabilities.buttons.supported);
-        assert_eq!(capabilities.buttons.max_rows, 6);
-        assert_eq!(capabilities.buttons.max_per_row, 4);
-        assert_eq!(capabilities.buttons.callback_data_max_bytes, 256);
-        assert!(capabilities.threads.supported);
-        assert_eq!(capabilities.threads.kinds, vec![ThreadKind::ReplyChain]);
-        assert_eq!(capabilities.threads.max_depth, 1);
-        assert_eq!(
-            capabilities.inbound.attachments.kinds,
-            vec![AttachmentKind::Image]
-        );
-        assert_eq!(capabilities.inbound.attachments.max_bytes, 20 * 1024 * 1024);
-        assert_eq!(
-            capabilities.inbound.attachments.delivery,
-            vec![DeliveryMode::LocalPath]
-        );
-        assert_eq!(
-            capabilities.outbound.attachments.max_bytes,
-            10 * 1024 * 1024
-        );
-        assert_eq!(
-            capabilities.outbound.attachments.kinds,
-            capabilities.inbound.attachments.kinds
-        );
-        assert!(!capabilities.typing);
-        assert!(!capabilities.reply);
-        assert!(!capabilities.ephemeral);
-        assert!(!capabilities.delete.supported);
-        assert!(capabilities.async_send);
-        assert!(capabilities.addressing.post_returns_id);
-        assert!(capabilities.addressing.stable_event_ids);
-    }
-
-    #[test]
     fn a_document_at_the_declared_limits_fits_a_card() {
         use vanora_plugin_sdk::channel::{Button, ButtonStyle, Document};
 

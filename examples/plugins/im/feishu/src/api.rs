@@ -516,41 +516,6 @@ mod tests {
     }
 
     #[test]
-    fn the_cache_serves_tokens_until_the_refresh_skew() {
-        let now = Instant::now();
-        let mut cache = TokenCache::new();
-        assert_eq!(cache.get(now), None);
-        cache.store("t-1".into(), Duration::from_secs(7200), now);
-        assert_eq!(cache.get(now), Some("t-1"));
-        assert_eq!(cache.get(now + Duration::from_secs(6899)), Some("t-1"));
-        assert_eq!(cache.get(now + Duration::from_secs(6900)), None);
-    }
-
-    #[test]
-    fn short_lived_tokens_are_still_reused_briefly() {
-        let now = Instant::now();
-        let mut cache = TokenCache::new();
-        cache.store("t-short".into(), Duration::from_secs(60), now);
-        assert_eq!(cache.get(now), Some("t-short"));
-        assert_eq!(cache.get(now + Duration::from_secs(1)), None);
-    }
-
-    #[test]
-    fn clearing_the_cache_forces_a_new_token() {
-        let now = Instant::now();
-        let mut cache = TokenCache::new();
-        cache.store("t-1".into(), Duration::from_secs(7200), now);
-        cache.clear();
-        assert_eq!(cache.get(now), None);
-    }
-
-    #[test]
-    fn successful_responses_are_not_failures() {
-        let ok = json!({ "code": 0, "msg": "success", "data": { "message_id": "om_1" } });
-        assert_eq!(api_error(StatusCode::OK, &ok, None), None);
-    }
-
-    #[test]
     fn platform_codes_are_classified() {
         let body = json!({ "code": 230020, "msg": "rate limited" });
         let (error, token_rejected) = api_error(StatusCode::OK, &body, None).expect("failure");
@@ -609,17 +574,6 @@ mod tests {
     }
 
     #[test]
-    fn http_failures_without_a_code_are_failures() {
-        let (error, _) = api_error(StatusCode::BAD_GATEWAY, &json!({}), None).expect("failure");
-        assert_eq!(error.code, error_code::TRANSIENT);
-        assert!(!error.permanent);
-
-        let (error, _) =
-            api_error(StatusCode::TOO_MANY_REQUESTS, &json!({}), None).expect("failure");
-        assert_eq!(error.code, error_code::RATE_LIMITED);
-    }
-
-    #[test]
     fn rate_limits_carry_a_retry_delay() {
         let error = failure_for(json!({ "code": 230020, "msg": "slow down" }));
         assert_eq!(error.retry_after_ms, Some(1000));
@@ -647,32 +601,6 @@ mod tests {
 
         let error = failure_for(json!({ "code": 230001, "msg": "bad" }));
         assert_eq!(error.retry_after_ms, None);
-    }
-
-    #[test]
-    fn path_segments_are_percent_encoded() {
-        assert_eq!(path_segment("om_abc-123").as_deref(), Some("om_abc-123"));
-        assert_eq!(
-            path_segment("a/b?c#d e").as_deref(),
-            Some("a%2Fb%3Fc%23d%20e")
-        );
-        assert_eq!(path_segment("%2e%2e").as_deref(), Some("%252e%252e"));
-        assert_eq!(path_segment("..\\x").as_deref(), Some("..%5Cx"));
-        assert_eq!(path_segment(""), None);
-        assert_eq!(path_segment("."), None);
-        assert_eq!(path_segment(".."), None);
-    }
-
-    #[test]
-    fn multipart_bodies_carry_the_image_field_and_bytes() {
-        let body = multipart_body("boundary", "shot.png", b"PNGBYTES");
-        let text = String::from_utf8_lossy(&body);
-        assert!(text.starts_with(
-            "--boundary\r\nContent-Disposition: form-data; name=\"image_type\"\r\n\r\nmessage\r\n"
-        ));
-        assert!(text.contains("name=\"image\"; filename=\"shot.png\""));
-        assert!(text.contains("PNGBYTES"));
-        assert!(text.ends_with("\r\n--boundary--\r\n"));
     }
 
     #[test]

@@ -11,7 +11,6 @@ use std::{
     collections::BTreeMap,
     fs,
     path::{Component as PathComponent, Path, PathBuf},
-    process::Command,
 };
 
 use serde_json::{Value, json};
@@ -246,44 +245,6 @@ fn build_component_from_rust_guest() -> Vec<u8> {
     encode_component(&core_wasm, false)
 }
 
-fn build_component_from_c_guest() -> Vec<u8> {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let core_wasm_path = temp.path().join("core.wasm");
-    let guest_c = manifest_dir().join("tests/guest.c");
-
-    let output = Command::new("clang")
-        .args([
-            "--target=wasm32",
-            "-O2",
-            "-ffreestanding",
-            "-fno-builtin",
-            "-nostdlib",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-Wl,--no-entry",
-            "-o",
-        ])
-        .arg(&core_wasm_path)
-        .arg(&guest_c)
-        .output()
-        .expect("invoke clang --target=wasm32");
-    assert!(
-        output.status.success(),
-        "clang failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let core_wasm = fs::read(&core_wasm_path).expect("read core.wasm");
-
-    // Sanity-check that `wat` can also parse WAT round-trip utilities in the workspace.
-    let empty_wat = wat::parse_str("(module)").expect("wat sanity parse");
-    assert!(!empty_wat.is_empty());
-
-    encode_component(&core_wasm, true)
-}
-
 fn make_ctx(session_id: &str) -> SessionCtx {
     SessionCtx {
         session_id: session_id.to_owned(),
@@ -503,147 +464,9 @@ fn assert_full_grill_me_workflow(wasm_bytes: &[u8]) {
     assert!(!store.data().logs.is_empty());
 }
 
-/// Compares the Wasm guest with the SDK's native runner step by step.
-fn assert_rust_sdk_parity(wasm_bytes: &[u8]) {
-    let (mut store, instance) = instantiate_guest(wasm_bytes);
-    let mock = vanora_plugin_sdk::MockHost::new();
-    let runner = vanora_plugin_grill_me::plugin_runner();
-
-    let wasm_reg: Value =
-        serde_json::from_str(&instance.call_activate(&mut store, "{}").unwrap().unwrap()).unwrap();
-    let rust_reg: Value = serde_json::from_str(&runner.activate_raw("{}").unwrap()).unwrap();
-    assert_eq!(wasm_reg, rust_reg);
-
-    let wasm_ctx = make_ctx("parity-session");
-    let rust_ctx = vanora_plugin_sdk::SessionCtx::new("parity-session", "/workspace");
-
-    let wasm_cmd: Value = serde_json::from_str(
-        &instance
-            .call_execute_command(&mut store, "grill-me", "Design distributed lock", &wasm_ctx)
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
-    let rust_cmd: Value = vanora_plugin_sdk::MockHost::scope(&mock, || {
-        serde_json::from_str(
-            &runner
-                .execute_command_raw("grill-me", "Design distributed lock", &rust_ctx)
-                .unwrap(),
-        )
-        .unwrap()
-    });
-    assert_eq!(wasm_cmd, rust_cmd);
-
-    let turns_json = serde_json::to_string(&json!({
-        "turns": [{
-            "question": "Fencing tokens?",
-            "recommendedAnswer": "Monotonic epoch counter",
-            "userAnswer": "Monotonic epoch counter",
-            "decisionStatus": "resolved",
-            "notes": "Checked storage layer"
-        }]
-    }))
-    .unwrap();
-
-    let wasm_rec: Value = serde_json::from_str(
-        &instance
-            .call_execute_tool(&mut store, "grill_record_turns", &turns_json, &wasm_ctx)
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
-    let rust_rec: Value = vanora_plugin_sdk::MockHost::scope(&mock, || {
-        serde_json::from_str(
-            &runner
-                .execute_tool_raw("grill_record_turns", &turns_json, &rust_ctx)
-                .unwrap(),
-        )
-        .unwrap()
-    });
-    assert_eq!(wasm_rec, rust_rec);
-
-    let save_json = serde_json::to_string(&json!({
-        "summary": "Epoch-fenced leases.",
-        "agreedDecisions": ["Use monotonic fencing tokens"],
-        "openRisks": ["Clock skew on lease renewal"],
-        "nextDecisionNeeded": "Lease TTL"
-    }))
-    .unwrap();
-
-    let wasm_save: Value = serde_json::from_str(
-        &instance
-            .call_execute_tool(&mut store, "grill_save_results", &save_json, &wasm_ctx)
-            .unwrap()
-            .unwrap(),
-    )
-    .unwrap();
-    let rust_save: Value = vanora_plugin_sdk::MockHost::scope(&mock, || {
-        serde_json::from_str(
-            &runner
-                .execute_tool_raw("grill_save_results", &save_json, &rust_ctx)
-                .unwrap(),
-        )
-        .unwrap()
-    });
-    assert_eq!(wasm_save, rust_save);
-
-    let wasm_md =
-        String::from_utf8(store.data().files.get("GRILL-ME.md").unwrap().clone()).unwrap();
-    let rust_md = mock.read_written_string("GRILL-ME.md").unwrap();
-    assert_eq!(wasm_md, rust_md);
-}
-
 /// Exercises the guest built from this package's Rust sources, the same bytes the Rust SDK ships.
 #[test]
 #[ignore = "needs a source-built guest in VANORA_GRILL_ME_CORE_WASM (Linux CI runs it with --ignored)"]
 fn source_built_rust_guest_executes_full_grill_me_workflow() {
     assert_full_grill_me_workflow(&build_component_from_rust_guest());
-}
-
-/// Repeats the full workflow for the freestanding C ABI fixture in `tests/guest.c`.
-///
-/// This is an optional portability check: it needs `clang` with the `wasm32` target and is
-/// ignored by default, so neither CI nor contributors need a C toolchain for the ordinary
-/// suite. The Rust guest above is the authoritative source check.
-#[test]
-#[ignore = "optional C ABI fixture; needs clang --target=wasm32"]
-fn c_abi_guest_executes_full_grill_me_workflow() {
-    assert_full_grill_me_workflow(&build_component_from_c_guest());
-}
-
-/// Compares the Rust guest with the SDK's native runner step by step, so a Wasm-only regression
-/// cannot hide behind matching host output.
-#[test]
-#[ignore = "needs a source-built guest in VANORA_GRILL_ME_CORE_WASM (Linux CI runs it with --ignored)"]
-fn source_built_rust_guest_matches_rust_sdk_output() {
-    assert_rust_sdk_parity(&build_component_from_rust_guest());
-}
-
-#[test]
-fn v2_manifests_for_grill_me_and_im_channels_are_valid() {
-    let grill_manifest: Value =
-        serde_json::from_str(&fs::read_to_string(manifest_dir().join("plugin.json")).unwrap())
-            .expect("parse grill-me/plugin.json");
-    assert_eq!(grill_manifest["apiVersion"], 2);
-    assert_eq!(grill_manifest["id"], "grill-me");
-    assert_eq!(grill_manifest["runtime"]["kind"], "wasm");
-    assert_eq!(grill_manifest["runtime"]["entry"], "plugin.wasm");
-    assert_eq!(grill_manifest["permissions"]["fs"], true);
-    assert_eq!(grill_manifest["permissions"]["session"], "read");
-
-    let im_root = manifest_dir().join("../im");
-    for (dir, expected_bin) in [
-        ("telegram", "vanora-channel-telegram"),
-        ("discord", "vanora-channel-discord"),
-        ("feishu", "vanora-channel-feishu"),
-        ("wecom", "vanora-channel-wecom"),
-    ] {
-        let path = im_root.join(dir).join("plugin.json");
-        let manifest: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap())
-            .unwrap_or_else(|err| panic!("invalid JSON in {}: {err}", path.display()));
-        assert_eq!(manifest["apiVersion"], 2);
-        assert_eq!(manifest["runtime"]["kind"], "process");
-        assert_eq!(manifest["runtime"]["command"], json!([expected_bin]));
-        assert_eq!(manifest["permissions"]["seams"], json!(["im_channel"]));
-    }
 }

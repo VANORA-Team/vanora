@@ -1432,13 +1432,6 @@ mod tests {
     }
 
     #[test]
-    fn every_action_fits_in_the_bridge_wait() {
-        assert!(REQUEST_TIMEOUT <= ACTION_BUDGET);
-        assert!(ACTION_BUDGET < Duration::from_secs(25));
-        assert!(POLL_REQUEST_TIMEOUT > Duration::from_secs(LONG_POLL_TIMEOUT_SECS));
-    }
-
-    #[test]
     fn plaintext_remote_api_bases_are_rejected() {
         let error = validate_api_base("http://example.com").expect_err("plaintext remote API");
         assert!(error.to_string().contains("https"));

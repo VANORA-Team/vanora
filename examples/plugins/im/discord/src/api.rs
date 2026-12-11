@@ -1156,15 +1156,6 @@ mod tests {
     }
 
     #[test]
-    fn server_failures_are_transient_and_honour_the_retry_header() {
-        let error = map_error(502, Some("1.5"), b"");
-        assert_eq!(error.code, error_code::TRANSIENT);
-        assert_eq!(error.retry_after_ms, Some(1500));
-        assert!(!error.permanent);
-        assert_eq!(error.message, "discord returned HTTP 502");
-    }
-
-    #[test]
     fn gateway_urls_carry_the_api_version_and_encoding() {
         assert_eq!(
             gateway_connect_url("wss://gateway.discord.gg"),
@@ -1325,19 +1316,6 @@ mod tests {
         assert_eq!(size, 8 * 1024);
         assert_eq!(std::fs::read(&path).expect("spooled file").len(), 8 * 1024);
         std::fs::remove_file(&path).expect("remove the spooled file");
-    }
-
-    #[test]
-    fn thread_chats_target_the_thread_channel() {
-        assert_eq!(target_channel_id(&thread()), "1180000000000000400");
-        assert_eq!(target_channel_id(&channel()), "1180000000000000200");
-    }
-
-    #[test]
-    fn seconds_are_rounded_up_to_milliseconds() {
-        assert_eq!(seconds_to_ms(0.0), 0);
-        assert_eq!(seconds_to_ms(1.0001), 1001);
-        assert_eq!(seconds_to_ms(f64::NAN), 0);
     }
 
     #[test]

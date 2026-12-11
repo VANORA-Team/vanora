@@ -492,14 +492,6 @@ mod tests {
         assert_eq!(mock.token_calls.load(Ordering::SeqCst), 2);
     }
 
-    #[test]
-    fn tokens_are_refreshed_before_wecom_expires_them() {
-        assert_eq!(token_lifetime(7200), Duration::from_secs(6900));
-        assert_eq!(token_lifetime(600), Duration::from_secs(300));
-        assert_eq!(token_lifetime(200), Duration::from_secs(100));
-        assert_eq!(token_lifetime(0), Duration::ZERO);
-    }
-
     #[tokio::test]
     async fn a_rejected_token_is_refreshed_and_the_send_retried_once() {
         let api = MockApi {

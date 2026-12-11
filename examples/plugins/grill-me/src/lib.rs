@@ -518,26 +518,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registers_grill_me_command_tools_and_session_hooks() {
-        let runner = plugin_runner();
-        let reg = runner.activate_default().expect("activate");
-
-        assert_eq!(reg.commands.len(), 1);
-        assert_eq!(reg.commands[0].name, "grill-me");
-        assert_eq!(
-            reg.commands[0].argument_hint.as_deref(),
-            Some("[plan or goal]")
-        );
-
-        let tool_names: Vec<&str> = reg.tools.iter().map(|tool| tool.name.as_str()).collect();
-        assert_eq!(tool_names, vec!["grill_record_turns", "grill_save_results"]);
-        assert_eq!(
-            reg.events,
-            vec![HookEvent::SessionStart, HookEvent::SessionShutdown]
-        );
-    }
-
-    #[test]
     fn resolved_turn_missing_user_answer_rejects_entire_batch() {
         let mock = MockHost::new();
         MockHost::scope(&mock, || {

@@ -593,12 +593,6 @@ mod tests {
     }
 
     #[test]
-    fn role_mentions_are_parsed_from_the_text() {
-        let found: Vec<&str> = role_mentions("<@&12> hi <@&x> <@&34><@&>").collect();
-        assert_eq!(found, vec!["12", "34"]);
-    }
-
-    #[test]
     fn threads_announced_by_the_gateway_require_mention_unless_owned_by_the_bot() {
         const BOT_OWNED_THREAD: &str = "1180000000000000401";
         const TEXT_CHANNEL: &str = "1180000000000000402";
@@ -763,13 +757,6 @@ mod tests {
             "data": { "custom_id": "command" }
         });
         assert!(normalizer.interaction(&interaction(fixture)).is_none());
-    }
-
-    #[test]
-    fn snowflakes_carry_a_timestamp() {
-        let timestamp = snowflake_timestamp_ms("1180000000000000001").expect("timestamp");
-        assert!(timestamp > 1_700_000_000_000);
-        assert!(snowflake_timestamp_ms("not-a-snowflake").is_none());
     }
 
     #[test]

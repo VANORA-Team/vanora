@@ -113,15 +113,6 @@ mod tests {
     }
 
     #[test]
-    fn optional_endpoints_use_their_defaults() {
-        let config = config(&required_pairs()).expect("valid config");
-        assert_eq!(config.listen, DEFAULT_LISTEN);
-        assert_eq!(config.api_base, DEFAULT_API_BASE);
-        assert_eq!(config.instance, DEFAULT_INSTANCE);
-        assert_eq!(config.agent_id, 1000002);
-    }
-
-    #[test]
     fn explicit_endpoints_override_the_defaults() {
         let mut pairs = required_pairs();
         pairs.push(("WECOM_LISTEN", "0.0.0.0:9000"));

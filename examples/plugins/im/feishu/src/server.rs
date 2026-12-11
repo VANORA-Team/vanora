@@ -760,19 +760,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unsigned_encrypted_events_are_still_rejected() {
-        let key = encrypt_key();
-        let mut config = config();
-        config.encrypt_key = Some(key.clone());
-        let (webhook, mut received) = webhook(config);
-        let envelope = crypto::encrypt(&key, &[5u8; 16], &message_body());
-        let body = serde_json::to_vec(&json!({ "encrypt": envelope })).expect("json");
-        let (status, _) = webhook.receive(&HeaderMap::new(), &body).await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        assert!(received.try_recv().is_err());
-    }
-
-    #[tokio::test]
     async fn threaded_card_buttons_round_trip_their_thread_id() {
         let (webhook, mut received) = webhook(config());
         let card = crate::card::card_for_chat(

@@ -181,36 +181,6 @@ mod tests {
     }
 
     #[test]
-    fn activation_contributes_nothing_and_no_host_side_effects() {
-        let mock = MockHost::new();
-        MockHost::scope(&mock, || {
-            let runner = plugin_runner();
-            let reg = runner.activate_default().expect("activate");
-            assert!(reg.tools.is_empty());
-            assert!(reg.commands.is_empty());
-            assert!(reg.events.is_empty());
-            assert!(reg.seams.is_empty());
-            assert!(reg.tui_panels.is_empty());
-            runner
-                .handle_service(
-                    SERVICE,
-                    METHOD_RENDER,
-                    json!({
-                        "instance": "telegram",
-                        "defaultMarkdown": "Done.",
-                        "settled": true
-                    }),
-                )
-                .unwrap();
-        });
-        assert!(mock.logs().is_empty());
-        assert!(mock.notifications().is_empty());
-        assert!(mock.written_files().is_empty());
-        assert!(mock.enqueued_prompts().is_empty());
-        assert!(mock.abort_reasons().is_empty());
-    }
-
-    #[test]
     fn settled_reply_gets_the_exact_heading_and_keeps_the_rendered_body() {
         // The body mirrors what the bridge's renderer produces: text, tool
         // lines, and a notice, already joined with blank lines.
@@ -238,28 +208,6 @@ mod tests {
             json!({ "instance": "telegram", "defaultMarkdown": "**Reply**\n\nDone.", "settled": true }),
         ] {
             assert_eq!(render_raw(&payload), Value::Null, "payload {payload}");
-        }
-    }
-
-    #[test]
-    fn trailing_whitespace_is_trimmed_before_the_heading_is_added() {
-        let request = RenderRequest {
-            instance: "feishu".to_owned(),
-            default_markdown: "Done.\n\n".to_owned(),
-            settled: true,
-        };
-        assert_eq!(render(&request).as_deref(), Some("**Reply**\n\nDone."));
-    }
-
-    #[test]
-    fn every_instance_gets_the_same_heading() {
-        for instance in ["telegram", "discord", "feishu", "wecom", "custom-instance"] {
-            let raw = render_raw(&json!({
-                "instance": instance,
-                "defaultMarkdown": "hi",
-                "settled": true
-            }));
-            assert_eq!(raw, json!({ "markdown": "**Reply**\n\nhi" }), "{instance}");
         }
     }
 

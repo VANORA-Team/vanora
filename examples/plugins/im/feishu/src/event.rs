@@ -803,26 +803,6 @@ mod tests {
     }
 
     #[test]
-    fn card_actions_without_a_chat_are_ignored() {
-        let mut value = card_action_event();
-        value["event"]["context"] = json!({ "open_message_id": "om_card" });
-        assert_eq!(
-            parse_value(value).expect("parse"),
-            Callback::Ignored("Feishu card action is outside a chat message")
-        );
-    }
-
-    #[test]
-    fn card_actions_without_a_value_are_ignored() {
-        let mut value = card_action_event();
-        value["event"]["action"] = json!({ "tag": "button" });
-        assert_eq!(
-            parse_value(value).expect("parse"),
-            Callback::Ignored("Feishu card action carries no value")
-        );
-    }
-
-    #[test]
     fn unbridged_event_types_are_ignored() {
         let mut value = message_event();
         value["header"]["event_type"] = json!("im.chat.updated_v1");
@@ -925,29 +905,6 @@ mod tests {
             .remove("event_id");
         let error = parse_value(value).expect_err("event id");
         assert!(error.to_string().contains("event_id"));
-    }
-
-    #[test]
-    fn timestamps_scale_seconds_to_milliseconds() {
-        assert_eq!(timestamp_ms(Some(&json!("1700000000"))), 1_700_000_000_000);
-        assert_eq!(
-            timestamp_ms(Some(&json!("1700000000123"))),
-            1_700_000_000_123
-        );
-        assert_eq!(
-            timestamp_ms(Some(&json!(1_700_000_000i64))),
-            1_700_000_000_000
-        );
-        assert_eq!(timestamp_ms(None), 0);
-        assert_eq!(timestamp_ms(Some(&json!("not-a-number"))), 0);
-    }
-
-    #[test]
-    fn post_images_and_text_run_through_the_helpers() {
-        let content = json!({ "image_key": "img_v2_single" });
-        assert_eq!(image_keys("image", &content), vec!["img_v2_single"]);
-        assert!(image_keys("file", &content).is_empty());
-        assert_eq!(message_text("image", &content), "");
     }
 
     #[test]

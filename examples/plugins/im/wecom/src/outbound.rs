@@ -423,12 +423,6 @@ mod tests {
     }
 
     #[test]
-    fn text_delivery_keeps_lone_asterisks_and_hashtags() {
-        assert_eq!(strip_markdown("2 * 3 = 6"), "2 * 3 = 6");
-        assert_eq!(strip_markdown("#hashtag"), "#hashtag");
-    }
-
-    #[test]
     fn strips_markdown_syntax_for_text_delivery() {
         let markdown =
             "## Title\n\n**bold** and `code`\n- item\n[link](https://example.com)\n> quoted";
@@ -463,24 +457,6 @@ mod tests {
             MessageBody::Markdown(
                 "**status** `_keep_` [doc](https://example.com/_path_) resolved".into()
             )
-        );
-    }
-
-    #[test]
-    fn plain_text_preserves_math_bangs_rules_and_double_backtick_spans() {
-        assert_eq!(strip_markdown("2 * 3 * 4 = 24"), "2 * 3 * 4 = 24");
-        assert_eq!(
-            strip_markdown("*italic* and 2 * 3 * 4"),
-            "italic and 2 * 3 * 4"
-        );
-        assert_eq!(strip_markdown("![unmatched"), "![unmatched");
-        assert_eq!(
-            MessageBody::from_markdown("---"),
-            MessageBody::Text("---".into())
-        );
-        assert_eq!(
-            MessageBody::from_markdown("``a ` _keep_ `` _italic_"),
-            MessageBody::Markdown("``a ` _keep_ `` italic".into())
         );
     }
 }

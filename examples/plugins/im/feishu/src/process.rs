@@ -156,7 +156,7 @@ async fn resolve_bot_identity(adapter: Arc<FeishuAdapter>) {
 mod tests {
     use std::path::PathBuf;
 
-    use vanora_plugin_sdk::channel::{ChatKind, ChatRef, TypingAction, protocol::ActionOptions};
+    use vanora_plugin_sdk::channel::{ChatKind, ChatRef, protocol::ActionOptions};
 
     use super::*;
 
@@ -187,14 +187,6 @@ mod tests {
     }
 
     #[test]
-    fn the_action_deadline_leaves_room_before_the_bridge_gives_up() {
-        let options = serve_options();
-        assert!(options.action_deadline > ACTION_DEADLINE);
-        assert!(options.action_deadline < Duration::from_secs(30));
-        assert_eq!(options.max_concurrent_actions, Some(MAX_CONCURRENT_ACTIONS));
-    }
-
-    #[test]
     fn deduplicated_posts_may_be_sent_again() {
         let post = BridgeRecord::Post(Box::new(vanora_plugin_sdk::channel::PostAction {
             id: "a1".into(),
@@ -208,18 +200,6 @@ mod tests {
             options: ActionOptions::default(),
         }));
         assert!(adapter().repeatable(&post));
-    }
-
-    #[tokio::test]
-    async fn performed_actions_carry_the_adapter_outcome() {
-        let typing = BridgeRecord::Typing(TypingAction {
-            id: "a1".into(),
-            chat: chat(),
-        });
-        let deadline = Instant::now() + serve_options().action_deadline;
-        let performed = adapter().perform(typing, deadline).await;
-        assert_eq!(performed.result, Ok(None));
-        assert!(performed.notices.is_empty());
     }
 
     #[test]

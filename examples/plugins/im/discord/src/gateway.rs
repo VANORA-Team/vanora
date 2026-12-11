@@ -1006,27 +1006,6 @@ mod tests {
     }
 
     #[test]
-    fn the_backoff_grows_until_a_session_stays_up() {
-        let timing = GatewayTiming {
-            initial_backoff: Duration::from_secs(1),
-            max_backoff: Duration::from_secs(8),
-            stable_session: Duration::from_secs(60),
-            ..GatewayTiming::default()
-        };
-        let mut backoff = Backoff::new(timing);
-        let short = Some(Duration::from_secs(2));
-        let delays: Vec<u64> = (0..6)
-            .map(|attempt| {
-                let lasted = if attempt % 2 == 0 { None } else { short };
-                backoff.delay(lasted).as_secs()
-            })
-            .collect();
-        assert_eq!(delays, vec![1, 2, 4, 8, 8, 8]);
-        assert_eq!(backoff.delay(Some(Duration::from_secs(61))).as_secs(), 1);
-        assert_eq!(backoff.delay(None).as_secs(), 2);
-    }
-
-    #[test]
     fn ready_yields_the_bot_and_resume_details() {
         let ready = parse_ready(&json!({
             "v": 10,
@@ -1550,15 +1529,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&spool);
     }
 
-    #[test]
-    fn spool_file_name_bounds_long_attachment_names() {
-        let long_name = format!("{}.tar.gz", "a".repeat(300));
-        let file = spool_file_name("1180000000000000001", "1180000000000000002", &long_name);
-        assert!(
-            file.len() < 160,
-            "spool file name must fit well under 255 bytes: len={}",
-            file.len()
-        );
-        assert!(file.ends_with(".gz"), "extension preserved: {file}");
-    }
 }

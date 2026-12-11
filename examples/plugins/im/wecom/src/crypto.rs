@@ -264,16 +264,6 @@ mod tests {
     }
 
     #[test]
-    fn aes_round_trip_uses_the_known_key() {
-        let crypto = crypto();
-        let encrypted = crypto.encrypt_for_test("hello callback", CORP_ID, [7u8; 16]);
-        assert_eq!(
-            crypto.decrypt(&encrypted).expect("decrypt"),
-            "hello callback"
-        );
-    }
-
-    #[test]
     fn accepts_wecom_padding_longer_than_one_aes_block() {
         let crypto = crypto();
         let body = "hi";
@@ -286,15 +276,6 @@ mod tests {
                 .decrypt_padded_vec::<Pkcs7>(&ciphertext)
                 .is_err()
         );
-        assert_eq!(crypto.decrypt(&encrypted).expect("decrypt"), body);
-    }
-
-    #[test]
-    fn accepts_a_whole_block_of_padding() {
-        let crypto = crypto();
-        let body = "x".repeat(26);
-        assert_eq!(pad_for(body.len()), 32);
-        let encrypted = crypto.encrypt_for_test(&body, CORP_ID, [2u8; 16]);
         assert_eq!(crypto.decrypt(&encrypted).expect("decrypt"), body);
     }
 

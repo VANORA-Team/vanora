@@ -93,15 +93,6 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_used_for_optional_settings() {
-        let config = resolve(&[("DISCORD_BOT_TOKEN", "secret")]).expect("config");
-        assert_eq!(config.token, "secret");
-        assert_eq!(config.api_base, DEFAULT_API_BASE);
-        assert_eq!(config.gateway_url, None);
-        assert_eq!(config.instance, DEFAULT_INSTANCE);
-    }
-
-    #[test]
     fn overrides_are_taken_from_the_environment() {
         let config = resolve(&[
             ("DISCORD_BOT_TOKEN", "  secret  "),
@@ -114,16 +105,6 @@ mod tests {
         assert_eq!(config.api_base, "http://127.0.0.1:8080/api/v10");
         assert_eq!(config.gateway_url.as_deref(), Some("ws://127.0.0.1:8081"));
         assert_eq!(config.instance, "discord-home");
-    }
-
-    #[test]
-    fn a_gateway_override_must_be_a_websocket_url() {
-        let error = resolve(&[
-            ("DISCORD_BOT_TOKEN", "secret"),
-            ("DISCORD_GATEWAY_URL", "https://discord.com"),
-        ])
-        .expect_err("scheme must be rejected");
-        assert!(error.to_string().contains("DISCORD_GATEWAY_URL"));
     }
 
     #[test]

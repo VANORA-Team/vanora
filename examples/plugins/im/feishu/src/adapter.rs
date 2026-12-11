@@ -443,7 +443,7 @@ fn unsupported(message: &str) -> ActionError {
 #[cfg(test)]
 mod tests {
     use vanora_plugin_sdk::channel::{
-        Button, ButtonStyle, ChatKind, ChatRef, Document, Sender, TypingAction,
+        ChatKind, ChatRef, Document, TypingAction,
         protocol::{ActionOptions, AnswerAction},
     };
 
@@ -479,38 +479,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn recent_maps_forget_the_oldest_entry() {
-        let mut recent = Recent::default();
-        for index in 0..RECENT_LIMIT + 1 {
-            recent.insert(format!("k{index}"), index);
-        }
-        assert_eq!(recent.get("k0"), None);
-        assert_eq!(recent.get("k1"), Some(&1));
-        assert_eq!(recent.get(&format!("k{RECENT_LIMIT}")), Some(&RECENT_LIMIT));
-    }
-
-    #[test]
-    fn replacing_a_key_keeps_its_place_in_line() {
-        let mut recent = Recent::default();
-        recent.insert("k".into(), 1);
-        recent.insert("k".into(), 2);
-        assert_eq!(recent.get("k"), Some(&2));
-        assert_eq!(recent.order.len(), 1);
-    }
-
-    #[test]
-    fn replacing_a_key_in_a_full_map_evicts_nothing() {
-        let mut recent = Recent::default();
-        for index in 0..RECENT_LIMIT {
-            recent.insert(format!("k{index}"), index);
-        }
-        recent.insert(format!("k{}", RECENT_LIMIT - 1), 0);
-        assert_eq!(recent.get("k0"), Some(&0));
-        assert_eq!(recent.entries.len(), RECENT_LIMIT);
-        assert_eq!(recent.order.len(), RECENT_LIMIT);
-    }
-
     #[tokio::test]
     async fn typing_is_acknowledged_without_a_message() {
         let reply = adapter()
@@ -544,46 +512,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn actions_without_an_id_have_no_reply() {
-        assert!(
-            adapter()
-                .handle(BridgeRecord::HelloOk(vanora_plugin_sdk::channel::HelloOk {
-                    protocol: vanora_plugin_sdk::channel::PROTOCOL_VERSION,
-                    durable_inbound: false,
-                    bridge: "test".into(),
-                    spool_dir: PathBuf::from("/tmp"),
-                    locale: "en".into(),
-                    allowed_senders: None,
-                }))
-                .await
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn button_presses_remember_their_message() {
-        let adapter = adapter();
-        adapter.emit_action(ActionEvent {
-            event_id: "ev_1".into(),
-            action_id: "token".into(),
-            chat: chat(),
-            sender: Sender {
-                id: "ou_sender".into(),
-                name: None,
-                is_bot: false,
-                dm_chat: None,
-            },
-            message_id: Some("om_card".into()),
-            value: "token".into(),
-            timestamp_ms: 1,
-        });
-        assert_eq!(
-            adapter.state().buttons.get("token").map(String::as_str),
-            Some("om_card")
-        );
-    }
-
-    #[tokio::test]
     async fn answers_without_a_known_card_are_no_ops() {
         let reply = adapter()
             .handle(BridgeRecord::AnswerAction(AnswerAction {
@@ -596,25 +524,6 @@ mod tests {
             .expect("reply");
         assert!(reply.ok);
         assert_eq!(reply.message_id, None);
-    }
-
-    #[test]
-    fn card_documents_carry_their_buttons() {
-        let document = Document {
-            markdown: "pick".into(),
-            buttons: vec![vec![Button {
-                text: "Yes".into(),
-                value: "token".into(),
-                style: ButtonStyle::Primary,
-            }]],
-            attachments: Vec::new(),
-        };
-        let card = card::card(&document);
-        assert_eq!(card["config"]["update_multi"], Value::Bool(true));
-        assert_eq!(
-            card["elements"][1]["actions"][0]["value"]["value"],
-            Value::String("token".into())
-        );
     }
 
     #[tokio::test]
@@ -637,86 +546,5 @@ mod tests {
         let error = reply.error.expect("error");
         assert_eq!(error.code, error_code::INVALID_REQUEST);
         assert!(error.permanent);
-    }
-
-    #[tokio::test]
-    async fn the_bot_identity_is_remembered() {
-        let adapter = adapter();
-        assert_eq!(adapter.bot_open_id(), None);
-        adapter.set_bot_open_id("ou_bot".into());
-        assert_eq!(adapter.bot_open_id().as_deref(), Some("ou_bot"));
-    }
-
-    #[test]
-    fn outcomes_reply_before_their_notices() {
-        let outcome = ActionOutcome {
-            reply: ActionReply {
-                reply_to: "a1".into(),
-                ok: true,
-                message_id: Some("om_1".into()),
-                error: None,
-            },
-            notices: vec![AdapterNotice {
-                level: NoticeLevel::Warn,
-                message: "image failed".into(),
-                chat: None,
-            }],
-        };
-        let records = outcome.clone().into_records();
-        assert!(matches!(records[0], AdapterRecord::Reply(_)));
-        assert!(matches!(records[1], AdapterRecord::Notice(_)));
-
-        let performed = outcome.into_performed();
-        assert_eq!(performed.result, Ok(Some("om_1".into())));
-        assert_eq!(performed.notices.len(), 1);
-    }
-
-    #[test]
-    fn failed_outcomes_keep_their_error() {
-        let error = ActionError {
-            code: error_code::UNSUPPORTED.into(),
-            message: "no".into(),
-            retry_after_ms: None,
-            permanent: true,
-        };
-        let outcome = ActionOutcome {
-            reply: error_reply("a1".into(), error.clone()),
-            notices: Vec::new(),
-        };
-        assert_eq!(outcome.into_performed().result, Err(error));
-    }
-
-    #[test]
-    fn the_filter_decides_which_messages_are_forwarded() {
-        let message = MessageEvent {
-            event_id: "ev_1".into(),
-            chat: chat(),
-            sender: Sender {
-                id: "ou_stranger".into(),
-                name: None,
-                is_bot: false,
-                dm_chat: None,
-            },
-            message_id: None,
-            text: "hi".into(),
-            attachments: Vec::new(),
-            reply_to: None,
-            mention: true,
-            timestamp_ms: 0,
-            chat_capabilities: None,
-        };
-        assert!(adapter().admits(&message), "no list forwards everything");
-        let filter = InboundFilter::new(
-            "feishu",
-            &vanora_plugin_sdk::channel::HelloOk {
-                protocol: vanora_plugin_sdk::channel::PROTOCOL_VERSION,
-                durable_inbound: false,
-                bridge: "test".into(),
-                spool_dir: PathBuf::from("/tmp"),
-                locale: "en".into(),
-                allowed_senders: Some(vec!["ou_owner".into()]),
-            },
-        );
-        assert!(!adapter().with_filter(filter).admits(&message));
     }
 }

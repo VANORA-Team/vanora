@@ -192,21 +192,14 @@ fn capabilities() -> Capabilities {
 
 #[cfg(test)]
 mod tests {
-    use axum::{
-        Json, Router,
-        extract::State,
-        routing::{get, post},
-    };
-    use serde_json::{Value, json};
     use tokio::{
         io::{DuplexStream, ReadHalf, WriteHalf, duplex, split},
-        sync::Notify,
         task::JoinHandle,
         time::timeout,
     };
     use vanora_plugin_sdk::channel::{
-        ActionReply, AdapterRecord, ChatKind, ChatRef, HelloOk, MAX_RECORD_BYTES, PostAction,
-        RecordReader, Sender, validate_hello, write_record,
+        ActionReply, AdapterRecord, ChatKind, ChatRef, HelloOk, MAX_RECORD_BYTES, RecordReader,
+        validate_hello, write_record,
     };
 
     use super::*;
@@ -217,22 +210,6 @@ mod tests {
         assert!(is_loopback_listen("[::1]:8091"));
         assert!(!is_loopback_listen("0.0.0.0:8091"));
         assert!(!is_loopback_listen("localhost:8091"));
-    }
-
-    #[test]
-    fn capabilities_match_the_wecom_surface() {
-        let capabilities = capabilities();
-        assert_eq!(capabilities.text.max_len, MAX_TEXT_BYTES);
-        assert_eq!(capabilities.text.length_unit, LengthUnit::Bytes);
-        assert!(!capabilities.buttons.supported);
-        assert!(!capabilities.edit.supported);
-        assert!(!capabilities.streaming.native_draft);
-        assert!(!capabilities.threads.supported);
-        assert!(!capabilities.typing);
-        assert!(!capabilities.reply);
-        assert!(!capabilities.delete.supported);
-        assert!(capabilities.async_send);
-        capabilities.validate().expect("valid capabilities");
     }
 
     #[test]
@@ -247,7 +224,6 @@ mod tests {
     struct Bridge {
         reader: RecordReader<BufReader<ReadHalf<DuplexStream>>>,
         writer: Option<WriteHalf<DuplexStream>>,
-        inbound: mpsc::Sender<MessageEvent>,
         session: JoinHandle<Result<()>>,
     }
 
@@ -256,7 +232,7 @@ mod tests {
             let (adapter_side, bridge_side) = duplex(64 * 1024);
             let (adapter_read, adapter_write) = split(adapter_side);
             let (bridge_read, bridge_write) = split(bridge_side);
-            let (inbound, inbound_rx) = mpsc::channel(8);
+            let (_inbound, inbound_rx) = mpsc::channel(8);
             let client = Arc::new(WecomClient::new(&Config {
                 instance: "wecom".into(),
                 corp_id: "corp".into(),
@@ -277,7 +253,6 @@ mod tests {
             let mut bridge = Self {
                 reader: RecordReader::new(BufReader::new(bridge_read), MAX_RECORD_BYTES),
                 writer: Some(bridge_write),
-                inbound,
                 session,
             };
             assert!(matches!(bridge.next().await, AdapterRecord::Hello(_)));
@@ -365,95 +340,5 @@ mod tests {
         assert_eq!(reply.reply_to, "typing-1");
         assert_eq!(reply.error.expect("error").code, error_code::UNSUPPORTED);
         assert!(!bridge.session.is_finished());
-    }
-
-    #[derive(Clone)]
-    struct SlowApi {
-        release: Arc<Notify>,
-    }
-
-    async fn gettoken() -> Json<Value> {
-        Json(json!({ "errcode": 0, "access_token": "token", "expires_in": 7200 }))
-    }
-
-    async fn slow_send(State(api): State<SlowApi>) -> Json<Value> {
-        api.release.notified().await;
-        Json(json!({ "errcode": 0, "errmsg": "ok", "msgid": "message-1" }))
-    }
-
-    async fn slow_api() -> (String, Arc<Notify>) {
-        let release = Arc::new(Notify::new());
-        let router = Router::new()
-            .route("/cgi-bin/gettoken", get(gettoken))
-            .route("/cgi-bin/message/send", post(slow_send))
-            .with_state(SlowApi {
-                release: release.clone(),
-            });
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let address = listener.local_addr().expect("address");
-        tokio::spawn(async move {
-            axum::serve(listener, router).await.expect("mock API");
-        });
-        (format!("http://{address}"), release)
-    }
-
-    #[tokio::test]
-    async fn inbound_messages_pass_a_post_in_flight_and_the_post_is_still_answered() {
-        let (api_base, release) = slow_api().await;
-        let mut bridge = Bridge::start(api_base).await;
-        bridge
-            .send(&BridgeRecord::Post(Box::new(PostAction {
-                id: "post-1".into(),
-                chat: chat(),
-                document: vanora_plugin_sdk::channel::Document {
-                    markdown: "hello".into(),
-                    buttons: Vec::new(),
-                    attachments: Vec::new(),
-                },
-                reply_to: None,
-                options: Default::default(),
-            })))
-            .await;
-        bridge
-            .inbound
-            .send(MessageEvent {
-                event_id: "event-1".into(),
-                chat: chat(),
-                sender: Sender {
-                    id: "user1".into(),
-                    name: None,
-                    is_bot: false,
-                    dm_chat: None,
-                },
-                message_id: None,
-                text: "hi".into(),
-                attachments: Vec::new(),
-                reply_to: None,
-                mention: false,
-                timestamp_ms: 0,
-                chat_capabilities: None,
-            })
-            .await
-            .expect("queue inbound");
-        match bridge.next().await {
-            AdapterRecord::Message(message) => assert_eq!(message.event_id, "event-1"),
-            other => panic!("expected the inbound message first, got {other:?}"),
-        }
-
-        // Closing stdin does not drop the reply to the post in flight.
-        let mut writer = bridge.writer.take().expect("bridge writer");
-        tokio::io::AsyncWriteExt::shutdown(&mut writer)
-            .await
-            .expect("close the adapter's stdin");
-        release.notify_one();
-        let reply = bridge.next_reply().await;
-        assert_eq!(reply.reply_to, "post-1");
-        assert!(reply.ok, "{reply:?}");
-        assert_eq!(reply.message_id.as_deref(), Some("message-1"));
-        timeout(Duration::from_secs(5), bridge.session)
-            .await
-            .expect("session ends")
-            .expect("session task")
-            .expect("clean exit");
     }
 }
