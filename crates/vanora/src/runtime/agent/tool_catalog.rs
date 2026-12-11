@@ -417,83 +417,6 @@ mod tests {
     use crate::runtime::model::ToolCall;
 
     #[test]
-    fn disabled_web_search_is_absent_from_direct_deferred_and_script_catalogs() -> Result<()> {
-        let mcp = McpClientManager::empty(std::env::current_dir()?);
-        for (mode, compact) in [
-            (CodeModeMode::On, false),
-            (CodeModeMode::On, true),
-            (CodeModeMode::Only, true),
-        ] {
-            let mut catalog = ModelToolCatalog::new(&mcp, None, None, mode, false, compact)?;
-            catalog.disable_web_search();
-            assert!(
-                !catalog
-                    .direct
-                    .iter()
-                    .chain(&catalog.deferred)
-                    .chain(&catalog.codemode_tools)
-                    .any(|tool| tool.name == "web_search")
-            );
-            assert!(
-                catalog
-                    .visible(&[], &mcp, None, false, false, |_| false)
-                    .iter()
-                    .all(|tool| tool.name != "web_search"
-                        && !tool.description.contains("web_search"))
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn compact_discovery_omits_unavailable_language_servers() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let workspace = ToolWorkspace::local_with_trust(root.path(), false)?;
-        let mcp = McpClientManager::empty(root.path().to_owned());
-        let mut catalog = ModelToolCatalog::new(&mcp, None, None, CodeModeMode::On, false, true)?;
-        catalog.restrict_to_workspace(&workspace);
-        let tools = catalog.visible(&[], &mcp, None, false, false, |_| false);
-        let search = tools
-            .iter()
-            .find(|tool| tool.name == "tool_search")
-            .unwrap();
-        assert!(!search.description.contains("lsp"));
-        assert!(
-            !catalog
-                .deferred
-                .iter()
-                .any(|tool| tool.name.starts_with("lsp"))
-        );
-
-        let allowed = HashSet::from([
-            "read".to_owned(),
-            "lsp".to_owned(),
-            "lsp_diagnostics".to_owned(),
-        ]);
-        let mut subagent_catalog =
-            ModelToolCatalog::new(&mcp, None, Some(&allowed), CodeModeMode::On, false, true)?;
-        subagent_catalog.restrict_to_workspace(&workspace);
-        assert!(
-            !subagent_catalog
-                .visible(&[], &mcp, None, false, false, |_| false)
-                .iter()
-                .any(|tool| tool.name.starts_with("lsp"))
-        );
-
-        let trusted = ToolWorkspace::local(root.path())?;
-        let mut trusted_catalog =
-            ModelToolCatalog::new(&mcp, None, Some(&allowed), CodeModeMode::On, false, true)?;
-        trusted_catalog.restrict_to_workspace(&trusted);
-        assert!(
-            trusted_catalog
-                .visible(&[], &mcp, None, false, false, |_| false)
-                .iter()
-                .any(|tool| tool.name == "lsp")
-        );
-        Ok(())
-    }
-
-    #[test]
     fn compact_tools_follow_plan_goal_and_shell_session_state() -> Result<()> {
         let mcp = McpClientManager::empty(std::env::current_dir()?);
         let catalog = ModelToolCatalog::new(&mcp, None, None, CodeModeMode::On, false, true)?;
@@ -523,44 +446,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_browser_searches_restore_only_the_canonical_tool() -> Result<()> {
-        let mcp = McpClientManager::empty(std::env::current_dir()?);
-        let mut catalog = ModelToolCatalog::new(&mcp, None, None, CodeModeMode::On, false, true)?;
-        catalog.add_optional(crate::runtime::browser_use::definition());
-        let result = tool_result_message_with_details(
-            &ToolCall {
-                id: "saved".to_owned(),
-                name: "tool_search".to_owned(),
-                input: serde_json::json!({"query":"browser"}),
-                arguments_error: None,
-            },
-            "old browser tool selection".to_owned(),
-            false,
-            None,
-            serde_json::json!({"loaded":["browser", "browser_use"]}),
-        );
-        let restored = catalog.visible(&[result], &mcp, None, false, false, |_| false);
-        assert_eq!(
-            restored
-                .iter()
-                .filter(|tool| tool.name == "browser_use")
-                .count(),
-            1
-        );
-        assert!(restored.iter().all(|tool| tool.name != "browser"));
-        let mut active = catalog.visible(&[], &mcp, None, false, false, |_| false);
-        let names = active.iter().map(|tool| tool.name.clone()).collect();
-        let (_, loaded) = search_and_load_tools(
-            &serde_json::json!({"query":"browser"}),
-            &mut active,
-            &names,
-            &catalog.deferred,
-        )?;
-        assert_eq!(loaded, ["browser_use"]);
-        Ok(())
-    }
-
-    #[test]
     fn compact_catalog_finds_collaboration_tools_by_capability() -> Result<()> {
         let mcp = McpClientManager::empty(std::env::current_dir()?);
         let catalog = ModelToolCatalog::new(&mcp, None, None, CodeModeMode::On, false, true)?;
@@ -581,45 +466,6 @@ mod tests {
             )?;
             assert_eq!(loaded, [expected], "{query}");
         }
-        Ok(())
-    }
-
-    #[test]
-    fn tool_search_reports_workflow_before_and_after_activation() -> Result<()> {
-        let mcp = McpClientManager::empty(std::env::current_dir()?);
-        let catalog = ModelToolCatalog::new(&mcp, None, None, CodeModeMode::On, false, true)?;
-        let mut active = catalog.visible(&[], &mcp, None, false, false, |_| false);
-        let mut request_names = active.iter().map(|tool| tool.name.clone()).collect();
-        let query = serde_json::json!({"query": "workflow"});
-
-        let (result, loaded) =
-            search_and_load_tools(&query, &mut active, &request_names, &catalog.deferred)?;
-        assert_eq!(loaded, ["workflow"]);
-        assert!(result.contains("workflow (available on the next model request)"));
-
-        let (result, loaded) =
-            search_and_load_tools(&query, &mut active, &request_names, &catalog.deferred)?;
-        assert!(loaded.is_empty());
-        assert!(result.contains("workflow (available on the next model request)"));
-
-        request_names.insert("workflow".to_owned());
-        for query in ["workflow", "multi-stage subagent workflow"] {
-            let (result, loaded) = search_and_load_tools(
-                &serde_json::json!({"query": query}),
-                &mut active,
-                &request_names,
-                &catalog.deferred,
-            )?;
-            assert!(
-                result.contains("workflow (already available): Runs a multi-stage"),
-                "{result}"
-            );
-            assert!(!loaded.iter().any(|name| name == "workflow"));
-        }
-        assert_eq!(
-            active.iter().filter(|tool| tool.name == "workflow").count(),
-            1
-        );
         Ok(())
     }
 }

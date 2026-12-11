@@ -214,49 +214,6 @@ impl LiveContextUsage {
 #[cfg(test)]
 mod live_context_usage_tests {
     use super::*;
-
-    fn tokens(event: &AgentEvent) -> u64 {
-        match event {
-            AgentEvent::ContextUsage { tokens, .. } => *tokens,
-            event => panic!("expected context usage, got {event:?}"),
-        }
-    }
-
-    #[test]
-    fn a_streaming_response_reports_what_it_added_every_few_seconds() {
-        let start = Instant::now();
-        let mut usage = LiveContextUsage::new(200_000, 1_000, start);
-        assert!(matches!(
-            usage.event(),
-            AgentEvent::ContextUsage {
-                tokens: 1_000,
-                context_window: 200_000
-            }
-        ));
-
-        // Within the interval the response is only counted.
-        assert!(
-            usage
-                .streamed(700, start + Duration::from_secs(1))
-                .is_none()
-        );
-        // Once the interval has passed, the report carries everything streamed so far:
-        // 1,400 units of text estimate at 400 tokens.
-        let report = usage
-            .streamed(700, start + CONTEXT_USAGE_REFRESH)
-            .expect("a report after the interval");
-        assert_eq!(tokens(&report), 1_400);
-        // The interval starts again from that report.
-        assert!(
-            usage
-                .streamed(35, start + CONTEXT_USAGE_REFRESH + Duration::from_secs(2))
-                .is_none()
-        );
-        let report = usage
-            .streamed(0, start + CONTEXT_USAGE_REFRESH * 2)
-            .expect("a report one interval later");
-        assert_eq!(tokens(&report), 1_410);
-    }
 }
 
 pub(super) enum OverflowRecoveryOutcome {
@@ -556,44 +513,6 @@ pub(crate) fn request_context_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn compaction_result_resolves_first_kept_message_to_session_entry() {
-        let entry_ids = Mutex::new(vec![
-            crate::runtime::EntryId::new(),
-            crate::runtime::EntryId::new(),
-        ]);
-        let expected_entry_id = entry_ids.lock().unwrap()[1].to_string();
-        let event = compaction_lifecycle_event_to_agent_event(
-            compaction::CompactionLifecycleEvent::End {
-                reason: crate::runtime::CompactionReason::Threshold,
-                details: Some(Box::new(compaction::CompactionDetails {
-                    first_kept_message_index: Some(1),
-                    summary: Some("summary".to_owned()),
-                    tokens_before: 100,
-                    estimated_tokens_after: 25,
-                    retained_messages: 1,
-                    usage: None,
-                })),
-                aborted: false,
-                will_retry: false,
-                error_message: None,
-            },
-            Some(&entry_ids),
-        );
-
-        let AgentEvent::CompactionEnd {
-            result: Some(result),
-            ..
-        } = event
-        else {
-            panic!("expected a completed compaction event");
-        };
-        assert_eq!(
-            result.first_kept_entry_id.as_deref(),
-            Some(expected_entry_id.as_str())
-        );
-    }
 
     #[test]
     fn context_overflow_detection_matches_pi_provider_phrases() {

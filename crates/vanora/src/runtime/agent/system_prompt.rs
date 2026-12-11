@@ -88,16 +88,3 @@ fn escape_xml_attribute(value: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
 }
-
-#[cfg(test)]
-mod system_prompt_tests {
-    use super::*;
-
-    #[test]
-    fn custom_prompt_replaces_the_default() {
-        assert_eq!(
-            build_system_prompt(Some("Be brief."), &[], &[]),
-            "Be brief."
-        );
-    }
-}

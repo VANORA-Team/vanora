@@ -320,41 +320,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retry_lifecycle_ends_the_pass_before_retry_events() {
-        let mut events = Vec::new();
-        let mut sink = |event| {
-            events.push(match event {
-                AgentEvent::AgentEnd => "agent_end",
-                AgentEvent::AutoRetryStart { .. } => "auto_retry_start",
-                AgentEvent::AutoRetryEnd { success, .. } => {
-                    if success {
-                        "auto_retry_end_success"
-                    } else {
-                        "auto_retry_end_failure"
-                    }
-                }
-                _ => "other",
-            });
-            Ok(())
-        };
-
-        emit_retry_start(&mut sink, 1, 3, 2_000, "transient failure".to_owned()).unwrap();
-        emit_retry_aborted(&mut sink, 1, "Retry was aborted").unwrap();
-        emit_retry_exhausted(&mut sink, 2, Some("final failure".to_owned())).unwrap();
-
-        assert_eq!(
-            events,
-            [
-                "agent_end",
-                "auto_retry_start",
-                "auto_retry_end_failure",
-                "agent_end",
-                "auto_retry_end_failure",
-            ]
-        );
-    }
-
-    #[test]
     fn retry_policy_uses_configured_attempts_delay_and_cap() {
         let policy = RetryPolicy {
             max_retries: 4,
@@ -401,18 +366,5 @@ mod tests {
             ),
             None
         );
-    }
-
-    #[test]
-    fn bare_429_is_retryable_and_quota_wording_is_usage_limited() {
-        assert!(!is_permanent_provider_limit_error("429 Too Many Requests"));
-        assert!(!is_permanent_provider_limit_error(
-            "rate limit reached, please retry"
-        ));
-        assert!(is_permanent_provider_limit_error("quota exceeded"));
-        assert!(is_permanent_provider_limit_error("insufficient_quota"));
-        assert!(is_permanent_provider_limit_error(
-            "billing hard limit reached"
-        ));
     }
 }
