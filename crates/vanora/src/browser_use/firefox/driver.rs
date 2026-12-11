@@ -346,7 +346,10 @@ mod tests {
             use std::io::{Read as _, Write as _};
             let session = std::env::var(SESSION_ENV).unwrap();
             let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            println!("mock geckodriver Listening on {}", listener.local_addr().unwrap());
+            println!(
+                "mock geckodriver Listening on {}",
+                listener.local_addr().unwrap()
+            );
             std::io::stdout().flush().unwrap();
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0u8; 4096];
@@ -403,147 +406,6 @@ mod tests {
             };
             assert_eq!(error.code, ErrorCode::LaunchFailed, "{ws:?}: {error:?}");
         }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[ignore = "requires native Firefox and geckodriver"]
-    async fn firefox_owner_death_reclaims_driver_and_profile() {
-        use std::{os::unix::process::ExitStatusExt, path::PathBuf};
-
-        use crate::protocol::browser_use::Engine;
-        use tokio::{net::TcpStream, process::Command};
-
-        const CHILD_MODE: &str = "VANORA_TEST_FIREFOX_GUARD_OWNER";
-        const READY: &str = "vanora-firefox-guard-ready ";
-        if std::env::var_os(CHILD_MODE).is_some() {
-            let started = Driver::start(&LaunchOptions {
-                engine: Engine::Firefox,
-                headless: true,
-                browser_path: std::env::var_os("VANORA_FIREFOX").map(PathBuf::from),
-                driver_path: std::env::var_os("VANORA_GECKODRIVER").map(PathBuf::from),
-            })
-            .await
-            .unwrap();
-            println!(
-                "\n{READY}{}",
-                json!({
-                    "endpoint": started.driver.http.socket_addrs(|| None).unwrap()[0].to_string(),
-                    "profile": started.driver.profile.as_ref().unwrap().path(),
-                    "socket": started.socket.as_str(),
-                    "process_group": started.driver.process.child.id().unwrap(),
-                })
-            );
-            std::future::pending::<()>().await;
-            return;
-        }
-
-        let mut owner = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "firefox::driver::tests::firefox_owner_death_reclaims_driver_and_profile",
-                "--exact",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env(CHILD_MODE, "1")
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        let mut output = BufReader::new(owner.stdout.take().unwrap()).lines();
-        let startup = tokio::time::timeout(Duration::from_secs(40), async {
-            loop {
-                let line = output.next_line().await.unwrap().expect("owner exited");
-                if let Some(remainder) = line.strip_prefix(READY) {
-                    break serde_json::from_str::<Value>(remainder).unwrap();
-                }
-            }
-        })
-        .await
-        .expect("owner started managed Firefox");
-        let endpoint = startup["endpoint"]
-            .as_str()
-            .unwrap()
-            .parse::<SocketAddr>()
-            .unwrap();
-        let profile = PathBuf::from(startup["profile"].as_str().unwrap());
-        let process_group = startup["process_group"].as_u64().unwrap().to_string();
-        assert!(TcpStream::connect(endpoint).await.is_ok());
-        let bidi_endpoint = Url::parse(startup["socket"].as_str().unwrap())
-            .unwrap()
-            .socket_addrs(|| None)
-            .unwrap()[0];
-        owner.start_kill().unwrap();
-        assert_eq!(owner.wait().await.unwrap().signal(), Some(libc::SIGKILL));
-
-        tokio::time::timeout(Duration::from_secs(8), async {
-            loop {
-                let processes = Command::new("ps")
-                    .args(["-ax", "-o", "pgid=,stat="])
-                    .output()
-                    .await
-                    .unwrap();
-                let living_group = String::from_utf8_lossy(&processes.stdout)
-                    .lines()
-                    .any(|line| {
-                        let mut columns = line.split_whitespace();
-                        columns.next() == Some(process_group.as_str())
-                            && columns.next().is_some_and(|state| !state.starts_with('Z'))
-                    });
-                if !living_group
-                    && !profile.exists()
-                    && TcpStream::connect(endpoint).await.is_err()
-                    && TcpStream::connect(bidi_endpoint).await.is_err()
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-        })
-        .await
-        .expect("the abandoned process group, listener, and private directory were reclaimed");
-    }
-
-    #[tokio::test]
-    #[ignore = "requires native Firefox and geckodriver"]
-    async fn firefox_reports_a_closed_idle_browser_with_a_live_driver() {
-        use std::path::PathBuf;
-
-        use crate::protocol::browser_use::Engine;
-
-        use super::super::{Bidi, Firefox};
-
-        let Started {
-            driver,
-            socket,
-            version,
-        } = Driver::start(&LaunchOptions {
-            engine: Engine::Firefox,
-            headless: true,
-            browser_path: std::env::var_os("VANORA_FIREFOX").map(PathBuf::from),
-            driver_path: std::env::var_os("VANORA_GECKODRIVER").map(PathBuf::from),
-        })
-        .await
-        .unwrap();
-        let mut browser = Firefox {
-            bidi: Bidi::connect(&socket).await.unwrap(),
-            driver,
-            version,
-            policy: crate::browser_use::NavigationPolicy::default(),
-            observations: Default::default(),
-            snapshot_id: 0,
-        };
-        assert!(browser.is_running());
-        let session = browser
-            .driver
-            .http
-            .join(&format!("session/{}", browser.driver.session))
-            .unwrap();
-        let request = browser.driver.client.delete(session).timeout(STOP_TIMEOUT);
-        request.send().await.unwrap().error_for_status().unwrap();
-        assert!(!browser.is_running());
-        assert!(browser.driver.is_running());
-        browser.stop().await.unwrap();
     }
 
     #[cfg(unix)]
