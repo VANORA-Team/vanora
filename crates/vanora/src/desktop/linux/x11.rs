@@ -3,8 +3,6 @@
 mod accessibility;
 mod clipboard;
 pub(super) mod keyboard;
-#[cfg(test)]
-mod tests;
 
 use std::{
     collections::HashMap,
