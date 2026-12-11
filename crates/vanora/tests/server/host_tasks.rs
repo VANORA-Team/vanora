@@ -36,6 +36,8 @@ use crate::{
     interaction::{Socket, model_sse, tool_call},
 };
 
+mod shared_circle;
+
 const OWNER: &str = "loopback-only-host-task-integration-token";
 const MODEL: &str = "deepseek-chat";
 const TASK: &str = "Write the confirmation result to result.txt.";

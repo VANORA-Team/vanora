@@ -171,6 +171,48 @@ Host-task HTTP API (owner or paired device):
 - `GET /v2/host-tasks/{id}` (record + pending interactions) and
   `DELETE /v2/host-tasks/{id}` (request cancellation)
 
+### Shared circle host API
+
+Core can publish individual workspaces to multiple shared circles. The trusted
+host controller supplies each circle's verified Vanora account IDs and the
+workspaces the device owner chose to share. Core scopes task access to the
+circle and account. The same account can use a fresh credential on another
+device to continue observing its tasks.
+
+The host controller calls these routes using the Core owner token:
+
+| Method and path | Body |
+| --- | --- |
+| `PUT /v2/shared-circles/{circle}/publication` | `revision`, `memberAccountIds`, `workspaces` containing `id`, `name`, and a canonical local `path` for each published workspace. |
+| `POST /v2/shared-circles/{circle}/credentials` | `accountId` of the verified member. Returns a five-minute `bearerToken` and `expiresAtMs`. |
+
+Use UUIDs for circle, account, workspace, and task IDs. Send the complete host
+publication at a strictly increasing revision. Retrying the current revision
+with the same content is safe. Publish an empty workspace list to withdraw the
+whole device from that circle. Core retains the revision to reject replayed
+updates.
+
+The member calls these routes using the issued circle bearer token:
+
+| Method and path | Operation |
+| --- | --- |
+| `GET /v2/shared-circles/{circle}/workspaces` | List published workspace IDs and display names. |
+| `PUT /v2/shared-circles/{circle}/workspaces/{workspace}/tasks/{task}` | Start a task with `{"prompt":"..."}`. Retry the same ID and prompt if the response is lost. |
+| `GET /v2/shared-circles/{circle}/tasks` | List the member's recent tasks in currently published workspaces. |
+| `GET /v2/shared-circles/{circle}/tasks/{task}` | Observe one of the member's tasks. |
+| `DELETE /v2/shared-circles/{circle}/tasks/{task}` | Cancel one of the member's tasks. |
+
+Tasks use Core's built-in workspace tools and the host's configured model.
+Shell commands and process-based tools are disabled for this API. A workspace
+publication pins the directory identity so a replaced path cannot silently
+become a shared workspace.
+
+Removing a member, withdrawing a workspace, or replacing its path stops
+affected tasks when Core receives the updated publication. A member's lost
+connection or expired credential leaves already-running tasks active. The
+official service and desktop integration supply account verification,
+invitations, and delivery of publication updates to the host.
+
 ### Remote provider credentials
 
 On a host tab, `/login [provider]` and `/logout [provider]` manage stored
