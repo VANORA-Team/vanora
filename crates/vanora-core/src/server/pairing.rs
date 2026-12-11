@@ -45,7 +45,16 @@ CREATE TABLE IF NOT EXISTS lan_devices (
     id TEXT PRIMARY KEY NOT NULL,
     name TEXT NOT NULL,
     token_hash BLOB NOT NULL UNIQUE
-);";
+);
+CREATE TABLE IF NOT EXISTS relay_paired_devices (
+    device_id TEXT PRIMARY KEY NOT NULL,
+    fingerprint TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS relay_paired_devices_by_fingerprint ON relay_paired_devices(fingerprint);
+CREATE TRIGGER IF NOT EXISTS relay_paired_devices_on_revoke AFTER DELETE ON lan_devices
+BEGIN
+    DELETE FROM relay_paired_devices WHERE device_id=OLD.id;
+END;";
 
 pub(crate) fn routes(router: Router<ServerState>) -> Router<ServerState> {
     relay::routes(
