@@ -1056,5 +1056,4 @@ mod tests {
     fn context_with_images_model(model: &ClassifierModel) -> ClassifierModel {
         model.clone()
     }
-
 }

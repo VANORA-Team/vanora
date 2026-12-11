@@ -1080,5 +1080,4 @@ mod tests {
         );
         assert_eq!(transport.request_count(), 0);
     }
-
 }
