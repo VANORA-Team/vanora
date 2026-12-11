@@ -302,7 +302,13 @@ async fn serve_inner(
     validate_owner_token(&owner_token)?;
     let sessions_for_shutdown = sessions.clone();
     let grants_database = grants_database.as_ref();
-    let core = sessions.supervisor.core_database(grants_database)?;
+    let supervisor = sessions.supervisor.clone();
+    let database_path = grants_database.to_path_buf();
+    // Pending writes can retain the previous Core's lock after its runtime exits.
+    // Acquire the lock on the same queue so those writes finish before recovery.
+    let core = crate::server::store_thread::run(move || supervisor.core_database(&database_path))
+        .await
+        .context("open Core state on the store thread")??;
     let grants = SessionGrantStore::open_in(core.clone())?;
     let host_tasks = crate::server::host_tasks::HostTasks::open(core)?;
     let (grant_revocations, _) = broadcast::channel(32);

@@ -1218,13 +1218,18 @@ fn run_on_core<R>(
             let manager = SessionManager::new(sessions, config);
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
-            tokio::spawn(serve_without_durable(
+            let server = serve_without_durable(
                 listener,
                 manager,
                 OWNER.to_owned(),
                 data.join("state.sqlite"),
-            ));
-            test(RemoteServerClient::new(&url, OWNER).unwrap(), url).await
+            );
+            let client = RemoteServerClient::new(&url, OWNER).unwrap();
+            tokio::select! {
+                biased;
+                result = server => panic!("Host Task test server stopped early: {result:#?}"),
+                result = test(client, url) => result,
+            }
         })
 }
 
