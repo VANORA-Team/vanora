@@ -755,7 +755,7 @@ async fn run_with_args(
     if let Some(agent_dir) = args.agent_dir.clone() {
         crate::runtime::set_agent_dir_override(Some(agent_dir));
     }
-    crate::runtime::storage::migration::require_ready(&user_config_dir()?)?;
+    crate::runtime::storage::migration::migrate_if_needed(&user_config_dir()?)?;
     if args.daemon {
         attach_to_daemon(&mut args)?;
     }

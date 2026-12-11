@@ -311,7 +311,7 @@ impl VanoraSettings {
             )?)),
             None => SessionStore::user().context("locate ~/.vanora/sessions"),
         }?;
-        super::storage::migration::require_session_store_ready(&store)?;
+        super::storage::migration::migrate_session_store_if_needed(&store)?;
         Ok(store)
     }
 
@@ -325,7 +325,7 @@ impl VanoraSettings {
             .map(|directory| {
                 let directory = resolve_session_dir(Path::new(&directory), workspace)?;
                 let store = SessionStore::from_sessions_dir(directory);
-                super::storage::migration::require_session_store_ready(&store)?;
+                super::storage::migration::migrate_session_store_if_needed(&store)?;
                 Ok(store)
             })
             .transpose()

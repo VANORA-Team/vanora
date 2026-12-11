@@ -98,6 +98,12 @@ struct StartArgs {
 }
 
 pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
+    if matches!(
+        args.command,
+        Command::Start(_) | Command::Pair { .. } | Command::Tasks { .. }
+    ) {
+        crate::runtime::storage::migration::migrate_if_needed(&super::user_config_dir()?)?;
+    }
     let path = crate::runtime::daemon::daemon_file_path()?;
     match args.command {
         Command::Start(mut args) => {

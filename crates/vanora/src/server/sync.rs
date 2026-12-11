@@ -50,8 +50,7 @@ impl CoreDatabase {
         if let Some(directory) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(directory)?;
         }
-        let mut lock_path = path.as_os_str().to_owned();
-        lock_path.push(".lock");
+        let lock_path = crate::runtime::storage::state::lock_path(path);
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)

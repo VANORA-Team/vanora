@@ -47,8 +47,8 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<Exit
     let path = crate::runtime::daemon::daemon_file_path()?;
     match DaemonArgs::parse_from(argv).command {
         DaemonCommand::Start => {
-            crate::runtime::storage::migration::require_ready(
-                &crate::runtime::resolve_agent_dir()?
+            crate::runtime::storage::migration::migrate_if_needed(
+                &crate::runtime::resolve_agent_dir()?,
             )?;
             start_daemon(&path, &["--listen".into(), "127.0.0.1:0".into()], None).await?;
             Ok(ExitCode::SUCCESS)

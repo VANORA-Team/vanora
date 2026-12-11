@@ -241,6 +241,65 @@ fn lists_saved_sessions_without_provider_configuration() {
 }
 
 #[test]
+fn lists_sessions_after_migrating_legacy_relay_pairings() -> anyhow::Result<()> {
+    let project = TestProject::new();
+    let store = project.store();
+    let session = create_session(&store, Some("Saved before upgrade"));
+    let profile = project.1.join(".vanora");
+    let legacy = profile.join("grants.sqlite");
+    {
+        let connection = rusqlite::Connection::open(&legacy)?;
+        connection.execute_batch(
+            "CREATE TABLE session_grants (
+                grant_id TEXT PRIMARY KEY, session_id TEXT, permission TEXT, token_hash BLOB,
+                created_at_ms INTEGER, revoked_at_ms INTEGER, expires_at_ms INTEGER,
+                participant_name TEXT
+            );
+            CREATE TABLE relay_account_circle_ids (circle_id TEXT PRIMARY KEY NOT NULL);
+            CREATE TABLE lan_devices (id TEXT PRIMARY KEY, name TEXT, token_hash BLOB);
+            CREATE TABLE remote_device_scopes (
+                device_id TEXT PRIMARY KEY NOT NULL REFERENCES lan_devices(id) ON DELETE CASCADE,
+                public_key BLOB NOT NULL CHECK (length(public_key) = 32),
+                workspaces TEXT NOT NULL, all_workspaces INTEGER NOT NULL DEFAULT 0,
+                auto_approved INTEGER, retains_relay INTEGER NOT NULL DEFAULT 1
+            );
+            PRAGMA user_version = 3;
+            INSERT INTO relay_account_circle_ids VALUES ('legacy-circle');
+            INSERT INTO lan_devices VALUES ('direct', 'Direct device', randomblob(32));
+            INSERT INTO lan_devices VALUES ('scoped', 'Scoped device', randomblob(32));
+            INSERT INTO remote_device_scopes
+                (device_id, public_key, workspaces) VALUES ('scoped', randomblob(32), '[]');",
+        )?;
+    }
+
+    let output = successful_stdout(project.offline_output(&["--list-sessions"]));
+    let listed: Value = serde_json::from_str(output.trim())?;
+    assert_eq!(listed["id"], json!(session.id));
+    assert!(!legacy.exists());
+
+    let migrated = rusqlite::Connection::open(profile.join("state.sqlite"))?;
+    let circle: String = migrated.query_row(
+        "SELECT circle_id FROM migrated_relay_account_circle_ids",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(circle, "legacy-circle");
+    let scoped_device: String = migrated.query_row(
+        "SELECT d.id FROM migrated_lan_devices d
+         JOIN migrated_remote_device_scopes s ON s.device_id = d.id WHERE s.all_workspaces = 0",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(scoped_device, "scoped");
+    let active = migrated
+        .prepare("SELECT id FROM lan_devices ORDER BY id")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(active, ["direct"]);
+    Ok(())
+}
+
+#[test]
 fn searches_saved_conversations_in_the_tool_directory_without_a_provider() {
     let project = TestProject::new();
     let store = project.store();

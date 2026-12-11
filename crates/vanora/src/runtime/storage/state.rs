@@ -58,6 +58,12 @@ pub(crate) fn path(directory: &Path) -> PathBuf {
     directory.join("state.sqlite")
 }
 
+pub(crate) fn lock_path(database: &Path) -> PathBuf {
+    let mut name = database.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
 #[derive(Clone)]
 pub(crate) struct WorkflowStorage {
     pub database: PathBuf,

@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -19,6 +19,15 @@ use crate::server::DatabaseLock;
 use super::{cache, state};
 
 const LEGACY_DATABASES: &[&str] = &["grants.sqlite", "host-tasks.sqlite", "rpc-requests.sqlite"];
+const LEGACY_PAIRING_TABLES: &[&str] = &[
+    "relay_account_circle_ids",
+    "relay_approval_circles",
+    "relay_circle_state",
+    "relay_device_circles",
+    "remote_device_approvals",
+    "remote_device_scopes",
+    "revoked_remote_device_keys",
+];
 const LEGACY_JSON: &[&str] = &[
     "workspace-trust.json",
     "paired-hosts.json",
@@ -40,7 +49,7 @@ pub(crate) struct Report {
     pub retired_files: usize,
 }
 
-pub(crate) fn require_ready(directory: &Path) -> Result<()> {
+pub(crate) fn migrate_if_needed(directory: &Path) -> Result<()> {
     if LEGACY_DATABASES
         .iter()
         .chain(LEGACY_JSON)
@@ -48,11 +57,8 @@ pub(crate) fn require_ready(directory: &Path) -> Result<()> {
         || has_workflows(&directory.join("sessions"))?
         || has_legacy_teams(directory)?
     {
-        bail!(
-            "Vanora storage at {} needs upgrading. Close Vanora processes and run `vanora migrate --agent-dir {}`.",
-            directory.display(),
-            directory.display(),
-        );
+        migrate(directory, None)
+            .with_context(|| format!("migrate Vanora storage at {}", directory.display()))?;
     }
     Ok(())
 }
@@ -70,12 +76,29 @@ fn has_legacy_teams(directory: &Path) -> Result<bool> {
     Ok(false)
 }
 
-pub(crate) fn require_session_store_ready(store: &SessionStore) -> Result<()> {
-    ensure!(
-        !has_workflows(store.sessions_dir())?,
-        "migrate Workflow history with `vanora migrate --sessions-dir {}`",
-        store.sessions_dir().display(),
-    );
+pub(crate) fn migrate_session_store_if_needed(store: &SessionStore) -> Result<()> {
+    if !has_workflows(store.sessions_dir())? {
+        return Ok(());
+    }
+    let _storage = lock(&state::lock_path(&store.workflow_database()))?;
+    let ids = store.list_session_ids()?;
+    let _writers = ids
+        .iter()
+        .map(|id| store.try_session_writer(*id))
+        .collect::<Result<Vec<_>, _>>()
+        .with_context(|| {
+            format!(
+                "close Vanora sessions in {}",
+                store.sessions_dir().display()
+            )
+        })?;
+    let mut retiring = Vec::new();
+    import_workflow_history(store, &mut retiring)?;
+    migrate_checkpoints(store, &ids)?;
+    for path in &retiring {
+        remove_file(path)?;
+    }
+    remove_empty_workflow_directories(store)?;
     Ok(())
 }
 
@@ -98,7 +121,7 @@ pub(crate) fn migrate(directory: &Path, sessions_dir: Option<&Path>) -> Result<R
     }
     fs::create_dir_all(directory)?;
     // Gate Core recovery while the legacy databases and transcripts are being read.
-    let _core = lock(&directory.join("state.sqlite.lock"))?;
+    let _core = lock(&state::lock_path(&state::path(directory)))?;
     let _daemon = lock_if_present(&directory.join("daemon.json.lock"))?;
     let current_daemon = daemon::default_daemon_path(directory);
     for path in [directory.join("daemon.json"), current_daemon] {
@@ -130,6 +153,10 @@ pub(crate) fn migrate(directory: &Path, sessions_dir: Option<&Path>) -> Result<R
             stores.push(SessionStore::from_sessions_dir(resolved));
         }
     }
+    let _custom_store = stores
+        .get(1)
+        .map(|store| lock(&state::lock_path(&store.workflow_database())))
+        .transpose()?;
     let sessions = stores
         .iter()
         .map(SessionStore::list_session_ids)
@@ -144,31 +171,31 @@ pub(crate) fn migrate(directory: &Path, sessions_dir: Option<&Path>) -> Result<R
     let mut retiring = Vec::new();
     import_state(directory, &mut retiring)?;
     for store in &stores {
-        if has_workflows(store.sessions_dir())? {
-            let mut connection = state::open(&store.workflow_database())?;
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            import_workflows(&transaction, store, &mut retiring)?;
-            transaction.commit()?;
-        }
+        import_workflow_history(store, &mut retiring)?;
     }
     import_cache(directory, &mut retiring)?;
     import_remote_settings(directory, &mut retiring)?;
     import_identity_files(directory, &mut retiring)?;
     let mut report = Report::default();
     for (store, ids) in stores.iter().zip(&sessions) {
-        for id in ids {
-            report.checkpoints += store
-                .migrate_workspace_checkpoints(*id)
-                .with_context(|| format!("migrate checkpoints in session {id}"))?;
-        }
-        clear_unused_session_locks(store, ids)?;
+        report.checkpoints += migrate_checkpoints(store, ids)?;
     }
     for path in &retiring {
         report.retired_files += usize::from(remove_file(path)?);
     }
     remove_empty_legacy_directories(directory, &stores)?;
     Ok(report)
+}
+
+fn migrate_checkpoints(store: &SessionStore, ids: &[SessionId]) -> Result<usize> {
+    let mut changed = 0;
+    for id in ids {
+        changed += store
+            .migrate_workspace_checkpoints(*id)
+            .with_context(|| format!("migrate checkpoints in session {id}"))?;
+    }
+    clear_unused_session_locks(store, ids)?;
+    Ok(changed)
 }
 
 fn lock(path: &Path) -> Result<DatabaseLock> {
@@ -312,7 +339,12 @@ fn import_sqlite(connection: &mut Connection, path: &Path, name: &str) -> Result
             ],
             _ => unreachable!("unknown legacy database"),
         };
-        validate_tables(&transaction, tables)?;
+        let retired = if name == "grants.sqlite" {
+            LEGACY_PAIRING_TABLES
+        } else {
+            &[]
+        };
+        let present = validate_tables(&transaction, tables, retired)?;
         match name {
             "grants.sqlite" => {
                 let mut query = transaction
@@ -337,8 +369,18 @@ fn import_sqlite(connection: &mut Connection, path: &Path, name: &str) -> Result
                     "grant_id, session_id, permission, token_hash, created_at_ms, revoked_at_ms, {expiry}, {participant}"
                 );
                 import_table(&transaction, "session_grants", destinations, &source)?;
-                for table in ["lan_invitation", "lan_devices", "desktop_shared_sessions"] {
-                    import_table(&transaction, table, "*", "*")?;
+                import_table(&transaction, "desktop_shared_sessions", "*", "*")?;
+                for &table in retired {
+                    if present.contains(table) {
+                        archive_pairing_rows(
+                            &transaction,
+                            table,
+                            &format!("SELECT * FROM legacy.{table}"),
+                        )?;
+                    }
+                }
+                for table in ["lan_invitation", "lan_devices"] {
+                    import_pairing_records(&transaction, &present, table)?;
                 }
             }
             "host-tasks.sqlite" => {
@@ -367,7 +409,11 @@ fn import_sqlite(connection: &mut Connection, path: &Path, name: &str) -> Result
     Ok(())
 }
 
-fn validate_tables(connection: &Connection, expected: &[&str]) -> Result<()> {
+fn validate_tables(
+    connection: &Connection,
+    expected: &[&str],
+    retired: &[&str],
+) -> Result<HashSet<String>> {
     let mut statement = connection.prepare(
         "SELECT name FROM legacy.sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
     )?;
@@ -379,12 +425,66 @@ fn validate_tables(connection: &Connection, expected: &[&str]) -> Result<()> {
         "missing legacy table {}",
         expected[0]
     );
-    for table in tables {
+    for table in &tables {
         ensure!(
-            expected.contains(&table.as_str()),
+            expected.contains(&table.as_str()) || retired.contains(&table.as_str()),
             "unrecognized legacy table {table}"
         );
     }
+    Ok(tables)
+}
+
+fn import_pairing_records(
+    connection: &Connection,
+    present: &HashSet<String>,
+    table: &str,
+) -> Result<()> {
+    if !present.contains(table) {
+        return Ok(());
+    }
+    let (key, reference, scope_tables) = match table {
+        "lan_invitation" => (
+            "code_hash",
+            "code_hash",
+            ["relay_approval_circles", "remote_device_approvals"],
+        ),
+        "lan_devices" => (
+            "id",
+            "device_id",
+            ["relay_device_circles", "remote_device_scopes"],
+        ),
+        _ => unreachable!("unknown legacy pairing table"),
+    };
+    let scopes: Vec<_> = scope_tables
+        .into_iter()
+        .filter(|scope| present.contains(*scope))
+        .map(|scope| format!("SELECT {reference} FROM legacy.{scope}"))
+        .collect();
+    if scopes.is_empty() {
+        return import_table(connection, table, "*", "*");
+    }
+    let scopes = scopes.join(" UNION ALL ");
+    // Scoped credentials must be paired again under the current authorization
+    // model. Preserve the original credential records with their restrictions.
+    archive_pairing_rows(
+        connection,
+        table,
+        &format!("SELECT * FROM legacy.{table} WHERE {key} IN ({scopes})"),
+    )?;
+    import_rows(
+        connection,
+        table,
+        "*",
+        &format!("SELECT * FROM legacy.{table} WHERE {key} NOT IN ({scopes})"),
+    )
+}
+
+fn archive_pairing_rows(connection: &Connection, table: &str, query: &str) -> Result<()> {
+    let archive = format!("main.migrated_{table}");
+    connection.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {archive} AS SELECT * FROM ({query}) LIMIT 0;
+         INSERT INTO {archive} {query} EXCEPT SELECT * FROM {archive};"
+    ))?;
     Ok(())
 }
 
@@ -397,28 +497,39 @@ fn import_table(connection: &Connection, table: &str, columns: &str, source: &st
     if !exists {
         return Ok(());
     }
+    import_rows(
+        connection,
+        table,
+        columns,
+        &format!("SELECT {source} FROM legacy.{table} WHERE 1"),
+    )
+}
+
+fn import_rows(connection: &Connection, table: &str, columns: &str, query: &str) -> Result<()> {
     let target = if columns == "*" {
         format!("main.{table}")
     } else {
         format!("main.{table} ({columns})")
     };
     connection.execute(
-        &format!("INSERT INTO {target} SELECT {source} FROM legacy.{table} WHERE 1 ON CONFLICT DO NOTHING"),
+        &format!("INSERT INTO {target} {query} ON CONFLICT DO NOTHING"),
         [],
     )?;
     let missing: bool = connection.query_row(
-        &format!("SELECT EXISTS(SELECT {source} FROM legacy.{table} EXCEPT SELECT {columns} FROM main.{table})"),
-        [], |row| row.get(0),
+        &format!("SELECT EXISTS({query} EXCEPT SELECT {columns} FROM main.{table})"),
+        [],
+        |row| row.get(0),
     )?;
     ensure!(!missing, "conflicting rows in {table}");
     Ok(())
 }
 
-fn import_workflows(
-    connection: &Connection,
-    store: &SessionStore,
-    retiring: &mut Vec<PathBuf>,
-) -> Result<()> {
+fn import_workflow_history(store: &SessionStore, retiring: &mut Vec<PathBuf>) -> Result<()> {
+    if !has_workflows(store.sessions_dir())? {
+        return Ok(());
+    }
+    let mut connection = state::open(&store.workflow_database())?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut directories = entries(&store.sessions_dir().join(".workflows"))?;
     directories.sort();
     for directory in directories
@@ -434,11 +545,12 @@ fn import_workflows(
             .into_iter()
             .filter(|path| is_json(path))
         {
-            workflow::import_record(connection, id, &fs::read(&path)?)
+            workflow::import_record(&transaction, id, &fs::read(&path)?)
                 .with_context(|| format!("import {}", path.display()))?;
             retiring.push(path);
         }
     }
+    transaction.commit()?;
     Ok(())
 }
 
@@ -752,21 +864,26 @@ fn copy_private(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 fn remove_empty_legacy_directories(directory: &Path, stores: &[SessionStore]) -> Result<()> {
-    let mut roots = Vec::new();
     for store in stores {
-        let workflows = store.sessions_dir().join(".workflows");
-        roots.extend(entries(&workflows)?);
-        roots.push(workflows);
+        remove_empty_workflow_directories(store)?;
     }
-    roots.extend(
-        team_roots(directory)?
-            .into_iter()
-            .map(|path| path.join("sessions")),
-    );
-    for path in roots {
-        if path.is_dir() && entries(&path)?.is_empty() {
-            fs::remove_dir(&path)?;
-        }
+    for path in team_roots(directory)? {
+        remove_empty_directory(&path.join("sessions"))?;
+    }
+    Ok(())
+}
+
+fn remove_empty_workflow_directories(store: &SessionStore) -> Result<()> {
+    let workflows = store.sessions_dir().join(".workflows");
+    for path in entries(&workflows)? {
+        remove_empty_directory(&path)?;
+    }
+    remove_empty_directory(&workflows)
+}
+
+fn remove_empty_directory(path: &Path) -> Result<()> {
+    if path.is_dir() && entries(path)?.is_empty() {
+        fs::remove_dir(path)?;
     }
     Ok(())
 }
@@ -820,19 +937,15 @@ mod tests {
         let trust = WorkspaceTrustStore::new(root);
         trust.set(root, false)?;
 
-        assert!(require_ready(root).is_err());
         assert!(
-            migrate(root, None)
-                .unwrap_err()
-                .to_string()
-                .contains("conflicting trust")
+            format!("{:#}", migrate_if_needed(root).unwrap_err()).contains("conflicting trust")
         );
         assert!(legacy_trust.is_file() && remote.is_file() && model_store.is_file());
         assert_eq!(trust.status(root)?.trusted, Some(false));
 
         trust.set(root, true)?;
-        migrate(root, None)?;
-        require_ready(root)?;
+        migrate_if_needed(root)?;
+        assert!(!legacy_trust.exists() && !remote.exists() && !model_store.exists());
         assert_eq!(trust.status(root)?.trusted, Some(true));
         assert_eq!(
             settings::read_user_settings_value(&root.join("settings.json"), "remote")?,

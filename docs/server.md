@@ -241,12 +241,17 @@ unfinished marker report `interrupted`.
 | `~/.vanora/durable.sqlite` | Optional Durable task store. If it cannot be opened, `vanora serve` logs a warning and starts without `/v2/durable/*`. |
 | `~/.vanora/cache/cache.sqlite` | Rebuildable provider model catalogs and the last observed terminal palette. |
 
-Before upgrading an existing data directory, close Vanora clients and stop the
-daemon. Run `vanora migrate` to import the old state files and compact saved
-workspace checkpoints. Use `vanora migrate --agent-dir DIR` for a custom data
-directory, and add `--sessions-dir DIR` if you configured a separate session
-directory. The migration retires legacy files after import and validation. You
-can rerun it if it is interrupted.
+Vanora imports legacy state and compacts saved workspace checkpoints when it
+opens a data directory with legacy state files. It also migrates legacy
+Workflow history when it opens a configured session directory. Close clients
+and stop the old daemon before starting the new version. Migration retires
+legacy files after import and validation. It resumes on the next launch if
+interrupted.
+
+The private state database archives pairing records from earlier Relay schemas.
+Devices with legacy scoped credentials need to pair again. To migrate an
+offline data directory explicitly, use `vanora migrate --agent-dir DIR` and
+add `--sessions-dir DIR` for a separate session directory.
 
 ### Rust client (`vanora::client`)
 

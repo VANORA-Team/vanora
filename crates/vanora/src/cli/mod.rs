@@ -607,7 +607,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
     {
         let args = WorkspaceTrustArgs::parse_from(argv.into_iter().skip(1));
         let config_dir = user_config_dir()?;
-        crate::runtime::storage::migration::require_ready(&config_dir)?;
+        crate::runtime::storage::migration::migrate_if_needed(&config_dir)?;
         let store = crate::runtime::workspace_trust::WorkspaceTrustStore::new(config_dir);
         let rows = match args.action {
             WorkspaceTrustAction::Status => vec![store.status(&args.workspace)?],
@@ -653,7 +653,6 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
         .is_some_and(|argument| argument == "remote-control")
     {
         let args = remote_control::RemoteControlArgs::parse_from(argv.into_iter().skip(1));
-        crate::runtime::storage::migration::require_ready(&user_config_dir()?)?;
         return remote_control::run(args).await;
     }
 
@@ -661,7 +660,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
         if argv.get(2).is_none_or(|argument| argument != "--models") {
             bail!("usage: vanora update --models");
         }
-        crate::runtime::storage::migration::require_ready(&user_config_dir()?)?;
+        crate::runtime::storage::migration::migrate_if_needed(&user_config_dir()?)?;
         update_model_catalogs().await?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -1724,7 +1723,7 @@ fn load_workspace_settings(
     workspace: &Path,
     user_config_dir: &Path,
 ) -> Result<(VanoraSettings, bool)> {
-    crate::runtime::storage::migration::require_ready(user_config_dir)?;
+    crate::runtime::storage::migration::migrate_if_needed(user_config_dir)?;
     let trust = crate::runtime::workspace_trust::WorkspaceTrustStore::new(user_config_dir)
         .status(workspace)?;
     let settings = if trust.allows_project_resources() {
