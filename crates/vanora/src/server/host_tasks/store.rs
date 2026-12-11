@@ -130,23 +130,7 @@ impl Store {
         {
             return Ok(existing);
         }
-        transaction.execute(
-            "INSERT INTO host_tasks
-                (id, fingerprint, submitted_by, status, workspace, updated_at_ms, record)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                record.id,
-                fingerprint,
-                record.submitted_by,
-                record.status.as_str(),
-                record.workspace,
-                record.updated_at_ms,
-                serde_json::to_string(&record)?
-            ],
-        )?;
-        if let Some(identity) = identity {
-            save_directory_identity(&transaction, &record.id, identity)?;
-        }
+        insert(&transaction, &record, fingerprint, identity)?;
         transaction.commit()?;
         Ok(Reservation::Inserted(Box::new(record)))
     }
@@ -319,6 +303,32 @@ fn save_directory_identity(
         "INSERT INTO host_task_directory_identities (task_id, identity) VALUES (?1, ?2)",
         params![id, serde_json::to_string(&identity)?],
     )?;
+    Ok(())
+}
+
+fn insert(
+    connection: &Connection,
+    record: &HostTaskRecord,
+    fingerprint: &[u8],
+    identity: Option<DirectoryIdentity>,
+) -> Result<()> {
+    connection.execute(
+        "INSERT INTO host_tasks
+            (id, fingerprint, submitted_by, status, workspace, updated_at_ms, record)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            record.id,
+            fingerprint,
+            record.submitted_by,
+            record.status.as_str(),
+            record.workspace,
+            record.updated_at_ms,
+            serde_json::to_string(&record)?
+        ],
+    )?;
+    if let Some(identity) = identity {
+        save_directory_identity(connection, &record.id, identity)?;
+    }
     Ok(())
 }
 

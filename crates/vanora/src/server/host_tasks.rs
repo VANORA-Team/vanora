@@ -51,6 +51,7 @@ const MAX_RESULT_CHARS: usize = 16_384;
 const MAX_DIRECTORY_PATH_BYTES: usize = 4096;
 const CHANGES_FILE: &str = "changes.json";
 pub(crate) const OWNER_TASK_SUBMITTER: &str = "owner";
+pub(super) const SHARED_CIRCLE_TASK_SUBMITTER_PREFIX: &str = "shared-circle:";
 
 #[derive(Clone)]
 pub(crate) struct HostTasks {
@@ -189,7 +190,10 @@ impl HostTasks {
                         return false;
                     }
                     record.status = if record.status == HostTaskStatus::Cancelling
-                        && record.started_at_ms.is_none()
+                        && (record.started_at_ms.is_none()
+                            || record
+                                .submitted_by
+                                .starts_with(SHARED_CIRCLE_TASK_SUBMITTER_PREFIX))
                     {
                         HostTaskStatus::Cancelled
                     } else {
@@ -306,6 +310,14 @@ impl HostTasks {
             Ok((false, 0))
         };
         self.update(id, move |record| {
+            if record.status == HostTaskStatus::Cancelling
+                && record
+                    .submitted_by
+                    .starts_with(SHARED_CIRCLE_TASK_SUBMITTER_PREFIX)
+            {
+                record.status = HostTaskStatus::Cancelled;
+                return true;
+            }
             record.status = match outcome {
                 SessionRunOutcome::Completed => HostTaskStatus::Completed,
                 SessionRunOutcome::Aborted => HostTaskStatus::Cancelled,
@@ -347,6 +359,15 @@ impl HostTasks {
         })
         .await?;
         Ok(())
+    }
+
+    fn stop_circle_task(&self, sessions: &SessionManager, record: &HostTaskRecord) {
+        if let Some(cancellation) = mutex_lock(&self.preparations).get(&record.id) {
+            cancellation.cancel();
+        }
+        if let Some(session) = record.session_id.as_deref().and_then(|id| id.parse().ok()) {
+            sessions.supervisor.request_task_shutdown(session);
+        }
     }
 
     async fn run_prompt(
@@ -778,18 +799,7 @@ async fn cancel(
     tokio::spawn(async move {
         let (record, changed) = state
             .host_tasks
-            .update(&record.id, |record| {
-                record.status = match record.status {
-                    HostTaskStatus::AwaitingInput | HostTaskStatus::Queued => {
-                        HostTaskStatus::Cancelled
-                    }
-                    HostTaskStatus::Preparing | HostTaskStatus::Running => {
-                        HostTaskStatus::Cancelling
-                    }
-                    _ => return false,
-                };
-                true
-            })
+            .update(&record.id, request_task_cancellation)
             .await?;
         let cancelling = record.status == HostTaskStatus::Cancelling;
         if (changed || cancelling)
@@ -807,6 +817,15 @@ async fn cancel(
     })
     .await
     .map_err(anyhow::Error::from)?
+}
+
+fn request_task_cancellation(record: &mut HostTaskRecord) -> bool {
+    record.status = match record.status {
+        HostTaskStatus::AwaitingInput | HostTaskStatus::Queued => HostTaskStatus::Cancelled,
+        HostTaskStatus::Preparing | HostTaskStatus::Running => HostTaskStatus::Cancelling,
+        _ => return false,
+    };
+    true
 }
 
 async fn changes(

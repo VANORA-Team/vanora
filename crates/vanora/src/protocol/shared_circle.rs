@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::host_task::HostTaskStatus;
+
 /// The trusted host controller applies newer revisions after verifying the
 /// circle membership with the official service. Empty sets unpublish a circle.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -41,4 +43,20 @@ pub struct SharedCircleCredential {
 pub struct SharedWorkspace {
     pub id: Uuid,
     pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SharedCircleTaskRequest {
+    pub prompt: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedCircleTask {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub prompt: String,
+    pub status: HostTaskStatus,
+    pub result: Option<String>,
 }

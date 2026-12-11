@@ -9,9 +9,12 @@ use axum::{
 };
 use uuid::Uuid;
 
-use crate::protocol::shared_circle::{SharedCircleCredentialRequest, SharedCirclePublication};
+use crate::protocol::shared_circle::{
+    SharedCircleCredentialRequest, SharedCirclePublication, SharedCircleTaskRequest,
+};
 use crate::server::access::{authorize, bearer};
 
+use super::store::shared_circle::PublicationChange;
 use super::{ServerState, TaskError};
 
 pub(super) fn routes(router: Router<ServerState>) -> Router<ServerState> {
@@ -19,6 +22,15 @@ pub(super) fn routes(router: Router<ServerState>) -> Router<ServerState> {
         .route("/v2/shared-circles/{circle}/publication", put(publish))
         .route("/v2/shared-circles/{circle}/credentials", post(credential))
         .route("/v2/shared-circles/{circle}/workspaces", get(workspaces))
+        .route("/v2/shared-circles/{circle}/tasks", get(tasks))
+        .route(
+            "/v2/shared-circles/{circle}/tasks/{task}",
+            get(show).delete(cancel),
+        )
+        .route(
+            "/v2/shared-circles/{circle}/workspaces/{workspace}/tasks/{task}",
+            put(submit),
+        )
 }
 
 async fn publish(
@@ -34,16 +46,26 @@ async fn publish(
     {
         return Err(StatusCode::BAD_REQUEST.into());
     }
-    let control_dir = state.host_tasks.control_dir.clone();
-    let updated = state
-        .host_tasks
-        .db(move |store| store.publish_circle(circle, request, &control_dir))
-        .await??;
-    if updated {
-        Ok(StatusCode::NO_CONTENT)
-    } else {
-        Err(StatusCode::CONFLICT.into())
-    }
+    // Signal affected workers even if the connection closes while the database
+    // commits the revocation.
+    tokio::spawn(async move {
+        let control_dir = state.host_tasks.control_dir.clone();
+        let updated = state
+            .host_tasks
+            .db(move |store| store.publish_circle(circle, request, &control_dir))
+            .await??;
+        match updated {
+            PublicationChange::Applied(revoked) => {
+                for record in revoked {
+                    state.host_tasks.stop_circle_task(&state.sessions, &record);
+                }
+                Ok(StatusCode::NO_CONTENT)
+            }
+            PublicationChange::Conflict => Err(StatusCode::CONFLICT.into()),
+        }
+    })
+    .await
+    .map_err(anyhow::Error::from)?
 }
 
 async fn credential(
@@ -73,4 +95,85 @@ async fn workspaces(
         .await?
         .ok_or(StatusCode::UNAUTHORIZED)?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(workspaces)))
+}
+
+async fn tasks(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(circle): Path<Uuid>,
+) -> Result<impl IntoResponse, TaskError> {
+    let token = bearer(&headers)?.to_owned();
+    let tasks = state
+        .host_tasks
+        .db(move |store| store.circle_tasks(circle, &token))
+        .await?
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(tasks)))
+}
+
+async fn show(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((circle, task)): Path<(Uuid, Uuid)>,
+) -> Result<impl IntoResponse, TaskError> {
+    let token = bearer(&headers)?.to_owned();
+    let observation = state
+        .host_tasks
+        .db(move |store| store.circle_task(circle, &token, task, false))
+        .await??;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(observation.task),
+    ))
+}
+
+async fn cancel(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((circle, task)): Path<(Uuid, Uuid)>,
+) -> Result<impl IntoResponse, TaskError> {
+    let token = bearer(&headers)?.to_owned();
+    tokio::spawn(async move {
+        let observation = state
+            .host_tasks
+            .db(move |store| store.circle_task(circle, &token, task, true))
+            .await??;
+        if let Some(record) = observation.stopping {
+            state.host_tasks.stop_circle_task(&state.sessions, &record);
+        }
+        Ok((
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(observation.task),
+        ))
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+}
+
+async fn submit(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path((circle, workspace, task)): Path<(Uuid, Uuid, Uuid)>,
+    Json(request): Json<SharedCircleTaskRequest>,
+) -> Result<impl IntoResponse, TaskError> {
+    let token = bearer(&headers)?.to_owned();
+    if request.prompt.trim().is_empty() || request.prompt.len() > 65_536 {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+    tokio::spawn(async move {
+        let admission = state
+            .host_tasks
+            .db(move |store| {
+                store.reserve_circle_task(circle, workspace, &token, task, request.prompt)
+            })
+            .await??;
+        if admission.inserted {
+            tokio::spawn(async move {
+                state.host_tasks.run(state.sessions, task.to_string()).await;
+            });
+        }
+        Ok(([(header::CACHE_CONTROL, "no-store")], Json(admission.task)))
+    })
+    .await
+    .map_err(anyhow::Error::from)?
 }

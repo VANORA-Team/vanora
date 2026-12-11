@@ -29,12 +29,13 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::runtime::permissions::SandboxMode;
+use crate::runtime::permissions::{ApprovalPolicy, SandboxMode};
 use crate::runtime::workspace_resources::{WorkspaceResourceOptions, WorkspaceSessionResources};
 use crate::runtime::workspace_trust::{WorkspaceTrust, WorkspaceTrustStore, resolve_workspace};
 use crate::server::grants::SessionGrantStore;
 use crate::server::host_tasks::{
-    DirectoryIdentity, OWNER_TASK_SUBMITTER, ensure_separate_directory, revalidate_task_directory,
+    DirectoryIdentity, OWNER_TASK_SUBMITTER, SHARED_CIRCLE_TASK_SUBMITTER_PREFIX,
+    ensure_separate_directory, revalidate_task_directory,
 };
 use crate::server::rpc_ledger::{RpcRequestLedger, SessionRuntimeStore};
 use crate::server::rpc_request_store::{RpcRequestStore, RpcRequestStoreFactory};
@@ -609,6 +610,12 @@ impl SessionSupervisor {
         Self::shutdown_session_worker(session_id, worker).await;
     }
 
+    pub(super) fn request_task_shutdown(&self, session_id: SessionId) {
+        if let Some(worker) = read_lock(&self.sessions).get(&session_id) {
+            worker.request_shutdown();
+        }
+    }
+
     async fn stop_closed_session(
         &self,
         session_id: SessionId,
@@ -751,6 +758,11 @@ fn host_task_sandbox_ceiling(mode: SandboxMode) -> SandboxMode {
     }
 }
 
+fn is_shared_circle_task(task: &HostTaskRecord) -> bool {
+    task.submitted_by
+        .starts_with(SHARED_CIRCLE_TASK_SUBMITTER_PREFIX)
+}
+
 fn configure_task_agent(
     agent: &mut AgentSession,
     task: &HostTaskRecord,
@@ -766,7 +778,11 @@ fn configure_task_agent(
             "the Host task directory changed while the session was opening"
         );
         let axes = agent.permission_axes();
-        let sandbox_mode = host_task_sandbox_ceiling(axes.sandbox_mode);
+        let sandbox_mode = if is_shared_circle_task(task) {
+            axes.sandbox_mode
+        } else {
+            host_task_sandbox_ceiling(axes.sandbox_mode)
+        };
         if sandbox_mode != axes.sandbox_mode {
             agent.set_permission_axes(crate::runtime::permissions::PermissionAxes {
                 sandbox_mode,
@@ -780,6 +796,16 @@ fn configure_task_agent(
         }
     }
     agent.configure_host_task_tools();
+    if is_shared_circle_task(task) {
+        // Built-in file tools enforce the task workspace independently of the
+        // host's shell sandbox configuration and process environment.
+        agent.set_tool_allowlist(
+            ["read", "grep", "find", "ls", "edit", "write", "todo"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+    }
     Ok(())
 }
 
@@ -1273,7 +1299,19 @@ impl SessionManager {
                     PermissionMode::Ask => SandboxMode::WorkspaceWrite,
                     PermissionMode::Allow => SandboxMode::DangerFullAccess,
                 });
-            runtime.sandbox_mode = Some(host_task_sandbox_ceiling(mode));
+            runtime.sandbox_mode = Some(if is_shared_circle_task(task) {
+                runtime.approval_policy = Some(ApprovalPolicy::Never);
+                runtime.auto_review = Some(false);
+                runtime.no_context_files = true;
+                runtime.system_prompt = None;
+                runtime.append_system_prompt.clear();
+                match mode {
+                    SandboxMode::ReadOnly => SandboxMode::ReadOnly,
+                    _ => SandboxMode::WorkspaceWrite,
+                }
+            } else {
+                host_task_sandbox_ceiling(mode)
+            });
             // Subagents are not available in a Host task; do not discover their project files.
             runtime.agent_project_dir.clear();
         }
