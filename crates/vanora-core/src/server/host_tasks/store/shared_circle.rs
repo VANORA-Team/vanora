@@ -1,5 +1,7 @@
 //! Durable host publications and scoped credentials for shared circles.
 
+mod tasks;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -11,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::protocol::host_task::HostTaskRecord;
 use crate::protocol::shared_circle::{
     SharedCircleCredential, SharedCirclePublication, SharedWorkspace,
 };
@@ -38,6 +41,14 @@ CREATE TABLE IF NOT EXISTS shared_circle_credentials (
 );
 CREATE INDEX IF NOT EXISTS shared_circle_credentials_by_circle
     ON shared_circle_credentials(circle_id, account_id);
+CREATE TABLE IF NOT EXISTS shared_circle_tasks (
+    task_id TEXT PRIMARY KEY NOT NULL REFERENCES host_tasks(id),
+    circle_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    workspace_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS shared_circle_tasks_by_member
+    ON shared_circle_tasks(circle_id, account_id, workspace_id);
 ";
 
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -54,6 +65,11 @@ struct Workspace {
     identity: DirectoryIdentity,
 }
 
+pub(in crate::server::host_tasks) enum PublicationChange {
+    Conflict,
+    Applied(Vec<HostTaskRecord>),
+}
+
 impl Store {
     /// Preserve the latest revision even when a circle has no shares. This
     /// prevents an earlier controller update from re-publishing a removed host.
@@ -62,7 +78,7 @@ impl Store {
         circle: Uuid,
         request: SharedCirclePublication,
         control_dir: &Path,
-    ) -> Result<std::result::Result<bool, TaskError>> {
+    ) -> Result<std::result::Result<PublicationChange, TaskError>> {
         let mut connection = mutex_lock(&self.connection);
         let transaction = connection.transaction()?;
         let previous = read_publication(&transaction, circle)?;
@@ -70,15 +86,15 @@ impl Store {
             .as_ref()
             .is_some_and(|previous| request.revision < previous.revision)
         {
-            return Ok(Ok(false));
+            return Ok(Ok(PublicationChange::Conflict));
         }
         let publication = match prepare_publication(request, previous.as_ref(), control_dir) {
             Ok(publication) => publication,
             Err(error) => return Ok(Err(TaskError::Invalid(format!("{error:#}")))),
         };
         if let Some(previous) = &previous {
-            if publication.revision == previous.revision {
-                return Ok(Ok(&publication == previous));
+            if publication.revision == previous.revision && &publication != previous {
+                return Ok(Ok(PublicationChange::Conflict));
             }
             for account in previous.members.difference(&publication.members) {
                 transaction.execute(
@@ -98,8 +114,9 @@ impl Store {
              ON CONFLICT (circle_id) DO UPDATE SET publication=excluded.publication",
             params![circle.to_string(), serde_json::to_string(&publication)?],
         )?;
+        let revoked = tasks::cancel_revoked(&transaction, circle, previous.as_ref(), &publication)?;
         transaction.commit()?;
-        Ok(Ok(true))
+        Ok(Ok(PublicationChange::Applied(revoked)))
     }
 
     pub(in crate::server::host_tasks) fn circle_credential(
@@ -281,9 +298,10 @@ mod tests {
                     path: path_string(&workspace_path)?,
                 }],
             };
-            store
+            let result = store
                 .publish_circle(circle, publication, root.path())?
-                .map_err(|_| anyhow::anyhow!("could not publish circle"))
+                .map_err(|_| anyhow::anyhow!("could not publish circle"))?;
+            Ok::<_, anyhow::Error>(matches!(result, PublicationChange::Applied(_)))
         };
         let alice_token = {
             let store = Store::open(&database)?;
