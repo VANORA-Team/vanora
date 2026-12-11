@@ -4,11 +4,6 @@ on:
   push:
   pull_request:
   workflow_dispatch:
-    inputs:
-      windows_hosted:
-        description: Run the Windows build on GitHub-hosted Windows
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -255,7 +250,7 @@ jobs:
   linux-build:
     name: Linux build and release (${{ matrix.target }})
     needs: linux-checks
-    runs-on: [self-hosted, linux, x64, docker-debian13]
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -293,25 +288,19 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install Linux cross compiler
-        if: matrix.packages != ''
+        if: matrix.linker != ''
+        shell: bash
         env:
-          PACKAGES: ${{ matrix.packages }}
+          CROSS_PACKAGES: ${{ matrix.packages }}
           TARGET: ${{ matrix.target }}
           LINKER: ${{ matrix.linker }}
           CC: ${{ matrix.cc }}
           CXX: ${{ matrix.cxx }}
           AR: ${{ matrix.ar }}
         run: |
-          if [ "$(id -u)" -eq 0 ]; then
-            apt-get update
-            apt-get install --yes --no-install-recommends $PACKAGES
-          elif command -v sudo >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install --yes --no-install-recommends $PACKAGES
-          else
-            echo "Installing Linux cross compilers requires root or passwordless sudo." >&2
-            exit 1
-          fi
+          read -r -a cross_packages <<< "$CROSS_PACKAGES"
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends "${cross_packages[@]}"
           target_env=$(printf '%s' "$TARGET" | tr '[:lower:]-' '[:upper:]_')
           target_key=${TARGET//-/_}
           echo "CARGO_TARGET_${target_env}_LINKER=$LINKER" >> "$GITHUB_ENV"
@@ -384,7 +373,7 @@ jobs:
   windows-build:
     name: Windows build and release (${{ matrix.target }})
     needs: windows-checks
-    runs-on: ${{ fromJSON(inputs.windows_hosted && '["windows-2025"]' || '["self-hosted", "windows", "x64", "windows-2025"]') }}
+    runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
