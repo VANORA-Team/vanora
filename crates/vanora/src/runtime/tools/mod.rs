@@ -16,6 +16,7 @@ mod subagent_dispatch;
 mod web;
 
 #[cfg(test)]
+#[cfg(test)]
 pub(crate) use authorization::permission_boundary;
 use authorization::valid_action_review_target;
 pub(crate) use authorization::{
