@@ -221,17 +221,32 @@ fn desktop_key(display: Option<&str>) -> Result<String> {
 mod tests {
     use super::*;
 
+    /// Locks a desktop file, yielding until a concurrent fork has closed its inherited copy of
+    /// the previous lock. The kernel releases an inherited `flock` only when every process that
+    /// holds the descriptor exits, so a freshly forked test child can briefly keep it alive.
+    fn lock_when_free(directory: &Path, key: &str) -> Result<File> {
+        let mut last = None;
+        for _ in 0..1024 {
+            match lock_desktop(directory, key) {
+                Ok(file) => return Ok(file),
+                Err(error) => last = Some(error),
+            }
+            std::thread::yield_now();
+        }
+        Err(last.unwrap_or_else(|| anyhow::anyhow!("desktop lock did not become free")))
+    }
+
     #[test]
     fn a_busy_desktop_can_be_reopened_after_the_holder_releases_it() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let holder = lock_desktop(directory.path(), "fixture")?;
+        let holder = lock_when_free(directory.path(), "fixture")?;
         let error = lock_desktop(directory.path(), "fixture").unwrap_err();
         assert_eq!(
             error.downcast_ref::<Failure>().map(|failure| failure.code),
             Some(ErrorCode::DesktopBusy)
         );
         drop(holder);
-        lock_desktop(directory.path(), "fixture")?;
+        lock_when_free(directory.path(), "fixture")?;
         Ok(())
     }
 }
