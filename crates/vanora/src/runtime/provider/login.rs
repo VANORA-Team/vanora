@@ -17,6 +17,8 @@ mod support;
 mod vanora_api;
 mod xai;
 
+pub(crate) use support::jwt_claim_string;
+
 use std::{
     future::Future,
     path::{Path, PathBuf},

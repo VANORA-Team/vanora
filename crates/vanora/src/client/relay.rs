@@ -1,6 +1,7 @@
 //! Core invitations and authenticated connections carried through a remote Relay.
 
 mod pairing;
+mod shared_circle;
 mod tls;
 mod transport;
 
@@ -16,6 +17,10 @@ use transport::{Route, Task, client_listener};
 pub use pairing::{
     RelayInvitation, RelayInviteOptions, RelayPairingCode, RelayPairingDecision, RelayPairingGrant,
     RelayPairingRequest, RelayPendingDevice,
+};
+pub(crate) use shared_circle::{
+    CircleAuthority, CircleClient, CircleDevice, CircleList, CircleMember, CircleSummary,
+    relay_workspace_settings,
 };
 pub use transport::{RelayHost, RelayHostIdentity};
 pub(crate) use transport::{Task as SharedRelayTask, shared_host};

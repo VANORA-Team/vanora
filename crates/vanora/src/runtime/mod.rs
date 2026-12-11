@@ -198,6 +198,7 @@ pub use persistence::{
     pi_iso_timestamp, session_additional_workspace_directories, session_working_directory,
 };
 pub use prompt_templates::{PromptTemplateCommand, PromptTemplateScope, PromptTemplates};
+pub(crate) use provider::login::jwt_claim_string;
 pub use provider::login::{
     LoginAuthType, LoginCredentialStatus, LoginInfoLink, LoginInteraction, LoginNotice,
     LoginOptions, LoginOutcome, LoginPrompt, LoginPromptOption, LoginProviderInfo,

@@ -1083,6 +1083,44 @@ impl RemoteServerClient {
         read_json_with_limit(response, MAX_JSON_RESPONSE_BYTES).await
     }
 
+    pub(crate) async fn circle_event_response(
+        &self,
+        circle: uuid::Uuid,
+    ) -> Result<reqwest::Response> {
+        let url = self.endpoint(&["circles", &circle.to_string(), "events"])?;
+        let response = self
+            .send_request(self.http.get(url).header("accept", "text/event-stream"))
+            .await?;
+        anyhow::ensure!(
+            response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("text/event-stream")),
+            "Relay did not return a circle event stream"
+        );
+        Ok(response)
+    }
+
+    pub(crate) async fn shared_circle_request(
+        &self,
+        method: reqwest::Method,
+        path: &[&str],
+        body: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value> {
+        let request = self.http.request(method, self.endpoint(path)?);
+        let request = if let Some(body) = body {
+            request.json(&body)
+        } else {
+            request
+        };
+        let response = self.send_request(request).await?;
+        if response.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(serde_json::Value::Null);
+        }
+        read_json_with_limit(response, MAX_JSON_RESPONSE_BYTES).await
+    }
+
     async fn post_session_request<T>(
         &self,
         request_id: &str,

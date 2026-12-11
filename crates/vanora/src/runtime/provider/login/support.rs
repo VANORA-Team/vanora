@@ -149,7 +149,7 @@ pub(super) fn require_trusted_http_url(payload: &Value, field: &str) -> Result<S
     trusted_http_url(Some(&raw)).with_context(|| format!("untrusted {field} in OAuth response"))
 }
 
-pub(super) fn jwt_claim_string<const N: usize>(token: &str, path: [&str; N]) -> Option<String> {
+pub(crate) fn jwt_claim_string<const N: usize>(token: &str, path: [&str; N]) -> Option<String> {
     let payload = token.split('.').nth(1)?;
     let decoded = URL_SAFE_NO_PAD
         .decode(payload)
