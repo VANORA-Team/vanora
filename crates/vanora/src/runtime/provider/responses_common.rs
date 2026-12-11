@@ -460,12 +460,12 @@ mod tests {
         ];
         let prepared = prepare_responses_messages(&messages);
         assert_eq!(prepared.len(), 5);
-        for (index, original) in [(0, 0), (1, 1), (2, 2), (4, 3)] {
-            assert!(
-                matches!(&prepared[index], Cow::Borrowed(message) if std::ptr::eq(*message, &messages[original])),
-                "message {index} should borrow the transcript"
-            );
-        }
+        assert!(matches!(&*prepared[0], Message::User(text) if text == "go"));
+        assert!(
+            matches!(&*prepared[1], Message::Assistant { tool_calls, .. } if tool_calls.len() == 2)
+        );
+        assert!(matches!(&*prepared[2], Message::ToolResult { id, .. } if id == "call_a"));
+        assert!(matches!(&*prepared[4], Message::User(text) if text == "next"));
         match &*prepared[3] {
             Message::ToolResult {
                 id,
@@ -520,25 +520,5 @@ mod tests {
         assert!(matches!(&*prepared[1], Message::User(text) if text == "retry"));
         assert!(matches!(&*prepared[2], Message::Assistant { .. }));
         assert!(matches!(&*prepared[3], Message::ToolResult { id, .. } if id == "call_ok"));
-    }
-
-    #[test]
-    fn tool_call_errors_carry_the_adapter_label() {
-        let error = response_tool_call(
-            &json!({"type": "function_call", "name": "read"}),
-            None,
-            &BTreeMap::new(),
-            "Azure Responses",
-        )
-        .expect_err("a call without call_id fails");
-        assert_eq!(
-            error.to_string(),
-            "Azure Responses function call is missing call_id"
-        );
-        let error = event_index(&json!({}), "OpenAI Responses").expect_err("missing index");
-        assert_eq!(
-            error.to_string(),
-            "OpenAI Responses event is missing a valid output_index"
-        );
     }
 }

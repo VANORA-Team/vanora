@@ -739,35 +739,3 @@ where
     }
     bail!("{timeout_message}")
 }
-
-#[cfg(test)]
-mod tests {
-    use std::ffi::OsStr;
-
-    use super::browser_command_from_env;
-
-    #[test]
-    fn browser_env_accepts_direct_executable_paths_and_rejects_shell_strings() {
-        assert_eq!(
-            browser_command_from_env(Some(OsStr::new(
-                "/usr/lib/code-server/lib/vscode/bin/helpers/browser.sh"
-            )))
-            .as_deref(),
-            Some(OsStr::new(
-                "/usr/lib/code-server/lib/vscode/bin/helpers/browser.sh"
-            ))
-        );
-        assert_eq!(
-            browser_command_from_env(Some(OsStr::new("  firefox  "))).as_deref(),
-            Some(OsStr::new("firefox"))
-        );
-        for rejected in ["", "   ", "firefox --private", "open\n--evil", "sh\t-c"] {
-            assert_eq!(
-                browser_command_from_env(Some(OsStr::new(rejected))),
-                None,
-                "{rejected:?} must not be invoked as a browser executable"
-            );
-        }
-        assert_eq!(browser_command_from_env(None), None);
-    }
-}

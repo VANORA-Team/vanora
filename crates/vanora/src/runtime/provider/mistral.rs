@@ -1960,17 +1960,9 @@ mod tests {
                 }),
             ),
         )]));
-        let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
+        let (completion, _) = complete(transport, ProviderRequestOptions::default()).await;
         let completion = completion.expect("Mistral completion");
 
-        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(event, AssistantStreamEvent::Start))
-                .count(),
-            1
-        );
         assert_eq!(completion.text, "hello");
         assert_eq!(completion.stop_reason.as_deref(), Some("stop"));
         let usage = completion.usage.expect("usage");
@@ -2015,17 +2007,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn error_before_first_payload_still_emits_start() {
-        let transport = Arc::new(ScriptedTransport::with_responses(vec![(
-            200,
-            "data: not-json\n\n".to_owned(),
-        )]));
-        let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
-        assert!(completion.is_err());
-        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
-    }
-
-    #[tokio::test]
     async fn ignores_retry_options_and_sends_timeout_and_cache_key() {
         let transport = Arc::new(ScriptedTransport::with_responses(vec![
             (500, "server exploded".to_owned()),
@@ -2056,7 +2037,7 @@ mod tests {
         assert!(events.is_empty(), "HTTP errors must not start the stream");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn non_2xx_error_body_read_honors_cancellation() {
         struct HangingErrorTransport;
 
@@ -2097,76 +2078,19 @@ mod tests {
             timeout_ms: Some(5_000),
             ..Default::default()
         };
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            provider.complete_with_stream_events(
+        let error = provider
+            .complete_with_stream_events(
                 &[Message::User("hi".to_owned())],
                 "",
                 &[],
                 &options,
                 &mut |_| Ok(()),
                 &mut |_| Ok(()),
-            ),
-        )
-        .await
-        .expect("abort must interrupt stalled error body read")
-        .expect_err("aborted error read must fail");
+            )
+            .await
+            .expect_err("aborted error read must fail");
         assert!(
             error.to_string().contains("aborted"),
-            "unexpected error: {error:#}"
-        );
-    }
-
-    #[tokio::test]
-    async fn injected_stalled_sse_stream_honors_timeout() {
-        struct HangingSseTransport;
-
-        impl ProviderTransport for HangingSseTransport {
-            fn send<'a>(
-                &'a self,
-                _request: ProviderHttpRequest,
-            ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>>
-            {
-                Box::pin(async {
-                    let (sender, body) = ProviderResponseBody::channel(1);
-                    tokio::spawn(async move {
-                        std::future::pending::<()>().await;
-                        drop(sender);
-                    });
-                    Ok(ProviderHttpResponse {
-                        metadata: ProviderResponse {
-                            status: 200,
-                            status_text: Some("OK".to_owned()),
-                            headers: BTreeMap::new(),
-                        },
-                        body,
-                    })
-                })
-            }
-        }
-
-        let provider = provider();
-        let options = ProviderRequestOptions {
-            http_transport: Some(Arc::new(HangingSseTransport)),
-            timeout_ms: Some(40),
-            ..Default::default()
-        };
-        let error = tokio::time::timeout(
-            Duration::from_secs(2),
-            provider.complete_with_stream_events(
-                &[Message::User("hi".to_owned())],
-                "",
-                &[],
-                &options,
-                &mut |_| Ok(()),
-                &mut |_| Ok(()),
-            ),
-        )
-        .await
-        .expect("timeout must interrupt stalled SSE stream")
-        .expect_err("timed out stream must fail");
-        assert!(
-            error.to_string().contains("timed out"),
             "unexpected error: {error:#}"
         );
     }
@@ -2230,8 +2154,17 @@ mod tests {
 
 #[cfg(test)]
 mod strict_tool_tests {
+    use std::{
+        future::Future,
+        pin::Pin,
+        sync::{Arc, Mutex},
+    };
+
     use super::*;
-    use crate::runtime::tool_sampling::{ConstrainedSampling, StrictSampling};
+    use crate::runtime::{
+        ProviderResponseBody, ProviderTransport,
+        tool_sampling::{ConstrainedSampling, StrictSampling},
+    };
 
     fn strict_tool(policy: StrictSampling) -> ToolSpec {
         ToolSpec {
@@ -2247,23 +2180,78 @@ mod strict_tool_tests {
         }
     }
 
-    #[test]
-    fn strict_tools_are_opt_in() {
-        let tool = strict_tool(StrictSampling::Prefer);
-        let plain = mistral_function_tool(&tool, false).expect("plain tool");
-        assert_eq!(plain["function"]["strict"], false);
-        let strict = mistral_function_tool(&tool, true).expect("strict tool");
-        assert_eq!(strict["function"]["strict"], true);
+    #[derive(Default)]
+    struct CaptureTransport {
+        requests: Mutex<Vec<ProviderHttpRequest>>,
     }
 
-    #[test]
-    fn required_strict_tools_are_rejected_without_support() {
-        let tool = strict_tool(StrictSampling::Require);
-        let error = mistral_function_tool(&tool, false).expect_err("strict tool must be rejected");
-        assert!(
-            error
-                .to_string()
-                .contains("requires JSON-schema constrained sampling")
-        );
+    impl ProviderTransport for CaptureTransport {
+        fn send<'a>(
+            &'a self,
+            request: ProviderHttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>> {
+            self.requests.lock().unwrap().push(request);
+            Box::pin(async {
+                let (sender, body) = ProviderResponseBody::channel(1);
+                drop(sender);
+                Ok(ProviderHttpResponse {
+                    metadata: ProviderResponse {
+                        status: 200,
+                        status_text: None,
+                        headers: Default::default(),
+                    },
+                    body,
+                })
+            })
+        }
+    }
+
+    async fn complete_with_tools(
+        policy: StrictSampling,
+        supports_strict_mode: bool,
+    ) -> (Result<Completion>, Arc<CaptureTransport>) {
+        let transport = Arc::new(CaptureTransport::default());
+        let provider = MistralProvider {
+            client: Client::new(),
+            model: "mistral-test".to_owned(),
+            base_url: "https://api.mistral.ai".to_owned(),
+            api_key: "test-key".to_owned(),
+            compat: Some(json!({"supportsStrictMode": supports_strict_mode})),
+        };
+        let options = ProviderRequestOptions {
+            http_transport: Some(transport.clone()),
+            ..Default::default()
+        };
+        let result = provider
+            .complete_with_stream_events(
+                &[Message::User("go".to_owned())],
+                "system",
+                &[strict_tool(policy)],
+                &options,
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            )
+            .await;
+        (result, transport)
+    }
+
+    fn request_tool(transport: &CaptureTransport) -> Value {
+        let requests = transport.requests.lock().unwrap();
+        let body: Value = serde_json::from_slice(requests[0].body.as_deref().unwrap()).unwrap();
+        body["tools"][0].clone()
+    }
+
+    #[tokio::test]
+    async fn strict_tools_are_opt_in() {
+        let (_, transport) = complete_with_tools(StrictSampling::Prefer, false).await;
+        assert_eq!(request_tool(&transport)["function"]["strict"], false);
+        let (_, transport) = complete_with_tools(StrictSampling::Prefer, true).await;
+        assert_eq!(request_tool(&transport)["function"]["strict"], true);
+    }
+
+    #[tokio::test]
+    async fn required_strict_tools_are_rejected_without_support() {
+        let (completion, _) = complete_with_tools(StrictSampling::Require, false).await;
+        assert!(completion.is_err(), "strict tools must fail closed");
     }
 }

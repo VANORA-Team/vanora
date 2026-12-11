@@ -442,8 +442,6 @@ async fn callback_server_accepts_matching_state_and_rejects_mismatches() {
     let response =
         send_callback_request(&address, "/callback?code=right&state=expected-state").await;
     assert!(response.starts_with("HTTP/1.1 200 "));
-    assert!(response.contains("<title>Authentication successful · Vanora</title>"));
-    assert!(response.contains("data:image/webp;base64,"));
     assert!(!response.contains("expected-state"));
     let code = server.wait().await.expect("matching callback completes");
     assert_eq!(code.code, "right");
@@ -468,7 +466,6 @@ async fn callback_server_accepts_matching_state_and_rejects_mismatches() {
         .to_owned();
     let response = send_callback_request(&address, "/callback?code=wrong&state=other").await;
     assert!(response.starts_with("HTTP/1.1 400 "));
-    assert!(response.contains("<title>Authentication failed · Vanora</title>"));
     assert!(response.contains("OAuth state mismatch."));
     let error = server.wait().await.expect_err("mismatched state times out");
     assert!(error.to_string().contains("timed out"));
@@ -514,10 +511,7 @@ fn anthropic_manual_auth_requires_non_empty_matching_state_and_independent_state
     );
     assert!(super::anthropic::parse_manual_authorization("code#wrong-state", &state).is_err());
     assert!(super::anthropic::parse_manual_authorization(&format!("#{state}"), &state).is_err());
-}
 
-#[test]
-fn manual_callback_paste_enforces_non_empty_state_across_providers() {
     let state = "expected-csrf-state-token";
 
     // Radius

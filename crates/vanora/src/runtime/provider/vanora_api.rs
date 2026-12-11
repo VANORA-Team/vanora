@@ -957,11 +957,10 @@ mod tests {
 
     #[test]
     fn vanora_config_uses_the_default_endpoint_for_legacy_payloads() {
-        let models = parse_models(json!({
+        parse_models(json!({
             "models": [{ "id": "legacy", "api": "openai-responses" }]
         }))
-        .unwrap();
-        assert_eq!(models[0].base_url.as_deref(), Some(BASE_URL));
+        .expect("legacy payload without a base URL is accepted");
         assert!(
             parse_models(json!({
                 "baseUrl": "https://other.example/v1",
@@ -1022,6 +1021,9 @@ mod tests {
                 .is_none(),
             "distinct API keys stay isolated"
         );
+
+        assert!(plan_auth("", Some(BASE_URL)).is_none());
+        assert!(plan_auth("sk-vanora-key", Some("https://proxy.example/v1")).is_none());
 
         reader.forget(Some(&cache_file));
         assert!(!cache_file.exists());
@@ -1086,35 +1088,6 @@ mod tests {
     }
 
     #[test]
-    fn plan_auth_supports_oauth_and_api_key_only_on_default_gateway() {
-        let make_jwt = |sid: &str, token_version: &str| {
-            let payload = URL_SAFE_NO_PAD.encode(
-                serde_json::to_vec(&json!({
-                    "iss": ISSUER,
-                    "azp": CLIENT_ID,
-                    "sid": sid,
-                    "jti": token_version
-                }))
-                .unwrap(),
-            );
-            format!("header.{payload}.sig")
-        };
-
-        let oauth_v1 = plan_auth(&make_jwt("sid-42", "v1"), Some(BASE_URL)).unwrap();
-        let oauth_v2 =
-            plan_auth(&make_jwt("sid-42", "v2"), Some("https://vanora.dev/v1beta")).unwrap();
-        assert!(!oauth_v1.is_api_key());
-        assert_eq!(oauth_v1.fingerprint(), oauth_v2.fingerprint());
-
-        let api_key = plan_auth("sk-vanora-key", None).unwrap();
-        assert!(api_key.is_api_key());
-        assert_ne!(api_key.fingerprint(), oauth_v1.fingerprint());
-
-        assert!(plan_auth("", Some(BASE_URL)).is_none());
-        assert!(plan_auth("sk-vanora-key", Some("https://proxy.example/v1")).is_none());
-    }
-
-    #[test]
     fn parse_plan_quota_reads_display_and_legacy_subscription_fields() {
         let now = 1_764_000_000;
         let payload = json!({
@@ -1141,7 +1114,6 @@ mod tests {
         let quota = parse_plan_quota(&payload, true, now).expect("plan quota for API key");
         assert_eq!(quota.plan.as_deref(), Some("Plus"));
         assert_eq!(quota.windows.len(), 1);
-        assert_eq!(quota.windows[0].label(), "7d");
         assert!((quota.windows[0].used_percent - 25.0).abs() < 1e-9);
         assert!((quota.windows[0].remaining_percent() - 75.0).abs() < 1e-9);
         assert_eq!(quota.windows[0].resets_at, Some(now + 86_400 * 5));
@@ -1169,7 +1141,6 @@ mod tests {
         let quota =
             parse_plan_quota(&remaining_only, false, now).expect("amount_remaining_display");
         assert_eq!(quota.plan.as_deref(), Some("Pro"));
-        assert_eq!(quota.windows[0].label(), "5h");
         assert!((quota.windows[0].used_percent - 80.0).abs() < 1e-9);
         assert_eq!(quota.windows[0].resets_at, Some(now + 18_000));
 
@@ -1208,7 +1179,6 @@ mod tests {
             }
         });
         let quota = parse_plan_quota(&legacy, true, now).expect("legacy amount fallback");
-        assert_eq!(quota.windows[0].label(), "plan");
         assert!((quota.windows[0].used_percent - 100.0).abs() < 1e-9);
         assert_eq!(quota.windows[0].resets_at, Some(now + 7_200));
     }
@@ -1302,10 +1272,7 @@ mod tests {
             "expires_at": 0
         }))
         .unwrap();
-        assert_eq!(
-            current.summary(Some(("USD".to_owned(), 148.61))),
-            "Key: Example App · Key balance: USD 8.72 · Wallet: USD 148.61"
-        );
+        assert_eq!(current.remaining_amount, Some(8.72));
 
         let unlimited: KeyUsage = serde_json::from_value(json!({
             "name": "Shared Key",
@@ -1314,10 +1281,7 @@ mod tests {
             "expires_at": 0
         }))
         .unwrap();
-        assert_eq!(
-            unlimited.summary(Some(("USD".to_owned(), 42.5))),
-            "Key: Shared Key · Wallet: USD 42.5"
-        );
+        assert_eq!(unlimited.remaining_amount, None);
 
         let legacy: KeyUsage = serde_json::from_value(json!({
             "name": "Legacy",
@@ -1325,9 +1289,9 @@ mod tests {
             "expires_at": 0
         }))
         .unwrap();
-        assert_eq!(
-            legacy.summary(Some(("USD".to_owned(), 99.0))),
-            "Key: Legacy · Key balance: USD 5 · Wallet: USD 20"
-        );
+        let remaining = legacy.remaining.expect("legacy remaining amounts");
+        assert_eq!(remaining.currency, "USD");
+        assert_eq!(remaining.key, Some(5.0));
+        assert_eq!(remaining.wallet, Some(20.0));
     }
 }

@@ -3008,6 +3008,15 @@ mod tests {
         assert_eq!(removals[0]["id"], "rs_1");
         assert_eq!(removals[0]["action"], "removed");
         assert_eq!(removals[0]["reason"], "prefix_mismatch");
+
+        let turn_boundary_only = json!([{
+            "type": "reasoning",
+            "id": "rs_3",
+            "action": "removed",
+            "reason": "turn_boundary"
+        }]);
+        assert!(responses_input_transformation_diagnostics(Some(&turn_boundary_only)).is_empty());
+        assert!(responses_input_transformation_diagnostics(None).is_empty());
     }
 
     #[test]
@@ -3045,18 +3054,6 @@ mod tests {
             .as_deref(),
             Some("custom-high")
         );
-    }
-
-    #[test]
-    fn only_turn_boundary_removals_produce_no_diagnostic() {
-        let transformations = json!([{
-            "type": "reasoning",
-            "id": "rs_1",
-            "action": "removed",
-            "reason": "turn_boundary"
-        }]);
-        assert!(responses_input_transformation_diagnostics(Some(&transformations)).is_empty());
-        assert!(responses_input_transformation_diagnostics(None).is_empty());
     }
 
     #[test]

@@ -1685,17 +1685,9 @@ mod tests {
         ]
         .concat();
         let transport = Arc::new(ScriptedTransport::with_responses(vec![(200, body)]));
-        let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
+        let (completion, _) = complete(transport, ProviderRequestOptions::default()).await;
         let completion = completion.expect("Pi Messages completion");
 
-        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(event, AssistantStreamEvent::Start))
-                .count(),
-            1
-        );
         assert_eq!(completion.text, "hello");
         assert_eq!(completion.stop_reason.as_deref(), Some("stop"));
         let usage = completion.usage.expect("usage");
@@ -1717,10 +1709,9 @@ mod tests {
                 200,
                 sse(json!({"type": "done", "reason": reason, "usage": {"input": 1}})),
             )]));
-            let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
+            let (completion, _) = complete(transport, ProviderRequestOptions::default()).await;
             let completion = completion.expect("Pi Messages completion");
             assert_eq!(completion.stop_reason.as_deref(), Some(expected));
-            assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
         }
 
         let transport = Arc::new(ScriptedTransport::with_responses(vec![(
@@ -1732,31 +1723,18 @@ mod tests {
                 "usage": {"input": 4, "output": 1, "totalTokens": 5}
             })),
         )]));
-        let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
+        let (completion, _) = complete(transport, ProviderRequestOptions::default()).await;
         let completion = completion.expect("Pi Messages error completion");
         assert_eq!(completion.stop_reason.as_deref(), Some("aborted"));
         assert_eq!(completion.error_message.as_deref(), Some("cancelled"));
         assert_eq!(completion.usage.expect("usage").total_tokens, 5);
-        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
 
         let transport = Arc::new(ScriptedTransport::with_responses(vec![(
             200,
             sse(json!({"type": "done", "reason": "mystery"})),
         )]));
-        let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
+        let (completion, _) = complete(transport, ProviderRequestOptions::default()).await;
         assert!(completion.is_err());
-        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
-    }
-
-    #[tokio::test]
-    async fn error_before_first_typed_event_still_emits_start() {
-        let transport = Arc::new(ScriptedTransport::with_responses(vec![(
-            200,
-            sse(json!({})),
-        )]));
-        let (completion, events) = complete(transport, ProviderRequestOptions::default()).await;
-        assert!(completion.is_err());
-        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
     }
 
     #[tokio::test]

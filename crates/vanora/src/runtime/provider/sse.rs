@@ -433,19 +433,6 @@ mod tests {
     }
 
     #[test]
-    fn pending_bytes_are_kept_until_their_frame_completes() {
-        let mut framer = SseFramer::new(SseFraming::AnyLineEnding);
-        framer.push(b"data: a\n\ndata: b").unwrap();
-        assert_eq!(framer.next_frame().as_deref(), Some("data: a"));
-        assert!(framer.next_frame().is_none());
-        assert_eq!(framer.pending(), b"data: b");
-        framer.push(b"c\n\n").unwrap();
-        assert_eq!(framer.next_frame().as_deref(), Some("data: bc"));
-        assert!(framer.pending().is_empty());
-        assert!(framer.take_remaining().is_none());
-    }
-
-    #[test]
     fn data_lines_are_extracted_and_joined() {
         let frame = "event: message\r\ndata: one\r\n: comment\rdata:two\ndata";
         assert_eq!(

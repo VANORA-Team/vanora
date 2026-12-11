@@ -165,10 +165,6 @@ mod tests {
         ] {
             assert_eq!(http_date_delay_ms(value), Some(0.0), "{value}");
         }
-    }
-
-    #[test]
-    fn future_http_dates_report_the_remaining_time() {
         let delay = http_date_delay_ms("Fri, 31 Dec 9999 23:59:59 GMT").expect("valid date");
         assert!(delay > 0.0);
     }

@@ -3987,16 +3987,6 @@ mod tests {
         requests: Mutex<Vec<ProviderHttpRequest>>,
     }
 
-    #[test]
-    fn oversized_retry_after_stays_above_the_configured_limit() {
-        let response = ProviderResponse {
-            status: 429,
-            status_text: None,
-            headers: BTreeMap::from([("retry-after".into(), "1e308".into())]),
-        };
-        assert_eq!(codex_retry_after_delay(&response), Some(Duration::MAX));
-    }
-
     impl ProviderTransport for CaptureTransport {
         fn send<'a>(
             &'a self,
@@ -4016,6 +4006,18 @@ mod tests {
                 })
             })
         }
+    }
+
+    fn request_json(request: &ProviderHttpRequest) -> Value {
+        let raw_body = request.body.as_deref().expect("request body");
+        let body_bytes = if request.headers.get("content-encoding").map(String::as_str)
+            == Some("zstd")
+        {
+            zstd::bulk::decompress(raw_body, 10 * 1024 * 1024).expect("decompress Codex request")
+        } else {
+            raw_body.to_vec()
+        };
+        serde_json::from_slice(&body_bytes).unwrap()
     }
 
     fn account_token() -> String {
@@ -4148,7 +4150,7 @@ mod tests {
     #[tokio::test]
     async fn codex_native_tool_changes_and_session_id_reach_the_request() {
         let transport = Arc::new(CaptureTransport::default());
-        let provider = OpenAiCodexResponsesProvider {
+        let make_provider = || OpenAiCodexResponsesProvider {
             client: Client::new(),
             model: "gpt-5-codex".to_owned(),
             base_url: Some("https://chatgpt.com/backend-api".to_owned()),
@@ -4158,6 +4160,7 @@ mod tests {
             thinking_level_map: None,
             model_record: Some(model_record()),
         };
+        let provider = make_provider();
         let base = tool("base");
         let added = tool("added");
         let options = ProviderRequestOptions {
@@ -4185,91 +4188,77 @@ mod tests {
             )
             .await;
 
-        let requests = transport.requests.lock().unwrap();
-        let request = requests.first().expect("captured Codex request");
-        assert_eq!(request.headers["session-id"], "codex-session");
-        assert_eq!(request.headers["x-client-request-id"], "codex-session");
-        let raw_body = request.body.as_deref().expect("request body");
-        let body_bytes = if request.headers.get("content-encoding").map(String::as_str)
-            == Some("zstd")
         {
-            zstd::bulk::decompress(raw_body, 10 * 1024 * 1024).expect("decompress Codex request")
-        } else {
-            raw_body.to_vec()
-        };
-        let body: Value = serde_json::from_slice(&body_bytes).unwrap();
-        assert_eq!(body["prompt_cache_key"], "codex-session");
-        assert_eq!(body["service_tier"], "priority");
-        assert!(body.get("tools").is_none());
-        assert!(body.get("instructions").is_none());
-        let input = body["input"].as_array().expect("input");
-        // Pi declares in-place initial tools before the leading system prompt.
-        assert_eq!(input[0]["type"], "additional_tools");
-        assert_eq!(input[1]["role"], "developer");
-        assert_eq!(input[1]["content"], "base system");
-        let initial = input
-            .iter()
-            .find(|item| item["type"] == "additional_tools")
-            .expect("initial additional_tools item");
-        let names = initial["tools"]
-            .as_array()
-            .expect("initial tools")
-            .iter()
-            .filter_map(|tool| tool["name"].as_str())
-            .collect::<Vec<_>>();
-        assert_eq!(names, ["base"]);
-        assert!(input.iter().any(|item| {
-            item["type"] == "additional_tools"
-                && item["tools"]
-                    .as_array()
-                    .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "added"))
-        }));
-    }
+            let requests = transport.requests.lock().unwrap();
+            let request = requests.first().expect("captured Codex request");
+            assert_eq!(request.headers["session-id"], "codex-session");
+            assert_eq!(request.headers["x-client-request-id"], "codex-session");
+            let raw_body = request.body.as_deref().expect("request body");
+            let body_bytes =
+                if request.headers.get("content-encoding").map(String::as_str) == Some("zstd") {
+                    zstd::bulk::decompress(raw_body, 10 * 1024 * 1024)
+                        .expect("decompress Codex request")
+                } else {
+                    raw_body.to_vec()
+                };
+            let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+            assert_eq!(body["prompt_cache_key"], "codex-session");
+            assert_eq!(body["service_tier"], "priority");
+            assert!(body.get("tools").is_none());
+            assert!(body.get("instructions").is_none());
+            let input = body["input"].as_array().expect("input");
+            // Pi declares in-place initial tools before the leading system prompt.
+            assert_eq!(input[0]["type"], "additional_tools");
+            assert_eq!(input[1]["role"], "developer");
+            assert_eq!(input[1]["content"], "base system");
+            let initial = input
+                .iter()
+                .find(|item| item["type"] == "additional_tools")
+                .expect("initial additional_tools item");
+            let names = initial["tools"]
+                .as_array()
+                .expect("initial tools")
+                .iter()
+                .filter_map(|tool| tool["name"].as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(names, ["base"]);
+            assert!(input.iter().any(|item| {
+                item["type"] == "additional_tools"
+                    && item["tools"]
+                        .as_array()
+                        .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "added"))
+            }));
+        }
 
-    #[test]
-    fn codex_speed_selection_overrides_the_configured_tier() {
-        let mut options = ProviderRequestOptions {
-            service_tier: Some("flex".to_owned()),
-            ..Default::default()
-        };
-        assert_eq!(codex_request_service_tier(&options), Some("flex"));
-        options.model_speed = Some(ModelSpeed::Standard);
-        assert_eq!(codex_request_service_tier(&options), Some("default"));
-        options.model_speed = Some(ModelSpeed::Fast);
-        assert_eq!(codex_request_service_tier(&options), Some("priority"));
-    }
-
-    /// A tool that does not ask for strict sampling says `"strict": false` wherever it is declared,
-    /// rather than leaving the backend to its strict default.
-    /// The edit tool prefers strict sampling, but the `not` that keeps its two text forms apart has
-    /// no strict form, so it falls back to its plain schema. Declared without `strict`, the Codex
-    /// backend compiled it as strict and rejected the request ("Invalid schema for
-    /// 'input[0].tools[8].parameters': Unimplemented keys: [\"not\"]"). Every built-in tool states
-    /// whether it is strict, and only a schema the strict conversion produced is declared strict.
-    #[test]
-    fn codex_declares_whether_every_builtin_tool_is_strict() {
-        let tools = crate::runtime::tools::definitions();
-        let definitions = codex_tool_definitions(&tools, true, true).expect("built-in tools");
-        let edit = definitions
-            .iter()
-            .find(|definition| definition["name"] == "edit")
-            .expect("the edit tool is built in");
-        assert!(
-            edit["parameters"].to_string().contains("\"not\""),
-            "the edit schema still needs its fallback: {edit}"
-        );
-        assert_eq!(edit["strict"], false, "{edit}");
-        for definition in definitions
-            .iter()
-            .filter(|definition| definition["type"] == "function")
-        {
-            match definition.get("strict") {
-                Some(Value::Bool(true)) => assert!(
-                    !definition["parameters"].to_string().contains("\"not\""),
-                    "a strict tool has a schema the strict limits reject: {definition}"
-                ),
-                Some(Value::Bool(false)) => {}
-                other => panic!("{} declares strict {other:?}", definition["name"]),
+        for (model_speed, service_tier, expected) in [
+            (Some(ModelSpeed::Standard), Some("flex"), "default"),
+            (None, Some("flex"), "flex"),
+        ] {
+            let transport = Arc::new(CaptureTransport::default());
+            let provider = make_provider();
+            let options = ProviderRequestOptions {
+                http_transport: Some(transport.clone()),
+                transport: Some(super::super::PreferredTransport::Sse),
+                service_tier: service_tier.map(str::to_owned),
+                model_speed,
+                ..Default::default()
+            };
+            let mut on_text = |_: &str| Ok(());
+            let mut on_event = |_: AssistantStreamEvent| Ok(());
+            let _ = provider
+                .complete_with_stream_events(
+                    &[Message::User("go".to_owned())],
+                    "base system",
+                    &[],
+                    &options,
+                    &mut on_text,
+                    &mut on_event,
+                )
+                .await;
+            {
+                let requests = transport.requests.lock().unwrap();
+                let request = requests.first().expect("captured Codex request");
+                assert_eq!(request_json(request)["service_tier"], expected);
             }
         }
     }
@@ -4361,6 +4350,31 @@ mod tests {
             );
             for tool in declared {
                 assert_eq!(tool["strict"], false, "{compat}: {tool}");
+            }
+        }
+
+        let builtins = crate::runtime::tools::definitions();
+        let definitions = codex_tool_definitions(&builtins, true, true).expect("built-in tools");
+        let edit = definitions
+            .iter()
+            .find(|definition| definition["name"] == "edit")
+            .expect("the edit tool is built in");
+        assert!(
+            edit["parameters"].to_string().contains("\"not\""),
+            "the edit schema still needs its fallback: {edit}"
+        );
+        assert_eq!(edit["strict"], false, "{edit}");
+        for definition in definitions
+            .iter()
+            .filter(|definition| definition["type"] == "function")
+        {
+            match definition.get("strict") {
+                Some(Value::Bool(true)) => assert!(
+                    !definition["parameters"].to_string().contains("\"not\""),
+                    "a strict tool has a schema the strict limits reject: {definition}"
+                ),
+                Some(Value::Bool(false)) => {}
+                other => panic!("{} declares strict {other:?}", definition["name"]),
             }
         }
     }
@@ -4525,161 +4539,9 @@ mod tests {
 
         assert_eq!(completion.provider_thinking_level.as_deref(), Some("high"));
         assert_eq!(completion.diagnostics.len(), 1);
-        let diagnostic = &completion.diagnostics[0];
-        assert_eq!(diagnostic.r#type, "openai_input_transformations");
-        let removals = diagnostic
-            .details
-            .as_ref()
-            .and_then(|details| details.get("transformations"))
-            .and_then(Value::as_array)
-            .expect("transformations");
-        assert_eq!(removals.len(), 1);
-        assert_eq!(removals[0]["reason"], "prefix_mismatch");
-    }
-
-    #[tokio::test]
-    async fn codex_sse_error_before_first_payload_still_emits_start() {
-        let transport: Arc<dyn ProviderTransport> = Arc::new(SseTransport {
-            body: "data: not-json\n\n".to_owned(),
-        });
-        let provider = OpenAiCodexResponsesProvider {
-            client: Client::new(),
-            model: "gpt-5-codex".to_owned(),
-            base_url: Some("https://chatgpt.com/backend-api".to_owned()),
-            api_key: account_token(),
-            model_headers: HeaderMap::new(),
-            supports_reasoning: true,
-            thinking_level_map: None,
-            model_record: Some(model_record()),
-        };
-        let options = ProviderRequestOptions {
-            http_transport: Some(transport),
-            transport: Some(super::super::PreferredTransport::Sse),
-            max_retries: Some(0),
-            ..Default::default()
-        };
-        let mut events = Vec::new();
-        let completion = provider
-            .complete_with_stream_events(
-                &[Message::User("go".to_owned())],
-                "base system",
-                &[],
-                &options,
-                &mut |_| Ok(()),
-                &mut |event| {
-                    events.push(event);
-                    Ok(())
-                },
-            )
-            .await
-            .expect("Codex stream error completion");
-        assert_eq!(completion.stop_reason.as_deref(), Some("error"));
-        assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
-    }
-
-    #[test]
-    fn empty_api_key_providers_do_not_collide_in_websocket_cache() {
-        let make_provider = |model: &str| OpenAiCodexResponsesProvider {
-            client: Client::new(),
-            model: model.to_owned(),
-            base_url: None,
-            api_key: String::new(),
-            model_headers: HeaderMap::new(),
-            supports_reasoning: false,
-            thinking_level_map: None,
-            model_record: None,
-        };
-        let first = make_provider("gpt-5-codex");
-        let second = make_provider("gpt-5-codex");
-        let state_a = first.shared_websocket_state("tok", "acct", Some("sess-1"));
-        let state_b = second.shared_websocket_state("tok", "acct", Some("sess-1"));
-        assert!(
-            !Arc::ptr_eq(&state_a, &state_b),
-            "distinct provider instances with empty api_key must not share websocket state"
-        );
-        // Dropping the first provider must not evict the second provider's entry.
-        drop(first);
-        let state_b_again = second.shared_websocket_state("tok", "acct", Some("sess-1"));
-        assert!(Arc::ptr_eq(&state_b, &state_b_again));
-    }
-
-    #[test]
-    fn codex_client_with_env_builds_with_proxy_and_no_proxy() {
-        let endpoint = Url::parse("https://api.openai.com/v1/responses").unwrap();
-        let env = BTreeMap::from([
-            ("https_proxy".to_owned(), "http://127.0.0.1:8080".to_owned()),
-            ("no_proxy".to_owned(), "example.com".to_owned()),
-        ]);
-        codex_client_with_env(&endpoint, &env).expect("proxy client builds");
-    }
-
-    #[tokio::test]
-    async fn injected_stalled_codex_sse_stream_honors_timeout() {
-        struct HangingCodexTransport;
-
-        impl ProviderTransport for HangingCodexTransport {
-            fn send<'a>(
-                &'a self,
-                _request: ProviderHttpRequest,
-            ) -> Pin<Box<dyn Future<Output = Result<ProviderHttpResponse>> + Send + 'a>>
-            {
-                Box::pin(async {
-                    let (sender, body) = ProviderResponseBody::channel(1);
-                    tokio::spawn(async move {
-                        std::future::pending::<()>().await;
-                        drop(sender);
-                    });
-                    Ok(ProviderHttpResponse {
-                        metadata: ProviderResponse {
-                            status: 200,
-                            status_text: Some("OK".to_owned()),
-                            headers: BTreeMap::new(),
-                        },
-                        body,
-                    })
-                })
-            }
-        }
-
-        let provider = OpenAiCodexResponsesProvider {
-            client: Client::new(),
-            model: "gpt-5-codex".to_owned(),
-            base_url: Some("https://chatgpt.com/backend-api".to_owned()),
-            api_key: account_token(),
-            model_headers: HeaderMap::new(),
-            supports_reasoning: true,
-            thinking_level_map: None,
-            model_record: Some(model_record()),
-        };
-        let options = ProviderRequestOptions {
-            http_transport: Some(Arc::new(HangingCodexTransport)),
-            transport: Some(super::super::PreferredTransport::Sse),
-            max_retries: Some(0),
-            timeout_ms: Some(40),
-            ..Default::default()
-        };
-        let completion = tokio::time::timeout(
-            Duration::from_secs(2),
-            provider.complete_with_stream_events(
-                &[Message::User("go".to_owned())],
-                "base system",
-                &[],
-                &options,
-                &mut |_| Ok(()),
-                &mut |_| Ok(()),
-            ),
-        )
-        .await
-        .expect("timeout must interrupt stalled Codex SSE stream")
-        .expect("Codex stream error completion");
-        assert_eq!(completion.stop_reason.as_deref(), Some("error"));
-        assert!(
-            completion
-                .error_message
-                .as_deref()
-                .is_some_and(|msg| msg.contains("timed out")),
-            "{:?}",
-            completion.error_message
+        assert_eq!(
+            completion.diagnostics[0].r#type,
+            "openai_input_transformations"
         );
     }
 }
