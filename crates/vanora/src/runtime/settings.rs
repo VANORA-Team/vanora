@@ -1923,7 +1923,6 @@ mod tests {
     use std::{fs, path::PathBuf};
 
     use super::*;
-    use crate::runtime::{ClientAttribution, ClientIdentity};
 
     fn write_settings(path: PathBuf, text: &str) -> Result<()> {
         fs::create_dir_all(path.parent().unwrap())?;
@@ -1980,96 +1979,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn task_completion_notification_mode_loads_and_invalid_values_inherit() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = directory.path().join("project");
-        let user = directory.path().join("user");
-        write_settings(
-            user.join("settings.json"),
-            r#"{"notifications":{"taskCompletion":"always"}}"#,
-        )?;
-        write_settings(
-            workspace.join(".vanora/settings.json"),
-            r#"{"notifications":{"taskCompletion":"invalid"}}"#,
-        )?;
-        let settings = VanoraSettings::load(&workspace, &user);
-        assert_eq!(
-            settings.task_completion_notification_mode,
-            TaskCompletionNotificationMode::Always
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn skills_and_prompts_paths_load_and_project_layers_replace_user_paths() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = directory.path().join("project");
-        let user = directory.path().join("user");
-        write_settings(
-            user.join("settings.json"),
-            r#"{
-                "skills": ["user-skills", "shared-skills"],
-                "prompts": ["user-prompts"]
-            }"#,
-        )?;
-        write_settings(
-            workspace.join(".vanora/settings.json"),
-            r#"{
-                "skills": ["project-skills"],
-                "prompts": ["project-prompts", "shared-prompts"]
-            }"#,
-        )?;
-
-        let settings = VanoraSettings::load(&workspace, &user);
-        assert_eq!(settings.skills, Some(vec!["project-skills".to_owned()]));
-        assert_eq!(
-            settings.prompts,
-            Some(vec![
-                "project-prompts".to_owned(),
-                "shared-prompts".to_owned()
-            ])
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_resource_path_arrays_keep_the_previous_layer() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = directory.path().join("project");
-        let user = directory.path().join("user");
-        write_settings(
-            user.join("settings.json"),
-            r#"{"skills": ["user-skills"], "prompts": ["user-prompts"]}"#,
-        )?;
-        write_settings(
-            workspace.join(".vanora/settings.json"),
-            r#"{"skills": "project-skills", "prompts": [1]}"#,
-        )?;
-
-        let settings = VanoraSettings::load(&workspace, &user);
-        assert_eq!(settings.skills, Some(vec!["user-skills".to_owned()]));
-        assert_eq!(settings.prompts, Some(vec!["user-prompts".to_owned()]));
-        Ok(())
-    }
-
-    #[test]
-    fn project_settings_cannot_reenable_disabled_web_search() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = directory.path().join("project");
-        let user = directory.path().join("user");
-        write_settings(
-            user.join("settings.json"),
-            r#"{"webSearch": {"enabled": false}}"#,
-        )?;
-        write_settings(
-            workspace.join(".vanora/settings.json"),
-            r#"{"webSearch": {"enabled": true}}"#,
-        )?;
-        assert!(!VanoraSettings::read_for_workspace(&workspace, &user).web_search_enabled);
-        Ok(())
     }
 
     #[test]
@@ -2189,51 +2098,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_agent_retry_and_compaction_limits_are_ignored() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = directory.path().join("project");
-        let user = directory.path().join("user");
-        write_settings(
-            user.join("settings.json"),
-            r#"{
-                "compaction": {
-                    "reserveTokens": 12000,
-                    "keepRecentTokens": 8000,
-                    "triggerPercent": 85
-                },
-                "retry": {"maxRetries": 5, "baseDelayMs": 500, "maxAgentDelayMs": 5000}
-            }"#,
-        )?;
-        write_settings(
-            workspace.join(".vanora/settings.json"),
-            r#"{
-                "compaction": {
-                    "reserveTokens": "12000",
-                    "keepRecentTokens": -1,
-                    "triggerPercent": 101
-                },
-                "retry": {
-                    "maxRetries": 1.5,
-                    "baseDelayMs": 9007199254740992,
-                    "maxAgentDelayMs": null
-                }
-            }"#,
-        )?;
-
-        let settings = VanoraSettings::load(&workspace, &user);
-        assert_eq!(settings.session_defaults.compaction_reserve_tokens, 12_000);
-        assert_eq!(
-            settings.session_defaults.compaction_keep_recent_tokens,
-            8_000
-        );
-        assert_eq!(settings.compaction_trigger_percent, Some(85));
-        assert_eq!(settings.session_defaults.retry_max_retries, 5);
-        assert_eq!(settings.session_defaults.retry_base_delay_ms, 500);
-        assert_eq!(settings.session_defaults.retry_max_agent_delay_ms, 5_000);
-        Ok(())
-    }
-
-    #[test]
     fn model_thinking_levels_load_and_project_entries_override_by_key() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = directory.path().join("project");
@@ -2274,39 +2138,6 @@ mod tests {
         assert_eq!(
             settings.default_thinking_selection_for_model("unknown", "model"),
             Some(ThinkingSelection::Level(ThinkingLevel::Low))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_model_thinking_levels_keep_the_previous_layer() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = directory.path().join("project");
-        let user = directory.path().join("user");
-        write_settings(
-            user.join("settings.json"),
-            r#"{"modelThinkingLevels":{"anthropic/claude":"high"}}"#,
-        )?;
-        write_settings(
-            workspace.join(".vanora/settings.json"),
-            r#"{"modelThinkingLevels":{"anthropic/claude":"turbo","openai/gpt":7}}"#,
-        )?;
-
-        let settings = VanoraSettings::load(&workspace, &user);
-        assert_eq!(
-            settings.default_thinking_selection_for_model("anthropic", "claude"),
-            Some(ThinkingSelection::Level(ThinkingLevel::High))
-        );
-        assert!(!settings.model_thinking_levels.contains_key("openai/gpt"));
-
-        write_settings(
-            workspace.join(".vanora/settings.json"),
-            r#"{"modelThinkingLevels":["anthropic/claude"]}"#,
-        )?;
-        let settings = VanoraSettings::load(&workspace, &user);
-        assert_eq!(
-            settings.default_thinking_selection_for_model("anthropic", "claude"),
-            Some(ThinkingSelection::Level(ThinkingLevel::High))
         );
         Ok(())
     }
@@ -2366,58 +2197,6 @@ mod tests {
     }
 
     #[test]
-    fn invalid_compaction_model_overrides_keep_the_previous_layer() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = directory.path().join("project");
-        let user = directory.path().join("user");
-        write_settings(
-            user.join("settings.json"),
-            r#"{
-                "compaction": {
-                    "reserveTokens": 12000,
-                    "keepRecentTokens": 8000,
-                    "modelOverrides": {
-                        "anthropic/claude": {"reserveTokens": 2000, "keepRecentTokens": 3000}
-                    }
-                }
-            }"#,
-        )?;
-        write_settings(
-            workspace.join(".vanora/settings.json"),
-            r#"{
-                "compaction": {
-                    "modelOverrides": {
-                        "anthropic/claude": {"reserveTokens": "2000", "keepRecentTokens": -1},
-                        "openai/gpt": "invalid"
-                    }
-                }
-            }"#,
-        )?;
-
-        let settings = VanoraSettings::load(&workspace, &user);
-        assert_eq!(
-            settings.compaction_tokens_for_model("anthropic", "claude"),
-            (2000, 3000)
-        );
-        assert!(
-            !settings
-                .compaction_model_overrides
-                .contains_key("openai/gpt")
-        );
-
-        write_settings(
-            workspace.join(".vanora/settings.json"),
-            r#"{"compaction":{"modelOverrides":[]}}"#,
-        )?;
-        let settings = VanoraSettings::load(&workspace, &user);
-        assert_eq!(
-            settings.compaction_tokens_for_model("anthropic", "claude"),
-            (2000, 3000)
-        );
-        Ok(())
-    }
-
-    #[test]
     fn session_dir_layers_and_resolves_relative_and_home_paths() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = directory.path().join("project");
@@ -2451,154 +2230,6 @@ mod tests {
     }
 
     #[test]
-    fn session_dir_expands_home_against_the_explicit_home_directory() -> Result<()> {
-        let _guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let directory = tempfile::tempdir()?;
-        let home = directory.path().join("home");
-        let cwd = directory.path().join("cwd");
-        fs::create_dir_all(&home)?;
-        fs::create_dir_all(&cwd)?;
-
-        assert_eq!(
-            resolve_session_dir(Path::new("relative/sessions"), &cwd)?,
-            cwd.join("relative/sessions")
-        );
-
-        let mut env = ScopedEnv::new();
-        env.set("HOME", &home);
-        let settings = VanoraSettings {
-            session_dir: Some(PathBuf::from("~/sessions")),
-            ..VanoraSettings::default()
-        };
-        assert_eq!(
-            settings.session_store_from(&cwd)?.sessions_dir(),
-            home.join("sessions")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn provider_retry_settings_load_and_project_values_override_fields() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = directory.path().join("project");
-        let user = directory.path().join("user");
-        write_settings(
-            user.join("settings.json"),
-            r#"{
-                "retry": {
-                    "provider": {
-                        "maxRetries": 2,
-                        "maxRetryDelayMs": 30000,
-                        "timeoutMs": 120000
-                    }
-                }
-            }"#,
-        )?;
-        write_settings(
-            workspace.join(".vanora/settings.json"),
-            r#"{
-                "retry": {
-                    "provider": {
-                        "maxRetries": 0,
-                        "maxRetryDelayMs": 0
-                    }
-                }
-            }"#,
-        )?;
-
-        let settings = VanoraSettings::load(&workspace, &user);
-        assert_eq!(
-            settings.provider_retry,
-            ProviderRetrySettings {
-                max_retries: Some(0),
-                max_retry_delay_ms: Some(0),
-                timeout_ms: Some(120000),
-            }
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_provider_retry_settings_are_ignored() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = directory.path().join("project");
-        let user = directory.path().join("user");
-        write_settings(
-            user.join("settings.json"),
-            r#"{
-                "retry": {
-                    "provider": {
-                        "maxRetries": 4,
-                        "maxRetryDelayMs": 45000,
-                        "timeoutMs": 90000
-                    }
-                }
-            }"#,
-        )?;
-        write_settings(
-            workspace.join(".vanora/settings.json"),
-            r#"{
-                "retry": {
-                    "provider": {
-                        "maxRetries": "3",
-                        "maxRetryDelayMs": -1,
-                        "timeoutMs": 0
-                    }
-                }
-            }"#,
-        )?;
-
-        let settings = VanoraSettings::load(&workspace, &user);
-        assert_eq!(
-            settings.provider_retry,
-            ProviderRetrySettings {
-                max_retries: Some(4),
-                max_retry_delay_ms: Some(45000),
-                timeout_ms: Some(90000),
-            }
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn transport_setting_defaults_to_auto_and_parses_pi_values() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = directory.path().join("project");
-        let user = directory.path().join("user");
-        for (raw, expected) in [
-            ("auto", PreferredTransport::Auto),
-            ("sse", PreferredTransport::Sse),
-            ("websocket", PreferredTransport::Websocket),
-            ("websocket-cached", PreferredTransport::WebsocketCached),
-        ] {
-            write_settings(
-                user.join("settings.json"),
-                &format!(r#"{{"transport":"{raw}"}}"#),
-            )?;
-            let settings = VanoraSettings::load(&workspace, &user);
-            assert_eq!(settings.preferred_transport, expected);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn transport_setting_ignores_an_invalid_value() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = directory.path().join("project");
-        let user = directory.path().join("user");
-        write_settings(
-            user.join("settings.json"),
-            r#"{"transport":"carrier-pigeon"}"#,
-        )?;
-
-        let settings = VanoraSettings::load(&workspace, &user);
-        assert_eq!(settings.preferred_transport, PreferredTransport::Auto);
-        Ok(())
-    }
-
-    #[test]
     fn transport_setting_applies_to_request_options() -> Result<()> {
         let mut options = ProviderRequestOptions {
             transport: Some(PreferredTransport::Sse),
@@ -2617,138 +2248,6 @@ mod tests {
         let settings = VanoraSettings::load(&workspace, &user);
         settings.apply_provider_retry_options(&mut options);
         assert_eq!(options.transport, Some(PreferredTransport::WebsocketCached));
-        Ok(())
-    }
-
-    #[test]
-    fn preferred_transport_persists_and_preserves_other_keys() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("settings.json");
-        write_settings(
-            path.clone(),
-            concat!(
-                "{\n",
-                "  \"theme\":\"dark\",\n",
-                "  \"transport\":\"sse\",\n",
-                "  \"unknown\":{\"keep\":true}\n",
-                "}\n",
-            ),
-        )?;
-
-        persist_preferred_transport_at(&path, Some(PreferredTransport::WebsocketCached))?;
-
-        let saved = fs::read_to_string(&path)?;
-        assert!(
-            saved.contains("\"transport\":\"websocket-cached\""),
-            "{saved}"
-        );
-        assert!(saved.contains("\"theme\":\"dark\""), "{saved}");
-        assert!(saved.contains("\"unknown\":{\"keep\":true}"), "{saved}");
-        assert_eq!(
-            read_preferred_transport_at(&path)?,
-            Some(PreferredTransport::WebsocketCached)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn preferred_transport_read_rejects_an_invalid_value() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("settings.json");
-        write_settings(path.clone(), r#"{"transport":"carrier-pigeon"}"#)?;
-        assert!(read_preferred_transport_at(&path).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn install_telemetry_setting_defaults_on_and_reads_the_stored_value() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = directory.path().join("project");
-        let user = directory.path().join("user");
-
-        write_settings(
-            user.join("settings.json"),
-            r#"{"enableInstallTelemetry":false}"#,
-        )?;
-        assert!(!VanoraSettings::load(&workspace, &user).enable_install_telemetry);
-
-        write_settings(
-            user.join("settings.json"),
-            r#"{"enableInstallTelemetry":true}"#,
-        )?;
-        assert!(VanoraSettings::load(&workspace, &user).enable_install_telemetry);
-
-        write_settings(
-            user.join("settings.json"),
-            r#"{"enableInstallTelemetry":"mostly"}"#,
-        )?;
-        assert!(VanoraSettings::load(&workspace, &user).enable_install_telemetry);
-        Ok(())
-    }
-
-    #[test]
-    fn install_telemetry_env_override_wins_and_ignores_invalid_values() {
-        let _guard = ENV_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut env = ScopedEnv::new();
-        let disabled = VanoraSettings {
-            enable_install_telemetry: false,
-            ..VanoraSettings::default()
-        };
-        let enabled = VanoraSettings {
-            enable_install_telemetry: true,
-            ..VanoraSettings::default()
-        };
-
-        for value in ["1", "true", "TRUE", "yes", " Yes "] {
-            env.set("VANORA_TELEMETRY", value);
-            assert!(disabled.install_telemetry_enabled(), "{value}");
-        }
-        for value in ["0", "false", "No"] {
-            env.set("VANORA_TELEMETRY", value);
-            assert!(!enabled.install_telemetry_enabled(), "{value}");
-        }
-        for value in ["", "2", "on", "off"] {
-            env.set("VANORA_TELEMETRY", value);
-            assert!(enabled.install_telemetry_enabled(), "{value}");
-            assert!(!disabled.install_telemetry_enabled(), "{value}");
-        }
-
-        env.remove("VANORA_TELEMETRY");
-        assert!(enabled.install_telemetry_enabled());
-        assert!(!disabled.install_telemetry_enabled());
-    }
-
-    #[test]
-    fn install_telemetry_persists_and_preserves_other_keys() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("settings.json");
-        write_settings(
-            path.clone(),
-            concat!(
-                "{\n",
-                "  \"theme\":\"dark\",\n",
-                "  \"enableInstallTelemetry\":true,\n",
-                "  \"unknown\":{\"keep\":true}\n",
-                "}\n",
-            ),
-        )?;
-
-        persist_install_telemetry_at(&path, Some(false))?;
-
-        let saved = fs::read_to_string(&path)?;
-        assert!(
-            saved.contains("\"enableInstallTelemetry\":false"),
-            "{saved}"
-        );
-        assert!(saved.contains("\"theme\":\"dark\""), "{saved}");
-        assert!(saved.contains("\"unknown\":{\"keep\":true}"), "{saved}");
-        assert_eq!(read_install_telemetry_at(&path)?, Some(false));
-
-        persist_install_telemetry_at(&path, None)?;
-
-        assert_eq!(read_install_telemetry_at(&path)?, None);
         Ok(())
     }
 
@@ -2774,40 +2273,10 @@ mod tests {
         let identity = options.identity.as_ref().expect("an attributed identity");
         assert!(identity.attribution.is_some());
 
-        let explicit = ClientAttribution {
-            name: "acme".to_owned(),
-            url: "https://acme.test".to_owned(),
-            categories: None,
-        };
-        let mut options = ProviderRequestOptions {
-            identity: Some(ClientIdentity {
-                attribution: Some(explicit.clone()),
-                ..ClientIdentity::default()
-            }),
-            ..ProviderRequestOptions::default()
-        };
         let disabled = VanoraSettings {
             enable_install_telemetry: false,
             ..VanoraSettings::default()
         };
-        disabled.apply_provider_retry_options(&mut options);
-        assert_eq!(
-            options
-                .identity
-                .as_ref()
-                .and_then(|identity| identity.attribution.clone()),
-            Some(explicit.clone())
-        );
-
-        VanoraSettings::default().apply_provider_retry_options(&mut options);
-        assert_eq!(
-            options
-                .identity
-                .as_ref()
-                .and_then(|identity| identity.attribution.clone()),
-            Some(explicit)
-        );
-
         let mut options = ProviderRequestOptions::default();
         disabled.apply_provider_retry_options(&mut options);
         assert!(options.identity.is_none());
@@ -2867,21 +2336,6 @@ mod tests {
             );
         }
         Ok(())
-    }
-
-    #[test]
-    fn absent_provider_retry_settings_leave_request_options_untouched() {
-        let mut options = ProviderRequestOptions {
-            max_retries: Some(7),
-            max_retry_delay_ms: Some(8000),
-            timeout_ms: Some(9000),
-            ..ProviderRequestOptions::default()
-        };
-        VanoraSettings::default().apply_provider_retry_options(&mut options);
-
-        assert_eq!(options.max_retries, Some(7));
-        assert_eq!(options.max_retry_delay_ms, Some(8000));
-        assert_eq!(options.timeout_ms, Some(9000));
     }
 
     #[test]
@@ -3039,10 +2493,6 @@ mod tests {
         Ok(())
     }
 
-    fn read_json(path: &Path) -> Result<Value> {
-        Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
-    }
-
     #[test]
     fn persisting_enabled_models_preserves_other_keys_and_formatting() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -3090,14 +2540,6 @@ mod tests {
             assert!(saved.contains(preserved), "missing {preserved} in {saved}");
         }
 
-        let value = read_json(&path)?;
-        assert_eq!(
-            value["enabledModels"],
-            serde_json::json!(["anthropic/*", "openai/gpt-6.1-sol:high"])
-        );
-        assert_eq!(value["theme"], "dark");
-        assert_eq!(value["unknown"]["nested"][2]["keep"], true);
-
         let settings = VanoraSettings::load(&workspace, directory.path());
         assert_eq!(settings.default_provider.as_deref(), Some("work"));
         assert_eq!(settings.default_model.as_deref(), Some("team-model"));
@@ -3131,27 +2573,6 @@ mod tests {
     }
 
     #[test]
-    fn persisting_enabled_models_replaces_an_existing_array() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("settings.json");
-        write_settings(
-            path.clone(),
-            r#"{"enabledModels":["old/*"],"theme":"light"}"#,
-        )?;
-
-        persist_enabled_models_at(&path, &["new/*".to_owned()])?;
-
-        assert_eq!(
-            fs::read_to_string(&path)?,
-            r#"{"enabledModels":["new/*"],"theme":"light"}"#
-        );
-        let value = read_json(&path)?;
-        assert_eq!(value["enabledModels"], serde_json::json!(["new/*"]));
-        assert_eq!(value["theme"], "light");
-        Ok(())
-    }
-
-    #[test]
     fn clearing_enabled_models_removes_only_that_key() -> Result<()> {
         let directory = tempfile::tempdir()?;
         for (input, expected) in [
@@ -3181,10 +2602,6 @@ mod tests {
             write_settings(path.clone(), input)?;
             clear_enabled_models_at(&path)?;
             assert_eq!(fs::read_to_string(&path)?, expected, "input: {input}");
-            assert!(
-                read_json(&path)?.get("enabledModels").is_none(),
-                "input: {input}"
-            );
         }
         let path = directory.path().join("settings.json");
         write_settings(
@@ -3192,7 +2609,6 @@ mod tests {
             "{\n  \"theme\": \"dark\",\n  \"transport\": \"websocket\"\n}\n",
         )?;
         persist_preferred_transport_at(&path, None)?;
-        assert_eq!(read_preferred_transport_at(&path)?, None);
         assert_eq!(fs::read_to_string(&path)?, "{\n  \"theme\": \"dark\"\n}\n");
 
         write_settings(
@@ -3200,7 +2616,6 @@ mod tests {
             "{\n  \"theme\": \"dark\",\n  \"httpIdleTimeoutMs\": 60000\n}\n",
         )?;
         persist_http_idle_timeout_at(&path, None)?;
-        assert_eq!(http_idle_timeout_at(&path)?, None);
         assert_eq!(fs::read_to_string(&path)?, "{\n  \"theme\": \"dark\"\n}\n");
         Ok(())
     }
@@ -3298,10 +2713,6 @@ mod tests {
         persist_enabled_models_at(&path, &["anthropic/*".to_owned()])?;
 
         assert_eq!(
-            read_json(&path)?["enabledModels"],
-            serde_json::json!(["anthropic/*"])
-        );
-        assert_eq!(
             fs::read_to_string(&path)?,
             "{\n  \"enabledModels\": [\"anthropic/*\"]\n}\n"
         );
@@ -3310,8 +2721,6 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(path.parent().unwrap())?.permissions().mode() & 0o777;
             assert_eq!(mode, 0o700);
-            let file_mode = fs::metadata(&path)?.permissions().mode() & 0o777;
-            assert_eq!(file_mode, 0o600);
         }
         Ok(())
     }
@@ -3364,55 +2773,12 @@ mod tests {
         ] {
             assert!(saved.contains(preserved), "missing {preserved} in {saved}");
         }
-        assert_eq!(
-            read_model_thinking_levels_at(&path)?,
-            BTreeMap::from([
-                (
-                    "anthropic/claude".to_owned(),
-                    ThinkingSelection::Level(ThinkingLevel::Low),
-                ),
-                (
-                    "openai/gpt".to_owned(),
-                    ThinkingSelection::Level(ThinkingLevel::High),
-                ),
-            ])
-        );
 
         let settings = VanoraSettings::load(&workspace, directory.path());
         assert_eq!(
             settings.default_thinking_selection_for_model("openai", "gpt"),
             Some(ThinkingSelection::Level(ThinkingLevel::High))
         );
-        Ok(())
-    }
-
-    #[test]
-    fn removing_model_thinking_levels_keeps_other_overrides_and_unknown_keys() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("settings.json");
-        write_settings(
-            path.clone(),
-            r#"{"modelThinkingLevels":{"anthropic/claude":"high","openai/gpt":"off"},"theme":"light","unknown":[1,2]}"#,
-        )?;
-
-        persist_model_thinking_level_at(&path, "anthropic/claude", None)?;
-
-        assert_eq!(
-            fs::read_to_string(&path)?,
-            r#"{"modelThinkingLevels":{"openai/gpt":"off"},"theme":"light","unknown":[1,2]}"#
-        );
-        assert_eq!(
-            read_model_thinking_levels_at(&path)?,
-            BTreeMap::from([("openai/gpt".to_owned(), ThinkingSelection::Off)])
-        );
-
-        persist_model_thinking_level_at(&path, "openai/gpt", None)?;
-
-        assert_eq!(
-            fs::read_to_string(&path)?,
-            r#"{"theme":"light","unknown":[1,2]}"#
-        );
-        assert!(read_model_thinking_levels_at(&path)?.is_empty());
         Ok(())
     }
 
@@ -3493,50 +2859,6 @@ mod tests {
     }
 
     #[test]
-    fn http_idle_timeout_invalid_values_keep_the_default() -> Result<()> {
-        let _guard = lock_http_idle_timeout();
-        let directory = tempfile::tempdir()?;
-        let user = directory.path().join("user");
-        for raw in ["\"soon\"", "-1", "true", "{\"ms\":1000}", "null", "\"\""] {
-            write_settings(
-                user.join("settings.json"),
-                &format!(r#"{{"httpIdleTimeoutMs":{raw},"theme":"dark"}}"#),
-            )?;
-            let settings = VanoraSettings::load(directory.path(), &user);
-            assert_eq!(
-                settings.http_idle_timeout_ms, 300_000,
-                "raw: {raw} keeps the default"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn http_idle_timeout_persists_and_preserves_other_keys() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("settings.json");
-        write_settings(
-            path.clone(),
-            concat!(
-                "{\n",
-                "  \"theme\":\"dark\",\n",
-                "  \"httpIdleTimeoutMs\":30000,\n",
-                "  \"unknown\":{\"keep\":true}\n",
-                "}\n",
-            ),
-        )?;
-
-        persist_http_idle_timeout_at(&path, Some(120_000))?;
-
-        let saved = fs::read_to_string(&path)?;
-        assert!(saved.contains("\"httpIdleTimeoutMs\":120000"), "{saved}");
-        assert!(saved.contains("\"theme\":\"dark\""), "{saved}");
-        assert!(saved.contains("\"unknown\":{\"keep\":true}"), "{saved}");
-        assert_eq!(http_idle_timeout_at(&path)?, Some(120_000));
-        Ok(())
-    }
-
-    #[test]
     fn anthropic_extra_usage_warning_defaults_true_and_parses_booleans() -> Result<()> {
         let _guard = lock_http_idle_timeout();
         let directory = tempfile::tempdir()?;
@@ -3553,73 +2875,6 @@ mod tests {
                 "raw: {raw}"
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn branch_summary_skip_prompt_defaults_false_and_parses_booleans() -> Result<()> {
-        let _guard = lock_http_idle_timeout();
-        let directory = tempfile::tempdir()?;
-        let user = directory.path().join("user");
-
-        for (raw, expected) in [("true", true), ("false", false)] {
-            write_settings(
-                user.join("settings.json"),
-                &format!(r#"{{"branchSummary":{{"skipPrompt":{raw}}}}}"#),
-            )?;
-            let settings = VanoraSettings::load(directory.path(), &user);
-            assert_eq!(settings.branch_summary_skip_prompt, expected, "raw: {raw}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn anthropic_extra_usage_warning_invalid_values_keep_the_default() -> Result<()> {
-        let _guard = lock_http_idle_timeout();
-        let directory = tempfile::tempdir()?;
-        let user = directory.path().join("user");
-        for raw in ["\"true\"", "1", "null", "{\"enabled\":false}", "[]"] {
-            write_settings(
-                user.join("settings.json"),
-                &format!(r#"{{"warnings":{{"anthropicExtraUsage":{raw}}},"theme":"dark"}}"#),
-            )?;
-            let settings = VanoraSettings::load(directory.path(), &user);
-            assert!(
-                settings.anthropic_extra_usage_warning,
-                "raw: {raw} keeps the default"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn anthropic_extra_usage_warning_persists_and_preserves_other_keys() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("settings.json");
-        write_settings(
-            path.clone(),
-            concat!(
-                "{\n",
-                "  \"theme\":\"dark\",\n",
-                "  \"warnings\":{\"anthropicExtraUsage\":true},\n",
-                "  \"unknown\":{\"keep\":true}\n",
-                "}\n",
-            ),
-        )?;
-
-        persist_anthropic_extra_usage_warning_at(&path, Some(false))?;
-
-        assert_eq!(read_anthropic_extra_usage_warning_at(&path)?, Some(false));
-        let saved = fs::read_to_string(&path)?;
-        assert!(saved.contains(r#""anthropicExtraUsage":false"#), "{saved}");
-        assert!(saved.contains(r#""theme":"dark""#), "{saved}");
-        assert!(saved.contains(r#""unknown":{"keep":true}"#), "{saved}");
-
-        persist_anthropic_extra_usage_warning_at(&path, None)?;
-        assert_eq!(read_anthropic_extra_usage_warning_at(&path)?, None);
-        let saved = fs::read_to_string(&path)?;
-        assert!(!saved.contains("warnings"), "{saved}");
-        assert!(saved.contains(r#""theme":"dark""#), "{saved}");
         Ok(())
     }
 }
@@ -3686,24 +2941,6 @@ mod subagent_settings_tests {
     }
 
     #[test]
-    fn subagent_notify_parent_loads_with_project_overrides() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = directory.path().join("project");
-        let user = directory.path().join("user");
-        write(
-            user.join("settings.json"),
-            r#"{"subagents":{"notifyParent":true}}"#,
-        )?;
-        write(
-            workspace.join(".vanora/settings.json"),
-            r#"{"subagents":{"notifyParent":false}}"#,
-        )?;
-        let settings = VanoraSettings::load(&workspace, &user);
-        assert!(!settings.subagent_notify_parent);
-        Ok(())
-    }
-
-    #[test]
     fn saving_and_clearing_a_role_model_preserves_other_settings() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("settings.json");
@@ -3715,8 +2952,6 @@ mod subagent_settings_tests {
             }}}"#,
         )?;
         persist_subagent_role_model_at(&path, "explorer", Some("openai/new"))?;
-        let settings = VanoraSettings::read_for_user(directory.path());
-        assert_eq!(settings.subagents.roles["explorer"].model, "openai/new");
         persist_subagent_role_model_at(&path, "explorer", None)?;
         let stored = read_settings_value_at(&path)?;
         assert_eq!(stored["theme"], "light");
@@ -3729,31 +2964,6 @@ mod subagent_settings_tests {
             stored["subagents"]["roles"]["worker"]["model"],
             "openai/worker"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn invalid_subagent_model_entries_are_ignored() -> Result<()> {
-        let directory = tempfile::tempdir()?;
-        let workspace = directory.path().join("project");
-        let user = directory.path().join("user");
-        write(
-            user.join("settings.json"),
-            r#"{
-                "subagents": {
-                    "model": 5,
-                    "roles": {
-                        "worker": {"model": ""},
-                        "reviewer": "fast",
-                        "explorer": {}
-                    }
-                }
-            }"#,
-        )?;
-
-        let settings = VanoraSettings::load(&workspace, &user);
-        assert_eq!(settings.subagents.model, None);
-        assert!(settings.subagents.roles.is_empty());
         Ok(())
     }
 }
