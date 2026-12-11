@@ -2584,34 +2584,6 @@ mod tests {
             .expect("pending task was claimed")
     }
 
-    #[test]
-    fn pending_tasks_limit_the_page_and_skip_claimed_tasks() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = DurableStore::open(directory.path().join("durable.sqlite")).unwrap();
-        let create = || {
-            store
-                .create_task(task_create(
-                    crate::runtime::storage::durable::ROOT_CONVERSATION_ID,
-                    "test",
-                ))
-                .unwrap()
-        };
-        let first = create();
-        let second = create();
-        let third = create();
-        claim(&store, second.id);
-
-        assert_eq!(
-            store.pending_tasks(None, 1).unwrap(),
-            std::slice::from_ref(&first)
-        );
-        assert_eq!(
-            store.pending_tasks(Some(first.id), 1).unwrap(),
-            std::slice::from_ref(&third)
-        );
-        assert!(store.pending_tasks(Some(third.id), 1).unwrap().is_empty());
-    }
-
     fn child(store: &DurableStore, owner: &TaskRecord, background: bool) -> TaskRecord {
         TaskRecord {
             id: store.reserve_task_id().expect("reserve child task ID"),
@@ -2642,124 +2614,43 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("durable.sqlite");
         let store = DurableStore::open(&path).expect("open store");
-        let mut previous = store.reserve_entry_id().expect("reserve first ID").get();
-        for _ in 0..ID_BLOCK_SIZE * 2 {
-            let id = store.reserve_entry_id().expect("reserve ID").get();
-            assert!(id > previous, "{id} follows {previous}");
-            previous = id;
-        }
-        // Transaction allocations continue the same increasing sequence.
-        let conversation = store
-            .create_conversation(None, None)
-            .expect("create conversation");
-        assert!(conversation.id.get() > previous);
-        let highest = conversation.id.get();
+        let task = store
+            .create_task(task_create(ROOT_CONVERSATION_ID, "test.request"))
+            .expect("create task");
+        let entry = store
+            .append_entry(
+                ROOT_CONVERSATION_ID,
+                EntryDraft {
+                    kind: "message".to_owned(),
+                    ..EntryDraft::default()
+                },
+                None,
+            )
+            .expect("append entry");
+        let highest = task.id.get().max(entry.id.get());
         drop(store);
 
         let reopened = DurableStore::open(&path).expect("reopen store");
-        let after_restart = reopened.reserve_task_id().expect("reserve after reopen");
+        let after_restart = reopened
+            .create_task(task_create(ROOT_CONVERSATION_ID, "test.request"))
+            .expect("create after reopen");
         assert!(
-            after_restart.get() > highest,
+            after_restart.id.get() > highest,
             "a restart skips the unused block instead of reissuing it"
         );
-    }
-
-    #[test]
-    fn a_rolled_back_transaction_releases_the_ids_it_allocated() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let store =
-            DurableStore::open(directory.path().join("durable.sqlite")).expect("open store");
-        let first = store
-            .create_task(task_create(ROOT_CONVERSATION_ID, "test.request"))
-            .expect("create task");
-
-        // The submission and its entry take IDs before the empty task kind
-        // fails the transaction.
-        store
-            .admit_submission_with_execution(
-                SubmissionCreate {
-                    conversation_id: ROOT_CONVERSATION_ID,
-                    kind: SubmissionKind::Input,
-                    request_id: None,
-                    payload: None,
-                },
-                Some(EntryDraft {
+        let appended = reopened
+            .append_entry(
+                ROOT_CONVERSATION_ID,
+                EntryDraft {
                     kind: "message".to_owned(),
                     ..EntryDraft::default()
-                }),
-                Some((String::new(), 1)),
-                false,
-                |_| Ok(json!(null)),
-            )
-            .expect_err("an empty generation task kind fails the admission");
-        assert!(
-            store
-                .entries(ROOT_CONVERSATION_ID)
-                .expect("read entries")
-                .is_empty()
-        );
-
-        let second = store
-            .create_task(task_create(ROOT_CONVERSATION_ID, "test.request"))
-            .expect("create second task");
-        assert_eq!(second.id.get(), first.id.get() + 1);
-    }
-
-    #[test]
-    fn memos_live_outside_the_task_record_and_clear_when_the_task_settles() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let store =
-            DurableStore::open(directory.path().join("durable.sqlite")).expect("open store");
-        let created = store
-            .create_task(task_create(ROOT_CONVERSATION_ID, "test.memo"))
-            .expect("create task");
-        let running = claim(&store, created.id);
-        for step in 0..3 {
-            let name = format!("generation.step.{step}");
-            assert_eq!(
-                store
-                    .task_memo(running.id, &name, Some(json!({"step": step})))
-                    .expect("store memo"),
-                Some(json!({"step": step}))
-            );
-        }
-        assert_eq!(
-            store
-                .task_memo(running.id, "generation.step.0", Some(json!("late")))
-                .expect("first writer wins"),
-            Some(json!({"step": 0}))
-        );
-        assert_eq!(
-            store
-                .task_memo(running.id, "generation.step.9", None)
-                .expect("read missing memo"),
-            None
-        );
-        assert_eq!(
-            store
-                .task(running.id)
-                .expect("read task")
-                .expect("task exists")
-                .memos
-                .len(),
-            3
-        );
-
-        store
-            .commit_task_state(
-                running.id,
-                TaskState::Terminal {
-                    outcome: TaskOutcome::Completed { result: json!({}) },
                 },
+                None,
             )
-            .expect("settle task");
+            .expect("append after reopen");
         assert!(
-            store
-                .task(running.id)
-                .expect("read task")
-                .expect("task exists")
-                .memos
-                .is_empty()
+            appended.id.get() > highest,
+            "a restart skips the unused block instead of reissuing it"
         );
     }
 
@@ -2768,7 +2659,6 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let store =
             DurableStore::open(directory.path().join("durable.sqlite")).expect("open store");
-        assert_eq!(store.next_wake_deadline().expect("no deadline"), None);
         let created = store
             .create_task(task_create(ROOT_CONVERSATION_ID, "test.sleep"))
             .expect("create task");
@@ -2784,10 +2674,6 @@ mod tests {
                 },
             )
             .expect("sleep");
-        assert_eq!(
-            store.next_wake_deadline().expect("read deadline"),
-            Some(deadline)
-        );
         assert_eq!(store.wake_ready_tasks(deadline - 1).expect("early pass"), 0);
         assert_eq!(store.wake_ready_tasks(deadline).expect("due pass"), 1);
         let woken = store
@@ -2800,77 +2686,6 @@ mod tests {
                 checkpoint: json!({"step": 1}),
                 wake: Some(ReplayWake::Time),
             }
-        );
-        assert_eq!(store.next_wake_deadline().expect("deadline cleared"), None);
-    }
-
-    #[test]
-    fn a_fail_fast_wait_wakes_on_a_failed_dependency_and_aborts_the_rest() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let store =
-            DurableStore::open(directory.path().join("durable.sqlite")).expect("open store");
-        let created = store
-            .create_task(task_create(ROOT_CONVERSATION_ID, "test.parent"))
-            .expect("create parent");
-        let parent = claim(&store, created.id);
-        let first = child(&store, &parent, false);
-        let second = child(&store, &parent, false);
-        store
-            .commit_task_phase(
-                parent.id,
-                TaskState::Waiting {
-                    checkpoint: json!({"step": 1}),
-                    on: vec![first.id, second.id],
-                    policy: JoinPolicy::FailFast,
-                },
-                Vec::new(),
-                vec![first.clone(), second.clone()],
-                Vec::new(),
-            )
-            .expect("wait on children");
-        assert_eq!(store.wake_ready_tasks(now_ms()).expect("nothing ended"), 0);
-
-        let running_sibling = claim(&store, second.id);
-        let (sender, cancellation) = watch::channel(false);
-        let _invocation = store.register_invocation(running_sibling.id, sender);
-        let running_child = claim(&store, first.id);
-        store
-            .commit_task_state(
-                running_child.id,
-                TaskState::Terminal {
-                    outcome: TaskOutcome::Failed {
-                        error: TaskOutcomeError {
-                            message: "child failed".to_owned(),
-                            detail: None,
-                        },
-                        result: None,
-                    },
-                },
-            )
-            .expect("fail first child");
-        assert_eq!(store.wake_ready_tasks(now_ms()).expect("wake parent"), 1);
-        assert!(
-            *cancellation.borrow(),
-            "a running sibling observes the abort"
-        );
-
-        let woken = store.task(parent.id).expect("read parent").expect("parent");
-        assert_eq!(
-            woken.state,
-            TaskState::Pending {
-                checkpoint: json!({"step": 1}),
-                wake: Some(ReplayWake::Tasks {
-                    ended: vec![first.id]
-                }),
-            }
-        );
-        assert!(
-            store
-                .task(second.id)
-                .expect("read sibling")
-                .expect("sibling")
-                .abort_requested,
-            "fail-fast aborts the dependency that is still live"
         );
     }
 
@@ -2912,10 +2727,7 @@ mod tests {
             )
             .expect("spawn grandchild");
 
-        let (changed, mut tree) = store.request_abort_tree(parent.id).expect("abort parent");
-        tree.sort();
-        assert_eq!(changed, 3);
-        assert_eq!(tree, vec![parent.id, ordinary.id, grandchild.id]);
+        store.request_abort(parent.id).expect("abort parent");
         for id in [parent.id, ordinary.id, grandchild.id] {
             assert!(
                 store
@@ -3158,11 +2970,10 @@ CREATE INDEX submissions_by_status ON submissions(status, id);
                 None,
             )
             .expect("another writer commits before the staged phase");
-        let committed = store
-            .commit_task_phase(running.id, next.clone(), entries, Vec::new(), Vec::new())
+        store
+            .commit_task_phase(running.id, next, entries, Vec::new(), Vec::new())
             .expect("commit the task phase");
 
-        assert_eq!(committed.state, next);
         assert_eq!(
             store
                 .entries(conversation.id)

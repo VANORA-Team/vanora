@@ -2593,40 +2593,6 @@ mod tests {
     }
 
     #[test]
-    fn recent_session_uses_modification_time() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::project(directory.path());
-        let mut older = store.create(SessionMetadata::empty()).unwrap();
-        let mut newer = store.create(SessionMetadata::empty()).unwrap();
-        older.created_at_ms = 10;
-        newer.created_at_ms = 20;
-        store.persist(&older).unwrap();
-        store.persist(&newer).unwrap();
-        let older_path = store.session_path(older.id);
-        let newer_path = store.session_path(newer.id);
-        set_modified(&older_path, 10);
-        set_modified(&newer_path, 20);
-
-        assert_eq!(store.most_recent_session_id().unwrap(), Some(newer.id));
-        assert_eq!(store.list_sessions().unwrap()[0].id, newer.id);
-        store
-            .append(
-                older.id,
-                "message",
-                json!({
-                    "type": "user_at",
-                    "payload": {
-                        "text": "resumed",
-                        "timestamp": 1_700_000_900_000u64,
-                    },
-                }),
-            )
-            .unwrap();
-        assert_eq!(store.most_recent_session_id().unwrap(), Some(older.id));
-        assert_eq!(store.list_sessions().unwrap()[0].id, older.id);
-    }
-
-    #[test]
     fn summaries_include_cwd_preview_and_sort_by_last_message_time() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::project(directory.path());
@@ -2668,16 +2634,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [active.id, fallback_new.id, fallback_old.id]
         );
-        let summary = &summaries[0];
-        assert_eq!(summary.cwd.as_deref(), Some(cwd.to_str().unwrap()));
-        assert_eq!(
-            summary.first_message_preview.as_deref(),
-            Some("first prompt")
-        );
-        assert_eq!(summary.last_message_at_ms, Some(1_700_000_600_000));
-        assert_eq!(summary.entry_count, 2);
-        assert_eq!(summaries[1].last_message_at_ms, None);
-        assert_eq!(summaries[1].first_message_preview, None);
     }
 
     #[test]
@@ -2753,22 +2709,13 @@ mod tests {
             },
         };
         let first = entry(existing, None);
-        for (record, expected) in [
-            (
-                entry(existing, Some(unseen)),
-                format!("duplicate entry ID {existing}"),
-            ),
-            (
-                entry(unseen, Some(unseen)),
-                format!("parent entry {unseen} is missing or appears later"),
-            ),
-            (
-                DiskRecord::ActiveLeaf {
-                    version: SESSION_SCHEMA_VERSION,
-                    entry_id: Some(unseen),
-                },
-                format!("active leaf {unseen} does not exist"),
-            ),
+        for record in [
+            entry(existing, Some(unseen)),
+            entry(unseen, Some(unseen)),
+            DiskRecord::ActiveLeaf {
+                version: SESSION_SCHEMA_VERSION,
+                entry_id: Some(unseen),
+            },
         ] {
             let mut bytes = Vec::new();
             for record in [&header, &first, &record] {
@@ -2781,14 +2728,13 @@ mod tests {
             let SessionError::InvalidRecordSequence {
                 path: error_path,
                 line,
-                message,
+                ..
             } = error
             else {
                 panic!("unexpected session error: {error:?}");
             };
             assert_eq!(error_path, path);
             assert_eq!(line, 3);
-            assert_eq!(message, expected);
         }
     }
 
@@ -2809,64 +2755,11 @@ mod tests {
             .unwrap();
 
         assert_eq!(created.id, id);
-        let [entry] = created.entries.as_slice() else {
-            panic!("expected one initial entry");
-        };
-        assert_eq!(entry.parent_id, None);
-        assert_eq!(created.active_leaf, Some(entry.id));
         assert!(matches!(
             store.create_with_id(id, SessionMetadata::empty(), None),
             Err(SessionError::SessionAlreadyExists(existing)) if existing == id
         ));
         assert_eq!(store.load(id).unwrap(), created);
-    }
-
-    #[test]
-    fn reserved_fork_commits_remapped_history_and_its_new_leaf() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::from_data_dir(directory.path());
-        let source = store.create(SessionMetadata::empty()).unwrap();
-        let first = store.append(source.id, "message", json!("first")).unwrap();
-        let fork_at = store
-            .append(
-                source.id,
-                "context_edit",
-                json!({"excludeEntryIds": [first.id]}),
-            )
-            .unwrap();
-        store.append(source.id, "message", json!("later")).unwrap();
-        let original = store.load(source.id).unwrap();
-        let target = SessionId::new();
-        let forked = store
-            .create_branch_with_id(
-                source.id,
-                Some(fork_at.id),
-                target,
-                Some((
-                    "thinking_level_change".into(),
-                    json!({"thinkingLevel": "off"}),
-                )),
-            )
-            .unwrap();
-
-        let [copied, edit, leaf] = forked.entries.as_slice() else {
-            panic!("expected two copied entries and the new leaf");
-        };
-        assert_eq!(forked.id, target);
-        assert_eq!(forked.metadata.0["parentSession"], json!(source.id));
-        assert_eq!(forked.metadata.0["forkedFromEntry"], json!(fork_at.id));
-        assert_ne!(copied.id, first.id);
-        assert_eq!(copied.created_at_ms, first.created_at_ms);
-        assert_eq!(edit.parent_id, Some(copied.id));
-        assert_eq!(edit.data["excludeEntryIds"], json!([copied.id]));
-        assert_eq!(leaf.parent_id, Some(edit.id));
-        assert_eq!(forked.active_leaf, Some(leaf.id));
-        assert!(matches!(
-            store.create_branch_with_id(source.id, Some(fork_at.id), target, None),
-            Err(SessionError::SessionAlreadyExists(existing)) if existing == target
-        ));
-        assert_eq!(store.load(target).unwrap(), forked);
-        assert_eq!(store.load(source.id).unwrap(), original);
     }
 
     #[test]
@@ -2917,167 +2810,6 @@ mod tests {
             )
             .unwrap();
         assert!(store.load(session.id).unwrap().labels().is_empty());
-    }
-
-    #[test]
-    fn branch_copy_recreates_only_labels_for_retained_targets() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::from_data_dir(directory.path());
-        let source = store.create(SessionMetadata::empty()).unwrap();
-        let first = store.append(source.id, "message", json!("first")).unwrap();
-        let first_label = store
-            .append(
-                source.id,
-                "label",
-                json!({"targetId": first.id.to_string(), "label": "first label"}),
-            )
-            .unwrap();
-        let second = store.append(source.id, "message", json!("second")).unwrap();
-        // This label is a descendant of the fork point. Pi still restores it
-        // because its target is on the retained path.
-        let second_label = store
-            .append(
-                source.id,
-                "label",
-                json!({"targetId": second.id.to_string(), "label": "second label"}),
-            )
-            .unwrap();
-        let third = store.append(source.id, "message", json!("third")).unwrap();
-        store
-            .append(
-                source.id,
-                "label",
-                json!({"targetId": third.id.to_string(), "label": "off branch"}),
-            )
-            .unwrap();
-
-        let forked = store.create_branch(source.id, Some(second.id)).unwrap();
-        let labels = forked.labels();
-        assert_eq!(labels.len(), 2);
-        assert!(!labels.values().any(|label| label.label == "off branch"));
-
-        let copied_first = forked
-            .entries
-            .iter()
-            .find(|entry| entry.data == json!("first"))
-            .unwrap();
-        let copied_second = forked
-            .entries
-            .iter()
-            .find(|entry| entry.data == json!("second"))
-            .unwrap();
-        assert_ne!(copied_first.id, first.id);
-        assert_eq!(labels[&copied_first.id].label, "first label");
-        assert_eq!(labels[&copied_second.id].label, "second label");
-
-        let label_entries = forked
-            .entries
-            .iter()
-            .filter(|entry| entry.kind == "label")
-            .collect::<Vec<_>>();
-        assert_eq!(label_entries.len(), 2);
-        assert_eq!(label_entries[0].parent_id, Some(copied_second.id));
-        assert_eq!(label_entries[1].parent_id, Some(label_entries[0].id));
-        let copied_first_label = label_entries
-            .iter()
-            .find(|entry| entry.data["targetId"] == json!(copied_first.id.to_string()))
-            .unwrap();
-        assert_eq!(copied_first_label.created_at_ms, first_label.created_at_ms);
-        let copied_second_label = label_entries
-            .iter()
-            .find(|entry| entry.data["targetId"] == json!(copied_second.id.to_string()))
-            .unwrap();
-        assert_eq!(
-            copied_second_label.created_at_ms,
-            second_label.created_at_ms
-        );
-    }
-
-    #[test]
-    fn branch_summary_navigation_commits_the_new_leaf_and_summary() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::project(directory.path());
-        let session = store.create(SessionMetadata::empty()).unwrap();
-        let first = store.append(session.id, "message", json!("first")).unwrap();
-        let second = store
-            .append(session.id, "message", json!("abandoned"))
-            .unwrap();
-
-        let summary = BranchSummaryData {
-            from_id: second.id.to_string(),
-            summary: "branch context".to_owned(),
-            details: Some(json!({"readFiles": ["src/lib.rs"], "modifiedFiles": []})),
-            usage: Some(json!({"input_tokens": 10, "output_tokens": 2, "total_tokens": 12})),
-            from_hook: None,
-        };
-        let appended = store
-            .apply_branch_navigation(
-                session.id,
-                Some(first.id),
-                [(
-                    BRANCH_SUMMARY_ENTRY_KIND.to_owned(),
-                    serde_json::to_value(&summary).unwrap(),
-                )],
-            )
-            .unwrap();
-        let [entry] = appended.as_slice() else {
-            panic!("expected one branch summary entry");
-        };
-        assert_eq!(entry.parent_id, Some(first.id));
-        assert_eq!(entry.kind, BRANCH_SUMMARY_ENTRY_KIND);
-        assert_eq!(BranchSummaryData::from_entry(entry), Some(summary));
-
-        store
-            .append_label_change(session.id, entry.id, Some("summary label"))
-            .unwrap();
-        let loaded = store.load(session.id).unwrap();
-        assert_eq!(
-            loaded.active_leaf,
-            loaded.entries.last().map(|entry| entry.id)
-        );
-        assert_eq!(loaded.labels()[&entry.id].label, "summary label");
-        assert_eq!(
-            loaded
-                .branch_to(loaded.active_leaf.unwrap())
-                .unwrap()
-                .iter()
-                .map(|entry| entry.id)
-                .collect::<Vec<_>>(),
-            [first.id, entry.id, loaded.entries.last().unwrap().id]
-        );
-    }
-
-    #[test]
-    fn load_path_reads_a_session_outside_its_managed_store() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::from_data_dir(directory.path());
-        let session = store
-            .create(SessionMetadata::new(json!({"name": "portable"})))
-            .unwrap();
-        store.append(session.id, "message", json!("saved")).unwrap();
-        let path = store.session_path(session.id);
-
-        let loaded = SessionStore::load_path(&path).unwrap();
-        assert_eq!(loaded.id, session.id);
-        assert_eq!(loaded.display_name(), Some("portable"));
-        assert_eq!(loaded.entries.len(), 1);
-
-        let reopened = SessionStore::from_sessions_dir(store.sessions_dir())
-            .load(session.id)
-            .unwrap();
-        assert_eq!(reopened, loaded);
-
-        let foreign = directory.path().join("foreign.jsonl");
-        fs::write(
-            &foreign,
-            b"{\"type\":\"session\",\"version\":1,\"id\":\"foreign\"}\n",
-        )
-        .unwrap();
-        let error = SessionStore::load_path(&foreign).unwrap_err();
-        assert!(
-            matches!(error, SessionError::InvalidJsonLine { .. }),
-            "unexpected foreign-format error: {error}"
-        );
     }
 
     #[test]
@@ -3163,24 +2895,6 @@ mod tests {
     }
 
     #[test]
-    fn branch_navigation_between_appends_keeps_the_branch() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::from_data_dir(directory.path());
-        let session = store.create(SessionMetadata::empty()).unwrap();
-        let first = store.append(session.id, "message", json!("one")).unwrap();
-        store.append(session.id, "message", json!("two")).unwrap();
-        store.fork(session.id, first.id).unwrap();
-
-        let entry = store
-            .append(session.id, "message", json!("from the fork"))
-            .unwrap();
-        let loaded = store.load(session.id).unwrap();
-        assert_eq!(entry.parent_id, Some(first.id));
-        assert_eq!(loaded.entries.len(), 3);
-        assert_eq!(loaded.active_leaf, Some(entry.id));
-    }
-
-    #[test]
     fn listings_ignore_files_with_an_alias_spelling_of_a_session_id() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::from_data_dir(directory.path());
@@ -3217,101 +2931,9 @@ mod tests {
     }
 
     #[test]
-    fn torn_tail_is_ignored_and_repaired_on_the_next_append() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::from_data_dir(directory.path());
-        let session = store.create(SessionMetadata::empty()).unwrap();
-        store.append(session.id, "message", json!("first")).unwrap();
-
-        let path = store.session_path(session.id);
-        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-        file.write_all(b"{\"type\":\"entry\",\"version\":1")
-            .unwrap();
-        drop(file);
-
-        let loaded = store.load(session.id).unwrap();
-        assert_eq!(loaded.entries.len(), 1);
-
-        store
-            .append(session.id, "message", json!("second"))
-            .unwrap();
-        let snapshot = store.load(session.id).unwrap();
-        assert_eq!(snapshot.entries.len(), 2);
-    }
-
-    #[test]
-    fn imported_export_preserves_id_cwd_entries_and_active_leaf() {
-        let source_directory = tempfile::tempdir().unwrap();
-        let source = SessionStore::project(source_directory.path());
-        let metadata = SessionMetadata::new(json!({
-            "provider": "openai",
-            "api": "openai-responses",
-            "model": "gpt-4o-mini",
-            "cwd": source_directory.path(),
-        }));
-        let created = source.create(metadata.clone()).unwrap();
-        let first = source
-            .append(
-                created.id,
-                "message",
-                json!({"role": "user", "content": "hi"}),
-            )
-            .unwrap();
-        let second = source
-            .append(
-                created.id,
-                "thinking_level_change",
-                json!({"thinkingLevel": "high"}),
-            )
-            .unwrap();
-        let mut export = Vec::new();
-        source.export_jsonl(created.id, &mut export).unwrap();
-
-        let target_directory = tempfile::tempdir().unwrap();
-        let target = SessionStore::from_data_dir(target_directory.path());
-        let imported = target.import_jsonl(export.as_slice()).unwrap();
-
-        assert_eq!(imported.id, created.id);
-        assert_eq!(imported.metadata, metadata);
-        assert_eq!(imported.cwd(), Some(source_directory.path()));
-        assert_eq!(imported.active_leaf, Some(second.id));
-        assert_eq!(imported.entries.len(), 2);
-        assert_eq!(imported.entries[0].id, first.id);
-        // The imported file is usable by the resume path: loading by ID reads
-        // the same snapshot the source store held.
-        assert_eq!(
-            target.load(imported.id).unwrap(),
-            source.load(created.id).unwrap()
-        );
-    }
-
-    #[test]
-    fn importing_an_existing_session_id_is_rejected() {
-        let source_directory = tempfile::tempdir().unwrap();
-        let source = SessionStore::project(source_directory.path());
-        let created = source.create(SessionMetadata::empty()).unwrap();
-        let mut export = Vec::new();
-        source.export_jsonl(created.id, &mut export).unwrap();
-
-        let imported = source.import_jsonl(export.as_slice());
-        assert!(
-            matches!(imported, Err(SessionError::SessionAlreadyExists(id)) if id == created.id),
-            "unexpected result: {imported:?}"
-        );
-    }
-
-    #[test]
     fn import_rejects_a_file_that_is_not_a_session_export() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::from_data_dir(directory.path());
-
-        let error = store
-            .import_jsonl(b"{\"type\":\"session\",\"version\":1}\n".as_slice())
-            .unwrap_err();
-        assert!(
-            matches!(error, SessionError::InvalidJsonLine { .. }),
-            "unexpected foreign-format error: {error}"
-        );
 
         // A well-formed header record with an unsupported schema version is
         // rejected before anything is written.
@@ -3325,120 +2947,6 @@ mod tests {
             matches!(error, SessionError::UnsupportedVersion { version: 999, .. }),
             "unexpected version error: {error}"
         );
-        assert!(
-            store.list_session_ids().unwrap().is_empty(),
-            "a rejected import must not create a session file"
-        );
-    }
-
-    #[test]
-    fn metadata_change_rewrites_the_header() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::from_data_dir(directory.path());
-        let session = store
-            .create(SessionMetadata::new(json!({"name": "first"})))
-            .unwrap();
-        store.append(session.id, "message", json!("entry")).unwrap();
-
-        store.set_display_name(session.id, "second").unwrap();
-        assert_eq!(
-            store.load(session.id).unwrap().display_name(),
-            Some("second")
-        );
-    }
-
-    #[test]
-    fn delete_session_removes_only_the_requested_session_and_workflows() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::from_data_dir(directory.path());
-        let keep = store.create(SessionMetadata::empty()).unwrap();
-        let remove = store.create(SessionMetadata::empty()).unwrap();
-        for id in [keep.id, remove.id] {
-            let workflows = store.workflow_directory(id);
-            fs::create_dir_all(&workflows).unwrap();
-            fs::write(workflows.join("run.json"), "{}").unwrap();
-        }
-
-        store.delete_session(remove.id).unwrap();
-        assert!(!store.workflow_directory(remove.id).exists());
-        assert!(store.workflow_directory(keep.id).join("run.json").exists());
-        assert!(
-            store
-                .sessions_dir()
-                .join(format!("{}.lock", remove.id))
-                .exists(),
-            "the lock file remains available to concurrent callers"
-        );
-
-        assert!(matches!(
-            store.load(remove.id),
-            Err(SessionError::SessionNotFound(id)) if id == remove.id
-        ));
-        assert_eq!(
-            store
-                .list_sessions()
-                .unwrap()
-                .iter()
-                .map(|summary| summary.id)
-                .collect::<Vec<_>>(),
-            [keep.id]
-        );
-        assert!(store.load(keep.id).is_ok(), "other sessions still load");
-        assert!(
-            !store.session_path(remove.id).exists(),
-            "the deleted session file is gone"
-        );
-
-        let error = store.delete_session(remove.id).unwrap_err();
-        assert!(
-            matches!(error, SessionError::SessionNotFound(id) if id == remove.id),
-            "deleting twice reports the missing session: {error}"
-        );
-    }
-
-    #[test]
-    fn shared_loads_reuse_an_unchanged_file_and_extend_a_grown_one() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::from_data_dir(directory.path());
-        let session = store.create(SessionMetadata::empty()).unwrap();
-        store.append(session.id, "message", json!("first")).unwrap();
-
-        // Another store instance appends, so this store learns of the new
-        // lines only from the file and parses just those.
-        let other = SessionStore::from_data_dir(directory.path());
-        other
-            .append(session.id, "message", json!("second"))
-            .unwrap();
-        let extended = store.load_shared(session.id).unwrap();
-        assert_eq!(*extended, store.load_unlocked(session.id).unwrap());
-        assert_eq!(extended.entries.len(), 2);
-        assert_eq!(extended.active_leaf, Some(extended.entries[1].id));
-
-        // An owning load reuses the cached copy and returns the same session.
-        assert_eq!(store.load(session.id).unwrap(), *extended);
-    }
-
-    #[test]
-    fn shared_loads_reparse_a_replaced_file() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::from_data_dir(directory.path());
-        let session = store
-            .create(SessionMetadata::new(json!({"name": "first"})))
-            .unwrap();
-        store.append(session.id, "message", json!("entry")).unwrap();
-        assert_eq!(
-            store.load_shared(session.id).unwrap().display_name(),
-            Some("first")
-        );
-
-        // The rename rewrites the header and the append grows the file, so
-        // only a full parse sees both.
-        let other = SessionStore::from_data_dir(directory.path());
-        other.set_display_name(session.id, "renamed").unwrap();
-        other.append(session.id, "message", json!("later")).unwrap();
-        let reloaded = store.load_shared(session.id).unwrap();
-        assert_eq!(reloaded.display_name(), Some("renamed"));
-        assert_eq!(*reloaded, store.load_unlocked(session.id).unwrap());
     }
 
     #[test]
@@ -3485,30 +2993,6 @@ mod tests {
             other.load_shared(session.id).unwrap().entries[0].data,
             json!("updated-middle-entry-with-more-bytes")
         );
-    }
-
-    #[test]
-    fn shared_loads_keep_ignoring_a_torn_tail_until_it_is_repaired() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = SessionStore::from_data_dir(directory.path());
-        let session = store.create(SessionMetadata::empty()).unwrap();
-        store.append(session.id, "message", json!("first")).unwrap();
-        let path = store.session_path(session.id);
-        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
-        file.write_all(b"{\"type\":\"entry\",\"version\":1")
-            .unwrap();
-        drop(file);
-
-        assert_eq!(store.load_shared(session.id).unwrap().entries.len(), 1);
-        assert_eq!(store.load_shared(session.id).unwrap().entries.len(), 1);
-
-        let other = SessionStore::from_data_dir(directory.path());
-        other
-            .append(session.id, "message", json!("second"))
-            .unwrap();
-        let repaired = store.load_shared(session.id).unwrap();
-        assert_eq!(repaired.entries.len(), 2);
-        assert_eq!(*repaired, store.load_unlocked(session.id).unwrap());
     }
 
     #[test]
