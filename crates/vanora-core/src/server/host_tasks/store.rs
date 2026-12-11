@@ -1,5 +1,7 @@
 //! Host task admission and lifecycle records.
 
+pub(super) mod shared_circle;
+
 use std::{
     collections::HashSet,
     path::Path,
@@ -58,6 +60,7 @@ impl Store {
     pub(super) fn open(core: CoreDatabase) -> Result<Self> {
         let connection = state::open(core.path())?;
         connection.execute_batch("PRAGMA foreign_keys=ON;")?;
+        connection.execute_batch(shared_circle::SCHEMA)?;
         let store = Self {
             connection: Mutex::new(connection),
             _core: core,
