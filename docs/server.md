@@ -208,10 +208,11 @@ publication pins the directory identity so a replaced path cannot silently
 become a shared workspace.
 
 Removing a member, withdrawing a workspace, or replacing its path stops
-affected tasks when Core receives the updated publication. A member's lost
-connection or expired credential leaves already-running tasks active. The
-official service and desktop integration supply account verification,
-invitations, and delivery of publication updates to the host.
+affected tasks when Core receives the updated publication.
+A member's lost connection or expired credential leaves already-running tasks active.
+Desktop uses the configured Relay and OAuth deployment for invitations and ordered publication updates.
+The local owner-only `/v2/shared-circle-relay/{circle}` API publishes a selection, `/refresh` applies pending updates, and `/request` makes an encrypted request to a published device.
+The device's tunnel exposes the scoped workspace and task routes through a certificate-pinned TLS connection.
 
 ### Remote provider credentials
 
