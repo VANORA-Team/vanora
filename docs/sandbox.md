@@ -207,9 +207,10 @@ requests.
 
 ## Windows commands, tool roots, and Git
 
-Vanora prefers Git Bash on Windows and falls back to Windows PowerShell. Add
-specific user tool directories (such as `~\.cargo\bin`) to `toolRoots` when
-commands need binaries outside the workspace.
+Windows AppContainer sessions use Windows PowerShell 5.1 for shell commands,
+including approved escalations. Unconfined sessions prefer Git Bash and fall
+back to Windows PowerShell. Add specific user tool directories (such as
+`~\.cargo\bin`) to `toolRoots` when commands need binaries outside the workspace.
 
 For Git ownership checks inside the AppContainer, Vanora injects a command-only
 `safe.directory` entry (without editing your Git config) for:

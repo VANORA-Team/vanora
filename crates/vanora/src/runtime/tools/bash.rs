@@ -219,7 +219,7 @@ pub(super) async fn run_shell(
     let command_text = string_arg(input, "command")?;
     if let Some(program) = wait::explicit_wait(
         command_text,
-        crate::runtime::tool_shell::tool_shell().kind(),
+        crate::runtime::tool_shell::ToolShell::for_confinement(executor.confinement()).kind(),
     ) {
         bail!(
             "Explicit waiting with `{program}` is disabled. Take a useful action or return control."

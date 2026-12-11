@@ -339,7 +339,10 @@ impl PluginActions {
             .and_then(Value::as_u64)
             .unwrap_or(30_000)
             .clamp(1, 300_000);
-        let command_line = shell_command(command, &args);
+        let shell = crate::runtime::tool_shell::ToolShell::for_confinement(
+            self.command_executor.confinement(),
+        );
+        let command_line = shell_command_for(command, &args, shell.kind());
 
         let call = ToolCall {
             id: "plugin-exec".to_owned(),
@@ -407,14 +410,6 @@ impl PluginActions {
             "truncated": false,
         }))
     }
-}
-
-fn shell_command(command: &str, args: &[String]) -> String {
-    shell_command_for(
-        command,
-        args,
-        crate::runtime::tool_shell::tool_shell().kind(),
-    )
 }
 
 fn shell_command_for(

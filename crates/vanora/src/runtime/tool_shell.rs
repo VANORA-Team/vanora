@@ -1,22 +1,15 @@
 //! The shell that runs commands on the local machine.
 //!
-//! The `bash` tool and the frontends' `!` commands all run
-//! through [`tool_shell`]. Unix runs `bash -lc`. Windows runs Git Bash, or
-//! another `bash.exe` that is not the WSL launcher, with `-c` when one is
-//! installed, and Windows PowerShell otherwise. The tool descriptions and the
-//! default system prompt name the shell resolved here, so the model writes
-//! commands for the shell that runs them.
-//!
-//! Commands run through the session sandbox use the same kind of shell, as
-//! the sandbox registers it.
+//! Unix runs `bash -lc`. Local Windows sessions prefer Git Bash or another
+//! native Windows bash and fall back to Windows PowerShell. Windows
+//! AppContainer sessions use Windows PowerShell, including for escalations
+//! approved by the user, so a retried command keeps its syntax.
 //!
 //! A Windows bash is an MSYS2 program, which reads its command line with
 //! Cygwin's rules rather than the C runtime's that Rust quotes for: inside a
 //! quoted argument it turns `\\` into `\`. A command therefore never reaches
 //! it as a command-line argument unchanged. The local executor hands it over
-//! in an environment variable ([`ToolShell::command`]); the sandbox, which
-//! passes only its own variables, gets an argument that survives the
-//! rereading ([`msys_argument`]).
+//! in an environment variable ([`ToolShell::command`]).
 
 #[cfg(windows)]
 use std::ffi::{OsStr, OsString};
@@ -28,6 +21,8 @@ use std::{
 use portable_pty::CommandBuilder;
 use tokio::process::Command;
 
+use crate::runtime::tool_command::CommandConfinement;
+
 /// Which kind of shell runs commands.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ToolShellKind {
@@ -37,8 +32,7 @@ pub(crate) enum ToolShellKind {
     /// A Windows `bash.exe`, such as Git Bash, run with `-c`.
     #[cfg_attr(not(windows), allow(dead_code))]
     WindowsBash,
-    /// Windows PowerShell (`powershell.exe`), used on Windows when no bash
-    /// is installed.
+    /// Windows PowerShell (`powershell.exe`) for AppContainer and local fallback.
     #[cfg_attr(not(windows), allow(dead_code))]
     WindowsPowerShell,
 }
@@ -68,6 +62,9 @@ const WINDOWS_BASH_SCRIPT: &str = r#"eval "unset VANORA_SHELL_COMMAND; $VANORA_S
 /// mark, for its own output and for text it pipes into programs. A process
 /// without a console cannot change its encoding and keeps the code page.
 const POWERSHELL_UTF8_PREFIX: &str = "$OutputEncoding=[Text.UTF8Encoding]::new($false);try{[Console]::OutputEncoding=$OutputEncoding}catch{};";
+const POWERSHELL_SYNTAX: &str = "PowerShell 5.1 separates commands with `;` and does not support `&&` or `||`. Environment assignments use `$env:NAME = \"value\"`. Cmdlets include Get-ChildItem.";
+const APPCONTAINER_SHELL: &str =
+    "Windows AppContainer sessions use Windows PowerShell 5.1, including for approved escalations.";
 
 /// `CREATE_NO_WINDOW`: the process gets a console of its own, without a
 /// window, instead of sharing Vanora's.
@@ -92,41 +89,29 @@ pub(crate) fn windows_bash_command(program: &Path, command: &str) -> Command {
     process
 }
 
-/// `script` as one argument for an MSYS2 or Cygwin program, such as Git
-/// Bash, on a Windows command line that is quoted with the C runtime's rules,
-/// as Rust and the Windows sandbox quote it.
-///
-/// Inside a quoted argument the MSYS2 runtime turns `\\` into `\` and `\"`
-/// into `"`, and keeps any other backslash. The C runtime's quoting escapes
-/// only the backslashes before a quote or at the end, so every other run of
-/// backslashes is doubled here to survive. The leading space, which bash
-/// ignores, makes the argument quoted, and keeps it from starting with a
-/// drive letter: after `"C:` the runtime reads backslashes literally.
-pub(crate) fn msys_argument(script: &str) -> String {
-    let mut argument = String::with_capacity(script.len() + 1);
-    argument.push(' ');
-    let mut backslashes = 0;
-    for character in script.chars() {
-        if character == '\\' {
-            backslashes += 1;
-            continue;
-        }
-        let copies = if character == '"' { 1 } else { 2 };
-        argument.extend(std::iter::repeat_n('\\', backslashes * copies));
-        argument.push(character);
-        backslashes = 0;
-    }
-    argument.extend(std::iter::repeat_n('\\', backslashes));
-    argument
-}
-
-/// The shell this process runs commands in, resolved once.
+/// The shell for an unconfined session, resolved once.
 pub(crate) fn tool_shell() -> &'static ToolShell {
     static SHELL: OnceLock<ToolShell> = OnceLock::new();
     SHELL.get_or_init(ToolShell::from_environment)
 }
 
 impl ToolShell {
+    pub(crate) fn for_confinement(confinement: CommandConfinement) -> &'static Self {
+        #[cfg(windows)]
+        if confinement.is_sandboxed() {
+            // MSYS initializes shared objects outside the AppContainer namespace.
+            static SHELL: OnceLock<ToolShell> = OnceLock::new();
+            return SHELL.get_or_init(|| Self {
+                kind: ToolShellKind::WindowsPowerShell,
+                program: agent_sandbox::contract::runtime::windows_command_shell(),
+                os: "windows",
+            });
+        }
+        #[cfg(not(windows))]
+        let _ = confinement;
+        tool_shell()
+    }
+
     fn from_environment() -> Self {
         #[cfg(windows)]
         {
@@ -243,13 +228,6 @@ impl ToolShell {
         builder
     }
 
-    /// Whether sandboxed commands must ask the sandbox for bash: on Windows,
-    /// where the sandbox's default shell is PowerShell, when this shell is a
-    /// bash. Elsewhere the default is already bash.
-    pub(crate) fn sandbox_needs_bash(&self) -> bool {
-        self.kind == ToolShellKind::WindowsBash
-    }
-
     fn is_git_bash(&self) -> bool {
         self.kind == ToolShellKind::WindowsBash && is_git_for_windows_path(&self.program)
     }
@@ -274,15 +252,17 @@ impl ToolShell {
                 "The shell accepts bash syntax and forward slashes; a Windows path such as C:\\repo is /c/repo or C:/repo there.",
             ),
             ToolShellKind::WindowsBash => Some("The shell accepts bash syntax."),
-            ToolShellKind::WindowsPowerShell => Some(
-                "PowerShell 5.1 separates commands with `;` and does not support `&&` or `||`. Environment assignments use `$env:NAME = \"value\"`. Cmdlets include Get-ChildItem.",
-            ),
+            ToolShellKind::WindowsPowerShell => Some(POWERSHELL_SYNTAX),
         }
     }
 
     /// The opening of the `bash` tool description.
     pub(crate) fn bash_tool_summary(&self) -> String {
         let mut summary = match self.kind {
+            ToolShellKind::WindowsBash => format!(
+                "Run a shell command in the working directory. {APPCONTAINER_SHELL} {POWERSHELL_SYNTAX} An unconfined session uses {}.",
+                self.shell_on_platform()
+            ),
             ToolShellKind::WindowsPowerShell => format!(
                 "Run a command in {} with the working directory as its current directory. This tool is named bash, but it runs PowerShell.",
                 self.shell_on_platform()
@@ -302,6 +282,10 @@ impl ToolShell {
     /// The default system prompt's sentence about where shell commands run.
     pub(crate) fn system_prompt_sentence(&self) -> String {
         let mut sentence = match self.kind {
+            ToolShellKind::WindowsBash => format!(
+                "Shell commands run with that directory as their current directory. {APPCONTAINER_SHELL} {POWERSHELL_SYNTAX} An unconfined session uses {}.",
+                self.shell_on_platform()
+            ),
             ToolShellKind::WindowsPowerShell => format!(
                 "Shell commands, including those of the bash tool, run in {} with that directory as their current directory.",
                 self.shell_on_platform()
@@ -448,7 +432,6 @@ mod tests {
     fn unix_bash_runs_a_login_shell_and_names_the_platform() {
         let linux = shell(ToolShellKind::UnixBash, "bash", "linux");
         assert_eq!(args(&linux.command("echo hi")), ["-lc", "echo hi"]);
-        assert!(!linux.sandbox_needs_bash());
     }
 
     #[test]
@@ -473,7 +456,6 @@ mod tests {
             pty.get_env(WINDOWS_BASH_COMMAND_VARIABLE),
             Some(OsStr::new("ls"))
         );
-        assert!(git_bash.sandbox_needs_bash());
     }
 
     #[test]
@@ -487,7 +469,6 @@ mod tests {
                 format!("{POWERSHELL_UTF8_PREFIX}Get-Location")
             ]
         );
-        assert!(!powershell.sandbox_needs_bash());
     }
 
     #[cfg(windows)]
@@ -722,42 +703,6 @@ mod tests {
             assert_eq!(String::from_utf8_lossy(&output.stdout), "unset");
             let output = shell.command("exit 7").output().await.unwrap();
             assert_eq!(output.status.code(), Some(7));
-        }
-
-        /// The sandbox hands Git Bash [`msys_argument`] on a command line that
-        /// it quotes as Rust does, so Rust's quoting stands in for it here.
-        #[test]
-        fn msys_arguments_reach_git_bash_unchanged() {
-            let Some(shell) = git_bash() else {
-                return;
-            };
-            let mut programs = vec![shell.program().to_path_buf()];
-            // The MSYS2 bash itself, which a sandbox may register instead of
-            // Git's launcher.
-            if let Some(git) = shell.program().parent().and_then(Path::parent) {
-                let inner = git.join(r"usr\bin\bash.exe");
-                if inner.is_file() {
-                    programs.push(inner);
-                }
-            }
-            for program in programs {
-                // A script that starts with a drive letter, after which the
-                // runtime would read backslashes literally.
-                let drive = (r"C:() { printf '%s\n' 'a\\b'; }; C:", "a\\\\b\n");
-                for (command, expected) in ROUND_TRIPS.iter().chain([&drive]) {
-                    let output = std::process::Command::new(&program)
-                        .arg("-c")
-                        .arg(msys_argument(command))
-                        .output()
-                        .unwrap();
-                    assert_eq!(
-                        String::from_utf8_lossy(&output.stdout),
-                        *expected,
-                        "{program:?} {command:?}: {}",
-                        String::from_utf8_lossy(&output.stderr)
-                    );
-                }
-            }
         }
 
         #[test]

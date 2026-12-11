@@ -40,11 +40,13 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::runtime::{
     tool_command::{
-        DesktopLaunch, SandboxPermissions, ToolCommandCompletion, ToolCommandExecutor,
-        ToolCommandFuture, ToolCommandOutput, ToolCommandOutputCallback, ToolCommandRequest,
-        ToolCommandSessionSnapshot, ToolCommandSessionStart, ToolCommandSessionStatus,
+        CommandConfinement, DesktopLaunch, LocalToolCommandExecutor, SandboxPermissions,
+        ToolCommandCompletion, ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput,
+        ToolCommandOutputCallback, ToolCommandRequest, ToolCommandSessionSnapshot,
+        ToolCommandSessionStart, ToolCommandSessionStatus,
     },
     tool_fs::ToolPath,
+    tool_shell::ToolShell,
 };
 
 const SETTINGS_FILE_NAME: &str = "sandbox.json";
@@ -416,17 +418,11 @@ impl SandboxExecutorConfig {
                 .iter()
                 .map(|root| windows::expand_home(root, &home))
                 .collect();
-            let shell = crate::runtime::tool_shell::tool_shell();
-            let bash = shell
-                .sandbox_needs_bash()
-                .then(|| shell.program().to_path_buf());
             // Git for Windows installed for the current user needs an explicit
             // package grant for its private runtime directory.
             if let Some(local) = std::env::var_os("LOCALAPPDATA") {
                 let git = PathBuf::from(local).join(r"Programs\Git");
-                if bash
-                    .as_ref()
-                    .is_some_and(|path| path == &git.join(r"bin\bash.exe"))
+                if crate::runtime::tool_shell::tool_shell().program() == git.join(r"bin\bash.exe")
                     && !tool_roots
                         .iter()
                         .any(|root| windows::path_is_within(&git, root))
@@ -434,7 +430,7 @@ impl SandboxExecutorConfig {
                     tool_roots.push(git);
                 }
             }
-            config.windows_user_app_container(tool_roots, bash)
+            config.windows_user_app_container(tool_roots, None)
         };
         Ok(config)
     }
@@ -577,7 +573,9 @@ impl SandboxCommandExecutor {
             sessions: Arc::new(StdMutex::new(HashMap::new())),
             tracker: crate::runtime::tool_command::BackgroundProcessTracker::default(),
             next_session_id: AtomicU64::new(0),
-            local: Arc::new(crate::runtime::tool_command::LocalToolCommandExecutor::default()),
+            local: Arc::new(LocalToolCommandExecutor::with_shell(
+                ToolShell::for_confinement(CommandConfinement::Sandbox(mode)),
+            )),
             pool,
             strip_sensitive_env: AtomicBool::new(false),
         })
@@ -1244,7 +1242,7 @@ fn sandbox_command(
     tty: bool,
     timeout: Option<Duration>,
 ) -> Command {
-    let mut command = sandbox_shell_command(command)
+    let mut command = Command::shell(command)
         .cwd(sandbox_path(Path::new(working_directory.as_str())))
         .tty(tty)
         .network(config.settings.requested_network())
@@ -1268,27 +1266,6 @@ fn sandbox_command(
         command = command.timeout(timeout);
     }
     command
-}
-
-/// The shell tool the sandbox registers for Git Bash on Windows.
-const SANDBOX_BASH: &str = "bash";
-
-/// `script` in the shell that the tool descriptions and the system prompt
-/// name ([`crate::runtime::tool_shell`]), so the model's syntax matches the shell that
-/// runs it whether or not the command is sandboxed.
-///
-/// The sandbox's default shell is bash on Unix but PowerShell on Windows, so
-/// a Git Bash session asks the sandbox for its registered bash, with the
-/// script in the form the MSYS2 runtime reads back unchanged.
-fn sandbox_shell_command(script: &str) -> Command {
-    if crate::runtime::tool_shell::tool_shell().sandbox_needs_bash() {
-        Command::shell_with(
-            SANDBOX_BASH,
-            crate::runtime::tool_shell::msys_argument(script),
-        )
-    } else {
-        Command::shell(script)
-    }
 }
 
 /// Why a sandboxed command did not start.
@@ -2253,21 +2230,26 @@ mod tests {
             runner: None,
             git_safe_directories: Vec::new(),
         })?;
-        let output = executor
-            .execute(ToolCommandRequest {
-                command: "echo sandboxed".to_owned(),
-                working_directory: ToolPath::new(path.to_string_lossy().into_owned()),
-                timeout: Some(Duration::from_secs(30)),
-                sandbox_permissions: SandboxPermissions::UseDefault,
-            })
-            .await?;
-        assert_eq!(
-            output.exit_code,
-            Some(0),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "sandboxed");
+        for sandbox_permissions in [
+            SandboxPermissions::UseDefault,
+            SandboxPermissions::RequireEscalated,
+        ] {
+            let output = executor
+                .execute(ToolCommandRequest {
+                    command: "Write-Output $PSVersionTable.PSEdition".to_owned(),
+                    working_directory: ToolPath::new(path.to_string_lossy().into_owned()),
+                    timeout: Some(Duration::from_secs(30)),
+                    sandbox_permissions,
+                })
+                .await?;
+            assert_eq!(
+                output.exit_code,
+                Some(0),
+                "{sandbox_permissions:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "Desktop");
+        }
         Ok(())
     }
 

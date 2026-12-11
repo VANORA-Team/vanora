@@ -18,7 +18,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{MasterPty, PtySize, native_pty_system};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStdin, Command},
@@ -27,7 +27,10 @@ use tokio::{
 };
 
 use crate::runtime::{
-    CancellationToken, queue::BackgroundInputSender, tool_fs::ToolPath, tool_shell::tool_shell,
+    CancellationToken,
+    queue::BackgroundInputSender,
+    tool_fs::ToolPath,
+    tool_shell::{ToolShell, tool_shell},
 };
 
 #[cfg(windows)]
@@ -688,12 +691,18 @@ impl BackgroundProcessTracker {
 
 /// Local shell executor for commands that are explicitly allowed to run
 /// without an OS sandbox.
-#[derive(Default)]
 pub struct LocalToolCommandExecutor {
+    shell: &'static ToolShell,
     sessions: Arc<StdMutex<HashMap<String, Arc<LocalCommandSession>>>>,
     tracker: BackgroundProcessTracker,
     next_session_id: AtomicU64,
     strip_sensitive_env: AtomicBool,
+}
+
+impl Default for LocalToolCommandExecutor {
+    fn default() -> Self {
+        Self::with_shell(tool_shell())
+    }
 }
 
 impl ToolCommandExecutor for LocalToolCommandExecutor {
@@ -711,7 +720,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         {
             return Ok(crate::runtime::sandbox::refuse_restricted_shell_on_macos());
         }
-        let child = Self::default();
+        let child = Self::with_shell(self.shell);
         child.set_strip_sensitive_env(self.strip_sensitive_env.load(Ordering::Acquire));
         Ok(Arc::new(child))
     }
@@ -721,7 +730,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         _local_root: &Path,
         _git_checkout: &Path,
     ) -> Result<Arc<dyn ToolCommandExecutor>> {
-        let child = Self::default();
+        let child = Self::with_shell(self.shell);
         child.set_strip_sensitive_env(self.strip_sensitive_env.load(Ordering::Acquire));
         Ok(Arc::new(child))
     }
@@ -811,7 +820,9 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
     ) -> ToolCommandFuture<'a, ToolCommandOutput> {
         let strip_env = self.strip_sensitive_env.load(Ordering::Acquire);
         Box::pin(async move {
-            let output = execute_local_command(request, OutputCapture::Separate, strip_env).await?;
+            let output =
+                execute_local_command(self.shell, request, OutputCapture::Separate, strip_env)
+                    .await?;
             Ok(ToolCommandOutput {
                 stdout: output.stdout,
                 stderr: output.stderr,
@@ -826,7 +837,9 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
     ) -> ToolCommandFuture<'a, (Vec<u8>, Option<i32>)> {
         let strip_env = self.strip_sensitive_env.load(Ordering::Acquire);
         Box::pin(async move {
-            let output = execute_local_command(request, OutputCapture::Combined, strip_env).await?;
+            let output =
+                execute_local_command(self.shell, request, OutputCapture::Combined, strip_env)
+                    .await?;
             Ok((
                 output
                     .combined
@@ -844,6 +857,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         let strip_env = self.strip_sensitive_env.load(Ordering::Acquire);
         Box::pin(async move {
             let output = execute_local_command_stream(
+                self.shell,
                 request,
                 OutputCapture::StreamOnly,
                 Some(on_output),
@@ -884,7 +898,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
 
                 let sequence = self.next_session_id.fetch_add(1, Ordering::Relaxed);
                 let id = format!("cmd-{}-{sequence}", std::process::id());
-                let mut command = shell_command(&request.command);
+                let mut command = shell_command(self.shell, &request.command);
                 if self.strip_sensitive_env.load(Ordering::Acquire) {
                     crate::runtime::privacy::strip_sensitive_env(&mut command);
                 }
@@ -915,7 +929,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
                     .stderr(Stdio::piped())
                     .kill_on_drop(true);
                 let (mut child, job) =
-                    spawn_shell(&mut command).context("start persistent command")?;
+                    spawn_shell(self.shell, &mut command).context("start persistent command")?;
                 let process_id = child.id();
                 let stdin = child
                     .stdin
@@ -1086,6 +1100,16 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
 }
 
 impl LocalToolCommandExecutor {
+    pub(crate) fn with_shell(shell: &'static ToolShell) -> Self {
+        Self {
+            shell,
+            sessions: Arc::default(),
+            tracker: BackgroundProcessTracker::default(),
+            next_session_id: AtomicU64::new(0),
+            strip_sensitive_env: AtomicBool::new(false),
+        }
+    }
+
     async fn start_pty_session(
         &self,
         request: ToolCommandSessionStart,
@@ -1108,7 +1132,7 @@ impl LocalToolCommandExecutor {
             let pair = native_pty_system()
                 .openpty(PtySize::default())
                 .context("open a pseudoterminal")?;
-            let mut command = pty_command(&request.command);
+            let mut command = self.shell.pty_command(&request.command);
             if self.strip_sensitive_env.load(Ordering::Acquire) {
                 crate::runtime::privacy::strip_sensitive_pty_env(&mut command);
             }
@@ -1593,10 +1617,6 @@ where
     });
 }
 
-fn pty_command(command: &str) -> CommandBuilder {
-    tool_shell().pty_command(command)
-}
-
 fn spawn_pty_reader(mut reader: Box<dyn StdRead + Send>, session: Arc<LocalCommandSession>) {
     let (sender, mut receiver) = mpsc::channel::<Vec<u8>>(PTY_READ_QUEUE_CHUNKS);
     std::thread::spawn(move || {
@@ -1905,20 +1925,22 @@ enum OutputCapture {
 }
 
 async fn execute_local_command(
+    shell: &ToolShell,
     request: ToolCommandRequest,
     capture: OutputCapture,
     strip_sensitive_env: bool,
 ) -> Result<CollectedChildOutput> {
-    execute_local_command_stream(request, capture, None, strip_sensitive_env).await
+    execute_local_command_stream(shell, request, capture, None, strip_sensitive_env).await
 }
 
 async fn execute_local_command_stream<'a>(
+    shell: &ToolShell,
     request: ToolCommandRequest,
     capture: OutputCapture,
     on_output: Option<&'a mut ToolCommandOutputCallback<'a>>,
     strip_sensitive_env: bool,
 ) -> Result<CollectedChildOutput> {
-    let mut command = shell_command(&request.command);
+    let mut command = shell_command(shell, &request.command);
     if strip_sensitive_env {
         crate::runtime::privacy::strip_sensitive_env(&mut command);
     }
@@ -1928,7 +1950,7 @@ async fn execute_local_command_stream<'a>(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let (mut child, job) = spawn_shell(&mut command).context("start shell command")?;
+    let (mut child, job) = spawn_shell(shell, &mut command).context("start shell command")?;
     let mut termination_guard = ChildTerminationGuard::new(child.id(), job);
     let output = if let Some(command_timeout) = request.timeout {
         timeout(
@@ -2434,21 +2456,25 @@ fn local_path(path: &ToolPath) -> PathBuf {
     PathBuf::from(path.as_str())
 }
 
-fn shell_command(command: &str) -> Command {
-    let mut process = tool_shell().command(command);
+fn shell_command(shell: &ToolShell, command: &str) -> Command {
+    let mut process = shell.command(command);
     configure_process_group(&mut process);
     process
 }
 
 /// Spawns a shell command; on Windows, inside a job that holds every process
 /// it starts (see the `windows_job` module).
-fn spawn_shell(command: &mut Command) -> std::io::Result<(Child, Option<CommandJob>)> {
+fn spawn_shell(
+    shell: &ToolShell,
+    command: &mut Command,
+) -> std::io::Result<(Child, Option<CommandJob>)> {
     #[cfg(windows)]
     {
-        windows_job::spawn_in_job(command, tool_shell().creation_flags())
+        windows_job::spawn_in_job(command, shell.creation_flags())
     }
     #[cfg(not(windows))]
     {
+        let _ = shell;
         command.spawn().map(|child| (child, None))
     }
 }
