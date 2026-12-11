@@ -393,7 +393,10 @@ fn tree_only_dispatches_navigation_after_confirmation_while_streaming() {
     let target = EntryId::new();
     let mut app = test_app();
     app.keymap = keymap::KeymapCell::new(Some(path.clone()));
-    app.branch_summary_picker = Some(BranchSummaryPicker { target, selected: 0 });
+    app.branch_summary_picker = Some(BranchSummaryPicker {
+        target,
+        selected: 0,
+    });
 
     assert!(matches!(
         handle_key(
@@ -420,7 +423,10 @@ fn tree_only_dispatches_navigation_after_confirmation_while_streaming() {
     ));
     assert!(app.branch_summary_picker.is_none());
 
-    app.branch_summary_picker = Some(BranchSummaryPicker { target, selected: 1 });
+    app.branch_summary_picker = Some(BranchSummaryPicker {
+        target,
+        selected: 1,
+    });
     handle_key(
         &mut app,
         KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE),

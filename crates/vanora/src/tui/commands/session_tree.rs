@@ -1307,8 +1307,14 @@ mod tests {
             .filter_map(|item| item.entry_id)
             .collect::<Vec<_>>();
         let entry = |value: &str| value.parse::<crate::runtime::EntryId>().expect("entry id");
-        assert!(visible.contains(&entry(&errored)), "an errored row stays visible");
-        assert!(visible.contains(&entry(&aborted)), "an aborted row stays visible");
+        assert!(
+            visible.contains(&entry(&errored)),
+            "an errored row stays visible"
+        );
+        assert!(
+            visible.contains(&entry(&aborted)),
+            "an aborted row stays visible"
+        );
         assert!(
             !visible.contains(&entry(&normal)),
             "a plain tool-call-only row stays hidden"

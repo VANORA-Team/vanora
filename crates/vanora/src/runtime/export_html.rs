@@ -1748,12 +1748,8 @@ mod tests {
         write_session_html(&snapshot, &mut output).unwrap();
         let html = String::from_utf8(output).unwrap();
 
-        assert!(html.contains(&format!(
-            "<a href=\"#entry-{deep_entry}\">"
-        )));
-        assert!(html.contains(&format!(
-            "<a href=\"#entry-{active_leaf}\">"
-        )));
+        assert!(html.contains(&format!("<a href=\"#entry-{deep_entry}\">")));
+        assert!(html.contains(&format!("<a href=\"#entry-{active_leaf}\">")));
         assert!(html.contains("nav-entry active leaf"));
         assert_eq!(html.matches("class=\"nav-entry").count(), 17);
         assert!(html.contains("<p>&lt;fork&gt;</p>"));

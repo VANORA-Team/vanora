@@ -898,5 +898,4 @@ mod tests {
         capabilities.edit.min_interval_ms = 1200;
         assert_eq!(edit_interval(&capabilities), Duration::from_millis(1200));
     }
-
 }

@@ -102,5 +102,3 @@ impl Drop for DeferRuntimeDiagnostics {
         }
     }
 }
-
-

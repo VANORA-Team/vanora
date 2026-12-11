@@ -1450,7 +1450,10 @@ mod tests {
         );
         assert_eq!(keymap.action_keys(TOOLS_EXPAND), ["Ctrl++"]);
         // An uppercase base key implies Shift, so both spellings format the same chord.
-        assert_eq!(keymap.action_keys(EDITOR_CURSOR_WORD_LEFT), ["Ctrl+Shift+P"]);
+        assert_eq!(
+            keymap.action_keys(EDITOR_CURSOR_WORD_LEFT),
+            ["Ctrl+Shift+P"]
+        );
         assert_eq!(keymap.action_keys(EDITOR_UNDO), ["Ctrl+Shift+P"]);
 
         for (spec, error) in [
@@ -1483,10 +1486,7 @@ mod tests {
     #[test]
     fn matches_events_with_shifted_letters_and_backtab() {
         let keymap = Keymap::from_definitions(definitions_for(KeybindingPlatform::Standard));
-        let backward = event(
-            KeyCode::Char('P'),
-            KeyModifiers::CONTROL,
-        );
+        let backward = event(KeyCode::Char('P'), KeyModifiers::CONTROL);
         assert!(
             keymap.matches(&backward, MODEL_CYCLE_BACKWARD),
             "an uppercase Char implies Shift even without the SHIFT modifier"

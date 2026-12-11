@@ -583,10 +583,7 @@ fn session_page_lists_cost_per_model_and_a_rebilled_cache_only_when_recorded() {
         ..stats
     };
     let rows = session_page_rows(&mut test_app(), None, stats, 100);
-    assert!(
-        rows.iter().any(|row| row.contains("$0.125")),
-        "{rows:?}"
-    );
+    assert!(rows.iter().any(|row| row.contains("$0.125")), "{rows:?}");
 }
 
 #[test]
@@ -765,10 +762,7 @@ fn hotkeys_command_renders_the_current_keymap() {
 
     let rendered = app.transcript.text.as_str();
     assert!(rendered.contains("F2"), "{rendered}");
-    assert!(
-        rendered.contains("Search the transcript"),
-        "{rendered}"
-    );
+    assert!(rendered.contains("Search the transcript"), "{rendered}");
     assert!(!rendered.contains("Ctrl+Shift+F"), "{rendered}");
     let _ = std::fs::remove_file(path);
 }
@@ -2052,4 +2046,3 @@ fn goal_treats_a_folded_paste_of_a_control_word_as_objective_text() {
     });
     assert!(app.prompt.is_empty());
 }
-

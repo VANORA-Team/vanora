@@ -571,5 +571,4 @@ mod tests {
         assert_eq!(keyboard, KeyboardSupport::Legacy);
         assert_eq!(pending, b"a\x1b[Az");
     }
-
 }

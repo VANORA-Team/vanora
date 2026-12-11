@@ -678,43 +678,19 @@ fn quoted_paste_markers_and_killed_blocks_survive_new_drafts() {
 
     let key = |code, modifiers| KeyEvent::new(code, modifiers);
     // Ctrl+U kills the whole draft; Ctrl+- restores the folded paste markers with the edit.
-    handle_key(
-        &mut app,
-        key(KeyCode::Char('u'), KeyModifiers::CONTROL),
-        80,
-    );
+    handle_key(&mut app, key(KeyCode::Char('u'), KeyModifiers::CONTROL), 80);
     assert_eq!(app.expanded_prompt(), "");
-    handle_key(
-        &mut app,
-        key(KeyCode::Char('-'), KeyModifiers::CONTROL),
-        80,
-    );
+    handle_key(&mut app, key(KeyCode::Char('-'), KeyModifiers::CONTROL), 80);
     assert_eq!(app.expanded_prompt(), original);
 
     // Ctrl+Y yanks the newest killed block and Alt+Y cycles back through the older one.
     app.set_prompt("prior".to_owned());
-    handle_key(
-        &mut app,
-        key(KeyCode::Char('u'), KeyModifiers::CONTROL),
-        80,
-    );
-    handle_key(
-        &mut app,
-        key(KeyCode::Char('y'), KeyModifiers::CONTROL),
-        80,
-    );
+    handle_key(&mut app, key(KeyCode::Char('u'), KeyModifiers::CONTROL), 80);
+    handle_key(&mut app, key(KeyCode::Char('y'), KeyModifiers::CONTROL), 80);
     assert_eq!(app.expanded_prompt(), "prior");
-    handle_key(
-        &mut app,
-        key(KeyCode::Char('y'), KeyModifiers::ALT),
-        80,
-    );
+    handle_key(&mut app, key(KeyCode::Char('y'), KeyModifiers::ALT), 80);
     assert_eq!(app.expanded_prompt(), original);
-    handle_key(
-        &mut app,
-        key(KeyCode::Char('y'), KeyModifiers::ALT),
-        80,
-    );
+    handle_key(&mut app, key(KeyCode::Char('y'), KeyModifiers::ALT), 80);
     assert_eq!(app.expanded_prompt(), "prior");
 }
 
@@ -985,7 +961,9 @@ fn remote_paired_devices_opens_on_one_click() {
 fn remote_advanced_field_click_focuses_and_interface_click_applies() {
     crate::tui::widgets::init_test_theme();
     let mut tab = test_tab(1);
-    tab.app.host_picker = Some(hosts::HostPicker::Advanced(Box::new(hosts::Advanced::open())));
+    tab.app.host_picker = Some(hosts::HostPicker::Advanced(Box::new(
+        hosts::Advanced::open(),
+    )));
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
     let mut frame = terminal.get_frame();
     let click = |row| MouseEvent {

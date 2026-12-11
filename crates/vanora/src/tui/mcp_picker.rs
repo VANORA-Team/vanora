@@ -634,5 +634,4 @@ mod tests {
         assert!(file.read_servers().unwrap().is_empty());
         assert_eq!(app.prompt, "preserved draft");
     }
-
 }

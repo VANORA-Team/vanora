@@ -500,10 +500,7 @@ fn the_panel_shows_tabs_checks_descriptions_and_the_mode() {
     handle_key(&mut app, key(KeyCode::Up), 80);
     let rows = row_texts(&widgets::composer::interaction_banner(&app, 100, 40));
     let title = rows[1].trim_start();
-    assert!(
-        title.starts_with("╭─ ?") && title.contains('✓'),
-        "{title}"
-    );
+    assert!(title.starts_with("╭─ ?") && title.contains('✓'), "{title}");
     assert!(
         rows.iter().any(|row| row.contains("  [x] Auth")),
         "{rows:#?}"

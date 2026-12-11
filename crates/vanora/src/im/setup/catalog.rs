@@ -503,9 +503,13 @@ mod tests {
     #[test]
     fn telegram_tokens_are_checked_for_shape() {
         let telegram = platform("telegram").expect("telegram");
-        let values = |token: &str| BTreeMap::from([("TELEGRAM_BOT_TOKEN".to_owned(), token.to_owned())]);
-        check_values(telegram, &values("123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"))
-            .expect("valid");
+        let values =
+            |token: &str| BTreeMap::from([("TELEGRAM_BOT_TOKEN".to_owned(), token.to_owned())]);
+        check_values(
+            telegram,
+            &values("123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"),
+        )
+        .expect("valid");
         check_values(
             telegram,
             &values("  123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw \n"),

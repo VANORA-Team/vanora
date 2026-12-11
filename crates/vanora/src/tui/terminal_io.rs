@@ -432,7 +432,4 @@ pub(crate) fn terminal_supports_hyperlinks() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    
-
-}
+mod tests {}

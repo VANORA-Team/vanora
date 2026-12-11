@@ -1268,8 +1268,7 @@ mod tests {
         let approved = inspect(source.path())?;
         fs::write(&path, b"other")?;
         let task = tempfile::tempdir()?;
-        prepare(source.path(), task.path(), &approved)
-            .expect_err("content changed after approval");
+        prepare(source.path(), task.path(), &approved).expect_err("content changed after approval");
         assert_eq!(fs::read(path)?, b"other");
         prepare(source.path(), task.path(), &approved)
             .expect_err("a non-empty copy target must be rejected");

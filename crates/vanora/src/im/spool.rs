@@ -112,5 +112,4 @@ mod tests {
         assert_eq!(prune(root.path(), Duration::ZERO, future), 0);
         assert!(pending.is_file());
     }
-
 }

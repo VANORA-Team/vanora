@@ -211,5 +211,9 @@ fn a_selected_path_is_highlighted_on_the_band() {
     app.band_path_selection = Some("/work/vanora".to_owned());
     let selected = style_of_path(&app);
     assert_ne!(plain, selected);
-    assert_ne!(selected.bg, Some(Color::Reset), "the selection paints a background");
+    assert_ne!(
+        selected.bg,
+        Some(Color::Reset),
+        "the selection paints a background"
+    );
 }

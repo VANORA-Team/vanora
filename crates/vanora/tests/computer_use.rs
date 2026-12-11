@@ -23,4 +23,3 @@ fn reports_a_missing_wayland_session_bus() {
         "{stderr}"
     );
 }
-

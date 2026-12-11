@@ -947,7 +947,9 @@ mod tests {
         image::DynamicImage::new_rgba8(1, 1).write_to(&mut png, ImageFormat::Png)?;
         let png = STANDARD.encode(png.into_inner());
         let helper = Helper::spawn(Command::new("/bin/sh").args([
-            "-eu", "-c", r#"
+            "-eu",
+            "-c",
+            r#"
 IFS= read -r request
 printf '%s\n' '{"result":{"screen":false,"input":true,"sessionActive":true,"nativePicker":true}}'
 IFS= read -r request
@@ -957,7 +959,8 @@ printf '{"result":{"png":"%s","x":0,"y":0,"width":1,"height":1,"revision":8}}\n'
 IFS= read -r request
 printf '%s\n' '{"result":null}'
 "#,
-            "fixture", &png,
+            "fixture",
+            &png,
         ]))?;
         let mut backend = MacDesktop::from_helper(helper)?;
         let cancelled = AtomicBool::new(false);

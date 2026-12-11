@@ -2391,8 +2391,7 @@ mod tests {
         // Decode a fixture assembled without encode_vpkg, so a shared encoder
         // and decoder bug cannot make both sides agree.
         let readme = b"# Demo\n".to_vec();
-        let manifest =
-            br#"{"apiVersion":2,"id":"demo","name":"demo","version":"0.1.0"}"#.to_vec();
+        let manifest = br#"{"apiVersion":2,"id":"demo","name":"demo","version":"0.1.0"}"#.to_vec();
         let fixture_header = json!({
             "formatVersion": 1,
             "id": "demo",

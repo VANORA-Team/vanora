@@ -2515,4 +2515,3 @@ fn frame_viewport_insets_all_four_edges_and_degrades_on_tiny_terminals() {
     );
     assert!(tiny_rows[7].starts_with('╰') && tiny_rows[7].ends_with('╯'));
 }
-

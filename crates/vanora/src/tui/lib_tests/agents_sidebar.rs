@@ -1678,4 +1678,3 @@ fn background_processes_stay_out_of_the_sidebar_but_keep_their_page() {
         Some(Action::Subagent(SessionSettingRequest::StopProcess { ref session_id })) if session_id == "7"
     ));
 }
-

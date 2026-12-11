@@ -155,11 +155,7 @@ mod tests {
             // only failure that carries a source position here.
             let probe = json!({ "type": name }).to_string();
             if let Err(error) = serde_json::from_str::<RpcCommand>(&probe) {
-                assert_eq!(
-                    error.line(),
-                    0,
-                    "{name} is not an RPC command: {error}"
-                );
+                assert_eq!(error.line(), 0, "{name} is not an RPC command: {error}");
             }
         }
         let unique = RPC_COMMAND_TYPES
