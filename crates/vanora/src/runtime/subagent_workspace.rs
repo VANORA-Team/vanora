@@ -47,7 +47,9 @@ const PRUNED_MARKER: &str = ".pruned";
 const SNAPSHOT_EXCLUDES: &[&str] = &[
     ":(exclude,glob)**/.vanora/sessions/**",
     ":(exclude,glob)**/.vanora/grants.sqlite*",
+    ":(exclude,glob)**/.vanora/state.sqlite*",
     ":(exclude,glob)**/.vanora/durable.sqlite*",
+    ":(exclude,glob)**/.vanora/run/**",
     // Project-local configuration may contain provider endpoint credentials;
     // the child currently does not consume these files.
     ":(exclude,glob)**/.vanora/mcp.json",
@@ -1272,6 +1274,7 @@ fn is_private_snapshot_path(path: &[u8]) -> bool {
             && (matches!(
                 pair[1],
                 "sessions"
+                    | "run"
                     | "logs"
                     | "tokens"
                     | "subagents"
@@ -1280,6 +1283,7 @@ fn is_private_snapshot_path(path: &[u8]) -> bool {
                     | "models.json"
                     | "models-store.json"
             ) || pair[1].starts_with("grants.sqlite")
+                || pair[1].starts_with("state.sqlite")
                 || pair[1].starts_with("durable.sqlite")
                 || pair[1].contains("token"))
     });

@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand};
     version,
     about = "Run and control the user-level Vanora server that outlives the TUI",
     after_help = "The server publishes its URL, owner token, and PID to $VANORA_DAEMON_FILE, \
-                  or ~/.vanora/daemon.json when that is unset. `vanora --daemon` starts it on \
+                  or ~/.vanora/run/daemon.json when that is unset. `vanora --daemon` starts it on \
                   demand and attaches to a new session, so goal continuation keeps running \
                   after the TUI exits."
 )]
@@ -47,6 +47,9 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<Exit
     let path = crate::runtime::daemon::daemon_file_path()?;
     match DaemonArgs::parse_from(argv).command {
         DaemonCommand::Start => {
+            crate::runtime::storage::migration::require_ready(
+                &crate::runtime::resolve_agent_dir()?
+            )?;
             start_daemon(&path, &["--listen".into(), "127.0.0.1:0".into()], None).await?;
             Ok(ExitCode::SUCCESS)
         }
@@ -228,6 +231,11 @@ pub(crate) fn live_daemon_endpoint(
 
 /// The daemon's standard output and standard error, next to its endpoint.
 fn daemon_log_path(path: &Path) -> PathBuf {
+    if let Ok(directory) = crate::runtime::resolve_agent_dir()
+        && crate::runtime::daemon::default_daemon_path(&directory) == path
+    {
+        return directory.join("logs").join("daemon.log");
+    }
     path.with_file_name("daemon.log")
 }
 

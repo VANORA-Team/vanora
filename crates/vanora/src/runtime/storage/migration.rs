@@ -1,0 +1,844 @@
+//! One-time migration from split Vanora state files to the current storage layout.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, OpenOptions},
+    io::{ErrorKind, Write},
+    net::IpAddr,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, TransactionBehavior, params};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
+
+use crate::runtime::{SessionId, SessionStore, daemon, settings, team, workflow};
+use crate::server::DatabaseLock;
+
+use super::{cache, state};
+
+const LEGACY_DATABASES: &[&str] = &["grants.sqlite", "host-tasks.sqlite", "rpc-requests.sqlite"];
+const LEGACY_JSON: &[&str] = &[
+    "workspace-trust.json",
+    "paired-hosts.json",
+    "grants.relay-identity.json",
+    "remote.json",
+    "models-store.json",
+    "vanora-catalog-cache.json",
+    "terminal-colors.json",
+    "daemon.json.relay-active.json",
+    "daemon.json.relay-identity.json",
+    "daemon.json.remote-host-config.json",
+    "daemon.json.lan-discovery.json",
+    "daemon.json.lan-interfaces.json",
+];
+
+#[derive(Debug, Default)]
+pub(crate) struct Report {
+    pub checkpoints: usize,
+    pub retired_files: usize,
+}
+
+pub(crate) fn require_ready(directory: &Path) -> Result<()> {
+    if LEGACY_DATABASES
+        .iter()
+        .chain(LEGACY_JSON)
+        .any(|name| directory.join(name).exists())
+        || has_workflows(&directory.join("sessions"))?
+        || has_legacy_teams(directory)?
+    {
+        bail!(
+            "Vanora storage at {} needs upgrading. Close Vanora processes and run `vanora migrate --agent-dir {}`.",
+            directory.display(),
+            directory.display(),
+        );
+    }
+    Ok(())
+}
+
+fn has_legacy_teams(directory: &Path) -> Result<bool> {
+    for root in team_roots(directory)? {
+        if root.join("tasks.json").try_exists()?
+            || entries(&root.join("sessions"))?
+                .iter()
+                .any(|path| is_json(path))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn require_session_store_ready(store: &SessionStore) -> Result<()> {
+    ensure!(
+        !has_workflows(store.sessions_dir())?,
+        "migrate Workflow history with `vanora migrate --sessions-dir {}`",
+        store.sessions_dir().display(),
+    );
+    Ok(())
+}
+
+fn has_workflows(sessions: &Path) -> Result<bool> {
+    for directory in entries(&sessions.join(".workflows"))? {
+        if directory.is_dir() && entries(&directory)?.iter().any(|path| is_json(path)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn is_json(path: &Path) -> bool {
+    path.is_file() && path.extension().is_some_and(|ext| ext == "json")
+}
+
+pub(crate) fn migrate(directory: &Path, sessions_dir: Option<&Path>) -> Result<Report> {
+    if !directory.try_exists()? && sessions_dir.is_none() {
+        return Ok(Report::default());
+    }
+    fs::create_dir_all(directory)?;
+    // Gate Core recovery while the legacy databases and transcripts are being read.
+    let _core = lock(&directory.join("state.sqlite.lock"))?;
+    let _daemon = lock_if_present(&directory.join("daemon.json.lock"))?;
+    let current_daemon = daemon::default_daemon_path(directory);
+    for path in [directory.join("daemon.json"), current_daemon] {
+        if let Some(endpoint) = daemon::read_daemon_endpoint(&path)? {
+            ensure!(
+                !daemon::endpoint_owner_is_live(&endpoint),
+                "stop the Vanora daemon before migration"
+            );
+        }
+    }
+    let _legacy_locks = LEGACY_DATABASES
+        .iter()
+        .map(|name| lock_if_present(&directory.join(format!("{name}.lock"))))
+        .collect::<Result<Vec<_>>>()?;
+    let _profile_locks = [
+        "paired-hosts.lock",
+        "workspace-trust.lock",
+        "daemon.json.remote-host-config.json.lock",
+    ]
+    .iter()
+    .map(|name| lock_if_present(&directory.join(name)))
+    .collect::<Result<Vec<_>>>()?;
+
+    let store = SessionStore::from_data_dir(directory);
+    let mut stores = vec![store];
+    if let Some(directory) = sessions_dir {
+        let resolved = dunce::canonicalize(directory)?;
+        if dunce::canonicalize(stores[0].sessions_dir()).as_ref().ok() != Some(&resolved) {
+            stores.push(SessionStore::from_sessions_dir(resolved));
+        }
+    }
+    let sessions = stores
+        .iter()
+        .map(SessionStore::list_session_ids)
+        .collect::<Result<Vec<_>, _>>()?;
+    let _writers = stores
+        .iter()
+        .zip(&sessions)
+        .flat_map(|(store, ids)| ids.iter().map(|id| store.try_session_writer(*id)))
+        .collect::<Result<Vec<_>, _>>()
+        .context("close the Vanora sessions using this data directory")?;
+
+    let mut retiring = Vec::new();
+    import_state(directory, &mut retiring)?;
+    for store in &stores {
+        if has_workflows(store.sessions_dir())? {
+            let mut connection = state::open(&store.workflow_database())?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            import_workflows(&transaction, store, &mut retiring)?;
+            transaction.commit()?;
+        }
+    }
+    import_cache(directory, &mut retiring)?;
+    import_remote_settings(directory, &mut retiring)?;
+    import_identity_files(directory, &mut retiring)?;
+    let mut report = Report::default();
+    for (store, ids) in stores.iter().zip(&sessions) {
+        for id in ids {
+            report.checkpoints += store
+                .migrate_workspace_checkpoints(*id)
+                .with_context(|| format!("migrate checkpoints in session {id}"))?;
+        }
+        clear_unused_session_locks(store, ids)?;
+    }
+    for path in &retiring {
+        report.retired_files += usize::from(remove_file(path)?);
+    }
+    remove_empty_legacy_directories(directory, &stores)?;
+    Ok(report)
+}
+
+fn lock(path: &Path) -> Result<DatabaseLock> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    DatabaseLock::try_acquire(file)
+        .with_context(|| format!("close the Vanora process holding {}", path.display()))
+}
+
+fn lock_if_present(path: &Path) -> Result<Option<DatabaseLock>> {
+    path.try_exists()?.then(|| lock(path)).transpose()
+}
+
+fn remove_file(path: &Path) -> Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("retire {}", path.display())),
+    }
+}
+
+fn contents<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .with_context(|| format!("read legacy JSON {}", path.display())),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+    }
+}
+
+fn entries(directory: &Path) -> Result<Vec<PathBuf>> {
+    match fs::read_dir(directory) {
+        Ok(entries) => Ok(entries
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<std::io::Result<_>>()?),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error).with_context(|| format!("read {}", directory.display())),
+    }
+}
+
+fn import_state(directory: &Path, retiring: &mut Vec<PathBuf>) -> Result<()> {
+    let mut connection = state::open(&state::path(directory))?;
+    for name in LEGACY_DATABASES {
+        let source = directory.join(name);
+        if source.try_exists()? {
+            import_sqlite(&mut connection, &source, name)
+                .with_context(|| format!("import {}", source.display()))?;
+            retiring.push(source);
+        }
+        for suffix in ["-wal", "-shm", ".lock"] {
+            retiring.push(directory.join(format!("{name}{suffix}")));
+        }
+    }
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let trust = directory.join("workspace-trust.json");
+    if let Some(decisions) = contents::<BTreeMap<String, bool>>(&trust)? {
+        for (workspace, trusted) in decisions {
+            transaction.execute(
+                "INSERT INTO workspace_trust VALUES (?1, ?2) ON CONFLICT(workspace) DO NOTHING",
+                params![workspace, trusted],
+            )?;
+            let saved: bool = transaction.query_row(
+                "SELECT trusted FROM workspace_trust WHERE workspace = ?1",
+                [&workspace],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                saved == trusted,
+                "conflicting trust decision for {workspace}"
+            );
+        }
+        retiring.extend([trust, directory.join("workspace-trust.lock")]);
+    }
+    let hosts = directory.join("paired-hosts.json");
+    if let Some(profiles) = contents::<BTreeMap<String, Value>>(&hosts)? {
+        for (name, profile) in profiles {
+            let payload = serde_json::to_string(&profile)?;
+            transaction.execute(
+                "INSERT INTO paired_hosts VALUES (?1, ?2) ON CONFLICT(name) DO NOTHING",
+                params![name, payload],
+            )?;
+            let saved: String = transaction.query_row(
+                "SELECT credentials FROM paired_hosts WHERE name = ?1",
+                [&name],
+                |row| row.get(0),
+            )?;
+            ensure!(
+                serde_json::from_str::<Value>(&saved)? == profile,
+                "conflicting paired host {name}"
+            );
+        }
+        retiring.extend([hosts, directory.join("paired-hosts.lock")]);
+    }
+    let relay = directory.join("grants.relay-identity.json");
+    if let Some(identity) = contents::<crate::client::relay::RelayHostIdentity>(&relay)? {
+        let payload = serde_json::to_string(&identity)?;
+        transaction.execute(
+            "INSERT INTO relay_identity VALUES (1, ?1) ON CONFLICT(id) DO NOTHING",
+            [&payload],
+        )?;
+        let saved: String = transaction.query_row(
+            "SELECT identity FROM relay_identity WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        ensure!(saved == payload, "conflicting Relay host identity");
+        retiring.push(relay);
+    }
+    import_teams(&transaction, directory, retiring)?;
+    transaction.commit()?;
+    Ok(())
+}
+
+fn import_sqlite(connection: &mut Connection, path: &Path, name: &str) -> Result<()> {
+    let absolute = dunce::canonicalize(path)?;
+    let mut source =
+        url::Url::from_file_path(absolute).map_err(|_| anyhow::anyhow!("invalid database path"))?;
+    source.set_query(Some("mode=ro"));
+    connection.execute("ATTACH DATABASE ?1 AS legacy", [source.as_str()])?;
+    let result = (|| -> Result<()> {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tables: &[&str] = match name {
+            "grants.sqlite" => &[
+                "session_grants",
+                "lan_invitation",
+                "lan_devices",
+                "desktop_shared_sessions",
+            ],
+            "host-tasks.sqlite" => &["host_tasks", "host_task_directory_identities"],
+            "rpc-requests.sqlite" => &[
+                "rpc_requests",
+                "session_runs",
+                "session_archives",
+                "session_requests",
+                "session_request_tombstones",
+            ],
+            _ => unreachable!("unknown legacy database"),
+        };
+        validate_tables(&transaction, tables)?;
+        match name {
+            "grants.sqlite" => {
+                let mut query = transaction
+                    .prepare("SELECT name FROM pragma_table_info('session_grants', 'legacy')")?;
+                let columns = query
+                    .query_map([], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<HashSet<_>>>()?;
+                drop(query);
+                ensure!(!columns.is_empty(), "missing session grants table");
+                let destinations = "grant_id, session_id, permission, token_hash, created_at_ms, revoked_at_ms, expires_at_ms, participant_name";
+                let expiry = if columns.contains("expires_at_ms") {
+                    "expires_at_ms"
+                } else {
+                    "NULL"
+                };
+                let participant = if columns.contains("participant_name") {
+                    "participant_name"
+                } else {
+                    "NULL"
+                };
+                let source = format!(
+                    "grant_id, session_id, permission, token_hash, created_at_ms, revoked_at_ms, {expiry}, {participant}"
+                );
+                import_table(&transaction, "session_grants", destinations, &source)?;
+                for table in ["lan_invitation", "lan_devices", "desktop_shared_sessions"] {
+                    import_table(&transaction, table, "*", "*")?;
+                }
+            }
+            "host-tasks.sqlite" => {
+                import_table(&transaction, "host_tasks", "*", "*")?;
+                import_table(&transaction, "host_task_directory_identities", "*", "*")?;
+            }
+            "rpc-requests.sqlite" => {
+                for table in [
+                    "rpc_requests",
+                    "session_runs",
+                    "session_archives",
+                    "session_requests",
+                    "session_request_tombstones",
+                ] {
+                    import_table(&transaction, table, "*", "*")?;
+                }
+            }
+            _ => unreachable!("unknown legacy database"),
+        }
+        transaction.commit()?;
+        Ok(())
+    })();
+    let detach = connection.execute("DETACH DATABASE legacy", []);
+    result?;
+    detach?;
+    Ok(())
+}
+
+fn validate_tables(connection: &Connection, expected: &[&str]) -> Result<()> {
+    let mut statement = connection.prepare(
+        "SELECT name FROM legacy.sqlite_schema WHERE type = 'table' AND name NOT GLOB 'sqlite_*'",
+    )?;
+    let tables = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    ensure!(
+        tables.contains(expected[0]),
+        "missing legacy table {}",
+        expected[0]
+    );
+    for table in tables {
+        ensure!(
+            expected.contains(&table.as_str()),
+            "unrecognized legacy table {table}"
+        );
+    }
+    Ok(())
+}
+
+fn import_table(connection: &Connection, table: &str, columns: &str, source: &str) -> Result<()> {
+    let exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM legacy.sqlite_schema WHERE type = 'table' AND name = ?1)",
+        [table],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(());
+    }
+    let target = if columns == "*" {
+        format!("main.{table}")
+    } else {
+        format!("main.{table} ({columns})")
+    };
+    connection.execute(
+        &format!("INSERT INTO {target} SELECT {source} FROM legacy.{table} WHERE 1 ON CONFLICT DO NOTHING"),
+        [],
+    )?;
+    let missing: bool = connection.query_row(
+        &format!("SELECT EXISTS(SELECT {source} FROM legacy.{table} EXCEPT SELECT {columns} FROM main.{table})"),
+        [], |row| row.get(0),
+    )?;
+    ensure!(!missing, "conflicting rows in {table}");
+    Ok(())
+}
+
+fn import_workflows(
+    connection: &Connection,
+    store: &SessionStore,
+    retiring: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let mut directories = entries(&store.sessions_dir().join(".workflows"))?;
+    directories.sort();
+    for directory in directories
+        .into_iter()
+        .filter(|directory| directory.is_dir())
+    {
+        let id: SessionId = directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("invalid workflow session directory")?
+            .parse()?;
+        for path in entries(&directory)?
+            .into_iter()
+            .filter(|path| is_json(path))
+        {
+            workflow::import_record(connection, id, &fs::read(&path)?)
+                .with_context(|| format!("import {}", path.display()))?;
+            retiring.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn team_roots(directory: &Path) -> Result<Vec<PathBuf>> {
+    let legacy = directory.join("team");
+    let mut roots = entries(&legacy.join("teams"))?
+        .into_iter()
+        .filter(|path| path.is_dir())
+        .collect::<Vec<_>>();
+    if legacy.try_exists()? {
+        roots.push(legacy);
+    }
+    Ok(roots)
+}
+
+fn import_teams(
+    connection: &Connection,
+    directory: &Path,
+    retiring: &mut Vec<PathBuf>,
+) -> Result<()> {
+    for root in team_roots(directory)? {
+        let members = root.join("sessions");
+        let board = root.join("tasks.json");
+        if board.try_exists()? {
+            // The old flat board predates team scopes. Give it a named team.
+            let name = if root == directory.join("team") {
+                "legacy"
+            } else {
+                root.file_name()
+                    .and_then(|name| name.to_str())
+                    .context("invalid team name")?
+            };
+            team::import_board(connection, name, &fs::read(&board)?, members.is_dir())?;
+            retiring.extend([board, root.join("tasks.lock")]);
+        }
+        for registration in entries(&members)?.into_iter().filter(|path| is_json(path)) {
+            if let Some(record) = contents::<Value>(&registration)? {
+                if let Some(pid) = record
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|pid| u32::try_from(pid).ok())
+                {
+                    let updated_at = record
+                        .get("updated_at")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    ensure!(
+                        !daemon::endpoint_is_live(pid)
+                            || updated_at.saturating_add(team::SESSION_TTL_SECS) < now_secs(),
+                        "close the live Team session registered in {}",
+                        registration.display()
+                    );
+                }
+                retiring.push(registration);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Deserialize)]
+struct LegacyVanoraCatalog {
+    version: u32,
+    entries: Vec<LegacyCatalogEntry>,
+}
+
+#[derive(Deserialize)]
+struct LegacyCatalogEntry {
+    credential: String,
+    models: Vec<crate::runtime::ModelRecord>,
+}
+
+fn import_cache(directory: &Path, retiring: &mut Vec<PathBuf>) -> Result<()> {
+    let provider_path = directory.join("models-store.json");
+    let vanora_path = directory.join("vanora-catalog-cache.json");
+    let palette_path = directory.join("terminal-colors.json");
+    let providers = contents::<BTreeMap<String, Value>>(&provider_path)?;
+    let vanora = contents::<LegacyVanoraCatalog>(&vanora_path)?;
+    let palette = contents::<Value>(&palette_path)?;
+    let radius = super::super::provider::legacy_radius_catalog_at(directory)?;
+    if providers.is_none() && vanora.is_none() && palette.is_none() && radius.is_none() {
+        return Ok(());
+    }
+    let mut connection = cache::open(&cache::path(directory))?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(providers) = providers {
+        for (provider, payload) in providers {
+            let legacy_radius = provider == "radius"
+                && ["etag", "lastModified"]
+                    .iter()
+                    .any(|key| payload.get(key).is_some_and(|value| !value.is_null()));
+            if provider != "vanora" && !legacy_radius {
+                cache::put_catalog(&transaction, &provider, "", &payload)?;
+            }
+        }
+        retiring.push(provider_path);
+    }
+    if let Some(radius) = radius {
+        let has_catalog: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM model_catalogs WHERE provider = 'radius' AND credential_scope = '')",
+            [], |row| row.get(0),
+        )?;
+        if !has_catalog {
+            cache::put_catalog(&transaction, "radius", "", &radius)?;
+        }
+    }
+    if let Some(vanora) = vanora {
+        ensure!(
+            vanora.version == 1,
+            "unsupported Vanora catalog version {}",
+            vanora.version
+        );
+        for entry in vanora.entries.into_iter().take(8).rev() {
+            ensure!(
+                entry.credential.len() == 64
+                    && entry
+                        .credential
+                        .bytes()
+                        .all(|digit| digit.is_ascii_hexdigit()),
+                "invalid credential fingerprint in legacy model cache"
+            );
+            cache::put_catalog(
+                &transaction,
+                "vanora",
+                &entry.credential.to_ascii_lowercase(),
+                &entry.models,
+            )?;
+        }
+        retiring.push(vanora_path);
+    }
+    if let Some(palette) = palette {
+        transaction.execute(
+            "INSERT INTO terminal_palette VALUES (1, ?1) ON CONFLICT(id) DO NOTHING",
+            [serde_json::to_string(&palette)?],
+        )?;
+        retiring.push(palette_path);
+    }
+    transaction.commit()?;
+    Ok(())
+}
+
+fn import_remote_settings(directory: &Path, retiring: &mut Vec<PathBuf>) -> Result<()> {
+    let remote_path = directory.join("remote.json");
+    let old_host = directory.join("daemon.json.remote-host-config.json");
+    let interfaces = directory.join("daemon.json.lan-interfaces.json");
+    let discovery = directory.join("daemon.json.lan-discovery.json");
+    let old_identity = directory.join("daemon.json.relay-identity.json");
+
+    let mut remote = contents::<Map<String, Value>>(&remote_path)?.unwrap_or_default();
+    let host = contents::<Map<String, Value>>(&old_host)?;
+    let interfaces_value = contents::<Vec<String>>(&interfaces)?;
+    if let Some(host) = &host {
+        for (old, new) in [
+            ("host_name", "hostname"),
+            (
+                "auto_approve_same_account",
+                "relay_auto_approve_same_account",
+            ),
+        ] {
+            if let Some(value) = host.get(old) {
+                remote.entry(new).or_insert_with(|| value.clone());
+            }
+        }
+        if let Some(url) = host.get("relay").and_then(|relay| relay.get("url")) {
+            remote.entry("relay_url").or_insert_with(|| url.clone());
+        }
+    }
+    if let Some([interface]) = interfaces_value.as_deref() {
+        remote
+            .entry("listen")
+            .or_insert_with(|| serde_json::json!({"interface": interface, "port": 7717}));
+    }
+    if !remote.is_empty() {
+        settings::edit_settings_value_at(&directory.join("settings.json"), "remote", |current| {
+            let mut merged = current
+                .as_ref()
+                .map(|value| {
+                    value
+                        .as_object()
+                        .cloned()
+                        .context("saved remote settings must be an object")
+                })
+                .transpose()?
+                .unwrap_or_default();
+            for (key, value) in remote {
+                ensure!(
+                    merged.get(&key).is_none_or(|saved| saved == &value),
+                    "conflicting remote setting {key}"
+                );
+                merged.insert(key, value);
+            }
+            let merged = Value::Object(merged);
+            serde_json::from_value::<crate::tui::RemoteOptions>(merged.clone())?;
+            *current = Some(merged);
+            Ok(())
+        })?;
+    }
+    // Earlier builds used a different Relay identity and allowed multiple selectable
+    // interfaces. Preserve these inputs for inspection in the private state database.
+    let archive = serde_json::json!({
+        "host": host,
+        "interfaces": interfaces_value,
+        "discovery": contents::<bool>(&discovery)?,
+        "relay_identity": contents::<Value>(&old_identity)?,
+    });
+    if archive
+        .as_object()
+        .is_some_and(|fields| fields.values().any(|value| !value.is_null()))
+    {
+        state::open(&state::path(directory))?.execute(
+            "INSERT INTO migrated_remote VALUES (1, ?1) ON CONFLICT(id) DO NOTHING",
+            [serde_json::to_string(&archive)?],
+        )?;
+    }
+    // The newer remote file takes precedence. Retire its older sources first so
+    // a retry after interrupted cleanup will not import the superseded values.
+    for path in [old_host, interfaces, discovery, old_identity, remote_path] {
+        if path.try_exists()? {
+            retiring.push(path);
+        }
+    }
+    for file in ["daemon.json", "daemon.json.relay-active.json"] {
+        let path = directory.join(file);
+        if path.try_exists()? {
+            if let Some(pid) = contents::<Value>(&path)?
+                .and_then(|value| value.get("pid")?.as_u64())
+                .and_then(|pid| u32::try_from(pid).ok())
+            {
+                ensure!(
+                    !daemon::endpoint_is_live(pid),
+                    "stop the Vanora process registered in {}",
+                    path.display()
+                );
+            }
+            retiring.push(path);
+        }
+    }
+    retiring.extend([
+        directory.join("daemon.json.lock"),
+        directory.join("daemon.json.remote-host-config.json.lock"),
+    ]);
+    Ok(())
+}
+
+fn import_identity_files(directory: &Path, retiring: &mut Vec<PathBuf>) -> Result<()> {
+    for source in entries(directory)? {
+        if let Some(ip) = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("daemon.json.lan-"))
+            .and_then(|name| name.strip_suffix(".pem"))
+        {
+            let ip: IpAddr = ip
+                .replace('_', ":")
+                .parse()
+                .context("invalid legacy LAN certificate address")?;
+            let identity = fs::read(&source)?;
+            copy_private(&daemon::lan_identity_path(directory, ip), &identity)?;
+            retiring.push(source);
+        }
+    }
+    let generic = directory.join("daemon.json.lan.pem");
+    if generic.try_exists()? {
+        let identity = fs::read(&generic)?;
+        let already_migrated = entries(&directory.join("identity"))?.iter().any(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("lan-") && name.ends_with(".pem"))
+                && fs::read(path).is_ok_and(|bytes| bytes == identity)
+        });
+        if !already_migrated {
+            copy_private(&directory.join("identity/legacy-lan.pem"), &identity)?;
+        }
+        retiring.push(generic);
+    }
+    let log = directory.join("daemon.log");
+    if log.try_exists()? {
+        copy_private(&directory.join("logs/daemon.log"), &fs::read(&log)?)?;
+        retiring.push(log);
+    }
+    Ok(())
+}
+
+fn copy_private(path: &Path, data: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("missing migration destination directory")?;
+    fs::create_dir_all(parent)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(data)?;
+    temporary.as_file().sync_all()?;
+    match temporary.persist_noclobber(path) {
+        Ok(_) => crate::runtime::undo_snapshot::sync_directory(parent),
+        Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
+            ensure!(
+                fs::read(path)? == data,
+                "conflicting migration destination {}",
+                path.display()
+            );
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn remove_empty_legacy_directories(directory: &Path, stores: &[SessionStore]) -> Result<()> {
+    let mut roots = Vec::new();
+    for store in stores {
+        let workflows = store.sessions_dir().join(".workflows");
+        roots.extend(entries(&workflows)?);
+        roots.push(workflows);
+    }
+    roots.extend(
+        team_roots(directory)?
+            .into_iter()
+            .map(|path| path.join("sessions")),
+    );
+    for path in roots {
+        if path.is_dir() && entries(&path)?.is_empty() {
+            fs::remove_dir(&path)?;
+        }
+    }
+    Ok(())
+}
+
+fn clear_unused_session_locks(store: &SessionStore, sessions: &[SessionId]) -> Result<()> {
+    let sessions = sessions.iter().copied().collect::<HashSet<_>>();
+    for path in entries(store.sessions_dir())? {
+        let Some(id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| {
+                name.strip_suffix(".writer.lock")
+                    .or_else(|| name.strip_suffix(".lock"))
+            })
+            .and_then(|id| id.parse::<SessionId>().ok())
+        else {
+            continue;
+        };
+        if !sessions.contains(&id) && !store.session_path(id).try_exists()? {
+            let _file = lock(&path)?;
+            remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::workspace_trust::WorkspaceTrustStore;
+    use serde_json::json;
+
+    #[test]
+    fn storage_migration_retains_legacy_files_until_conflicts_are_resolved() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let workspace = dunce::canonicalize(root)?;
+        let legacy_trust = root.join("workspace-trust.json");
+        fs::write(
+            &legacy_trust,
+            serde_json::to_vec(&BTreeMap::from([(workspace, true)]))?,
+        )?;
+        let remote = root.join("remote.json");
+        fs::write(&remote, br#"{"hostname":"example"}"#)?;
+        let model_store = root.join("models-store.json");
+        let catalog = json!({"models": []});
+        fs::write(
+            &model_store,
+            serde_json::to_vec(&json!({"openai": catalog}))?,
+        )?;
+        let trust = WorkspaceTrustStore::new(root);
+        trust.set(root, false)?;
+
+        assert!(require_ready(root).is_err());
+        assert!(
+            migrate(root, None)
+                .unwrap_err()
+                .to_string()
+                .contains("conflicting trust")
+        );
+        assert!(legacy_trust.is_file() && remote.is_file() && model_store.is_file());
+        assert_eq!(trust.status(root)?.trusted, Some(false));
+
+        trust.set(root, true)?;
+        migrate(root, None)?;
+        require_ready(root)?;
+        assert_eq!(trust.status(root)?.trusted, Some(true));
+        assert_eq!(
+            settings::read_user_settings_value(&root.join("settings.json"), "remote")?,
+            Some(json!({"hostname": "example"}))
+        );
+        assert_eq!(cache::catalog(&cache::path(root), "openai")?, Some(catalog));
+        Ok(())
+    }
+}

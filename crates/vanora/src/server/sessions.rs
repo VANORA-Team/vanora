@@ -361,6 +361,16 @@ impl SessionSupervisor {
         Ok(())
     }
 
+    pub(super) fn core_database(&self, path: &Path) -> Result<super::sync::CoreDatabase> {
+        if let Some(factory) = &self.rpc_request_store {
+            let store = factory.open()?;
+            if store.core().path() == path {
+                return Ok(store.core().clone());
+            }
+        }
+        super::sync::CoreDatabase::acquire(path)
+    }
+
     fn operation_gate(&self, session_id: SessionId) -> Arc<Semaphore> {
         let mut operation_gates = mutex_lock(&self.operation_gates);
         if operation_gates.len() >= SESSION_GATE_PRUNE_THRESHOLD {
@@ -863,7 +873,7 @@ impl SessionManager {
         });
         Self {
             supervisor: SessionSupervisor::with_rpc_request_store(
-                database_directory.join("rpc-requests.sqlite"),
+                crate::runtime::storage::state::path(&database_directory),
                 user_config_dir.join("settings.json"),
             ),
             store,

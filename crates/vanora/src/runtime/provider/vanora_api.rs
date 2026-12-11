@@ -2,8 +2,6 @@
 
 use std::{
     collections::{HashMap, VecDeque},
-    fs,
-    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -13,13 +11,13 @@ use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::future::BoxFuture;
 use reqwest::{StatusCode, Url};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use crate::runtime::{
-    ModelRecord, PlanQuota, PlanQuotaWindow, model_catalog::parse_provider_catalog,
+    ModelRecord, PlanQuota, PlanQuotaWindow, model_catalog::parse_provider_catalog, storage::cache,
 };
 
 pub(crate) const ID: &str = "vanora";
@@ -37,8 +35,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const PLAN_QUOTA_TTL: Duration = Duration::from_secs(60);
 const MAX_CATALOGS: usize = 8;
 const MAX_PLAN_QUOTAS: usize = 16;
-const CACHE_FILE_NAME: &str = "vanora-catalog-cache.json";
-const CACHE_VERSION: u32 = 1;
 
 type Catalog = Arc<[ModelRecord]>;
 
@@ -49,40 +45,17 @@ struct CatalogEntry {
 
 struct CatalogStore {
     loaded_path: Option<PathBuf>,
-    loaded_stamp: Option<CatalogFileStamp>,
+    connection: Option<rusqlite::Connection>,
+    data_version: Option<i64>,
     entries: VecDeque<CatalogEntry>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CatalogFileStamp {
-    modified: Option<SystemTime>,
-    len: u64,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-impl CatalogFileStamp {
-    fn from_metadata(metadata: fs::Metadata) -> Self {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Self {
-            modified: metadata.modified().ok(),
-            len: metadata.len(),
-            #[cfg(unix)]
-            dev: metadata.dev(),
-            #[cfg(unix)]
-            ino: metadata.ino(),
-        }
-    }
 }
 
 impl CatalogStore {
     const fn new() -> Self {
         Self {
             loaded_path: None,
-            loaded_stamp: None,
+            connection: None,
+            data_version: None,
             entries: VecDeque::new(),
         }
     }
@@ -90,21 +63,27 @@ impl CatalogStore {
     fn ensure_loaded(&mut self, path: Option<&Path>) {
         if self.loaded_path.as_deref() != path {
             self.loaded_path = path.map(Path::to_path_buf);
-            self.loaded_stamp = None;
+            self.connection = None;
+            self.data_version = None;
             self.entries.clear();
         }
-        let Some(path) = path else {
+        if self.connection.is_none()
+            && let Some(path) = path
+        {
+            self.connection = cache::open_existing(path).ok().flatten();
+        }
+        let Some(connection) = &self.connection else {
             return;
         };
-        let stamp = fs::metadata(path).ok().map(CatalogFileStamp::from_metadata);
-        // `vanora update --models` can replace the cache while a TUI or server still
-        // holds the previous catalog. Keep the last usable entries if a read fails.
-        if stamp.is_some()
-            && stamp != self.loaded_stamp
-            && let Some(entries) = read_disk_cache(path)
+        let version = connection
+            .pragma_query_value(None, "data_version", |row| row.get(0))
+            .ok();
+        if version.is_some()
+            && version != self.data_version
+            && let Ok(entries) = read_catalogs(connection)
         {
             self.entries = entries;
-            self.loaded_stamp = stamp;
+            self.data_version = version;
         }
     }
 
@@ -138,39 +117,42 @@ impl CatalogStore {
     fn remember(&mut self, path: Option<&Path>, credential: &str, models: Vec<ModelRecord>) {
         self.ensure_loaded(path);
         let fingerprint = credential_fingerprint(credential);
+        if self.connection.is_none()
+            && let Some(path) = path
+        {
+            self.connection = cache::open(path).ok();
+        }
+        if let Some(connection) = &mut self.connection {
+            if let Err(error) = cache::put_scoped_catalog(
+                connection,
+                ID,
+                &encode_hex_32(&fingerprint),
+                &models,
+                MAX_CATALOGS,
+            ) {
+                log::warn!("vanora: cannot save model catalog cache: {error:#}");
+            } else {
+                self.data_version = None;
+            }
+        }
         self.entries.retain(|entry| entry.credential != fingerprint);
         self.entries.push_front(CatalogEntry {
             credential: fingerprint,
             models: models.into(),
         });
         self.entries.truncate(MAX_CATALOGS);
-        if let Some(path) = path
-            && let Ok(stamp) = write_disk_cache(path, &self.entries)
-        {
-            self.loaded_stamp = stamp;
-        }
     }
 
     fn forget(&mut self, path: Option<&Path>) {
+        self.ensure_loaded(path);
         self.entries.clear();
-        self.loaded_path = None;
-        self.loaded_stamp = None;
-        if let Some(path) = path {
-            let _ = fs::remove_file(path);
+        if let Some(connection) = &self.connection
+            && let Err(error) =
+                connection.execute("DELETE FROM model_catalogs WHERE provider = ?1", [ID])
+        {
+            log::warn!("vanora: cannot clear model catalog cache: {error:#}");
         }
     }
-}
-
-#[derive(Deserialize, Serialize)]
-struct DiskCatalogCache {
-    version: u32,
-    entries: Vec<DiskCatalogEntry>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct DiskCatalogEntry {
-    credential: String,
-    models: Vec<ModelRecord>,
 }
 
 static CATALOGS: Mutex<CatalogStore> = Mutex::new(CatalogStore::new());
@@ -178,7 +160,7 @@ static CATALOGS: Mutex<CatalogStore> = Mutex::new(CatalogStore::new());
 fn cache_path() -> Option<PathBuf> {
     crate::runtime::resolve_agent_dir()
         .ok()
-        .map(|directory| directory.join(CACHE_FILE_NAME))
+        .map(|directory| cache::path(&directory))
 }
 
 /// Key cached Vanora catalogs by OAuth session ID when available so rotating
@@ -226,60 +208,26 @@ fn decode_hex_32(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn read_disk_cache(path: &Path) -> Option<VecDeque<CatalogEntry>> {
-    let bytes = fs::read(path).ok()?;
-    let cache: DiskCatalogCache = serde_json::from_slice(&bytes).ok()?;
-    if cache.version != CACHE_VERSION {
-        return None;
-    }
+fn read_catalogs(connection: &rusqlite::Connection) -> Result<VecDeque<CatalogEntry>> {
+    let mut statement = connection.prepare(
+        "SELECT credential_scope, payload FROM model_catalogs WHERE provider = ?1
+         ORDER BY recency DESC LIMIT ?2",
+    )?;
+    let mut rows = statement.query(rusqlite::params![ID, MAX_CATALOGS])?;
     let mut entries = VecDeque::new();
-    for entry in cache.entries.into_iter().take(MAX_CATALOGS) {
-        let Some(credential) = decode_hex_32(&entry.credential) else {
+    while let Some(row) = rows.next()? {
+        let key: String = row.get(0)?;
+        let Some(credential) = decode_hex_32(&key) else {
             continue;
         };
+        let payload: String = row.get(1)?;
+        let models: Vec<ModelRecord> = serde_json::from_str(&payload)?;
         entries.push_back(CatalogEntry {
             credential,
-            models: entry.models.into(),
+            models: models.into(),
         });
     }
-    Some(entries)
-}
-
-fn write_disk_cache(
-    path: &Path,
-    entries: &VecDeque<CatalogEntry>,
-) -> Result<Option<CatalogFileStamp>> {
-    let Some(parent) = path.parent() else {
-        return Ok(None);
-    };
-    fs::create_dir_all(parent)?;
-    let payload = DiskCatalogCache {
-        version: CACHE_VERSION,
-        entries: entries
-            .iter()
-            .map(|entry| DiskCatalogEntry {
-                credential: encode_hex_32(&entry.credential),
-                models: entry.models.to_vec(),
-            })
-            .collect(),
-    };
-    let bytes = serde_json::to_vec(&payload)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    temp.write_all(&bytes)?;
-    temp.as_file().sync_all()?;
-    let stamp = temp
-        .as_file()
-        .metadata()
-        .ok()
-        .map(CatalogFileStamp::from_metadata);
-    temp.persist(path)?;
-    Ok(stamp)
+    Ok(entries)
 }
 
 /// The synchronous picker can identify models without resolving a credential.
@@ -973,7 +921,7 @@ mod tests {
     #[test]
     fn vanora_catalog_persists_on_disk_and_survives_oauth_token_rotation() {
         let directory = tempfile::tempdir().unwrap();
-        let cache_file = directory.path().join(CACHE_FILE_NAME);
+        let cache_file = cache::path(directory.path());
         let models = parse_models(json!({
             "models": [{ "id": "cached-vanora-model", "api": "openai-responses" }]
         }))
@@ -1000,10 +948,17 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777;
+            let mode = std::fs::metadata(&cache_file).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
-        let raw = fs::read_to_string(&cache_file).unwrap();
+        let connection = cache::open(&cache_file).unwrap();
+        let raw: String = connection
+            .query_row(
+                "SELECT credential_scope || payload FROM model_catalogs WHERE provider = ?1",
+                [ID],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert!(
             !raw.contains(&oauth_v1),
             "disk cache must never store raw credentials"
@@ -1026,7 +981,6 @@ mod tests {
         assert!(plan_auth("sk-vanora-key", Some("https://proxy.example/v1")).is_none());
 
         reader.forget(Some(&cache_file));
-        assert!(!cache_file.exists());
         assert!(
             reader
                 .catalog_for_credential(Some(&cache_file), &oauth_v2)
@@ -1035,9 +989,9 @@ mod tests {
     }
 
     #[test]
-    fn vanora_catalog_reloads_when_another_process_replaces_the_cache() {
+    fn vanora_catalog_observes_updates_without_discarding_other_credentials() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join(CACHE_FILE_NAME);
+        let path = cache::path(directory.path());
         let credential = "fixture-key";
         let models = |api| {
             parse_models(json!({
@@ -1057,34 +1011,18 @@ mod tests {
         };
         assert_eq!(cached_api(&mut reader), "openai-completions");
 
-        fs::write(&path, b"{").unwrap();
-        assert_eq!(cached_api(&mut reader), "openai-completions");
-
+        let other_key = "other-key";
+        let mut other_writer = CatalogStore::new();
+        other_writer.remember(Some(&path), other_key, models("openai-completions"));
         writer.remember(Some(&path), credential, models("openai-responses"));
         assert_eq!(cached_api(&mut reader), "openai-responses");
-
-        // Equal-length atomic replacements within the same timestamp tick must
-        // still invalidate the cache stamp on Unix via inode identity.
-        #[cfg(unix)]
-        {
-            let before_stamp = CatalogFileStamp::from_metadata(fs::metadata(&path).unwrap());
-            let renamed = parse_models(json!({
-                "models": [{ "id": "current-mode2", "api": "openai-responses" }]
-            }))
-            .unwrap();
-            writer.remember(Some(&path), credential, renamed);
-            let after_stamp = CatalogFileStamp::from_metadata(fs::metadata(&path).unwrap());
-            assert_eq!(before_stamp.len, after_stamp.len);
-            assert_ne!(before_stamp.ino, after_stamp.ino);
-            assert_ne!(before_stamp, after_stamp);
-            assert_eq!(
-                reader
-                    .catalog_for_credential(Some(&path), credential)
-                    .unwrap()[0]
-                    .id,
-                "current-mode2"
-            );
-        }
+        assert_eq!(
+            reader
+                .catalog_for_credential(Some(&path), other_key)
+                .unwrap()[0]
+                .api,
+            "openai-completions"
+        );
     }
 
     #[test]

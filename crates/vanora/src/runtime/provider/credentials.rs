@@ -1096,21 +1096,33 @@ fn provider_env_from_credential(value: Option<&Value>) -> ProviderEnv {
 /// The current model store keeps this catalog separately. This accessor lets
 /// Vanora migrate credentials written by the earlier Radius implementation.
 pub fn load_legacy_radius_gateway_config() -> Result<Option<RadiusGatewayConfig>> {
-    let Some(location) = auth_location_for("radius")? else {
-        return Ok(None);
-    };
-    let Some(credential) = location.data.get("radius").and_then(Value::as_object) else {
-        return Ok(None);
-    };
+    Ok(legacy_radius_config(auth_location_for("radius")?))
+}
+
+pub(crate) fn legacy_radius_catalog_at(directory: &Path) -> Result<Option<Value>> {
+    let location = auth_location_for_paths(
+        &directory.join("auth.json"),
+        &directory.join("agent/auth.json"),
+        "radius",
+    )?;
+    Ok(legacy_radius_config(location).map(|config| {
+        let models = super::radius_gateway_models("radius", &config);
+        let images = super::radius_gateway_image_models("radius", &config);
+        let classifiers = super::radius_gateway_classifier_models("radius", &config);
+        super::radius_typed_models_store_entry(&models, &images, &classifiers, 0)
+    }))
+}
+
+fn legacy_radius_config(location: Option<LocatedAuth>) -> Option<RadiusGatewayConfig> {
+    let location = location?;
+    let credential = location.data.get("radius").and_then(Value::as_object)?;
     if credential.get("type").and_then(Value::as_str) != Some("oauth") {
-        return Ok(None);
+        return None;
     }
-    let Some(config) = credential.get("gatewayConfig").cloned() else {
-        return Ok(None);
-    };
+    let config = credential.get("gatewayConfig").cloned()?;
     // An invalid legacy gatewayConfig is treated as absent, so ignore
     // malformed cached data here as well.
-    Ok(super::radius_config::parse_radius_gateway_config(config).ok())
+    super::radius_config::parse_radius_gateway_config(config).ok()
 }
 
 /// Resolve a stored credential while applying per-request provider environment

@@ -5,25 +5,22 @@
 //! the database stores only their SHA-256 digests.
 
 use std::{
-    fs::{self, OpenOptions},
-    path::{Path, PathBuf},
     str::FromStr,
     sync::{Mutex, MutexGuard, atomic::AtomicI64},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::runtime::SessionId;
-use crate::server::sync::DatabaseLock;
+use crate::runtime::{SessionId, storage::state};
+use crate::server::sync::CoreDatabase;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 3;
 const BEARER_TOKEN_PREFIX: &str = "vgr_";
 
-const SCHEMA_SQL: &str = r#"
+pub(super) const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS session_grants (
     grant_id TEXT PRIMARY KEY NOT NULL,
     session_id TEXT NOT NULL,
@@ -37,6 +34,11 @@ CREATE TABLE IF NOT EXISTS session_grants (
 CREATE INDEX IF NOT EXISTS session_grants_by_active_session
     ON session_grants(session_id, created_at_ms, grant_id)
     WHERE revoked_at_ms IS NULL;
+CREATE TABLE IF NOT EXISTS desktop_shared_sessions (session_id TEXT PRIMARY KEY NOT NULL);
+CREATE INDEX IF NOT EXISTS session_grants_by_full_session
+    ON session_grants(session_id) WHERE permission = 'full';
+CREATE INDEX IF NOT EXISTS session_grants_by_collaborator_session
+    ON session_grants(session_id) WHERE permission IN ('message', 'full');
 "#;
 
 /// Stable identifier for a session grant.
@@ -131,66 +133,25 @@ pub(crate) struct CreatedSessionGrant {
     pub(crate) bearer_token: String,
 }
 
-/// SQLite-backed session grants. One exclusive lock file prevents multiple
-/// server processes from opening the same grant database; a mutex serializes
-/// connection access among tasks in this process.
+/// Session grants share the Core database and its ownership lease.
 pub(crate) struct SessionGrantStore {
     // Keep the connection alive until before the process lock is released.
     connection: Mutex<Connection>,
-    _process_lock: DatabaseLock,
-    database_path: PathBuf,
+    core: CoreDatabase,
     pub(crate) last_pairing_cleanup_ms: AtomicI64,
 }
 
 impl SessionGrantStore {
-    /// Open or initialize the grant database at `database_path`.
-    ///
-    /// The parent directory is created if needed. Callers should pass a path
-    /// inside the intended `.vanora` data directory.
-    pub(crate) fn open(database_path: impl AsRef<Path>) -> Result<Self> {
-        let database_path = database_path.as_ref().to_path_buf();
-        if let Some(parent) = database_path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("create grants database directory {}", parent.display())
-            })?;
-        }
+    #[cfg(test)]
+    pub(crate) fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        Self::open_in(CoreDatabase::acquire(path.as_ref())?)
+    }
 
-        let lock_path = lock_path_for(&database_path);
-        let process_lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .with_context(|| format!("open grants database lock {}", lock_path.display()))?;
-        let process_lock = DatabaseLock::try_acquire(process_lock).with_context(|| {
-            format!(
-                "grants database is already open: {}",
-                database_path.display()
-            )
-        })?;
-
-        let mut connection = Connection::open(&database_path)
-            .with_context(|| format!("open grants database {}", database_path.display()))?;
-        connection.busy_timeout(std::time::Duration::from_secs(5))?;
-        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
-        initialize_schema(&mut connection)?;
-        connection.execute_batch(crate::server::pairing::SCHEMA_SQL)?;
-        connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS desktop_shared_sessions (session_id TEXT PRIMARY KEY NOT NULL); \
-             CREATE INDEX IF NOT EXISTS session_grants_by_full_session \
-             ON session_grants(session_id) WHERE permission = 'full'; \
-             CREATE INDEX IF NOT EXISTS session_grants_by_collaborator_session \
-             ON session_grants(session_id) WHERE permission IN ('message', 'full');",
-        )?;
-
+    pub(super) fn open_in(core: CoreDatabase) -> Result<Self> {
+        let connection = state::open(core.path())?;
         Ok(Self {
             connection: Mutex::new(connection),
-            _process_lock: process_lock,
-            database_path,
+            core,
             last_pairing_cleanup_ms: AtomicI64::new(0),
         })
     }
@@ -250,7 +211,7 @@ impl SessionGrantStore {
             .with_context(|| {
                 format!(
                     "persist grant for session {session_id} in {}",
-                    self.database_path.display()
+                    self.core.path().display()
                 )
             })?;
         transaction.commit()?;
@@ -286,7 +247,7 @@ impl SessionGrantStore {
             .query_row(params![digest.as_slice(), now_ms], read_grant_row)
             .optional()
             .with_context(|| {
-                format!("look up session grant in {}", self.database_path.display())
+                format!("look up session grant in {}", self.core.path().display())
             })?;
         raw.map(RawSessionGrant::decode).transpose()
     }
@@ -361,10 +322,7 @@ impl SessionGrantStore {
         rows.map(|row| {
             let raw_id = row?;
             SessionId::from_str(&raw_id).with_context(|| {
-                format!(
-                    "decode session ID stored in {}",
-                    self.database_path.display()
-                )
+                format!("decode session ID stored in {}", self.core.path().display())
             })
         })
         .collect()
@@ -400,10 +358,7 @@ impl SessionGrantStore {
         )?;
         transaction.commit()?;
         let session_id = SessionId::from_str(&raw_session_id).with_context(|| {
-            format!(
-                "decode session ID stored in {}",
-                self.database_path.display()
-            )
+            format!("decode session ID stored in {}", self.core.path().display())
         })?;
         Ok(Some(session_id))
     }
@@ -412,7 +367,7 @@ impl SessionGrantStore {
         self.connection.lock().map_err(|_| {
             anyhow::anyhow!(
                 "grants database connection lock was poisoned: {}",
-                self.database_path.display()
+                self.core.path().display()
             )
         })
     }
@@ -475,103 +430,6 @@ fn read_grant_row(row: &Row<'_>) -> rusqlite::Result<RawSessionGrant> {
     })
 }
 
-fn initialize_schema(connection: &mut Connection) -> Result<()> {
-    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    match version {
-        SCHEMA_VERSION => Ok(()),
-        0 => {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            transaction.execute_batch(SCHEMA_SQL)?;
-            migrate_expiry_column(&transaction)?;
-            migrate_v2_to_v3(&transaction)?;
-            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            transaction.commit()?;
-            Ok(())
-        }
-        1 => {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            migrate_expiry_column(&transaction)?;
-            migrate_v2_to_v3(&transaction)?;
-            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            transaction.commit()?;
-            Ok(())
-        }
-        2 => {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            migrate_v2_to_v3(&transaction)?;
-            transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-            transaction.commit()?;
-            Ok(())
-        }
-        version if version > SCHEMA_VERSION => bail!(
-            "grants database schema version {version} is newer than supported version {SCHEMA_VERSION}"
-        ),
-        version => bail!("no migration is available for grants database schema version {version}"),
-    }
-}
-
-fn migrate_v2_to_v3(connection: &Connection) -> Result<()> {
-    let has_participant_column = {
-        let mut statement = connection.prepare("PRAGMA table_info(session_grants)")?;
-        let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
-        columns
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .iter()
-            .any(|column| column == "participant_name")
-    };
-    if has_participant_column {
-        return Ok(());
-    }
-    // SQLite cannot widen a CHECK constraint in place, so rebuild the table
-    // inside the enclosing immediate transaction to add `'message'` and
-    // `participant_name`.
-    connection.execute_batch(
-        r#"
-        CREATE TABLE session_grants_v3 (
-            grant_id TEXT PRIMARY KEY NOT NULL,
-            session_id TEXT NOT NULL,
-            permission TEXT NOT NULL CHECK (permission IN ('view', 'message', 'full')),
-            token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32),
-            created_at_ms INTEGER NOT NULL CHECK (created_at_ms >= 0),
-            revoked_at_ms INTEGER CHECK (revoked_at_ms IS NULL OR revoked_at_ms >= 0),
-            expires_at_ms INTEGER CHECK (expires_at_ms IS NULL OR expires_at_ms >= 0),
-            participant_name TEXT
-        );
-        INSERT INTO session_grants_v3
-            (grant_id, session_id, permission, token_hash, created_at_ms, revoked_at_ms, expires_at_ms, participant_name)
-        SELECT grant_id, session_id, permission, token_hash, created_at_ms, revoked_at_ms, expires_at_ms, NULL
-        FROM session_grants;
-        DROP TABLE session_grants;
-        ALTER TABLE session_grants_v3 RENAME TO session_grants;
-        CREATE INDEX IF NOT EXISTS session_grants_by_active_session
-            ON session_grants(session_id, created_at_ms, grant_id)
-            WHERE revoked_at_ms IS NULL;
-        "#,
-    )?;
-    Ok(())
-}
-
-fn migrate_expiry_column(connection: &Connection) -> Result<()> {
-    let has_expiry_column = {
-        let mut statement = connection.prepare("PRAGMA table_info(session_grants)")?;
-        let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
-        columns
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .iter()
-            .any(|column| column == "expires_at_ms")
-    };
-    if !has_expiry_column {
-        connection.execute_batch(
-            "ALTER TABLE session_grants ADD COLUMN expires_at_ms INTEGER \
-             CHECK (expires_at_ms IS NULL OR expires_at_ms >= 0);",
-        )?;
-    }
-    Ok(())
-}
-
 fn checked_expiry_at_ms(created_at_ms: i64, expires_in_ms: u64) -> Result<i64> {
     if expires_in_ms == 0 {
         return Err(anyhow::Error::new(InvalidGrantExpiry));
@@ -606,12 +464,6 @@ impl std::fmt::Display for InvalidGrantExpiry {
 }
 
 impl std::error::Error for InvalidGrantExpiry {}
-
-fn lock_path_for(database_path: &Path) -> PathBuf {
-    let mut path = database_path.as_os_str().to_owned();
-    path.push(".lock");
-    PathBuf::from(path)
-}
 
 fn new_bearer_token() -> String {
     format!(
@@ -669,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v2_database_to_v3_and_supports_message_grants_with_participant_names() {
+    fn migrates_legacy_grants_and_preserves_participant_attribution() {
         let directory = tempfile::tempdir().unwrap();
         let database = directory.path().join("grants.sqlite");
         let existing_session = SessionId::new();
@@ -708,7 +560,8 @@ mod tests {
                 .unwrap();
         }
 
-        let store = SessionGrantStore::open(&database).unwrap();
+        crate::runtime::storage::migration::migrate(directory.path(), None).unwrap();
+        let store = SessionGrantStore::open(state::path(directory.path())).unwrap();
         let migrated = store.lookup_token(&existing_token).unwrap().unwrap();
         assert_eq!(migrated.id, existing_grant_id);
         assert_eq!(migrated.permission, SessionGrantPermission::View);

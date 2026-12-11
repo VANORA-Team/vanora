@@ -2,7 +2,6 @@
 
 use std::{
     collections::BTreeMap,
-    fs, io,
     net::{IpAddr, SocketAddr},
     path::Path,
 };
@@ -20,7 +19,7 @@ const DEFAULTS: [&str; 2] = ["Default Relay", "System hostname"];
 const DEFAULT_PORT: u16 = 7717;
 
 /// Preferences shared by the remote menu and the Core launcher.
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RemoteOptions {
     pub relay_url: Option<String>,
     pub hostname: Option<String>,
@@ -29,7 +28,7 @@ pub struct RemoteOptions {
     listen: Option<Listen>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(untagged)]
 enum Listen {
     Interface {
@@ -52,13 +51,12 @@ impl Listen {
 
 impl RemoteOptions {
     pub fn load() -> Result<Self> {
-        let path = user_config_dir()?.join("remote.json");
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("read remote settings from {}", path.display())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
-        }
+        let path = user_config_dir()?.join("settings.json");
+        crate::runtime::read_user_settings_value(&path, "remote")?
+            .map(serde_json::from_value)
+            .transpose()
+            .map(Option::unwrap_or_default)
+            .context("read remote settings")
     }
 
     /// Resolve an interface's current IP each time the Core starts.
@@ -87,13 +85,12 @@ impl RemoteOptions {
     }
 
     fn save(&self, directory: &Path) -> Result<()> {
-        fs::create_dir_all(directory)?;
-        let file = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer_pretty(file.as_file(), self)?;
-        file.as_file().sync_all()?;
-        file.persist(directory.join("remote.json"))
-            .context("save remote settings")?;
-        Ok(())
+        let value = if self == &Self::default() {
+            None
+        } else {
+            Some(serde_json::to_value(self)?)
+        };
+        crate::runtime::set_settings_value_at(&directory.join("settings.json"), "remote", value)
     }
 }
 

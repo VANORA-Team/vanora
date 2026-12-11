@@ -874,7 +874,7 @@ impl AgentSession {
         let directory = self
             .persistence
             .as_ref()
-            .map(|persistence| persistence.store.workflow_directory(persistence.id));
+            .map(|persistence| persistence.store.workflow_storage(persistence.id));
         self.workflows.restore_history(directory, &self.messages);
     }
 

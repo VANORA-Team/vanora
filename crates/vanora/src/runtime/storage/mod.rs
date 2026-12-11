@@ -9,5 +9,8 @@
 //! interactive coding-agent history, while a Durable harness is a transactional
 //! scheduler whose work can resume after a process restart.
 
+pub(crate) mod cache;
 pub mod durable;
+pub(crate) mod migration;
+pub(crate) mod state;
 pub mod transcript;

@@ -2,7 +2,6 @@
 
 use std::{
     collections::HashSet,
-    fs::OpenOptions,
     path::Path,
     sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -15,13 +14,12 @@ use crate::protocol::{
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use crate::server::sync::{DatabaseLock, mutex_lock};
+use crate::runtime::storage::state;
+use crate::server::sync::{CoreDatabase, mutex_lock};
 
 use super::DirectoryIdentity;
 
-pub(super) const DATABASE_NAME: &str = "host-tasks.sqlite";
-
-const SCHEMA: &str = "
+pub(in crate::server) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS host_tasks (
     id TEXT PRIMARY KEY,
     fingerprint BLOB NOT NULL,
@@ -41,7 +39,7 @@ CREATE TABLE IF NOT EXISTS host_task_directory_identities (
 
 pub(super) struct Store {
     connection: Mutex<Connection>,
-    _runner_lock: DatabaseLock,
+    _core: CoreDatabase,
 }
 
 pub(super) enum Reservation {
@@ -57,22 +55,12 @@ pub(super) fn now_ms() -> u64 {
 }
 
 impl Store {
-    pub(super) fn open(path: &Path) -> Result<Self> {
-        let runner_lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path.with_extension("sqlite.lock"))?;
-        let runner_lock = DatabaseLock::try_acquire(runner_lock)
-            .context("another Core owns the Host task runner")?;
-        let connection = Connection::open(path).context("open Host task database")?;
-        connection.busy_timeout(Duration::from_secs(5))?;
-        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
-        connection.execute_batch(SCHEMA)?;
+    pub(super) fn open(core: CoreDatabase) -> Result<Self> {
+        let connection = state::open(core.path())?;
+        connection.execute_batch("PRAGMA foreign_keys=ON;")?;
         let store = Self {
             connection: Mutex::new(connection),
-            _runner_lock: runner_lock,
+            _core: core,
         };
         store.recover()?;
         Ok(store)

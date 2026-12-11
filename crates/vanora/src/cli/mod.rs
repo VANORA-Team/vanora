@@ -571,13 +571,44 @@ fn tui_requested(argv: &[OsString], stdin_is_terminal: bool, stdout_is_terminal:
     crate::tui::is_interactive_invocation(argv.iter().cloned())
 }
 
+#[derive(Debug, Parser)]
+#[command(
+    bin_name = "vanora migrate",
+    about = "Migrate local Vanora storage to the current format"
+)]
+struct MigrateArgs {
+    /// Vanora data directory. Defaults to VANORA_AGENT_DIR or ~/.vanora.
+    #[arg(long, value_name = "DIR")]
+    agent_dir: Option<PathBuf>,
+    /// Also migrate a directory supplied by sessionDir.
+    #[arg(long, value_name = "DIR")]
+    sessions_dir: Option<PathBuf>,
+}
+
 async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
+    if argv.get(1).is_some_and(|argument| argument == "migrate") {
+        let args = MigrateArgs::parse_from(argv.into_iter().skip(1));
+        crate::runtime::set_agent_dir_override(args.agent_dir);
+        let directory = user_config_dir()?;
+        let report = tokio::task::spawn_blocking(move || {
+            crate::runtime::storage::migration::migrate(&directory, args.sessions_dir.as_deref())
+        })
+        .await??;
+        println!(
+            "Migrated {} workspace checkpoints and retired {} legacy files.",
+            report.checkpoints, report.retired_files
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+
     if argv
         .get(1)
         .is_some_and(|argument| argument == "workspace-trust")
     {
         let args = WorkspaceTrustArgs::parse_from(argv.into_iter().skip(1));
-        let store = crate::runtime::workspace_trust::WorkspaceTrustStore::new(user_config_dir()?);
+        let config_dir = user_config_dir()?;
+        crate::runtime::storage::migration::require_ready(&config_dir)?;
+        let store = crate::runtime::workspace_trust::WorkspaceTrustStore::new(config_dir);
         let rows = match args.action {
             WorkspaceTrustAction::Status => vec![store.status(&args.workspace)?],
             WorkspaceTrustAction::Trust => vec![store.set(&args.workspace, true)?],
@@ -622,6 +653,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
         .is_some_and(|argument| argument == "remote-control")
     {
         let args = remote_control::RemoteControlArgs::parse_from(argv.into_iter().skip(1));
+        crate::runtime::storage::migration::require_ready(&user_config_dir()?)?;
         return remote_control::run(args).await;
     }
 
@@ -629,6 +661,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
         if argv.get(2).is_none_or(|argument| argument != "--models") {
             bail!("usage: vanora update --models");
         }
+        crate::runtime::storage::migration::require_ready(&user_config_dir()?)?;
         update_model_catalogs().await?;
         return Ok(ExitCode::SUCCESS);
     }
@@ -1691,6 +1724,7 @@ fn load_workspace_settings(
     workspace: &Path,
     user_config_dir: &Path,
 ) -> Result<(VanoraSettings, bool)> {
+    crate::runtime::storage::migration::require_ready(user_config_dir)?;
     let trust = crate::runtime::workspace_trust::WorkspaceTrustStore::new(user_config_dir)
         .status(workspace)?;
     let settings = if trust.allows_project_resources() {

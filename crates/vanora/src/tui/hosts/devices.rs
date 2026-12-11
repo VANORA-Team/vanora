@@ -178,7 +178,7 @@ pub(crate) fn open(
     tab: &mut Tab,
     events: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
-    let list = DeviceList::new(paired_hosts_path().and_then(|path| read_paired_hosts(&path)));
+    let list = DeviceList::new(paired_hosts_database().and_then(|path| read_paired_hosts(&path)));
     let request = list.request;
     tab.app.host_picker = Some(HostPicker::PairedDevices(Box::new(list)));
     let events = events.clone();

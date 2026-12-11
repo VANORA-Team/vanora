@@ -38,9 +38,9 @@ impl Drop for WorkspaceLock {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Capture {
-    tree: String,
+    pub(crate) tree: String,
     pub(crate) position: GitPosition,
     pub(crate) incomplete: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -60,6 +60,37 @@ impl Capture {
             .chain(other.omitted.keys())
             .find(|path| self.omitted.get(*path) != other.omitted.get(*path))
             .map(|path| format!("Unsupported workspace path changed: {path}"))
+    }
+
+    pub(crate) fn pack(mut self) -> PackedCapture {
+        let mut modes = BTreeMap::<u32, Vec<String>>::new();
+        for (path, mode) in std::mem::take(&mut self.permissions) {
+            modes.entry(mode).or_default().push(path);
+        }
+        PackedCapture {
+            snapshot: self,
+            modes: modes.into_iter().collect(),
+        }
+    }
+}
+
+/// Git tree modes are the default. Store exact permission exceptions grouped by mode.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PackedCapture {
+    #[serde(flatten)]
+    snapshot: Capture,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) modes: Vec<(u32, Vec<String>)>,
+}
+
+impl PackedCapture {
+    pub(crate) fn unpack(mut self) -> Capture {
+        self.snapshot.permissions = self
+            .modes
+            .into_iter()
+            .flat_map(|(mode, paths)| paths.into_iter().map(move |path| (path, mode)))
+            .collect();
+        self.snapshot
     }
 }
 

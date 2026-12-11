@@ -53,6 +53,14 @@ pub(crate) use http::{
     read_saved_http_session, saved_session_access_error, session_http_error_response,
 };
 pub(crate) use sessions::{EVENT_JOURNAL_MAX_RECORD_BYTES, SessionAccessError, select_fork_target};
+pub(crate) use sync::DatabaseLock;
+
+pub(crate) fn initialize_state_schema(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(grants::SCHEMA_SQL)?;
+    connection.execute_batch(pairing::SCHEMA_SQL)?;
+    connection.execute_batch(host_tasks::SCHEMA)?;
+    rpc_request_store::initialize_schema(connection)
+}
 
 #[cfg(test)]
 mod tests {

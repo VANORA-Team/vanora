@@ -5,8 +5,8 @@
 //! process boundaries. A session is no team member until it joins: the reader joins with
 //! `/team join`, and the agent joins the first time it messages another session or works the
 //! shared task board. Each team keeps its own directory, `<data>/team/teams/<key>/`, where
-//! `sessions/<id>.json` registers a member, `inboxes/<id>.jsonl` holds its mail and `tasks.json`
-//! the shared board. A team is the workspace's unless the reader names one, so sessions in
+//! `inboxes/<id>.jsonl` holds its mail. The user state database stores the shared board and
+//! member registrations by team. A team is the workspace's unless the reader names one, so sessions in
 //! unrelated projects never see each other, and a session that joined no team sees no team.
 //!
 //! A member's registration lives as long as the member: a heartbeat keeps it fresh, says whether
@@ -23,10 +23,13 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use super::storage::state;
 use serde::{Deserialize, Serialize};
 
 /// How long a registration stays listed without a refresh: a few missed heartbeats.
-const SESSION_TTL_SECS: u64 = 120;
+pub(super) const SESSION_TTL_SECS: u64 = 120;
 
 /// How often a member refreshes its registration.
 const HEARTBEAT_SECS: u64 = 30;
@@ -267,29 +270,28 @@ impl Drop for Member {
         if let Some(heartbeat) = self.heartbeat.take() {
             heartbeat.abort();
         }
-        // Only take the registration and its tasks away while they still
-        // name this process: another live process can represent the same
-        // session id in this team, and deleting its registration or releasing
-        // its tasks would corrupt its standing on the board.
-        if member_registration_is_ours(&self.root, &self.id) {
-            let _ = fs::remove_file(sessions_dir(&self.root).join(format!("{}.json", self.id)));
-            let _ = release_member_tasks(&self.root, &self.id);
-        }
+        let _ = unregister(&self.root, &self.id);
     }
 }
 
-/// Whether the session's registration on this team board still belongs to this
-/// process, or no longer exists. A record naming another process, or one that
-/// fails to decode, is left alone: protecting a live peer outweighs cleaning
-/// up an unreadable file.
-fn member_registration_is_ours(root: &Path, id: &str) -> bool {
-    let Ok(bytes) = fs::read(sessions_dir(root).join(format!("{id}.json"))) else {
-        return true;
+fn unregister(root: &Path, id: &str) -> Result<()> {
+    let (path, team) = team_storage(root);
+    let Some(mut connection) = state::open_existing(&path)? else {
+        return Ok(());
     };
-    match serde_json::from_slice::<StoredTeamSession>(&bytes) {
-        Ok(stored) => stored.pid == Some(std::process::id()),
-        Err(_) => false,
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if member_registration(&transaction, team, id)?
+        .is_some_and(|record| record.pid != Some(std::process::id()))
+    {
+        return Ok(());
     }
+    transaction.execute(
+        "DELETE FROM team_members WHERE team = ?1 AND id = ?2",
+        params![team, id],
+    )?;
+    release_member_tasks(&transaction, team, id)?;
+    transaction.commit()?;
+    Ok(())
 }
 
 impl TeamMembership {
@@ -693,12 +695,42 @@ fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn sessions_dir(root: &Path) -> PathBuf {
-    root.join("sessions")
+fn team_storage(root: &Path) -> (PathBuf, &str) {
+    if let Some(base) = root
+        .parent()
+        .filter(|p| p.ends_with("teams"))
+        .and_then(Path::parent)
+        && let Some(team) = root.file_name().and_then(std::ffi::OsStr::to_str)
+    {
+        let directory = if base.ends_with("team") {
+            base.parent().unwrap_or(base)
+        } else {
+            base
+        };
+        return (state::path(directory), team);
+    }
+    (state::path(root), "")
 }
 
 fn inboxes_dir(root: &Path) -> PathBuf {
     root.join("inboxes")
+}
+
+fn member_registration(
+    connection: &Connection,
+    team: &str,
+    id: &str,
+) -> Result<Option<StoredTeamSession>> {
+    let record: Option<String> = connection
+        .query_row(
+            "SELECT registration FROM team_members WHERE team = ?1 AND id = ?2",
+            params![team, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(record
+        .map(|record| serde_json::from_str(&record))
+        .transpose()?)
 }
 
 /// Write `session`'s registration into the team at `root`, replacing the one before.
@@ -709,22 +741,29 @@ fn write_registration(
     restricted_desktop: bool,
 ) -> Result<()> {
     validate_id(&session.id)?;
-    let directory = sessions_dir(root);
-    fs::create_dir_all(&directory)
-        .with_context(|| format!("create team sessions {}", directory.display()))?;
-    let path = directory.join(format!("{}.json", session.id));
-    let mut temporary = tempfile::NamedTempFile::new_in(&directory)
-        .with_context(|| format!("create a registration in {}", directory.display()))?;
+    let (path, team) = team_storage(root);
+    let mut connection = state::open(&path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let stored = StoredTeamSession {
         session: session.clone(),
         pid,
         restricted_desktop,
     };
-    serde_json::to_writer(temporary.as_file_mut(), &stored)
-        .with_context(|| format!("write team session {}", temporary.path().display()))?;
-    temporary
-        .persist(&path)
-        .with_context(|| format!("publish team session {}", path.display()))?;
+    transaction.execute(
+        "INSERT OR IGNORE INTO team_rosters (team) VALUES (?1)",
+        [team],
+    )?;
+    transaction.execute(
+        "INSERT INTO team_members (team, id, updated_at, registration) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(team, id) DO UPDATE SET updated_at = excluded.updated_at, registration = excluded.registration",
+        params![team, session.id, session.updated_at, serde_json::to_string(&stored)?],
+    )?;
+    // Sweep all teams so a team with no remaining members is also reclaimed.
+    transaction.execute(
+        "DELETE FROM team_members WHERE updated_at < ?1",
+        [now().saturating_sub(SESSION_TTL_SECS)],
+    )?;
+    transaction.commit()?;
     Ok(())
 }
 
@@ -749,49 +788,48 @@ pub(crate) fn register_named(root: &Path, id: &str, name: Option<&str>) -> Resul
 /// Register the session `id` in the team at `root`, keeping the name it registered before.
 #[cfg(test)]
 pub(crate) fn register(root: &Path, id: &str) -> Result<()> {
-    let name = fs::read(sessions_dir(root).join(format!("{id}.json")))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<StoredTeamSession>(&bytes).ok())
-        .and_then(|stored| stored.session.name);
+    let (path, team) = team_storage(root);
+    let name = if let Some(connection) = state::open_existing(&path)? {
+        member_registration(&connection, team, id)?.and_then(|stored| stored.session.name)
+    } else {
+        None
+    };
     register_named(root, id, name.as_deref())
 }
 
 fn list_stored(root: &Path) -> Result<Vec<StoredTeamSession>> {
-    let directory = sessions_dir(root);
-    let entries = match fs::read_dir(&directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("list team sessions {}", directory.display()));
-        }
+    let (path, team) = team_storage(root);
+    let Some(connection) = state::open_existing(&path)? else {
+        return Ok(Vec::new());
     };
+    list_members(&connection, team)
+}
+
+fn list_members(connection: &Connection, team: &str) -> Result<Vec<StoredTeamSession>> {
     let cutoff = now().saturating_sub(SESSION_TTL_SECS);
-    let mut sessions = Vec::new();
-    for entry in entries {
-        let path = entry?.path();
-        if path.extension().is_none_or(|extension| extension != "json") {
-            continue;
+    let mut query = connection.prepare(
+        "SELECT registration FROM team_members WHERE team = ?1 AND updated_at >= ?2 ORDER BY id",
+    )?;
+    let records = query
+        .query_map(params![team, cutoff], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut members = Vec::new();
+    for record in records {
+        let stored: StoredTeamSession = serde_json::from_str(&record)?;
+        if stored
+            .pid
+            .is_some_and(|pid| !crate::runtime::daemon::endpoint_is_live(pid))
+        {
+            // A heartbeat may have replaced this registration since it was read.
+            connection.execute(
+                "DELETE FROM team_members WHERE team = ?1 AND id = ?2 AND registration = ?3",
+                params![team, stored.session.id, record],
+            )?;
+        } else {
+            members.push(stored);
         }
-        let Ok(stored) = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<StoredTeamSession>(&bytes).ok())
-            .ok_or(())
-        else {
-            continue;
-        };
-        let is_stale = stored.session.updated_at < cutoff
-            || stored
-                .pid
-                .is_some_and(|pid| !crate::runtime::daemon::endpoint_is_live(pid));
-        if is_stale {
-            let _ = fs::remove_file(&path);
-            continue;
-        }
-        sessions.push(stored);
     }
-    sessions.sort_by(|left, right| left.session.id.cmp(&right.session.id));
-    Ok(sessions)
+    Ok(members)
 }
 
 pub(crate) fn list(root: &Path) -> Result<Vec<TeamSession>> {
@@ -1192,38 +1230,23 @@ mod tests {
             Some(std::process::id().wrapping_add(1)),
             false,
         )?;
-        let registration = sessions_dir(&root).join("session-a.json");
-
+        let (path, team) = team_storage(&root);
         drop(member);
-        assert!(
-            registration.exists(),
-            "a registration owned by another process must survive this exit"
-        );
+        assert!(member_registration(&state::open(&path)?, team, "session-a")?.is_some());
 
         // With the board back in this process's name, the exit cleans it up.
         let member = TeamMembership::for_test(&base, &workspace);
         let (_, root) = member.join("session-a", None)?;
         drop(member);
-        assert!(!sessions_dir(&root).join("session-a.json").exists());
+        let (path, team) = team_storage(&root);
+        assert!(member_registration(&state::open(&path)?, team, "session-a")?.is_none());
         Ok(())
     }
 
     #[tokio::test]
-    async fn async_task_lock_waits_without_blocking_runtime_and_concurrent_mailbox_loses_no_messages()
-    -> Result<()> {
+    async fn concurrent_mailbox_loses_no_messages() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path().to_path_buf();
-
-        // Hold the lock on this task, release it from a spawned task on the same
-        // single-threaded Tokio runtime, and verify `acquire_async` yields cleanly.
-        let held = TaskLock::try_acquire(&root)?.expect("initial lock");
-        let releaser = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(30)).await;
-            drop(held);
-        });
-        let acquired = TaskLock::acquire_async(&root).await?;
-        drop(acquired);
-        releaser.await?;
 
         // Concurrent send + drain must never lose a message.
         register(&root, "sender")?;
@@ -1655,101 +1678,53 @@ struct TaskStore {
 
 pub(crate) const TASK_STATUSES: &[&str] = &["pending", "in_progress", "completed", "blocked"];
 
-fn tasks_path(root: &Path) -> PathBuf {
-    root.join("tasks.json")
+fn read_tasks(connection: &Connection, team: &str) -> Result<TaskStore> {
+    let board: Option<String> = connection
+        .query_row(
+            "SELECT board FROM team_boards WHERE team = ?1",
+            [team],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(board
+        .map(|board| serde_json::from_str(&board))
+        .transpose()?
+        .unwrap_or_default())
 }
 
-/// Retry cadence for the advisory task-board lock.
-const TASK_LOCK_RETRY_MS: u64 = 20;
-const TASK_LOCK_MAX_ATTEMPTS: usize = 100;
-
-/// Mutual exclusion for the shared task board, held through an OS advisory
-/// lock on the open `tasks.lock` file. The kernel releases the lock when the
-/// holder's file descriptor closes, including after a crash, so a stale lock
-/// can never be stolen from a live owner and a released lock can never be
-/// deleted by a returning one. The lock file itself stays in place; removing
-/// it on release would race a concurrent opener the same way the previous
-/// create-and-delete scheme did.
-struct TaskLock {
-    file: File,
+fn write_tasks(connection: &Connection, team: &str, store: &TaskStore) -> Result<()> {
+    connection.execute(
+        "INSERT INTO team_boards (team, board) VALUES (?1, ?2)
+         ON CONFLICT(team) DO UPDATE SET board = excluded.board",
+        params![team, serde_json::to_string(store)?],
+    )?;
+    Ok(())
 }
 
-impl TaskLock {
-    fn try_acquire(root: &Path) -> Result<Option<Self>> {
-        fs::create_dir_all(root)
-            .with_context(|| format!("create team directory {}", root.display()))?;
-        let path = root.join("tasks.lock");
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .with_context(|| format!("open team tasks lock {}", path.display()))?;
-        match file.try_lock_exclusive() {
-            Ok(()) => Ok(Some(Self { file })),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-            Err(error) => Err(error).with_context(|| format!("lock team tasks {}", path.display())),
-        }
+pub(crate) fn import_board(
+    connection: &Connection,
+    team: &str,
+    raw: &[u8],
+    had_roster: bool,
+) -> Result<()> {
+    let board: TaskStore = serde_json::from_slice(raw)?;
+    let payload = serde_json::to_string(&board)?;
+    connection.execute(
+        "INSERT INTO team_boards (team, board) VALUES (?1, ?2) ON CONFLICT(team) DO NOTHING",
+        params![team, payload],
+    )?;
+    let saved: String = connection.query_row(
+        "SELECT board FROM team_boards WHERE team = ?1",
+        [team],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(saved == payload, "conflicting saved team board {team}");
+    if had_roster {
+        connection.execute(
+            "INSERT OR IGNORE INTO team_rosters (team) VALUES (?1)",
+            [team],
+        )?;
     }
-
-    async fn acquire_async(root: &Path) -> Result<Self> {
-        let path = root.join("tasks.lock");
-        for _ in 0..TASK_LOCK_MAX_ATTEMPTS {
-            if let Some(lock) = Self::try_acquire(root)? {
-                return Ok(lock);
-            }
-            tokio::time::sleep(Duration::from_millis(TASK_LOCK_RETRY_MS)).await;
-        }
-        bail!("timed out locking team tasks at {}", path.display())
-    }
-
-    fn acquire(root: &Path) -> Result<Self> {
-        if let Some(lock) = Self::try_acquire(root)? {
-            return Ok(lock);
-        }
-        if let Ok(handle) = tokio::runtime::Handle::try_current()
-            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
-        {
-            return tokio::task::block_in_place(|| handle.block_on(Self::acquire_async(root)));
-        }
-        let path = root.join("tasks.lock");
-        let deadline = std::time::Instant::now()
-            + Duration::from_millis(TASK_LOCK_RETRY_MS * TASK_LOCK_MAX_ATTEMPTS as u64);
-        while std::time::Instant::now() < deadline {
-            if let Some(lock) = Self::try_acquire(root)? {
-                return Ok(lock);
-            }
-            std::thread::yield_now();
-        }
-        bail!("timed out locking team tasks at {}", path.display())
-    }
-}
-
-impl Drop for TaskLock {
-    fn drop(&mut self) {
-        // Release the advisory lock explicitly; closing the file would do it,
-        // but unlocking here keeps the release point obvious and reads the
-        // held descriptor.
-        let _ = self.file.unlock();
-    }
-}
-
-fn read_tasks(root: &Path) -> Result<TaskStore> {
-    match fs::read(tasks_path(root)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).context("parse team tasks"),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(TaskStore::default()),
-        Err(error) => Err(error).context("read team tasks"),
-    }
-}
-
-fn write_tasks(root: &Path, store: &TaskStore) -> Result<()> {
-    let path = tasks_path(root);
-    let mut temporary = tempfile::NamedTempFile::new_in(root)
-        .with_context(|| format!("create team tasks temp file in {}", root.display()))?;
-    serde_json::to_writer(temporary.as_file_mut(), store)
-        .with_context(|| format!("write team tasks {}", temporary.path().display()))?;
-    temporary.persist(&path).context("publish team tasks")?;
     Ok(())
 }
 
@@ -1763,8 +1738,10 @@ pub(crate) fn create_task(
     if title.trim().is_empty() {
         bail!("team task title must not be empty");
     }
-    let _lock = TaskLock::acquire(root)?;
-    let mut store = read_tasks(root)?;
+    let (path, team) = team_storage(root);
+    let mut connection = state::open(&path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut store = read_tasks(&transaction, team)?;
     store.next_id = store.next_id.saturating_add(1);
     let task = TeamTask {
         id: format!("team-{}", store.next_id),
@@ -1778,17 +1755,14 @@ pub(crate) fn create_task(
         dispatches: Vec::new(),
     };
     store.tasks.push(task.clone());
-    write_tasks(root, &store)?;
+    write_tasks(&transaction, team, &store)?;
+    transaction.commit()?;
     Ok(task)
 }
 
 /// Release any `in_progress` tasks owned by `owner` when the member leaves or closes.
-fn release_member_tasks(root: &Path, owner: &str) -> Result<()> {
-    if !tasks_path(root).exists() {
-        return Ok(());
-    }
-    let _lock = TaskLock::acquire(root)?;
-    let mut store = read_tasks(root)?;
+fn release_member_tasks(connection: &Connection, team: &str, owner: &str) -> Result<()> {
+    let mut store = read_tasks(connection, team)?;
     let timestamp = now();
     let mut changed = false;
     for task in &mut store.tasks {
@@ -1800,17 +1774,23 @@ fn release_member_tasks(root: &Path, owner: &str) -> Result<()> {
         }
     }
     if changed {
-        write_tasks(root, &store)?;
+        write_tasks(connection, team, &store)?;
     }
     Ok(())
 }
 
-/// Reset `in_progress` tasks whose owner is no longer in the team's live sessions directory.
-///
-/// Skips reclamation when no `sessions/` directory exists so standalone task-board unit tests
-/// continue to work without session registrations.
-fn reclaim_orphaned_tasks(root: &Path, store: &mut TaskStore) -> Result<bool> {
-    if !sessions_dir(root).is_dir() {
+/// Reset work assigned to a member whose registration has expired or been removed.
+fn reclaim_orphaned_tasks(
+    connection: &Connection,
+    team: &str,
+    store: &mut TaskStore,
+) -> Result<bool> {
+    let has_roster: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM team_rosters WHERE team = ?1)",
+        [team],
+        |row| row.get(0),
+    )?;
+    if !has_roster {
         return Ok(false);
     }
     if !store
@@ -1820,9 +1800,9 @@ fn reclaim_orphaned_tasks(root: &Path, store: &mut TaskStore) -> Result<bool> {
     {
         return Ok(false);
     }
-    let live_ids = list(root)?
+    let live_ids = list_members(connection, team)?
         .into_iter()
-        .map(|session| session.id)
+        .map(|stored| stored.session.id)
         .collect::<std::collections::HashSet<_>>();
     let timestamp = now();
     let mut changed = false;
@@ -1856,8 +1836,10 @@ pub(crate) fn update_task(
     {
         bail!("unknown team task status {status:?}");
     }
-    let _lock = TaskLock::acquire(root)?;
-    let mut store = read_tasks(root)?;
+    let (path, team) = team_storage(root);
+    let mut connection = state::open(&path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut store = read_tasks(&transaction, team)?;
     let task = store
         .tasks
         .iter_mut()
@@ -1892,15 +1874,18 @@ pub(crate) fn update_task(
     }
     task.updated_at = now();
     let task = task.clone();
-    write_tasks(root, &store)?;
+    write_tasks(&transaction, team, &store)?;
+    transaction.commit()?;
     Ok(task)
 }
 
 pub(crate) fn claim_task(root: &Path, id: &str, owner: &str) -> Result<TeamTask> {
-    let _lock = TaskLock::acquire(root)?;
-    let mut store = read_tasks(root)?;
-    if reclaim_orphaned_tasks(root, &mut store)? {
-        write_tasks(root, &store)?;
+    let (path, team) = team_storage(root);
+    let mut connection = state::open(&path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut store = read_tasks(&transaction, team)?;
+    if reclaim_orphaned_tasks(&transaction, team, &mut store)? {
+        write_tasks(&transaction, team, &store)?;
     }
     let completed = store
         .tasks
@@ -1908,15 +1893,16 @@ pub(crate) fn claim_task(root: &Path, id: &str, owner: &str) -> Result<TeamTask>
         .filter(|task| task.status == "completed")
         .map(|task| task.id.clone())
         .collect::<std::collections::HashSet<_>>();
-    let task = store
-        .tasks
-        .iter_mut()
-        .find(|task| task.id == id)
-        .with_context(|| format!("team task {id:?} was not found"))?;
+    let Some(task) = store.tasks.iter_mut().find(|task| task.id == id) else {
+        transaction.commit()?;
+        bail!("team task {id:?} was not found");
+    };
     if task.owner.is_some() {
+        transaction.commit()?;
         bail!("team task {id:?} is already owned by {:?}", task.owner);
     }
     if task.status != "pending" {
+        transaction.commit()?;
         bail!("team task {id:?} is {:?}, not pending", task.status);
     }
     if let Some(dependency) = task
@@ -1924,21 +1910,26 @@ pub(crate) fn claim_task(root: &Path, id: &str, owner: &str) -> Result<TeamTask>
         .iter()
         .find(|dependency| !completed.contains(*dependency))
     {
+        transaction.commit()?;
         bail!("team task {id:?} is blocked by {dependency:?}");
     }
     task.owner = Some(owner.to_owned());
     task.status = "in_progress".to_owned();
     task.updated_at = now();
     let task = task.clone();
-    write_tasks(root, &store)?;
+    write_tasks(&transaction, team, &store)?;
+    transaction.commit()?;
     Ok(task)
 }
 
 pub(crate) fn list_tasks(root: &Path) -> Result<Vec<TeamTask>> {
-    let _lock = TaskLock::acquire(root)?;
-    let mut store = read_tasks(root)?;
-    if reclaim_orphaned_tasks(root, &mut store)? {
-        write_tasks(root, &store)?;
+    let (path, team) = team_storage(root);
+    let mut connection = state::open(&path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut store = read_tasks(&transaction, team)?;
+    if reclaim_orphaned_tasks(&transaction, team, &mut store)? {
+        write_tasks(&transaction, team, &store)?;
     }
+    transaction.commit()?;
     Ok(store.tasks)
 }

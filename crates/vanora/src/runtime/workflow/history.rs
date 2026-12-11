@@ -1,17 +1,15 @@
 //! Durable records for Workflow runs belonging to a saved conversation.
 
-use std::{
-    collections::HashSet,
-    fs::{self, File},
-    io::BufReader,
-    path::Path,
-};
+use std::collections::HashSet;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::{
-    model::Message, subagent_runtime::BackgroundSubagentSnapshot, tools::ToolResult,
+    model::Message,
+    storage::state::{self, WorkflowStorage},
+    subagent_runtime::BackgroundSubagentSnapshot,
+    tools::ToolResult,
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -53,23 +51,56 @@ pub(super) struct WorkflowOutcome {
 }
 
 impl WorkflowRecord {
-    pub fn save(&self, directory: &Path) -> Result<()> {
-        fs::create_dir_all(directory)?;
-        let path = directory.join(format!("{:020}-{}.json", self.started_at_ms, self.id));
-        let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(&mut temporary, self)?;
-        temporary.as_file().sync_all()?;
-        temporary
-            .persist(&path)
-            .with_context(|| format!("save workflow record {}", path.display()))?;
-        #[cfg(unix)]
-        File::open(directory)?.sync_all()?;
+    pub fn save(&self, storage: &WorkflowStorage) -> Result<()> {
+        state::open(&storage.database)?
+            .execute(
+                "INSERT INTO workflow_runs (session_id, run_id, call_id, started_at_ms, record)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(session_id, run_id) DO UPDATE SET call_id = excluded.call_id,
+             started_at_ms = excluded.started_at_ms, record = excluded.record",
+                rusqlite::params![
+                    storage.session.to_string(),
+                    self.id,
+                    self.call_id,
+                    self.started_at_ms,
+                    serde_json::to_string(self)?
+                ],
+            )
+            .with_context(|| format!("save workflow {}", self.id))?;
         Ok(())
     }
 }
 
+pub(crate) fn import_record(
+    connection: &rusqlite::Connection,
+    session: crate::runtime::SessionId,
+    raw: &[u8],
+) -> Result<()> {
+    let record: WorkflowRecord = serde_json::from_slice(raw)?;
+    let session = session.to_string();
+    let payload = serde_json::to_string(&record)?;
+    connection.execute(
+        "INSERT INTO workflow_runs (session_id, run_id, call_id, started_at_ms, record)
+         VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(session_id, run_id) DO NOTHING",
+        rusqlite::params![
+            session,
+            record.id,
+            record.call_id,
+            record.started_at_ms,
+            payload
+        ],
+    )?;
+    let saved: String = connection.query_row(
+        "SELECT record FROM workflow_runs WHERE session_id = ?1 AND run_id = ?2",
+        rusqlite::params![session, record.id],
+        |row| row.get(0),
+    )?;
+    anyhow::ensure!(saved == payload, "conflicting saved workflow {}", record.id);
+    Ok(())
+}
+
 pub(super) fn load(
-    directory: &Path,
+    storage: &WorkflowStorage,
     messages: &[Message],
     limit: usize,
 ) -> Result<Vec<WorkflowRecord>> {
@@ -85,34 +116,27 @@ pub(super) fn load(
     if calls.is_empty() {
         return Ok(Vec::new());
     }
-    let entries = match fs::read_dir(directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
+    let Some(connection) = state::open_existing(&storage.database)? else {
+        return Ok(Vec::new());
     };
-    let mut paths = entries
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-        .collect::<Vec<_>>();
-    paths.sort_unstable();
+    let mut query = connection.prepare(
+        "SELECT call_id, record FROM workflow_runs WHERE session_id = ?1
+         ORDER BY started_at_ms DESC, run_id DESC",
+    )?;
+    let mut rows = query.query([storage.session.to_string()])?;
     let mut records = Vec::new();
-    for path in paths.into_iter().rev() {
-        if records.len() == limit {
-            break;
-        }
-        match read_record(&path) {
-            Ok(record) if calls.contains(record.call_id.as_str()) => records.push(record),
-            Ok(_) => {}
-            Err(error) => log::warn!(
-                "vanora: could not restore workflow {}: {error:#}",
-                path.display()
-            ),
+    while records.len() < limit {
+        let Some(row) = rows.next()? else { break };
+        let call_id = row.get::<_, String>(0)?;
+        if calls.contains(call_id.as_str()) {
+            match serde_json::from_str(&row.get::<_, String>(1)?) {
+                Ok(record) => records.push(record),
+                Err(error) => {
+                    log::warn!("vanora: could not restore workflow for {call_id}: {error:#}")
+                }
+            }
         }
     }
     records.reverse();
     Ok(records)
-}
-
-fn read_record(path: &Path) -> Result<WorkflowRecord> {
-    Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
 }

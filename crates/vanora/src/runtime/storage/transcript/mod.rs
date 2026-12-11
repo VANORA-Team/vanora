@@ -944,6 +944,22 @@ impl SessionStore {
         &self.sessions_dir
     }
 
+    /// Rewrite checkpoints while the migration holds the session's writer lease.
+    pub(crate) fn migrate_workspace_checkpoints(&self, id: SessionId) -> anyhow::Result<usize> {
+        let _lock = self.lock(id, LockKind::Exclusive)?;
+        let mut snapshot = self.load_unlocked(id)?;
+        let mut changed = 0;
+        for entry in &mut snapshot.entries {
+            if crate::runtime::session_undo::migrate_checkpoint(entry)? {
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.persist(&snapshot)?;
+        }
+        Ok(changed)
+    }
+
     /// Create and persist an empty session.
     pub fn create(&self, metadata: SessionMetadata) -> Result<SessionSnapshot, SessionError> {
         self.create_session(None, metadata, Vec::new(), None)
@@ -1546,12 +1562,19 @@ impl SessionStore {
             .take(id);
         drop(removed);
         if result.is_ok() || matches!(&result, Err(SessionError::SessionNotFound(_))) {
-            let directory = self.workflow_directory(id);
-            match fs::remove_dir_all(&directory) {
-                Ok(()) => {}
-                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
-                Err(source) => return Err(SessionError::io(directory, source)),
-            }
+            let storage = self.workflow_storage(id);
+            let remove = || -> anyhow::Result<()> {
+                if let Some(connection) = super::state::open_existing(&storage.database)? {
+                    connection.execute(
+                        "DELETE FROM workflow_runs WHERE session_id = ?1",
+                        [id.to_string()],
+                    )?;
+                }
+                Ok(())
+            };
+            remove().map_err(|error| {
+                SessionError::io(storage.database, std::io::Error::other(error))
+            })?;
         }
         result
     }
@@ -2140,9 +2163,28 @@ impl SessionStore {
         self.sessions_dir.join(format!("{id}.jsonl"))
     }
 
-    /// Storage for the workflow records owned by a session.
-    pub fn workflow_directory(&self, id: SessionId) -> PathBuf {
-        self.sessions_dir.join(".workflows").join(id.to_string())
+    /// Storage for the workflow records owned by this session directory.
+    pub(crate) fn workflow_storage(&self, session: SessionId) -> super::state::WorkflowStorage {
+        super::state::WorkflowStorage {
+            database: self.workflow_database(),
+            session,
+        }
+    }
+
+    pub(crate) fn workflow_database(&self) -> PathBuf {
+        let directory = if self
+            .sessions_dir
+            .file_name()
+            .is_some_and(|name| name == "sessions")
+        {
+            self.sessions_dir
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(&self.sessions_dir)
+        } else {
+            &self.sessions_dir
+        };
+        super::state::path(directory)
     }
 
     fn read_dir(&self) -> Result<Option<fs::ReadDir>, SessionError> {

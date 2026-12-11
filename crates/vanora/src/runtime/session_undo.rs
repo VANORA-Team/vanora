@@ -6,7 +6,8 @@ use crate::runtime::{
     AgentSession, CancellationToken, EntryId, SessionId, SessionSnapshot, SessionStore, model,
     persistence::{Persistence, append_session_entry},
     undo_snapshot::{
-        Capture, FileVersion, GitPosition, WorkspaceLock, WorkspaceSnapshots, sync_directory,
+        Capture, FileVersion, GitPosition, PackedCapture, WorkspaceLock, WorkspaceSnapshots,
+        sync_directory,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -30,8 +31,88 @@ type ReadSnapshot = Arc<Mutex<SessionSnapshot>>;
 struct Step {
     session: SessionId,
     workspace: String,
-    before: Option<Capture>,
-    after: Option<Capture>,
+    #[serde(flatten)]
+    checkpoint: Checkpoint,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "format", rename_all = "snake_case")]
+enum Checkpoint {
+    Unchanged {
+        position: GitPosition,
+        tree: String,
+    },
+    Snapshots {
+        before: Option<Box<PackedCapture>>,
+        after: Option<Box<PackedCapture>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        same_modes: bool,
+    },
+}
+
+impl Step {
+    fn new(
+        session: SessionId,
+        workspace: String,
+        before: Option<Capture>,
+        after: Option<Capture>,
+    ) -> Self {
+        let checkpoint = match (before, after) {
+            (Some(before), Some(after)) if before == after && before.incomplete.is_none() => {
+                Checkpoint::Unchanged {
+                    position: before.position,
+                    tree: before.tree,
+                }
+            }
+            (before, after) => {
+                let before = before.map(|capture| Box::new(capture.pack()));
+                let mut after = after.map(|capture| Box::new(capture.pack()));
+                let same_modes = match (&before, &mut after) {
+                    (Some(before), Some(after))
+                        if !before.modes.is_empty() && before.modes == after.modes =>
+                    {
+                        after.modes.clear();
+                        true
+                    }
+                    _ => false,
+                };
+                Checkpoint::Snapshots {
+                    before,
+                    after,
+                    same_modes,
+                }
+            }
+        };
+        Self {
+            session,
+            workspace,
+            checkpoint,
+        }
+    }
+}
+
+/// Upgrade a single checkpoint without requiring the referenced Git trees to still exist.
+pub(crate) fn migrate_checkpoint(
+    entry: &mut crate::runtime::storage::transcript::SessionEntry,
+) -> Result<bool> {
+    if entry.kind != STEP_KIND {
+        return Ok(false);
+    }
+    if entry.data.get("format").is_some() {
+        serde_json::from_value::<Step>(entry.data.clone())?;
+        return Ok(false);
+    }
+    #[derive(Deserialize)]
+    struct LegacyCheckpoint {
+        session: SessionId,
+        workspace: String,
+        before: Option<Capture>,
+        after: Option<Capture>,
+    }
+    let old: LegacyCheckpoint = serde_json::from_value(entry.data.clone())?;
+    entry.data =
+        serde_json::to_value(Step::new(old.session, old.workspace, old.before, old.after))?;
+    Ok(true)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,12 +229,7 @@ impl WorkspaceRecorder {
         })
         .await
         .context("finish workspace checkpoint")?;
-        let step = Step {
-            session: self.persistence.id,
-            workspace: step_workspace,
-            before,
-            after,
-        };
+        let step = Step::new(self.persistence.id, step_workspace, before, after);
         append_session_entry(
             Some(&self.persistence),
             &self.snapshot,
@@ -701,16 +777,43 @@ fn tracked_changes(
         if entry.kind != STEP_KIND {
             continue;
         }
-        let step: Step = serde_json::from_value(entry.data.clone())?;
+        let step: Step = serde_json::from_value(entry.data.clone()).context(
+            "read workspace checkpoint; upgrade older checkpoints with `vanora migrate`",
+        )?;
         if step.session != session || step.workspace != workspace.key {
             return Ok(Err(
                 "A workspace checkpoint belongs to another session or worktree".to_owned(),
             ));
         }
-        let (Some(before), Some(after)) = (step.before, step.after) else {
-            return Ok(Err(
-                "A workspace checkpoint could not be captured".to_owned()
-            ));
+        let (before, after) = match step.checkpoint {
+            Checkpoint::Unchanged { position, .. } => {
+                if baseline
+                    .as_ref()
+                    .is_some_and(|earlier: &GitPosition| earlier.branch != position.branch)
+                {
+                    return Ok(Err(
+                        "A Git branch switch occurred during the request".to_owned()
+                    ));
+                }
+                baseline.get_or_insert(position);
+                uncovered_work = false;
+                continue;
+            }
+            Checkpoint::Snapshots {
+                before: Some(before),
+                after: Some(mut after),
+                same_modes,
+            } => {
+                if same_modes {
+                    after.modes.clone_from(&before.modes);
+                }
+                (before.unpack(), after.unpack())
+            }
+            Checkpoint::Snapshots { .. } => {
+                return Ok(Err(
+                    "A workspace checkpoint could not be captured".to_owned()
+                ));
+            }
         };
         if let Some(reason) = before.incomplete.as_ref().or(after.incomplete.as_ref()) {
             return Ok(Err(reason.clone()));
@@ -1070,12 +1173,12 @@ mod tests {
             )?;
             self.append(
                 STEP_KIND,
-                serde_json::to_value(Step {
-                    session: self.id(),
-                    workspace: self.workspace.key.clone(),
-                    before: Some(before),
-                    after: Some(after),
-                })?,
+                serde_json::to_value(Step::new(
+                    self.id(),
+                    self.workspace.key.clone(),
+                    Some(before),
+                    Some(after),
+                ))?,
             )?;
             drop(lock);
             Ok(())
@@ -1169,6 +1272,56 @@ mod tests {
             fixture.persistence.store.load(fixture.id())?.active_leaf,
             original
         );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrated_workspace_checkpoints_restore_permission_changes_across_unchanged_turns()
+    -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = Fixture::new()?;
+        let file = fixture.root.join("tracked.txt");
+        fs::write(&file, "content")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o664))?;
+        git(&fixture.root, &["add", "tracked.txt"])?;
+        git(&fixture.root, &["commit", "-qm", "initial"])?;
+
+        for (prompt, mode) in [("change permissions", 0o640), ("leave unchanged", 0o640)] {
+            fixture.append("message", json!({"type": "user", "payload": prompt}))?;
+            let before = fixture.workspace.capture()?;
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode))?;
+            let after = fixture.workspace.capture()?;
+            fixture.append(
+                "message",
+                json!({"type": "assistant", "payload": {"text": "Done", "tool_calls": []}}),
+            )?;
+            fixture.append(
+                STEP_KIND,
+                json!({
+                    "session": fixture.id(), "workspace": fixture.workspace.key,
+                    "before": before, "after": after,
+                }),
+            )?;
+        }
+
+        let directory = fixture.persistence.store.sessions_dir().parent().unwrap();
+        crate::runtime::storage::migration::migrate(directory, None)?;
+        assert!(matches!(
+            fixture.restore(UndoDirection::Undo, UndoOptions::default())?,
+            UndoReply::Applied { files: 0, .. }
+        ));
+        assert!(matches!(
+            fixture.restore(UndoDirection::Undo, UndoOptions::default())?,
+            UndoReply::Applied { files: 1, .. }
+        ));
+        assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o664);
+        assert!(matches!(
+            fixture.restore(UndoDirection::Redo, UndoOptions::default())?,
+            UndoReply::Applied { files: 1, .. }
+        ));
+        assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o640);
         Ok(())
     }
 

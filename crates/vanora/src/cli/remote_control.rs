@@ -435,6 +435,11 @@ fn host_ip(url: &Url) -> Result<IpAddr> {
 }
 
 fn identity_path(daemon_file: &Path, ip: IpAddr) -> PathBuf {
+    if let Ok(directory) = crate::runtime::resolve_agent_dir()
+        && crate::runtime::daemon::default_daemon_path(&directory) == daemon_file
+    {
+        return crate::runtime::daemon::lan_identity_path(&directory, ip);
+    }
     let mut path = daemon_file.as_os_str().to_owned();
     path.push(format!(".lan-{}.pem", ip.to_string().replace(':', "_")));
     PathBuf::from(path)

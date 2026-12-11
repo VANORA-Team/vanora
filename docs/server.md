@@ -53,7 +53,7 @@ in **Advanced…** or `VANORA_RELAY_URL` on both machines. Set
   `vanora remote-control approve <id>` or `vanora remote-control decline <id>`.
 
 On the official Relay, setting `"relay_auto_approve_same_account": true` in
-the host's `~/.vanora/remote.json` automatically approves requests from the
+the `remote` section of the host's `~/.vanora/settings.json` approves requests from the
 same Vanora account. Self-hosted nodes using a static token always require
 manual approval.
 
@@ -236,10 +236,17 @@ unfinished marker report `interrupted`.
 
 | Path | Contents |
 | --- | --- |
-| `~/.vanora/sessions/` (or `sessionDir`) | Session JSONL files. |
-| `~/.vanora/grants.sqlite` | Share grant metadata and token hashes. |
-| `~/.vanora/rpc-requests.sqlite` | RPC idempotency fingerprints, session request reservations, prompt run state, archive timestamps. |
+| `~/.vanora/sessions/` (or `sessionDir`) | Session JSONL files with compact workspace checkpoints. |
+| `~/.vanora/state.sqlite` | Private Core state, including grants, paired hosts, Relay identity, Host task records, RPC request and run state, user trust decisions, Workflow history, and Team state. |
 | `~/.vanora/durable.sqlite` | Optional Durable task store. If it cannot be opened, `vanora serve` logs a warning and starts without `/v2/durable/*`. |
+| `~/.vanora/cache/cache.sqlite` | Rebuildable provider model catalogs and the last observed terminal palette. |
+
+Before upgrading an existing data directory, close Vanora clients and stop the
+daemon. Run `vanora migrate` to import the old state files and compact saved
+workspace checkpoints. Use `vanora migrate --agent-dir DIR` for a custom data
+directory, and add `--sessions-dir DIR` if you configured a separate session
+directory. The migration retires legacy files after import and validation. You
+can rerun it if it is interrupted.
 
 ### Rust client (`vanora::client`)
 
@@ -330,8 +337,9 @@ vanora --daemon        # attach TUI, starting daemon if needed
 ```
 
 `vanora daemon start` writes `url`, `token`, and `pid` atomically to
-`$VANORA_DAEMON_FILE` (default `~/.vanora/daemon.json`, mode `0600` on Unix) and
-logs to `daemon.log` beside it (waits up to 15 s for startup). On Unix it stops
+`$VANORA_DAEMON_FILE` (default `~/.vanora/run/daemon.json`, mode `0600` on Unix)
+and writes the default log to `~/.vanora/logs/daemon.log` (waits up to 15 s for
+startup). A custom discovery file keeps its log beside it. On Unix it stops
 via `SIGTERM`; on Windows via a named shutdown event (with executable validation
 against PID reuse). Pass `--daemon-file <path>` to `vanora serve` to publish the
 same file under an external supervisor.
@@ -562,7 +570,7 @@ multi-user room mode for that session:
   and `PlanApproval` require Host Owner approval. Collaborator turns clamp
   `danger-full-access` to `workspace-write` + `on-request`, and personal desktop
   `computer_use` is disabled. Sensitive paths (`.env*`, `~/.ssh`, `~/.aws`,
-  `~/.kube`, `~/.vanora/auth.json`, `grants.sqlite`, private keys/tokens) are
+  `~/.kube`, `~/.vanora/auth.json`, `state.sqlite`, private keys/tokens) are
   denied to file tools, sensitive host env vars are stripped from shell
   processes, and a session `SecretRedactor` replaces known host secrets, API
   keys, owner tokens, and grant tokens with `[redacted]` across outputs,

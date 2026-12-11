@@ -1671,23 +1671,35 @@ pub(crate) fn load_profiles() -> Result<HostProfiles> {
         .into_iter()
         .map(|(name, profile)| (name, HostProfile::Configured(profile)))
         .collect();
-    for (name, credentials) in read_paired_hosts(&paired_hosts_path()?)? {
+    for (name, credentials) in read_paired_hosts(&paired_hosts_database()?)? {
         profiles.insert(name, HostProfile::Paired(credentials));
     }
     Ok(profiles)
 }
 
-fn paired_hosts_path() -> Result<PathBuf> {
-    Ok(user_config_dir()?.join("paired-hosts.json"))
+fn paired_hosts_database() -> Result<PathBuf> {
+    Ok(crate::runtime::storage::state::path(&user_config_dir()?))
 }
 
 fn read_paired_hosts(path: &Path) -> Result<BTreeMap<String, PairedHost>> {
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .with_context(|| format!("read paired hosts at {}", path.display())),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-        Err(error) => Err(error.into()),
-    }
+    let Some(connection) = crate::runtime::storage::state::open_existing(path)? else {
+        return Ok(BTreeMap::new());
+    };
+    paired_hosts_in(&connection)
+}
+
+fn paired_hosts_in(connection: &rusqlite::Connection) -> Result<BTreeMap<String, PairedHost>> {
+    let mut statement =
+        connection.prepare("SELECT name, credentials FROM paired_hosts ORDER BY name")?;
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
+    rows.map(|row| {
+        let (name, credentials) = row?;
+        Ok((
+            name,
+            serde_json::from_str(&credentials).context("decode paired host credentials")?,
+        ))
+    })
+    .collect()
 }
 
 fn save_paired_host(
@@ -1695,17 +1707,10 @@ fn save_paired_host(
     credentials: &PairedHost,
     reserved: &HashSet<String>,
 ) -> Result<String> {
-    use std::io::Write as _;
-    let path = paired_hosts_path()?;
-    let directory = path.parent().context("missing paired host directory")?;
-    std::fs::create_dir_all(directory)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("lock"))?;
-    lock.lock()?;
-    let mut hosts = read_paired_hosts(&path)?;
+    let mut connection = crate::runtime::storage::state::open(&paired_hosts_database()?)?;
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let hosts = paired_hosts_in(&transaction)?;
     let available_name = |name: &str| {
         !reserved.contains(name)
             && hosts
@@ -1720,12 +1725,12 @@ fn save_paired_host(
             .find(|candidate| available_name(candidate))
             .context("no available paired host name")?
     };
-    hosts.insert(name.clone(), credentials.clone());
-    let mut staged = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(&mut staged, &hosts)?;
-    staged.write_all(b"\n")?;
-    staged.as_file().sync_all()?;
-    staged.persist(&path).context("save paired host")?;
+    transaction.execute(
+        "INSERT INTO paired_hosts (name, credentials) VALUES (?1, ?2)
+         ON CONFLICT(name) DO UPDATE SET credentials = excluded.credentials",
+        rusqlite::params![name, serde_json::to_string(credentials)?],
+    )?;
+    transaction.commit()?;
     Ok(name)
 }
 

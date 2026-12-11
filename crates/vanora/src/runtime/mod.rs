@@ -280,6 +280,7 @@ pub use session_tree::{
     prepare_session_fork_with_auth, restore_fork_run_config, restore_session_run_config,
     restore_session_run_config_with_auth, select_session_fork_target,
 };
+pub(crate) use settings::read_user_settings_value;
 pub use settings::{
     CompactionModelOverride, DEFAULT_HTTP_IDLE_TIMEOUT_MS, ProviderRetrySettings, VanoraSettings,
     clear_enabled_models, clear_enabled_models_at, edit_settings_value_at,

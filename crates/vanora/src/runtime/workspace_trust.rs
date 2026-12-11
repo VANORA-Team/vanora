@@ -1,14 +1,12 @@
 //! Workspace trust decisions belong to the Core that opens the directory.
 
-use std::{
-    collections::BTreeMap,
-    fs::{self, OpenOptions},
-    io::{self, Write},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+
+use super::storage::state;
 
 /// The working directory as resolved by its Core and its last saved decision.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -40,28 +38,27 @@ impl WorkspaceTrustStore {
 
     pub fn status(&self, workspace: &Path) -> Result<WorkspaceTrust> {
         let workspace = resolve_workspace(workspace)?;
-        let trusted = self.read()?.get(&workspace).copied();
+        let trusted = match state::open_existing(&state::path(&self.config_dir))? {
+            Some(connection) => connection
+                .query_row(
+                    "SELECT trusted FROM workspace_trust WHERE workspace = ?1",
+                    [workspace.to_str().context("workspace path is not UTF-8")?],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            None => None,
+        };
         Ok(WorkspaceTrust { workspace, trusted })
     }
 
     pub fn set(&self, workspace: &Path, trusted: bool) -> Result<WorkspaceTrust> {
         let workspace = resolve_workspace(workspace)?;
-        fs::create_dir_all(&self.config_dir)?;
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.config_dir.join("workspace-trust.lock"))?;
-        lock.lock()?;
-        let mut decisions = self.read()?;
-        decisions.insert(workspace.clone(), trusted);
-        let mut staged = tempfile::NamedTempFile::new_in(&self.config_dir)?;
-        serde_json::to_writer_pretty(&mut staged, &decisions)?;
-        staged.write_all(b"\n")?;
-        staged.as_file().sync_all()?;
-        staged
-            .persist(self.path())
-            .context("save workspace trust")?;
+        let key = workspace.to_str().context("workspace path is not UTF-8")?;
+        state::open(&state::path(&self.config_dir))?.execute(
+            "INSERT INTO workspace_trust (workspace, trusted) VALUES (?1, ?2)
+             ON CONFLICT(workspace) DO UPDATE SET trusted = excluded.trusted",
+            params![key, trusted],
+        )?;
         Ok(WorkspaceTrust {
             workspace,
             trusted: Some(trusted),
@@ -69,28 +66,18 @@ impl WorkspaceTrustStore {
     }
 
     pub fn list(&self) -> Result<Vec<WorkspaceTrust>> {
-        Ok(self
-            .read()?
-            .into_iter()
-            .map(|(workspace, trusted)| WorkspaceTrust {
-                workspace,
-                trusted: Some(trusted),
+        let Some(connection) = state::open_existing(&state::path(&self.config_dir))? else {
+            return Ok(Vec::new());
+        };
+        let mut query = connection
+            .prepare("SELECT workspace, trusted FROM workspace_trust ORDER BY workspace")?;
+        let rows = query.query_map([], |row| {
+            Ok(WorkspaceTrust {
+                workspace: PathBuf::from(row.get::<_, String>(0)?),
+                trusted: Some(row.get(1)?),
             })
-            .collect())
-    }
-
-    fn path(&self) -> PathBuf {
-        self.config_dir.join("workspace-trust.json")
-    }
-
-    fn read(&self) -> Result<BTreeMap<PathBuf, bool>> {
-        let path = self.path();
-        match fs::read(&path) {
-            Ok(raw) => serde_json::from_slice(&raw)
-                .with_context(|| format!("read workspace trust from {}", path.display())),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-            Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
-        }
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 
@@ -108,6 +95,7 @@ pub fn resolve_workspace(workspace: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn decisions_persist_per_directory_and_can_be_revoked() -> Result<()> {

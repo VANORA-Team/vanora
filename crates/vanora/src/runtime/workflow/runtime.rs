@@ -23,6 +23,8 @@ use tokio::{
     time::{Instant as TokioInstant, sleep, sleep_until},
 };
 
+use crate::runtime::storage::state::WorkflowStorage;
+
 use super::{
     error_result,
     history::{self, WorkflowAgentStepRecord, WorkflowOutcome, WorkflowRecord},
@@ -140,7 +142,7 @@ struct WorkflowResumeMeta {
     prior_agent_steps: Vec<WorkflowAgentStepRecord>,
     prior_subagents: Vec<crate::runtime::subagent_runtime::BackgroundSubagentSnapshot>,
     agent_steps: Arc<Mutex<Vec<WorkflowAgentStepRecord>>>,
-    persist_handle: Arc<Mutex<Option<(PathBuf, WorkflowRecord)>>>,
+    persist_handle: Arc<Mutex<Option<(WorkflowStorage, WorkflowRecord)>>>,
 }
 
 impl WorkflowResumeMeta {
@@ -160,7 +162,7 @@ impl WorkflowResumeMeta {
         }
     }
 
-    fn attach_persistence(&self, directory: PathBuf, record: WorkflowRecord) {
+    fn attach_persistence(&self, directory: WorkflowStorage, record: WorkflowRecord) {
         *self
             .persist_handle
             .lock()
@@ -373,7 +375,7 @@ struct WorkflowRunRecord {
     started_at: StdInstant,
     started_at_ms: u64,
     workflow: WorkflowSubagents,
-    history: Option<(PathBuf, WorkflowRecord)>,
+    history: Option<(WorkflowStorage, WorkflowRecord)>,
     resume: WorkflowResumeMeta,
 }
 
@@ -383,7 +385,7 @@ type WorkflowRunMap = Arc<Mutex<HashMap<String, Arc<WorkflowRunRecord>>>>;
 #[derive(Default)]
 pub(crate) struct WorkflowRegistry {
     runs: WorkflowRunMap,
-    workflow_directory: Option<PathBuf>,
+    workflow_storage: Option<WorkflowStorage>,
     restored: Arc<Mutex<Vec<WorkflowRecord>>>,
 }
 
@@ -396,17 +398,17 @@ impl Drop for WorkflowRegistry {
 impl WorkflowRegistry {
     pub(crate) fn restore_history(
         &mut self,
-        directory: Option<PathBuf>,
+        directory: Option<WorkflowStorage>,
         messages: &[crate::runtime::model::Message],
     ) {
         let mut records = Vec::new();
-        if let Some(directory) = directory.as_deref() {
+        if let Some(directory) = directory.as_ref() {
             match history::load(directory, messages, MAX_WORKFLOW_RUNS) {
                 Ok(loaded) => records = loaded,
                 Err(error) => log::warn!("vanora: could not restore workflow history: {error:#}"),
             }
         }
-        self.workflow_directory = directory;
+        self.workflow_storage = directory;
         *self
             .restored
             .lock()
@@ -1215,7 +1217,7 @@ fn spawn_workflow_run(
     let title = job.title.clone();
     let started_at_ms = job.started_at_ms;
     let resume_meta = job.resume_meta.clone();
-    let history = if let Some(directory) = &registry.workflow_directory {
+    let history = if let Some(directory) = &registry.workflow_storage {
         let saved = WorkflowRecord {
             id: id.clone(),
             title: title.clone(),

@@ -20,7 +20,7 @@
 #![cfg_attr(not(unix), allow(dead_code))]
 
 use std::{
-    fs, io,
+    io,
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
     time::{Duration, Instant},
@@ -76,7 +76,7 @@ pub(crate) fn query() -> (Option<TerminalPalette>, KeyboardSupport) {
 fn cache_path() -> Option<PathBuf> {
     crate::tui::user_config_dir()
         .ok()
-        .map(|directory| directory.join("terminal-colors.json"))
+        .map(|directory| crate::runtime::storage::cache::path(&directory))
 }
 
 fn save_palette(palette: TerminalPalette) {
@@ -90,16 +90,25 @@ fn load_palette() -> Option<TerminalPalette> {
     load_palette_at(&cache_path()?)
 }
 
-fn save_palette_at(path: &Path, palette: &TerminalPalette) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(path, serde_json::to_vec(palette)?)
+fn save_palette_at(path: &Path, palette: &TerminalPalette) -> anyhow::Result<()> {
+    crate::runtime::storage::cache::open(path)?.execute(
+        "INSERT INTO terminal_palette (id, payload) VALUES (1, ?1)
+         ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+        [serde_json::to_string(palette)?],
+    )?;
+    Ok(())
 }
 
 fn load_palette_at(path: &Path) -> Option<TerminalPalette> {
-    let bytes = fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let connection = crate::runtime::storage::cache::open_existing(path).ok()??;
+    let payload: String = connection
+        .query_row(
+            "SELECT payload FROM terminal_palette WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .ok()?;
+    serde_json::from_str(&payload).ok()
 }
 
 /// Take the input bytes that arrived while the palette query was running.

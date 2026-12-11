@@ -130,17 +130,18 @@ pub(crate) fn lan_state_for_test(
     sessions: SessionManager,
     grants_database: &std::path::Path,
 ) -> Result<ServerState> {
+    let core = sessions.supervisor.core_database(grants_database)?;
     let (grant_revocations, _) = broadcast::channel(32);
     Ok(ServerState {
         sessions,
-        host_tasks: crate::server::host_tasks::HostTasks::open(grants_database)?,
+        host_tasks: crate::server::host_tasks::HostTasks::open(core.clone())?,
         durable: None,
         owner_token: Arc::from("test-lan-owner-token-for-workspace-access"),
         lan_pairing: Some(Arc::new(crate::server::pairing::PairingDiscovery::new(
             std::net::SocketAddr::from(([192, 168, 1, 1], 7717)),
             grants_database,
         ))),
-        grants: Arc::new(SessionGrantStore::open(grants_database)?),
+        grants: Arc::new(SessionGrantStore::open_in(core)?),
         provider_auth: Arc::new(tokio::sync::Semaphore::new(1)),
         grant_revocations,
         saved_sessions: Arc::new(Mutex::new(SavedSessionCache::default())),
@@ -299,11 +300,11 @@ async fn serve_inner(
         bail!("Vanora server requires HTTPS/TLS for non-loopback listeners, got {address}");
     }
     validate_owner_token(&owner_token)?;
-    sessions.supervisor.ensure_rpc_request_store()?;
     let sessions_for_shutdown = sessions.clone();
     let grants_database = grants_database.as_ref();
-    let grants = SessionGrantStore::open(grants_database)?;
-    let host_tasks = crate::server::host_tasks::HostTasks::open(grants_database)?;
+    let core = sessions.supervisor.core_database(grants_database)?;
+    let grants = SessionGrantStore::open_in(core.clone())?;
+    let host_tasks = crate::server::host_tasks::HostTasks::open(core)?;
     let (grant_revocations, _) = broadcast::channel(32);
 
     let scheduler_durable = durable.clone();

@@ -36,19 +36,22 @@ pub struct DaemonEndpoint {
     pub pid_start_ticks: Option<u64>,
 }
 
-/// The discovery file: `VANORA_DAEMON_FILE`, else `~/.vanora/daemon.json`.
+/// The discovery file: `VANORA_DAEMON_FILE`, else `~/.vanora/run/daemon.json`.
 pub fn daemon_file_path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os(DAEMON_FILE_ENV).filter(|path| !path.is_empty()) {
         return Ok(PathBuf::from(path));
     }
-    if let Some(agent_dir) = crate::runtime::explicit_agent_dir() {
-        return Ok(agent_dir.join("daemon.json"));
-    }
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|home| !home.is_empty())
-        .context("cannot locate the home directory for the Vanora daemon file")?;
-    Ok(PathBuf::from(home).join(".vanora").join("daemon.json"))
+    Ok(default_daemon_path(&crate::runtime::resolve_agent_dir()?))
+}
+
+pub(crate) fn default_daemon_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("run").join("daemon.json")
+}
+
+pub(crate) fn lan_identity_path(data_dir: &Path, ip: std::net::IpAddr) -> PathBuf {
+    data_dir
+        .join("identity")
+        .join(format!("lan-{}.pem", ip.to_string().replace(':', "_")))
 }
 
 /// Reads a published endpoint, or `None` when nothing has been published.

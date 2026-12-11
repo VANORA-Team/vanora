@@ -18,7 +18,6 @@ use serde_json::{Map, Value};
 use crate::runtime::{
     ModelCapabilities, ModelCost, ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions,
     ModelInputLimits, ModelRecord, PromptCacheLifetimes, ProviderKind, fetch_radius_gateway_config,
-    load_legacy_radius_gateway_config,
     model_catalog::{
         RemoteCatalogRefreshOptions, RemoteModelCatalogClient, TypedProviderCatalog, chat_models,
         merge_provider_models, parse_remote_model_catalog_cache, personalize_openrouter_catalog,
@@ -28,6 +27,7 @@ use crate::runtime::{
     provider::{ProviderApi, provider_spec},
     radius_gateway_classifier_models, radius_gateway_image_models, radius_gateway_models,
     radius_typed_models_store_entry,
+    storage::cache,
 };
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -232,9 +232,7 @@ struct CachedFileValue<T> {
 
 /// Process-wide cache of parsed model files.
 ///
-/// Startup and the model picker load `~/.vanora/models.json` and
-/// `~/.vanora/models-store.json` repeatedly. Reusing the parsed value when a
-/// file's size and mtime are unchanged avoids re-reading and re-parsing it.
+/// Startup and the model picker reuse parsed models.json while its file stamp is unchanged.
 struct ParsedFileCache<T> {
     entries: OnceLock<Mutex<HashMap<PathBuf, CachedFileValue<T>>>>,
 }
@@ -284,7 +282,6 @@ fn same_file_stamp(current: &fs::Metadata, expected: &fs::Metadata) -> bool {
 }
 
 static MODELS_JSON_CACHE: ParsedFileCache<ModelConfig> = ParsedFileCache::new();
-static MODEL_STORE_CACHE: ParsedFileCache<BTreeMap<String, Value>> = ParsedFileCache::new();
 
 /// Parsed provider configuration. It follows Pi's provider and chat-model
 /// fields; OAuth login and extension callbacks are not configured here.
@@ -1323,64 +1320,27 @@ where
         .map_err(ModelCatalogRefreshError::Failed)
 }
 
-/// Read the cached model catalog store, reusing a parsed copy while the file's
-/// size and modification time are unchanged.
-///
-/// A missing file is an empty store that may be persisted. An unreadable or malformed file
-/// produces a warning and an empty store that cannot be persisted. Callers share the parse and
-/// clone it with [`Arc::make_mut`] only when they write an entry.
-fn load_model_catalog_store_shared(
-    store_path: &Path,
+fn cached_catalog(
+    path: &Path,
+    provider: &str,
     report_warning: &mut impl FnMut(String),
-) -> (Arc<BTreeMap<String, Value>>, bool) {
-    let metadata = match fs::metadata(store_path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (Arc::new(BTreeMap::new()), true);
-        }
+) -> Option<crate::runtime::model_catalog::RemoteModelCatalogCache> {
+    match cache::catalog(path, provider).and_then(|value| {
+        value
+            .map(|value| parse_remote_model_catalog_cache(provider, value))
+            .transpose()
+    }) {
+        Ok(catalog) => catalog,
         Err(error) => {
             report_warning(format!(
-                "cannot read model catalog cache {}: {error}",
-                store_path.display()
+                "cannot read cached model catalog for {provider}: {error:#}"
             ));
-            return (Arc::new(BTreeMap::new()), false);
-        }
-    };
-    if let Some(store) = MODEL_STORE_CACHE.cached(store_path, &metadata) {
-        return (store, true);
-    }
-    match fs::read(store_path) {
-        Ok(bytes) => match serde_json::from_slice::<BTreeMap<String, Value>>(&bytes) {
-            Ok(store) => {
-                if fs::metadata(store_path)
-                    .is_ok_and(|current| same_file_stamp(&current, &metadata))
-                {
-                    return (MODEL_STORE_CACHE.store(store_path, &metadata, store), true);
-                }
-                (Arc::new(store), true)
-            }
-            Err(error) => {
-                report_warning(format!(
-                    "cannot parse model catalog cache {}: {error}",
-                    store_path.display()
-                ));
-                (Arc::new(BTreeMap::new()), false)
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            (Arc::new(BTreeMap::new()), true)
-        }
-        Err(error) => {
-            report_warning(format!(
-                "cannot read model catalog cache {}: {error}",
-                store_path.display()
-            ));
-            (Arc::new(BTreeMap::new()), false)
+            None
         }
     }
 }
 
-/// Restore cached remote provider model overlays from `<agent_dir>/models-store.json`
+/// Restore cached remote provider model overlays from the local cache database
 /// without performing any network requests.
 ///
 /// Called during startup before model selection so cached dynamic catalogs (including
@@ -1389,54 +1349,53 @@ pub fn restore_cached_model_catalogs() {
     let Ok(data_dir) = crate::runtime::resolve_agent_dir() else {
         return;
     };
-    let store_path = data_dir.join("models-store.json");
-    let (store, _) = load_model_catalog_store_shared(&store_path, &mut |warning| {
-        log::warn!("vanora: {warning}");
-    });
-    let local_generated_at_ms = RemoteCatalogRefreshOptions::default().local_generated_at_ms;
-
-    // Restore Radius from its authoritative models-store entry (or legacy auth.json fallback).
-    let radius_stored = store.get("radius").cloned().and_then(|value| {
-        match parse_remote_model_catalog_cache("radius", value) {
-            Ok(cache) if cache.last_modified.is_none() && cache.etag.is_none() => Some(cache),
-            Ok(_) | Err(_) => None,
-        }
-    });
-    if let Some(stored) = radius_stored {
-        replace_authoritative_dynamic_provider_models("radius", stored.models);
-        replace_dynamic_provider_image_models("radius", stored.images);
-        replace_dynamic_provider_classifier_models("radius", stored.classifiers);
-    } else if let Ok(Some(config)) = load_legacy_radius_gateway_config() {
-        let models = radius_gateway_models("radius", &config);
-        let images = radius_gateway_image_models("radius", &config);
-        let classifiers = radius_gateway_classifier_models("radius", &config);
-        if !models.is_empty() || !images.is_empty() || !classifiers.is_empty() {
-            replace_authoritative_dynamic_provider_models("radius", models);
-            replace_dynamic_provider_image_models("radius", images);
-            replace_dynamic_provider_classifier_models("radius", classifiers);
-        }
+    if let Err(error) = restore_model_catalogs_at(&cache::path(&data_dir)) {
+        log::warn!("vanora: cannot restore model catalogs: {error:#}");
     }
+}
 
-    for (provider_id, value) in store.iter() {
-        if provider_id == "radius"
-            || provider_id == crate::runtime::provider::VANORA_PROVIDER_ID
-            || provider_spec(provider_id).is_none()
+fn restore_model_catalogs_at(path: &Path) -> Result<()> {
+    let Some(connection) = cache::open_existing(path)? else {
+        return Ok(());
+    };
+    let mut query = connection.prepare(
+        "SELECT provider, payload FROM model_catalogs WHERE credential_scope = '' ORDER BY provider",
+    )?;
+    let mut rows = query.query([])?;
+    let local_generated_at_ms = RemoteCatalogRefreshOptions::default().local_generated_at_ms;
+    while let Some(row) = rows.next()? {
+        let provider_id: String = row.get(0)?;
+        if provider_id == crate::runtime::provider::VANORA_PROVIDER_ID
+            || provider_spec(&provider_id).is_none()
         {
             continue;
         }
-        let Ok(cache) = parse_remote_model_catalog_cache(provider_id, value.clone()) else {
+        let payload: String = row.get(1)?;
+        let Ok(stored) = serde_json::from_str(&payload)
+            .map_err(anyhow::Error::from)
+            .and_then(|value| parse_remote_model_catalog_cache(&provider_id, value))
+        else {
             continue;
         };
-        let catalog = cache.catalog_newer_than(local_generated_at_ms);
+        if provider_id == "radius" {
+            if stored.last_modified.is_none() && stored.etag.is_none() {
+                replace_authoritative_dynamic_provider_models(&provider_id, stored.models);
+                replace_dynamic_provider_image_models(&provider_id, stored.images);
+                replace_dynamic_provider_classifier_models(&provider_id, stored.classifiers);
+            }
+            continue;
+        }
+        let catalog = stored.catalog_newer_than(local_generated_at_ms);
         let models = if provider_id == "openrouter" {
-            merge_provider_models("openrouter", &catalog.models)
+            merge_provider_models(&provider_id, &catalog.models)
         } else {
             catalog.models
         };
-        replace_dynamic_provider_models(provider_id, models);
-        replace_dynamic_provider_image_models(provider_id, catalog.images);
-        replace_dynamic_provider_classifier_models(provider_id, catalog.classifiers);
+        replace_dynamic_provider_models(&provider_id, models);
+        replace_dynamic_provider_image_models(&provider_id, catalog.images);
+        replace_dynamic_provider_classifier_models(&provider_id, catalog.classifiers);
     }
+    Ok(())
 }
 
 async fn refresh_provider_model_catalog_inner(
@@ -1471,19 +1430,8 @@ async fn refresh_provider_model_catalog_inner(
         replace_dynamic_provider_classifier_models(provider_id, Vec::new());
         bail!("cannot locate the home directory; using bundled model catalog");
     };
-    let store_path = data_dir.join("models-store.json");
-    let (mut store, can_persist) = load_model_catalog_store_shared(&store_path, report_warning);
-    let stored = store.get(provider_id).cloned().and_then(|value| {
-        match parse_remote_model_catalog_cache(provider_id, value) {
-            Ok(cache) => Some(cache),
-            Err(error) => {
-                report_warning(format!(
-                    "ignoring invalid model catalog entry for {provider_id}: {error}"
-                ));
-                None
-            }
-        }
-    });
+    let path = cache::path(&data_dir);
+    let stored = cached_catalog(&path, provider_id, report_warning);
 
     let result = RemoteModelCatalogClient::default()
         .refresh_provider(
@@ -1494,21 +1442,12 @@ async fn refresh_provider_model_catalog_inner(
         .await;
     let (catalog, result) = match result {
         Ok(refresh) => {
-            if let Some(cache) = refresh.cache {
-                match serde_json::to_value(cache) {
-                    Ok(cache) => {
-                        Arc::make_mut(&mut store).insert(provider_id.to_owned(), cache);
-                        if can_persist
-                            && let Err(error) =
-                                persist_model_catalog_store(&data_dir, &store_path, &store)
-                        {
-                            report_warning(format!("cannot save model catalog cache: {error}"));
-                        }
-                    }
-                    Err(error) => {
-                        report_warning(format!("cannot serialize model catalog cache: {error}"));
-                    }
-                }
+            if let Some(catalog) = refresh.cache
+                && let Err(error) = cache::open(&path).and_then(|connection| {
+                    cache::put_catalog(&connection, provider_id, "", &catalog)
+                })
+            {
+                report_warning(format!("cannot save model catalog cache: {error:#}"));
             }
             let catalog = TypedProviderCatalog {
                 models: refresh.models,
@@ -1576,88 +1515,24 @@ async fn refresh_radius_model_catalog_inner(
     report_warning: &mut impl FnMut(String),
 ) -> Result<()> {
     let use_bundled_catalog = radius_gateway_uses_default_catalog(gateway);
-    let store_paths = crate::runtime::resolve_agent_dir().ok().map(|data_dir| {
-        let store_path = data_dir.join("models-store.json");
-        (data_dir, store_path)
-    });
-    let (mut store, can_persist) = match &store_paths {
-        Some((_, store_path)) => load_model_catalog_store_shared(store_path, report_warning),
-        None => {
-            report_warning(
-                "cannot locate the home directory; Radius models will not be persisted".to_owned(),
-            );
-            (Arc::new(BTreeMap::new()), false)
-        }
-    };
-
-    let stored = store.get("radius").cloned().and_then(|value| {
-        match parse_remote_model_catalog_cache("radius", value) {
-            // Vanora previously used the generic pi.dev cache for Radius.
-            // That feed is not account-specific and cannot stand in for the
-            // gateway's authoritative `/v1/config` model list.
-            Ok(cache) if cache.last_modified.is_none() && cache.etag.is_none() => Some(cache),
-            Ok(_) => None,
-            Err(error) => {
-                report_warning(format!(
-                    "ignoring invalid Radius model catalog cache: {error}"
-                ));
-                None
-            }
-        }
-    });
-
-    // A stored entry, including an empty one, is authoritative. Only import
-    // gatewayConfig from auth.json when no ModelsStore entry exists.
-    let (models, images, classifiers, authoritative) = if let Some(stored) = &stored {
-        (
-            stored.models.clone(),
-            stored.images.clone(),
-            stored.classifiers.clone(),
-            true,
-        )
-    } else {
-        match load_legacy_radius_gateway_config() {
-            Ok(Some(config)) => {
-                let models = radius_gateway_models("radius", &config);
-                let images = radius_gateway_image_models("radius", &config);
-                let classifiers = radius_gateway_classifier_models("radius", &config);
-                let authoritative = !models.is_empty()
-                    || !images.is_empty()
-                    || !classifiers.is_empty()
-                    || !use_bundled_catalog;
-                (models, images, classifiers, authoritative)
-            }
-            Ok(None) => (Vec::new(), Vec::new(), Vec::new(), !use_bundled_catalog),
-            Err(error) => {
-                report_warning(format!(
-                    "cannot read legacy Radius model catalog: {error:#}"
-                ));
-                (Vec::new(), Vec::new(), Vec::new(), !use_bundled_catalog)
-            }
-        }
-    };
+    let path = crate::runtime::resolve_agent_dir()
+        .ok()
+        .map(|directory| cache::path(&directory));
+    let stored = path
+        .as_deref()
+        .and_then(|path| cached_catalog(path, "radius", report_warning))
+        .filter(|catalog| catalog.last_modified.is_none() && catalog.etag.is_none());
+    let authoritative = stored.is_some() || !use_bundled_catalog;
+    let (models, images, classifiers) = stored
+        .map(|catalog| (catalog.models, catalog.images, catalog.classifiers))
+        .unwrap_or_default();
     if authoritative {
-        replace_authoritative_dynamic_provider_models("radius", models.clone());
+        replace_authoritative_dynamic_provider_models("radius", models);
     } else {
-        replace_dynamic_provider_models("radius", models.clone());
+        replace_dynamic_provider_models("radius", models);
     }
-    replace_dynamic_provider_image_models("radius", images.clone());
-    replace_dynamic_provider_classifier_models("radius", classifiers.clone());
-
-    let imported_legacy = stored.is_none() && authoritative;
-    if imported_legacy {
-        let checked_at = radius_catalog_checked_at();
-        Arc::make_mut(&mut store).insert(
-            "radius".to_owned(),
-            radius_typed_models_store_entry(&models, &images, &classifiers, checked_at),
-        );
-        persist_radius_model_catalog_store(
-            store_paths.as_ref(),
-            can_persist,
-            &store,
-            report_warning,
-        );
-    }
+    replace_dynamic_provider_image_models("radius", images);
+    replace_dynamic_provider_classifier_models("radius", classifiers);
 
     if credential.is_none_or(str::is_empty) {
         return Ok(());
@@ -1670,16 +1545,19 @@ async fn refresh_radius_model_catalog_inner(
     replace_authoritative_dynamic_provider_models("radius", models.clone());
     replace_dynamic_provider_image_models("radius", images.clone());
     replace_dynamic_provider_classifier_models("radius", classifiers.clone());
-    Arc::make_mut(&mut store).insert(
-        "radius".to_owned(),
-        radius_typed_models_store_entry(
+    if let Some(path) = path {
+        let entry = radius_typed_models_store_entry(
             &models,
             &images,
             &classifiers,
             radius_catalog_checked_at(),
-        ),
-    );
-    persist_radius_model_catalog_store(store_paths.as_ref(), can_persist, &store, report_warning);
+        );
+        if let Err(error) = cache::open(&path)
+            .and_then(|connection| cache::put_catalog(&connection, "radius", "", &entry))
+        {
+            report_warning(format!("cannot save Radius model catalog cache: {error:#}"));
+        }
+    }
     Ok(())
 }
 
@@ -1711,36 +1589,6 @@ fn radius_catalog_checked_at() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
         .unwrap_or(0)
-}
-
-fn persist_radius_model_catalog_store(
-    paths: Option<&(PathBuf, PathBuf)>,
-    can_persist: bool,
-    store: &BTreeMap<String, serde_json::Value>,
-    report_warning: &mut impl FnMut(String),
-) {
-    let Some((data_dir, store_path)) = paths else {
-        return;
-    };
-    if can_persist && let Err(error) = persist_model_catalog_store(data_dir, store_path, store) {
-        report_warning(format!("cannot save Radius model catalog cache: {error}"));
-    }
-}
-
-fn persist_model_catalog_store(
-    data_dir: &std::path::Path,
-    store_path: &std::path::Path,
-    store: &BTreeMap<String, serde_json::Value>,
-) -> Result<()> {
-    std::fs::create_dir_all(data_dir)
-        .with_context(|| format!("create model catalog directory {}", data_dir.display()))?;
-    let contents = serde_json::to_vec_pretty(store).context("serialize model catalog cache")?;
-    std::fs::write(store_path, contents)
-        .with_context(|| format!("write model catalog cache {}", store_path.display()))?;
-    if let Ok(metadata) = fs::metadata(store_path) {
-        MODEL_STORE_CACHE.store(store_path, &metadata, store.clone());
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -76,6 +76,7 @@ use crate::runtime::{
 
 pub(crate) use catalog::ConfiguredProviderRuntime;
 pub use catalog::{ChatApi as ProviderApi, ProviderSpec};
+pub(crate) use credentials::legacy_radius_catalog_at;
 pub use credentials::{
     PiCredentialAuth, ResolvedProviderAuth, apply_configured_model_auth, check_provider_auth,
     load_legacy_radius_gateway_config, resolve_pi_credential_auth_for_gateway,

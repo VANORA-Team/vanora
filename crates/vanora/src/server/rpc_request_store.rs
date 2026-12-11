@@ -6,21 +6,18 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use crate::protocol::{SessionRunOutcome, SessionRunSummary};
-use crate::runtime::SessionId;
-use crate::server::sync::DatabaseLock;
+use crate::runtime::{SessionId, storage::state};
+use crate::server::sync::CoreDatabase;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
-const SCHEMA_VERSION: i64 = 4;
-const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const RPC_REQUEST_LEDGER_CAPACITY: usize = 1024;
 pub(super) const RPC_REQUEST_LEDGER_TTL: Duration = Duration::from_secs(15 * 60);
 
@@ -79,8 +76,7 @@ CREATE TABLE IF NOT EXISTS session_request_tombstones (
 /// the shared session directory.
 pub(super) struct RpcRequestStore {
     connection: Mutex<Connection>,
-    _process_lock: DatabaseLock,
-    database_path: PathBuf,
+    core: CoreDatabase,
 }
 
 /// Lazily opened database shared by cloned supervisors.
@@ -135,56 +131,8 @@ impl RpcRequestStore {
     /// Open the store and convert leftover in-flight claims into unknown
     /// outcomes. A duplicate of either state is rejected without execution.
     pub(super) fn open(database_path: impl AsRef<Path>) -> Result<Self> {
-        let database_path = database_path.as_ref().to_path_buf();
-        if let Some(parent) = database_path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("create RPC request database directory {}", parent.display())
-            })?;
-        }
-
-        let lock_path = lock_path_for(&database_path);
-        let process_lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .with_context(|| format!("open RPC request database lock {}", lock_path.display()))?;
-        let process_lock = DatabaseLock::try_acquire(process_lock).with_context(|| {
-            format!(
-                "RPC request database is already open: {}",
-                database_path.display()
-            )
-        })?;
-
-        let mut connection = Connection::open(&database_path)
-            .with_context(|| format!("open RPC request database {}", database_path.display()))?;
-        connection.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
-        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")?;
-
-        let schema_version: i64 =
-            connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        match schema_version {
-            0 | 1 | 2 | 3 | SCHEMA_VERSION => {
-                let transaction =
-                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                transaction.execute_batch(SCHEMA_SQL)?;
-                transaction.execute_batch(SESSION_RUN_SCHEMA_SQL)?;
-                transaction.execute_batch(SESSION_ARCHIVE_SCHEMA_SQL)?;
-                transaction.execute_batch(SESSION_REQUEST_SCHEMA_SQL)?;
-                if schema_version != SCHEMA_VERSION {
-                    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-                }
-                transaction.commit()?;
-            }
-            version => bail!(
-                "unsupported RPC request database schema version {version} in {}",
-                database_path.display()
-            ),
-        }
+        let core = CoreDatabase::acquire(database_path.as_ref())?;
+        let connection = state::open(core.path())?;
 
         let now = now_ms()?;
         connection.execute(
@@ -198,9 +146,12 @@ impl RpcRequestStore {
 
         Ok(Self {
             connection: Mutex::new(connection),
-            _process_lock: process_lock,
-            database_path,
+            core,
         })
+    }
+
+    pub(super) fn core(&self) -> &CoreDatabase {
+        &self.core
     }
 
     /// Atomically check a previous claim or persist a new in-flight claim.
@@ -528,7 +479,7 @@ impl RpcRequestStore {
         self.connection.lock().map_err(|error| {
             anyhow::anyhow!(
                 "RPC request database mutex poisoned for {}: {error}",
-                self.database_path.display()
+                self.core.path().display()
             )
         })
     }
@@ -554,10 +505,11 @@ fn with_relaxed_sync<T>(
     Ok(value)
 }
 
-fn lock_path_for(database_path: &Path) -> PathBuf {
-    let mut path = database_path.as_os_str().to_owned();
-    path.push(".lock");
-    PathBuf::from(path)
+pub(super) fn initialize_schema(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(SCHEMA_SQL)?;
+    connection.execute_batch(SESSION_RUN_SCHEMA_SQL)?;
+    connection.execute_batch(SESSION_ARCHIVE_SCHEMA_SQL)?;
+    connection.execute_batch(SESSION_REQUEST_SCHEMA_SQL)
 }
 
 fn now_ms() -> Result<i64> {
@@ -579,7 +531,7 @@ mod tests {
     #[test]
     fn upgrades_version_one_and_preserves_request_claims() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("requests.sqlite");
+        let path = directory.path().join("rpc-requests.sqlite");
         let session_id = SessionId::new();
         let request_id = "existing-request";
         let fingerprint = [42; 32];
@@ -604,13 +556,8 @@ mod tests {
                 .unwrap();
         }
 
-        let store = RpcRequestStore::open(&path).unwrap();
-        let version: i64 = store
-            .connection()
-            .unwrap()
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
+        crate::runtime::storage::migration::migrate(directory.path(), None).unwrap();
+        let store = RpcRequestStore::open(state::path(directory.path())).unwrap();
         assert!(matches!(
             store.claim(session_id, request_id, fingerprint).unwrap(),
             PersistentClaim::Existing {
@@ -625,7 +572,7 @@ mod tests {
     #[test]
     fn upgrades_version_two_and_preserves_request_claims_and_run_outcomes() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("requests.sqlite");
+        let path = directory.path().join("rpc-requests.sqlite");
         let session_id = SessionId::new();
         let request_id = "existing-request";
         let fingerprint = [57; 32];
@@ -657,13 +604,8 @@ mod tests {
                 .unwrap();
         }
 
-        let store = RpcRequestStore::open(&path).unwrap();
-        let version: i64 = store
-            .connection()
-            .unwrap()
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
+        crate::runtime::storage::migration::migrate(directory.path(), None).unwrap();
+        let store = RpcRequestStore::open(state::path(directory.path())).unwrap();
         assert!(store.archived_sessions().unwrap().is_empty());
         store.archive_session(session_id).unwrap();
         store.restore_session(session_id).unwrap();
@@ -687,7 +629,7 @@ mod tests {
     #[test]
     fn upgrades_version_three_and_preserves_runtime_metadata() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("requests.sqlite");
+        let path = directory.path().join("rpc-requests.sqlite");
         let session_id = SessionId::new();
         let request_id = "existing-request";
         let fingerprint = [63; 32];
@@ -730,13 +672,8 @@ mod tests {
                 .unwrap();
         }
 
-        let store = RpcRequestStore::open(&path).unwrap();
-        let version: i64 = store
-            .connection()
-            .unwrap()
-            .pragma_query_value(None, "user_version", |row| row.get(0))
-            .unwrap();
-        assert_eq!(version, SCHEMA_VERSION);
+        crate::runtime::storage::migration::migrate(directory.path(), None).unwrap();
+        let store = RpcRequestStore::open(state::path(directory.path())).unwrap();
         assert!(matches!(
             store.claim(session_id, request_id, fingerprint).unwrap(),
             PersistentClaim::Existing {

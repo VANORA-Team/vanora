@@ -93,8 +93,8 @@ Linked Git worktrees of the same repository share one default team (keyed by
 the Git common directory); unrelated projects or separate clones remain
 isolated.
 
-Team state (members, mailboxes, and task board) lives under
-`<data>/team/teams/`. Each member entry records its name (or first-message
+The user state database stores each team's membership and task board.
+Mailboxes live under `<data>/team/teams/`. Each member entry records its name (or first-message
 prefix), `workspace` path, PID, and `working`/`idle` status, refreshing every
 30 s. Members are removed on leave, `/new`, close, or process exit (2-minute
 TTL fallback), which resets their `in_progress` shared tasks to `pending` with

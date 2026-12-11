@@ -36,12 +36,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, broadcast::error::RecvError};
 
+use super::sync::CoreDatabase;
 use crate::server::{
     ServerState, SessionHandle, SessionManager,
     access::{AuthenticatedPrincipal, authenticate_host},
     session_http_error_response,
     sync::mutex_lock,
 };
+pub(super) use store::SCHEMA;
 use store::{Reservation, Store, now_ms};
 
 const MAX_CONCURRENT_TASKS: usize = 2;
@@ -61,18 +63,9 @@ pub(crate) struct HostTasks {
 }
 
 impl HostTasks {
-    pub(crate) fn open(grants_database: &Path) -> Result<Self> {
-        let grants_name = grants_database
-            .file_name()
-            .context("missing grant database name")?;
-        let task_name = if grants_name == "grants.sqlite" {
-            store::DATABASE_NAME.into()
-        } else {
-            let mut name = grants_name.to_owned();
-            name.push(".host-tasks.sqlite");
-            name
-        };
-        let control_dir = grants_database
+    pub(super) fn open(core: CoreDatabase) -> Result<Self> {
+        let control_dir = core
+            .path()
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
@@ -80,7 +73,7 @@ impl HostTasks {
         let control_dir =
             resolve_workspace(control_dir).context("resolve Host task data directory")?;
         Ok(Self {
-            store: Arc::new(Store::open(&control_dir.join(task_name))?),
+            store: Arc::new(Store::open(core)?),
             control_dir,
             execution: Arc::new(Semaphore::new(MAX_CONCURRENT_TASKS)),
             inspections: Arc::new(Semaphore::new(MAX_PARALLEL_INSPECTIONS)),
@@ -414,7 +407,10 @@ pub fn read_local_host_tasks(data_dir: &Path, id: Option<&str>) -> Result<Vec<Ho
         .map(canonical_id)
         .transpose()
         .map_err(|_| anyhow::anyhow!("invalid Host task ID"))?;
-    store::read_local(&data_dir.join(store::DATABASE_NAME), id.as_deref())
+    store::read_local(
+        &crate::runtime::storage::state::path(data_dir),
+        id.as_deref(),
+    )
 }
 
 pub(crate) fn submitter(principal: &AuthenticatedPrincipal) -> Option<String> {

@@ -5,6 +5,7 @@
 //! zero state, types, or tool-surface helpers with `codemode`.
 
 mod history;
+pub(crate) use history::import_record;
 mod runtime;
 
 use crate::runtime::tools::ToolResult;
@@ -284,6 +285,10 @@ mod tests {
         use crate::runtime::model::{Message, ToolCall};
 
         let records = tempfile::tempdir()?;
+        let storage = crate::runtime::storage::state::WorkflowStorage {
+            database: crate::runtime::storage::state::path(records.path()),
+            session: crate::runtime::SessionId::new(),
+        };
         let messages = [Message::Assistant {
             text: String::new(),
             tool_calls: vec![ToolCall {
@@ -304,7 +309,7 @@ mod tests {
             ..Default::default()
         };
         live.workflows
-            .restore_history(Some(records.path().to_path_buf()), &messages);
+            .restore_history(Some(storage.clone()), &messages);
         let started = run_workflow(
             &mut TestHost::new(),
             &mut live,
@@ -346,14 +351,14 @@ mod tests {
         let mut reopened = TestSession::default();
         reopened
             .workflows
-            .restore_history(Some(records.path().to_path_buf()), &[]);
+            .restore_history(Some(storage.clone()), &[]);
         assert!(
             super::status(&reopened.workflows, &json!({"run_id": id})).is_error,
             "a different branch must not see the run"
         );
         reopened
             .workflows
-            .restore_history(Some(records.path().to_path_buf()), &messages);
+            .restore_history(Some(storage.clone()), &messages);
         let collected = run_workflow_result(&mut reopened, id, 0).await;
         assert!(!collected.is_error, "{}", collected.content);
         assert!(collected.content.contains("persisted workflow output"));
@@ -372,10 +377,10 @@ mod tests {
             agent_steps: Vec::new(),
             outcome: None,
         }
-        .save(records.path())?;
+        .save(&storage)?;
         reopened
             .workflows
-            .restore_history(Some(records.path().to_path_buf()), &messages);
+            .restore_history(Some(storage.clone()), &messages);
         let interrupted =
             super::status(&reopened.workflows, &json!({"run_id": "cell-interrupted"}));
         assert!(interrupted.is_error);
@@ -1914,6 +1919,15 @@ mod tests {
 
         let live_records = tempdir().unwrap();
         let reopened_records = tempdir().unwrap();
+        let session = crate::runtime::SessionId::new();
+        let live_storage = crate::runtime::storage::state::WorkflowStorage {
+            database: crate::runtime::storage::state::path(live_records.path()),
+            session,
+        };
+        let reopened_storage = crate::runtime::storage::state::WorkflowStorage {
+            database: crate::runtime::storage::state::path(reopened_records.path()),
+            session,
+        };
         let live_subagents_dir = tempdir().unwrap();
         let reopened_subagents_dir = tempdir().unwrap();
 
@@ -1961,7 +1975,7 @@ mod tests {
             ..TestSession::default()
         };
         live.workflows
-            .restore_history(Some(live_records.path().to_path_buf()), &messages);
+            .restore_history(Some(live_storage.clone()), &messages);
 
         let live_cancellation = CancellationToken::new();
         let started = run_workflow(
@@ -1988,12 +2002,16 @@ mod tests {
         let step2_id = timeout(Duration::from_secs(8), async {
             step2_started.notified().await;
             loop {
-                let found = fs::read_dir(live_records.path())
-                    .unwrap()
-                    .filter_map(Result::ok)
-                    .find(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-                    .and_then(|entry| fs::read_to_string(entry.path()).ok())
-                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+                let connection =
+                    crate::runtime::storage::state::open(&live_storage.database).unwrap();
+                let raw: String = connection
+                    .query_row(
+                        "SELECT record FROM workflow_runs WHERE session_id = ?1 AND run_id = ?2",
+                        rusqlite::params![session.to_string(), run_id],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let found = serde_json::from_str::<Value>(&raw).ok();
                 if let Some(record) = found
                     && record["outcome"].is_null()
                     && let Some(steps) = record["agent_steps"].as_array()
@@ -2042,7 +2060,7 @@ mod tests {
         assert_eq!(restored_child.unwrap().status.as_str(), "interrupted");
         reopened
             .workflows
-            .restore_history(Some(reopened_records.path().to_path_buf()), &messages);
+            .restore_history(Some(reopened_storage.clone()), &messages);
 
         let st = super::status(&reopened.workflows, &json!({"run_id": run_id}));
         assert!(st.is_error, "{}", st.content);
@@ -2115,7 +2133,7 @@ mod tests {
         let mut verify_reopen = TestSession::default();
         verify_reopen
             .workflows
-            .restore_history(Some(reopened_records.path().to_path_buf()), &messages);
+            .restore_history(Some(reopened_storage.clone()), &messages);
         let persisted = super::status(&verify_reopen.workflows, &json!({"run_id": run_id}));
         assert!(!persisted.is_error, "{}", persisted.content);
         assert_eq!(persisted.details.as_ref().unwrap()["status"], "completed");

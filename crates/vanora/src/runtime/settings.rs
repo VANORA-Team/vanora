@@ -304,13 +304,15 @@ impl VanoraSettings {
     /// Testable form of [`Self::session_store`] with an explicit base directory
     /// for relative `sessionDir` paths.
     pub fn session_store_from(&self, working_directory: &Path) -> Result<SessionStore> {
-        match self.session_dir.as_deref() {
+        let store = match self.session_dir.as_deref() {
             Some(directory) => Ok(SessionStore::from_sessions_dir(resolve_session_dir(
                 directory,
                 working_directory,
             )?)),
             None => SessionStore::user().context("locate ~/.vanora/sessions"),
-        }
+        }?;
+        super::storage::migration::require_session_store_ready(&store)?;
+        Ok(store)
     }
 
     /// Read the project-specific store for a workspace the caller has trusted.
@@ -321,8 +323,10 @@ impl VanoraSettings {
         };
         read_nonempty_string(&path, &fields, "sessionDir")
             .map(|directory| {
-                resolve_session_dir(Path::new(&directory), workspace)
-                    .map(SessionStore::from_sessions_dir)
+                let directory = resolve_session_dir(Path::new(&directory), workspace)?;
+                let store = SessionStore::from_sessions_dir(directory);
+                super::storage::migration::require_session_store_ready(&store)?;
+                Ok(store)
             })
             .transpose()
     }
@@ -1396,6 +1400,10 @@ pub fn set_image_auto_resize_default_at(path: &Path, enabled: bool) -> Result<()
             .insert("autoResize".to_owned(), Value::Bool(enabled));
         Ok(())
     })
+}
+
+pub(crate) fn read_user_settings_value(path: &Path, key: &str) -> Result<Option<Value>> {
+    Ok(read_settings(path, None)?.and_then(|mut settings| settings.remove(key)))
 }
 
 /// Read, edit, and atomically persist a top-level settings member under one file lock.

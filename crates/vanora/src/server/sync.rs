@@ -1,7 +1,10 @@
 //! Locks shared by server databases and workers.
 
-use std::fs::File;
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::fs::{self, File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use anyhow::{Context, Result};
 
 pub(crate) fn read_lock<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
     lock.read()
@@ -32,6 +35,40 @@ impl Drop for DatabaseLock {
     fn drop(&mut self) {
         // Concurrent child processes may retain this file description until exec.
         let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+/// A lease for Core startup recovery, independent of ordinary SQLite clients.
+#[derive(Clone)]
+pub(super) struct CoreDatabase {
+    path: PathBuf,
+    _owner: Arc<DatabaseLock>,
+}
+
+impl CoreDatabase {
+    pub(super) fn acquire(path: &Path) -> Result<Self> {
+        if let Some(directory) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(directory)?;
+        }
+        let mut lock_path = path.as_os_str().to_owned();
+        lock_path.push(".lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(lock_path)
+            .with_context(|| format!("open the Core state lock for {}", path.display()))?;
+        let owner = DatabaseLock::try_acquire(file)
+            .with_context(|| format!("another Core owns {}", path.display()))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            _owner: Arc::new(owner),
+        })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
     }
 }
 

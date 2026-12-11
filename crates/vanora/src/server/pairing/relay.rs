@@ -1,7 +1,6 @@
 //! Relay pairing rendezvous and host-local approval.
 
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -17,6 +16,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     routing::{get, post},
 };
+use rusqlite::{OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use tokio::{sync::oneshot, time::Instant};
 use uuid::Uuid;
@@ -46,7 +46,7 @@ impl RelayPairing {
     pub(super) fn new(grants_database: &Path) -> Self {
         Self {
             host: tokio::sync::Mutex::default(),
-            identity: grants_database.with_extension("relay-identity.json"),
+            identity: grants_database.to_path_buf(),
             active: Mutex::default(),
         }
     }
@@ -261,25 +261,23 @@ fn private_json<T>(value: T) -> PrivateJson<T> {
 }
 
 fn relay_host_identity(path: &Path) -> anyhow::Result<RelayHostIdentity> {
-    match fs::read(path) {
-        Ok(saved) => return Ok(serde_json::from_slice(&saved)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    let mut connection = crate::runtime::storage::state::open(path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let saved = transaction
+        .query_row(
+            "SELECT identity FROM relay_identity WHERE id = 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(saved) = saved {
+        return Ok(serde_json::from_str(&saved)?);
     }
-    // Keep routing keys in a private file independently of the grant database.
-    let directory = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
     let identity = RelayHostIdentity::generate()?;
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(file.as_file_mut(), &identity)?;
-    file.as_file().sync_all()?;
-    match file.persist_noclobber(path) {
-        Ok(_) => Ok(identity),
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            Ok(serde_json::from_slice(&fs::read(path)?)?)
-        }
-        Err(error) => Err(error.into()),
-    }
+    transaction.execute(
+        "INSERT INTO relay_identity (id, identity) VALUES (1, ?1)",
+        [serde_json::to_string(&identity)?],
+    )?;
+    transaction.commit()?;
+    Ok(identity)
 }
