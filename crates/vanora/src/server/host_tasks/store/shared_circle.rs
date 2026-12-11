@@ -1,0 +1,317 @@
+//! Durable host publications and scoped credentials for shared circles.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+use anyhow::{Context, Result};
+use ring::rand::{SecureRandom, SystemRandom};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::protocol::shared_circle::{
+    SharedCircleCredential, SharedCirclePublication, SharedWorkspace,
+};
+use crate::server::{grants::token_digest, sync::mutex_lock};
+
+use super::{DirectoryIdentity, Store, now_ms};
+use crate::server::host_tasks::{
+    TaskError, check_task_control_metadata, ensure_separate_directory, path_string,
+    target_directory,
+};
+
+const CREDENTIAL_PREFIX: &str = "vsc_";
+const CREDENTIAL_LIFETIME_MS: u64 = 5 * 60 * 1000;
+
+pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS shared_circle_publications (
+    circle_id TEXT PRIMARY KEY NOT NULL,
+    publication TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS shared_circle_credentials (
+    token_hash BLOB PRIMARY KEY NOT NULL,
+    circle_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    expires_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS shared_circle_credentials_by_circle
+    ON shared_circle_credentials(circle_id, account_id);
+";
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct Publication {
+    revision: u64,
+    members: BTreeSet<Uuid>,
+    workspaces: BTreeMap<Uuid, Workspace>,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct Workspace {
+    name: String,
+    path: String,
+    identity: DirectoryIdentity,
+}
+
+impl Store {
+    /// Preserve the latest revision even when a circle has no shares. This
+    /// prevents an earlier controller update from re-publishing a removed host.
+    pub(in crate::server::host_tasks) fn publish_circle(
+        &self,
+        circle: Uuid,
+        request: SharedCirclePublication,
+        control_dir: &Path,
+    ) -> Result<std::result::Result<bool, TaskError>> {
+        let mut connection = mutex_lock(&self.connection);
+        let transaction = connection.transaction()?;
+        let previous = read_publication(&transaction, circle)?;
+        if previous
+            .as_ref()
+            .is_some_and(|previous| request.revision < previous.revision)
+        {
+            return Ok(Ok(false));
+        }
+        let publication = match prepare_publication(request, previous.as_ref(), control_dir) {
+            Ok(publication) => publication,
+            Err(error) => return Ok(Err(TaskError::Invalid(format!("{error:#}")))),
+        };
+        if let Some(previous) = &previous {
+            if publication.revision == previous.revision {
+                return Ok(Ok(&publication == previous));
+            }
+            for account in previous.members.difference(&publication.members) {
+                transaction.execute(
+                    "DELETE FROM shared_circle_credentials WHERE circle_id=?1 AND account_id=?2",
+                    params![circle.to_string(), account.to_string()],
+                )?;
+            }
+        }
+        if publication.workspaces.is_empty() {
+            transaction.execute(
+                "DELETE FROM shared_circle_credentials WHERE circle_id=?1",
+                [circle.to_string()],
+            )?;
+        }
+        transaction.execute(
+            "INSERT INTO shared_circle_publications (circle_id, publication) VALUES (?1, ?2)
+             ON CONFLICT (circle_id) DO UPDATE SET publication=excluded.publication",
+            params![circle.to_string(), serde_json::to_string(&publication)?],
+        )?;
+        transaction.commit()?;
+        Ok(Ok(true))
+    }
+
+    pub(in crate::server::host_tasks) fn circle_credential(
+        &self,
+        circle: Uuid,
+        account: Uuid,
+    ) -> Result<Option<SharedCircleCredential>> {
+        let connection = mutex_lock(&self.connection);
+        let Some(publication) = read_publication(&connection, circle)? else {
+            return Ok(None);
+        };
+        if publication.workspaces.is_empty() || !publication.members.contains(&account) {
+            return Ok(None);
+        }
+
+        let now = now_ms();
+        let expires_at_ms = now + CREDENTIAL_LIFETIME_MS;
+        let mut secret = [0; 32];
+        SystemRandom::new()
+            .fill(&mut secret)
+            .map_err(|_| anyhow::anyhow!("generate shared circle credential"))?;
+        let bearer_token = format!(
+            "{CREDENTIAL_PREFIX}{}",
+            data_encoding::HEXLOWER.encode(&secret)
+        );
+        connection.execute(
+            "DELETE FROM shared_circle_credentials WHERE expires_at_ms<=?1",
+            [now],
+        )?;
+        connection.execute(
+            "INSERT INTO shared_circle_credentials VALUES (?1, ?2, ?3, ?4)",
+            params![
+                token_digest(&bearer_token),
+                circle.to_string(),
+                account.to_string(),
+                expires_at_ms
+            ],
+        )?;
+        Ok(Some(SharedCircleCredential {
+            bearer_token,
+            expires_at_ms,
+        }))
+    }
+
+    pub(in crate::server::host_tasks) fn circle_workspaces(
+        &self,
+        circle: Uuid,
+        bearer: &str,
+    ) -> Result<Option<Vec<SharedWorkspace>>> {
+        let connection = mutex_lock(&self.connection);
+        let Some((_, publication)) = authorize(&connection, circle, bearer)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            publication
+                .workspaces
+                .into_iter()
+                .map(|(id, workspace)| SharedWorkspace {
+                    id,
+                    name: workspace.name,
+                })
+                .collect(),
+        ))
+    }
+}
+
+fn prepare_publication(
+    request: SharedCirclePublication,
+    previous: Option<&Publication>,
+    control_dir: &Path,
+) -> Result<Publication> {
+    let mut workspaces = BTreeMap::new();
+    for workspace in request.workspaces {
+        anyhow::ensure!(
+            !workspace.name.trim().is_empty()
+                && workspace.name.len() <= 128
+                && !workspace.name.chars().any(char::is_control),
+            "invalid published workspace name"
+        );
+        let old_workspace = previous
+            .and_then(|record| record.workspaces.get(&workspace.id))
+            .filter(|old| old.path == workspace.path);
+        let config = if let Some(old) = old_workspace {
+            // A membership update must still work if a disk is offline. Keep
+            // the original directory identity so it cannot grant a replacement.
+            Workspace {
+                name: workspace.name,
+                path: old.path.clone(),
+                identity: old.identity,
+            }
+        } else {
+            let directory = target_directory(&workspace.path)?;
+            ensure_separate_directory(&directory, control_dir)?;
+            check_task_control_metadata(&directory, false)?;
+            Workspace {
+                name: workspace.name,
+                path: path_string(&directory)?,
+                identity: DirectoryIdentity::read(&directory)?,
+            }
+        };
+        anyhow::ensure!(
+            workspaces.insert(workspace.id, config).is_none(),
+            "duplicate published workspace ID"
+        );
+    }
+    Ok(Publication {
+        revision: request.revision,
+        members: request.member_account_ids,
+        workspaces,
+    })
+}
+
+fn authorize(
+    connection: &Connection,
+    circle: Uuid,
+    bearer: &str,
+) -> Result<Option<(Uuid, Publication)>> {
+    if !bearer
+        .strip_prefix(CREDENTIAL_PREFIX)
+        .is_some_and(|secret| secret.len() == 64)
+    {
+        return Ok(None);
+    }
+    let account: Option<String> = connection
+        .query_row(
+            "SELECT account_id FROM shared_circle_credentials
+             WHERE token_hash=?1 AND circle_id=?2 AND expires_at_ms>?3",
+            params![token_digest(bearer), circle.to_string(), now_ms()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(account) = account else {
+        return Ok(None);
+    };
+    let account = account
+        .parse()
+        .context("invalid stored member account ID")?;
+    Ok(read_publication(connection, circle)?
+        .filter(|publication| publication.members.contains(&account))
+        .map(|publication| (account, publication)))
+}
+
+fn read_publication(connection: &Connection, circle: Uuid) -> Result<Option<Publication>> {
+    let json: Option<String> = connection
+        .query_row(
+            "SELECT publication FROM shared_circle_publications WHERE circle_id=?1",
+            [circle.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    json.map(|json| Ok(serde_json::from_str(&json)?))
+        .transpose()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::protocol::shared_circle::SharedWorkspacePublication;
+
+    use super::*;
+
+    #[test]
+    fn shared_circle_credentials_follow_membership_and_survive_restart() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let database = root.path().join("tasks.sqlite");
+        let workspace_root = tempfile::tempdir()?;
+        let workspace_path =
+            crate::runtime::workspace_trust::resolve_workspace(workspace_root.path())?;
+        let circle = Uuid::new_v4();
+        let workspace = Uuid::new_v4();
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let publish = |store: &Store, revision, members: &[Uuid]| {
+            let publication = SharedCirclePublication {
+                revision,
+                member_account_ids: members.iter().copied().collect(),
+                workspaces: vec![SharedWorkspacePublication {
+                    id: workspace,
+                    name: "Development".into(),
+                    path: path_string(&workspace_path)?,
+                }],
+            };
+            store
+                .publish_circle(circle, publication, root.path())?
+                .map_err(|_| anyhow::anyhow!("could not publish circle"))
+        };
+        let alice_token = {
+            let store = Store::open(&database)?;
+            assert!(publish(&store, 1, &[alice, bob])?);
+            assert!(store.circle_credential(circle, Uuid::new_v4())?.is_none());
+            store
+                .circle_credential(circle, alice)?
+                .unwrap()
+                .bearer_token
+        };
+        let store = Store::open(&database)?;
+        let bob_token = store.circle_credential(circle, bob)?.unwrap().bearer_token;
+        assert_eq!(
+            store.circle_workspaces(circle, &alice_token)?.unwrap()[0].id,
+            workspace
+        );
+        assert!(
+            store
+                .circle_workspaces(Uuid::new_v4(), &bob_token)?
+                .is_none()
+        );
+        assert!(publish(&store, 2, &[bob])?);
+        assert!(store.circle_workspaces(circle, &alice_token)?.is_none());
+        assert!(store.circle_workspaces(circle, &bob_token)?.is_some());
+        assert!(!publish(&store, 1, &[alice, bob])?);
+        assert!(publish(&store, 3, &[alice, bob])?);
+        assert!(store.circle_workspaces(circle, &alice_token)?.is_none());
+        assert!(store.circle_credential(circle, alice)?.is_some());
+        Ok(())
+    }
+}

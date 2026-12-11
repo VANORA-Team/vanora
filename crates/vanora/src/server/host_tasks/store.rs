@@ -1,5 +1,7 @@
 //! Host task admission and lifecycle records.
 
+pub(super) mod shared_circle;
+
 use std::{
     collections::HashSet,
     fs::OpenOptions,
@@ -70,6 +72,7 @@ impl Store {
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
         connection.execute_batch(SCHEMA)?;
+        connection.execute_batch(shared_circle::SCHEMA)?;
         let store = Self {
             connection: Mutex::new(connection),
             _runner_lock: runner_lock,

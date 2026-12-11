@@ -2,6 +2,7 @@
 
 #[cfg(test)]
 mod paired_tests;
+mod shared_circle;
 mod store;
 
 use std::{
@@ -425,7 +426,7 @@ pub(crate) fn submitter(principal: &AuthenticatedPrincipal) -> Option<String> {
 }
 
 pub(crate) fn routes(router: Router<ServerState>) -> Router<ServerState> {
-    router
+    shared_circle::routes(router)
         .route("/v2/host-task-directories/roots", get(directory_roots))
         .route(
             "/v2/host-task-directories",
