@@ -18,6 +18,7 @@ pub(crate) enum BracketedPasteTarget {
     Search,
     HistorySearch,
     PluginPackage,
+    SharedCircleField(u64, usize),
     PluginInput(vanora_tui_sdk::ComponentAddress),
     HostPath,
     HostInvitation,
@@ -41,6 +42,11 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
         return panel
             .package_input()
             .map_or(Target::Ignored, |_| Target::PluginPackage);
+    }
+    if let Some(panel) = &app.shared_circles {
+        return panel.paste_target().map_or(Target::Ignored, |(id, field)| {
+            Target::SharedCircleField(id, field)
+        });
     }
     if tui_plugins::is_open(app) {
         return tui_plugins::with_clipboard_input(app, |address, _| Target::PluginInput(address))
@@ -257,6 +263,12 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
             }
             false
         }
+        BracketedPasteTarget::SharedCircleField(..) => {
+            if let Some(panel) = &mut app.shared_circles {
+                panel.paste(text);
+            }
+            false
+        }
         BracketedPasteTarget::PluginInput(_) => {
             tui_plugins::dispatch(app, &Event::Paste(text.to_owned()));
             false
@@ -344,7 +356,11 @@ pub(crate) fn focused_clipboard_text(
         Target::HostTaskDirectory => ("directory", host_tasks::clipboard_directory(app)?),
         Target::Interaction => ("answer text", &app.interaction_input),
         Target::Login => ("provider search", login::clipboard_query(app)?),
-        Target::ImSetup | Target::HostInvitation | Target::Prompt | Target::Ignored => return None,
+        Target::ImSetup
+        | Target::HostInvitation
+        | Target::SharedCircleField(..)
+        | Target::Prompt
+        | Target::Ignored => return None,
     };
     Some((subject, text.into()))
 }

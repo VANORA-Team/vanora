@@ -1996,6 +1996,12 @@ async fn run_with_args(
                 continue;
             }
             if !trust_dialog_open
+                && shared_circles::dispatch(&mut tabs[active_tab], &terminal_event, &event_tx)
+            {
+                changed = true;
+                continue;
+            }
+            if !trust_dialog_open
                 && tui_plugins::dispatch_with_tab_row(
                     &mut tabs[active_tab].app,
                     &terminal_event,
@@ -4208,6 +4214,11 @@ async fn run_with_args(
                     }
                     if let Some(panel) = &app.plugin_panel {
                         crate::tui::plugin_panel::draw(panel, frame);
+                        rows.images.clear();
+                        rows.caret = None;
+                    }
+                    if app.shared_circles.is_some() {
+                        shared_circles::draw(app, frame);
                         rows.images.clear();
                         rows.caret = None;
                     }

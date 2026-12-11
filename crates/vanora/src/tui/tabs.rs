@@ -488,6 +488,12 @@ fn dispatch_worker_event(
             UiEvent::PluginPanelLoaded(request, result) => {
                 crate::tui::plugin_panel::deliver(tab, request, result)
             }
+            UiEvent::SharedCircles(request, result) => {
+                shared_circles::deliver(tab, request, *result, event_tx);
+            }
+            UiEvent::CirclePresenceChanged(circle) => {
+                shared_circles::presence_changed(tab, circle, event_tx)
+            }
             event => tab.app.handle_worker_event(event),
         }
     }

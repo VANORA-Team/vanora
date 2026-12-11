@@ -24,6 +24,11 @@ pub(crate) enum UiEvent {
         u64,
         std::result::Result<crate::tui::plugin_panel::Snapshot, String>,
     ),
+    CirclePresenceChanged(uuid::Uuid),
+    SharedCircles(
+        u64,
+        Box<std::result::Result<shared_circles::Completion, String>>,
+    ),
     HostTask(Box<host_tasks::Event>),
     PromptAutocompleteResults {
         request_id: u64,

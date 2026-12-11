@@ -72,7 +72,9 @@ impl App {
                 }
             }
             UiEvent::TuiPluginResult(result) => tui_plugins::deliver(self, *result),
-            UiEvent::PluginPanelLoaded(..) => {}
+            UiEvent::PluginPanelLoaded(..)
+            | UiEvent::SharedCircles(..)
+            | UiEvent::CirclePresenceChanged(..) => {}
             UiEvent::LocalWorkspaceTrustRequired { workspace, answer } => {
                 self.cancel_prompt_autocomplete();
                 self.local_workspace_trust = Some(trust_prompt::WorkspaceTrustPrompt {
@@ -1476,9 +1478,15 @@ impl App {
                     ClipboardCopySource::SessionShare => "session share link",
                     ClipboardCopySource::BugReport => "bug report ID",
                     ClipboardCopySource::Feedback => "displayed message",
+                    ClipboardCopySource::SharedCircle(label) => label,
                     ClipboardCopySource::ImSetup(label) => label,
                 };
                 let (status, delivery) = clipboard_copy_outcome(subject, &text, truncated, attempt);
+                if matches!(source, ClipboardCopySource::SharedCircle(_))
+                    && let Some(panel) = &mut self.shared_circles
+                {
+                    panel.report_copy(&status);
+                }
                 if source == ClipboardCopySource::Feedback {
                     self.set_flash(status, CLIPBOARD_FLASH_DURATION);
                 } else {

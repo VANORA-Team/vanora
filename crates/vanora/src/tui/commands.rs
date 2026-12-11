@@ -1141,6 +1141,7 @@ pub(crate) enum ClipboardCopySource {
     Feedback,
     /// Text the `/im` setup panel offers to copy, named by the label.
     ImSetup(&'static str),
+    SharedCircle(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1575,6 +1576,7 @@ pub(crate) fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> 
         | Target::Search
         | Target::HostPath
         | Target::HostInvitation
+        | Target::SharedCircleField(..)
         | Target::HostAdvanced(_) => Some(ClipboardPasteTarget::Editor(target)),
         _ if app.is_view_only() => None,
         Target::Login => login::paste_focus(app).map(ClipboardPasteTarget::Login),
@@ -2076,6 +2078,7 @@ fn clipboard_selection_available(app: &App) -> bool {
         && !trust_prompt::workspace_dialog_open(app)
         && app.history_search.is_none()
         && app.plugin_panel.is_none()
+        && app.shared_circles.is_none()
         && !tui_plugins::is_open(app)
 }
 

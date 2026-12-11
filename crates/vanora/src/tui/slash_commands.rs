@@ -464,6 +464,14 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         Immediate(|| Action::OpenRemote),
     )
     .view_only(),
+    Command::new(
+        "circle",
+        "Open shared device circles",
+        "[relay-url token-file]",
+        Session(shared_circles::slash_open),
+    )
+    .effect(CommandEffect::Ui)
+    .view_only(),
     // While the agent works these show the setting; a change waits for the run to end, since it
     // would change how the running task compacts or retries.
     Command::new(

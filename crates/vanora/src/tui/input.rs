@@ -18,6 +18,7 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.im_setup.is_some()
         || app.mcp_picker.is_some()
         || app.host_picker.is_some()
+        || app.shared_circles.is_some()
         || app.host_tasks.is_open()
         || app.model_picker.is_some()
         || app.role_model_picker.is_some()

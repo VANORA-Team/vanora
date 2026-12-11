@@ -503,6 +503,9 @@ pub(crate) struct HostPickerRows {
 
 pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPickerRows {
     use crate::tui::widgets::text;
+    if app.shared_circles.is_some() {
+        return HostPickerRows::default();
+    }
     let Some(picker) = &app.host_picker else {
         return HostPickerRows::default();
     };
