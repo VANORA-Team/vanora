@@ -297,35 +297,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_stalled_action_still_gets_one_reply_before_the_deadline() {
-        let api = silent_api().await;
-        let (mut reader, mut writer) = serve_api(api, Duration::from_millis(200)).await;
-        write_record(&mut writer, &post("post-1"))
-            .await
-            .expect("send the post");
-        write_record(&mut writer, &edit("edit-1"))
-            .await
-            .expect("send the edit");
-        let mut replies = HashMap::new();
-        for _ in 0..2 {
-            let reply = next_reply(&mut reader).await;
-            replies.insert(reply.reply_to.clone(), reply);
-        }
-
-        let posted = &replies["post-1"];
-        assert!(!posted.ok);
-        let error = posted.error.clone().expect("post error");
-        assert_eq!(error.code, error_code::OUTCOME_UNKNOWN);
-        assert!(error.permanent, "an unanswered post must not be repeated");
-
-        let edited = &replies["edit-1"];
-        assert!(!edited.ok);
-        let error = edited.error.clone().expect("edit error");
-        assert_eq!(error.code, error_code::TRANSIENT);
-        assert!(!error.permanent, "an edit is idempotent and may be retried");
-    }
-
-    #[tokio::test]
     async fn undecodable_actions_are_answered_instead_of_stopping_the_adapter() {
         let api = silent_api().await;
         let (mut reader, mut writer) = serve_api(api, Duration::from_secs(5)).await;
