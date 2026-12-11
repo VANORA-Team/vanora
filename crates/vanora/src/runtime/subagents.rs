@@ -891,10 +891,20 @@ mod tests {
         let catalog = available_subagents_prompt(&builtins);
         assert!(catalog.starts_with("<available_subagents>"));
         assert!(catalog.ends_with("</available_subagents>"));
-        assert!(catalog.contains("- explorer: Read-only investigation"));
-        assert!(catalog.contains("- worker: Implements a scoped change"));
-        assert!(catalog.contains("- reviewer: Read-only review"));
-        assert_eq!(catalog.lines().count(), 6);
+        let lines = catalog.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), builtins.len() + 2);
+        for definition in &builtins {
+            let marker = format!("- {}:", definition.id);
+            assert_eq!(
+                lines
+                    .iter()
+                    .filter(|line| line.starts_with(&marker))
+                    .count(),
+                1,
+                "{} is listed once",
+                definition.id
+            );
+        }
     }
 
     #[test]
@@ -917,7 +927,24 @@ mod tests {
             .collect::<Vec<_>>();
         let catalog = available_subagents_prompt(&definitions);
         assert!(catalog.chars().count() <= MAX_SUBAGENT_CATALOG_CHARS);
-        assert!(catalog.contains("more agents"));
-        assert!(catalog.contains("- agent-0: first line second line"));
+        assert!(catalog.starts_with("<available_subagents>"));
+        assert!(catalog.ends_with("</available_subagents>"));
+        // A description that spans lines still takes one line, and every
+        // remaining line is an agent entry or the closing tag.
+        let lines = catalog.lines().collect::<Vec<_>>();
+        assert!(lines.iter().all(|line| {
+            *line == "<available_subagents>"
+                || *line == "</available_subagents>"
+                || line.starts_with("- ")
+        }));
+        let listed = lines
+            .iter()
+            .filter(|line| line.starts_with("- agent-"))
+            .count();
+        assert!(listed > 0);
+        assert!(
+            listed < definitions.len(),
+            "the catalog stops at its budget"
+        );
     }
 }

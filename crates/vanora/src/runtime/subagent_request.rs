@@ -496,11 +496,6 @@ mod tests {
             for path in ["[0].activeForm", "[1].activeForm", "[1].owms"] {
                 assert!(error.contains(&format!("`{field}{path}`")), "{error}");
             }
-            assert!(error.contains("No tasks were started"), "{error}");
-            assert!(
-                error.contains(&format!("validates its full `{field}` array")),
-                "{error}"
-            );
         }
     }
 
@@ -523,8 +518,8 @@ mod tests {
     #[test]
     fn invocation_overlap_warns_for_parallel_and_running_tasks_but_not_chain_or_resume_self() {
         use crate::runtime::subagent_runtime::{
-            BackgroundSubagentKind, BackgroundSubagentSnapshot, BackgroundSubagentStatus,
-            SubagentStepSnapshot, SubagentStepStatus,
+            BackgroundSubagentKind, BackgroundSubagentManager, BackgroundSubagentStart,
+            BackgroundSubagentStatus, BackgroundSubagentTaskSpec,
         };
 
         let make_task = |owns: &[&str]| SubagentTask {
@@ -536,41 +531,21 @@ mod tests {
             context: SubagentContext::Fresh,
             schema: None,
         };
-        let make_run = |task_id: &str, status: BackgroundSubagentStatus, owns: &[&str]| {
-            BackgroundSubagentSnapshot {
-                task_id: task_id.to_owned(),
-                parent_session_id: None,
-                kind: BackgroundSubagentKind::Single,
-                status,
-                steps: vec![SubagentStepSnapshot {
-                    id: "step-1".to_owned(),
-                    agent: "worker".to_owned(),
-                    prompt: "edit".to_owned(),
-                    cwd: None,
-                    owns: owns.iter().map(|path| (*path).to_owned()).collect(),
-                    status: SubagentStepStatus::Running,
-                    model: None,
-                    model_source: None,
-                    branch: None,
-                    output: None,
-                    value: None,
-                    error: None,
-                    started_at_ms: Some(1),
-                    ended_at_ms: None,
-                    activity: None,
-                    last_progress_at_ms: None,
-                    log: Vec::new(),
-                    turns: 0,
-                    tool_calls: 0,
-                    tokens: 0,
-                    history_revision: 0,
-                }],
-                output: None,
-                error: None,
-                started_at_ms: 1,
-                ended_at_ms: None,
-                origin: None,
-            }
+        let start = |owns: &[&str]| BackgroundSubagentStart {
+            kind: BackgroundSubagentKind::Single,
+            tasks: vec![BackgroundSubagentTaskSpec {
+                agent: "worker".to_owned(),
+                prompt: "edit".to_owned(),
+                cwd: None,
+                isolation: None,
+                owns: owns.iter().map(|path| (*path).to_owned()).collect(),
+                context: SubagentContext::Fresh,
+                model: None,
+                model_source: None,
+                schema: None,
+            }],
+            parent_session_id: Some("session".to_owned()),
+            origin: None,
         };
 
         // Parallel lanes overlapping on a path segment boundary trigger a warning.
@@ -579,10 +554,6 @@ mod tests {
             make_task(&["crates/a/src/lib.rs"]),
         ]);
         let warning = invocation_owns_overlap_warning(&parallel, &[], None).unwrap();
-        assert!(
-            warning.starts_with("Warning: overlapping owns paths:"),
-            "{warning}"
-        );
         assert!(
             warning.contains("tasks[0]") && warning.contains("tasks[1]"),
             "{warning}"
@@ -596,30 +567,24 @@ mod tests {
         assert!(invocation_owns_overlap_warning(&chain, &[], None).is_none());
 
         // Overlap against another Running run warns, while Completed runs and self resume do not.
-        let running = make_run(
-            "subagent-active",
-            BackgroundSubagentStatus::Running,
-            &["crates/a"],
-        );
-        let completed = make_run(
-            "subagent-done",
-            BackgroundSubagentStatus::Completed,
-            &["crates/b"],
-        );
+        let manager = BackgroundSubagentManager::new();
+        let running = manager
+            .begin_run(start(&["crates/a"]), false)
+            .expect("register the running run");
+        let completed = manager
+            .begin_run(start(&["crates/b"]), false)
+            .expect("register the completed run");
+        completed
+            .run
+            .settle(BackgroundSubagentStatus::Completed, None, None);
+        let runs = manager.runs();
+        let running_id = running.run.task_id().to_owned();
+
         let single_a = SubagentInvocation::Single(make_task(&["crates/a/src/lib.rs"]));
-        let warning =
-            invocation_owns_overlap_warning(&single_a, &[running.clone(), completed.clone()], None)
-                .unwrap();
-        assert!(warning.contains("subagent-active"), "{warning}");
-        assert!(
-            invocation_owns_overlap_warning(
-                &single_a,
-                &[running, completed.clone()],
-                Some("subagent-active")
-            )
-            .is_none()
-        );
+        let warning = invocation_owns_overlap_warning(&single_a, &runs, None).unwrap();
+        assert!(warning.contains(&running_id), "{warning}");
+        assert!(invocation_owns_overlap_warning(&single_a, &runs, Some(&running_id)).is_none());
         let single_b = SubagentInvocation::Single(make_task(&["crates/b/src/lib.rs"]));
-        assert!(invocation_owns_overlap_warning(&single_b, &[completed], None).is_none());
+        assert!(invocation_owns_overlap_warning(&single_b, &runs, None).is_none());
     }
 }

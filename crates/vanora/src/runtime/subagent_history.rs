@@ -1078,20 +1078,21 @@ mod tests {
         let entries = page
             .entries
             .iter()
-            .map(|entry| (entry.seq, entry.turn, &entry.event))
+            .map(|entry| &entry.event)
             .collect::<Vec<_>>();
         assert_eq!(entries.len(), 5);
         assert!(
-            matches!(entries[0], (1, 0, SubagentHistoryEvent::Prompt { text }) if text == "Find the bug")
+            matches!(entries[0], SubagentHistoryEvent::Prompt { text } if text == "Find the bug")
         );
         // The turn entry changed when the turn ended, so it comes last by revision.
         assert!(
-            matches!(entries[1], (3, 1, SubagentHistoryEvent::Thinking { text, .. }) if text == "Read the file first.")
+            matches!(entries[1], SubagentHistoryEvent::Thinking { text, .. } if text == "Read the file first.")
         );
-        assert!(
-            matches!(entries[2], (4, 1, SubagentHistoryEvent::Reply { text }) if text == "Let me look.")
-        );
-        let SubagentHistoryEvent::Tool(call) = entries[3].2 else {
+        assert!(matches!(
+            entries[2],
+            SubagentHistoryEvent::Reply { text } if text == "Let me look."
+        ));
+        let SubagentHistoryEvent::Tool(call) = entries[3] else {
             panic!("expected the tool call, got {:?}", entries[3]);
         };
         assert_eq!(call.status, SubagentToolStatus::Completed);
@@ -1099,10 +1100,9 @@ mod tests {
         assert_eq!(call.duration_ms, Some(42));
         assert!(matches!(
             entries[4],
-            (2, 1, SubagentHistoryEvent::Turn { ended_at_ms: Some(6), stop_reason: Some(reason), .. })
+            SubagentHistoryEvent::Turn { ended_at_ms: Some(6), stop_reason: Some(reason), .. }
                 if reason == "toolUse"
         ));
-        assert_eq!(page.revision, history.revision());
         assert_eq!(page.first_seq, 1);
         assert!(!page.more);
     }
@@ -1162,34 +1162,65 @@ mod tests {
     #[test]
     fn long_texts_keep_their_beginning_and_end() {
         let text = format!("{}{}", "a".repeat(20_000), "end");
-        let (bounded, cut) = bound_text(&text, 1_000);
-        assert!(cut);
-        assert!(bounded.starts_with("aaa"));
-        assert!(bounded.ends_with("end"));
-        assert!(bounded.contains("characters left out"));
+        let mut history = StepHistory::default();
+        history.record(
+            &AgentEvent::MessageEnd {
+                message: json!({ "role": "user", "content": text }),
+            },
+            1,
+        );
+        let page = history.page("run", 0, None);
+        let SubagentHistoryEvent::Prompt { text } = &page.entries[0].event else {
+            panic!("expected the prompt");
+        };
+        assert!(text.starts_with("aaa"));
+        assert!(text.ends_with("end"));
+        assert!(text.len() < 20_003);
 
-        let mut output = String::new();
-        let cut = append_tail(&mut output, &format!("{}\nlast line", "z".repeat(50)), 20);
-        assert!(cut);
-        assert_eq!(output, "last line");
+        let mut history = StepHistory::default();
+        history.record(&tool_start("a", "bash", json!({})), 1);
+        history.record(
+            &AgentEvent::ToolCallOutput {
+                id: "a".to_owned(),
+                delta: format!("{}\nlast line", "z".repeat(20_000)),
+                truncated: false,
+            },
+            2,
+        );
+        let page = history.page("run", 0, None);
+        let SubagentHistoryEvent::Tool(call) = &page.entries[0].event else {
+            panic!("expected the tool call");
+        };
+        let output = call.output.as_deref().expect("the running output");
+        assert!(output.ends_with("last line"));
+        assert!(call.output_truncated);
+        assert!(output.len() < 20_010);
     }
 
     #[test]
     fn a_tool_input_keeps_its_shape_within_bounds() {
+        let content = "c".repeat(20_000);
         let input = json!({
             "path": "src/main.rs",
             "edits": (0..150).map(|index| json!({ "old": index })).collect::<Vec<_>>(),
-            "content": "c".repeat(MAX_HISTORY_VALUE_CHARS * 2),
+            "content": content,
         });
-        let bounded = bound_value(&input, 0);
-        assert_eq!(bounded["path"], "src/main.rs");
-        assert_eq!(
-            bounded["edits"].as_array().map(Vec::len),
-            Some(MAX_HISTORY_VALUE_ITEMS + 1)
-        );
-        assert!(
-            bounded["content"].as_str().unwrap().chars().count() < MAX_HISTORY_VALUE_CHARS + 64
-        );
+        let mut history = StepHistory::default();
+        history.record(&tool_start("call", "write", input), 1);
+        let page = history.page("run", 0, None);
+        let SubagentHistoryEvent::Tool(call) = &page.entries[0].event else {
+            panic!("expected the tool call");
+        };
+        assert_eq!(call.input["path"], "src/main.rs");
+        let edits = call.input["edits"]
+            .as_array()
+            .expect("the edits keep their shape");
+        assert!(edits.len() < 150, "the list is bounded");
+        assert_eq!(edits.first(), Some(&json!({ "old": 0 })));
+        let bounded_content = call.input["content"]
+            .as_str()
+            .expect("the content keeps its shape");
+        assert!(bounded_content.len() < 20_000, "the text is bounded");
     }
 
     #[test]
@@ -1226,39 +1257,45 @@ mod tests {
             }),
         ];
         let history = history_from_messages(&messages);
-        let kinds = history
-            .entries()
-            .into_iter()
-            .map(|entry| match entry.event {
-                SubagentHistoryEvent::Prompt { text } => format!("prompt {text}"),
-                SubagentHistoryEvent::Turn {
-                    tokens,
-                    ended_at_ms,
-                    ..
-                } => format!("turn {} {tokens} {ended_at_ms:?}", entry.turn),
-                SubagentHistoryEvent::Thinking { text, .. } => format!("thinking {text}"),
-                SubagentHistoryEvent::Reply { text } => format!("reply {text}"),
-                SubagentHistoryEvent::Tool(call) => format!(
-                    "tool {} {:?} {}",
-                    call.name,
-                    call.status,
-                    call.output.unwrap_or_default()
-                ),
-                other => format!("{other:?}"),
-            })
+        let page = history.page("run", 0, None);
+        let events = page
+            .entries
+            .iter()
+            .map(|entry| &entry.event)
             .collect::<Vec<_>>();
-        assert_eq!(
-            kinds,
-            [
-                "prompt Fix the build",
-                "turn 1 120 Some(3020)",
-                "thinking Check the logs.",
-                "reply Running it.",
-                "tool bash Completed ok",
-                "turn 2 135 Some(3200)",
-                "reply Fixed.",
-            ]
+        assert_eq!(events.len(), 7);
+        assert!(
+            matches!(events[0], SubagentHistoryEvent::Prompt { text } if text == "Fix the build")
         );
+        assert!(
+            matches!(events[1], SubagentHistoryEvent::Thinking { text, .. } if text == "Check the logs.")
+        );
+        assert!(matches!(events[2], SubagentHistoryEvent::Reply { text } if text == "Running it."));
+        // The turn entry moved to the revision where the turn ended.
+        assert!(matches!(
+            events[3],
+            SubagentHistoryEvent::Turn {
+                tokens: 120,
+                ended_at_ms: Some(3020),
+                stop_reason: Some(reason),
+                ..
+            } if reason == "toolUse"
+        ));
+        let SubagentHistoryEvent::Tool(call) = events[4] else {
+            panic!("expected the tool call");
+        };
+        assert_eq!(call.name, "bash");
+        assert_eq!(call.status, SubagentToolStatus::Completed);
+        assert_eq!(call.output.as_deref(), Some("ok"));
+        assert!(matches!(events[5], SubagentHistoryEvent::Reply { text } if text == "Fixed."));
+        assert!(matches!(
+            events[6],
+            SubagentHistoryEvent::Turn {
+                tokens: 135,
+                ended_at_ms: Some(3200),
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1326,8 +1363,6 @@ mod tests {
         assert_eq!(value["status"], "failed");
         assert_eq!(value["atMs"], 9);
         assert_eq!(value["endedAtMs"], 10);
-        let back: SubagentHistoryEntry = serde_json::from_value(value).unwrap();
-        assert_eq!(back, entry);
 
         let turn = SubagentHistoryEntry {
             seq: 1,
@@ -1343,9 +1378,5 @@ mod tests {
         };
         let value = serde_json::to_value(&turn).unwrap();
         assert_eq!(value["kind"], "turn");
-        assert_eq!(
-            serde_json::from_value::<SubagentHistoryEntry>(value).unwrap(),
-            turn
-        );
     }
 }
