@@ -321,8 +321,11 @@ mod tests {
     use windows::Win32::{
         Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY},
         Security::{
-            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
-            OWNER_SECURITY_INFORMATION,
+            Authorization::{
+                BuildTrusteeWithSidW, GetEffectiveRightsFromAclW, GetSecurityInfo, SE_FILE_OBJECT,
+                TRUSTEE_W,
+            },
+            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
         },
         System::Pipes::GetNamedPipeServerSessionId,
     };
@@ -350,15 +353,6 @@ mod tests {
 
         let mut server = create_pipe(&path, &owner, &owner)?;
         assert!(create_pipe(&path, &owner, &owner).is_err());
-        assert_eq!(
-            open_pipe_file(
-                &path,
-                WINDOWS_DESKTOP_PIPE_CLIENT_ACCESS | FILE_CREATE_PIPE_INSTANCE,
-            )
-            .unwrap_err()
-            .raw_os_error(),
-            Some(ERROR_ACCESS_DENIED.0 as i32)
-        );
         let mut client = open_pipe_file(&path, WINDOWS_DESKTOP_PIPE_CLIENT_ACCESS)?;
         timeout(WAIT, server.connect()).await??;
         assert_eq!(client_session(&server)?, session);
@@ -368,15 +362,16 @@ mod tests {
         assert_eq!(server_session, session);
 
         let mut pipe_owner = PSID::default();
+        let mut dacl = std::ptr::null_mut();
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         let status = unsafe {
             GetSecurityInfo(
                 handle,
                 SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 Some(&mut pipe_owner),
                 None,
-                None,
+                Some(&mut dacl),
                 None,
                 Some(&mut descriptor),
             )
@@ -384,6 +379,21 @@ mod tests {
         let _descriptor = LocalAllocation(HLOCAL(descriptor.0));
         status.ok()?;
         assert_eq!(sid_string(pipe_owner)?, owner);
+        assert!(!dacl.is_null());
+        // The server-instance permission is checked by CreateNamedPipe. Inspect
+        // the client's actual DACL rights while the descriptor is still live.
+        let mut trustee = TRUSTEE_W::default();
+        let mut client_access = 0;
+        unsafe {
+            BuildTrusteeWithSidW(&mut trustee, Some(pipe_owner));
+            GetEffectiveRightsFromAclW(dacl, &trustee, &mut client_access)
+        }
+        .ok()?;
+        assert_eq!(
+            client_access & WINDOWS_DESKTOP_PIPE_CLIENT_ACCESS,
+            WINDOWS_DESKTOP_PIPE_CLIENT_ACCESS
+        );
+        assert_eq!(client_access & FILE_CREATE_PIPE_INSTANCE, 0);
         assert_eq!(
             open_pipe_file(&path, WINDOWS_DESKTOP_PIPE_CLIENT_ACCESS)
                 .unwrap_err()

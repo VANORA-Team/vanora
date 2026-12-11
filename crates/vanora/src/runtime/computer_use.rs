@@ -1577,116 +1577,115 @@ while IFS= read -r ignored; do :; done
     async fn registered_windows_launch_refusal_requires_a_live_matching_control_grant() -> Result<()>
     {
         use crate::protocol::computer_use::{
-            Capabilities, HelperResponse, PROTOCOL_VERSION, SessionInfo,
+            Capabilities, HelperRequest, HelperResponse, PROTOCOL_VERSION, SessionInfo,
         };
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let control = ComputerUseControl::default();
         let lease = control.begin().context("create desktop lease")?;
         let id = lease.id.clone();
         let helper_id = id.clone();
-        let mut args = vec![
-            "-eu".to_owned(),
-            "-c".to_owned(),
-            r#"
-IFS= read -r ignored
-printf '%s\n' "$1"
-IFS= read -r ignored
-printf '%s\n' "$2"
-IFS= read -r ignored
-printf '%s\n' "$3"
-IFS= read -r ignored
-printf '%s\n' "$4"
-while IFS= read -r ignored; do :; done
-"#
-            .to_owned(),
-        ];
-        args.push("fixture".to_owned());
-        args.push(serde_json::to_string(&HelperResponse {
-            id: 1,
-            reply: HelperReply::Hello {
-                version: PROTOCOL_VERSION,
-            },
-        })?);
-        for (index, (access, state)) in [
-            (Access::Observe, SessionState::Active),
-            (Access::Control, SessionState::Active),
-            (Access::Control, SessionState::Closed),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            args.push(serde_json::to_string(&HelperResponse {
-                id: index as u64 + 2,
-                reply: HelperReply::Result {
-                    result: Reply::Session {
-                        session: SessionInfo {
-                            desktop_session_id: helper_id.clone(),
-                            state,
-                            access,
-                            scope: Scope::TestDesktop,
-                            target: None,
-                            capabilities: Capabilities::default(),
+        let (runtime_stream, helper_stream) = tokio::io::duplex(1024);
+        let helper = async move {
+            let (reader, mut writer) = tokio::io::split(helper_stream);
+            let mut requests = BufReader::new(reader).lines();
+            let states = [
+                (Access::Observe, SessionState::Active),
+                (Access::Control, SessionState::Active),
+                (Access::Control, SessionState::Closed),
+            ];
+            let replies =
+                std::iter::once(HelperReply::Hello {
+                    version: PROTOCOL_VERSION,
+                })
+                .chain(states.into_iter().map(|(access, state)| {
+                    HelperReply::Result {
+                        result: Reply::Session {
+                            session: SessionInfo {
+                                desktop_session_id: helper_id.clone(),
+                                state,
+                                access,
+                                scope: Scope::TestDesktop,
+                                target: None,
+                                capabilities: Capabilities::default(),
+                            },
+                            frame: None,
                         },
-                        frame: None,
-                    },
-                },
-            })?);
-        }
-        let args = args
-            .into_iter()
-            .map(std::ffi::OsString::from)
-            .collect::<Vec<_>>();
-        let transport = Transport::start(Path::new("/bin/sh"), &args, &lease.cancellation).await?;
-        let workspace = tempfile::tempdir()?;
-        let desktop = DesktopTool {
-            environments: BTreeMap::from([(
-                "fixture".to_owned(),
-                Environment {
-                    helper: None,
-                    args: None,
-                    windows_pipe: Some(WindowsPipe {
-                        name: "fixture".to_owned(),
-                        helper_sid: "S-1-5-21-10-20-30-1000".to_owned(),
-                        session_id: 1,
-                    }),
-                    workspace: workspace.path().to_owned(),
-                    control: true,
-                    clipboard_write: false,
-                    launch: None,
-                },
-            )]),
-            personal: None,
-            control: control.clone(),
-            active: Some(ActiveDesktop::new(
-                transport,
-                lease,
-                Some(("fixture", Access::Control)),
-                false,
-                control,
-            )),
-            closed: None,
-            owner_holds: None,
+                    }
+                }));
+            for reply in replies {
+                let request: HelperRequest = serde_json::from_str(
+                    &requests
+                        .next_line()
+                        .await?
+                        .context("desktop helper request")?,
+                )?;
+                let mut line = serde_json::to_vec(&HelperResponse {
+                    id: request.id,
+                    reply,
+                })?;
+                line.push(b'\n');
+                writer.write_all(&line).await?;
+            }
+            Ok::<_, anyhow::Error>(())
         };
-        let cancellation = CancellationToken::new();
-        assert!(
-            desktop
-                .process_launch("unrelated", &cancellation)
+
+        let check = async {
+            let transport =
+                Transport::from_test_stream(runtime_stream, &lease.cancellation).await?;
+            let workspace = tempfile::tempdir()?;
+            let desktop = DesktopTool {
+                environments: BTreeMap::from([(
+                    "fixture".to_owned(),
+                    Environment {
+                        helper: None,
+                        args: None,
+                        windows_pipe: Some(WindowsPipe {
+                            name: "fixture".to_owned(),
+                            helper_sid: "S-1-5-21-10-20-30-1000".to_owned(),
+                            session_id: 1,
+                        }),
+                        workspace: workspace.path().to_owned(),
+                        control: true,
+                        clipboard_write: false,
+                        launch: None,
+                    },
+                )]),
+                personal: None,
+                control: control.clone(),
+                active: Some(ActiveDesktop::new(
+                    transport,
+                    lease,
+                    Some(("fixture", Access::Control)),
+                    false,
+                    control,
+                )),
+                closed: None,
+                owner_holds: None,
+            };
+            let cancellation = CancellationToken::new();
+            assert!(
+                desktop
+                    .process_launch("unrelated", &cancellation)
+                    .await
+                    .is_none()
+            );
+            assert!(desktop.process_launch(&id, &cancellation).await.is_none());
+            assert!(desktop.is_active(), "a live observation grant may continue");
+            let grant = desktop
+                .process_launch(&id, &cancellation)
                 .await
-                .is_none()
-        );
-        assert!(desktop.process_launch(&id, &cancellation).await.is_none());
-        assert!(desktop.is_active(), "a live observation grant may continue");
-        let grant = desktop
-            .process_launch(&id, &cancellation)
-            .await
-            .context("identify the live registered Windows grant")?;
-        assert!(matches!(
-            grant.launch,
-            Err(error) if error.code == ErrorCode::CapabilityUnavailable
-        ));
-        assert!(desktop.process_launch(&id, &cancellation).await.is_none());
-        assert!(!desktop.is_active(), "the expired grant must be revoked");
-        assert!(desktop.process_launch(&id, &cancellation).await.is_none());
+                .context("identify the live registered Windows grant")?;
+            assert!(matches!(
+                grant.launch,
+                Err(error) if error.code == ErrorCode::CapabilityUnavailable
+            ));
+            assert!(desktop.process_launch(&id, &cancellation).await.is_none());
+            assert!(!desktop.is_active(), "the expired grant must be revoked");
+            assert!(desktop.process_launch(&id, &cancellation).await.is_none());
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(helper, check)?;
         Ok(())
     }
 
