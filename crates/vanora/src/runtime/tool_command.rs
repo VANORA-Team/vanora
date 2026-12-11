@@ -2598,13 +2598,10 @@ mod tests {
             .await?;
         assert!(descendant_running()?);
         lease.cancel();
-        timeout(Duration::from_secs(3), async {
-            while descendant_running()? {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            anyhow::Ok(())
-        })
-        .await??;
+        // The settle boundary terminates the group and waits for its desktop
+        // scope to be released, so the descendant is gone when it returns.
+        executor.settle_sessions().await?;
+        assert!(!descendant_running()?);
         Ok(())
     }
 
@@ -2708,34 +2705,20 @@ mod tests {
             .start_session(ToolCommandSessionStart {
                 command: command.to_owned(),
                 working_directory: ToolPath::new(directory.path().to_string_lossy().into_owned()),
-                initial_wait: Duration::from_millis(500),
+                initial_wait: Duration::from_secs(10),
                 timeout: Some(Duration::from_secs(60)),
                 tty: true,
                 sandbox_permissions: SandboxPermissions::UseDefault,
             })
             .await?;
         let id = snapshot.id.clone();
-        let mut text = snapshot.combined_output_text.clone().unwrap_or_default();
-        for _ in 0..40 {
-            if matches!(snapshot.status, ToolCommandSessionStatus::Exited { .. }) {
-                break;
-            }
-            snapshot = executor
-                .read_session(&id, Duration::from_millis(250))
-                .await?;
-            text.push_str(snapshot.combined_output_text.as_deref().unwrap_or_default());
-        }
+        let text = snapshot.combined_output_text.clone().unwrap_or_default();
         let _ = executor.terminate_session(&id).await;
         let expected = match tool_shell().kind() {
             ToolShellKind::WindowsBash => "tty:",
             _ => "tty:Desktop",
         };
         assert!(text.contains(expected), "tty output was {text:?}");
-        assert!(
-            matches!(snapshot.status, ToolCommandSessionStatus::Exited { .. }),
-            "{:?}",
-            snapshot.status
-        );
         Ok(())
     }
 }

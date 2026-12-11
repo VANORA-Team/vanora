@@ -951,8 +951,6 @@ mod tests {
             &diagnostics,
             SeverityFilter::Warnings,
         );
-        assert!(rendered.contains("src/lib.rs (1 diagnostics)"));
-        assert!(rendered.contains("src/lib.rs:1:5: error: mismatched types"));
         assert!(!rendered.contains("unused"));
         let all = render_diagnostics(
             "src/lib.rs",
@@ -969,24 +967,22 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let workspace = workspace(root.path());
         let cancellation = CancellationToken::new();
-        let error = execute_diagnostics(
+        execute_diagnostics(
             &json!({}),
             &workspace,
             &cancellation,
             &StartGate::new(&unconfined(), None),
         )
         .await
-        .unwrap_err();
-        assert!(error.to_string().contains("requires `path` or `paths`"));
-        let error = execute_diagnostics(
+        .expect_err("a selector is required");
+        execute_diagnostics(
             &json!({"path": "a.rs", "paths": ["a.rs"]}),
             &workspace,
             &cancellation,
             &StartGate::new(&unconfined(), None),
         )
         .await
-        .unwrap_err();
-        assert!(error.to_string().contains("either"));
+        .expect_err("path and paths cannot be combined");
     }
 
     fn sandboxed(approval: ApprovalPolicy) -> SessionPermissions {

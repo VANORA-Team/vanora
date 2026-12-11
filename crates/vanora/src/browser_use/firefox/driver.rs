@@ -332,17 +332,76 @@ fn launch_error(message: impl Into<String>) -> Failure {
 mod tests {
     use super::*;
 
-    #[test]
-    fn bidi_bootstrap_checks_host_and_session() {
-        assert!(bidi_url("ws://127.0.0.1:24000/session/abc", "abc").is_ok());
-        for url in [
-            "ws://localhost:24000/session/abc",
-            "ws://128.0.0.1:24000/session/abc",
-            "ws://127.0.0.1:24000/session/another",
-            "ws://user@127.0.0.1:24000/session/abc",
-            "ws://127.0.0.1:24000/session/abc?extra=value",
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bidi_bootstrap_checks_host_and_session() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const WS_ENV: &str = "VANORA_TEST_FAKE_GECKODRIVER_WS";
+        const SESSION_ENV: &str = "VANORA_TEST_FAKE_GECKODRIVER_SESSION";
+        // The wrapper below re-runs this test as a fake geckodriver. It prints
+        // a loopback address and answers the session request with the endpoint
+        // under test, so validation runs at the Driver::start boundary.
+        if let Ok(ws) = std::env::var(WS_ENV) {
+            use std::io::{Read as _, Write as _};
+            let session = std::env::var(SESSION_ENV).unwrap();
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            println!("mock geckodriver Listening on {}", listener.local_addr().unwrap());
+            std::io::stdout().flush().unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let body = json!({
+                "value": {
+                    "sessionId": session,
+                    "capabilities": {"webSocketUrl": ws, "browserVersion": "test"}
+                }
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(response.as_bytes());
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let wrapper = directory.path().join("fake-geckodriver");
+        for (session, ws) in [
+            ("abc", "ws://localhost:24000/session/abc"),
+            ("abc", "ws://128.0.0.1:24000/session/abc"),
+            ("abc", "ws://127.0.0.1:24000/session/another"),
+            ("abc", "wss://127.0.0.1:24000/session/abc"),
+            ("abc", "ws://127.0.0.1:24000/session/abc?extra=value"),
         ] {
-            assert!(bidi_url(url, "abc").is_err());
+            std::fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\nexport {WS_ENV}='{ws}'\nexport {SESSION_ENV}='{session}'\nexec '{}' browser_use::firefox::driver::tests::bidi_bootstrap_checks_host_and_session --nocapture\n",
+                    executable.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let error = match Driver::start(&LaunchOptions {
+                engine: crate::protocol::browser_use::Engine::Firefox,
+                headless: true,
+                browser_path: None,
+                driver_path: Some(wrapper.clone()),
+            })
+            .await
+            {
+                Ok(started) => {
+                    let mut driver = started.driver;
+                    let _ = driver.stop().await;
+                    panic!("accepted {ws:?}");
+                }
+                Err(error) => error,
+            };
+            assert_eq!(error.code, ErrorCode::LaunchFailed, "{ws:?}: {error:?}");
         }
     }
 

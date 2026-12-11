@@ -192,6 +192,9 @@ mod tests {
 
     #[test]
     fn account_credentials_are_only_for_the_official_service_root() -> Result<()> {
+        let official =
+            serde_json::from_value::<RelaySettings>(serde_json::json!({"url": "wss://relay.vanora.dev"}))?;
+        official.validate()?;
         for url in [
             "wss://relay.vanora.dev.example.test/",
             "wss://relay.vanora.dev:8443/",

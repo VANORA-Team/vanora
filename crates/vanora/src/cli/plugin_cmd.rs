@@ -2369,13 +2369,64 @@ mod tests {
         let archive_a = encode_vpkg("demo", "0.1.0", entries).unwrap();
         let archive_b = encode_vpkg("demo", "0.1.0", reversed).unwrap();
         assert_eq!(archive_a, archive_b);
+        assert_eq!(&archive_a[..VPKG_MAGIC.len()], VPKG_MAGIC);
 
-        let decoded = decode_vpkg(&archive_a).unwrap();
+        // Check the encoded layout independently: the decompressed payload is
+        // the little-endian header length, canonical header JSON, then the
+        // sorted file bytes.
+        let payload = zstd::decode_all(&archive_a[VPKG_MAGIC.len()..]).unwrap();
+        let header_len = u32::from_le_bytes(payload[..4].try_into().unwrap()) as usize;
+        let header: Value = serde_json::from_slice(&payload[4..4 + header_len]).unwrap();
+        assert_eq!(header["formatVersion"], 1);
+        assert_eq!(header["id"], "demo");
+        assert_eq!(header["version"], "0.1.0");
+        assert_eq!(header["files"].as_array().unwrap().len(), 2);
+        assert_eq!(header["files"][0]["path"], "README.md");
+        assert_eq!(header["files"][1]["path"], "plugin.json");
+        assert_eq!(
+            &payload[4 + header_len..],
+            b"# Demo\n{\"apiVersion\":2,\"id\":\"demo\",\"name\":\"demo\",\"version\":\"0.1.0\"}"
+        );
+
+        // Decode a fixture assembled without encode_vpkg, so a shared encoder
+        // and decoder bug cannot make both sides agree.
+        let readme = b"# Demo\n".to_vec();
+        let manifest =
+            br#"{"apiVersion":2,"id":"demo","name":"demo","version":"0.1.0"}"#.to_vec();
+        let fixture_header = json!({
+            "formatVersion": 1,
+            "id": "demo",
+            "version": "0.1.0",
+            "files": [
+                {
+                    "path": "README.md",
+                    "size": readme.len(),
+                    "sha256": sha256_prefixed(&readme)
+                },
+                {
+                    "path": "plugin.json",
+                    "size": manifest.len(),
+                    "sha256": sha256_prefixed(&manifest)
+                }
+            ]
+        });
+        let header_bytes = serde_json::to_vec(&fixture_header).unwrap();
+        let mut fixture_payload = Vec::new();
+        fixture_payload.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+        fixture_payload.extend_from_slice(&header_bytes);
+        fixture_payload.extend_from_slice(&readme);
+        fixture_payload.extend_from_slice(&manifest);
+        let mut fixture = VPKG_MAGIC.to_vec();
+        fixture.extend(zstd::encode_all(fixture_payload.as_slice(), 3).unwrap());
+
+        let decoded = decode_vpkg(&fixture).unwrap();
         assert_eq!(decoded.header.id, "demo");
         assert_eq!(decoded.header.version, "0.1.0");
         assert_eq!(decoded.files.len(), 2);
         assert_eq!(decoded.files[0].0, "README.md");
+        assert_eq!(decoded.files[0].1, readme);
         assert_eq!(decoded.files[1].0, "plugin.json");
+        assert_eq!(decoded.files[1].1, manifest);
     }
 
     #[test]

@@ -167,10 +167,23 @@ mod tests {
     #[tokio::test]
     async fn framing_round_trip() {
         let value = serde_json::json!({"jsonrpc": "2.0", "method": "测试", "params": {"x": 1}});
+        let body = serde_json::to_vec(&value).unwrap();
         let mut bytes = Vec::new();
         write_message(&mut bytes, &value).await.unwrap();
-        assert!(bytes.starts_with(b"Content-Length: "));
-        let mut reader = BufReader::new(bytes.as_slice());
+        // An LSP peer parses exact header bytes; the non-ASCII method makes a
+        // byte-count/chars-count mix-up visible in the Content-Length line.
+        let mut expected = format!("Content-Length: {}\r\n\r\n", body.len()).into_bytes();
+        expected.extend_from_slice(&body);
+        assert_eq!(bytes, expected);
+
+        // Read a frame produced by a peer with an extra header, rather than
+        // feeding write_message's output back into read_message.
+        let peer = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            String::from_utf8(body).unwrap()
+        );
+        let mut reader = BufReader::new(peer.as_bytes());
         assert_eq!(read_message(&mut reader).await.unwrap(), Some(value));
         assert_eq!(read_message(&mut reader).await.unwrap(), None);
     }

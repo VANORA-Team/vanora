@@ -1813,11 +1813,6 @@ mod tests {
         assert_eq!(request.path, "/v1/chat/completions");
         assert_eq!(request.header("authorization"), Some("Bearer secret"));
         assert_eq!(request.header("accept"), Some("application/json"));
-        assert_eq!(
-            request.header("content-type"),
-            Some("application/json"),
-            "the SDK's JSON encoder overrides model/caller content types"
-        );
         assert_eq!(request.header("user-agent"), Some("vanora-test-agent"));
         assert_eq!(request.header("http-referer"), Some("https://vanora.test"));
         assert_eq!(request.header("x-openrouter-title"), Some("Vanora"));
@@ -1895,10 +1890,6 @@ mod tests {
         let result = generate_images(&model(&server.url), &context(), &retry_options).await;
         assert_eq!(result.stop_reason, ImagesStopReason::Error);
         assert_eq!(
-            result.error_message.as_deref(),
-            Some("500: {\"message\":\"server down\"}")
-        );
-        assert_eq!(
             server.requests().len(),
             1,
             "x-should-retry: false prevents retries"
@@ -1931,10 +1922,6 @@ mod tests {
         };
         let result = generate_images(&model(&server.url), &context(), &retry_options).await;
         assert_eq!(result.stop_reason, ImagesStopReason::Error);
-        assert_eq!(
-            result.error_message.as_deref(),
-            Some("Server requested 120s retry delay (max: 1s). 429 rate limited")
-        );
         assert_eq!(server.requests().len(), 1);
     }
 

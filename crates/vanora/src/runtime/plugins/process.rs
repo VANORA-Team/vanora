@@ -622,13 +622,11 @@ mod tests {
 
     #[tokio::test]
     async fn process_runtime_registers_and_executes_tools_and_commands() {
-        if std::process::Command::new("python3")
+        let python = std::process::Command::new("python3")
             .arg("--version")
             .output()
-            .is_err()
-        {
-            return;
-        }
+            .expect("python3 is required to exercise the process runtime");
+        assert!(python.status.success(), "python3 --version failed");
         let directory = tempfile::tempdir().unwrap();
         std::fs::write(
             directory.path().join("plugin.py"),
@@ -828,13 +826,11 @@ while True:
 
     #[tokio::test]
     async fn timed_out_request_taints_transport_so_subsequent_calls_cannot_desync() {
-        if std::process::Command::new("python3")
+        let python = std::process::Command::new("python3")
             .arg("--version")
             .output()
-            .is_err()
-        {
-            return;
-        }
+            .expect("python3 is required to exercise the process runtime");
+        assert!(python.status.success(), "python3 --version failed");
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("slow_plugin.py");
         std::fs::write(

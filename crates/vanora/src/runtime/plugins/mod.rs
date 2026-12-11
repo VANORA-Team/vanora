@@ -2214,14 +2214,19 @@ mod tests {
             },
         );
         write_plugins_lock(dir.path(), &lock).unwrap();
-        let loaded = read_plugins_lock(dir.path()).unwrap();
-        assert_eq!(loaded.lock_version, 1);
-        assert_eq!(loaded.plugins["grill-me"].version, "0.2.0");
-        assert!(loaded.plugins["grill-me"].enabled);
-        assert_eq!(
-            loaded.plugins["grill-me"].config,
-            Some(json!({ "strict": true }))
-        );
+        // plugins.lock is a cross-version contract: pin the JSON shape rather
+        // than reading it back through the same serde implementation.
+        let written: Value =
+            serde_json::from_str(&fs::read_to_string(dir.path().join("plugins.lock")).unwrap())
+                .unwrap();
+        assert_eq!(written["lockVersion"], 1);
+        let entry = &written["plugins"]["grill-me"];
+        assert_eq!(entry["version"], "0.2.0");
+        assert_eq!(entry["source"], "local");
+        assert_eq!(entry["sha256"], "sha256:1234");
+        assert_eq!(entry["approvedPermissionsHash"], "sha256:5678");
+        assert_eq!(entry["enabled"], true);
+        assert_eq!(entry["config"], json!({ "strict": true }));
     }
 }
 

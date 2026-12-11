@@ -199,11 +199,15 @@ mod tests {
 
     #[test]
     fn auth_types_use_the_credential_store_names_on_the_wire() {
-        for auth_type in [LoginAuthType::OAuth, LoginAuthType::ApiKey] {
-            let wire_value = serde_json::to_value(auth_type).unwrap();
-            assert_eq!(wire_value.as_str(), Some(auth_type.as_str()));
+        // These names are persisted in credential files and printed by the CLI,
+        // so they are a downstream contract rather than an internal mirror.
+        for (auth_type, wire) in [
+            (LoginAuthType::OAuth, "oauth"),
+            (LoginAuthType::ApiKey, "api_key"),
+        ] {
+            assert_eq!(serde_json::to_value(auth_type).unwrap(), wire);
             assert_eq!(
-                serde_json::from_value::<LoginAuthType>(wire_value).unwrap(),
+                serde_json::from_value::<LoginAuthType>(serde_json::json!(wire)).unwrap(),
                 auth_type
             );
         }

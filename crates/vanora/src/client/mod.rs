@@ -1789,27 +1789,51 @@ mod tests {
             net::TcpListener,
         };
 
+        let body = format!(
+            r#"{{"status":"ok","protocolVersion":{PROTOCOL_VERSION},"padding":"{}"}}"#,
+            "a".repeat(MAX_JSON_RESPONSE_BYTES)
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(stream.read_u8().await.unwrap());
+            for chunked in [false, true] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                if chunked {
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(headers.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                    let _ = stream.write_all(b"\r\n0\r\n\r\n").await;
+                } else {
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(headers.as_bytes()).await;
+                    let _ = stream.write_all(body.as_bytes()).await;
+                }
+                let _ = stream.shutdown().await;
             }
-            let declared = MAX_JSON_RESPONSE_BYTES + 1;
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
-            );
-            let _ = stream.write_all(reply.as_bytes()).await;
-            let _ = stream.shutdown().await;
         });
 
         let client = RemoteServerClient::new(&base_url, "test-token").unwrap();
-        let error = client.health().await.unwrap_err();
+        // A declared length over the cap is rejected before the body is read;
+        // an unbounded chunked body with no declared length is rejected while
+        // streaming. The body is valid health JSON either way, so a missing
+        // cap would make the call succeed instead of failing on decoding.
         assert!(
-            format!("{error:#}").contains("exceeds the"),
-            "unexpected error: {error:#}"
+            client.health().await.is_err(),
+            "declared oversized response was accepted"
+        );
+        assert!(
+            client.health().await.is_err(),
+            "chunked oversized response was accepted"
         );
         server.await.unwrap();
     }

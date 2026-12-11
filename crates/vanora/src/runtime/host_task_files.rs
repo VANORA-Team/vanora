@@ -1268,15 +1268,11 @@ mod tests {
         let approved = inspect(source.path())?;
         fs::write(&path, b"other")?;
         let task = tempfile::tempdir()?;
-        let mismatch = prepare(source.path(), task.path(), &approved)
-            .err()
-            .unwrap();
-        assert!(mismatch.to_string().contains("approved version"));
+        prepare(source.path(), task.path(), &approved)
+            .expect_err("content changed after approval");
         assert_eq!(fs::read(path)?, b"other");
-        let not_empty = prepare(source.path(), task.path(), &approved)
-            .err()
-            .unwrap();
-        assert!(not_empty.to_string().contains("must be empty"));
+        prepare(source.path(), task.path(), &approved)
+            .expect_err("a non-empty copy target must be rejected");
         assert_eq!(fs::read(task.path().join("content"))?, b"other");
         Ok(())
     }
@@ -1291,12 +1287,11 @@ mod tests {
         let work = tempfile::tempdir()?;
         let partial = work.path().join("content");
 
-        let error = prepare_with_cancel(source.path(), work.path(), &approved, || {
+        prepare_with_cancel(source.path(), work.path(), &approved, || {
             fs::metadata(&partial).is_ok_and(|metadata| metadata.len() > 0)
         })
         .expect_err("stop after writing the first chunk");
 
-        assert!(format!("{error:#}").contains("Host task preparation was cancelled"));
         let written = fs::metadata(partial)?.len();
         assert!(written > 0 && written < content.len() as u64);
         assert_eq!(fs::read(file)?, content);

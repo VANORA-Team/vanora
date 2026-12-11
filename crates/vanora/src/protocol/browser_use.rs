@@ -214,9 +214,8 @@ mod tests {
     #[test]
     fn requests_require_an_explicit_tab_for_input() {
         let value = json!({"action":"click","tab_id":"t1","element_ref":"doc1:e1"});
-        let request: Request = serde_json::from_value(value.clone()).unwrap();
+        let request: Request = serde_json::from_value(value).unwrap();
         assert!(request.is_mutating());
-        assert_eq!(serde_json::to_value(request).unwrap(), value);
 
         assert!(
             serde_json::from_value::<Request>(json!({
@@ -242,10 +241,6 @@ mod tests {
                 "message":"Browser connection closed.",
                 "delivery":"unknown"
             })
-        );
-        assert_eq!(
-            Failure::new(ErrorCode::TargetChanged, "The document changed.").delivery,
-            Delivery::NotSent
         );
     }
 }

@@ -474,6 +474,9 @@ impl MockStreamEvent {
 
 struct MockHttpState {
     requests: std::sync::Mutex<Vec<MockHttpRequest>>,
+    requests_notify: tokio::sync::Notify,
+    hold_tools_list: AtomicBool,
+    release_tools_list: tokio::sync::Notify,
     tools: std::sync::Mutex<Vec<Value>>,
     unauthorized_initialize: AtomicBool,
     forbidden_initialize: AtomicBool,
@@ -503,6 +506,9 @@ impl MockHttpServer {
         let (stream_tx, _) = tokio::sync::broadcast::channel(64);
         let state = Arc::new(MockHttpState {
             requests: std::sync::Mutex::new(Vec::new()),
+            requests_notify: tokio::sync::Notify::new(),
+            hold_tools_list: AtomicBool::new(false),
+            release_tools_list: tokio::sync::Notify::new(),
             tools: std::sync::Mutex::new(Vec::new()),
             unauthorized_initialize: AtomicBool::new(false),
             forbidden_initialize: AtomicBool::new(false),
@@ -537,6 +543,16 @@ impl MockHttpServer {
 
     fn set_tools(&self, tools: Vec<Value>) {
         *self.state.tools.lock().expect("mock tools lock") = tools;
+    }
+
+    /// Hold the next tools/list response until `release_tools_list`, so a test
+    /// can observe a notification that is still pending in the client.
+    fn hold_next_tools_list(&self) {
+        self.state.hold_tools_list.store(true, Ordering::Release);
+    }
+
+    fn release_tools_list(&self) {
+        self.state.release_tools_list.notify_one();
     }
 
     fn challenge_tools_once(&self) {
@@ -577,24 +593,37 @@ impl MockHttpServer {
         let _ = self.state.stream_tx.send(event);
     }
 
-    async fn wait_for_request<F>(&self, mut predicate: F) -> MockHttpRequest
+    async fn wait_for_request<F>(&self, predicate: F) -> MockHttpRequest
+    where
+        F: FnMut(&MockHttpRequest) -> bool,
+    {
+        self.wait_for_request_after(0, predicate).await
+    }
+
+    /// Wait for a request at or after `after` in the recording order. The
+    /// mock's notification wakes the waiter as soon as a request is recorded.
+    async fn wait_for_request_after<F>(&self, after: usize, mut predicate: F) -> MockHttpRequest
     where
         F: FnMut(&MockHttpRequest) -> bool,
     {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
+                let notified = self.state.requests_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 let found = self
                     .state
                     .requests
                     .lock()
                     .expect("requests lock")
                     .iter()
+                    .skip(after)
                     .find(|request| predicate(request))
                     .cloned();
                 if let Some(request) = found {
                     return request;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                notified.await;
             }
         })
         .await
@@ -621,6 +650,7 @@ async fn handle_mock_http(mut stream: TcpStream, state: Arc<MockHttpState>) {
     if request.method == "GET" {
         let receiver = state.stream_tx.subscribe();
         state.requests.lock().expect("requests lock").push(request);
+        state.requests_notify.notify_waiters();
         handle_mock_stream(&mut stream, &state, receiver).await;
         return;
     }
@@ -630,6 +660,7 @@ async fn handle_mock_http(mut stream: TcpStream, state: Arc<MockHttpState>) {
         .lock()
         .expect("requests lock")
         .push(request.clone());
+    state.requests_notify.notify_waiters();
     if method == "DELETE" {
         write_mock_response(&mut stream, 204, Vec::new(), b"").await;
         return;
@@ -697,6 +728,9 @@ async fn handle_mock_http(mut stream: TcpStream, state: Arc<MockHttpState>) {
             write_mock_response(&mut stream, 202, Vec::new(), b"").await;
         }
         Some("tools/list") => {
+            if state.hold_tools_list.swap(false, Ordering::AcqRel) {
+                state.release_tools_list.notified().await;
+            }
             if state.challenge_tools_once.swap(false, Ordering::AcqRel) {
                 write_mock_unauthorized(&mut stream, 401).await;
                 return;
@@ -947,50 +981,6 @@ fn mock_tool(name: &str) -> Value {
     })
 }
 
-async fn wait_for_cached_tools(client: &McpClient, expected: &[Value]) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if client.cached_http_tools().as_deref() == Some(expected) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("timed out waiting for cached tools");
-}
-
-async fn wait_for_log(client: &McpClient, needle: &str) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if client.take_logs().iter().any(|line| line.contains(needle)) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("timed out waiting for mock server log");
-}
-
-async fn wait_for_list_changes(client: &McpClient) -> McpListChanges {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        let mut seen = McpListChanges::default();
-        loop {
-            let changes = client.take_list_changes();
-            seen.tools |= changes.tools;
-            seen.resources |= changes.resources;
-            seen.prompts |= changes.prompts;
-            if seen.resources && seen.prompts {
-                return seen;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("timed out waiting for list-change notifications")
-}
-
 #[tokio::test]
 async fn http_auth_error_preserves_challenge_and_names_supported_sources() {
     let server = MockHttpServer::start().await;
@@ -1155,10 +1145,6 @@ async fn http_stream_answers_server_requests_and_dispatches_notifications() {
                 Some("event-6"),
                 json!({"jsonrpc":"2.0","method":"notifications/prompts/list_changed"}),
             ),
-            MockStreamEvent::new(
-                Some("event-7"),
-                json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}),
-            ),
         ]);
     let (client, _, _) =
         McpClient::connect("remote", &http_server_config(&server.url), Path::new("."))
@@ -1184,18 +1170,52 @@ async fn http_stream_answers_server_requests_and_dispatches_notifications() {
         .await;
     assert_eq!(unknown.json()["error"]["code"], json!(-32601));
 
-    wait_for_log(&client, "hello").await;
-    let changes = wait_for_list_changes(&client).await;
+    // A ping after the state notifications is a mock-side barrier: the SSE
+    // stream handles events in order, so its reply proves the log and list
+    // changes have been recorded.
+    server.send_stream_event(MockStreamEvent::new(
+        Some("event-7"),
+        json!({"jsonrpc":"2.0","id":"sync-after-notifications","method":"ping"}),
+    ));
+    let sync = server
+        .wait_for_request(|request| {
+            request.method == "POST"
+                && request.json().get("id") == Some(&json!("sync-after-notifications"))
+        })
+        .await;
+    assert_eq!(sync.json()["result"], json!({}));
+    let logs = client.take_logs();
+    assert!(logs.iter().any(|line| line.contains("hello")), "{logs:?}");
+    let changes = client.take_list_changes();
     assert!(changes.resources);
     assert!(changes.prompts);
-    wait_for_cached_tools(&client, &[mock_tool("alpha")]).await;
 
-    server.set_tools(vec![mock_tool("beta")]);
+    // A tools/list_changed notification must trigger a tools/list refresh.
+    // Waiting on the mock's recorded request proves it at the wire boundary
+    // instead of polling a client cache.
+    let before_refresh = server.requests().len();
+    server.set_tools(vec![mock_tool("alpha")]);
     server.send_stream_event(MockStreamEvent::new(
         Some("event-8"),
         json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}),
     ));
-    wait_for_cached_tools(&client, &[mock_tool("beta")]).await;
+    server
+        .wait_for_request_after(before_refresh, |request| {
+            request.method == "POST" && request.json().get("method") == Some(&json!("tools/list"))
+        })
+        .await;
+
+    let before_second_refresh = server.requests().len();
+    server.set_tools(vec![mock_tool("beta")]);
+    server.send_stream_event(MockStreamEvent::new(
+        Some("event-9"),
+        json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}),
+    ));
+    server
+        .wait_for_request_after(before_second_refresh, |request| {
+            request.method == "POST" && request.json().get("method") == Some(&json!("tools/list"))
+        })
+        .await;
 }
 
 #[tokio::test]
@@ -1408,17 +1428,28 @@ async fn project_stdio_mcp_blocks_sensitive_env_expansion() {
 async fn http_call_tool_preserves_concurrent_tools_changed_notification() {
     let server = MockHttpServer::start().await;
     server.set_tools(vec![mock_tool("alpha")]);
-    let client = McpHttpClient::connect("remote", &http_server_config(&server.url))
-        .await
-        .unwrap();
-    let _ = client
-        .request("initialize", initialize_params())
-        .await
-        .unwrap();
+    let (mut client, _, _) =
+        McpClient::connect("remote", &http_server_config(&server.url), Path::new("."))
+            .await
+            .unwrap();
+    server
+        .wait_for_request(|request| request.method == "GET")
+        .await;
 
-    // Simulate a concurrent tools/list_changed notification arriving on the
-    // background SSE stream while a tool call executes.
-    client.state.tools_changed.store(true, Ordering::Release);
+    // Keep the notification's tools/list refresh in flight so the pending
+    // notification is observable while the tool call runs.
+    server.hold_next_tools_list();
+    server.send_stream_event(MockStreamEvent::new(
+        Some("concurrent-tools"),
+        json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}),
+    ));
+    let refresh = server
+        .wait_for_request(|request| {
+            request.method == "POST" && request.json().get("method") == Some(&json!("tools/list"))
+        })
+        .await;
+    assert_eq!(refresh.path, "/mcp");
+
     let cancel = crate::runtime::CancellationToken::new();
     let result = client
         .call_tool("alpha", json!({}), &cancel)
@@ -1429,6 +1460,7 @@ async fn http_call_tool_preserves_concurrent_tools_changed_notification() {
         client.take_list_changes().tools,
         "call_tool must preserve pending tools_changed notifications"
     );
+    server.release_tools_list();
 }
 
 #[test]

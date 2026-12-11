@@ -2370,25 +2370,29 @@ fn json_session_header(
 mod tests {
     use super::*;
 
-    /// Checks the client and server rustls defaults used by the WebSocket clients and HTTPS
-    /// listener after the CLI selects `ring`.
+    /// Checks that the client and server rustls configs used by the WebSocket
+    /// clients and HTTPS listener build from the process-wide default the CLI
+    /// installs. Building explicitly selects the default provider, so a
+    /// missing or incompatible install fails here.
     #[test]
     fn tls_configs_without_a_provider_build_on_ring() {
         install_tls_crypto_provider();
-        let installed = rustls::crypto::CryptoProvider::get_default()
-            .expect("main installs a process-wide provider");
-        let groups = |provider: &rustls::crypto::CryptoProvider| {
-            provider
-                .kx_groups
-                .iter()
-                .map(|group| group.name())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            groups(installed),
-            groups(&rustls::crypto::ring::default_provider()),
-            "the installed provider is ring"
-        );
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+                .expect("self-signed certificate");
+        let certificate = cert.der().clone();
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(certificate.clone())
+            .expect("trusted self-signed certificate");
+        let _client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der());
+        let _server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key.into())
+            .expect("server config with the default provider");
     }
 
     #[test]

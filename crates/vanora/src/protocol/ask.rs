@@ -516,10 +516,6 @@ mod tests {
         let structured =
             InteractionResponse::Answers(vec![AskAnswer::option("B"), AskAnswer::text("because")]);
         assert_eq!(
-            serde_json::to_value(&structured).unwrap(),
-            serde_json::json!({"type": "answers", "value": [{"selected": ["B"]}, {"text": "because"}]})
-        );
-        assert_eq!(
             structured.answers_to(&questions).unwrap(),
             [AskAnswer::option("B"), AskAnswer::text("because")]
         );

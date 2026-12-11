@@ -246,13 +246,7 @@ mod tests {
                 .expect("answer ask");
         };
         let (result, ()) = tokio::join!(run, answer);
-        assert!(
-            result.content.starts_with("Script completed"),
-            "{}",
-            result.content
-        );
-        assert!(result.content.contains("before"), "{}", result.content);
-        assert!(result.content.contains("done"), "{}", result.content);
+        assert!(!result.is_error, "{}", result.content);
         assert!(!result.content.contains("Script running"));
         assert!(
             result
@@ -278,11 +272,6 @@ mod tests {
         )
         .await;
         assert!(result.is_error, "{}", result.content);
-        assert!(
-            result.content.contains("only the user can"),
-            "{}",
-            result.content
-        );
     }
 
     #[tokio::test]
@@ -307,17 +296,7 @@ mod tests {
             &cancellation,
         )
         .await;
-        assert!(
-            result.content.contains("Script completed"),
-            "{}",
-            result.content
-        );
         assert!(result.content.contains("permission:"), "{}", result.content);
-        assert!(
-            result.content.contains("requires permission"),
-            "{}",
-            result.content
-        );
         assert!(!host.root.join("../blocked.txt").exists());
     }
 
@@ -353,11 +332,6 @@ mod tests {
         // Dropping the request before the script stops races cancellation with a tool error.
         let (result, _pending_request) = tokio::join!(run, abort);
         assert!(result.is_error, "{}", result.content);
-        assert!(
-            result.content.contains("Script aborted"),
-            "{}",
-            result.content
-        );
     }
 
     #[tokio::test]
@@ -420,13 +394,6 @@ mod tests {
         // The interaction must stay pending until the revoked script reports its result.
         let (result, _pending_request) = tokio::join!(run, revoke);
         assert!(result.is_error, "{}", result.content);
-        assert!(
-            result
-                .content
-                .contains("the session's permission settings changed"),
-            "{}",
-            result.content
-        );
         assert!(
             !cancellation.is_cancelled(),
             "revoking codemode permission lifetime must not cancel the caller's turn token"

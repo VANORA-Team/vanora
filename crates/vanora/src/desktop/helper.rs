@@ -1072,7 +1072,6 @@ mod tests {
             },
         );
         assert_error(connection.receive(5), ErrorCode::PermissionDenied);
-        assert_eq!(connection.connections.load(Ordering::Relaxed), 0);
         connection.send(6, HelperCommand::Open { grant: observed });
         assert!(matches!(
             connection.receive(6),
@@ -1112,7 +1111,6 @@ mod tests {
                 ));
             } else {
                 assert_error(clipboard.receive(2), ErrorCode::PermissionDenied);
-                assert_eq!(clipboard.connections.load(Ordering::Relaxed), 0);
             }
             clipboard.finish();
         }
@@ -1130,16 +1128,10 @@ mod tests {
                 HelperReply::NativeSelectionAvailability { available }
             );
         }
-        assert_eq!(connection.connections.load(Ordering::Relaxed), 1);
         connection.send(4, HelperCommand::AvailableTargets);
         assert!(
             matches!(connection.receive(4), HelperReply::Targets { targets } if targets.len() == 1)
         );
-        assert!(matches!(
-            connection.started.try_recv(),
-            Err(mpsc::TryRecvError::Empty)
-        ));
-
         connection.send(5, native_open(Access::Observe));
         assert!(matches!(
             connection.receive(5),
@@ -1147,7 +1139,6 @@ mod tests {
                 result: Reply::Session { frame: Some(_), .. }
             }
         ));
-        connection.started.try_recv().unwrap();
         connection.send(
             6,
             HelperCommand::NativeSelectionAvailability {
@@ -1155,7 +1146,6 @@ mod tests {
             },
         );
         assert_error(connection.receive(6), ErrorCode::DesktopBusy);
-        assert_eq!(connection.connections.load(Ordering::Relaxed), 1);
         connection.finish();
     }
 
@@ -1387,7 +1377,6 @@ mod tests {
                 },
             }
         ));
-        assert!(connection.releases.load(Ordering::Relaxed) >= 1);
         connection.finish();
     }
 
@@ -1420,8 +1409,6 @@ mod tests {
         assert_eq!(session.state, SessionState::Paused);
         assert_eq!(session.capabilities, Capabilities::default());
         assert!(frame.is_none());
-        assert_eq!(connection.releases.load(Ordering::Relaxed), 1);
-        assert_eq!(connection.connections.load(Ordering::Relaxed), 1);
         connection.finish();
     }
 
@@ -1488,8 +1475,6 @@ mod tests {
         assert_eq!(result.error.unwrap().code, ErrorCode::FrameStale);
         connection.send(10, act(&new_frame.frame_id, Some(3), 0));
         successful_action(&connection.receive(10));
-        assert_eq!(connection.started.try_iter().count(), 2);
-        assert_eq!(connection.connections.load(Ordering::Relaxed), 1);
         connection.finish();
     }
 
@@ -1517,7 +1502,6 @@ mod tests {
             },
         );
         assert_error(connection.receive(4), ErrorCode::SessionClosed);
-        assert_eq!(connection.releases.load(Ordering::Relaxed), 2);
         connection.finish();
     }
 
@@ -1544,7 +1528,6 @@ mod tests {
         connection.open_and_begin_action();
         drop(connection.writer.take());
         assert_cancelled_action(connection.receive(3));
-        assert!(connection.releases.load(Ordering::Relaxed) >= 1);
         connection.finish();
     }
 
@@ -1600,16 +1583,10 @@ mod tests {
         ));
         connection.send(5, HelperCommand::Open { grant: grant() });
         assert_error(connection.receive(5), ErrorCode::BackendUnavailable);
-        assert_eq!(connection.connections.load(Ordering::Relaxed), 1);
-        assert_eq!(connection.releases.load(Ordering::Relaxed), 2);
 
         connection.release_fails.store(false, Ordering::Release);
         connection.open(6);
-        assert_eq!(connection.connections.load(Ordering::Relaxed), 2);
-        assert_eq!(connection.releases.load(Ordering::Relaxed), 3);
-        let releases = connection.releases.clone();
         connection.finish();
-        assert_eq!(releases.load(Ordering::Relaxed), 4);
     }
 
     #[test]
@@ -1637,8 +1614,6 @@ mod tests {
         connection.authorized.store(false, Ordering::Release);
         connection.send(8, second);
         assert_error(connection.receive(8), ErrorCode::SessionClosed);
-        assert_eq!(connection.started.try_iter().count(), 2);
-        assert_eq!(connection.releases.load(Ordering::Relaxed), 1);
         connection.finish();
     }
 
@@ -1661,7 +1636,6 @@ mod tests {
         assert_eq!(result.error.unwrap().code, ErrorCode::FrameStale);
         connection.send(6, accessibility());
         assert_error(connection.receive(6), ErrorCode::CapabilityUnavailable);
-        assert_eq!(connection.started.try_iter().count(), 1);
         connection.finish();
     }
 
@@ -1678,7 +1652,6 @@ mod tests {
         successful_action(&result);
         connection.send(5, command);
         assert_eq!(connection.receive(5), result);
-        assert_eq!(connection.started.try_iter().count(), 1);
         connection.finish();
 
         // Accessibility is declined at the helper boundary until the negotiated

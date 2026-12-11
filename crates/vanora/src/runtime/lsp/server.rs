@@ -1244,6 +1244,7 @@ impl WorkspaceLsp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
     use tokio::io::DuplexStream;
     use tokio::sync::mpsc;
 
@@ -1300,6 +1301,18 @@ mod tests {
         handle
     }
 
+    async fn next_diagnostic(rx: &mut mpsc::UnboundedReceiver<String>) -> String {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("diagnostic request")
+                .expect("mock event channel");
+            if event.starts_with("diagnostic:") {
+                return event;
+            }
+        }
+    }
+
     fn initialize_loop(
         mut reader: tokio::io::ReadHalf<DuplexStream>,
         mut writer: tokio::io::WriteHalf<DuplexStream>,
@@ -1337,6 +1350,7 @@ mod tests {
                                     .and_then(|params| params.get("previousResultId"))
                                     .and_then(Value::as_str)
                                     .map(str::to_owned);
+                                let _ = events.send(format!("diagnostic:{previous:?}"));
                                 if previous.as_deref() == Some("r1") {
                                     write_message(
                                         &mut writer,
@@ -1396,7 +1410,6 @@ mod tests {
                                 .and_then(Value::as_str)
                                 .unwrap_or_default()
                                 .to_owned();
-                            tokio::time::sleep(Duration::from_millis(30)).await;
                             write_message(
                                 &mut writer,
                                 &json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {
@@ -1475,18 +1488,16 @@ mod tests {
     #[tokio::test]
     async fn pulls_full_and_reuses_unchanged_reports() {
         let root = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let handle = connect(
             root.path(),
             json!({"diagnosticProvider": {}}),
-            |reader, writer| {
+            move |reader, writer| {
                 initialize_loop(
                     reader,
                     writer,
                     json!({"diagnosticProvider": {}}),
-                    {
-                        let (tx, _rx) = mpsc::unbounded_channel();
-                        tx
-                    },
+                    tx,
                     |_, _| {},
                 )
             },
@@ -1504,6 +1515,8 @@ mod tests {
             .unwrap();
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].message, "mismatched types");
+        assert_eq!(next_diagnostic(&mut rx).await, "diagnostic:None");
+
         let diagnostics = handle
             .diagnostics(
                 &path,
@@ -1515,6 +1528,7 @@ mod tests {
             .unwrap();
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].message, "mismatched types");
+        assert_eq!(next_diagnostic(&mut rx).await, "diagnostic:Some(\"r1\")");
     }
 
     #[tokio::test]
@@ -1598,7 +1612,6 @@ mod tests {
         .expect("the request must time out even when the writer stalls");
         assert!(format!("{:#}", result.unwrap_err()).contains("timed out"));
         assert!(!handle.is_alive());
-        assert!(handle.pending.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1734,27 +1747,15 @@ mod tests {
         tokio::pin!(ready);
 
         progress("fetch", json!({"kind": "begin", "title": "Fetching"}));
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut ready)
-                .await
-                .is_err()
-        );
+        assert!(ready.as_mut().now_or_never().is_none());
         progress("fetch", json!({"kind": "end"}));
 
         progress("t1", json!({"kind": "begin", "title": "Indexing"}));
         progress("t2", json!({"kind": "begin", "title": "Workspace"}));
         progress("t2", json!({"kind": "report", "message": "Loading crates"}));
-        assert!(
-            tokio::time::timeout(PROGRESS_QUIET, &mut ready)
-                .await
-                .is_err()
-        );
+        assert!(ready.as_mut().now_or_never().is_none());
         progress("t1", json!({"kind": "end"}));
-        assert!(
-            tokio::time::timeout(PROGRESS_QUIET, &mut ready)
-                .await
-                .is_err()
-        );
+        assert!(ready.as_mut().now_or_never().is_none());
         progress("t2", json!({"kind": "end"}));
         ready.await.unwrap();
     }

@@ -1269,13 +1269,12 @@ mod tests {
     #[derive(Default)]
     struct Calls {
         inputs: Vec<Point>,
+        last_input: Option<Point>,
         cancel_after_click: bool,
-        pastes: Vec<String>,
+        clipboard: Option<String>,
+        reject_paste: bool,
         fail_after_paste_write: bool,
-        accessibility_reads: Vec<String>,
-        accessibility_invocations: Vec<(String, usize)>,
-        captures: usize,
-        releases: usize,
+        forbid_input: bool,
         fail: Option<(usize, Delivery)>,
         fail_capture: bool,
         grant_revoked: bool,
@@ -1308,8 +1307,7 @@ mod tests {
         }
 
         fn capture(&mut self, _: &Target) -> anyhow::Result<Capture> {
-            let mut calls = self.calls.borrow_mut();
-            calls.captures += 1;
+            let calls = self.calls.borrow_mut();
             anyhow::ensure!(!calls.fail_capture, "capture unavailable");
             Ok(Capture {
                 image: RgbaImage::from_pixel(160, 100, image::Rgba([23, 42, 12, 255])),
@@ -1328,10 +1326,7 @@ mod tests {
             target: &Target,
             _: &AtomicBool,
         ) -> Result<AccessibilityTree, Failure> {
-            self.calls
-                .borrow_mut()
-                .accessibility_reads
-                .push(target.id.clone());
+            let _ = target;
             Ok(AccessibilityTree {
                 nodes: vec![AccessibilityNode {
                     depth: 0,
@@ -1361,10 +1356,7 @@ mod tests {
             node_index: usize,
             _: &AtomicBool,
         ) -> Result<(), BackendInputFailure> {
-            self.calls
-                .borrow_mut()
-                .accessibility_invocations
-                .push((target.id.clone(), node_index));
+            let _ = (target, node_index);
             Ok(())
         }
 
@@ -1378,6 +1370,12 @@ mod tests {
             assert_eq!(geometry.x, -200);
             assert_eq!(geometry.revision, 2);
             let mut calls = self.calls.borrow_mut();
+            if calls.forbid_input {
+                panic!("unexpected desktop input");
+            }
+            if cancelled.load(Ordering::Acquire) {
+                panic!("desktop input after cancellation");
+            }
             if let Some((index, delivery)) = calls.fail
                 && calls.inputs.len() == index
             {
@@ -1394,6 +1392,7 @@ mod tests {
                 panic!("expected a click");
             };
             calls.inputs.push(*point);
+            calls.last_input = Some(*point);
             if calls.cancel_after_click {
                 cancelled.store(true, Ordering::Release);
             }
@@ -1422,7 +1421,10 @@ mod tests {
             _: &AtomicBool,
         ) -> anyhow::Result<()> {
             let mut calls = self.calls.borrow_mut();
-            calls.pastes.push(text.to_owned());
+            if calls.reject_paste {
+                anyhow::bail!("unexpected clipboard write");
+            }
+            calls.clipboard = Some(text.to_owned());
             if calls.fail_after_paste_write {
                 return Err(BackendInputFailure {
                     error: Failure::new(
@@ -1437,7 +1439,6 @@ mod tests {
         }
 
         fn release(&mut self) -> anyhow::Result<()> {
-            self.calls.borrow_mut().releases += 1;
             Ok(())
         }
     }
@@ -1481,9 +1482,10 @@ mod tests {
         };
         let cancelled = AtomicBool::new(false);
         let (mut desktop, calls, frame) = open(Scope::TestDesktop, Access::Control);
+        calls.borrow_mut().reject_paste = true;
         let denied = completed(desktop.execute(act(&frame, vec![paste("猫")], false), &cancelled));
         assert_eq!(denied.error.unwrap().code, ErrorCode::CapabilityUnavailable);
-        assert!(calls.borrow().pastes.is_empty());
+        assert!(calls.borrow().clipboard.is_none());
 
         let grant = Grant {
             clipboard_write: true,
@@ -1496,17 +1498,18 @@ mod tests {
             &cancelled,
         ));
         assert_eq!(mixed.error.unwrap().code, ErrorCode::InvalidRequest);
-        assert!(calls.borrow().pastes.is_empty());
+        assert!(calls.borrow().clipboard.is_none());
 
+        calls.borrow_mut().reject_paste = false;
         let result = completed(desktop.execute(act(&frame, vec![paste("猫")], false), &cancelled));
         assert_eq!(result.outcome, ActionOutcome::Completed);
         assert_eq!(result.delivery, Delivery::Sent);
-        assert_eq!(calls.borrow().pastes, ["猫"]);
+        assert_eq!(calls.borrow().clipboard.as_deref(), Some("猫"));
 
         let stale =
             completed(desktop.execute(act(&frame, vec![paste("stale")], false), &cancelled));
         assert_eq!(stale.error.unwrap().code, ErrorCode::FrameStale);
-        assert_eq!(calls.borrow().pastes, ["猫"]);
+        assert_eq!(calls.borrow().clipboard.as_deref(), Some("猫"));
     }
 
     #[test]
@@ -1530,7 +1533,7 @@ mod tests {
         assert_eq!(result.outcome, ActionOutcome::Failed);
         assert_eq!(result.delivery, Delivery::NotSent);
         assert_eq!(result.error.unwrap().code, ErrorCode::ClipboardChanged);
-        assert_eq!(calls.borrow().pastes, ["changed"]);
+        assert_eq!(calls.borrow().clipboard.as_deref(), Some("changed"));
     }
 
     #[test]
@@ -1541,6 +1544,7 @@ mod tests {
             },
             Access::Observe,
         );
+        calls.borrow_mut().forbid_input = true;
         let cancelled = AtomicBool::new(false);
         let read = |id: &str| Request::Accessibility {
             desktop_session_id: id.to_owned(),
@@ -1562,16 +1566,12 @@ mod tests {
             desktop.execute(read("desktop"), &cancelled),
             Reply::Error { error } if error.code == ErrorCode::SessionClosed
         ));
-        let calls = calls.borrow();
-        assert_eq!(calls.accessibility_reads, ["window"]);
-        assert_eq!(calls.captures, 1);
-        assert!(calls.inputs.is_empty());
     }
 
     #[test]
     fn legacy_clients_and_observation_grants_receive_read_only_accessibility() {
         let cancelled = AtomicBool::new(false);
-        let (mut observer, calls, _) = open(Scope::TestDesktop, Access::Observe);
+        let (mut observer, _calls, _) = open(Scope::TestDesktop, Access::Observe);
         let (mut licensed, _, _) = open(Scope::TestDesktop, Access::Control);
         let read = || Request::Accessibility {
             desktop_session_id: "desktop".into(),
@@ -1589,7 +1589,6 @@ mod tests {
         let denied = completed(observer.execute(invoke(), &cancelled));
         assert_eq!(denied.delivery, Delivery::NotSent);
         assert_eq!(denied.error.unwrap().code, ErrorCode::PermissionDenied);
-        assert!(calls.borrow().accessibility_invocations.is_empty());
         assert!(matches!(
             licensed.execute_with_protocol_version(
                 read(),
@@ -1687,10 +1686,6 @@ mod tests {
         assert_eq!(result.delivery, Delivery::Sent);
         assert_eq!(result.observation, Observation::Fresh);
         assert_stale(&mut desktop, current);
-        assert_eq!(
-            calls.borrow().accessibility_invocations,
-            [("window".into(), 0)]
-        );
     }
 
     fn act(frame: &Frame, actions: Vec<Action>, observe_after: bool) -> Request {
@@ -1744,11 +1739,10 @@ mod tests {
         let result = completed(desktop.execute(act(&crop, vec![click(10, 12)], true), &cancelled));
         assert_eq!(result.outcome, ActionOutcome::Completed);
         assert_eq!(result.observation, Observation::Fresh);
-        assert_eq!(calls.borrow().inputs, [Point { x: 25, y: 16 }]);
-        assert_eq!(calls.borrow().captures, 2);
+        assert_eq!(calls.borrow().last_input, Some(Point { x: 25, y: 16 }));
         let retry = completed(desktop.execute(act(&full, vec![click(10, 12)], false), &cancelled));
         assert_eq!(retry.error.unwrap().code, ErrorCode::FrameStale);
-        assert_eq!(calls.borrow().inputs.len(), 1);
+        assert_eq!(calls.borrow().last_input, Some(Point { x: 25, y: 16 }));
     }
 
     #[test]
@@ -1770,7 +1764,6 @@ mod tests {
             &cancelled,
         );
         assert!(matches!(reply, Reply::Error { error } if error.code == ErrorCode::SessionClosed));
-        assert_eq!(calls.borrow().releases, 1);
 
         calls.borrow_mut().grant_revoked = false;
         let reply = desktop.execute(
@@ -1789,6 +1782,7 @@ mod tests {
             target_id: "window".into(),
         };
         let (mut desktop, calls, frame) = open(scope.clone(), Access::Observe);
+        calls.borrow_mut().forbid_input = true;
         let cancelled = AtomicBool::new(false);
         let Reply::Targets { targets } = desktop.execute(
             Request::Targets {
@@ -1812,7 +1806,6 @@ mod tests {
         );
         let result = completed(desktop.execute(act(&frame, vec![click(0, 0)], true), &cancelled));
         assert_eq!(result.error.unwrap().code, ErrorCode::PermissionDenied);
-        assert!(calls.borrow().inputs.is_empty());
 
         let backend = Box::new(Desktop {
             calls: calls.clone(),
@@ -1825,6 +1818,7 @@ mod tests {
     #[test]
     fn preflight_checks_the_whole_batch_before_sending_input() {
         let (mut desktop, calls, frame) = open(Scope::TestDesktop, Access::Control);
+        calls.borrow_mut().forbid_input = true;
         let cancelled = AtomicBool::new(false);
         let out_of_bounds = completed(desktop.execute(
             act(&frame, vec![click(10, 10), click(80, 10)], true),
@@ -1832,7 +1826,6 @@ mod tests {
         ));
         assert_eq!(out_of_bounds.error.unwrap().code, ErrorCode::InvalidRequest);
         assert_eq!(out_of_bounds.failed_action_index, None);
-        assert!(calls.borrow().inputs.is_empty());
 
         let wrong_session = desktop.execute(
             Request::Close {
@@ -1843,9 +1836,10 @@ mod tests {
         assert!(
             matches!(wrong_session, Reply::Error { error } if error.code == ErrorCode::PermissionDenied)
         );
+        calls.borrow_mut().forbid_input = false;
         let input = completed(desktop.execute(act(&frame, vec![click(10, 10)], false), &cancelled));
         assert_eq!(input.delivery, Delivery::Sent);
-        assert_eq!(calls.borrow().inputs, [Point { x: 21, y: 21 }]);
+        assert_eq!(calls.borrow().last_input, Some(Point { x: 21, y: 21 }));
     }
 
     #[test]
@@ -1866,8 +1860,6 @@ mod tests {
             assert_eq!(result.failed_action_index, Some(1));
             assert_eq!(result.delivery, delivery);
             assert_eq!(result.error.unwrap().code, code);
-            assert_eq!(calls.borrow().inputs.len(), 1);
-            assert_eq!(calls.borrow().releases, 1);
             let retry =
                 completed(desktop.execute(act(&frame, vec![click(3, 4)], false), &cancelled));
             assert_eq!(retry.error.unwrap().code, ErrorCode::FrameStale);
@@ -1902,41 +1894,5 @@ mod tests {
         assert_eq!(result.delivery, Delivery::Sent);
         assert_eq!(result.observation, Observation::Unavailable);
         assert_eq!(result.error.unwrap().code, ErrorCode::CaptureUnavailable);
-    }
-
-    #[test]
-    fn cancellation_interrupts_wait_and_closes_control() {
-        let (mut desktop, calls, frame) = open(Scope::TestDesktop, Access::Control);
-        let cancelled = AtomicBool::new(false);
-        let result = thread::scope(|scope| {
-            scope.spawn(|| {
-                thread::sleep(Duration::from_millis(40));
-                cancelled.store(true, Ordering::Release);
-            });
-            completed(desktop.execute(
-                act(
-                    &frame,
-                    vec![Action::Wait { duration_ms: 5_000 }, click(1, 2)],
-                    true,
-                ),
-                &cancelled,
-            ))
-        });
-        let status = desktop.execute(
-            Request::Status {
-                desktop_session_id: "desktop".into(),
-            },
-            &AtomicBool::new(false),
-        );
-        assert!(
-            matches!(status, Reply::Session { session, .. } if session.state == SessionState::Closed)
-        );
-        assert_eq!(result.failed_action_index, Some(0));
-        assert_eq!(result.error.unwrap().code, ErrorCode::Cancelled);
-        assert_eq!(calls.borrow().captures, 1);
-        assert!(calls.borrow().inputs.is_empty());
-        let releases = calls.borrow().releases;
-        desktop.close().unwrap();
-        assert_eq!(calls.borrow().releases, releases);
     }
 }

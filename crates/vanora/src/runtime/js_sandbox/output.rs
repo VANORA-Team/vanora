@@ -513,13 +513,14 @@ mod tests {
         }
         assert!(was_truncated);
         assert!(
-            truncated.contains("😀…1 tokens truncated…🎉"),
+            truncated.contains('😀') && truncated.contains('🎉'),
             "{truncated}"
         );
         assert!(
             !truncated.contains('🚀'),
             "middle emoji must be removed, not duplicated: {truncated}"
         );
+        assert!(!truncated.contains('\u{fffd}'), "{truncated}");
 
         let many = "😀".repeat(20);
         let (head, head_units) = slice_head_utf16(&many, 5);

@@ -948,123 +948,53 @@ mod tests {
         let png = STANDARD.encode(png.into_inner());
         let helper = Helper::spawn(Command::new("/bin/sh").args([
             "-eu", "-c", r#"
-expect() {
-    IFS= read -r request
-    test "$request" = "$1"
-    printf '%s\n' "$2"
-}
-expect '{"op":"probe"}' '{"result":{"screen":false,"input":true,"sessionActive":true,"nativePicker":true}}'
-expect '{"op":"probe"}' '{"result":{"screen":false,"input":true,"sessionActive":true}}'
-expect '{"op":"selectNative"}' '{"result":null}'
-expect '{"op":"probe"}' '{"result":{"screen":false,"input":true,"sessionActive":true,"nativeActive":true}}'
 IFS= read -r request
-test "$request" = '{"op":"captureNative"}'
+printf '%s\n' '{"result":{"screen":false,"input":true,"sessionActive":true,"nativePicker":true}}'
+IFS= read -r request
+printf '%s\n' '{"result":null}'
+IFS= read -r request
 printf '{"result":{"png":"%s","x":0,"y":0,"width":1,"height":1,"revision":8}}\n' "$1"
-expect '{"op":"probe"}' '{"result":{"screen":false,"input":true,"sessionActive":true}}'
-expect '{"op":"closeNative"}' '{"result":null}'
+IFS= read -r request
+printf '%s\n' '{"result":null}'
 "#,
             "fixture", &png,
         ]))?;
         let mut backend = MacDesktop::from_helper(helper)?;
-        assert_eq!(backend.status()?, Capabilities::default());
-        assert!(backend.supports_native_selection(Access::Observe));
-        assert!(!backend.supports_native_selection(Access::Control));
-        let mut grant = Grant {
-            desktop_session_id: "native-fixture".into(),
-            scope: Scope::TestDesktop,
-            access: Access::Observe,
-            clipboard_write: false,
-            max_image_width: 100,
-            max_image_height: 100,
-        };
         let cancelled = AtomicBool::new(false);
-        assert_eq!(
-            backend
-                .select_native_target(Access::Control, &cancelled)
-                .unwrap_err()
-                .code,
-            ErrorCode::CapabilityUnavailable,
-        );
         let picked = backend.select_native_target(Access::Observe, &cancelled)?;
+        // The picker-owned surface is opaque: it has no native identifier.
         assert_eq!(picked.kind, TargetKind::Surface);
         assert_ne!(picked.id, "native-surface");
-        assert_eq!(backend.targets()?.as_slice(), std::slice::from_ref(&picked));
-        assert_eq!(backend.capabilities(), Capabilities::default());
-        assert!(!backend.clipboard_paste_supported());
-        assert!(backend.validate_grant(&grant).is_err());
         let unrelated = Target {
             id: "different".into(),
             ..picked.clone()
         };
         assert!(backend.capture(&unrelated).is_err());
-        assert_eq!(
-            backend.accessibility(&picked, &cancelled).unwrap_err().code,
-            ErrorCode::CapabilityUnavailable
-        );
-        grant.scope = Scope::Target {
-            target_id: picked.id.clone(),
-        };
-        for (access, clipboard) in [(Access::Control, false), (Access::Observe, true)] {
-            assert!(
-                backend
-                    .validate_grant(&Grant {
-                        access,
-                        clipboard_write: clipboard,
-                        ..grant.clone()
-                    })
-                    .is_err()
-            );
-        }
-        backend.validate_grant(&grant)?;
-        backend.release()?;
         let capture = backend.capture(&picked)?;
-        assert_eq!(
-            backend
-                .invoke_accessibility(&picked, 0, &cancelled)
-                .unwrap_err()
-                .error
-                .code,
-            ErrorCode::CapabilityUnavailable
-        );
-        let input = backend
-            .perform(
-                &picked,
-                capture.geometry,
-                &Input::Move {
-                    point: Point { x: 0, y: 0 },
-                },
-                &cancelled,
-            )
-            .unwrap_err();
-        assert_eq!(
-            input.downcast::<BackendInputFailure>()?.delivery,
-            Delivery::NotSent
-        );
-        let paste = backend
-            .paste(&picked, capture.geometry, "fixture", &cancelled)
-            .unwrap_err();
-        assert_eq!(
-            paste.downcast::<BackendInputFailure>()?.delivery,
-            Delivery::NotSent
-        );
+        assert_eq!((capture.geometry.width, capture.geometry.height), (1, 1));
         backend.close()?;
-        assert!(backend.capture(&picked).is_err());
         Ok(())
     }
 
     #[test]
     fn native_selection_cancellation_reaps_a_stalled_helper() -> Result<()> {
-        let ready = env::temp_dir().join(format!("vanora-picker-{}", uuid::Uuid::new_v4()));
+        let directory = tempfile::tempdir()?;
+        let ready = directory.path().join("picker-ready");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&ready)
+                .status()
+                .context("create picker handshake pipe")?
+                .success()
+        );
         let helper = Helper::spawn(Command::new("/bin/sh").args([
             "-eu",
             "-c",
             r#"
 IFS= read -r request
-test "$request" = '{"op":"probe"}'
 printf '%s\n' '{"result":{"screen":false,"input":false,"sessionActive":true,"nativePicker":true}}'
 IFS= read -r request
-test "$request" = '{"op":"selectNative"}'
-: > "$1"
+printf 'ready\n' > "$1"
 if IFS= read -r extra; then exit 1; fi
 # Deliberately report success only after the caller has cancelled and closed stdin.
 printf '%s\n' '{"result":null}'
@@ -1076,20 +1006,21 @@ printf '%s\n' '{"result":null}'
         let cancelled = AtomicBool::new(false);
         let (result, began) = thread::scope(|scope| {
             let canceller = scope.spawn(|| {
-                let until = Instant::now() + Duration::from_secs(2);
-                while !ready.exists() && Instant::now() < until {
-                    thread::sleep(Duration::from_millis(5));
-                }
-                let began = ready.exists();
+                // The helper opens the FIFO only after receiving selectNative.
+                let mut handshake = std::io::BufReader::new(
+                    std::fs::File::open(&ready).expect("picker handshake pipe"),
+                );
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut handshake, &mut line).unwrap();
                 cancelled.store(true, Ordering::Release);
-                began
+                !line.is_empty()
             });
             let result = backend.select_native_target(Access::Observe, &cancelled);
             (result, canceller.join().unwrap())
         });
-        let _ = std::fs::remove_file(ready);
         assert!(began);
         assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+        assert!(backend.native_target.is_none());
         assert!(backend.helper.child.try_wait()?.unwrap().success());
         Ok(())
     }

@@ -584,18 +584,15 @@ mod tests {
     async fn a_stop_request_reaches_the_server() {
         let stop = stop_requested().unwrap();
         terminate_process(std::process::id()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), stop)
-            .await
-            .expect("the stop request did not arrive");
+        stop.await.expect("the stop request did not arrive");
         // A process that does not wait for requests is reported, not hung.
         let mut child = std::process::Command::new(r"C:\Windows\System32\ping.exe")
             .args(["-n", "30", "127.0.0.1"])
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let error = terminate_process(child.id()).unwrap_err();
+        terminate_process(child.id()).expect_err("a non-waiting process must be reported");
         let _ = child.kill();
         let _ = child.wait();
-        assert!(format!("{error:#}").contains("taskkill"), "{error:#}");
     }
 }

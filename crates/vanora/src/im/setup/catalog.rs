@@ -500,36 +500,42 @@ pub fn is_acceptable_api_base(value: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn field(platform: &str, env: &str) -> &'static Field {
-        platform_field(super::platform(platform).expect("platform"), env)
-    }
-
-    fn platform_field(platform: &'static Platform, env: &str) -> &'static Field {
-        platform.field(env).expect("field")
-    }
-
     #[test]
     fn telegram_tokens_are_checked_for_shape() {
-        let token = field("telegram", "TELEGRAM_BOT_TOKEN");
-        check_field(token, "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw").expect("valid");
-        check_field(token, "  123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw \n").expect("trimmed");
+        let telegram = platform("telegram").expect("telegram");
+        let values = |token: &str| BTreeMap::from([("TELEGRAM_BOT_TOKEN".to_owned(), token.to_owned())]);
+        check_values(telegram, &values("123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"))
+            .expect("valid");
+        check_values(
+            telegram,
+            &values("  123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw \n"),
+        )
+        .expect("trimmed");
         for wrong in [
             "",
             "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
             "123:short",
             "12 3:x",
         ] {
-            assert!(check_field(token, wrong).is_err(), "{wrong:?}");
+            assert!(check_values(telegram, &values(wrong)).is_err(), "{wrong:?}");
         }
     }
 
     #[test]
     fn listen_addresses_stay_on_loopback() {
-        let listen = field("feishu", "FEISHU_LISTEN");
-        check_field(listen, "").expect("blank means the default");
-        check_field(listen, "127.0.0.1:9000").expect("loopback");
-        assert!(check_field(listen, "localhost:9000").is_err());
-        assert!(check_field(listen, "0.0.0.0:9000").is_err());
+        let feishu = platform("feishu").expect("feishu");
+        let values = |listen: &str| {
+            BTreeMap::from([
+                ("FEISHU_APP_ID".to_owned(), "cli_a1b2c3".to_owned()),
+                ("FEISHU_APP_SECRET".to_owned(), "secret".to_owned()),
+                ("FEISHU_VERIFICATION_TOKEN".to_owned(), "token".to_owned()),
+                ("FEISHU_LISTEN".to_owned(), listen.to_owned()),
+            ])
+        };
+        check_values(feishu, &values("")).expect("blank means the default");
+        check_values(feishu, &values("127.0.0.1:9000")).expect("loopback");
+        assert!(check_values(feishu, &values("localhost:9000")).is_err());
+        assert!(check_values(feishu, &values("0.0.0.0:9000")).is_err());
     }
 
     #[test]

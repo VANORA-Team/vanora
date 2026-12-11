@@ -76,6 +76,12 @@ mod tests {
             json!({"type": "resource", "resource": {"uri": "file:///tmp/excerpt", "text": "unsaved contents"}}),
         ])
         .unwrap();
+        assert!(prompt.text.contains("source.rs"), "{}", prompt.text);
+        assert!(
+            prompt.text.contains("file:///tmp/source.rs"),
+            "{}",
+            prompt.text
+        );
         let explain = prompt.text.find("Explain this").expect("prompt text");
         let embedded = prompt
             .text

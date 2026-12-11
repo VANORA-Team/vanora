@@ -149,11 +149,15 @@ mod tests {
     #[test]
     fn every_listed_command_is_an_rpc_command_type() {
         for name in RPC_COMMAND_TYPES {
-            // A bare object with a listed type either decodes or fails on a
-            // missing field, never on an unknown variant.
-            if let Err(error) = serde_json::from_value::<RpcCommand>(json!({ "type": name })) {
-                assert!(
-                    !error.to_string().contains("unknown variant"),
+            // A bare object with a listed type either decodes or fails while
+            // decoding the variant body (for example on a missing required
+            // field). An unknown tag fails at the tag itself, which is the
+            // only failure that carries a source position here.
+            let probe = json!({ "type": name }).to_string();
+            if let Err(error) = serde_json::from_str::<RpcCommand>(&probe) {
+                assert_eq!(
+                    error.line(),
+                    0,
                     "{name} is not an RPC command: {error}"
                 );
             }
