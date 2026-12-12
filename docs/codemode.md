@@ -46,6 +46,26 @@ For multi-stage subagent orchestration (`agent`, `parallel`, `pipeline`,
   resume and fork. Store writes are authorized separately (`read-only` rejects;
   `ask` prompts once per session).
 
+### Image generation
+
+Use `models.getAvailableOfType("image", provider)` to find models for an
+account. OpenRouter models select either the chat or dedicated image endpoint
+from the catalog. Radius models use the account's gateway. Pass image blocks
+as input only when the model lists `"image"` in `input`.
+
+```js
+const [model] = await models.getAvailableOfType("image", "openrouter");
+if (!model) throw Error("No OpenRouter image model available");
+const result = await models.generateImages(model, {
+  input: [{ type: "text", text: "Draw a red canoe on a quiet lake" }],
+}, { aspectRatio: "16:9" });
+if (result.stopReason !== "stop") throw Error(result.errorMessage);
+for (const block of result.output) {
+  if (block.type === "image") image(block);
+  else text(block.text);
+}
+```
+
 ## Sandbox and limits
 
 Scripts run in embedded QuickJS (`rquickjs`) exposing only four host bridges:
