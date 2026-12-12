@@ -163,6 +163,7 @@ pub(crate) use run::{resume_local_session, run};
 /// Whether `grapheme` is one of the characters that keep a double-click selection in one word.
 pub(crate) use selection::*;
 pub(crate) use session_transcript::*;
+pub(crate) use text_util::sanitize_terminal_text;
 pub(crate) use workers::*;
 
 /// Whether this argv opens the interactive frontend instead of the headless CLI.

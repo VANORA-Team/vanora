@@ -14,7 +14,12 @@ fn ctrl_o_expands_all_tool_output_and_collapses_it_again() {
         "one",
         "line one\nline two\nline three\nfourth output line\nline five\nline six\nline seven\nline eight\n",
     );
-    push_tool_call(&mut transcript, "call-2", "two", "second tool output\n");
+    push_tool_call(
+        &mut transcript,
+        "call-2",
+        "gh run list",
+        "completed\tcancelled\t构建\r\n",
+    );
     app.transcript = transcript;
 
     app.toggle_all_tool_details();
@@ -62,6 +67,17 @@ fn ctrl_o_expands_all_tool_output_and_collapses_it_again() {
                 .join("\n")
         });
     assert!(!collapsed.contains("line one"));
+    for view in [&collapsed, &expanded] {
+        let row = view
+            .lines()
+            .find(|line| line.contains("completed"))
+            .unwrap();
+        assert!(row.contains("completed   cancelled   构建"), "{row:?}");
+        assert!(
+            !row.contains(['\r', char::REPLACEMENT_CHARACTER]),
+            "{row:?}"
+        );
+    }
 }
 
 fn push_thinking_run(transcript: &mut Transcript, reasoning: &str) {

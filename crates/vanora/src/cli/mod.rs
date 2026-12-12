@@ -25,6 +25,7 @@ use crate::runtime::{
     plugins::{PluginLoadConfig, PluginManager, load_plugins},
     search_session_history,
 };
+use crate::tui::sanitize_terminal_text;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{ArgAction, ArgGroup, Args as ClapArgs, Parser, ValueEnum};
 
@@ -2003,18 +2004,6 @@ fn build_interaction_response(kind: &InteractionKind, lines: &[String]) -> Inter
             },
         ),
     }
-}
-
-fn sanitize_terminal_text(text: &str) -> String {
-    text.chars()
-        .map(|ch| {
-            if ch == '\n' || !ch.is_control() {
-                ch
-            } else {
-                '�'
-            }
-        })
-        .collect()
 }
 
 #[derive(Default)]
