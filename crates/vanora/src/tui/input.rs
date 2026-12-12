@@ -2213,6 +2213,9 @@ fn active_picker(app: &App, hits: &PickerMouseHits) -> Option<PickerMouseTarget>
     if app.warnings_picker.is_some() {
         return Some(PickerMouseTarget::Warnings);
     }
+    if app.permission_preset_picker.is_some() {
+        return Some(PickerMouseTarget::Permissions);
+    }
     if app.settings_picker.is_some() && app.theme_picker.is_none() {
         return Some(PickerMouseTarget::Settings);
     }
@@ -2221,9 +2224,6 @@ fn active_picker(app: &App, hits: &PickerMouseHits) -> Option<PickerMouseTarget>
     }
     if app.theme_picker.is_some() {
         return Some(PickerMouseTarget::Theme);
-    }
-    if app.permission_preset_picker.is_some() {
-        return Some(PickerMouseTarget::Permissions);
     }
     if app.thinking_picker.is_some() {
         return Some(PickerMouseTarget::Thinking);
@@ -2358,7 +2358,10 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
             .as_ref()
             .map(|picker| picker.items.len()),
         PickerMouseTarget::Theme => app.theme_picker.as_ref().map(|picker| picker.items.len()),
-        PickerMouseTarget::Permissions => app.permission_preset_picker.as_ref().map(|_| 4),
+        PickerMouseTarget::Permissions => app
+            .permission_preset_picker
+            .as_ref()
+            .map(PermissionPresetPicker::len),
         PickerMouseTarget::Mcp => app.mcp_picker.as_ref().map(mcp_picker::McpPicker::list_len),
         PickerMouseTarget::Session => Some(app.session_picker.as_ref()?.filtered.len()),
         PickerMouseTarget::Tree | PickerMouseTarget::Fork => {
@@ -3664,9 +3667,9 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
     }
 
-    // The theme selector opens from this picker and leaves it underneath, so it must receive keys
-    // until it closes; otherwise this branch would consume its navigation and cancel.
+    // Leave the settings list underneath its submenus until they return control.
     if app.theme_picker.is_none()
+        && app.permission_preset_picker.is_none()
         && let Some(picker) = app.settings_picker.as_mut()
     {
         let key = remap_selection_key(&keymap, &key);
@@ -3736,6 +3739,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                         }
                         SettingsRow::ModelThinking => open_model_thinking_picker(app),
                         SettingsRow::Warnings => open_warnings_picker(app),
+                        SettingsRow::DefaultPermissions => open_default_permissions_picker(app),
                         _ => return Action::Settings(row),
                     }
                 }
@@ -3758,13 +3762,33 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 picker.selected = picker.selected.saturating_sub(1);
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                picker.selected = (picker.selected + 1).min(PermissionPreset::ALL.len() - 1);
+                picker.selected = (picker.selected + 1).min(picker.len() - 1);
             }
             KeyCode::Home => picker.selected = 0,
-            KeyCode::End => picker.selected = PermissionPreset::ALL.len() - 1,
+            KeyCode::End => picker.selected = picker.len() - 1,
             KeyCode::Enter => {
-                let preset = PermissionPreset::ALL[picker.selected];
-                let Some(setting_tx) = picker.setting_tx.as_ref() else {
+                let preset = PermissionPreset::ALL.get(picker.selected).copied();
+                let setting_tx = match &picker.target {
+                    PermissionPickerTarget::Default(path) => {
+                        match preferences::set_default_permissions(path, preset) {
+                            Ok(()) => {
+                                let label =
+                                    preset.map_or("System default", permission_preset_label);
+                                app.status = format!("New local sessions will use {label}");
+                            }
+                            Err(error) => {
+                                app.status = format!(
+                                    "Could not save default permissions · {}",
+                                    sanitize_terminal_text(&format!("{error:#}"))
+                                );
+                                app.permission_preset_picker = Some(picker);
+                            }
+                        }
+                        return Action::None;
+                    }
+                    PermissionPickerTarget::Session(tx) => tx,
+                };
+                let (Some(setting_tx), Some(preset)) = (setting_tx, preset) else {
                     app.status = "Permission changes are unavailable in this tab".to_owned();
                     app.permission_preset_picker = Some(picker);
                     return Action::None;
@@ -3784,7 +3808,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 }
             }
             KeyCode::Esc | KeyCode::Char('q') => {
-                app.status = "Permissions closed".to_owned();
+                app.status = if picker.is_default() {
+                    "Settings"
+                } else {
+                    "Permissions closed"
+                }
+                .to_owned();
                 return Action::None;
             }
             _ => {}

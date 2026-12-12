@@ -3554,8 +3554,8 @@ async fn run_with_args(
                                             ),
                                         };
                                 }
-                                // `Warnings` opens its submenu in the key handler.
-                                _ => {}
+                                // These rows open their submenus in the key handler.
+                                SettingsRow::Warnings | SettingsRow::DefaultPermissions => {}
                             }
                         }
                         Action::SelectModel { value, speed } => {
@@ -4485,13 +4485,12 @@ fn resume_argv_for_tab(args: &Args, tab: &Tab) -> Option<Vec<String>> {
         argv.push("--tool-dir".to_owned());
         argv.push(tool_dir.to_string_lossy().into_owned());
     }
-    let permission_mode = PermissionMode::from(args.permission_mode);
-    if permission_mode != PermissionMode::startup_default() {
+    if let Some(permission_mode) = args.permission_mode {
         argv.push("--permission-mode".to_owned());
-        argv.push(permission_mode.to_string());
+        argv.push(PermissionMode::from(permission_mode).to_string());
     }
     if let Some(preset) = args.permission_preset.as_deref() {
-        argv.push("--permission-preset".to_owned());
+        argv.push("--permissions".to_owned());
         argv.push(preset.to_owned());
     }
     if let Some(sandbox_mode) = args.sandbox_mode.as_deref() {

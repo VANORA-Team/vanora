@@ -252,7 +252,7 @@ pub(crate) fn handle_tui_permissions_command(
         .unwrap_or(0);
     app.permission_preset_picker = Some(PermissionPresetPicker {
         selected,
-        setting_tx: setting_tx.cloned(),
+        target: PermissionPickerTarget::Session(setting_tx.cloned()),
     });
     app.status = "Permissions · ↑/↓ select · Enter apply · Esc close".to_owned();
     clear_submitted_command(app, prompt);
@@ -2919,6 +2919,7 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::FrameMargins,
         SettingsRow::FullscreenExitOutput,
         SettingsRow::DefaultProjectTrust,
+        SettingsRow::DefaultPermissions,
         SettingsRow::AutoCompaction,
         SettingsRow::CompactionThreshold,
         SettingsRow::AutoRetry,
@@ -2956,7 +2957,12 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::CodeIndent,
     ];
     if app.remote_access.is_some() {
-        rows.retain(|row| *row != SettingsRow::CompactionThreshold);
+        rows.retain(|row| {
+            !matches!(
+                row,
+                SettingsRow::CompactionThreshold | SettingsRow::DefaultPermissions
+            )
+        });
     }
     rows
 }
@@ -3036,6 +3042,7 @@ pub(crate) fn app_tui_preferences(app: &App) -> preferences::TuiPreferences {
         frame_margins: current.frame_margins,
         fullscreen_exit_output: current.fullscreen_exit_output,
         default_project_trust: current.default_project_trust,
+        default_permissions: current.default_permissions,
         markdown_mermaid: current.markdown_mermaid,
         markdown_code_block_indent: current.markdown_code_block_indent,
     }
@@ -3114,6 +3121,10 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
             .default_project_trust
             .as_str()
             .to_owned(),
+        SettingsRow::DefaultPermissions => preferences::current()
+            .default_permissions
+            .map_or("System default", permission_preset_label)
+            .to_owned(),
         SettingsRow::Mermaid => preferences::current().markdown_mermaid.as_str().to_owned(),
         SettingsRow::ModelThinking => model_thinking_overrides_summary(&app.model_thinking_levels),
         SettingsRow::CodeIndent => {
@@ -3133,6 +3144,18 @@ pub(crate) fn open_settings_picker(app: &mut App) {
 
 pub(crate) fn compaction_threshold_value(percent: Option<u8>) -> String {
     percent.map_or_else(|| "Default".to_owned(), |percent| format!("{percent}%"))
+}
+
+pub(crate) fn open_default_permissions_picker(app: &mut App) {
+    let current = preferences::current().default_permissions;
+    app.permission_preset_picker = Some(PermissionPresetPicker {
+        selected: PermissionPreset::ALL
+            .iter()
+            .position(|preset| Some(*preset) == current)
+            .unwrap_or(PermissionPreset::ALL.len()),
+        target: PermissionPickerTarget::Default(theme::settings_path()),
+    });
+    app.status = "Default permissions for new local sessions".to_owned();
 }
 
 /// Open the `Warnings` submenu against the user settings file.

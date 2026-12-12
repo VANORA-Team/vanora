@@ -108,7 +108,8 @@ width in terminal columns for new images.
   `file://` URL opens the same preview).
 - **Session name:** `/rename` or `/rename <name>`.
 - **Permissions:** `/permissions` applies to subsequent tool calls and expires
-  pending approvals from earlier settings.
+  pending approvals from earlier settings. Use `/settings` → **Default permissions**
+  to [choose the default for new local sessions](sandbox.md#default-permissions).
 - **Goal controls:** the owner can inspect, edit, replace, pause, resume, or
   clear the goal mid-run.
 - **Next run model/thinking:** `/model` and `/thinking` queue changes for when

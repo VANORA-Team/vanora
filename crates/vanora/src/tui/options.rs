@@ -55,13 +55,13 @@ pub(crate) struct Args {
     pub(crate) api_key: Option<String>,
 
     /// Tool permission policy.
-    #[arg(long, value_enum, default_value = PermissionMode::startup_default().as_str())]
-    pub(crate) permission_mode: PermissionModeArg,
+    #[arg(long, value_enum)]
+    pub(crate) permission_mode: Option<PermissionModeArg>,
 
-    /// Permission preset: ask-for-approval, approve-for-me, full-access, or read-only.
+    /// Set tool permissions for this invocation.
     #[arg(
-        long,
-        value_name = "PRESET",
+        long = "permissions",
+        value_name = "PERMISSIONS",
         value_parser = [
             "ask-for-approval",
             "approve-for-me",
@@ -73,7 +73,7 @@ pub(crate) struct Args {
 
     /// Sandbox mode: read-only, workspace-write, or danger-full-access. This axis
     /// is independent of the approval policy; explicit values override
-    /// --permission-preset.
+    /// --permissions.
     #[arg(
         long,
         value_name = "MODE",
@@ -83,7 +83,7 @@ pub(crate) struct Args {
 
     /// Approval policy: on-request, untrusted, never, or granular:CATEGORY,...
     /// Categories: sandbox-approval, rules, project-mcp, project-agents.
-    /// An explicit value overrides --permission-preset.
+    /// An explicit value overrides --permissions.
     #[arg(long, value_name = "POLICY")]
     pub(crate) approval_policy: Option<crate::runtime::permissions::ApprovalPolicy>,
 

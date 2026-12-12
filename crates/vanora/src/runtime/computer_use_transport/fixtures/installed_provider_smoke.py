@@ -383,7 +383,7 @@ def run(args):
             child_env.update(HTTP_PROXY=endpoint, HTTPS_PROXY=endpoint,
                              ALL_PROXY=endpoint, NO_PROXY="127.0.0.1")
             permission_args = (["--sandbox-mode", "workspace-write"] if args.verify_input
-                               else ["--permission-preset", "read-only"])
+                               else ["--permissions", "read-only"])
             completed = subprocess.run(
                 [str(binary), "--print", "--no-session", "--no-context-files", "--no-prompt-templates",
                  "--no-plugins", "--no-skills", "--tool-dir", str(workspace),

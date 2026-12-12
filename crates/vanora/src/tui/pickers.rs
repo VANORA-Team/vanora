@@ -186,10 +186,26 @@ impl ThemePicker {
     }
 }
 
-/// The `Ask for approval`-style preset list opened by `/permissions`.
+pub(crate) enum PermissionPickerTarget {
+    Session(Option<mpsc::UnboundedSender<SessionSettingRequest>>),
+    Default(PathBuf),
+}
+
+/// The session picker and the saved default share the same list of presets.
 pub(crate) struct PermissionPresetPicker {
     pub(crate) selected: usize,
-    pub(crate) setting_tx: Option<mpsc::UnboundedSender<SessionSettingRequest>>,
+    pub(crate) target: PermissionPickerTarget,
+}
+
+impl PermissionPresetPicker {
+    pub(crate) fn is_default(&self) -> bool {
+        matches!(self.target, PermissionPickerTarget::Default(_))
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        // The last row of the defaults picker removes the saved preference.
+        PermissionPreset::ALL.len() + usize::from(self.is_default())
+    }
 }
 
 /// The picker label for one permission preset.
@@ -579,6 +595,7 @@ pub(crate) enum SettingsRow {
     FrameMargins,
     FullscreenExitOutput,
     DefaultProjectTrust,
+    DefaultPermissions,
     AutoCompaction,
     CompactionThreshold,
     AutoRetry,
@@ -627,6 +644,7 @@ impl SettingsRow {
             Self::FrameMargins => "TUI margins",
             Self::FullscreenExitOutput => "Fullscreen exit output",
             Self::DefaultProjectTrust => "Default project trust",
+            Self::DefaultPermissions => "Default permissions",
             Self::AutoCompaction => "Auto-compact",
             Self::CompactionThreshold => "Auto-compact threshold",
             Self::AutoRetry => "Auto-retry",
@@ -680,6 +698,9 @@ impl SettingsRow {
             }
             Self::DefaultProjectTrust => {
                 "Project plugin trust at startup: ask, always trust, or never load project plugins"
+            }
+            Self::DefaultPermissions => {
+                "Choose permissions for new local sessions. Use /permissions to change this session."
             }
             Self::AutoCompaction => "Automatically compact context when it gets too large",
             Self::CompactionThreshold => "Context usage that triggers automatic compaction",

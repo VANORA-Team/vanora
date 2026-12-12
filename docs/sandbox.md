@@ -105,9 +105,33 @@ workspace follow the approval policy.
 | `full-access` | `danger-full-access` | `never` | off |
 | `read-only` | `read-only` | `on-request` | off |
 
-Explicit `--sandbox-mode`, `--approval-policy`, and `--auto-review` flags
-override `--permission-preset` / `--permission-mode`. Combinations that match
-no preset display as `custom`. Plan mode narrows `sandbox_mode` to `read-only`
+### Default permissions
+
+In the local TUI, open `/settings` → **Default permissions**, choose a preset,
+and press Enter. The next local session uses it, including a tab opened with
+`/new`. Choose **System default** to clear the preference. Use `/permissions`
+to change only the current session. Resuming a session restores its recorded
+permissions when present.
+
+You can also set `defaultPermissions` in your user `~/.vanora/settings.json`
+(or the settings file under `--agent-dir` or `VANORA_AGENT_DIR`).
+
+```json
+{
+  "defaultPermissions": "approve-for-me"
+}
+```
+
+The local TUI ignores this key in project settings. Headless runs, servers,
+and remote sessions keep their own permission policies. Choosing `full-access`
+as the default disables sandbox confinement and approval prompts across local
+TUI workspaces.
+
+For a single launch, use `vanora --permissions read-only`. Both `--permissions`
+and `--permission-mode` take precedence over the saved default. Explicit
+`--sandbox-mode`, `--approval-policy`, and `--auto-review` flags override the
+corresponding preset values. Combinations that match no preset display as
+`custom`. Plan mode narrows `sandbox_mode` to `read-only`
 without altering `approval_policy`, restoring the saved mode on exit. On macOS,
 custom `workspace-write` configurations also resolve to `read-only`.
 

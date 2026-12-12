@@ -1551,7 +1551,7 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
             settings_skill_paths: Vec::new(),
             settings_prompt_paths: Vec::new(),
             store: store.clone(),
-            permission_mode: PermissionModeArg::default(),
+            permission_mode: None,
             permission_preset: None,
             sandbox_mode: None,
             approval_policy: None,

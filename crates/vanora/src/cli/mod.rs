@@ -119,10 +119,10 @@ struct RuntimeArgs {
     #[arg(long, default_value_t = PermissionMode::startup_default())]
     permission_mode: PermissionMode,
 
-    /// Permission preset: ask-for-approval, approve-for-me, full-access, or read-only.
+    /// Set tool permissions for this invocation.
     #[arg(
-        long,
-        value_name = "PRESET",
+        long = "permissions",
+        value_name = "PERMISSIONS",
         value_parser = [
             "ask-for-approval",
             "approve-for-me",
@@ -134,7 +134,7 @@ struct RuntimeArgs {
 
     /// Sandbox mode: read-only, workspace-write, or danger-full-access. This axis
     /// is independent of the approval policy; explicit values override
-    /// --permission-preset.
+    /// --permissions.
     #[arg(
         long,
         value_name = "MODE",
@@ -144,7 +144,7 @@ struct RuntimeArgs {
 
     /// Approval policy: on-request, untrusted, never, or granular:CATEGORY,...
     /// Categories: sandbox-approval, rules, project-mcp, project-agents.
-    /// An explicit value overrides --permission-preset.
+    /// An explicit value overrides --permissions.
     #[arg(long, value_name = "POLICY")]
     approval_policy: Option<crate::runtime::permissions::ApprovalPolicy>,
 
@@ -2565,6 +2565,7 @@ mod tests {
             ],
             &["vanora", "--new-session", "--server", "http://127.0.0.1:1"],
             &["vanora", "--use-theme", "dark"],
+            &["vanora", "--permissions", "read-only"],
         ] {
             assert!(tui_requested(&argv(args), true, true), "{args:?}");
         }

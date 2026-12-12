@@ -55,7 +55,7 @@ pub(crate) struct SessionSettings {
     /// Additional prompt-template paths from settings.
     pub(crate) settings_prompt_paths: Vec<PathBuf>,
     pub(crate) store: crate::runtime::SessionStore,
-    pub(crate) permission_mode: PermissionModeArg,
+    pub(crate) permission_mode: Option<PermissionModeArg>,
     pub(crate) permission_preset: Option<crate::runtime::permissions::PermissionPreset>,
     pub(crate) sandbox_mode: Option<crate::runtime::permissions::SandboxMode>,
     pub(crate) approval_policy: Option<crate::runtime::permissions::ApprovalPolicy>,
@@ -78,6 +78,7 @@ impl SessionSettings {
     }
 
     pub(crate) fn run_config(&self) -> RunConfig {
+        let preferences = preferences::current();
         RunConfig {
             provider: self.provider.clone(),
             api: self.api,
@@ -97,15 +98,20 @@ impl SessionSettings {
             agent_project_dir: self.agent_project_dir.clone(),
             request_options: self.request_options.clone(),
             thinking_selection: self.thinking_selection,
-            permission_mode: self.permission_mode.into(),
-            permission_preset: self.permission_preset,
+            permission_mode: self
+                .permission_mode
+                .map_or_else(PermissionMode::startup_default, Into::into),
+            // Even an explicit --permission-mode ask must override a saved full-access default.
+            permission_preset: self.permission_preset.or(preferences
+                .default_permissions
+                .filter(|_| self.permission_mode.is_none())),
             sandbox_mode: self.sandbox_mode,
             approval_policy: self.approval_policy,
             auto_review: self.auto_review,
             tool_execution_mode: ToolExecutionMode::Parallel,
             mcp: self.mcp.clone(),
             scoped_models: self.scoped_models.clone(),
-            auto_resize_images: preferences::current().auto_resize_images,
+            auto_resize_images: preferences.auto_resize_images,
         }
     }
 

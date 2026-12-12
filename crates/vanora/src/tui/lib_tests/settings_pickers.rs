@@ -72,6 +72,46 @@ fn permissions_picker_marks_the_current_preset_and_applies_each_option() {
 }
 
 #[test]
+fn default_permissions_can_be_saved_and_cleared_without_changing_the_session() {
+    init_test_theme();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    std::fs::write(&path, r#"{"theme":"dark"}"#).unwrap();
+    let mut app = test_app();
+    app.permission_preset = Some(PermissionPreset::FullAccess);
+    open_settings_picker(&mut app);
+    let press = |app: &mut App, code| handle_key(app, KeyEvent::new(code, KeyModifiers::NONE), 80);
+    for ch in "permissions".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+    let open = |app: &mut App| {
+        press(app, KeyCode::Enter);
+        let picker = app.permission_preset_picker.as_mut().unwrap();
+        let PermissionPickerTarget::Default(settings_path) = &mut picker.target else {
+            panic!("settings must open the default permissions picker");
+        };
+        settings_path.clone_from(&path);
+    };
+    open(&mut app);
+    press(&mut app, KeyCode::End);
+    press(&mut app, KeyCode::Up);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        crate::runtime::read_settings_value_at(&path).unwrap()["defaultPermissions"],
+        "read-only"
+    );
+    assert_eq!(app.permission_preset, Some(PermissionPreset::FullAccess));
+
+    open(&mut app);
+    press(&mut app, KeyCode::End);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+        crate::runtime::read_settings_value_at(&path).unwrap(),
+        json!({"theme":"dark"})
+    );
+}
+
+#[test]
 fn settings_picker_survives_child_picker_cancel() {
     init_test_theme();
     let mut app = test_app();

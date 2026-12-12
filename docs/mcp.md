@@ -211,7 +211,7 @@ negotiating down to `2024-11-05`) for external MCP hosts:
 ```
 
 Flags such as `--provider`, `--model`, `--thinking`, `--sandbox-mode`,
-`--approval-policy`, `--permission-preset`, `--no-session`, and
+`--approval-policy`, `--permissions`, `--no-session`, and
 `--trust-project` apply to spawned sessions. Provider credentials resolve when
 a session opens rather than during `initialize`, so hosts can finish handshake
 and `tools/list` before sign-in.
@@ -234,11 +234,11 @@ and append `[vanora sessionId: <id>]` to the text output.
 
 ### Permissions, progress, and session lifecycle
 
-- **Startup ceiling:** `--sandbox-mode`, `--permission-preset`, and
+- **Startup ceiling:** `--sandbox-mode`, `--permissions`, and
   `--tool-dir` set the upper bound; requests exceeding them return
   `isError: true`.
 - **Unattended approvals:** without `--approval-policy` or
-  `--permission-preset`, `--mode mcp` defaults to `approval-policy=never` so
+  `--permissions`, `--mode mcp` defaults to `approval-policy=never` so
   calls needing interactive approval fail immediately.
 - **Progress and cancellation:** `_meta.progressToken` enables
   `notifications/progress` updates and heartbeats. Tool summaries stream via

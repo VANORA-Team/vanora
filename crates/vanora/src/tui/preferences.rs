@@ -1,4 +1,4 @@
-//! TUI-only rendering preferences from `settings.json`.
+//! TUI preferences from the user's `settings.json`.
 //!
 //! Pi keeps these keys in the global settings file. Vanora reads the same
 //! document and preserves unrelated keys when a preference is changed from the
@@ -23,7 +23,7 @@ pub(crate) use crate::runtime::plugins::merge_trusted_plugins;
 #[cfg(test)]
 use crate::runtime::plugins::{remove_trusted_plugins, trusted_plugin_hashes};
 
-use crate::tui::SessionTreeFilter;
+use crate::tui::{PermissionPreset, SessionTreeFilter};
 
 const EDITOR_PADDING_X: &str = "editorPaddingX";
 const OUTPUT_PAD: &str = "outputPad";
@@ -57,6 +57,7 @@ const FULLSCREEN_COPY_ON_SELECT: &str = "fullscreenCopyOnSelect";
 const FULLSCREEN_WHEEL_SCROLL_LINES: &str = "fullscreenWheelScrollLines";
 const FULLSCREEN_EXIT_OUTPUT: &str = "fullscreenExitOutput";
 const DEFAULT_PROJECT_TRUST: &str = "defaultProjectTrust";
+const DEFAULT_PERMISSIONS: &str = "defaultPermissions";
 const TUI_MODE: &str = "tuiMode";
 const TUI_MARGINS: &str = "tuiMargins";
 const MARKDOWN: &str = "markdown";
@@ -331,7 +332,7 @@ impl FrameMargins {
     }
 }
 
-/// Rendering preferences that apply to every TUI tab.
+/// Preferences shared by all TUI tabs.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TuiPreferences {
     pub(crate) editor_padding_x: usize,
@@ -378,6 +379,8 @@ pub(crate) struct TuiPreferences {
     pub(crate) fullscreen_exit_output: FullscreenExitOutput,
     /// `defaultProjectTrust`: ask, trust, or decline project plugins before startup.
     pub(crate) default_project_trust: ProjectTrustMode,
+    /// Only the user's settings may supply permissions for new local sessions.
+    pub(crate) default_permissions: Option<PermissionPreset>,
     /// `markdown.mermaid`: render supported mermaid fences as diagrams, or keep them as code.
     pub(crate) markdown_mermaid: MarkdownMermaidMode,
     /// `markdown.codeBlockIndent`: the spaces in front of fenced code lines.
@@ -415,6 +418,7 @@ impl Default for TuiPreferences {
             frame_margins: FrameMargins::default(),
             fullscreen_exit_output: FullscreenExitOutput::Banner,
             default_project_trust: ProjectTrustMode::Ask,
+            default_permissions: None,
             markdown_mermaid: MarkdownMermaidMode::Streaming,
             markdown_code_block_indent: "  ".to_owned(),
         }
@@ -586,6 +590,14 @@ impl TuiPreferences {
                 .map_or_else(FrameMargins::default, FrameMargins::from_json),
             fullscreen_exit_output,
             default_project_trust,
+            default_permissions: value
+                .get(DEFAULT_PERMISSIONS)
+                .and_then(Value::as_str)
+                .and_then(|name| {
+                    PermissionPreset::ALL
+                        .into_iter()
+                        .find(|p| p.as_str() == name)
+                }),
             markdown_mermaid,
             markdown_code_block_indent,
         }
@@ -1138,6 +1150,18 @@ pub(crate) fn set_default_project_trust(value: ProjectTrustMode) -> Result<()> {
     )
 }
 
+pub(crate) fn set_default_permissions(path: &Path, value: Option<PermissionPreset>) -> Result<()> {
+    // A failed save must never grant additional permissions to the next tab.
+    set_settings_value_at(path, DEFAULT_PERMISSIONS, value.map(|preset| json!(preset)))?;
+    if let Some(preferences) = CURRENT.get() {
+        preferences
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .default_permissions = value;
+    }
+    Ok(())
+}
+
 pub(crate) fn set_markdown_mermaid(value: MarkdownMermaidMode) -> Result<()> {
     persist_nested(&[MARKDOWN, MERMAID], json!(value.as_str()), |preferences| {
         preferences.markdown_mermaid = value;
@@ -1280,6 +1304,7 @@ mod tests {
             "tuiMode": "windowed",
             "fullscreenExitOutput": "sidebar",
             "defaultProjectTrust": "sometimes",
+            "defaultPermissions": "custom",
             "markdown": {"mermaid": "maybe", "codeBlockIndent": "abcdefghijk"}
         }));
         assert!(!invalid.hide_thinking_block);
@@ -1317,6 +1342,7 @@ mod tests {
         assert_eq!(invalid.tui_mode, TuiMode::Fullscreen);
         assert_eq!(invalid.fullscreen_exit_output, FullscreenExitOutput::Banner);
         assert_eq!(invalid.default_project_trust, ProjectTrustMode::Ask);
+        assert_eq!(invalid.default_permissions, None);
         assert_eq!(invalid.markdown_mermaid, MarkdownMermaidMode::Streaming);
         assert_eq!(invalid.markdown_code_block_indent, "  ");
 
@@ -1356,6 +1382,7 @@ mod tests {
         persist_value(&path, TUI_MODE, json!("regular")).unwrap();
         persist_value(&path, FULLSCREEN_EXIT_OUTPUT, json!("resume-hint")).unwrap();
         persist_value(&path, DEFAULT_PROJECT_TRUST, json!("never")).unwrap();
+        persist_value(&path, "defaultPermissions", json!("approve-for-me")).unwrap();
         persist_nested_value(&path, &[MARKDOWN, MERMAID], json!("off")).unwrap();
         persist_nested_value(&path, &[MARKDOWN, CODE_BLOCK_INDENT], json!("    ")).unwrap();
 
@@ -1397,6 +1424,10 @@ mod tests {
             FullscreenExitOutput::ResumeHint
         );
         assert_eq!(loaded.default_project_trust, ProjectTrustMode::Never);
+        assert_eq!(
+            loaded.default_permissions,
+            Some(PermissionPreset::ApproveForMe)
+        );
         assert_eq!(loaded.markdown_mermaid, MarkdownMermaidMode::Off);
         assert_eq!(loaded.markdown_code_block_indent, "    ");
 

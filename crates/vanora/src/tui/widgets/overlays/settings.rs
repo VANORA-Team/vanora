@@ -104,6 +104,7 @@ pub(super) fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
         || app.thinking_picker.is_some()
         || app.model_thinking_picker.is_some()
         || app.warnings_picker.is_some()
+        || app.permission_preset_picker.is_some()
     {
         return PickerBlock::default();
     }
