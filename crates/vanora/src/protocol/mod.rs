@@ -1958,10 +1958,16 @@ impl InteractionKind {
     /// Whether this interaction is strictly restricted to the host owner.
     pub fn is_owner_only(&self) -> bool {
         match self {
-            Self::Permission { owner_only, .. } => *owner_only,
+            Self::Permission { owner_only, .. } => *owner_only || self.is_scoped_permission(),
             Self::HostCoordination { .. } => true,
             _ => false,
         }
+    }
+
+    /// A command that stays sandboxed and requests resources for this call alone.
+    pub fn is_scoped_permission(&self) -> bool {
+        matches!(self, Self::Permission { tool_name, input, .. }
+            if tool_name == "bash" && input["sandboxPermissions"] == "with_additional_permissions")
     }
 
     /// Whether this is a question from a sender that predates forms, which
@@ -2046,6 +2052,9 @@ pub enum InteractionReplyStatus {
 #[serde(rename_all = "snake_case")]
 pub enum PermissionDecision {
     AllowOnce,
+    /// The client presented the complete sandbox resource request. An older
+    /// client's ordinary approval cannot stand in for this decision.
+    AllowScopedOnce,
     AllowSession,
     AllowPrefix,
     Deny,

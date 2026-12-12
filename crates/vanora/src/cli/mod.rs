@@ -1943,7 +1943,11 @@ fn print_interaction_prompt(kind: &InteractionKind, step: usize) -> bool {
                 eprintln!("Reason: {}", sanitize_terminal_text(reason));
             }
             eprintln!("Input: {input}");
-            if let Some(prefix) = prefix_rule {
+            if kind.is_scoped_permission() {
+                eprint!(
+                    "Extra access applies to this sandboxed command only. [a]llow once or [d]eny? "
+                );
+            } else if let Some(prefix) = prefix_rule {
                 eprintln!(
                     "Command prefix: {}",
                     sanitize_terminal_text(&prefix.join(" "))
@@ -1985,6 +1989,10 @@ fn build_interaction_response(kind: &InteractionKind, lines: &[String]) -> Inter
         }
         InteractionKind::Permission { prefix_rule, .. } => {
             let decision = match input.trim().to_ascii_lowercase().as_str() {
+                "a" | "allow" | "allow-once" | "once" | "1" if kind.is_scoped_permission() => {
+                    PermissionDecision::AllowScopedOnce
+                }
+                _ if kind.is_scoped_permission() => PermissionDecision::Deny,
                 "p" | "prefix" | "4" if prefix_rule.is_some() => PermissionDecision::AllowPrefix,
                 "a" | "allow" | "allow-once" | "once" | "1" => PermissionDecision::AllowOnce,
                 "s" | "session" | "allow-session" | "2" => PermissionDecision::AllowSession,

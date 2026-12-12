@@ -954,8 +954,8 @@ impl App {
     /// Whether this client is permitted to resolve `kind`.
     pub(crate) fn can_answer_interaction(&self, kind: &InteractionKind) -> bool {
         match kind {
-            InteractionKind::Permission { owner_only, .. } => {
-                if *owner_only {
+            InteractionKind::Permission { .. } => {
+                if kind.is_owner_only() {
                     self.is_session_owner()
                 } else {
                     self.can_control_session()

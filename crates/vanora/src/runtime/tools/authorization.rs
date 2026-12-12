@@ -361,6 +361,9 @@ async fn request_permission(
 
     match response {
         InteractionResponse::Permission(PermissionDecision::AllowOnce) => Ok(()),
+        InteractionResponse::Permission(PermissionDecision::AllowScopedOnce) => {
+            bail!("ordinary permissions cannot consume a scoped grant")
+        }
         InteractionResponse::Permission(PermissionDecision::AllowSession) => {
             session_allowed_tools.insert(permission_key.to_owned());
             Ok(())

@@ -60,9 +60,7 @@ pub(super) fn resolve_interaction(
         return Ok(InteractionReplyStatus::NotPending);
     };
     match entry.get().request.kind() {
-        InteractionKind::Permission {
-            owner_only: true, ..
-        } if !auth.is_owner => {
+        kind @ InteractionKind::Permission { .. } if kind.is_owner_only() && !auth.is_owner => {
             return Err(
                 "permission denied: only the Host Owner may approve high-risk actions in a multi-user session"
                     .to_owned(),

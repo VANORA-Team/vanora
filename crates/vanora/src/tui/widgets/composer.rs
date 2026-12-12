@@ -849,24 +849,40 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
                     theme::fg("text"),
                 ));
             }
-            let mut options = vec![
-                PanelOption {
-                    key: "a",
-                    label: "Allow once",
-                    token: "success",
-                },
-                PanelOption {
+            let scoped = kind.is_scoped_permission();
+            if scoped {
+                body.extend(panel_text(
+                    "Additional access for this sandboxed command only",
+                    theme::fg("warning"),
+                ));
+                for field in ["approvalScope", "additionalPermissions"] {
+                    body.extend(panel_text(
+                        &serde_json::to_string_pretty(&input[field])
+                            .expect("JSON approval details"),
+                        theme::fg("text"),
+                    ));
+                }
+            }
+            let mut options = vec![PanelOption {
+                key: "a",
+                label: "Allow once",
+                token: "success",
+            }];
+            if !scoped {
+                options.push(PanelOption {
                     key: "s",
                     label: "Allow for this session",
                     token: "accent",
-                },
-                PanelOption {
-                    key: "d",
-                    label: "Deny",
-                    token: "error",
-                },
-            ];
-            if let Some(prefix) = prefix_rule {
+                });
+            }
+            options.push(PanelOption {
+                key: "d",
+                label: "Deny",
+                token: "error",
+            });
+            if let Some(prefix) = prefix_rule
+                && !scoped
+            {
                 body.extend(panel_text(
                     &format!("Command prefix: {}", prefix.join(" ")),
                     theme::fg("text"),
@@ -1046,6 +1062,11 @@ fn compact_interaction_banner(app: &App, kind: &InteractionKind) -> Vec<Line<'st
             });
             ("?", prompt, keys)
         }
+        InteractionKind::Permission { .. } if kind.is_scoped_permission() => (
+            "!",
+            "Review one-command sandbox access above".to_owned(),
+            vec![("a", "Allow once"), ("d", "Deny"), ("Esc", "cancel")],
+        ),
         InteractionKind::Permission {
             tool_name,
             reason,

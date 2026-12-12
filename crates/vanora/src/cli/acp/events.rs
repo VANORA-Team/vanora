@@ -256,6 +256,20 @@ impl TurnEvents {
                 prefix_rule,
                 ..
             } => {
+                if request.kind().is_scoped_permission() {
+                    return self.permission_interaction(
+                        session_id,
+                        id,
+                        tool_name,
+                        "Review additional access for one sandboxed command",
+                        input,
+                        vec![
+                            permission_option("scoped-once", "Allow once", "allow_once"),
+                            permission_option("deny", "Reject", "reject_once"),
+                        ],
+                        ReplyKind::ScopedPermission,
+                    );
+                }
                 let mut options = vec![
                     permission_option("once", "Allow once", "allow_once"),
                     permission_option("session", "Allow for this session", "allow_always"),
@@ -374,7 +388,12 @@ impl TurnEvents {
         let mut declaration = tool_call(&self.cwd, &id, tool, input);
         let description = if title.is_empty() { tool } else { title };
         let mut summary = description.to_owned();
-        if let Some(command) = input["command"].as_str() {
+        if matches!(reply, ReplyKind::ScopedPermission) {
+            declaration["rawInput"] = input.clone();
+            declaration["title"] = json!(description);
+            summary.push_str("\n\n");
+            summary.push_str(&serde_json::to_string_pretty(input).expect("JSON permission input"));
+        } else if let Some(command) = input["command"].as_str() {
             summary.push_str("\n\n");
             summary.push_str(command);
         } else if let Some(servers) = input.get("servers")
@@ -385,7 +404,9 @@ impl TurnEvents {
             summary.push_str("\n\n");
             summary.push_str(&servers);
         }
-        trim_output(&mut summary);
+        if !matches!(reply, ReplyKind::ScopedPermission) {
+            trim_output(&mut summary);
+        }
         declaration["content"] = json!([tool_text(&summary)]);
         if matches!(reply, ReplyKind::Plan) {
             declaration["title"] = json!("Review plan");
@@ -425,6 +446,7 @@ pub(super) struct InteractionCall {
 
 enum ReplyKind {
     Permission { prefix: bool },
+    ScopedPermission,
     Plan,
     Question(Vec<bool>),
 }
@@ -437,6 +459,10 @@ impl InteractionCall {
                 .flatten()
         });
         Some(match &self.reply {
+            ReplyKind::ScopedPermission => InteractionResponse::Permission(match selected {
+                Some("scoped-once") => PermissionDecision::AllowScopedOnce,
+                _ => PermissionDecision::Deny,
+            }),
             ReplyKind::Permission { prefix } => InteractionResponse::Permission(match selected {
                 Some("once") => PermissionDecision::AllowOnce,
                 Some("session") => PermissionDecision::AllowSession,

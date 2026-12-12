@@ -609,6 +609,18 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
         permission.id,
         InteractionReplyStatus::WrongKind,
     );
+    assert_reply(
+        &full
+            .reply(
+                "wrong-permission-scope",
+                permission.id,
+                InteractionResponse::Permission(PermissionDecision::AllowScopedOnce),
+                None,
+            )
+            .await,
+        permission.id,
+        InteractionReplyStatus::WrongKind,
+    );
     assert!(!file.try_exists().expect("check pending file"));
 
     let mut view = Socket::connect(&viewer, &session_id).await;

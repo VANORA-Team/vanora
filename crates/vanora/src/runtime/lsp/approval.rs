@@ -122,8 +122,10 @@ impl<'a> StartGate<'a> {
             InteractionResponse::Permission(PermissionDecision::Deny) => {
                 bail!("the user declined to start language server `{}`", server.id)
             }
-            InteractionResponse::Permission(PermissionDecision::AllowPrefix) => {
-                bail!("a command prefix cannot approve a language server")
+            InteractionResponse::Permission(
+                PermissionDecision::AllowPrefix | PermissionDecision::AllowScopedOnce,
+            ) => {
+                bail!("a shell-specific grant cannot approve a language server")
             }
             _ => bail!("the language server approval received a non-permission response"),
         }

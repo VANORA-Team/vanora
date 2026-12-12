@@ -1187,8 +1187,10 @@ impl McpClientManager {
                 "project MCP overlay {} was denied; project-defined servers and overrides were not applied",
                 project.path.display()
             ),
-            InteractionResponse::Permission(PermissionDecision::AllowPrefix) => {
-                bail!("a command prefix cannot approve project MCP configuration")
+            InteractionResponse::Permission(
+                PermissionDecision::AllowPrefix | PermissionDecision::AllowScopedOnce,
+            ) => {
+                bail!("a shell-specific grant cannot approve project MCP configuration")
             }
             InteractionResponse::Answer(_) | InteractionResponse::Answers(_) => {
                 bail!("project MCP permission request received a non-permission response")

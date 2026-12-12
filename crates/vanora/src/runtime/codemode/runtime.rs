@@ -161,8 +161,10 @@ async fn authorize_action(
             session_allowed_tools.insert(permission_key.to_owned());
             Ok(())
         }
-        InteractionResponse::Permission(PermissionDecision::AllowPrefix) => {
-            bail!("this action does not offer a command prefix")
+        InteractionResponse::Permission(
+            PermissionDecision::AllowPrefix | PermissionDecision::AllowScopedOnce,
+        ) => {
+            bail!("this action does not accept a shell-specific grant")
         }
         InteractionResponse::Permission(PermissionDecision::Deny) => {
             bail!("user denied permission to run {tool_name}")

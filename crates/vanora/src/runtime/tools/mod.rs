@@ -3553,8 +3553,10 @@ async fn confirm_project_agents(
             }
             Ok(())
         }
-        InteractionResponse::Permission(PermissionDecision::AllowPrefix) => {
-            bail!("a command prefix cannot approve project-defined agents")
+        InteractionResponse::Permission(
+            PermissionDecision::AllowPrefix | PermissionDecision::AllowScopedOnce,
+        ) => {
+            bail!("a shell-specific grant cannot approve project-defined agents")
         }
         InteractionResponse::Permission(PermissionDecision::Deny) => Err(anyhow::Error::msg(
             "user denied execution of project-defined subagents",

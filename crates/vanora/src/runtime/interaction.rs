@@ -293,16 +293,18 @@ impl InteractionClient {
         &self,
         mut kind: InteractionKind,
     ) -> Result<(InteractionResponse, Option<crate::protocol::MessageAuthor>)> {
+        let scoped = kind.is_scoped_permission();
         if let InteractionKind::Permission {
             ref mut input,
             ref mut requested_by,
             ref mut owner_only,
             ..
         } = kind
-            && self
-                .multi_user
-                .as_ref()
-                .is_some_and(|ctx| ctx.is_privacy_enforced())
+            && (scoped
+                || self
+                    .multi_user
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.is_privacy_enforced()))
         {
             *owner_only = true;
             if requested_by.is_none() {
@@ -312,7 +314,13 @@ impl InteractionClient {
                     .and_then(|ctx| ctx.active_trigger_author());
             }
             if let Some(redactor) = &self.redactor {
+                let original = scoped.then(|| input.clone());
                 redactor.redact_json_value(input);
+                if original.as_ref().is_some_and(|original| original != input) {
+                    return Err(anyhow!(
+                        "cannot present the complete sandbox approval without revealing private information"
+                    ));
+                }
             }
         }
         let _progress = match (&kind, &self.subagent_step) {
@@ -497,6 +505,14 @@ fn ensure_response_matches(
     kind: &InteractionKind,
     response: &InteractionResponse,
 ) -> Result<()> {
+    if let InteractionResponse::Permission(decision) = response
+        && *decision != PermissionDecision::Deny
+        && kind.is_scoped_permission() != (*decision == PermissionDecision::AllowScopedOnce)
+    {
+        return Err(anyhow!(
+            "interaction request {id} requires an approval matching its resource scope"
+        ));
+    }
     if matches!(
         response,
         InteractionResponse::Permission(PermissionDecision::AllowPrefix)

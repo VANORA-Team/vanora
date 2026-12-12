@@ -203,6 +203,7 @@ pub struct PendingEntry {
     /// Whether the question came from a sender that reads only a typed answer.
     pub legacy_question: bool,
     pub prefix_offered: bool,
+    pub scoped_permission: bool,
 }
 
 /// Interactions this chat still has to answer, in arrival order.
@@ -228,13 +229,15 @@ impl PendingInteractions {
             .map(|questions| questions.into_owned())
             .unwrap_or_default();
         let legacy_question = kind.is_legacy_question();
-        let prefix_offered = matches!(
-            kind,
-            InteractionKind::Permission {
-                prefix_rule: Some(_),
-                ..
-            }
-        );
+        let scoped_permission = kind.is_scoped_permission();
+        let prefix_offered = !scoped_permission
+            && matches!(
+                kind,
+                InteractionKind::Permission {
+                    prefix_rule: Some(_),
+                    ..
+                }
+            );
         if let Some(existing) = self
             .entries
             .iter_mut()
@@ -244,6 +247,7 @@ impl PendingInteractions {
             existing.questions = questions;
             existing.legacy_question = legacy_question;
             existing.prefix_offered = prefix_offered;
+            existing.scoped_permission = scoped_permission;
             return Some(existing.index);
         }
         self.next_index = self.next_index.saturating_add(1);
@@ -255,6 +259,7 @@ impl PendingInteractions {
             questions,
             legacy_question,
             prefix_offered,
+            scoped_permission,
         });
         Some(index)
     }
@@ -327,9 +332,16 @@ pub fn resolve_command(
         ));
     };
     match (command, entry.kind) {
+        (InteractionCommand::Allow { session: true, .. }, PendingKind::Permission)
+            if entry.scoped_permission =>
+        {
+            Err(format!("request {index} can only be approved once"))
+        }
         (InteractionCommand::Allow { session, .. }, PendingKind::Permission) => Ok((
             entry.interaction_id,
-            InteractionResponse::Permission(if *session {
+            InteractionResponse::Permission(if entry.scoped_permission {
+                PermissionDecision::AllowScopedOnce
+            } else if *session {
                 PermissionDecision::AllowSession
             } else {
                 PermissionDecision::AllowOnce
@@ -492,7 +504,9 @@ pub fn describe(kind: &InteractionKind) -> String {
             if *owner_only {
                 heading.push_str("\n\n_Host Owner approval required._");
             }
-            if let Some(prefix) = prefix_rule {
+            if kind.is_scoped_permission() {
+                heading.push_str("\n\nAdditional access applies to this sandboxed command only.");
+            } else if let Some(prefix) = prefix_rule {
                 let joined = prefix.join(" ");
                 heading.push_str(&format!(
                     "\n\nCommand prefix for this session: {}",
@@ -501,7 +515,7 @@ pub fn describe(kind: &InteractionKind) -> String {
             }
             let full = serde_json::to_string_pretty(input).unwrap_or_default();
             let length = measure_text(&full, crate::im::channel::LengthUnit::Chars);
-            if length <= INPUT_PREVIEW_CHARS {
+            if kind.is_scoped_permission() || length <= INPUT_PREVIEW_CHARS {
                 let fence = backtick_fence(&full);
                 return format!("{heading}\n\n{fence}json\n{full}\n{fence}");
             }
@@ -539,6 +553,9 @@ pub fn numbered_fallback(index: usize, kind: &InteractionKind) -> String {
                 ),
             }
         }
+        InteractionKind::Permission { .. } if kind.is_scoped_permission() => {
+            format!("Request {index}. Reply `/allow {index}` once or `/deny {index}`.")
+        }
         InteractionKind::Permission { prefix_rule, .. } => {
             let prefix = if prefix_rule.is_some() {
                 format!(" `/allow {index} prefix`,")
@@ -572,6 +589,16 @@ fn button_rows(kind: &InteractionKind) -> Vec<Vec<(String, InteractionResponse)>
                 .collect(),
             _ => Vec::new(),
         },
+        InteractionKind::Permission { .. } if kind.is_scoped_permission() => vec![vec![
+            (
+                "Allow once".to_owned(),
+                InteractionResponse::Permission(PermissionDecision::AllowScopedOnce),
+            ),
+            (
+                "Deny".to_owned(),
+                InteractionResponse::Permission(PermissionDecision::Deny),
+            ),
+        ]],
         InteractionKind::Permission { prefix_rule, .. } => {
             let mut answer = vec![vec![
                 (
@@ -841,6 +868,42 @@ mod tests {
             .is_err()
         );
         assert!(resolve_command(&pending, &InteractionCommand::Deny { index: 2 }).is_err());
+        let scoped = InteractionKind::Permission {
+            tool_name: "bash".into(),
+            input: serde_json::json!({
+                "sandboxPermissions":"with_additional_permissions",
+                "command":"echo ok",
+                "additionalPermissions":{"fileSystem":{"readRoots":["/sdk"]}}
+            }),
+            owner_only: true,
+            requested_by: None,
+            reason: None,
+            prefix_rule: None,
+        };
+        let index = pending.push(13, &scoped).unwrap();
+        assert!(
+            resolve_command(
+                &pending,
+                &InteractionCommand::Allow {
+                    index,
+                    session: true
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(
+            resolve_command(
+                &pending,
+                &InteractionCommand::Allow {
+                    index,
+                    session: false
+                }
+            ),
+            Ok((
+                13,
+                InteractionResponse::Permission(PermissionDecision::AllowScopedOnce)
+            ))
+        );
     }
 
     #[test]
