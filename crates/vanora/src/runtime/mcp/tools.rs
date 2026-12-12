@@ -496,8 +496,7 @@ async fn mcp_result_content_with_context(
         });
     }
     let text = text_parts.join("\n");
-    let (text, truncation_details, full_output_path) =
-        limit_mcp_output(text, context.map(|(server, _)| server));
+    let (text, truncation_details, full_output_path) = limit_mcp_output(text);
     let mut details = serde_json::Map::new();
     if let Some(structured) = result.get("structuredContent") {
         details.insert("structuredContent".to_owned(), structured.clone());
@@ -577,10 +576,7 @@ pub(super) fn truncate_middle(text: &str, max_bytes: usize) -> Option<MiddleTrun
     })
 }
 
-pub(super) fn limit_mcp_output(
-    text: String,
-    server: Option<&str>,
-) -> (String, Option<Value>, Option<PathBuf>) {
+pub(super) fn limit_mcp_output(text: String) -> (String, Option<Value>, Option<PathBuf>) {
     let Some(truncation) = truncate_middle(&text, MAX_MCP_OUTPUT_BYTES) else {
         return (text, None, None);
     };
@@ -612,7 +608,6 @@ pub(super) fn limit_mcp_output(
             None => json!({"available": false, "reason": "could not save the full output"}),
         },
     });
-    let _ = server;
     (content, Some(details), full_output_path)
 }
 

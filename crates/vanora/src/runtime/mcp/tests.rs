@@ -383,7 +383,7 @@ fn tool_pagination_limits_and_duplicate_cursors_are_enforced() {
 #[tokio::test]
 async fn long_results_are_middle_truncated_and_saved_in_full() {
     let original = "a".repeat(MAX_MCP_OUTPUT_BYTES + 5_000);
-    let (content, details, path) = limit_mcp_output(original.clone(), Some("server"));
+    let (content, details, path) = limit_mcp_output(original.clone());
     let path = path.expect("full output file");
     assert!(content.contains(&path.display().to_string()));
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
