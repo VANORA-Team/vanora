@@ -19,6 +19,7 @@ use super::{trust_prompt::WorkspaceTrustMode, *};
 
 mod advanced;
 pub(crate) mod devices;
+pub(crate) mod directory;
 pub(crate) use advanced::Advanced;
 use vanora_core::remote::RemoteOptions;
 
@@ -42,11 +43,12 @@ impl HostTransport {
         }
     }
 
-    fn invitation_prompt(self) -> &'static str {
-        match self {
-            Self::Relay => "Enter the pairing code for the configured Relay",
-            Self::Lan => "Enter pairing code or paste scanned link",
-        }
+    fn enabled(switches: RemoteSwitches) -> Option<Self> {
+        switches.enabled.then_some(if switches.relay {
+            Self::Relay
+        } else {
+            Self::Lan
+        })
     }
 }
 
@@ -58,13 +60,8 @@ pub enum PairingInvite {
     Lan(LanPairingInvitation),
 }
 
-const REMOTE_MENU: [(HostTransport, bool, &str); 4] = [
-    (HostTransport::Relay, true, "Host this computer over Relay"),
-    (HostTransport::Relay, false, "Pair with a Relay host"),
-    (HostTransport::Lan, true, "Host this computer on LAN"),
-    (HostTransport::Lan, false, "Pair with a LAN host"),
-];
-pub(crate) const REMOTE_DEVICES: usize = REMOTE_MENU.len();
+const REMOTE_PAIR: usize = 2;
+pub(crate) const REMOTE_DEVICES: usize = REMOTE_PAIR + 1;
 pub(crate) const REMOTE_ADVANCED: usize = REMOTE_DEVICES + 1;
 
 pub(crate) struct HostInvitation {
@@ -84,21 +81,21 @@ struct RelayApproval {
 }
 
 pub(crate) enum HostPicker {
-    List {
-        names: Vec<String>,
-        selected: usize,
-        can_review: bool,
-    },
+    List(Box<directory::Picker>),
     RemoteMenu {
+        selected: usize,
+        switches: RemoteSwitches,
+    },
+    Switching {
         selected: usize,
     },
     PairedDevices(Box<devices::DeviceList>),
     Advanced(Box<Advanced>),
     Invitation {
-        transport: HostTransport,
+        transport: Option<HostTransport>,
         input: String,
     },
-    Pairing(HostTransport),
+    Pairing,
     StartingHost(HostTransport),
     HostError(HostTransport, String),
     ShowInvitation(HostInvitation),
@@ -125,6 +122,53 @@ pub(crate) enum HostPicker {
         mode: WorkspaceTrustMode,
         selected: bool,
     },
+}
+
+pub(crate) fn open_remote(app: &mut App, selected: usize) {
+    match RemoteSwitches::load() {
+        Ok(switches) => app.host_picker = Some(HostPicker::RemoteMenu { selected, switches }),
+        Err(error) => {
+            app.host_picker = None;
+            app.report_diagnostic(
+                &format!("Could not read Remote settings · {error:#}"),
+                Duration::from_secs(5),
+            );
+        }
+    }
+}
+
+pub(crate) fn set_switches(
+    tab: &mut Tab,
+    switches: RemoteSwitches,
+    events: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    let Some(HostPicker::RemoteMenu {
+        selected,
+        switches: current,
+    }) = tab.app.host_picker
+    else {
+        return;
+    };
+    tab.app.host_picker = Some(HostPicker::Switching { selected });
+    let directory = tab
+        .local_resources
+        .as_ref()
+        .map(|local| local.directory.clone());
+    let id = tab.id;
+    let events = events.clone();
+    tokio::spawn(async move {
+        let result = async {
+            let saved = RemoteSwitches::load()?;
+            anyhow::ensure!(
+                saved.enabled == current.enabled && saved.relay == current.relay,
+                "Remote settings changed. Review the current settings and try again."
+            );
+            crate::cli::remote_control::set_remote_switches(switches, directory).await
+        }
+        .await
+        .map_err(|error| format!("{error:#}"));
+        let _ = events.send((id, UiEvent::RemoteSwitchesChanged(result)));
+    });
 }
 
 pub(crate) enum HostWorkspaceAction {
@@ -156,19 +200,23 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
             if !list.can_select() {
                 return Some(list.handle_key(key.code));
             }
-            app.host_picker = Some(HostPicker::RemoteMenu {
-                selected: REMOTE_DEVICES,
-            });
+            open_remote(app, REMOTE_DEVICES);
         } else if let HostPicker::Advanced(form) = picker {
             if form.interface_picker.take().is_some() {
                 return Some(Action::None);
             }
-            app.host_picker = Some(HostPicker::RemoteMenu {
-                selected: REMOTE_ADVANCED,
-            });
+            open_remote(app, REMOTE_ADVANCED);
+        } else if matches!(
+            picker,
+            HostPicker::ShowInvitation(_)
+                | HostPicker::Invitation { .. }
+                | HostPicker::HostError(..)
+        ) {
+            open_remote(app, REMOTE_PAIR);
         } else if !matches!(
             picker,
-            HostPicker::Pairing(_)
+            HostPicker::Pairing
+                | HostPicker::Switching { .. }
                 | HostPicker::StartingHost(_)
                 | HostPicker::WorkspaceLoading { .. }
         ) {
@@ -188,31 +236,31 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
         return None;
     }
     match picker {
-        HostPicker::List {
-            names,
-            selected,
-            can_review,
-        } => match key.code {
-            KeyCode::Up => *selected = selected.saturating_sub(1),
-            KeyCode::Down => {
-                *selected =
-                    (*selected + 1).min((names.len() + usize::from(*can_review)).saturating_sub(1))
+        HostPicker::List(list) => {
+            let action = list.handle_key(key.code);
+            if matches!(action, Action::OpenHost(_) | Action::HostWorkspace(_)) {
+                app.host_picker = None;
             }
-            KeyCode::Enter => {
-                if let Some(name) = names.get(*selected).cloned() {
-                    app.host_picker = None;
-                    return Some(Action::OpenHost(name));
-                }
-                if *can_review {
-                    app.host_picker = None;
-                    return Some(Action::HostWorkspace(HostWorkspaceAction::ReviewCurrent));
-                }
-            }
-            _ => {}
-        },
-        HostPicker::RemoteMenu { selected } => match key.code {
+            return Some(action);
+        }
+        HostPicker::RemoteMenu { selected, switches } => match key.code {
             KeyCode::Up => *selected = selected.saturating_sub(1),
             KeyCode::Down => *selected = (*selected + 1).min(REMOTE_ADVANCED),
+            KeyCode::Enter if *selected == 0 => {
+                return Some(Action::SetRemoteSwitches(RemoteSwitches {
+                    enabled: !switches.enabled,
+                    relay: false,
+                }));
+            }
+            KeyCode::Enter if *selected == 1 => {
+                if switches.enabled {
+                    return Some(Action::SetRemoteSwitches(RemoteSwitches {
+                        enabled: true,
+                        relay: !switches.relay,
+                    }));
+                }
+                app.set_flash("Turn on Remote first", Duration::from_secs(3));
+            }
             KeyCode::Enter if *selected == REMOTE_DEVICES => {
                 return Some(Action::OpenPairedDevices);
             }
@@ -221,15 +269,10 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
                 app.feedback_focused = false;
             }
             KeyCode::Enter => {
-                let (transport, host, _) = REMOTE_MENU[*selected];
-                if host {
-                    return Some(Action::StartHost(transport));
-                }
                 app.host_picker = Some(HostPicker::Invitation {
-                    transport,
+                    transport: HostTransport::enabled(*switches),
                     input: String::new(),
                 });
-                app.status = transport.invitation_prompt().to_owned();
             }
             _ => {}
         },
@@ -252,10 +295,13 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
             KeyCode::Enter if form.selected == Advanced::INTERFACE => form.open_interfaces(),
             KeyCode::Enter => match form.save() {
                 Ok(()) => {
-                    app.host_picker = Some(HostPicker::RemoteMenu {
-                        selected: REMOTE_ADVANCED,
-                    });
                     app.status = "Remote settings saved".into();
+                    open_remote(app, REMOTE_ADVANCED);
+                    if let Some(HostPicker::RemoteMenu { switches, .. }) = app.host_picker
+                        && switches.enabled
+                    {
+                        return Some(Action::SetRemoteSwitches(switches));
+                    }
                 }
                 Err(error) => form.error = Some(format!("{error:#}")),
             },
@@ -279,8 +325,14 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
             {
                 return Some(Action::PasteClipboard);
             }
-            KeyCode::Enter if !input.is_empty() => {
-                return Some(Action::PairHost(*transport, std::mem::take(input)));
+            KeyCode::Enter if !input.trim().is_empty() => {
+                return Some(Action::PairHost(std::mem::take(input)));
+            }
+            KeyCode::Enter => {
+                if let Some(transport) = transport {
+                    return Some(Action::StartHost(*transport));
+                }
+                app.set_flash("Turn on Remote to show a code", Duration::from_secs(3));
             }
             KeyCode::Backspace => {
                 input.pop();
@@ -318,7 +370,7 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
             return Some(Action::StartHost(*transport));
         }
         HostPicker::HostError(..) => {}
-        HostPicker::Pairing(_) | HostPicker::StartingHost(_) => {}
+        HostPicker::Pairing | HostPicker::Switching { .. } | HostPicker::StartingHost(_) => {}
         HostPicker::WorkspaceLoading { .. } | HostPicker::WorkspaceTrustLoading { .. } => {}
         HostPicker::WorkspaceBrowser {
             host,
@@ -515,44 +567,30 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
     let mut feedback_rows = None;
     let mut mouse_rows = Vec::new();
     match picker {
-        HostPicker::List {
-            names,
-            selected,
-            can_review,
-        } => {
-            let visible = max_rows.saturating_sub(rows.len()).clamp(1, 7);
-            for (index, name) in names
-                .iter()
-                .map(String::as_str)
-                .chain(can_review.then_some("Workspace trust…"))
-                .enumerate()
-                .skip(selected.saturating_sub(visible - 1))
-                .take(visible)
-            {
-                let (token, prefix) = if index == *selected {
-                    ("accent", "› ")
+        HostPicker::List(list) => return list.render(width, max_rows),
+        HostPicker::RemoteMenu { selected, switches } => {
+            rows[1] = row("accent", "── Remote · This computer ──");
+            let labels = [
+                if switches.enabled {
+                    "Remote    On · LAN"
                 } else {
-                    ("text", "  ")
-                };
-                rows.push(row(token, &format!("{prefix}{name}")));
-            }
-            if names.is_empty() && !can_review {
-                rows.push(row(
-                    "dim",
-                    "No saved hosts · Use /remote to pair · Esc close",
-                ));
-            } else {
-                rows.push(row("dim", "↑/↓ select · Enter open · Esc close"));
-            }
-        }
-        HostPicker::RemoteMenu { selected } => {
-            rows[1] = row("accent", "── Remote connections ──");
-            let menu_rows = REMOTE_ADVANCED + 1;
+                    "Remote    Off"
+                },
+                if !switches.enabled {
+                    "  Relay   Off · Requires Remote"
+                } else if switches.relay {
+                    "  Relay   On"
+                } else {
+                    "  Relay   Off"
+                },
+                "Pair a device…",
+                "My devices…",
+                "Advanced…",
+            ];
+            let menu_rows = labels.len();
             let visible = max_rows.saturating_sub(rows.len() + 1).clamp(1, menu_rows);
-            for (index, label) in REMOTE_MENU
+            for (index, label) in labels
                 .into_iter()
-                .map(|(_, _, label)| label)
-                .chain(["Paired devices…", "Advanced…"])
                 .enumerate()
                 .skip(
                     selected
@@ -576,8 +614,16 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
                 ));
                 rows.push(row(token, &format!("{prefix}{label}")));
             }
-            rows.push(row("dim", "↑/↓ select · Enter open · Esc close"));
+            let hint = match selected {
+                0 if switches.enabled => "Enter turn off access · Pairings and running tasks stay",
+                0 => "Enter turn on Remote over LAN · Esc close",
+                1 if !switches.enabled => "Turn on Remote first · Esc close",
+                1 => "Enter toggle Relay · Choose a Relay URL in Advanced",
+                _ => "↑/↓ select · Enter open · Esc close",
+            };
+            rows.push(row("dim", hint));
         }
+        HostPicker::Switching { .. } => rows.push(row("text", "Applying Remote settings…")),
         HostPicker::PairedDevices(list) => return list.render(width, max_rows),
         HostPicker::Advanced(form) if let Some(picker) = &form.interface_picker => {
             rows[1] = row("accent", "── Listen interface ──");
@@ -706,10 +752,19 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
             }
         }
         HostPicker::Invitation { transport, input } => {
-            if input.is_empty() {
+            rows[1] = row("accent", "── Pair a device ──");
+            if input.trim().is_empty() {
                 rows.push(row(
                     "text",
-                    &format!("{} · Esc cancel", transport.invitation_prompt()),
+                    "Type or paste the other computer’s pairing code",
+                ));
+                rows.push(row(
+                    "dim",
+                    if transport.is_some() {
+                        "Enter show this computer’s code · Esc back"
+                    } else {
+                        "Turn on Remote to show this computer’s code · Esc back"
+                    },
                 ));
             } else {
                 if input.len() <= 24
@@ -724,12 +779,10 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
                 rows.push(row("dim", "Enter pair · Backspace edit · Esc cancel"));
             }
         }
-        HostPicker::Pairing(transport) => {
-            rows.push(row("text", &format!("Pairing {} host…", transport.name())))
-        }
+        HostPicker::Pairing => rows.push(row("text", "Pairing device…")),
         HostPicker::StartingHost(transport) => rows.push(row(
             "text",
-            &format!("Creating {} invitation…", transport.name()),
+            &format!("Creating pairing code · {}…", transport.name()),
         )),
         HostPicker::HostError(transport, error) => {
             rows.push(row(
@@ -926,39 +979,36 @@ pub(crate) fn finish_hosting(
     result: std::result::Result<PairingInvite, String>,
     monitor: Option<tokio::sync::watch::Sender<()>>,
 ) {
-    let invitation = result.and_then(|pairing| {
-        let invitation = match pairing {
-            PairingInvite::Lan(pairing) => {
-                let qr_text = pairing.qr_text().map_err(|error| format!("{error:#}"))?;
-                HostInvitation {
-                    transport,
-                    name: pairing.invitation.name,
-                    code: pairing.pairing_code.to_string(),
-                    qr: PairingQr::new(&qr_text),
-                    relay: None,
-                }
+    let invitation = result.map(|pairing| match pairing {
+        PairingInvite::Lan(pairing) => {
+            let code = pairing.pairing_code.to_string();
+            HostInvitation {
+                transport: HostTransport::Lan,
+                name: pairing.invitation.name,
+                qr: PairingQr::new(&code),
+                code,
+                relay: None,
             }
-            PairingInvite::Relay { invitation, admin } => HostInvitation {
-                transport,
-                name: invitation.name,
-                code: invitation.code,
-                qr: None,
-                relay: Some(Box::new(RelayApproval {
-                    id: invitation.id,
-                    admin,
-                    pending: None,
-                    responding: false,
-                    _monitor: monitor,
-                })),
-            },
-        };
-        Ok(invitation)
+        }
+        PairingInvite::Relay { invitation, admin } => HostInvitation {
+            transport: HostTransport::Relay,
+            name: invitation.name,
+            qr: PairingQr::new(&invitation.code),
+            code: invitation.code,
+            relay: Some(Box::new(RelayApproval {
+                id: invitation.id,
+                admin,
+                pending: None,
+                responding: false,
+                _monitor: monitor,
+            })),
+        },
     });
     match invitation {
         Ok(invitation) => {
-            app.status = match transport {
+            app.status = match invitation.transport {
                 HostTransport::Lan => format!("Hosting {} on the local network", invitation.name),
-                HostTransport::Relay => format!("Hosting {} through Relay", invitation.name),
+                HostTransport::Relay => format!("Hosting {} on LAN and Relay", invitation.name),
             };
             app.host_picker = Some(HostPicker::ShowInvitation(invitation));
         }
@@ -1057,7 +1107,7 @@ pub(crate) fn draw_invitation(app: &App, frame: &mut Frame) -> bool {
         frame,
         0,
         Line::styled(
-            format!("{} invitation · {}", invite.transport.name(), invite.name),
+            format!("Pair a device · {}", sanitize_single_line(&invite.name)),
             theme::fg("accent"),
         ),
     );
@@ -1080,36 +1130,30 @@ pub(crate) fn draw_invitation(app: &App, frame: &mut Frame) -> bool {
     paint_line(
         frame,
         3,
-        Line::styled("C copy code · R regenerate · Esc close", theme::fg("dim")),
+        Line::styled("C copy code · R regenerate · Esc back", theme::fg("dim")),
     );
-    if let Some(relay) = &invite.relay {
-        if let Some(device) = &relay.pending {
-            // Keep the device and its controls visible even in a short terminal.
-            let prompt_row = usize::from(area.height.saturating_sub(2).min(5));
-            let name = sanitize_terminal_text(&device.name);
-            let fingerprint = device.fingerprint.get(..16).unwrap_or(&device.fingerprint);
-            paint_line(
-                frame,
-                prompt_row,
-                Line::raw(format!("Pair with {name} ({fingerprint})?")),
-            );
-            let controls = if relay.responding {
-                "Sending decision…"
-            } else {
-                "Enter approve · Backspace decline"
-            };
-            paint_line(
-                frame,
-                prompt_row + 1,
-                Line::styled(controls, theme::fg("dim")),
-            );
+    if let Some(relay) = &invite.relay
+        && let Some(device) = &relay.pending
+    {
+        // Keep the device and its controls visible even in a short terminal.
+        let prompt_row = usize::from(area.height.saturating_sub(2).min(5));
+        let name = sanitize_terminal_text(&device.name);
+        let fingerprint = device.fingerprint.get(..16).unwrap_or(&device.fingerprint);
+        paint_line(
+            frame,
+            prompt_row,
+            Line::raw(format!("Pair with {name} ({fingerprint})?")),
+        );
+        let controls = if relay.responding {
+            "Sending decision…"
         } else {
-            paint_line(
-                frame,
-                5,
-                Line::raw("Enter the code in /remote on the other device."),
-            );
-        }
+            "Enter approve · Backspace decline"
+        };
+        paint_line(
+            frame,
+            prompt_row + 1,
+            Line::styled(controls, theme::fg("dim")),
+        );
         paint_flash(frame, app);
         return true;
     }
@@ -1138,6 +1182,7 @@ pub(crate) fn draw_invitation(app: &App, frame: &mut Frame) -> bool {
 
 pub(crate) struct Hosts {
     profiles: HostProfiles,
+    device_aliases: HashMap<String, String>,
     purposes: BTreeMap<String, String>,
     primary_host: Option<Arc<str>>,
     primary_mode: SessionMode,
@@ -1162,6 +1207,13 @@ impl Hosts {
     pub(crate) fn new(profiles: HostProfiles, primary: &Tab, mode: SessionMode) -> Self {
         let autocomplete = autocomplete_items(&profiles, matches!(mode, SessionMode::Local(_)));
         Self {
+            device_aliases: profiles
+                .iter()
+                .filter_map(|(alias, profile)| match profile {
+                    HostProfile::Device(device) => Some((alias.clone(), device.host_id.clone())),
+                    _ => None,
+                })
+                .collect(),
             profiles,
             purposes: load_host_purposes().unwrap_or_default(),
             primary_host: primary.host.clone(),
@@ -1194,7 +1246,14 @@ impl Hosts {
         &self.primary_mode
     }
 
-    pub(crate) fn peer_for(&self, name: &str) -> Result<RemotePeer> {
+    pub(crate) fn client_for(&self, name: &str) -> Result<RemoteServerClient> {
+        let profile = self
+            .profiles
+            .get(name)
+            .with_context(|| format!("unknown Host {name:?}"))?;
+        if !matches!(profile, HostProfile::Configured(_)) {
+            return profile.client(name);
+        }
         if self.primary_host.as_deref() == Some(name)
             && let SessionMode::Remote(remote) = &self.primary_mode
         {
@@ -1203,10 +1262,7 @@ impl Hosts {
         if let Some(SessionMode::Remote(remote)) = self.modes.get(&Some(Arc::from(name))) {
             return Ok(remote.peer.clone());
         }
-        self.profiles
-            .get(name)
-            .with_context(|| format!("unknown Host {name:?}"))?
-            .peer(name)
+        profile.client(name)
     }
 
     pub(crate) fn purpose(&self, name: &str) -> Option<&str> {
@@ -1251,19 +1307,18 @@ impl Hosts {
         event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {
         if name.is_empty() {
-            tabs[*active].app.cancel_prompt_autocomplete();
-            tabs[*active].app.host_picker = Some(HostPicker::List {
-                names: self
-                    .autocomplete
-                    .iter()
-                    .map(|item| item.value.clone())
-                    .collect(),
-                selected: 0,
-                can_review: tabs[*active].local_resources.is_some()
-                    || (tabs[*active].remote_workspace.is_some()
-                        && matches!(self.mode(&tabs[*active]), SessionMode::Remote(remote)
-                        if remote.access.session_id().is_none())),
-            });
+            let tab = &mut tabs[*active];
+            tab.app.cancel_prompt_autocomplete();
+            let can_review = tab.local_resources.is_some()
+                || (tab.remote_workspace.is_some()
+                    && matches!(self.mode(tab), SessionMode::Remote(remote)
+                    if remote.access.session_id().is_none()));
+            let mut list = directory::Picker::new(
+                self.autocomplete.iter().map(|item| item.value.clone()),
+                can_review,
+            );
+            list.refresh(self, tab.id, event_tx);
+            tab.app.host_picker = Some(HostPicker::List(Box::new(list)));
             return;
         }
         let (name, path) = name
@@ -1427,18 +1482,20 @@ impl Hosts {
     ) {
         self.pending.remove(&workspace);
         let (name, path) = workspace;
-        let requester_is_active = tabs[*active].id == requester;
-        if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
-            let connecting = format!("Connecting to {name}…");
-            if tab.app.status == connecting {
-                tab.app.status = match &result {
-                    Ok(_) => format!("Connected to {name}"),
-                    Err(error) => format!(
-                        "Could not connect to {name} · {}",
-                        sanitize_terminal_text(error)
-                    ),
-                };
-            }
+        let connecting = format!("Connecting to {name}…");
+        let requester_is_active = tabs[*active].id == requester
+            && tabs[*active].app.host_picker.is_none()
+            && tabs[*active].app.status == connecting;
+        if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester)
+            && tab.app.status == connecting
+        {
+            tab.app.status = match &result {
+                Ok(_) => format!("Connected to {name}"),
+                Err(error) => format!(
+                    "Could not connect to {name} · {}",
+                    sanitize_terminal_text(error)
+                ),
+            };
         }
         let managed = result.as_ref().ok().and_then(|connected| {
             connected
@@ -1491,52 +1548,17 @@ impl Hosts {
 
     pub(crate) fn begin_pair(
         &self,
-        transport: HostTransport,
         link: String,
         requester: &mut Tab,
         event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {
-        requester.app.host_picker = Some(HostPicker::Pairing(transport));
-        requester.app.status = format!("Pairing {} host…", transport.name());
+        requester.app.host_picker = Some(HostPicker::Pairing);
+        requester.app.status = "Pairing device…".into();
         let id = requester.id;
-        let reserved = self
-            .profiles
-            .iter()
-            .filter(|(_, profile)| matches!(profile, HostProfile::Configured(_)))
-            .map(|(name, _)| name.clone())
-            .collect::<HashSet<_>>();
         let event_tx = event_tx.clone();
         tokio::spawn(async move {
-            let result = async {
-                let device = env::var("COMPUTERNAME")
-                    .or_else(|_| env::var("HOSTNAME"))
-                    .unwrap_or_else(|_| "Vanora TUI".to_owned());
-                let (name, credentials) = match transport {
-                    HostTransport::Lan => {
-                        let invitation = LanInvitation::from_pairing_input(&link).await?;
-                        let name = invitation.name.clone();
-                        (name, PairedHost::Lan(invitation.pair(device).await?))
-                    }
-                    HostTransport::Relay => {
-                        let options = RemoteOptions::load()?;
-                        let settings =
-                            RelaySettings::from_configured_url(options.relay_url.as_deref())?;
-                        let (name, credentials) = RelayPairingCode::parse(&link)?
-                            .pair(&settings, device, || {
-                                Box::pin(vanora_core::runtime::resolve_vanora_relay_token())
-                            })
-                            .await?;
-                        (name, PairedHost::Relay(credentials))
-                    }
-                };
-                tokio::task::spawn_blocking(move || {
-                    let name = save_paired_host(name, &credentials, &reserved)?;
-                    Ok::<_, anyhow::Error>((name, credentials))
-                })
-                .await?
-            }
-            .await
-            .map_err(|error| {
+            let device = gethostname::gethostname().to_string_lossy().into_owned();
+            let result = pair_device(link.trim(), device).await.map_err(|error| {
                 if error
                     .downcast_ref::<RemoteServerHttpError>()
                     .is_some_and(|error| error.status() == 401)
@@ -1546,44 +1568,11 @@ impl Hosts {
                     format!("{error:#}")
                 }
             });
-            let _ = event_tx.send((id, UiEvent::HostPairingFinished { transport, result }));
+            let _ = event_tx.send((
+                id,
+                UiEvent::HostDirectory(Box::new(directory::Update::Paired(result))),
+            ));
         });
-    }
-
-    pub(crate) fn finish_pair(
-        &mut self,
-        requester: usize,
-        transport: HostTransport,
-        result: std::result::Result<(String, PairedHost), String>,
-        tabs: &mut [Tab],
-        event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-    ) {
-        match result {
-            Ok((name, credentials)) => {
-                let profile = HostProfile::Paired(credentials);
-                self.profiles.insert(name.clone(), profile.clone());
-                self.autocomplete = autocomplete_items(
-                    &self.profiles,
-                    matches!(self.primary(), SessionMode::Local(_)),
-                );
-                if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
-                    self.browse_workspace(name.into(), None, false, tab, event_tx);
-                }
-            }
-            Err(error) => {
-                if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
-                    tab.app.host_picker = Some(HostPicker::Invitation {
-                        transport,
-                        input: String::new(),
-                    });
-                    tab.app.status = format!(
-                        "Could not pair {} host · {}",
-                        transport.name(),
-                        sanitize_terminal_text(&error)
-                    );
-                }
-            }
-        }
     }
 }
 
@@ -1606,6 +1595,7 @@ pub(crate) struct ConfiguredHost {
 pub(crate) enum HostProfile {
     Configured(ConfiguredHost),
     Paired(PairedHost),
+    Device(Box<Device>),
 }
 
 pub(crate) fn load_profiles() -> Result<HostProfiles> {
@@ -1642,8 +1632,15 @@ pub(crate) fn load_profiles() -> Result<HostProfiles> {
         .into_iter()
         .map(|(name, profile)| (name, HostProfile::Configured(profile)))
         .collect();
-    for (name, credentials) in read_paired_hosts()? {
-        profiles.insert(name, HostProfile::Paired(credentials));
+    let mut certificates = HashSet::new();
+    for (name, credentials) in read_paired_hosts(&paired_hosts_path()?)? {
+        if certificates.insert(credentials.certificate().to_owned()) {
+            let alias = directory::available_name(&name, |name| profiles.contains_key(name));
+            profiles.insert(alias, HostProfile::Paired(credentials));
+        }
+    }
+    for device in saved_devices()? {
+        directory::insert_device(&mut profiles, device);
     }
     Ok(profiles)
 }
@@ -1666,7 +1663,8 @@ fn validate_host_url(raw: &str) -> Result<()> {
 impl HostProfile {
     pub(crate) fn peer(&self, name: &str) -> Result<RemotePeer> {
         match self {
-            Self::Paired(credentials) => credentials.peer(),
+            Self::Device(device) => device.client(),
+            Self::Paired(credentials) => credentials.client(),
             Self::Configured(profile) => {
                 validate_host_url(&profile.url).with_context(|| format!("host {name:?}"))?;
                 let token = env::var(&profile.token_env)
@@ -1687,7 +1685,7 @@ pub(crate) fn autocomplete_items(
         .chain(profiles.keys().map(String::as_str))
         .map(|name| PromptAutocompleteItem {
             value: name.to_owned(),
-            label: name.to_owned(),
+            label: directory::display_name(name, profiles),
             description: String::new(),
             ..Default::default()
         })
@@ -1906,39 +1904,95 @@ pub(crate) fn finish_workspace_trust(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::LanInvitation;
 
     #[test]
-    fn remote_menu_opens_each_transport_directly() {
-        crate::widgets::init_test_theme();
+    fn remote_menu_requires_remote_before_relay_and_enables_lan_first() {
         let mut app = App::new("test-provider", None, "test-model", String::new(), None);
-        let expected = [
-            (HostTransport::Relay, true, "Host this computer over Relay"),
-            (HostTransport::Relay, false, "Pair with a Relay host"),
-            (HostTransport::Lan, true, "Host this computer on LAN"),
-            (HostTransport::Lan, false, "Pair with a LAN host"),
-        ];
-        for (index, (transport, host, label)) in expected.into_iter().enumerate() {
-            app.host_picker = Some(HostPicker::RemoteMenu { selected: 0 });
-            for _ in 0..index {
-                handle_picker_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-            }
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.host_picker = Some(HostPicker::RemoteMenu {
+            selected: 0,
+            switches: RemoteSwitches::default(),
+        });
+        assert!(matches!(
+            handle_picker_key(&mut app, enter),
+            Some(Action::SetRemoteSwitches(RemoteSwitches {
+                enabled: true,
+                relay: false
+            }))
+        ));
+        handle_picker_key(&mut app, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert!(matches!(
+            handle_picker_key(&mut app, enter),
+            Some(Action::None)
+        ));
+        app.host_picker = Some(HostPicker::RemoteMenu {
+            selected: 1,
+            switches: RemoteSwitches {
+                enabled: true,
+                relay: false,
+            },
+        });
+        assert!(matches!(
+            handle_picker_key(&mut app, enter),
+            Some(Action::SetRemoteSwitches(RemoteSwitches {
+                enabled: true,
+                relay: true
+            }))
+        ));
+        app.host_picker = Some(HostPicker::RemoteMenu {
+            selected: 0,
+            switches: RemoteSwitches {
+                enabled: true,
+                relay: true,
+            },
+        });
+        assert!(matches!(
+            handle_picker_key(&mut app, enter),
+            Some(Action::SetRemoteSwitches(RemoteSwitches {
+                enabled: false,
+                relay: false
+            }))
+        ));
+    }
+
+    #[test]
+    fn pairing_uses_one_entry_and_the_enabled_transport() {
+        crate::tui::widgets::init_test_theme();
+        let mut app = App::new("test-provider", None, "test-model", String::new(), None);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        for (enabled, relay, expected) in [
+            (false, false, None),
+            (true, false, Some(HostTransport::Lan)),
+            (true, true, Some(HostTransport::Relay)),
+        ] {
+            app.host_picker = Some(HostPicker::RemoteMenu {
+                selected: REMOTE_PAIR,
+                switches: RemoteSwitches { enabled, relay },
+            });
             let menu = render_picker(&app, 80, 10);
-            assert_eq!(menu.lines[2 + index].to_string(), format!("› {label}"));
-            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-            let action = handle_picker_key(&mut app, enter);
-            if host {
-                assert!(
-                    matches!(action, Some(Action::StartHost(selected)) if selected == transport)
-                );
-            } else {
-                assert!(handle_picker_paste(&mut app, "fixture-invitation"));
-                assert!(matches!(
-                    handle_picker_key(&mut app, enter),
-                    Some(Action::PairHost(selected, input))
-                        if selected == transport && input == "fixture-invitation"
-                ));
+            assert_eq!(menu.lines[2 + REMOTE_PAIR].to_string(), "› Pair a device…");
+            handle_picker_key(&mut app, enter);
+            match handle_picker_key(&mut app, enter) {
+                Some(Action::StartHost(transport)) => assert_eq!(Some(transport), expected),
+                Some(Action::None) => assert_eq!(expected, None),
+                _ => panic!("unexpected pairing action"),
             }
+            assert!(handle_picker_paste(&mut app, "fixture-invitation"));
+            assert!(
+                matches!(handle_picker_key(&mut app, enter), Some(Action::PairHost(input)) if input == "fixture-invitation")
+            );
         }
+    }
+
+    fn assert_pairing_qr(app: &App, code: &str) {
+        let Some(HostPicker::ShowInvitation(invite)) = &app.host_picker else {
+            panic!("missing invitation");
+        };
+        assert_eq!(
+            invite.qr.as_ref().unwrap().rows(80),
+            PairingQr::new(code).unwrap().rows(80)
+        );
     }
 
     #[test]
@@ -1959,6 +2013,7 @@ mod tests {
             })),
             None,
         );
+        assert_pairing_qr(&app, code);
         let action = handle_picker_key(
             &mut app,
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
@@ -1988,6 +2043,7 @@ mod tests {
             }),
             None,
         );
+        assert_pairing_qr(&app, code);
         let device = RelayPendingDevice {
             id: "fixture-request".into(),
             name: "fixture-device".into(),

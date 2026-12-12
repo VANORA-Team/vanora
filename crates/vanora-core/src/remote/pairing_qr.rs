@@ -1,6 +1,6 @@
 use qrcode::{EcLevel, QrCode};
 
-/// QR representation of a LAN invitation for both the command line and TUI.
+/// QR representation of a pairing code for both the command line and TUI.
 pub struct PairingQr(QrCode);
 
 impl PairingQr {

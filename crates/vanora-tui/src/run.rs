@@ -1673,8 +1673,8 @@ async fn run_with_args(
                     host_tasks::receive(tab_id, *next, &mut tabs, &hosts, &event_tx);
                 } else if let UiEvent::RemoteTabReady { result } = event {
                     place_remote_tab(&mut tabs, &mut active_tab, tab_id, *result, &event_tx);
-                } else if let UiEvent::HostPairingFinished { transport, result } = event {
-                    hosts.finish_pair(tab_id, transport, result, &mut tabs, &event_tx);
+                } else if let UiEvent::HostDirectory(update) = event {
+                    hosts.update_directory(tab_id, *update, &mut tabs);
                 } else if let UiEvent::HostTabOpened { name, path, result } = event {
                     hosts.finish_open(
                         (name, path),
@@ -2185,14 +2185,18 @@ async fn run_with_args(
                         );
                         continue;
                     }
-                    if let Action::PairHost(transport, link) = action {
-                        hosts.begin_pair(transport, link, &mut tabs[active_tab], &event_tx);
+                    if let Action::PairHost(link) = action {
+                        hosts.begin_pair(link, &mut tabs[active_tab], &event_tx);
                         continue;
                     }
                     if let Action::OpenRemote = action {
                         let app = &mut tabs[active_tab].app;
                         app.clear_prompt_text();
-                        app.host_picker = Some(hosts::HostPicker::RemoteMenu { selected: 0 });
+                        hosts::open_remote(app, 0);
+                        continue;
+                    }
+                    if let Action::SetRemoteSwitches(switches) = action {
+                        hosts::set_switches(&mut tabs[active_tab], switches, &event_tx);
                         continue;
                     }
                     if let Action::StartHost(transport) = action {
@@ -2205,7 +2209,11 @@ async fn run_with_args(
                         continue;
                     }
                     if let Action::OpenPairedDevices = action {
-                        hosts::devices::open(local_pairing_admin, &mut tabs[active_tab], &event_tx);
+                        hosts.open_devices(local_pairing_admin, &mut tabs[active_tab], &event_tx);
+                        continue;
+                    }
+                    if let Action::ManageHost = action {
+                        hosts::devices::manage(&mut tabs[active_tab], &event_tx);
                         continue;
                     }
                     if let Action::RevokePairedDevice = action {
@@ -3768,6 +3776,8 @@ async fn run_with_args(
                         | Action::HostWorkspace(_)
                         | Action::PairHost(..)
                         | Action::OpenRemote
+                        | Action::SetRemoteSwitches(_)
+                        | Action::ManageHost
                         | Action::OpenPairedDevices
                         | Action::RevokePairedDevice
                         | Action::StartHost(_)
@@ -4348,8 +4358,8 @@ async fn run_with_args(
                         host_tasks::receive(tab_id, *next, &mut tabs, &hosts, &event_tx);
                     } else if let UiEvent::RemoteTabReady { result } = event {
                         place_remote_tab(&mut tabs, &mut active_tab, tab_id, *result, &event_tx);
-                    } else if let UiEvent::HostPairingFinished { transport, result } = event {
-                        hosts.finish_pair(tab_id, transport, result, &mut tabs, &event_tx);
+                    } else if let UiEvent::HostDirectory(update) = event {
+                        hosts.update_directory(tab_id, *update, &mut tabs);
                     } else if let UiEvent::HostTabOpened { name, path, result } = event {
                         hosts.finish_open((name, path), tab_id, *result, &mut tabs, &mut active_tab, &event_tx);
                     } else if let UiEvent::BranchedTabReady { result, .. } = event {
@@ -4445,7 +4455,7 @@ fn resume_argv_for_tab(args: &Args, tab: &Tab) -> Option<Vec<String>> {
         argv.push(keybindings.to_string_lossy().into_owned());
     }
     if let Some(remote_id) = tab.remote_session_id.as_deref() {
-        if args.daemon {
+        if args.daemon && tab.host.is_none() {
             argv.push("--daemon".to_owned());
         } else if let Some(host) = tab.host.as_deref().or(args.host.as_deref()) {
             argv.push("--host".to_owned());

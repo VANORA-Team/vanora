@@ -308,10 +308,16 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
             Err(error) => {
                 reconnecting = true;
                 reconnect_delay = INITIAL_RECONNECT_DELAY;
-                abort_pending |= pending_abort_id.is_some();
+                if pending_abort_id.take().is_some() {
+                    abort_pending = false;
+                    cancel_event_reported = false;
+                }
                 if pending_queue_clear_id.take().is_some() {
                     queue_clear_uncertain = true;
                     clear_queue_pending = false;
+                }
+                if std::mem::take(&mut queue_clear_uncertain) {
+                    let _ = event_tx.send((tab_id, UiEvent::QueueClearUncertain));
                 }
                 for (_, request) in pending_settings.drain() {
                     match request {
