@@ -2238,17 +2238,24 @@ mod tests {
                 .execute(ToolCommandRequest {
                     command: "Write-Output $PSVersionTable.PSEdition".to_owned(),
                     working_directory: ToolPath::new(path.to_string_lossy().into_owned()),
-                    timeout: Some(Duration::from_secs(30)),
+                    // Allow the same cold start as the local Windows shell tests.
+                    timeout: Some(Duration::from_secs(60)),
                     sandbox_permissions,
                 })
-                .await?;
+                .await
+                .with_context(|| format!("run Windows PowerShell with {sandbox_permissions:?}"))?;
             assert_eq!(
                 output.exit_code,
                 Some(0),
                 "{sandbox_permissions:?}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
-            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "Desktop");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout).trim(),
+                "Desktop",
+                "{sandbox_permissions:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
         Ok(())
     }
