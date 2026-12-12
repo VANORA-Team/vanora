@@ -387,8 +387,7 @@ pub(crate) fn dispatch(
     true
 }
 
-pub(crate) fn draw(panel: &Panel, frame: &mut Frame<'_>) {
-    let bounds = crate::tui::draw::frame_viewport(frame.area());
+pub(crate) fn draw(panel: &Panel, frame: &mut Frame<'_>, bounds: Rect) {
     let width = bounds.width.min(76);
     let height = bounds.height.min(18);
     let area = Rect::new(

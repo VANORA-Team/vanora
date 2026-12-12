@@ -1385,7 +1385,7 @@ fn replay_keeps_one_margin_and_one_spacer_between_message_and_tool_blocks() {
             "one blank row above row {below}: {rows:?}"
         );
     }
-    let viewport = frame_viewport(Rect::new(0, 0, width, height));
+    let viewport = frame_viewport(&app, Rect::new(0, 0, width, height));
     let left_pad = " ".repeat(usize::from(viewport.x) + app.output_pad);
     for (row, text) in [(before, "Before tools."), (after, "After tools.")] {
         assert_eq!(

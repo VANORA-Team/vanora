@@ -354,7 +354,7 @@ pub(crate) fn blocked_status(app: &App) -> Option<ProgramStatus> {
 /// Renders the cached `Panel` widget tree without invoking any Wasm plugin exports.
 pub(crate) fn draw(app: &App, frame: &mut Frame<'_>) {
     if let Some(panel) = app.tui_plugins.panel.as_ref() {
-        let viewport = crate::tui::draw::frame_viewport(frame.area());
+        let viewport = crate::tui::draw::frame_viewport(app, frame.area());
         panel.panel.borrow_mut().draw(frame, viewport);
     }
 }

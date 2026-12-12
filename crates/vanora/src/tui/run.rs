@@ -4215,7 +4215,8 @@ async fn run_with_args(
                         rows.images.clear();
                     }
                     if let Some(panel) = &app.plugin_panel {
-                        crate::tui::plugin_panel::draw(panel, frame);
+                        let bounds = frame_viewport(app, frame.area());
+                        crate::tui::plugin_panel::draw(panel, frame, bounds);
                         rows.images.clear();
                         rows.caret = None;
                     }
@@ -4224,7 +4225,7 @@ async fn run_with_args(
                         rows.caret = None;
                     }
                     if rows.feedback.is_some() {
-                        paint_flash_in(frame, app, crate::tui::draw::frame_viewport(frame.area()));
+                        paint_flash_in(frame, app, frame_viewport(app, frame.area()));
                     }
                     if image_protocol == ImageProtocol::Iterm2 {
                         image_protocol::repaint_iterm2_cells(

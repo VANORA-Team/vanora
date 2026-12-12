@@ -1,13 +1,14 @@
 use super::*;
 
-/// The outer inset viewport inside `area` on all four sides, shrinking to zero on small terminals
-/// so tiny panes keep all of their rows and columns for content.
-pub(crate) fn frame_viewport(area: Rect) -> Rect {
-    viewport_with_margins(area, preferences::frame_margins())
+/// Only the tab editing the margin previews its draft. Other tabs keep the saved layout.
+fn frame_margins(app: &App) -> preferences::FrameMargins {
+    app.frame_margins_draft
+        .unwrap_or_else(preferences::frame_margins)
 }
 
-pub(crate) fn viewport_with_margins(area: Rect, margins: preferences::FrameMargins) -> Rect {
-    let inset = margins
+/// Shrink all four margins together so tiny panes keep their rows and columns for content.
+pub(crate) fn frame_viewport(app: &App, area: Rect) -> Rect {
+    let inset = frame_margins(app)
         .size
         .min(area.width.saturating_sub(22) / 2)
         .min(area.height.saturating_sub(10) / 2);
@@ -169,11 +170,7 @@ pub(crate) fn status_rows_for_height(height: u16) -> (usize, usize, usize) {
 
 /// Horizontal padding inside the transcript. A zero-margin layout uses the whole width.
 pub(crate) fn output_padding(app: &App) -> usize {
-    output_padding_with(app, preferences::frame_margins())
-}
-
-pub(crate) fn output_padding_with(app: &App, margins: preferences::FrameMargins) -> usize {
-    if margins.size == 0 {
+    if frame_margins(app).size == 0 {
         0
     } else {
         app.output_pad.min(1)
@@ -199,7 +196,7 @@ pub(crate) fn prompt_input_width(app: &App, width: usize) -> usize {
 /// The width the editor gets inside the terminal viewport: the main column, which the
 /// subagent sidebar, while it is on screen, takes its columns from.
 pub(crate) fn editor_width(app: &App, width: u16, height: u16) -> usize {
-    let viewport = frame_viewport(Rect::new(0, 0, width, height));
+    let viewport = frame_viewport(app, Rect::new(0, 0, width, height));
     usize::from(main_column_width(app, width, viewport.width).max(1))
 }
 
@@ -984,7 +981,7 @@ pub(crate) fn draw(
         && (!app.transcript.image_rasters.is_empty() || !app.pending_images.is_empty()))
     .then(ImageCellSize::detect);
     let area = frame.area();
-    let viewport = frame_viewport(area);
+    let viewport = frame_viewport(app, area);
     if viewport == area {
         return draw_inner(
             app,
@@ -1278,8 +1275,10 @@ fn draw_inner(
             } else {
                 dock_room.div_ceil(2).max(3).min(dock_room)
             };
+            // The dock shares the composer's edges. Only the transcript needs output padding
+            // and space for its scrollbar.
             let (dock, hits) =
-                widgets::overlays::transcript_dock(app, overlay_width, output_width, dock_room);
+                widgets::overlays::transcript_dock(app, content_width, safe_width, dock_room);
             (dock, hits, details)
         } else {
             (
@@ -1488,11 +1487,6 @@ fn draw_inner(
         .cloned()
         .enumerate()
     {
-        let mut line = line;
-        if output_padding > 0 {
-            line.spans
-                .insert(0, text::span(Style::default(), " ".repeat(output_padding)));
-        }
         let row = dock_overlay_start_row.saturating_add(offset);
         line_hyperlink_hits(
             &line,
@@ -1710,9 +1704,9 @@ fn draw_inner(
             let end = range.end.min(dock_overlay_rows);
             (range.start < end).then(|| {
                 Rect::new(
-                    output_padding as u16,
+                    0,
                     (dock_overlay_start_row + range.start) as u16,
-                    output_width as u16,
+                    content_width,
                     (end - range.start) as u16,
                 )
             })
@@ -1725,7 +1719,7 @@ fn draw_inner(
         host_task_confirmation: dock_picker_rows
             .host_tasks
             .as_ref()
-            .filter(|range| range.end <= dock_overlay_rows && overlay_width >= 24)
+            .filter(|range| range.end <= dock_overlay_rows && content_width >= 24)
             .and_then(|_| app.host_tasks.confirmation_id())
             .map(str::to_owned),
         editor_input: prompt_input,

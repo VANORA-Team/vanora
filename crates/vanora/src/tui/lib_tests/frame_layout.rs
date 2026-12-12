@@ -327,7 +327,7 @@ fn the_jump_to_latest_label_is_centered_on_the_last_transcript_row() {
     let hit = drawn
         .jump_to_latest
         .expect("a transcript scrolled away from the end shows the label");
-    let viewport = frame_viewport(Rect::new(0, 0, 80, 24));
+    let viewport = frame_viewport(&app, Rect::new(0, 0, 80, 24));
 
     assert_eq!(
         usize::from(hit.row),
@@ -359,7 +359,7 @@ fn the_jump_to_latest_label_is_centered_on_the_last_transcript_row() {
     let hit = drawn
         .jump_to_latest
         .expect("the label still shows beside the track");
-    let viewport = frame_viewport(Rect::new(0, 0, 30, 24));
+    let viewport = frame_viewport(&app, Rect::new(0, 0, 30, 24));
     let bar_column = usize::from(viewport.right() - 1);
     assert!(
         usize::from(hit.column) + usize::from(hit.width) <= bar_column,
@@ -461,7 +461,7 @@ fn a_copy_confirmation_flashes_between_the_tab_strip_and_the_document() {
 
     let buffer = draw_frame_buffer(&app, &tabs, 80, 24);
     let rows = frame_rows(&buffer, 80, 24);
-    let viewport = frame_viewport(Rect::new(0, 0, 80, 24));
+    let viewport = frame_viewport(&app, Rect::new(0, 0, 80, 24));
     let flash_row = usize::from(viewport.y) + 1;
     let reversed = (0..80)
         .filter(|column| {
@@ -526,7 +526,7 @@ fn the_copy_flash_stays_on_top_of_an_open_overlay() {
 
     let buffer = draw_frame_buffer(&app, &tabs, 80, 24);
     let rows = frame_rows(&buffer, 80, 24);
-    let viewport = frame_viewport(Rect::new(0, 0, 80, 24));
+    let viewport = frame_viewport(&app, Rect::new(0, 0, 80, 24));
     let flash_row = usize::from(viewport.y) + 1;
     let reversed = (0..80)
         .filter(|column| {
@@ -703,8 +703,8 @@ fn assert_picker_is_docked(tabs: &[Tab], label: &str, marker: &str, open: fn(&mu
         "{label}: the docked panel keeps the transcript unselectable"
     );
     let (rows, drawn) = draw_rows(&app, tabs, width, 24);
-    let viewport = frame_viewport(Rect::new(0, 0, width, 24));
-    let expected_border_width = usize::from(viewport.width) - 2;
+    let viewport = frame_viewport(&app, Rect::new(0, 0, width, 24));
+    let expected_border_width = usize::from(viewport.width);
     let transcript_first = usize::from(viewport.y) + 1;
     let dock_rows = closed.painted_rows - drawn.painted_rows;
     let dock_start = transcript_first + drawn.painted_rows;
@@ -716,7 +716,7 @@ fn assert_picker_is_docked(tabs: &[Tab], label: &str, marker: &str, open: fn(&mu
     assert_eq!(
         border.chars().count(),
         expected_border_width,
-        "{label}: the picker opens on a content-width top border: {rows:?}"
+        "{label}: the picker spans the same width as the composer: {rows:?}"
     );
     assert!(
         border.starts_with('╭')
@@ -973,11 +973,11 @@ fn a_tall_picker_fits_the_rows_above_the_editor() {
     // At eight rows (below the vertical inset threshold), the selected item takes the only content
     // row under the top border.
     let (rows, drawn) = draw_rows(&app, &tabs, 80, 8);
-    let viewport = frame_viewport(Rect::new(0, 0, 80, 8));
+    let viewport = frame_viewport(&app, Rect::new(0, 0, 80, 8));
     assert_eq!(drawn.painted_rows, 1);
     assert_eq!(
         rows[2].trim(),
-        format!("╭{}╮", "─".repeat(usize::from(viewport.width) - 4)),
+        format!("╭{}╮", "─".repeat(usize::from(viewport.width) - 2)),
         "the top border opens the picker: {rows:?}"
     );
     assert_eq!(picker_row(&rows, "model-0"), 3);
@@ -1603,7 +1603,7 @@ fn the_status_band_stays_while_the_terminal_has_three_rows() {
 
     for height in [24u16, 12, 7] {
         let (rows, drawn) = draw_rows(&app, &tabs, 80, height);
-        let viewport = frame_viewport(Rect::new(0, 0, 80, height));
+        let viewport = frame_viewport(&app, Rect::new(0, 0, 80, height));
         let input = usize::from(drawn.editor_input.expect("the editor paints").first_row);
         assert_eq!(
             input,
@@ -2108,7 +2108,7 @@ fn a_user_message_carries_a_margin_bar_that_a_copy_leaves_out() {
     // The band's first and last cells carry the OSC 133 prompt zone markers.
     let rows = rows.iter().map(|row| strip_ansi(row)).collect::<Vec<_>>();
 
-    let viewport = frame_viewport(Rect::new(0, 0, 80, 24));
+    let viewport = frame_viewport(&app, Rect::new(0, 0, 80, 24));
     let left_inset = " ".repeat(usize::from(viewport.x));
     let user = rows
         .iter()
@@ -2291,7 +2291,7 @@ fn the_frame_reports_the_editor_caret_on_the_cell_its_block_cursor_covers() {
     let (column, row) = caret.expect("the editor takes typing");
     assert!(buffer[(column, row)].modifier.contains(Modifier::REVERSED));
     let rows = frame_rows(&buffer, 80, 24);
-    let viewport = frame_viewport(Rect::new(0, 0, 80, 24));
+    let viewport = frame_viewport(&app, Rect::new(0, 0, 80, 24));
     assert_eq!(
         usize::from(row),
         usize::from(viewport.bottom()) - 2,
@@ -2367,7 +2367,7 @@ fn a_working_tab_shows_a_tip_between_the_working_row_and_the_status_band() {
         rows[band - 2].contains("Working…"),
         "the working row sits above the tip row: {rows:#?}"
     );
-    let viewport = frame_viewport(Rect::new(0, 0, 80, 24));
+    let viewport = frame_viewport(&app, Rect::new(0, 0, 80, 24));
     let left_inset = " ".repeat(usize::from(viewport.x));
     assert!(
         rows[band - 1].starts_with(&format!("{left_inset}   ↳ Tip: ")),
@@ -2501,7 +2501,7 @@ fn frame_viewport_insets_all_four_edges_and_degrades_on_tiny_terminals() {
 
     // Tiny terminals degrade to zero outer inset so every row and column stays available.
     assert_eq!(
-        frame_viewport(Rect::new(0, 0, 20, 8)),
+        frame_viewport(&app, Rect::new(0, 0, 20, 8)),
         Rect::new(0, 0, 20, 8)
     );
     let (tiny_rows, tiny_drawn) = draw_rows(&app, &tabs, 20, 8);

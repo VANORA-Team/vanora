@@ -55,3 +55,4 @@ inset in terminal cells. `0` places the frame at the terminal edges. `1` leaves
 one column on each side and one row above and below. The setting ranges from
 `0` to `16`, defaults to `1`, and shrinks on small terminals. **Output padding**
 controls spacing inside the transcript when margins are enabled.
+Use `←`/`→` to preview the margins, `Enter` to save, or `Esc` to cancel.

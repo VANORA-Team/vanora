@@ -116,7 +116,7 @@ pub(super) fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
         let keymap = app.keymap.current();
         rows.push(dim_row(text::clip_text(
             &format!(
-                "  ←/→ adjust · {} save · {} cancel",
+                "  ←/→ preview · {} save · {} cancel",
                 primary_display_keys(&keymap, keymap::SELECT_CONFIRM),
                 primary_display_keys(&keymap, keymap::SELECT_CANCEL),
             ),

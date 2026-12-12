@@ -250,7 +250,7 @@ fn remote_image_auto_resize_renders_the_connected_core_value() {
 }
 
 #[test]
-fn frame_margins_editor_changes_all_four_sides_from_one_row() {
+fn frame_margins_editor_previews_all_four_sides_until_save_or_cancel() {
     init_test_theme();
     let mut app = test_app();
     open_settings_picker(&mut app);
@@ -262,21 +262,33 @@ fn frame_margins_editor_changes_all_four_sides_from_one_row() {
         .unwrap();
     let settings_row = settings.selected;
     app.frame_margins_draft = Some(preferences::FrameMargins { size: 1 });
-    let (rows, hits) = crate::tui::widgets::overlays::transcript_dock(&app, 80, 80, usize::MAX);
-    assert!(hits.screen_hits(0, rows.len()).items.is_empty());
+    let (before, drawn) = draw_rows(&app, &[], 80, 24);
+    assert!(drawn.picker.items.is_empty());
 
     let press = |app: &mut App, code| handle_key(app, KeyEvent::new(code, KeyModifiers::NONE), 80);
     assert!(matches!(press(&mut app, KeyCode::Left), Action::None));
+    let (rows, preview) = draw_rows(&app, &[], 80, 24);
+    assert_eq!(preview.tab_strip_row, 0);
+    assert!(rows[23].starts_with('╰') && rows[23].ends_with('╯'));
     assert!(matches!(
         press(&mut app, KeyCode::Enter),
         Action::SaveFrameMargins(preferences::FrameMargins { size: 0 })
     ));
     assert!(matches!(press(&mut app, KeyCode::Right), Action::None));
+    let (rows, preview) = draw_rows(&app, &[], 80, 24);
+    assert_eq!(preview.tab_strip_row, 1);
+    assert!(rows[22].starts_with(" ╰") && rows[22].ends_with("╯ "));
     assert!(matches!(
         press(&mut app, KeyCode::Enter),
         Action::SaveFrameMargins(preferences::FrameMargins { size: 1 })
     ));
+    assert!(matches!(press(&mut app, KeyCode::Right), Action::None));
+    let (_, preview) = draw_rows(&app, &[], 80, 24);
+    assert_eq!(preview.tab_strip_row, 2);
     assert!(matches!(press(&mut app, KeyCode::Esc), Action::None));
+    let (after, restored) = draw_rows(&app, &[], 80, 24);
+    assert_eq!(restored.tab_strip_row, drawn.tab_strip_row);
+    assert_eq!(after[22], before[22]);
     assert!(app.frame_margins_draft.is_none());
     assert_eq!(app.settings_picker.unwrap().selected, settings_row);
 }
