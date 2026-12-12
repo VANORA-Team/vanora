@@ -2271,6 +2271,7 @@ fn google_replay_content(
         .collect()
 }
 
+/// Protobuf JSON accepts both standard and URL-safe base64 alphabets.
 fn valid_google_thought_signature(signature: &str) -> bool {
     if signature.is_empty() || !signature.len().is_multiple_of(4) {
         return false;
@@ -2280,7 +2281,7 @@ fn valid_google_thought_signature(signature: &str) -> bool {
     padding_length <= 2
         && signature.as_bytes()[..unpadded_length]
             .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'-' | b'_'))
         && signature.as_bytes()[unpadded_length..]
             .iter()
             .all(|byte| *byte == b'=')
@@ -2729,6 +2730,64 @@ mod tests {
             assert_eq!(completion.error_message.is_some(), error);
             assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
         }
+    }
+
+    // A tool follow-up is the first request that must send back the model's signature.
+    #[tokio::test]
+    async fn google_tool_replay_preserves_url_safe_signatures() -> Result<()> {
+        let turn = sse(json!({"candidates":[{
+            "content":{"parts":[{"functionCall":{"name":"read","id":"t1","args":{}},"thoughtSignature":"a-_b"}]},
+            "finishReason":"STOP"
+        }]}));
+        let transport = Arc::new(ScriptedTransport::with_responses(vec![
+            (200, turn),
+            (200, stream_body("STOP")),
+        ]));
+        let (result, _) = complete(transport.clone(), ProviderRequestOptions::default()).await;
+        let result = result?;
+        let replay = result.to_pi_assistant_message(
+            "google",
+            "google-generative-ai",
+            "gemini-test",
+            None,
+            "",
+            0,
+            None,
+        );
+        let messages = [
+            Message::Assistant {
+                text: result.text,
+                tool_calls: result.tool_calls,
+                usage: result.usage,
+                stop_reason: result.stop_reason,
+                response_id: result.response_id,
+                replay: Some(replay),
+            },
+            Message::ToolResult {
+                id: "t1".to_owned(),
+                content: "done".to_owned(),
+                is_error: false,
+                replay: None,
+            },
+        ];
+        provider()
+            .complete_with_stream_events(
+                &messages,
+                "system",
+                &[],
+                &ProviderRequestOptions {
+                    http_transport: Some(transport.clone()),
+                    ..Default::default()
+                },
+                &mut |_| Ok(()),
+                &mut |_| Ok(()),
+            )
+            .await?;
+        let requests = transport.requests.lock().unwrap();
+        let body: Value =
+            serde_json::from_slice(requests.last().unwrap().body.as_deref().unwrap())?;
+        assert_eq!(body["contents"][0]["parts"][0]["thoughtSignature"], "a-_b");
+        Ok(())
     }
 
     #[tokio::test]
