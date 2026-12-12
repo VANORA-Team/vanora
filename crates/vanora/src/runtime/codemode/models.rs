@@ -265,24 +265,23 @@ impl CodeModeModelRuntime {
         } else {
             provider_override.and_then(|(_, base_url)| base_url.as_deref())
         };
-        let allow_generic_api_key = active || provider_override.is_some();
-        let mut auth = resolve_provider_auth(kind, explicit_key, base_url, allow_generic_api_key)
+        // The session's generic key and request headers belong to its active provider.
+        // A nested model on a different provider resolves its own scoped credentials.
+        let mut auth = resolve_provider_auth(kind, explicit_key, base_url, active)
             .await
             .map_err(|error| format!("{error:#}"))?;
-        if let Some(env) = &self.request_options.env {
-            let target = auth.request_options.env.get_or_insert_with(BTreeMap::new);
-            for (key, value) in env {
-                target.insert(key.clone(), value.clone());
-            }
+        if active && let Some(env) = &self.request_options.env {
+            auth.request_options
+                .env
+                .get_or_insert_with(BTreeMap::new)
+                .extend(env.clone());
         }
-        if let Some(headers) = &self.request_options.headers {
+        if active && let Some(headers) = &self.request_options.headers {
             let target = auth
                 .request_options
                 .headers
                 .get_or_insert_with(BTreeMap::new);
-            for (key, value) in headers {
-                target.insert(key.clone(), value.clone());
-            }
+            target.extend(headers.clone());
         }
         if self.request_options.timeout_ms.is_some() {
             auth.request_options.timeout_ms = self.request_options.timeout_ms;
@@ -745,6 +744,7 @@ impl CodeModeModelRuntime {
         let signal = ClassifierSignal::new();
         let options = ClassifierOptions {
             api_key: Some(auth.api_key),
+            session_id: self.request_options.session_id.clone(),
             env: auth.request_options.env.unwrap_or_default(),
             headers: auth.request_options.headers.unwrap_or_default(),
             timeout: auth.request_options.timeout_ms.map(Duration::from_millis),
@@ -754,6 +754,7 @@ impl CodeModeModelRuntime {
                 .max_retry_delay_ms
                 .map(Duration::from_millis),
             temperature: auth.request_options.temperature,
+            http_transport: self.request_options.http_transport.clone(),
             signal: Some(signal.clone()),
             ..ClassifierOptions::default()
         };
@@ -830,6 +831,7 @@ impl CodeModeModelRuntime {
             .map_err(|error| format!("models.generateImages() invalid context: {error}"))?;
         let options = ImagesOptions {
             api_key: Some(auth.api_key),
+            session_id: self.request_options.session_id.clone(),
             env: auth.request_options.env,
             headers: auth.request_options.headers.unwrap_or_default(),
             timeout: auth.request_options.timeout_ms.map(Duration::from_millis),
@@ -944,5 +946,66 @@ impl CodeModeModelRuntime {
             }
             _ => Err(format!("unknown model operation {operation:?}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::runtime::{
+        RuntimeProviderOverrides,
+        classifier::test_support::{MockResponse, MockTransport},
+        session_tree::branch_navigation_tests::run_config,
+    };
+
+    // Adapter tests supply their own credentials. Exercise a nested call from a different
+    // active provider to catch accidental reuse of the session's authorization headers.
+    #[tokio::test]
+    async fn nested_decision_uses_its_own_credentials_and_the_current_session_id() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = SubagentConfig::from_run_config(&run_config(directory.path()));
+        let transport = MockTransport::with_responses(vec![MockResponse::json(&json!({
+            "answers":{"keep":{"type":"bool","probability":0.8}}
+        }))]);
+        config.request_options.http_transport = Some(transport.clone());
+        config.request_options.session_id = Some("nested-session".into());
+        config.request_options.headers = Some(BTreeMap::from([
+            ("authorization".into(), Some("Bearer active".into())),
+            ("x-private".into(), Some("active-only".into())),
+        ]));
+        config.provider_overrides.insert(
+            "radius".into(),
+            RuntimeProviderOverrides {
+                api_key: Some("nested".into()),
+                ..Default::default()
+            },
+        );
+        let runtime = CodeModeModelRuntime::new(&CancellationToken::new(), &config);
+        let model = classifier_models(Some("radius"))
+            .into_iter()
+            .find(|model| model.api.as_str() == "pi-decision")
+            .expect("Radius decision model");
+        let outcome = runtime
+            .handle(
+                "classify",
+                &json!([
+                    {"provider":"radius","id":model.id},
+                    {"state":{},"questions":{"keep":{
+                        "type":"bool","instructions":"Keep?","criteria":{"true":"yes","false":"no"}
+                    }}}
+                ]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, "ok", "{:?}", outcome.error);
+        let request = transport.request(0);
+        assert_eq!(request.headers["authorization"], "Bearer nested");
+        assert!(!request.headers.contains_key("x-private"));
+        assert_eq!(
+            transport.request_body(0)["options"]["sessionId"],
+            "nested-session"
+        );
     }
 }
