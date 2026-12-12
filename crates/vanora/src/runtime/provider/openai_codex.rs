@@ -53,6 +53,8 @@ use crate::runtime::{
     },
 };
 
+use super::responses_websocket::{self, Continuation, ResponseInterrupt};
+
 const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 const JWT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
 const CODEX_WEBSOCKET_BETA: &str = "responses_websockets=2026-02-06";
@@ -74,12 +76,6 @@ const MIN_OUTPUT_TOKENS: u32 = 16;
 
 type CodexWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-struct CodexContinuation {
-    request_body: Value,
-    response_id: String,
-    response_items: Vec<Value>,
-}
-
 struct CodexSseResult {
     completion: Completion,
     compaction_items: Vec<Value>,
@@ -92,7 +88,7 @@ struct CodexWebSocketState {
     socket: Option<CodexWebSocket>,
     connected_at: Option<Instant>,
     last_used_at: Option<Instant>,
-    continuation: Option<CodexContinuation>,
+    continuation: Option<Continuation>,
 }
 
 struct CodexWebSocketStateRetention {
@@ -227,6 +223,7 @@ struct CompleteWebsocketOrSseParams<'a> {
     grammar_tool_input_properties: &'a BTreeMap<String, String>,
     session_id: Option<&'a str>,
     allow_continuation: bool,
+    interrupt: &'a ResponseInterrupt,
     assistant_message_index: usize,
     model_headers: &'a HeaderMap,
     options: &'a ProviderRequestOptions,
@@ -241,6 +238,7 @@ struct CompleteWebsocketParams<'a> {
     grammar_tool_input_properties: &'a BTreeMap<String, String>,
     session_id: Option<&'a str>,
     allow_continuation: bool,
+    interrupt: &'a ResponseInterrupt,
     assistant_message_index: usize,
     model_headers: &'a HeaderMap,
     options: &'a ProviderRequestOptions,
@@ -381,12 +379,14 @@ impl OpenAiCodexResponsesProvider {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn complete_with_stream_events(
         &self,
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
+        interrupt: &ResponseInterrupt,
         on_text: &mut TextCallback<'_>,
         on_stream_event: &mut StreamEventCallback<'_>,
     ) -> Result<Completion> {
@@ -584,6 +584,7 @@ impl OpenAiCodexResponsesProvider {
                 account_id: &account_id,
                 grammar_tool_input_properties: &grammar_tool_input_properties,
                 session_id: prompt_cache_key.as_deref(),
+                interrupt,
                 allow_continuation: prompt_cache_key.is_some() && transport_uses_cached_context,
                 assistant_message_index: messages.len(),
                 model_headers: &self.model_headers,
@@ -826,6 +827,7 @@ impl OpenAiCodexResponsesProvider {
             grammar_tool_input_properties,
             session_id,
             allow_continuation,
+            interrupt,
             assistant_message_index,
             model_headers,
             options,
@@ -884,6 +886,7 @@ impl OpenAiCodexResponsesProvider {
                         grammar_tool_input_properties,
                         session_id,
                         allow_continuation,
+                        interrupt,
                         assistant_message_index,
                         model_headers,
                         options,
@@ -963,6 +966,7 @@ impl OpenAiCodexResponsesProvider {
             grammar_tool_input_properties,
             session_id,
             allow_continuation,
+            interrupt,
             assistant_message_index,
             model_headers,
             options,
@@ -1048,8 +1052,9 @@ impl OpenAiCodexResponsesProvider {
             .continuation
             .as_ref()
             .filter(|_| allow_continuation)
-            .and_then(|continuation| cached_websocket_body(full_body, continuation))
+            .and_then(|continuation| continuation.incremental_body(full_body))
             .unwrap_or_else(|| full_body.clone());
+        let incremental = request_body.get("previous_response_id").is_some();
         let mut frame = request_body;
         frame["type"] = json!("response.create");
         let Some(socket) = state.socket.as_mut() else {
@@ -1107,10 +1112,41 @@ impl OpenAiCodexResponsesProvider {
                 return Ok(accumulator.finish());
             }};
         }
+        let mut interrupted = None;
         loop {
-            let next = match state.socket.as_mut() {
-                Some(socket) => receive_codex_websocket_message(socket, options).await,
-                None => Ok(None),
+            let Some(socket) = state.socket.as_mut() else {
+                finish_stream_error!(anyhow::anyhow!("Codex WebSocket disappeared"));
+            };
+            let id = accumulator.response_id.as_deref();
+            let Some(next) = interrupt
+                .receive(id, receive_codex_websocket_message(socket, options))
+                .await
+            else {
+                let id = id.expect("only an identified response can be interrupted");
+                let terminal = responses_websocket::interrupt(socket, id).await;
+                let usage = terminal
+                    .as_ref()
+                    .and_then(|r| r.get("usage"))
+                    .and_then(codex_responses_usage);
+                let completion = Completion {
+                    stop_reason: Some("steered".to_owned()),
+                    response_id: Some(id.to_owned()),
+                    usage,
+                    cost_multiplier: codex_service_tier_cost_multiplier(
+                        &self.model,
+                        resolve_codex_service_tier(
+                            terminal.as_ref().and_then(|r| r["service_tier"].as_str()),
+                            accumulator.request_service_tier.as_deref(),
+                        ),
+                    ),
+                    ..Default::default()
+                };
+                if terminal.is_none() || accumulator.output_item_count != 0 {
+                    clear_websocket_session(&mut state);
+                    return Ok(completion);
+                }
+                interrupted = Some(completion);
+                break;
             };
             let next = match next {
                 Ok(next) => next,
@@ -1238,7 +1274,18 @@ impl OpenAiCodexResponsesProvider {
                     remember_sse_fallback: false,
                 });
             }
-            if let Some(error) = codex_api_error(&payload) {
+            if let Some(mut error) = codex_api_error(&payload) {
+                if incremental
+                    && !saw_event
+                    && responses_websocket::rejects_continuation(
+                        payload
+                            .get("error")
+                            .or_else(|| payload.pointer("/response/error"))
+                            .unwrap_or(&payload),
+                    )
+                {
+                    error.code = Some(CODEX_PREVIOUS_RESPONSE_NOT_FOUND.to_owned());
+                }
                 // Pi's output-start wrapper sees yielded events only. A first
                 // websocket_connection_limit_reached error is thrown before yield,
                 // so it can retry with full context and later fall back to SSE.
@@ -1276,22 +1323,26 @@ impl OpenAiCodexResponsesProvider {
         if codex_request_cancelled(options) {
             accumulator.record_error("OpenAI Codex request was aborted".to_owned(), true);
         }
-        let completion = accumulator.finish();
+        let completion = interrupted.unwrap_or_else(|| accumulator.finish());
         if matches!(completion.stop_reason.as_deref(), Some("error" | "aborted")) {
             clear_websocket_session(&mut state);
             return Ok(completion);
         }
-        let response_items = assistant_response_items(
-            &completion,
-            assistant_message_index,
-            grammar_tool_input_properties,
-            &self.model,
-        );
+        let response_items = if completion.stop_reason.as_deref() == Some("steered") {
+            Vec::new()
+        } else {
+            assistant_response_items(
+                &completion,
+                assistant_message_index,
+                grammar_tool_input_properties,
+                &self.model,
+            )
+        };
         state.continuation = if allow_continuation {
             completion
                 .response_id
                 .as_ref()
-                .map(|response_id| CodexContinuation {
+                .map(|response_id| Continuation {
                     request_body: full_body.clone(),
                     response_id: response_id.clone(),
                     response_items,
@@ -3188,35 +3239,6 @@ fn codex_api_error(payload: &Value) -> Option<CodexApiError> {
     }
 }
 
-fn cached_websocket_body(full_body: &Value, continuation: &CodexContinuation) -> Option<Value> {
-    let mut current_without_input = full_body.clone();
-    let current_input = current_without_input
-        .as_object_mut()?
-        .remove("input")?
-        .as_array()?
-        .clone();
-    let mut prior_without_input = continuation.request_body.clone();
-    let prior_input = prior_without_input
-        .as_object_mut()?
-        .remove("input")?
-        .as_array()?
-        .clone();
-    if current_without_input != prior_without_input {
-        return None;
-    }
-
-    let mut baseline = prior_input;
-    baseline.extend(continuation.response_items.iter().cloned());
-    if current_input.len() < baseline.len() || current_input[..baseline.len()] != baseline[..] {
-        return None;
-    }
-
-    let mut body = full_body.clone();
-    body["input"] = json!(current_input[baseline.len()..]);
-    body["previous_response_id"] = json!(continuation.response_id);
-    Some(body)
-}
-
 fn assistant_response_items(
     completion: &Completion,
     message_index: usize,
@@ -4250,6 +4272,7 @@ mod tests {
                 "base system",
                 &[base, added],
                 &options,
+                &ResponseInterrupt::default(),
                 &mut on_text,
                 &mut on_event,
             )
@@ -4318,6 +4341,7 @@ mod tests {
                     "base system",
                     &[],
                     &options,
+                    &ResponseInterrupt::default(),
                     &mut on_text,
                     &mut on_event,
                 )
@@ -4378,6 +4402,7 @@ mod tests {
                     "system",
                     &[exclusive.clone(), added.clone()],
                     &options,
+                    &ResponseInterrupt::default(),
                     &mut on_text,
                     &mut on_event,
                 )
@@ -4482,6 +4507,7 @@ mod tests {
                 "base system",
                 &[],
                 &options,
+                &ResponseInterrupt::default(),
                 &mut on_text,
                 &mut on_event,
             )
@@ -4598,6 +4624,7 @@ mod tests {
                 "base system",
                 &[],
                 &options,
+                &ResponseInterrupt::default(),
                 &mut |_| Ok(()),
                 &mut |_| Ok(()),
             )

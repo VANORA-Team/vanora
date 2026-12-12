@@ -20,6 +20,7 @@ mod pi_messages;
 mod radius_config;
 pub mod request;
 mod responses_common;
+mod responses_websocket;
 pub(crate) mod retry;
 mod sse;
 mod strict_tool_limits;
@@ -100,6 +101,7 @@ pub use request::{
     SimpleStreamOptions, StandardUserAgent, StreamOptions, ThinkingBudgets, ThinkingLevel,
     ToolChoice, UserAgentMode,
 };
+pub(crate) use responses_websocket::ResponseInterrupt;
 pub(crate) use vanora_api::ID as VANORA_PROVIDER_ID;
 pub(crate) use vanora_api::oauth_session_id as vanora_oauth_session_id;
 pub(crate) use vanora_api::refresh_catalog as refresh_vanora_catalog;
@@ -1329,16 +1331,26 @@ impl ProviderClient {
     {
         // Erase the caller's closure types here so the adapters are compiled
         // once instead of once per caller.
-        self.complete_erased(model, system, tools, options, on_text, on_stream_event)
-            .await
+        self.complete_turn(
+            model,
+            system,
+            tools,
+            options,
+            &ResponseInterrupt::default(),
+            on_text,
+            on_stream_event,
+        )
+        .await
     }
 
-    async fn complete_erased(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn complete_turn(
         &self,
         model: &[Message],
         system: &str,
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
+        interrupt: &ResponseInterrupt,
         on_text: &mut TextCallback<'_>,
         on_stream_event: &mut StreamEventCallback<'_>,
     ) -> Result<Completion> {
@@ -1484,6 +1496,7 @@ impl ProviderClient {
                         system,
                         tools,
                         options,
+                        interrupt,
                         on_text,
                         &mut emit_stream_event,
                     )
@@ -2557,6 +2570,117 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Exercise steering through the agent and inspect the next Codex request
+    // on the same socket. A normal reconnect cannot prove incremental reuse.
+    #[tokio::test]
+    async fn steering_resumes_only_the_interrupted_websocket_response() -> Result<()> {
+        use crate::runtime::{
+            AgentEvent, AgentSession, session_tree::branch_navigation_tests::run_config,
+        };
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message as Frame};
+
+        type Socket = WebSocketStream<tokio::net::TcpStream>;
+        async fn receive(socket: &mut Socket) -> Result<Value> {
+            let frame = socket.next().await.context("missing client frame")??;
+            Ok(serde_json::from_str(frame.to_text()?)?)
+        }
+        async fn send(socket: &mut Socket, event: Value) -> Result<()> {
+            socket.send(Frame::text(event.to_string())).await?;
+            Ok(())
+        }
+
+        for ack in ["old", "wrong-id"] {
+            let directory = tempfile::tempdir()?;
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let mut config = run_config(directory.path());
+            config.provider = "openai-codex".parse()?;
+            config.api = Some(ChatApi::OpenAiCodexResponses);
+            config.model = "gpt-fixture".into();
+            config.api_key = codex_jwt("account", "steer");
+            config.api_key_override = Some(config.api_key.clone());
+            config.base_url = Some(format!("http://{}/v1", listener.local_addr()?));
+            let mut session = AgentSession::new(config)?;
+            let queue = session.queue_handle();
+            let mut text = String::new();
+            let mut interrupted_tokens = None;
+            let mut sink = |event| {
+                if let AgentEvent::TurnEnd {
+                    stop_reason, usage, ..
+                } = &event
+                    && stop_reason.as_deref() == Some("steered")
+                {
+                    interrupted_tokens = usage.as_ref().map(|u| u.output_tokens);
+                }
+                if let AgentEvent::TextDelta { text: delta } = event {
+                    text.push_str(&delta);
+                    if delta == "draft" {
+                        queue.steer("revise");
+                    }
+                }
+                Ok(())
+            };
+            let server = async {
+                let mut ws = accept_async(listener.accept().await?.0).await?;
+                let first = receive(&mut ws).await?;
+                assert_eq!(first["type"], "response.create");
+                for event in [
+                    json!({"type":"response.created","response":{"id":"old"}}),
+                    json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"draft-item"}}),
+                    json!({"type":"response.output_text.delta","output_index":0,"delta":"draft"}),
+                ] {
+                    send(&mut ws, event).await?;
+                }
+                assert_eq!(
+                    receive(&mut ws).await?,
+                    json!({
+                        "type":"response.interrupt","response_id":"old","mode":"discard_partial_items"
+                    })
+                );
+                send(
+                    &mut ws,
+                    json!({"type":"response.interrupt.accepted","response_id":ack}),
+                )
+                .await?;
+                if ack == "old" {
+                    send(&mut ws, json!({"type":"response.output_text.delta","output_index":0,"delta":"stale"})).await?;
+                    send(&mut ws, json!({"type":"response.output_item.interrupted","response_id":"old","item_id":"draft-item","output_index":0})).await?;
+                    send(&mut ws, json!({"type":"response.incomplete","response":{
+                        "id":"old","status":"incomplete","incomplete_details":{"reason":"interrupted"},
+                        "output":[],"usage":{"input_tokens":10,"output_tokens":2}
+                    }})).await?;
+                } else {
+                    ws = accept_async(listener.accept().await?.0).await?;
+                }
+                let next = receive(&mut ws).await?;
+                assert_eq!(next["type"], "response.create");
+                let input = next["input"].as_array().context("missing input")?;
+                if ack == "old" {
+                    assert_eq!(next["previous_response_id"], "old");
+                    assert_eq!(input.len(), 1);
+                } else {
+                    assert!(next.get("previous_response_id").is_none());
+                    assert_eq!(
+                        &input[..input.len() - 1],
+                        first["input"].as_array().unwrap()
+                    );
+                }
+                assert_eq!(input.last().unwrap()["content"][0]["text"], "revise");
+                let item = json!({"type":"response.output_item.done","output_index":0,
+                    "item":{"type":"message","role":"assistant","id":"final","content":[{"type":"output_text","text":"revised"}]}});
+                let complete = json!({"type":"response.completed","response":{"id":"new","status":"completed"}});
+                send(&mut ws, item).await?;
+                send(&mut ws, complete).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let prompt = session.prompt("original".into(), &mut sink);
+            tokio::try_join!(server, prompt)?;
+            assert_eq!(interrupted_tokens, (ack == "old").then_some(2));
+            assert_eq!(text, "draftrevised");
+        }
+        Ok(())
     }
 
     static TEST_OAUTH_ENV_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> =

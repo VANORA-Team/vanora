@@ -735,6 +735,20 @@ the same `runId`. A `turn_end` with `message.stopReason` set to `steered`
 leaves the run active. Active tools and compaction finish before the next
 request. Use `follow_up` to wait until the current work finishes.
 
+The client stays connected to Vanora. The OpenAI Codex adapter can send
+`response.interrupt` over a WebSocket once it has a response ID. Vanora waits up to one second for a matching
+acknowledgement and interrupted terminal event. If the provider confirms
+that the partial output was discarded and the history still matches,
+Vanora can send just the new input with `previous_response_id`.
+
+A WebSocket connection alone does not guarantee support for interruption.
+If interruption fails or the ID is unavailable, Vanora drops the old stream
+and sends the revised history in a new request. HTTP streams use this path
+directly. If the Codex endpoint rejects `previous_response_id` before generation,
+Vanora retries with the complete history. The provider determines whether
+a disconnect stops generation and billing. See the
+[transport settings](json-mode.md#default-settings).
+
 `compaction_start` and `compaction_end` add `compactionId`, `outcome`
 (`completed`, `skipped`, `aborted`, `failed`), and `commandId` (for manual
 compaction). Cancellation is signaled by `agent_settled.aborted` and

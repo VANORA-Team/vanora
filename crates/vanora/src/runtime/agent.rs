@@ -171,7 +171,7 @@ pub(crate) enum RunPromptOutcome {
 /// Steering ends just the provider request. Cancellation ends the whole run.
 enum RequestOutcome<T> {
     Completed(T),
-    Steered,
+    Steered(Option<ProviderUsage>),
     Cancelled,
 }
 
@@ -1510,13 +1510,15 @@ async fn run_prompt_body(
                         options.responses_compaction = None;
                         options
                     });
-                    let completion_future = provider.complete_with_stream_events(
+                    let interrupt = crate::runtime::provider::ResponseInterrupt::default();
+                    let completion_future = provider.complete_turn(
                         &context_messages,
                         effective_system_prompt.as_ref(),
                         &tool_specs,
                         live_request_options
                             .as_ref()
                             .unwrap_or(&observed_request_options),
+                        &interrupt,
                         &mut on_text,
                         &mut on_stream_event,
                     );
@@ -1531,11 +1533,25 @@ async fn run_prompt_body(
                         }
                     };
                     let response = crate::runtime::SessionGoalControl::while_running(live_goals, Box::pin(async {
+                        tokio::pin!(completion_future);
                         tokio::select! {
                             biased;
                             () = observation_revoked => None,
-                            () = &mut steering, if !cancellation.is_cancelled() => Some(RequestOutcome::Steered),
-                            result = completion_future => Some(RequestOutcome::Completed(result)),
+                            () = &mut steering, if !cancellation.is_cancelled() => {
+                                // Only an active Responses WebSocket can settle this request
+                                // in place. Every other transport is dropped immediately.
+                                let usage = if interrupt.request() {
+                                    tokio::select! {
+                                        biased;
+                                        _ = cancellation.cancelled() => return Some(RequestOutcome::Cancelled),
+                                        result = &mut completion_future => result.ok().and_then(|reply| reply.usage),
+                                    }
+                                } else {
+                                    None
+                                };
+                                Some(RequestOutcome::Steered(usage))
+                            }
+                            result = &mut completion_future => Some(RequestOutcome::Completed(result)),
                             _ = cancellation.cancelled() => Some(RequestOutcome::Cancelled),
                         }
                     }), |control| {
@@ -1580,10 +1596,10 @@ async fn run_prompt_body(
             return Err(anyhow::anyhow!("agent event sink failed: {error}"));
         }
         let duration = request_started.elapsed();
-        let steered = matches!(completion, RequestOutcome::Steered);
+        let steered = matches!(completion, RequestOutcome::Steered(_));
         let completion = match completion {
             RequestOutcome::Completed(result) => result,
-            RequestOutcome::Steered => {
+            RequestOutcome::Steered(usage) => {
                 // Keep only visible text, never unfinished tool arguments or reasoning.
                 if sentinel_buffer
                     .lock()
@@ -1600,11 +1616,12 @@ async fn run_prompt_body(
                     sink(AgentEvent::AssistantStream {
                         event: AssistantStreamEvent::Done {
                             stop_reason: stop_reason.clone(),
-                            usage: None,
+                            usage: usage.clone(),
                         },
                     })?;
                 }
                 Ok(Completion {
+                    usage,
                     stop_reason,
                     ..Completion::default()
                 })

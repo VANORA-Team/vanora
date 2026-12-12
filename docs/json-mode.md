@@ -251,6 +251,7 @@ directory for configuration, credentials, and sessions.
   "sessionDir": "~/team-sessions",
   "steeringMode": "all",
   "followUpMode": "one-at-a-time",
+  "transport": "auto",
   "notifications": {
     "taskCompletion": "background"
   },
@@ -308,6 +309,10 @@ directory for configuration, credentials, and sessions.
   `one-at-a-time`), `compaction.enabled`, and `retry.enabled` are captured per
   session at creation and restored on resume/fork (changes to auto-compaction
   and auto-retry save on the active branch).
+- **Provider transport** applies to OpenAI Codex (`openai-codex-responses`).
+  The default `auto` and `websocket-cached` allow incremental continuation
+  when the previous response has ended and its history matches. `websocket`
+  sends the full input even when reusing the connection. `sse` forces HTTP.
 - **Automatic retries** are enabled by default. If the model stream disconnects
   mid-reply, Vanora sends the request again without the partial answer. Clients
   can discard the interrupted reply when `agent_end.willRetry` is true. The default
