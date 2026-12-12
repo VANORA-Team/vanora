@@ -1618,16 +1618,10 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
         .arg(&workspace)
         .output()?;
     let status: Value = serde_json::from_slice(&probe.stdout)?;
-    if status["isReady"] != true {
-        let reason = status["details"].as_str().unwrap_or_default();
-        assert!(
-            std::env::var("VANORA_SANDBOX_REQUIRE_E2E").as_deref() != Ok("1")
-                && reason.contains("Bubblewrap"),
-            "Linux sandbox prerequisites: {status}"
-        );
-        eprintln!("skipping Linux sandbox workload: {reason}");
-        return Ok(());
-    }
+    assert_eq!(
+        status["isReady"], true,
+        "Linux sandbox prerequisites: {status}"
+    );
     vanora::runtime::workspace_trust::WorkspaceTrustStore::new(home.join(".vanora"))
         .set(&workspace, true)?;
     fs::write(

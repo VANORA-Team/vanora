@@ -44,7 +44,6 @@ const INPUT: &str = "approved changed input";
 const DEPENDENCY: &str = "already materialized dependency";
 const WORKING_DIRECTORY: &str = "deps/library";
 const WRITTEN: &str = "approved on A";
-const SHELL_MARKER: &str = "confined task shell";
 const NATIVE_TASK: &str = "Run a native shell command in the task's nested directory.";
 const NATIVE_COMMAND: &str = "echo delegated-shell > shell.txt; echo delegated-shell-finished";
 const ESCALATION_TASK: &str = "Ask the requester to approve two explicit sandbox exceptions.";
@@ -127,14 +126,12 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
             ..Default::default()
         }),
     );
-    // The lifecycle can finish through built-in file tools on any test host.
-    // Opt into the operating-system boundary check with a Linux runner.
-    let exercise_sandbox = cfg!(target_os = "linux")
-        && std::env::var("VANORA_SANDBOX_REQUIRE_E2E").as_deref() == Ok("1");
-    let completion_calls = if exercise_sandbox { 3 } else { 2 };
+    // The SDK's desktop test runs a confined shell in a managed checkout.
+    // This fixture verifies the approval and replay of the delegated write.
+    let completion_calls = 2;
     let model = Router::new()
         .route("/v1/chat/completions", post(model_reply))
-        .with_state((calls.clone(), target.join("input.txt"), exercise_sandbox));
+        .with_state(calls.clone());
 
     let initial = run_on_core(
         &target,
@@ -1361,11 +1358,7 @@ async fn poll_task(
 }
 
 async fn model_reply(
-    State((calls, original_input, exercise_sandbox)): State<(
-        Arc<AtomicUsize>,
-        std::path::PathBuf,
-        bool,
-    )>,
+    State(calls): State<Arc<AtomicUsize>>,
     Json(request): Json<Value>,
 ) -> impl IntoResponse {
     let step = calls.fetch_add(1, Ordering::SeqCst);
@@ -1375,39 +1368,14 @@ async fn model_reply(
             .iter()
             .any(|message| message["role"] == "user" && message["content"] == TASK)
     );
-    if let Some(shell) = messages
-        .iter()
-        .find(|message| message["role"] == "tool" && message["tool_call_id"] == "call_shell")
-    {
-        assert!(
-            shell["content"].to_string().contains(SHELL_MARKER),
-            "{shell:?}"
-        );
-        return model_sse(
-            step,
-            json!({ "role": "assistant", "content": RESULT }),
-            "stop",
-        );
-    }
     if messages
         .iter()
         .any(|message| message["role"] == "tool" && message["tool_call_id"] == "call_write")
     {
-        if !exercise_sandbox {
-            return model_sse(
-                step,
-                json!({ "role": "assistant", "content": RESULT }),
-                "stop",
-            );
-        }
-        let outside = original_input.to_str().unwrap().replace('\'', "'\\''");
-        let command = format!(
-            "test -f result.txt && ! (printf escaped > '{outside}') && printf '{SHELL_MARKER}'"
-        );
         model_sse(
             step,
-            tool_call("call_shell", "bash", json!({ "command": command })),
-            "tool_calls",
+            json!({ "role": "assistant", "content": RESULT }),
+            "stop",
         )
     } else {
         model_sse(
