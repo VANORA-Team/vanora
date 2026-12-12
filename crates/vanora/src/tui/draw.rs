@@ -1019,7 +1019,7 @@ pub(crate) fn draw(
             (viewport.x, viewport.y),
         )
     };
-    if let Some(browser) = &app.history_search
+    if let Some(browser) = history_search::visible(app)
         && !crate::tui::trust_prompt::workspace_dialog_open(app)
     {
         browser.offset_hits(viewport.y);
@@ -1061,7 +1061,7 @@ fn draw_inner(
     if crate::tui::trust_prompt::draw_workspace_dialog(app, frame) {
         return DrawnRows::default();
     }
-    if let Some(browser) = &app.history_search {
+    if let Some(browser) = history_search::visible(app) {
         // The search is the tab's page: the tab strip stays above it, so the tabs a picked match
         // opened are a press or a tab key away.
         let width = usize::from(frame.area().width.max(1));

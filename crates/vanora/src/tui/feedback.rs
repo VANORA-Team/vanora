@@ -47,7 +47,7 @@ fn current_message<'a>(app: &'a App, rows: &'a DrawnRows) -> Option<FeedbackMess
     if crate::tui::trust_prompt::workspace_dialog_open(app) {
         return None;
     }
-    if let Some(search) = &app.history_search {
+    if let Some(search) = crate::tui::history_search::visible(app) {
         return search
             .diagnostic()
             .map(|message| Diagnostic(message.into()));

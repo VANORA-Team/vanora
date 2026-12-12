@@ -723,7 +723,7 @@ pub(crate) fn place_loaded_resume(
         && let Some(position) = existing_local_tab(tabs, loaded.session.session_id())
     {
         finish_resume_loading(tabs, requester);
-        *active_tab = position;
+        select_tab(tabs, active_tab, position, None);
         open_search_pick(tabs, requester, position, false);
         return;
     }
@@ -1122,10 +1122,57 @@ pub(crate) enum TabActivity {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TabHit {
     pub(crate) index: usize,
+    pub(crate) agent: Option<AgentKey>,
     pub(crate) start: u16,
     pub(crate) end: u16,
     pub(crate) close_start: u16,
     pub(crate) close_end: u16,
+}
+
+/// The strip and keyboard traverse the same order. Session indices still identify workers,
+/// including when several views of the same worker are open.
+pub(crate) fn tab_targets(tabs: &[Tab]) -> impl Iterator<Item = (usize, Option<&AgentKey>)> {
+    tabs.iter().enumerate().flat_map(|(index, tab)| {
+        std::iter::once((index, None))
+            .chain(tab.app.agent_tabs.keys().map(move |key| (index, Some(key))))
+    })
+}
+
+pub(crate) fn select_tab(
+    tabs: &mut [Tab],
+    active: &mut usize,
+    index: usize,
+    agent: Option<AgentKey>,
+) {
+    let Some(tab) = tabs.get_mut(index) else {
+        return;
+    };
+    if let Some(key) = agent {
+        // A team member may have left since the frame that supplied the hit.
+        if !tab.app.agent_tabs.contains_key(&key) {
+            return;
+        }
+        tab.app.open_agent(key);
+    } else {
+        tab.app.blur_agents();
+    }
+    *active = index;
+    reset_double_key_timers(&mut tab.app);
+}
+
+pub(crate) fn cycle_tab(tabs: &mut [Tab], active: &mut usize, forward: bool) {
+    let targets = tab_targets(tabs).collect::<Vec<_>>();
+    let current = (*active, tabs[*active].app.agent_view.as_ref());
+    let Some(position) = targets.iter().position(|target| *target == current) else {
+        return;
+    };
+    let next = if forward {
+        (position + 1) % targets.len()
+    } else {
+        position.checked_sub(1).unwrap_or(targets.len() - 1)
+    };
+    let (index, key) = targets[next];
+    select_tab(tabs, active, index, key.cloned());
 }
 
 /// How long a closing tab waits for its workers before detaching them.

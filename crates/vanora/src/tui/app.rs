@@ -489,7 +489,9 @@ pub(crate) struct App {
     pub(crate) sidebar_focused: bool,
     /// The selected sidebar entry, kept by agent so it stays put while the list changes.
     pub(crate) sidebar_selection: Option<AgentKey>,
-    /// The agent page open beside the sidebar, drawn live from the run it names.
+    /// Agent tabs follow their owning session in the strip and share its worker and histories.
+    pub(crate) agent_tabs: indexmap::IndexMap<AgentKey, AgentTab>,
+    /// The selected agent tab, or `None` for the session itself.
     pub(crate) agent_view: Option<AgentKey>,
     /// Where the composer sends the next message instead of the session.
     pub(crate) subagent_steer: Option<SubagentSteer>,
@@ -866,6 +868,7 @@ impl App {
             sidebar_forced: false,
             sidebar_focused: false,
             sidebar_selection: None,
+            agent_tabs: Default::default(),
             agent_view: None,
             subagent_steer: None,
             subagent_control: None,

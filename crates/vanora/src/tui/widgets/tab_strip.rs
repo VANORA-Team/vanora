@@ -1,9 +1,10 @@
-//! The session tab strip row and its mouse hit columns.
+//! The session and agent tab strip and its mouse hit columns.
 
 use ratatui::text::{Line, Span};
 
 use crate::tui::{
-    InteractionKind, RunState, Tab, TabActivity, TabHit, UiInteractionRequest, theme, widgets::text,
+    InteractionKind, RunState, Tab, TabActivity, TabHit, UiInteractionRequest, tab_targets, theme,
+    widgets::text,
 };
 
 /// Whether `app.spinner_frame` still changes what is on screen, so the frame
@@ -145,18 +146,17 @@ fn render_tab_label(
 }
 
 /// The column width of every tab label at `width`.
-pub(crate) fn tab_widths(tabs: &[Tab], width: usize) -> Vec<usize> {
-    let cap = if tabs.len() > 1 {
-        (width / tabs.len()).saturating_sub(1)
+fn tab_widths(titles: &[&str], width: usize) -> Vec<usize> {
+    let cap = if titles.len() > 1 {
+        (width / titles.len()).saturating_sub(1)
     } else {
         width
     };
     let title_cap = cap.saturating_sub(6).clamp(1, 18);
-    tabs.iter()
-        .map(|tab| {
-            let title_width = crate::tui::display_width(shown_title(tab))
-                .max(1)
-                .min(title_cap);
+    titles
+        .iter()
+        .map(|title| {
+            let title_width = crate::tui::display_width(title).max(1).min(title_cap);
             6 + title_width
         })
         .collect()
@@ -236,8 +236,23 @@ pub(crate) fn tab_strip(
         .checked_sub(button_width)
         .filter(|width| *width >= 8)
         .unwrap_or(full_width);
-    let selected = active_tab.min(tabs.len() - 1);
-    let mut widths = tab_widths(tabs, width);
+    let targets = tab_targets(tabs).collect::<Vec<_>>();
+    let active = active_tab.min(tabs.len() - 1);
+    let selected = targets
+        .iter()
+        .position(|&(index, key)| index == active && key == tabs[active].app.agent_view.as_ref())
+        .unwrap_or(0);
+    let titles = targets
+        .iter()
+        .map(|&(index, key)| {
+            let tab = &tabs[index];
+            match key {
+                Some(key) => tab.app.agent_tabs[key].title.as_str(),
+                None => shown_title(tab),
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut widths = tab_widths(&titles, width);
     if widths[selected] > width {
         widths[selected] = width.max(1);
     }
@@ -251,11 +266,11 @@ pub(crate) fn tab_strip(
         let candidates = if prefer_left {
             [
                 first.checked_sub(1).map(|index| (index, last)),
-                (last + 1 < tabs.len()).then_some((first, last + 1)),
+                (last + 1 < targets.len()).then_some((first, last + 1)),
             ]
         } else {
             [
-                (last + 1 < tabs.len()).then_some((first, last + 1)),
+                (last + 1 < targets.len()).then_some((first, last + 1)),
                 first.checked_sub(1).map(|index| (index, last)),
             ]
         };
@@ -275,9 +290,14 @@ pub(crate) fn tab_strip(
 
     let labels = (first..=last)
         .map(|index| {
-            let (glyph, glyph_token) = tab_status_glyph(&tabs[index], tick);
+            let (session, agent) = targets[index];
+            let (glyph, glyph_token) = if agent.is_some() {
+                ("↳".to_owned(), "accent")
+            } else {
+                tab_status_glyph(&tabs[session], tick)
+            };
             render_tab_label(
-                shown_title(&tabs[index]),
+                titles[index],
                 glyph,
                 glyph_token,
                 index == selected,
@@ -285,7 +305,7 @@ pub(crate) fn tab_strip(
             )
         })
         .collect::<Vec<_>>();
-    let mut rendered = compose_tab_window(&labels, first, tabs.len() - last - 1);
+    let mut rendered = compose_tab_window(&labels, first, targets.len() - last - 1);
     // The `+` sits right after the last tab the row shows, where a browser keeps it.
     let tabs_end = text::line_width(&rendered);
     let new_tab = (tabs_end + button_width <= full_width).then(|| {
@@ -304,11 +324,12 @@ pub(crate) fn tab_strip(
         column = column.saturating_add(1 + first.to_string().len() + 1);
     }
     for (offset, label_width) in widths[first..=last].iter().enumerate() {
-        let index = first + offset;
+        let (index, agent) = targets[first + offset];
         let label_width = *label_width;
         let close_column = column.saturating_add(label_width.saturating_sub(2));
         hits.push(TabHit {
             index,
+            agent: agent.cloned(),
             start: column.min(usize::from(u16::MAX)) as u16,
             end: column
                 .saturating_add(label_width)
@@ -409,6 +430,7 @@ mod tests {
             hits,
             vec![TabHit {
                 index: 0,
+                agent: None,
                 start: 0,
                 end: 14,
                 close_start: 13,

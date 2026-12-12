@@ -52,7 +52,25 @@ impl App {
     }
 
     pub(crate) fn handle_worker_event(&mut self, event: UiEvent) {
-        self.apply_worker_event(event);
+        // A restored session message must never become a draft addressed to a subagent.
+        if matches!(
+            event,
+            UiEvent::QueueDraftRestored(_)
+                | UiEvent::QueueInputFinished { .. }
+                | UiEvent::TreeNavigationFinished { .. }
+                | UiEvent::GoalCreationFinished { .. }
+                | UiEvent::SessionNameFinished { .. }
+                | UiEvent::ModelSwitchFinished { .. }
+                | UiEvent::ThinkingLevelFinished { .. }
+                | UiEvent::AgentSettingFinished { .. }
+        ) && let Some(key) = self.agent_view.clone()
+        {
+            self.swap_agent_draft(&key);
+            self.apply_worker_event(event);
+            self.swap_agent_draft(&key);
+        } else {
+            self.apply_worker_event(event);
+        }
         // A tab back at its editor has finished its run, so the next run counts its turns afresh
         // however it starts: a prompt, `/goal resume`, or a queued message.
         if self.state == RunState::Editing {

@@ -90,7 +90,11 @@ pub(crate) fn after_frame(
         app.transcript_selection = None;
         app.transcript_autoscroll = None;
     }
-    app.record_transcript_geometry(rows.document_rows, rows.painted_rows);
+    // The agent tab has its own viewport. Its shorter history must not clamp the session's
+    // scroll position when the reader switches back.
+    if rows.agent_page.is_none() {
+        app.record_transcript_geometry(rows.document_rows, rows.painted_rows);
+    }
     // A reveal of the focused tool card, or a card toggled in place, moved the window once; the
     // offset it settled on becomes the reader's, so the next scroll starts from there.
     if let Some(offset) = rows.revealed_scroll.take() {

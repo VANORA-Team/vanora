@@ -136,14 +136,31 @@ impl AgentPageState {
     pub(crate) fn is_expanded(&self, entry: &PageEntry) -> bool {
         self.expand_all != self.toggled.contains(entry)
     }
+}
 
-    /// A fresh state for another page; the layout stays until a frame replaces it.
-    fn reset(&mut self) {
-        *self = Self {
-            layout: std::mem::take(&mut self.layout),
-            ..Self::default()
-        };
-    }
+/// Only the view belongs to the tab. The session keeps receiving updates for all of its runs.
+#[derive(Default)]
+pub(crate) struct AgentTab {
+    pub(crate) title: String,
+    page: AgentPageState,
+    scroll: usize,
+    steer: Option<SubagentSteer>,
+    draft: AgentDraft,
+}
+
+/// The agent's message and the session's prompt can both be unfinished at the same time.
+#[derive(Default)]
+struct AgentDraft {
+    prompt: String,
+    cursor: usize,
+    pastes: BTreeMap<u64, Arc<str>>,
+    paste_counter: u64,
+    undo: Vec<PromptSnapshot>,
+    redo: Vec<PromptSnapshot>,
+    history_index: Option<usize>,
+    history_draft: Option<PromptHistoryDraft>,
+    images: Vec<RawImageContent>,
+    image_bytes: usize,
 }
 
 /// Where a frame painted the agent page: the page it showed, its document rows, the rows of its
@@ -623,12 +640,13 @@ impl App {
         self.team_member = team.member;
         self.team_sessions = team.sessions;
         self.team_tasks = team.tasks;
-        if let Some(AgentKey::Team(id)) = &self.agent_view
-            && self.team_session(id).is_none()
-        {
-            self.agent_view = None;
+        if matches!(&self.agent_view, Some(AgentKey::Team(id)) if self.team_session(id).is_none()) {
+            self.blur_agents();
             self.status = "That team session left the team".to_owned();
         }
+        self.agent_tabs.retain(|key, _| {
+            !matches!(key, AgentKey::Team(id) if !self.team_sessions.iter().any(|s| s.id == *id))
+        });
     }
 
     /// The selected entry, or the first one when the selection is gone or was never made.
@@ -650,7 +668,12 @@ impl App {
             .and_then(|key| keys.iter().position(|candidate| candidate == &key))
             .unwrap_or(0);
         let next = (current as isize + step).clamp(0, keys.len() as isize - 1) as usize;
-        self.select_agent(keys[next].clone());
+        let key = keys[next].clone();
+        if self.agent_view.is_some() {
+            self.open_agent(key);
+        } else {
+            self.select_agent(key);
+        }
     }
 
     pub(crate) fn select_agent(&mut self, key: AgentKey) {
@@ -658,12 +681,6 @@ impl App {
             self.unread_subagent_runs.remove(task_id);
         } else if let AgentKey::Process(session_id) = &key {
             self.unread_processes.remove(session_id);
-        }
-        // The agent page follows the selection, so stepping through agents keeps it open.
-        if self.agent_view.is_some() && self.agent_view.as_ref() != Some(&key) {
-            self.agent_view = Some(key.clone());
-            self.sidebar_preview_scroll_from_bottom = 0;
-            self.agent_page.reset();
         }
         self.sidebar_selection = Some(key);
     }
@@ -695,8 +712,7 @@ impl App {
 
     /// A left press at screen row `row`, on the sidebar when `on_sidebar`. The sidebar keeps the
     /// keys only while the reader works in it or in the agent page it opened: a press anywhere
-    /// else, the editor included, gives them back to the composer, and closes the page as `Esc`
-    /// would. Returns whether it did.
+    /// else, the editor included, returns to the session. Returns whether it did.
     pub(crate) fn press_outside_agents(&mut self, on_sidebar: bool, row: u16) -> bool {
         if !self.sidebar_focused || on_sidebar || self.agent_page_contains(row) {
             return false;
@@ -706,25 +722,90 @@ impl App {
         true
     }
 
-    /// Give the keys back to the composer. The sidebar stays while it was opened or a run is
-    /// going; the agent page closes with it.
+    /// Return to the session without closing the agent tab.
     pub(crate) fn blur_agents(&mut self) {
         self.sidebar_focused = false;
-        self.agent_view = None;
-        self.sidebar_preview_scroll_from_bottom = 0;
-        self.agent_page.reset();
+        if let Some(key) = self.agent_view.take() {
+            self.swap_agent_view(&key);
+            self.status = "Returned to session".to_owned();
+        }
     }
 
-    /// Open the agent page for `key` beside the sidebar.
+    /// The selected tab lends its draft to the composer and holds the session's draft until
+    /// the reader returns. A queue recovery still belongs to the session while a tab is open.
+    pub(super) fn swap_agent_draft(&mut self, key: &AgentKey) {
+        use std::mem::swap;
+        let draft = &mut self.agent_tabs[key].draft;
+        swap(&mut self.prompt, &mut draft.prompt);
+        swap(&mut self.cursor, &mut draft.cursor);
+        swap(&mut self.prompt_pastes, &mut draft.pastes);
+        swap(&mut self.prompt_paste_counter, &mut draft.paste_counter);
+        swap(&mut self.prompt_undo, &mut draft.undo);
+        swap(&mut self.prompt_redo, &mut draft.redo);
+        swap(&mut self.prompt_history_index, &mut draft.history_index);
+        swap(&mut self.prompt_history_draft, &mut draft.history_draft);
+        swap(&mut self.pending_images, &mut draft.images);
+        swap(&mut self.pending_image_source_bytes, &mut draft.image_bytes);
+    }
+
+    fn swap_agent_view(&mut self, key: &AgentKey) {
+        invalidate_clipboard_focus(self);
+        self.feedback_focused = false;
+        self.cancel_prompt_autocomplete();
+        self.reset_prompt_action();
+        self.prompt_vertical_column = None;
+        self.last_prompt_edit_was_word = false;
+        self.prompt_selection = None;
+        self.prompt_jump = None;
+        self.swap_agent_draft(key);
+        let tab = &mut self.agent_tabs[key];
+        std::mem::swap(&mut self.subagent_steer, &mut tab.steer);
+        std::mem::swap(&mut self.agent_page, &mut tab.page);
+        std::mem::swap(
+            &mut self.sidebar_preview_scroll_from_bottom,
+            &mut tab.scroll,
+        );
+    }
+
+    fn agent_tab_title(&self, key: &AgentKey) -> String {
+        let title = match key {
+            AgentKey::Run(id) => self.subagent_run(id).map(run_title),
+            AgentKey::Step { task_id, index } => self
+                .subagent_run(task_id)
+                .and_then(|run| run.steps.get(*index))
+                .map(|step| step.agent.clone()),
+            AgentKey::Workflow(id) => self
+                .workflow_runs
+                .iter()
+                .find(|run| run.id == *id)
+                .map(|run| workflow_title(self, run)),
+            AgentKey::Process(id) => self.background_process(id).map(process_title),
+            AgentKey::Team(id) => self.team_session(id).map(team_session_label),
+        };
+        sanitize_single_line(title.as_deref().unwrap_or("Agent"))
+    }
+
+    /// Open a sidebar entry immediately after the session's other tabs, or resume its own view.
     pub(crate) fn open_agent(&mut self, key: AgentKey) {
         self.select_agent(key.clone());
         if self.agent_view.as_ref() != Some(&key) {
+            self.blur_agents();
+            let title = self.agent_tab_title(&key);
+            self.agent_tabs.entry(key.clone()).or_default().title = title;
+            self.swap_agent_view(&key);
             self.agent_view = Some(key);
-            self.sidebar_preview_scroll_from_bottom = 0;
-            self.agent_page.reset();
         }
-        self.sidebar_focused = true;
+        self.sidebar_dismissed = false;
+        self.sidebar_focused = self.subagent_steer.is_none();
         self.status = page_status(self);
+    }
+
+    /// Closing a view never stops the session or its running work.
+    pub(crate) fn close_agent_tab(&mut self, key: &AgentKey) {
+        if self.agent_view.as_ref() == Some(key) {
+            self.blur_agents();
+        }
+        self.agent_tabs.shift_remove(key);
     }
 
     /// The page above `view` and the entry `view` is on it: a run's overview above one of its
@@ -745,8 +826,7 @@ impl App {
         }
     }
 
-    /// Leave the page for the one above it, on the entry the reader came from, or close it at the
-    /// top.
+    /// Return to the parent entry or the session's sidebar, keeping the tab open.
     fn leave_agent_page(&mut self, view: &AgentKey) {
         if let Some((parent, entry)) = self.parent_page(view) {
             self.open_agent(parent);
@@ -754,9 +834,8 @@ impl App {
             self.agent_page.reveal = true;
             return;
         }
-        self.agent_view = None;
-        self.sidebar_preview_scroll_from_bottom = 0;
-        self.agent_page.reset();
+        self.blur_agents();
+        self.sidebar_focused = self.subagent_steer.is_none();
         self.status = agents_status(self);
     }
 
@@ -1303,8 +1382,7 @@ impl App {
         }
     }
 
-    /// A click on the sidebar entry `key`: it selects the entry and focuses the sidebar, and a
-    /// second click on it opens it.
+    /// A second click opens the entry. When already reading an agent, one click opens another.
     pub(crate) fn click_agent(&mut self, key: AgentKey) -> Option<Action> {
         let now = Instant::now();
         let double = self.sidebar_last_click.as_ref().is_some_and(|(last, at)| {
@@ -1316,7 +1394,7 @@ impl App {
         } else {
             self.focus_agents()
         };
-        if double {
+        if double || self.agent_view.is_some() {
             self.open_agent(key);
         } else {
             self.select_agent(key);

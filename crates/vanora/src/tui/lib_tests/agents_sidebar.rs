@@ -463,7 +463,7 @@ fn scrolling_an_agent_page_shows_its_scrollbar_beside_the_sidebar() {
 }
 
 #[test]
-fn keys_walk_the_entries_and_open_the_agent_page() {
+fn keys_walk_the_entries_and_switch_between_agent_tabs() {
     let mut app = agents_app();
     let focus = handle_key(
         &mut app,
@@ -497,14 +497,35 @@ fn keys_walk_the_entries_and_open_the_agent_page() {
     handle_key(&mut app, key(KeyCode::Home), 80);
     handle_key(&mut app, key(KeyCode::Enter), 80);
     assert_eq!(app.agent_view, Some(AgentKey::Run("solo".to_owned())));
+    handle_key(&mut app, key(KeyCode::Char('e')), 80);
+    handle_key(&mut app, key(KeyCode::Up), 80);
     // The page follows `]` to the next agent and keeps the keys.
     handle_key(&mut app, key(KeyCode::Char(']')), 80);
     assert_eq!(app.agent_view, Some(AgentKey::Run("batch".to_owned())));
-    handle_key(&mut app, key(KeyCode::Esc), 80);
+    assert!(!app.agent_page.expand_all);
+    let previous = KeyEvent::new(KeyCode::PageUp, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+    assert!(matches!(
+        handle_key(&mut app, previous, 80),
+        Action::PreviousTab
+    ));
+    let mut tabs = vec![test_tab(1), test_tab(2)];
+    tabs[0].app = app;
+    let mut active = 0;
+    cycle_tab(&mut tabs, &mut active, false);
+    let app = &mut tabs[active].app;
+    assert_eq!(app.agent_view, Some(AgentKey::Run("solo".to_owned())));
+    assert!(app.agent_page.expand_all);
+    assert_eq!(app.sidebar_preview_scroll_from_bottom, 1);
+    handle_key(app, key(KeyCode::Esc), 80);
     assert_eq!(app.agent_view, None);
     assert!(app.sidebar_focused);
-    handle_key(&mut app, key(KeyCode::Esc), 80);
+    handle_key(app, key(KeyCode::Esc), 80);
     assert!(!app.sidebar_focused);
+    cycle_tab(&mut tabs, &mut active, false);
+    assert_eq!(active, 1, "previous wraps to the other session");
+    cycle_tab(&mut tabs, &mut active, true);
+    assert_eq!(active, 0);
+    assert!(tabs[active].app.agent_view.is_none());
 }
 
 #[test]
@@ -561,6 +582,30 @@ fn steering_addresses_the_composer_to_the_run() {
     handle_key(&mut app, key(KeyCode::Char('s')), 80);
     assert_eq!(app.subagent_steer, None);
     assert!(app.status.contains("completed"), "{}", app.status);
+
+    // A queued session message can come back while the reader is drafting a steer.
+    let solo = AgentKey::Run("solo".to_owned());
+    app.open_agent(solo.clone());
+    handle_key(&mut app, key(KeyCode::Char('s')), 80);
+    app.insert_prompt_paste("agent draft");
+    app.handle_worker_event(UiEvent::QueueDraftRestored(QueueDraftRestore {
+        messages: vec!["session follow-up".to_owned()],
+        images: Vec::new(),
+        image_source_bytes: 0,
+        matched_requests: Vec::new(),
+        unmatched_messages: 0,
+        reason: QueueRestoreReason::Dequeue,
+    }));
+    app.blur_agents();
+    assert_eq!(app.prompt, "session follow-up");
+    assert!(app.subagent_steer.is_none());
+    app.open_agent(solo);
+    assert_eq!(app.prompt, "agent draft");
+    assert!(!app.sidebar_focused);
+    assert_eq!(
+        app.subagent_steer.unwrap().target,
+        SteerTarget::Run("solo".to_owned())
+    );
 }
 
 #[test]
@@ -1156,7 +1201,7 @@ fn a_press_outside_the_sidebar_and_its_page_gives_the_keys_back() {
     );
 
     // With the agent page open, a press on the page keeps the keys; one below it, on the
-    // editor, gives them back and closes the page.
+    // editor, gives them back and returns to the session.
     app.focus_agents();
     app.open_agent(AgentKey::Run("solo".to_owned()));
     lay_out_page(&mut app, 90, 10);
@@ -1450,8 +1495,14 @@ fn a_click_on_a_page_entry_opens_it() {
 }
 
 #[test]
-fn a_click_selects_an_entry_and_a_second_opens_it() {
-    let mut app = agents_app();
+fn a_click_selects_an_entry_and_a_second_opens_its_own_tab() {
+    let mut tabs = vec![test_tab(1)];
+    tabs[0].app = agents_app();
+    let app = &mut tabs[0].app;
+    app.set_prompt("session draft".to_owned());
+    app.transcript.push_str(&"session history\n".repeat(80));
+    settle_frames(app, &[], 0, 140, 24);
+    app.set_transcript_scroll(35);
     let entry = AgentKey::Step {
         task_id: "batch".to_owned(),
         index: 1,
@@ -1465,7 +1516,31 @@ fn a_click_selects_an_entry_and_a_second_opens_it() {
     assert_eq!(app.selected_agent(), Some(entry.clone()));
     assert_eq!(app.agent_view, None);
     app.click_agent(entry.clone());
-    assert_eq!(app.agent_view, Some(entry));
+    assert_eq!(app.agent_view.as_ref(), Some(&entry));
+    let (_, mut frame) = draw_rows(&tabs[0].app, &tabs, 140, 24);
+    assert_eq!(frame.tabs.len(), 2, "the session stays beside the agent");
+    conversation::after_frame(
+        &mut tabs[0].app,
+        &mut frame,
+        &mut conversation::PaintedScroll::default(),
+    );
+    let mut active = 0;
+    let session = &frame.tabs[0];
+    select_tab(&mut tabs, &mut active, session.index, session.agent.clone());
+    assert_eq!(tabs[active].app.prompt, "session draft");
+    assert_eq!(tabs[active].app.scroll_from_bottom, 35);
+    let (_, session_frame) = draw_rows(&tabs[active].app, &tabs, 140, 24);
+    assert!(session_frame.agent_page.is_none());
+    let agent = &session_frame.tabs[1];
+    select_tab(&mut tabs, &mut active, agent.index, agent.agent.clone());
+    assert_eq!(tabs[active].app.agent_view, Some(entry.clone()));
+    let (_, resumed) = draw_rows(&tabs[active].app, &tabs, 140, 24);
+    assert_eq!(resumed.tabs.len(), 2, "reopening reuses the tab");
+    tabs[active].app.close_agent_tab(&entry);
+    let (_, closed) = draw_rows(&tabs[active].app, &tabs, 140, 24);
+    assert_eq!(closed.tabs.len(), 1);
+    assert!(closed.agent_page.is_none());
+    assert_eq!(tabs[active].app.prompt, "session draft");
 }
 
 #[test]
@@ -1475,7 +1550,7 @@ fn a_finished_run_is_marked_new_unless_its_page_is_open() {
     for run in &mut finished {
         run.status = BackgroundSubagentStatus::Completed;
     }
-    app.agent_view = Some(AgentKey::Run("solo".to_owned()));
+    app.open_agent(AgentKey::Run("solo".to_owned()));
     app.handle_worker_event(UiEvent::SubagentRuns(finished));
     assert!(app.unread_subagent_runs.contains("batch"));
     assert!(!app.unread_subagent_runs.contains("solo"));

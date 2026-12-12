@@ -862,7 +862,7 @@ impl SessionMode {
             && let SessionResumeTarget::Id(id) = target
             && let Some(position) = existing_local_tab(tabs, Some(id))
         {
-            *active_tab = position;
+            select_tab(tabs, active_tab, position, None);
             return;
         }
         let requester = &mut tabs[*active_tab];

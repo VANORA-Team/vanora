@@ -35,7 +35,7 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     if trust_prompt::workspace_dialog_open(app) {
         return Target::Ignored;
     }
-    if app.history_search.is_some() {
+    if history_search::visible(app).is_some() {
         return Target::HistorySearch;
     }
     if let Some(panel) = &app.plugin_panel {

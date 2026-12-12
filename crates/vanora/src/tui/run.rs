@@ -1939,6 +1939,7 @@ async fn run_with_args(
             let app = &mut tabs[active_tab].app;
             if !trust_dialog_open
                 && !switches_tab
+                && app.agent_view.is_none()
                 && matches!(
                     &terminal_event,
                     Event::Key(_) | Event::Mouse(_) | Event::Paste(_)
@@ -1964,8 +1965,8 @@ async fn run_with_args(
                         };
                         if let Some(position) = existing {
                             tabs[active_tab].app.search_open = Some(pick);
+                            select_tab(&mut tabs, &mut active_tab, position, None);
                             open_search_pick(&mut tabs, search_tab, position, false);
-                            active_tab = position;
                         } else {
                             let entry = pick.entry_id;
                             let session = pick.session_id;
@@ -2822,7 +2823,9 @@ async fn run_with_args(
                             );
                         }
                         Action::CloseTab => {
-                            if close_tab_at(
+                            if let Some(key) = tabs[active_tab].app.agent_view.clone() {
+                                tabs[active_tab].app.close_agent_tab(&key);
+                            } else if close_tab_at(
                                 active_tab,
                                 &mut tabs,
                                 &mut active_tab,
@@ -2865,14 +2868,8 @@ async fn run_with_args(
                                 reset_double_key_timers(&mut tabs[active_tab].app);
                             }
                         }
-                        Action::NextTab => {
-                            active_tab = (active_tab + 1) % tabs.len();
-                            reset_double_key_timers(&mut tabs[active_tab].app);
-                        }
-                        Action::PreviousTab => {
-                            active_tab = active_tab.checked_sub(1).unwrap_or(tabs.len() - 1);
-                            reset_double_key_timers(&mut tabs[active_tab].app);
-                        }
+                        Action::NextTab => cycle_tab(&mut tabs, &mut active_tab, true),
+                        Action::PreviousTab => cycle_tab(&mut tabs, &mut active_tab, false),
                         Action::CycleModel(direction) => {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
                             cycle_tui_model(&mut tabs[active_tab].app, &setting_tx, direction);
@@ -3817,10 +3814,12 @@ async fn run_with_args(
                         tabs[active_tab].app.band_path_selection = None;
                         // A press outside the sidebar and its page gives the keys back to the
                         // composer before it does whatever else it does there.
-                        if tabs[active_tab].app.press_outside_agents(
-                            last_rows.sidebar.contains(mouse.column, mouse.row),
-                            mouse.row,
-                        ) {
+                        if mouse.row != last_rows.tab_strip_row
+                            && tabs[active_tab].app.press_outside_agents(
+                                last_rows.sidebar.contains(mouse.column, mouse.row),
+                                mouse.row,
+                            )
+                        {
                             changed = true;
                         }
                         // A docked picker keeps a press on its own rows: the press selected the
@@ -3930,18 +3929,16 @@ async fn run_with_args(
                             )
                             .await;
                         } else if mouse.row == last_rows.tab_strip_row
-                            && let Some((index, close)) = tab_hits
+                            && let Some(hit) = tab_hits
                                 .iter()
                                 .find(|hit| mouse.column >= hit.start && mouse.column <= hit.end)
-                                .map(|hit| {
-                                    (
-                                        hit.index,
-                                        mouse.column >= hit.close_start
-                                            && mouse.column <= hit.close_end,
-                                    )
-                                })
                         {
-                            if close {
+                            let index = hit.index;
+                            if !(hit.close_start..=hit.close_end).contains(&mouse.column) {
+                                select_tab(&mut tabs, &mut active_tab, index, hit.agent.clone());
+                            } else if let Some(key) = &hit.agent {
+                                tabs[index].app.close_agent_tab(key);
+                            } else {
                                 let mode = hosts.mode(&tabs[index]);
                                 if close_tab_at(
                                     index,
@@ -3957,9 +3954,6 @@ async fn run_with_args(
                                 {
                                     break 'session;
                                 }
-                            } else {
-                                active_tab = index;
-                                reset_double_key_timers(&mut tabs[active_tab].app);
                             }
                         } else if let Some(editor) = last_rows.editor_input
                             && editor.contains(mouse)
@@ -4243,7 +4237,7 @@ async fn run_with_args(
                     .app
                     .adopt_agent_page_frame(last_rows.agent_page.clone());
                 // Remember the frame's geometry so input scrolls from the position it painted.
-                if tabs[active_tab].app.history_search.is_none()
+                if history_search::visible(&tabs[active_tab].app).is_none()
                     && !matches!(
                         tabs[active_tab].app.host_picker,
                         Some(hosts::HostPicker::ShowInvitation(_))

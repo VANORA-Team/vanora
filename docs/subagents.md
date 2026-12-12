@@ -255,7 +255,7 @@ Sections (omitted when empty):
 | `Ctrl-B` | Open/focus sidebar or return focus to prompt | Same |
 | `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `Home`/`End` | Select entry | Scroll |
 | `n`/`p`, `Tab`/`Shift-Tab` | — | Next / previous entry |
-| `Enter`, `→` | Open agent page | Expand/collapse focused entry or open nested run |
+| `Enter`, `→` | Open entry in a tab | Expand/collapse focused entry or open nested run in a tab |
 | `Space` | Toggle inline conversation preview | Same as `Enter` |
 | `e` | — | Expand/collapse all entries |
 | `[` / `]` | — | Previous / next agent in sidebar |
@@ -266,7 +266,14 @@ Sections (omitted when empty):
 | `Alt+C` then `Ctrl+X` | — | Focus and copy full diagnostic text |
 | `Esc` | Return focus to prompt | Unfocus entry → parent page → sidebar |
 
-Agent pages open beside the sidebar with incremental live updates and follow
+Double-click a sidebar entry or press `Enter` to open it in a tab beside its
+session. Opening it again selects the same tab. Each tab remembers its scroll
+position, expanded entries, and message draft. Use `Ctrl+Tab` and
+`Ctrl+Shift+Tab` to switch tabs. `Esc` goes back and leaves the tab open.
+`Ctrl+Shift+W` or the tab's `×` closes the view and leaves the run working.
+Closing the session closes its agent tabs too.
+
+Agent pages show incremental live updates beside the sidebar and follow
 the **Fullscreen scrollbar** setting:
 
 - **Single agent:** metrics and full ordered history (turns, prompts,

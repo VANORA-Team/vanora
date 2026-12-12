@@ -45,7 +45,7 @@ fn prompt_overlay_open(app: &App) -> bool {
 }
 
 pub(crate) fn prompt_editor_active(app: &App) -> bool {
-    if prompt_overlay_open(app) {
+    if app.sidebar_focused || prompt_overlay_open(app) {
         return false;
     }
     match app.state {
@@ -2540,6 +2540,20 @@ pub(crate) fn search_owns_input(app: &App) -> bool {
         && !tui_plugins::is_open(app)
 }
 
+fn tab_shortcut(keymap: &keymap::Keymap, key: &KeyEvent) -> Option<Action> {
+    if keymap.matches(key, keymap::TAB_NEXT) {
+        Some(Action::NextTab)
+    } else if keymap.matches(key, keymap::TAB_PREVIOUS) {
+        Some(Action::PreviousTab)
+    } else if keymap.matches(key, keymap::TAB_NEW) {
+        Some(Action::NewTab)
+    } else if keymap.matches(key, keymap::TAB_CLOSE) {
+        Some(Action::CloseTab)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Action {
     let keymap = app.keymap.current();
     if app.goal_creation_request.is_some() {
@@ -2691,6 +2705,9 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     // answered the keys go back to the sidebar or the page the reader was on.
     let awaiting_reader = app.state == RunState::AwaitingInteraction;
     if app.sidebar_focused && !awaiting_reader {
+        if let Some(action) = tab_shortcut(&keymap, &key) {
+            return action;
+        }
         return app.handle_agents_key(key);
     }
     if app.subagent_steer.is_some() && key.code == KeyCode::Esc {
@@ -4494,17 +4511,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             app.set_transcript_scroll(scrolled);
             return Action::None;
         }
-        if keymap.matches(&key, keymap::TAB_NEXT) {
-            return Action::NextTab;
-        }
-        if keymap.matches(&key, keymap::TAB_PREVIOUS) {
-            return Action::PreviousTab;
-        }
-        if keymap.matches(&key, keymap::TAB_NEW) {
-            return Action::NewTab;
-        }
-        if keymap.matches(&key, keymap::TAB_CLOSE) {
-            return Action::CloseTab;
+        if let Some(action) = tab_shortcut(&keymap, &key) {
+            return action;
         }
         if keymap.matches(&key, keymap::TOOLS_EXPAND) {
             return Action::ToggleToolDetails;

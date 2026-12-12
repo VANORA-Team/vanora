@@ -434,6 +434,13 @@ pub(crate) fn available(tab: &Tab) -> bool {
     }
 }
 
+/// History search stays on the session tab while a sibling agent tab is selected.
+pub(crate) fn visible(app: &App) -> Option<&Browser> {
+    app.history_search
+        .as_ref()
+        .filter(|_| app.agent_view.is_none())
+}
+
 /// Open the history search over the tab, searching a non-empty query immediately.
 pub(crate) fn open(
     tab: &mut Tab,
@@ -460,6 +467,7 @@ pub(crate) fn open(
     };
     match browser {
         Ok(mut browser) => {
+            tab.app.blur_agents();
             let query = sanitize_single_line(query.trim());
             if !query.is_empty() {
                 browser.page.query.insert(&query);
