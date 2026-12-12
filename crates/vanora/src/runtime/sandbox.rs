@@ -447,8 +447,7 @@ impl ToolCommandExecutor for RefusedCommandExecutor {
 /// Command executor backed by the OS sandbox.
 pub struct SandboxCommandExecutor {
     config: Arc<SandboxAuthority>,
-    /// The mode new commands run under. Switching it leaves running sessions alone: a
-    /// process that already started keeps the confinement it was given.
+    /// New commands use this mode. A downgrade also retires broader sessions.
     mode: Arc<StdMutex<SandboxMode>>,
     sessions: Arc<StdMutex<HashMap<String, Arc<SandboxSession>>>>,
     tracker: crate::runtime::tool_command::BackgroundProcessTracker,
@@ -730,16 +729,15 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             );
             let config = Arc::clone(&self.config);
             let pool = Arc::clone(&self.pool);
-            self.tracker
-                .register(&id, &request.command, request.working_directory.as_str());
             let shared = Arc::new(SandboxSessionShared::new(id.clone(), self.tracker.clone()));
             let worker_shared = Arc::clone(&shared);
             let (input, input_rx) = mpsc::unbounded_channel();
-            let command = request.command.clone();
-            let working_directory = request.working_directory.clone();
+            let command = request.command;
+            let working_directory = request.working_directory;
             let tty = request.tty;
             let timeout = request.timeout;
             let mode = self.current_mode();
+            let active_mode = Arc::clone(&self.mode);
             let stop = StopOnDrop::new();
             let aborted = stop.flag();
             let session = tokio::task::spawn_blocking(move || -> Result<SandboxSession> {
@@ -752,23 +750,30 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
                 let cancelled = || {
                     aborted.load(Ordering::Acquire)
                         || grant.as_ref().is_some_and(|g| g.lifetime.is_cancelled())
+                        || mode.is_more_permissive_than(
+                            *active_mode.lock().unwrap_or_else(PoisonError::into_inner),
+                        )
                 };
                 let sandbox =
                     CommandSandbox::acquire(&config, &pool, mode, grant.clone(), cancelled)?
                         .context("no sandbox is available for the command session")?;
-                let command = sandbox_command(&config, &command, &working_directory, tty, timeout)
+                let launch = sandbox_command(&config, &command, &working_directory, tty, timeout)
                     .network(effective_network(&config, grant.as_deref()));
                 if let Some(grant) = &grant {
                     grant.verify()?;
                 }
-                let handle = match sandbox.instance.run_unless(&command, cancelled) {
+                let handle = match sandbox.instance.run_unless(&launch, cancelled) {
                     Ok(handle) => handle,
                     Err(error) => {
                         sandbox.release(start_error_keeps_the_session(&error));
                         return Err(start_error(error));
                     }
                 };
-                let worker = spawn_session_worker(handle, sandbox, worker_shared, input_rx)?;
+                shared
+                    .tracker
+                    .register(&shared.id, &command, working_directory.as_str());
+                let worker = spawn_session_worker(handle, sandbox, worker_shared, input_rx)
+                    .inspect_err(|_| shared.tracker.remove(&shared.id))?;
                 Ok(SandboxSession {
                     grant,
                     mode,
@@ -780,17 +785,22 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             .await
             .context("sandbox session task failed")??;
             let session = Arc::new(session);
-            {
-                let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-                prune_sessions(&mut sessions, None);
-                sessions.insert(id.clone(), Arc::clone(&session));
-            }
             let mut guard = StartedSandboxSessionGuard {
                 id: id.clone(),
                 session: Arc::clone(&session),
                 sessions: Arc::clone(&self.sessions),
                 armed: true,
             };
+            {
+                let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                // A downgrade may have swept the registry while the OS was
+                // starting this process. The guard cancels it on rejection.
+                if mode.is_more_permissive_than(self.current_mode()) {
+                    bail!("the session's permission settings changed");
+                }
+                prune_sessions(&mut sessions, None);
+                sessions.insert(id.clone(), Arc::clone(&session));
+            }
             let snapshot = session
                 .shared
                 .snapshot_after(&id, request.initial_wait)
