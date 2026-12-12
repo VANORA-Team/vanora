@@ -13,7 +13,6 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            gnu: x86_64-linux-gnu
           - target: aarch64-unknown-linux-gnu
             gnu: aarch64-linux-gnu
           - target: loongarch64-unknown-linux-gnu
@@ -33,14 +32,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install cross compiler
-        if: matrix.target != 'x86_64-unknown-linux-gnu'
+        if: matrix.gnu
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-${{ matrix.gnu }} g++-${{ matrix.gnu }}
+          echo "CROSS_COMPILE=${{ matrix.gnu }}-" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-C linker=${{ matrix.gnu }}-gcc" >> "$GITHUB_ENV"
       - name: Build binary
-        env:
-          CROSS_COMPILE: ${{ matrix.gnu }}-
-          RUSTFLAGS: -C linker=${{ matrix.gnu }}-gcc
         run: python3 scripts/build-release.py --target "$TARGET"
       - name: Package archive
         run: |
