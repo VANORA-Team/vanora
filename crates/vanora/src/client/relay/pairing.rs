@@ -76,6 +76,22 @@ impl RelayPairingCode {
         device_name: String,
         resolve_account_token: RelayAccountToken,
     ) -> Result<(String, RelayHostCredentials)> {
+        self.pair_with_seed(
+            settings,
+            device_name,
+            resolve_account_token,
+            random_bytes()?,
+        )
+        .await
+    }
+
+    pub(crate) async fn pair_with_seed(
+        self,
+        settings: &RelaySettings,
+        device_name: String,
+        resolve_account_token: RelayAccountToken,
+        device_seed: [u8; 32],
+    ) -> Result<(String, RelayHostCredentials)> {
         let settings = settings.clone().validate()?;
         let invite_key = self.invite_key()?;
         let address = service_url(&settings.url)?;
@@ -127,7 +143,6 @@ impl RelayPairingCode {
         );
         validate_pairing_name(&invitation.name)?;
         let tls = tls::pinned_loopback_tls(&invitation.certificate)?;
-        let device_seed = random_bytes()?;
         let device_key = signing_key(&device_seed)?;
         let request = RelayPairingRequest::new(device_name, &invitation.challenge, &device_key);
         let http = http_client_builder()
@@ -188,6 +203,10 @@ pub struct RelayPairingRequest {
 }
 
 impl RelayPairingRequest {
+    pub(crate) fn signed(device_name: String, challenge: &str, seed: &[u8; 32]) -> Result<Self> {
+        Ok(Self::new(device_name, challenge, &signing_key(seed)?))
+    }
+
     fn new(device_name: String, challenge: &str, device: &Ed25519KeyPair) -> Self {
         let signature = device.sign(&Self::transcript(challenge, &device_name));
         Self {

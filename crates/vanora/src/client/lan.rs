@@ -13,14 +13,13 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use data_encoding::HEXLOWER;
 use reqwest::Url;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::ClientConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::client::{
-    LanPairingCode, RemoteServerClient, RemoteServerHttpError, build_tls_config,
-    http_client_builder,
+    LanPairingCode, RemoteServerClient, RemoteServerHttpError, http_client_builder,
     lan_discovery::{LanPairingLink, fill_random},
-    parse_ca_certificates,
+    relay::{RelayPairingRequest, tls::pinned_ip_tls},
 };
 
 const INVITE_PREFIX: &str = "vanora-lan:";
@@ -97,6 +96,26 @@ impl LanInvitation {
             bearer_token: response.bearer_token,
         })
     }
+
+    pub(crate) async fn pair_with_seed(
+        self,
+        device_name: String,
+        seed: &[u8; 32],
+    ) -> Result<LanHostCredentials> {
+        self.validate()?;
+        let client =
+            RemoteServerClient::with_lan_certificate(&self.url, &self.code, &self.certificate)?;
+        let request = RelayPairingRequest::signed(device_name, &self.code, seed)?;
+        let endpoint = client.endpoint(&["v2", "lan", "pair"])?;
+        let response: PairingResponse = client
+            .get_json(client.http.post(endpoint).json(&request))
+            .await?;
+        Ok(LanHostCredentials {
+            url: self.url,
+            certificate: self.certificate,
+            bearer_token: response.bearer_token,
+        })
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -107,6 +126,14 @@ pub struct LanHostCredentials {
 }
 
 impl LanHostCredentials {
+    pub(crate) fn certificate(&self) -> &str {
+        &self.certificate
+    }
+
+    pub(crate) fn parts(&self) -> (&str, &str, &str) {
+        (&self.url, &self.certificate, &self.bearer_token)
+    }
+
     pub fn client(&self) -> Result<RemoteServerClient> {
         RemoteServerClient::with_lan_certificate(&self.url, &self.bearer_token, &self.certificate)
     }
@@ -166,14 +193,12 @@ impl RemoteServerClient {
         if !(url.scheme() == "https" && url.host_str() == Some("127.0.0.1")) {
             endpoint_address(server_url)?;
         }
-        let mut anchors = parse_ca_certificates(certificate.as_bytes())?;
-        ensure!(
-            anchors.len() == 1,
-            "LAN pairing requires exactly one host certificate"
-        );
-        let mut roots = RootCertStore::empty();
-        roots.add(anchors.remove(0))?;
-        Self::with_pairing_tls(server_url, token, build_tls_config(roots)?)
+        let ip = url
+            .host_str()
+            .context("missing Core IP address")?
+            .trim_matches(['[', ']'])
+            .parse()?;
+        Self::with_pairing_tls(server_url, token, pinned_ip_tls(certificate, ip)?)
     }
 
     pub(crate) fn with_pairing_tls(
