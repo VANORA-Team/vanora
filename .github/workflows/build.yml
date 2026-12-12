@@ -1,0 +1,196 @@
+name: Build
+
+on:
+  workflow_call:
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            gnu: x86_64-linux-gnu
+          - target: aarch64-unknown-linux-gnu
+            gnu: aarch64-linux-gnu
+          - target: loongarch64-unknown-linux-gnu
+            gnu: loongarch64-linux-gnu
+          - target: riscv64gc-unknown-linux-gnu
+            gnu: riscv64-linux-gnu
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cross compiler
+        if: matrix.target != 'x86_64-unknown-linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-${{ matrix.gnu }} g++-${{ matrix.gnu }}
+      - name: Build binary
+        env:
+          CROSS_COMPILE: ${{ matrix.gnu }}-
+          RUSTFLAGS: -C linker=${{ matrix.gnu }}-gcc
+        run: python3 scripts/build-release.py --target "$TARGET"
+      - name: Package archive
+        run: |
+          python3 scripts/release-metadata.py dist
+          install -m 755 "target/$TARGET/release/vanora" dist/vanora
+          tar -czf "target/vanora-$TARGET.tar.gz" -C dist vanora LICENSE THIRD_PARTY_NOTICES.md SOURCE.txt third-party-licenses
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vanora-${{ matrix.target }}
+          path: target/vanora-${{ matrix.target }}.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+  macos:
+    name: macOS (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          - target: x86_64-apple-darwin
+            runner: macos-26-intel
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build binary
+        run: python3 scripts/build-release.py --target "$TARGET"
+      - name: Package installer
+        env:
+          VANORA_MACOS_HELPER_SIGNING_IDENTITY: ${{ vars.VANORA_MACOS_HELPER_SIGNING_IDENTITY }}
+          VANORA_MACOS_INSTALLER_SIGNING_IDENTITY: ${{ vars.VANORA_MACOS_INSTALLER_SIGNING_IDENTITY }}
+        run: >-
+          bash crates/vanora/src/desktop/macos/build-installer.sh
+          "target/$TARGET/release/vanora" "target/vanora-$TARGET.pkg"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vanora-${{ matrix.target }}
+          path: target/vanora-${{ matrix.target }}.pkg
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+  windows:
+    name: Windows (${{ matrix.target }})
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build binary
+        shell: bash
+        run: python scripts/build-release.py --target "$TARGET"
+      - name: Package binary
+        shell: bash
+        run: |
+          python scripts/release-metadata.py dist
+          cp "target/$TARGET/release/vanora.exe" dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vanora-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  termux:
+    name: Termux (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-linux-android, x86_64-linux-android]
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install libclang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libclang-dev
+      - name: Build binary
+        run: bash scripts/build-termux.sh "$TARGET"
+      - name: Package archive
+        run: bash scripts/package-termux.sh "$TARGET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vanora-${{ matrix.target }}
+          path: target/vanora-${{ matrix.target }}.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+  termux-universal:
+    name: Termux Universal
+    needs: termux
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: vanora-aarch64-linux-android
+          path: target
+      - uses: actions/download-artifact@v8
+        with:
+          name: vanora-x86_64-linux-android
+          path: target
+      - name: Package universal archive
+        run: bash scripts/package-termux.sh universal
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vanora-universal-linux-android
+          path: target/vanora-universal-linux-android.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14

@@ -1,0 +1,63 @@
+name: Test
+
+on:
+  workflow_call:
+
+jobs:
+  workspace:
+    name: Workspace
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test Vanora and the plugin SDK
+        run: cargo test --workspace --locked --no-fail-fast
+      - name: Test Teahouse
+        run: cargo test --manifest-path crates/teahouse/Cargo.toml --locked
+      - name: Test Tenon
+        run: cargo test --manifest-path crates/tenon/Cargo.toml --locked
+
+  platform:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Linux
+            runner: ubuntu-latest
+            packages: -p linux-agent-sandbox -p agent-sandbox-core
+          - platform: macOS
+            runner: macos-latest
+            packages: -p macos-agent-sandbox
+          - platform: Windows
+            runner: windows-latest
+            packages: -p windows-agent-sandbox -p agent-sandbox-core
+            test-args: -- --test-threads=1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        id: toolchain
+      - uses: Swatinem/rust-cache@v2
+      - name: Test macOS integration
+        if: runner.os == 'macOS'
+        run: cargo test -p vanora --lib macos --locked
+      # Concurrent Git Bash and AppContainer launches can exhaust the credential deadline.
+      - name: Test Windows integration
+        if: runner.os == 'Windows'
+        run: cargo test -p vanora --lib windows --locked -- --test-threads=1
+      - name: Test the native sandbox
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        working-directory: crates/vanora-sandbox
+        run: >-
+          cargo test -p agent-sandbox ${{ matrix.packages }}
+          --locked --no-fail-fast ${{ matrix.test-args }}

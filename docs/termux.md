@@ -12,8 +12,8 @@ See [OS sandbox and default permissions](sandbox.md#default-permissions).
 
 ## Install the CI build
 
-Run `uname -m` in Termux and choose an artifact from a successful **Rust CI**
-run for a revision you trust.
+Run `uname -m` in Termux, then download the matching artifact from
+[Rust CI](https://github.com/VANORA-Team/vanora/actions/workflows/ci.yml).
 
 | Device | Artifact |
 | --- | --- |
