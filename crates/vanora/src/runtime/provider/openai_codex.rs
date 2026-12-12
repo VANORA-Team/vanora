@@ -1102,7 +1102,7 @@ impl OpenAiCodexResponsesProvider {
         macro_rules! finish_stream_error {
             ($error:expr) => {{
                 let error = $error;
-                accumulator.record_error(format!("{error:#}"), codex_request_cancelled(options));
+                accumulator.record_stream_error(error, codex_request_cancelled(options));
                 clear_websocket_session(&mut state);
                 return Ok(accumulator.finish());
             }};
@@ -1531,7 +1531,7 @@ impl OpenAiCodexResponsesProvider {
                 return Err(error);
             }
             if let Err(error) = stream_result {
-                accumulator.record_error(format!("{error:#}"), codex_request_cancelled(options));
+                accumulator.record_stream_error(error, codex_request_cancelled(options));
             }
             if codex_request_cancelled(options) {
                 accumulator.record_error("OpenAI Codex request was aborted".to_owned(), true);
@@ -2574,6 +2574,7 @@ struct CodexStreamAccumulator {
     response_model: Option<String>,
     raw_stop_reason: Option<String>,
     error_message: Option<String>,
+    stream_error: Option<anyhow::Error>,
     end_turn: Option<bool>,
     diagnostics: Vec<PiAssistantMessageDiagnostic>,
     stream_started: bool,
@@ -2632,6 +2633,11 @@ impl CodexStreamAccumulator {
         self.error_message = Some(message);
         self.stop_reason = Some(if aborted { "aborted" } else { "error" }.to_owned());
         self.saw_terminal_response = true;
+    }
+
+    fn record_stream_error(&mut self, error: anyhow::Error, aborted: bool) {
+        self.record_error(format!("{error:#}"), aborted);
+        self.stream_error = Some(error);
     }
 
     fn consume(
@@ -3067,6 +3073,7 @@ impl CodexStreamAccumulator {
                 response_model: self.response_model,
                 raw_stop_reason: self.raw_stop_reason,
                 error_message: self.error_message,
+                stream_error: self.stream_error,
                 end_turn: self.end_turn,
                 diagnostics: self.diagnostics,
                 ..Completion::default()

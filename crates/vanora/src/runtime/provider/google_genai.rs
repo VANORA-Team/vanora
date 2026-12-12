@@ -530,6 +530,7 @@ pub(super) fn google_genai_stream_error_completion(
         response_model,
         raw_stop_reason,
         error_message: Some(error.to_string()),
+        stream_error: Some(error),
         end_turn: None,
         ..Completion::default()
     }

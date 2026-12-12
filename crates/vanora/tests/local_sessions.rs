@@ -1527,6 +1527,71 @@ async fn rpc_goal_continuation_steers_a_prompt_typed_during_the_run() {
     drop(held_request);
 }
 
+#[tokio::test]
+async fn json_retries_a_disconnected_stream_without_replaying_partial_answers() -> anyhow::Result<()>
+{
+    let project = TestProject::new();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let models = project.write_model_config_at(&format!("http://{}/v1", listener.local_addr()?));
+    fs::create_dir_all(project.1.join(".vanora"))?;
+    fs::write(
+        project.1.join(".vanora/settings.json"),
+        r#"{"retry":{"baseDelayMs":0,"maxRetries":2,"provider":{"maxRetries":0}}}"#,
+    )?;
+    let mut command = tokio::process::Command::from(project.command());
+    command
+        .env("VANORA_MODELS_PATH", models)
+        .args([
+            "--mode",
+            "json",
+            "--provider",
+            PROVIDER,
+            "--model",
+            MODEL,
+            "hello",
+        ])
+        .kill_on_drop(true);
+    let output = command.output();
+    tokio::pin!(output);
+
+    // A broken HTTP body and a clean HTTP EOF halfway through an SSE event
+    // reach the session through different errors after the first text delta.
+    let partial = "data: {\"choices\":[{\"delta\":{\"content\":\"discard-this\"}}]}\n\n";
+    let truncated = format!("{partial}data: {{\"choices\":[");
+    let complete = "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    for (body, length) in [
+        (partial, partial.len() + 1),
+        (truncated.as_str(), truncated.len()),
+        (complete, complete.len()),
+    ] {
+        let (mut socket, _) = tokio::select! {
+            result = listener.accept() => result?,
+            result = &mut output => panic!("prompt ended before recovery: {:?}", result?),
+        };
+        let request = read_fixture_request(&mut socket).await;
+        let messages = request["messages"].to_string();
+        assert!(messages.contains("hello"));
+        assert!(!messages.contains("discard-this"));
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+        );
+        socket.write_all(response.as_bytes()).await?;
+    }
+    let records = successful_stdout(output.await?)
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(records.iter().any(|event| event["type"] == "auto_retry_end"
+        && event["success"] == true
+        && event["attempt"] == 2));
+    let last_turn = records
+        .iter()
+        .rfind(|event| event["type"] == "turn_end")
+        .unwrap();
+    assert_eq!(last_turn["message"]["content"][0]["text"], "recovered");
+    Ok(())
+}
+
 async fn read_fixture_request(socket: &mut tokio::net::TcpStream) -> Value {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut reader = BufReader::new(socket);

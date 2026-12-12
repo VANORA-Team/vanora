@@ -1005,7 +1005,7 @@ impl OpenAiProvider {
         if let Some(error) = provider_hook_error {
             return Err(error.context("OpenAI Responses provider stream hook"));
         }
-        if let Err(error) = stream_result {
+        if let Err(error) = &stream_result {
             let aborted = options
                 .signal
                 .as_ref()
@@ -1067,6 +1067,7 @@ impl OpenAiProvider {
             response_model,
             raw_stop_reason,
             error_message,
+            stream_error: stream_result.err(),
             // The public Responses adapter does not consume an explicit end_turn field.
             end_turn: None,
             provider_thinking_level: configuration_update_effort,

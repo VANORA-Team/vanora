@@ -945,6 +945,7 @@ fn emit_and_decode_plugin_completion(
         response_model: None,
         raw_stop_reason: None,
         error_message,
+        stream_error: None,
         end_turn: None,
         provider_thinking_level: None,
         diagnostics: Vec::new(),

@@ -1850,7 +1850,10 @@ impl AnthropicProvider {
             },
         )
         .await;
-        let mut stream_error = stream_result.err().map(|error| format!("{error:#}"));
+        let mut stream_error = stream_result
+            .as_ref()
+            .err()
+            .map(|error| format!("{error:#}"));
         if stream_error.is_none() && saw_message_start && !saw_message_stop {
             stream_error = Some("Anthropic stream ended before message_stop".to_owned());
         }
@@ -1916,6 +1919,7 @@ impl AnthropicProvider {
             response_model,
             raw_stop_reason,
             error_message: stop_error_message,
+            stream_error: stream_result.err(),
             diagnostics,
             ..Completion::default()
         };

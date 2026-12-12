@@ -1901,7 +1901,7 @@ pub(super) async fn generate_summary_with_system(
                             .error_message
                             .as_deref()
                             .unwrap_or("provider request failed"),
-                        None,
+                        completion.stream_error.as_ref(),
                         &retry_observation,
                         retry_attempt.saturating_add(1),
                         retry_policy,

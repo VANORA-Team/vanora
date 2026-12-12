@@ -6,7 +6,9 @@ use anyhow::Result;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::runtime::{AgentEvent, ProviderRequestOptions, ProviderResponse};
+use crate::runtime::{
+    AgentEvent, ProviderRequestOptions, ProviderResponse, ProviderTransportError,
+};
 
 use super::context::is_context_overflow_error;
 
@@ -113,13 +115,8 @@ pub(super) fn retry_delay_ms(
             },
         );
     let retryable_status = response.is_some_and(|response| is_retryable_status(response.status));
-    let retryable_transport_error = source_error.is_some_and(|source_error| {
-        source_error.chain().any(|cause| {
-            cause
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(|error| error.is_timeout() || error.is_connect())
-        })
-    });
+    let retryable_transport_error =
+        source_error.is_some_and(|error| error.chain().any(is_transport_failure));
     let retryable = match response_override {
         Some(false) => false,
         Some(true) => true,
@@ -210,6 +207,34 @@ fn is_retryable_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504 | 520 | 524)
 }
 
+fn is_transport_failure(cause: &(dyn std::error::Error + 'static)) -> bool {
+    use std::io::ErrorKind;
+    use tokio_tungstenite::tungstenite::{Error as WebSocketError, error::ProtocolError};
+
+    // Response::chunk wraps a failed body read in a decode error. Check the
+    // underlying body error so malformed provider data stays non-retryable.
+    if let Some(error) = cause.downcast_ref::<reqwest::Error>() {
+        return error.is_timeout() || error.is_connect() || error.is_body();
+    }
+    if let Some(error) = cause.downcast_ref::<std::io::Error>() {
+        return matches!(
+            error.kind(),
+            ErrorKind::ConnectionAborted
+                | ErrorKind::ConnectionReset
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::TimedOut
+        );
+    }
+    cause.is::<ProviderTransportError>()
+        || matches!(
+            cause.downcast_ref::<WebSocketError>(),
+            Some(WebSocketError::Protocol(
+                ProtocolError::ResetWithoutClosingHandshake
+            ))
+        )
+}
+
 fn is_retryable_error_text(error_text: &str) -> bool {
     // Mirrors pi-ai's RETRYABLE_PROVIDER_ERROR_PATTERN. Status codes and bare socket
     // codes need word boundaries, which the regex crate cannot express as lookaround,
@@ -226,6 +251,9 @@ fn is_retryable_error_text(error_text: &str) -> bool {
             r"|exceeded request buffer limit while retrying upstream",
             r"|unable to forward upstream|upstream.?request.?failed",
             r"|upstream_stream_read_error|stream was interrupted|http/?2 stream failed",
+            r"|error reading a body from connection|unexpected eof|broken pipe",
+            r"|(?:stream (?:event|chunk)|sse event [^:]+|pi messages event): eof while parsing",
+            r"|incomplete json segment at the end",
             r"|network.?error|connection.?error|connection.?refused|connection.?lost",
             r"|connection.?closed|other side closed|fetch failed",
             r"|request to \S+ failed, reason:|getaddrinfo",

@@ -743,7 +743,7 @@ impl AzureOpenAiResponsesProvider {
                 stream_result.await
             }
         };
-        if let Err(error) = stream_result {
+        if let Err(error) = &stream_result {
             let aborted = options
                 .signal
                 .as_ref()
@@ -799,6 +799,7 @@ impl AzureOpenAiResponsesProvider {
             response_model,
             raw_stop_reason,
             error_message,
+            stream_error: stream_result.err(),
             // The Azure Responses wrapper shares the public Responses contract;
             // Pi does not read an explicit end_turn field from this API.
             end_turn: None,

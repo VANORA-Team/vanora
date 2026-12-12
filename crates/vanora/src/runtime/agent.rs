@@ -1596,9 +1596,10 @@ async fn run_prompt_body(
         };
         let (retry_error_message, source_error) = match &completion {
             Err(error) => (Some(format!("{error:#}")), Some(error)),
-            Ok(completion) if completion.stop_reason.as_deref() == Some("error") => {
-                (completion.error_message.clone(), None)
-            }
+            Ok(completion) if completion.stop_reason.as_deref() == Some("error") => (
+                completion.error_message.clone(),
+                completion.stream_error.as_ref(),
+            ),
             _ => (None, None),
         };
         let retry_observation = retry_response.take();

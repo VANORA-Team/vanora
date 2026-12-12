@@ -1609,6 +1609,10 @@ pub(crate) struct Completion {
     /// Provider response error detail represented in Pi assistant messages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    /// Keep the cause of a partial response for retry decisions. Only the
+    /// display message belongs in the transcript and provider events.
+    #[serde(skip)]
+    pub stream_error: Option<anyhow::Error>,
     /// Whether the provider explicitly marked the response as ending the turn.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end_turn: Option<bool>,

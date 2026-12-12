@@ -283,6 +283,13 @@ directory for configuration, credentials, and sessions.
   `one-at-a-time`), `compaction.enabled`, and `retry.enabled` are captured per
   session at creation and restored on resume/fork (changes to auto-compaction
   and auto-retry save on the active branch).
+- **Automatic retries** are enabled by default. If the model stream disconnects
+  mid-reply, Vanora sends the request again without the partial answer. Clients
+  can discard the interrupted reply when `agent_end.willRetry` is true. The default
+  limit is three retries after delays of 2, 4, and 8 seconds. Use
+  `retry.maxRetries`, `retry.baseDelayMs`, and `retry.maxAgentDelayMs` to adjust
+  the limit, initial delay, and delay cap. Use `/auto-retry off` to disable
+  automatic retries in the current session.
 - **`notifications.taskCompletion`:** `background` (default — unfocused TUI,
   CLI, and RPC), `always`, or `off`. Uses `notify-send`/`kdialog`/`zenity` on
   Linux, `osascript` on macOS, and Windows toast APIs via PowerShell.

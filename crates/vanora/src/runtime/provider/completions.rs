@@ -1039,11 +1039,12 @@ impl OpenAiCompletionsProvider {
             Ok(())
         }
         .await;
-        let mut error_message = match stream_result {
+        let stream_error = match stream_result {
             Ok(()) => None,
             Err(error) if text_sink_error => return Err(error),
-            Err(error) => Some(format!("{error:#}")),
+            Err(error) => Some(error),
         };
+        let mut error_message = stream_error.as_ref().map(|error| format!("{error:#}"));
         let aborted = options
             .signal
             .as_ref()
@@ -1188,6 +1189,7 @@ impl OpenAiCompletionsProvider {
             response_model,
             raw_stop_reason: finish_reason,
             error_message,
+            stream_error,
             ..Completion::default()
         })
     }
