@@ -286,6 +286,16 @@ async fn resolve_provider_auth_sources(
             .as_ref()
             .and_then(|config| config.base_url.as_deref())
     });
+    if provider.id() == super::llama_cpp::ID {
+        let auth = resolve_llama_auth(
+            gateway,
+            explicit_api_key,
+            configured.as_ref().and_then(|c| c.api_key.as_deref()),
+            snapshot,
+        )
+        .await?;
+        return apply_model_config_auth(provider.id(), configured.as_ref(), auth).await;
+    }
     if let Some(api_key) = explicit_api_key {
         let resolved = resolve_provider_auth_without_model_config(
             provider.clone(),
@@ -375,6 +385,56 @@ pub async fn apply_configured_model_auth(
         resolved.request_options.headers = Some(headers);
     }
     Ok(resolved)
+}
+
+/// A router URL enables local inference even without a key. A generic cloud
+/// credential must never be forwarded to the local router.
+async fn resolve_llama_auth(
+    gateway: Option<&str>,
+    explicit_key: Option<String>,
+    configured_key: Option<&str>,
+    snapshot: Option<&StoredAuthSnapshot>,
+) -> Result<ResolvedProviderAuth> {
+    use super::llama_cpp::{ID, server_url};
+    let location = match snapshot {
+        Some(snapshot) => snapshot.location_for(ID),
+        None => auth_location_for(ID)?,
+    };
+    let stored = location.as_ref().and_then(|location| location.data.get(ID));
+    let scoped = stored.and_then(|stored| stored.get("env"));
+    let url = gateway
+        .map(str::to_owned)
+        .or_else(|| {
+            scoped
+                .and_then(|env| env["LLAMA_BASE_URL"].as_str())
+                .map(str::to_owned)
+        })
+        .or_else(|| env::var("LLAMA_BASE_URL").ok());
+    let Some(url) = url.filter(|url| !url.trim().is_empty()) else {
+        return Ok(ResolvedProviderAuth::default());
+    };
+    let url = server_url(&url)?;
+    let key = match explicit_key {
+        Some(key) => Some(key),
+        None => match stored
+            .and_then(|stored| stored["key"].as_str())
+            .or(configured_key)
+        {
+            Some(key) => resolve_config_value(key, scoped, None).await?,
+            None => None,
+        },
+    };
+    let api_key = key
+        .or_else(|| env::var("LLAMA_API_KEY").ok())
+        .filter(|key| !key.is_empty())
+        .unwrap_or_else(|| "local".to_owned());
+    Ok(ResolvedProviderAuth {
+        base_url: Some(format!("{url}/v1")),
+        configured: true,
+        api_key,
+        credential_type: Some("api_key".into()),
+        ..Default::default()
+    })
 }
 
 async fn resolve_provider_auth_without_model_config(

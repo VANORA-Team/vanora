@@ -201,6 +201,44 @@ async fn api_key_login_writes_expected_shape_and_preserves_other_entries() {
     }
 }
 
+// A local router permits an empty key, but a plain OpenAI model list cannot
+// safely be used for router discovery and must not replace a working login.
+#[tokio::test]
+async fn llama_cpp_saves_a_keyless_router_only_after_validation() -> anyhow::Result<()> {
+    let directory = TestDir::new();
+    let path = temp_auth_path(&directory);
+    let options = LoginOptions {
+        auth_path: Some(path.clone()),
+        ..Default::default()
+    };
+    let mut saved = None;
+    for (payload, valid) in [
+        (
+            json!({"data": [{"id": "local", "status": {"value": "loaded"}}]}),
+            true,
+        ),
+        (json!({"data": [{"id": "local"}]}), false),
+    ] {
+        let (root, server) = one_shot_json_server(200, payload.to_string()).await;
+        let endpoint = format!("{root}/v1/");
+        let result = perform_login(
+            "llama.cpp",
+            LoginAuthType::ApiKey,
+            &interaction(vec![&endpoint, ""], Arc::new(Mutex::new(Vec::new()))),
+            &options,
+        )
+        .await;
+        assert_eq!(result.is_ok(), valid, "{result:?}");
+        server.await?;
+        let data: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        if valid {
+            saved = Some(json!({"type": "api_key", "env": {"LLAMA_BASE_URL": root}}));
+        }
+        assert_eq!(data.get("llama.cpp"), saved.as_ref());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn empty_api_key_cancels_without_changing_the_auth_file() {
     let directory = TestDir::new();

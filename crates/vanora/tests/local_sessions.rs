@@ -1539,6 +1539,83 @@ async fn rpc_goal_continuation_steers_a_prompt_typed_during_the_run() {
     child.kill().await.expect("stop the held RPC child");
 }
 
+// The normal fixture uses an explicit model and a static catalog. A router
+// needs to discover the preset and its template before selecting a model.
+#[tokio::test]
+async fn llama_cpp_discovers_the_router_before_the_first_request() -> anyhow::Result<()> {
+    use axum::{
+        Json, Router,
+        extract::Query,
+        http::HeaderMap,
+        routing::{get, post},
+    };
+    use std::collections::HashMap;
+
+    let project = TestProject::new();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let base = format!("http://{}/proxy/v1/", listener.local_addr()?);
+    let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new()
+        .route("/proxy/models", get(|headers: HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer fixture-key");
+            Json(json!({"data": [
+                {"id": "a/draft:q4", "source": "cache", "status": {"value": "unloaded"}},
+                {"id": "decision", "status": {"value": "loaded"},
+                    "architecture": {"output_modalities": ["decisions"]}},
+                {"id": "qwen", "source": "preset", "status": {"value": "sleeping",
+                    "args": ["--hf-repo-draft", "A/Draft", "-c", "8192"]}}
+            ]}))
+        }))
+        .route("/proxy/props", get(|Query(query): Query<HashMap<String, String>>| async move {
+            if query.is_empty() {
+                return Json(json!({"models_autoload": true}));
+            }
+            assert_eq!(query["model"], "qwen");
+            assert_eq!(query["autoload"], "false");
+            Json(json!({"chat_template_caps": {"reasoning_effort_levels": ["none", "high"]}}))
+        }))
+        .route("/proxy/v1/chat/completions", post(move |Json(request): Json<Value>| async move {
+            requests.send(request).unwrap();
+            ([("content-type", "text/event-stream")],
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+        }));
+    let (close, closed) = tokio::sync::oneshot::channel();
+    let router = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = closed.await;
+            })
+            .await
+    });
+    let result = tokio::process::Command::from(project.command())
+        .env("LLAMA_BASE_URL", base)
+        .env("LLAMA_API_KEY", "fixture-key")
+        .args([
+            "--mode",
+            "json",
+            "--provider",
+            "llama.cpp",
+            "--thinking",
+            "high",
+            "hello",
+        ])
+        .output()
+        .await?;
+    close.send(()).unwrap();
+    router.await??;
+    successful_stdout(result);
+    let request = received.try_recv()?;
+    assert_eq!(request["model"], "qwen");
+    assert_eq!(
+        request["chat_template_kwargs"],
+        json!({
+            "enable_thinking": true, "reasoning_effort": "high"
+        })
+    );
+    assert!(request.get("reasoning_effort").is_none());
+    Ok(())
+}
+
 #[tokio::test]
 async fn json_retries_interrupted_streams_without_replaying_partial_answers() -> anyhow::Result<()>
 {

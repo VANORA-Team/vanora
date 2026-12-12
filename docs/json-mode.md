@@ -294,6 +294,15 @@ directory for configuration, credentials, and sessions.
   catalog from `/v1/config`. Bundled provider metadata is tracked in
   [`pi-catalog-manifest.json`](../crates/vanora/src/runtime/model_catalog/pi-catalog-manifest.json)
   and refreshed from `pi.dev`.
+- **llama.cpp** discovers chat and classifier models from a server running in
+  [router mode](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).
+  Use `/login llama.cpp` or set `LLAMA_BASE_URL` to the router URL, such as
+  `http://127.0.0.1:9931`. Set `LLAMA_API_KEY` if the server requires it.
+  Run `vanora --provider llama.cpp --mode json "hello"` to use a discovered
+  model. Vanora checks the templates of loaded and sleeping models to offer
+  supported thinking levels. Unloaded models appear when the router enables
+  automatic loading and retain their last known thinking settings. Use
+  `vanora update --models` to refresh the catalog.
 - **Google Interactions** uses `GEMINI_API_KEY` with
   `--provider google --api google-interactions --model gemini-4-hydrogen`.
   Vanora sends the full conversation with `store: false` and keeps the

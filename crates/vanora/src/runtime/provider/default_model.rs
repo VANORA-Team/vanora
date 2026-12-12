@@ -159,6 +159,26 @@ pub(crate) async fn configured_chat_models_with_auth_policy(
             }
             Err(error) => return Err(error),
         };
+        if provider.id() == super::llama_cpp::ID
+            && auth.configured
+            && provider.configured_runtime().is_none()
+            && !chat_models(provider.id())
+                .iter()
+                .any(|model| model.base_url == auth.base_url)
+        {
+            // Cold starts have no bundled local models. Only contact a router
+            // whose URL the user has explicitly configured.
+            let result =
+                crate::runtime::model_config::refresh_llama_catalog(&auth, &mut report_warning)
+                    .await;
+            if let Err(error) = result {
+                if has_provider_filter {
+                    return Err(error.into());
+                }
+                report_warning(format!("cannot discover llama.cpp models: {error:#}"));
+                continue;
+            }
+        }
         let models = configured_chat_models_for_provider(&provider, &auth, api_filter);
         if models.is_empty() {
             if provider.id() == super::vanora_api::ID
@@ -230,6 +250,10 @@ pub fn configured_chat_models_for_provider(
             .map(|runtime| runtime.models.clone())
             .unwrap_or_else(|| chat_models(provider.id()))
     };
+    if provider.id() == super::llama_cpp::ID && provider.configured_runtime().is_none() {
+        models.retain(|model| model.base_url == auth.base_url);
+        models.sort_by_key(ModelRecord::rank);
+    }
     if let Some(api) = api_filter {
         models.retain(|model| model.api == api.as_str());
     }

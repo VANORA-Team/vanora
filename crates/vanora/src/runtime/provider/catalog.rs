@@ -289,6 +289,15 @@ const PROVIDER_LIST: &[ProviderSpec] = &[
         image_apis: &[],
     },
     ProviderSpec {
+        id: super::llama_cpp::ID,
+        name: "llama.cpp",
+        base_url: Some("http://127.0.0.1:9931/v1"),
+        chat_apis: C,
+        api_key_env: &["LLAMA_API_KEY"],
+        classifier_apis: &["llama-cpp-classify", "typesafe-system-one"],
+        image_apis: &[],
+    },
+    ProviderSpec {
         id: "meta",
         name: "Meta",
         base_url: Some("https://api.meta.ai/v1"),

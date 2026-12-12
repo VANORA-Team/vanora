@@ -263,6 +263,15 @@ fn provider_status(
             source: "stored credential".to_owned(),
         });
     }
+    if provider_id == super::llama_cpp::ID {
+        return std::env::var("LLAMA_BASE_URL")
+            .ok()
+            .filter(|url| !url.trim().is_empty())
+            .map(|_| LoginCredentialStatus {
+                auth_type: LoginAuthType::ApiKey,
+                source: "LLAMA_BASE_URL".into(),
+            });
+    }
     if let Some(source) = api_key_env.iter().find(|name| {
         std::env::var(name)
             .ok()
@@ -393,6 +402,39 @@ async fn api_key_credential(provider_id: &str, interaction: &LoginInteraction) -
         "cloudflare-ai-gateway" => cloudflare_api_key(interaction, true).await,
         "cloudflare-workers-ai" => cloudflare_api_key(interaction, false).await,
         "google-vertex" => vertex_api_key(interaction).await,
+        super::llama_cpp::ID => {
+            use super::llama_cpp::{DEFAULT_SERVER, Router, server_url};
+            let default = std::env::var("LLAMA_BASE_URL")
+                .ok()
+                .filter(|url| !url.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_SERVER.to_owned());
+            let url = interaction
+                .prompt(LoginPrompt::text_with_placeholder(
+                    "llama.cpp server URL",
+                    &default,
+                ))
+                .await?;
+            let url = server_url(if url.trim().is_empty() {
+                &default
+            } else {
+                &url
+            })?;
+            let key = interaction
+                .prompt(LoginPrompt::secret("API key (optional)"))
+                .await?;
+            let mut credential = json!({"type": "api_key", "env": {"LLAMA_BASE_URL": url}});
+            let key = key.trim();
+            if !key.is_empty() {
+                credential["key"] = json!(key);
+            }
+            let router = Router::new(&url, Some(key))?;
+            tokio::select! {
+                biased;
+                _ = interaction.cancellation().cancelled() => bail!("Login cancelled"),
+                result = router.validate() => result?,
+            }
+            Ok(credential)
+        }
         "openai-codex" => bail!("OpenAI Codex does not support API-key login"),
         other => {
             let message = format!("Enter {}", api_key_label(other));

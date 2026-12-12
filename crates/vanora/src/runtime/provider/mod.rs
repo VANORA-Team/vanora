@@ -13,6 +13,7 @@ mod google_genai;
 mod google_interactions;
 mod google_vertex;
 pub(crate) mod http_client;
+pub(crate) mod llama_cpp;
 pub mod login;
 mod mistral;
 mod openai;
@@ -511,6 +512,12 @@ impl ProviderClient {
             .or_else(|| kind.base_url().map(str::to_owned))
             .or_else(|| default_base_url(api).map(str::to_owned));
         let base_url = match api {
+            ChatApi::OpenAiCompletions if kind.id() == llama_cpp::ID => {
+                let root = base_url
+                    .or(default_url)
+                    .context("missing llama.cpp server URL")?;
+                Some(format!("{}/v1", llama_cpp::server_url(&root)?))
+            }
             ChatApi::AzureOpenAiResponses => {
                 Some(resolve_azure_base_url(base_url, model_base_url)?)
             }

@@ -1134,9 +1134,11 @@ fn accepts_text(ch: char, modifiers: KeyModifiers) -> bool {
     true
 }
 
-fn empty_input_cancels(prompt: &LoginPrompt) -> bool {
+fn empty_input_cancels(provider: &str, prompt: &LoginPrompt) -> bool {
     match prompt {
-        LoginPrompt::Secret { .. } | LoginPrompt::ManualCode { .. } => true,
+        // A local llama.cpp router can be configured with its URL alone.
+        LoginPrompt::Secret { .. } => provider != "llama.cpp",
+        LoginPrompt::ManualCode { .. } => true,
         LoginPrompt::Text { .. } | LoginPrompt::Select { .. } => false,
     }
 }
@@ -1493,7 +1495,9 @@ fn handle_key_with_actions(
                     _ => match key.code {
                         KeyCode::Enter => {
                             let value = active.value();
-                            if value.trim().is_empty() && empty_input_cancels(&active.prompt) {
+                            if value.trim().is_empty()
+                                && empty_input_cancels(&login.provider, &active.prompt)
+                            {
                                 app.status = "Login cancelled".to_owned();
                                 return true;
                             }

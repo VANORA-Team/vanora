@@ -1421,6 +1421,16 @@ fn restore_model_catalogs_at(path: &Path) -> Result<()> {
         else {
             continue;
         };
+        if provider_id == crate::runtime::provider::llama_cpp::ID {
+            replace_account_catalog(
+                &provider_id,
+                stored.models,
+                stored.images,
+                stored.classifiers,
+                true,
+            );
+            continue;
+        }
         if provider_id == "radius" {
             if stored.last_modified.is_none() && stored.etag.is_none() {
                 replace_account_catalog(
@@ -1446,12 +1456,64 @@ fn restore_model_catalogs_at(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn refresh_llama_catalog(
+    auth: &crate::runtime::ResolvedProviderAuth,
+    report_warning: &mut impl FnMut(String),
+) -> Result<(), ModelCatalogRefreshError> {
+    use crate::runtime::provider::llama_cpp::{ID, Router};
+    await_bounded(
+        async {
+            let server = auth
+                .base_url
+                .as_deref()
+                .context("configure LLAMA_BASE_URL or log in to llama.cpp")?;
+            let router = Router::new(server, Some(&auth.api_key))?;
+            let path = crate::runtime::resolve_agent_dir()
+                .ok()
+                .map(|dir| cache::path(&dir));
+            let stored = path
+                .as_deref()
+                .and_then(|path| cached_catalog(path, ID, report_warning));
+            let mut catalog = router.discover(stored.as_ref()).await?;
+            catalog.checked_at = Some(catalog_checked_at());
+            if let Some(path) = path
+                && let Err(error) =
+                    cache::open(&path).and_then(|conn| cache::put_catalog(&conn, ID, "", &catalog))
+            {
+                report_warning(format!("cannot save llama.cpp catalog: {error:#}"));
+            }
+            replace_account_catalog(
+                ID,
+                catalog.models,
+                catalog.images,
+                catalog.classifiers,
+                true,
+            );
+            Ok(())
+        },
+        std::time::Duration::from_millis(MODEL_CATALOG_REFRESH_TIMEOUT_MS),
+    )
+    .await
+}
+
 async fn refresh_provider_model_catalog_inner(
     provider_id: &str,
     credential: Option<&str>,
     base_url: Option<&str>,
     report_warning: &mut impl FnMut(String),
 ) -> Result<()> {
+    if provider_id == crate::runtime::provider::llama_cpp::ID {
+        let auth = crate::runtime::resolve_provider_auth(
+            provider_id.parse()?,
+            credential.map(str::to_owned),
+            base_url,
+            false,
+        )
+        .await?;
+        return refresh_llama_catalog(&auth, report_warning)
+            .await
+            .map_err(Into::into);
+    }
     if provider_id == "radius" {
         return refresh_radius_model_catalog_inner(credential, base_url, report_warning).await;
     }
@@ -1592,12 +1654,8 @@ async fn refresh_radius_model_catalog_inner(
         true,
     );
     if let Some(path) = path {
-        let entry = radius_typed_models_store_entry(
-            &models,
-            &images,
-            &classifiers,
-            radius_catalog_checked_at(),
-        );
+        let entry =
+            radius_typed_models_store_entry(&models, &images, &classifiers, catalog_checked_at());
         if let Err(error) = cache::open(&path)
             .and_then(|connection| cache::put_catalog(&connection, "radius", "", &entry))
         {
@@ -1630,7 +1688,7 @@ fn radius_gateway_uses_default_catalog(gateway: Option<&str>) -> bool {
     with_scheme.trim_end_matches('/') == DEFAULT_GATEWAY
 }
 
-fn radius_catalog_checked_at() -> u64 {
+fn catalog_checked_at() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
