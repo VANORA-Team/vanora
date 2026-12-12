@@ -1,10 +1,9 @@
 //! Interrupt a single in-flight Responses stream and validate its continuation.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-use futures_util::{SinkExt, StreamExt};
+use anyhow::Result;
+use futures_util::SinkExt;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
@@ -48,69 +47,11 @@ impl ResponseInterrupt {
     }
 }
 
-pub(super) async fn next_text(socket: &mut Socket) -> Result<String> {
-    loop {
-        match socket
-            .next()
-            .await
-            .context("Responses WebSocket closed")??
-        {
-            Message::Text(text) => return Ok(text.to_string()),
-            Message::Binary(bytes) => return Ok(String::from_utf8(bytes.to_vec())?),
-            Message::Close(_) => bail!("Responses WebSocket closed before the terminal event"),
-            Message::Ping(_) => socket.flush().await?,
-            Message::Pong(_) | Message::Frame(_) => {}
-        }
-    }
-}
-
-/// Acknowledgement alone does not retire a response. Read through its matching
-/// terminal frame before sending another create on this socket. Late output
-/// never reaches the transcript or the tool executor.
-pub(super) async fn interrupt(socket: &mut Socket, id: &str) -> Option<Value> {
-    // A gateway may accept WebSockets but ignore interrupt frames. Bound the
-    // entire exchange, including writes, even if it keeps streaming deltas.
-    tokio::time::timeout(Duration::from_secs(1), async {
-        let frame =
-            json!({"type":"response.interrupt","response_id":id,"mode":"discard_partial_items"});
-        socket.send(Message::text(frame.to_string())).await.ok()?;
-        let mut accepted = false;
-        loop {
-            let event: Value = serde_json::from_str(&next_text(socket).await.ok()?).ok()?;
-            if event.get("response_id").is_some_and(|value| value != id) {
-                return None;
-            }
-            match event["type"].as_str()? {
-                "response.interrupt.accepted" if event["response_id"] == id => accepted = true,
-                "response.incomplete" => {
-                    let response = &event["response"];
-                    return (accepted
-                        && response["id"] == id
-                        && response["status"] == "incomplete"
-                        && response["incomplete_details"]["reason"] == "interrupted"
-                        && response
-                            .get("output")
-                            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty)))
-                    .then(|| response.clone());
-                }
-                // Completed output is absent from the steered transcript. Its
-                // server-side context cannot safely be used as our prefix.
-                "response.output_item.done"
-                | "response.interrupt.failed"
-                | "response.failed"
-                | "response.completed"
-                | "response.done"
-                | "response.cancelled"
-                | "error"
-                | "response.created"
-                | "response.interrupt.accepted" => return None,
-                _ => {}
-            }
-        }
-    })
-    .await
-    .ok()
-    .flatten()
+pub(super) async fn send_interrupt(socket: &mut Socket, id: &str) -> Result<()> {
+    let frame =
+        json!({"type":"response.interrupt","response_id":id,"mode":"discard_partial_items"});
+    socket.send(Message::text(frame.to_string())).await?;
+    Ok(())
 }
 
 /// Gateways sometimes report an unsupported continuation only in the error

@@ -1060,7 +1060,8 @@ impl OpenAiCodexResponsesProvider {
         frame["type"] = json!("response.create");
         // Negotiate Lite on every create, including continuations. The HTTP
         // fallback must keep the original request without WebSocket metadata.
-        if endpoint.as_str() == "https://chatgpt.com/backend-api/codex/responses"
+        let official = endpoint.as_str() == "https://chatgpt.com/backend-api/codex/responses";
+        let lite = official
             && frame["model"]
                 .as_str()
                 .is_some_and(codex_model_uses_responses_lite)
@@ -1069,8 +1070,8 @@ impl OpenAiCodexResponsesProvider {
                 frame
                     .get(*key)
                     .is_none_or(|value| value.is_object() || value.is_null())
-            })
-        {
+            });
+        if lite {
             frame["client_metadata"][CODEX_LITE_METADATA] = json!("true");
             frame["reasoning"]["context"] = json!("all_turns");
             frame["parallel_tool_calls"] = json!(false);
@@ -1130,41 +1131,34 @@ impl OpenAiCodexResponsesProvider {
                 return Ok(accumulator.finish());
             }};
         }
-        let mut interrupted = None;
         loop {
             let Some(socket) = state.socket.as_mut() else {
                 finish_stream_error!(anyhow::anyhow!("Codex WebSocket disappeared"));
             };
-            let id = accumulator.response_id.as_deref();
+            let id = accumulator
+                .response_id
+                .as_deref()
+                .filter(|_| !accumulator.draining);
             let Some(next) = interrupt
                 .receive(id, receive_codex_websocket_message(socket, options))
                 .await
             else {
                 let id = id.expect("only an identified response can be interrupted");
-                let terminal = responses_websocket::interrupt(socket, id).await;
-                let usage = terminal
-                    .as_ref()
-                    .and_then(|r| r.get("usage"))
-                    .and_then(codex_responses_usage);
-                let completion = Completion {
-                    stop_reason: Some("steered".to_owned()),
-                    response_id: Some(id.to_owned()),
-                    usage,
-                    cost_multiplier: codex_service_tier_cost_multiplier(
-                        &self.model,
-                        resolve_codex_service_tier(
-                            terminal.as_ref().and_then(|r| r["service_tier"].as_str()),
-                            accumulator.request_service_tier.as_deref(),
-                        ),
-                    ),
-                    ..Default::default()
-                };
-                if terminal.is_none() || accumulator.output_item_count != 0 {
-                    clear_websocket_session(&mut state);
-                    return Ok(completion);
+                // Codex uses a drain for steering. Its non-Lite models finish
+                // naturally. Custom Codex endpoints retain their interrupt support.
+                accumulator.draining = true;
+                if (lite || !official)
+                    && let Err(error) = await_codex_future(
+                        responses_websocket::send_interrupt(socket, id),
+                        options.timeout_ms,
+                        options.signal.as_ref(),
+                        None,
+                    )
+                    .await
+                {
+                    finish_stream_error!(error);
                 }
-                interrupted = Some(completion);
-                break;
+                continue;
             };
             let next = match next {
                 Ok(next) => next,
@@ -1292,6 +1286,15 @@ impl OpenAiCodexResponsesProvider {
                     remember_sse_fallback: false,
                 });
             }
+            if accumulator.draining {
+                if let Err(error) = accumulator.drain(payload) {
+                    finish_stream_error!(error);
+                }
+                if accumulator.saw_terminal_response {
+                    break;
+                }
+                continue;
+            }
             if let Some(mut error) = codex_api_error(&payload) {
                 if incremental
                     && !saw_event
@@ -1341,22 +1344,24 @@ impl OpenAiCodexResponsesProvider {
         if codex_request_cancelled(options) {
             accumulator.record_error("OpenAI Codex request was aborted".to_owned(), true);
         }
-        let completion = interrupted.unwrap_or_else(|| accumulator.finish());
+        let drained_items = accumulator
+            .draining
+            .then_some(accumulator.completed_indexes.len());
+        let completion = accumulator.finish();
         if matches!(completion.stop_reason.as_deref(), Some("error" | "aborted")) {
             clear_websocket_session(&mut state);
             return Ok(completion);
         }
-        let response_items = if completion.stop_reason.as_deref() == Some("steered") {
-            Vec::new()
-        } else {
-            assistant_response_items(
-                &completion,
-                assistant_message_index,
-                grammar_tool_input_properties,
-                &self.model,
-            )
-        };
-        state.continuation = if allow_continuation {
+        let response_items = assistant_response_items(
+            &completion,
+            assistant_message_index,
+            grammar_tool_input_properties,
+            &self.model,
+        );
+        // Never omit a server prefix if any drained output could not be replayed.
+        state.continuation = if allow_continuation
+            && drained_items.is_none_or(|count| count == response_items.len())
+        {
             completion
                 .response_id
                 .as_ref()
@@ -2655,7 +2660,8 @@ struct CodexStreamAccumulator {
     calls: BTreeMap<usize, ToolCall>,
     partial_calls: BTreeMap<usize, CodexPartialToolCall>,
     compaction_items: Vec<Value>,
-    output_item_count: usize,
+    completed_indexes: BTreeSet<usize>,
+    draining: bool,
     grammar_tool_input_properties: BTreeMap<String, String>,
     saw_terminal_response: bool,
     usage: Option<crate::runtime::ProviderUsage>,
@@ -2731,6 +2737,43 @@ impl CodexStreamAccumulator {
     fn record_stream_error(&mut self, error: anyhow::Error, aborted: bool) {
         self.record_error(format!("{error:#}"), aborted);
         self.stream_error = Some(error);
+    }
+
+    /// Steering is settled by the original response's terminal event, even
+    /// when the service rejects the interrupt or sends no acknowledgement.
+    fn drain(&mut self, payload: Value) -> Result<()> {
+        let id = self.response_id.as_deref().context("missing response ID")?;
+        if payload.get("response_id").is_some_and(|value| value != id) {
+            bail!("Codex drain received an event for a different response");
+        }
+        match payload["type"].as_str() {
+            Some("response.output_item.done") => {}
+            Some("response.completed" | "response.done" | "response.incomplete") => {
+                let response = &payload["response"];
+                let interrupted = response["status"] == "incomplete"
+                    && response["incomplete_details"]["reason"] == "interrupted";
+                if response["id"] != id || !(interrupted || response["status"] == "completed") {
+                    bail!("Codex drain did not settle the active response");
+                }
+                // The accumulator also holds streamed drafts. Only a finished
+                // output item belongs to the server's continuation prefix.
+                self.partial_calls.clear();
+                self.text_by_index
+                    .retain(|index, _| self.completed_indexes.contains(index));
+                self.content_by_index
+                    .retain(|index, _| self.completed_indexes.contains(index));
+                if let Some(output) = response["output"].as_array()
+                    && output.len() > self.completed_indexes.len()
+                {
+                    bail!("Codex drain is missing completed output items");
+                }
+            }
+            Some("response.created" | "response.failed" | "response.cancelled" | "error") => {
+                bail!("Codex drain ended without a reusable response");
+            }
+            _ => return Ok(()),
+        }
+        self.consume(payload, &mut |_| Ok(()), &mut |_| Ok(()))
     }
 
     fn consume(
@@ -2956,8 +2999,8 @@ impl CodexStreamAccumulator {
                 }
             }
             Some("response.output_item.done") => {
-                self.output_item_count = self.output_item_count.saturating_add(1);
                 let index = output_index(&payload)?;
+                self.completed_indexes.insert(index);
                 if let Some(item) = payload.get("item") {
                     if item.get("type").and_then(Value::as_str) == Some("compaction") {
                         self.compaction_items.push(item.clone());
@@ -3068,7 +3111,16 @@ impl CodexStreamAccumulator {
                     incomplete_reason,
                 );
                 self.end_turn = response.get("end_turn").and_then(Value::as_bool);
-                match map_terminal_stop_reason(status, incomplete_reason) {
+                let reason = if self.draining {
+                    Ok(if self.content_by_index.is_empty() {
+                        "steered"
+                    } else {
+                        "stop"
+                    })
+                } else {
+                    map_terminal_stop_reason(status, incomplete_reason)
+                };
+                match reason {
                     Ok(mapped_reason) => {
                         self.stop_reason = Some(
                             if mapped_reason == "stop"
@@ -3172,7 +3224,7 @@ impl CodexStreamAccumulator {
                 ..Completion::default()
             },
             compaction_items: self.compaction_items,
-            output_item_count: self.output_item_count,
+            output_item_count: self.completed_indexes.len(),
         }
     }
 

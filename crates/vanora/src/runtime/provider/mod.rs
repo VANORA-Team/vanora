@@ -2592,7 +2592,16 @@ mod tests {
             Ok(())
         }
 
-        for ack in ["old", "wrong-id"] {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Interrupt {
+            Accepted,
+            Rejected,
+            MissingAck,
+            CompletedTool,
+            WrongId,
+        }
+        use Interrupt::*;
+        for outcome in [Accepted, Rejected, MissingAck, CompletedTool, WrongId] {
             let directory = tempfile::tempdir()?;
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
             let mut config = run_config(directory.path());
@@ -2607,12 +2616,19 @@ mod tests {
             let mut text = String::new();
             let mut interrupted_tokens = None;
             let mut sink = |event| {
+                assert!(!matches!(event, AgentEvent::ToolCallStart { .. }));
                 if let AgentEvent::TurnEnd {
-                    stop_reason, usage, ..
+                    stop_reason,
+                    usage,
+                    message,
+                    ..
                 } = &event
                     && stop_reason.as_deref() == Some("steered")
                 {
                     interrupted_tokens = usage.as_ref().map(|u| u.output_tokens);
+                    if matches!(outcome, Rejected | MissingAck) {
+                        assert_eq!(message.as_ref().unwrap()["content"][0]["text"], "finished");
+                    }
                 }
                 if let AgentEvent::TextDelta { text: delta } = event {
                     text.push_str(&delta);
@@ -2626,10 +2642,22 @@ mod tests {
                 let mut ws = accept_async(listener.accept().await?.0).await?;
                 let first = receive(&mut ws).await?;
                 assert_eq!(first["type"], "response.create");
-                for event in [
+                send(
+                    &mut ws,
                     json!({"type":"response.created","response":{"id":"old"}}),
-                    json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"draft-item"}}),
-                    json!({"type":"response.output_text.delta","output_index":0,"delta":"draft"}),
+                )
+                .await?;
+                if outcome == CompletedTool {
+                    send(&mut ws, json!({"type":"response.output_item.done","output_index":0,
+                        "item":{"type":"function_call","id":"fc_done","name":"write","call_id":"stale","arguments":"{}"}
+                    })).await?;
+                    send(&mut ws, json!({"type":"response.output_item.added","output_index":1,
+                        "item":{"type":"function_call","id":"fc_partial","name":"write","call_id":"partial","arguments":"{"}
+                    })).await?;
+                }
+                for event in [
+                    json!({"type":"response.output_item.added","output_index":2,"item":{"type":"message","id":"draft-item"}}),
+                    json!({"type":"response.output_text.delta","output_index":2,"delta":"draft"}),
                 ] {
                     send(&mut ws, event).await?;
                 }
@@ -2639,14 +2667,34 @@ mod tests {
                         "type":"response.interrupt","response_id":"old","mode":"discard_partial_items"
                     })
                 );
-                send(
-                    &mut ws,
-                    json!({"type":"response.interrupt.accepted","response_id":ack}),
-                )
-                .await?;
-                if ack == "old" {
-                    send(&mut ws, json!({"type":"response.output_text.delta","output_index":0,"delta":"stale"})).await?;
-                    send(&mut ws, json!({"type":"response.output_item.interrupted","response_id":"old","item_id":"draft-item","output_index":0})).await?;
+                if outcome != MissingAck {
+                    let kind = if outcome == Rejected {
+                        "response.interrupt.failed"
+                    } else {
+                        "response.interrupt.accepted"
+                    };
+                    let id = if outcome == WrongId {
+                        "wrong-id"
+                    } else {
+                        "old"
+                    };
+                    send(&mut ws, json!({"type":kind,"response_id":id})).await?;
+                }
+                if matches!(outcome, Rejected | MissingAck) {
+                    send(
+                        &mut ws,
+                        json!({"type":"response.output_item.done","output_index":2,
+                            "item":{"type":"message","id":"draft-item","role":"assistant",
+                                "content":[{"type":"output_text","text":"finished"}]}
+                        }),
+                    )
+                    .await?;
+                    send(&mut ws, json!({"type":"response.completed","response":{
+                        "id":"old","status":"completed","usage":{"input_tokens":10,"output_tokens":2}
+                    }})).await?;
+                } else if outcome != WrongId {
+                    send(&mut ws, json!({"type":"response.output_text.delta","output_index":2,"delta":"stale"})).await?;
+                    send(&mut ws, json!({"type":"response.output_item.interrupted","response_id":"old","item_id":"draft-item","output_index":2})).await?;
                     send(&mut ws, json!({"type":"response.incomplete","response":{
                         "id":"old","status":"incomplete","incomplete_details":{"reason":"interrupted"},
                         "output":[],"usage":{"input_tokens":10,"output_tokens":2}
@@ -2657,9 +2705,17 @@ mod tests {
                 let next = receive(&mut ws).await?;
                 assert_eq!(next["type"], "response.create");
                 let input = next["input"].as_array().context("missing input")?;
-                if ack == "old" {
+                if outcome != WrongId {
                     assert_eq!(next["previous_response_id"], "old");
-                    assert_eq!(input.len(), 1);
+                    if outcome == CompletedTool {
+                        assert_eq!(input.len(), 2);
+                        assert_eq!(
+                            input[0],
+                            json!({"type":"function_call_output","call_id":"stale","output":"aborted before dispatch"})
+                        );
+                    } else {
+                        assert_eq!(input.len(), 1);
+                    }
                 } else {
                     assert!(next.get("previous_response_id").is_none());
                     assert_eq!(
@@ -2677,7 +2733,7 @@ mod tests {
             };
             let prompt = session.prompt("original".into(), &mut sink);
             tokio::try_join!(server, prompt)?;
-            assert_eq!(interrupted_tokens, (ack == "old").then_some(2));
+            assert_eq!(interrupted_tokens, (outcome != WrongId).then_some(2));
             assert_eq!(text, "draftrevised");
         }
         Ok(())

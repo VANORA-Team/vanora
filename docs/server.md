@@ -730,24 +730,10 @@ Runtime events share the lifecycle record names from
 Every runtime event in a prompt run carries the top-level `promptId` and a
 server-generated `runId` (shared by queued `steer`, `follow_up`, and
 `streamingBehavior` prompt items drained during that run). During generation,
-`steer` cuts short the current reply and starts another model request under
+`steer` requests an interruption and starts another model request under
 the same `runId`. A `turn_end` with `message.stopReason` set to `steered`
 leaves the run active. Active tools and compaction finish before the next
 request. Use `follow_up` to wait until the current work finishes.
-
-The client stays connected to Vanora. The OpenAI Codex adapter can send
-`response.interrupt` over a WebSocket once it has a response ID. Vanora waits up to one second for a matching
-acknowledgement and interrupted terminal event. If the provider confirms
-that the partial output was discarded and the history still matches,
-Vanora can send just the new input with `previous_response_id`.
-
-A WebSocket connection alone does not guarantee support for interruption.
-If interruption fails or the ID is unavailable, Vanora drops the old stream
-and sends the revised history in a new request. HTTP streams use this path
-directly. If the Codex endpoint rejects `previous_response_id` before generation,
-Vanora retries with the complete history. The provider determines whether
-a disconnect stops generation and billing. See the
-[transport settings](json-mode.md#default-settings).
 
 `compaction_start` and `compaction_end` add `compactionId`, `outcome`
 (`completed`, `skipped`, `aborted`, `failed`), and `commandId` (for manual
@@ -757,6 +743,29 @@ compaction). Cancellation is signaled by `agent_settled.aborted` and
 In Rust, `SessionEventEnvelope::state_change()` and
 `SessionStateChange::apply_to` apply state-change envelopes to a snapshot in
 order.
+
+#### WebSocket steering
+
+On the official Codex endpoint, steering sends `response.interrupt` for
+Responses Lite models once a response ID is available. Other official
+models finish the current response normally. Custom Codex endpoints
+continue to receive the interrupt frame.
+
+Even if the interrupt is rejected or never acknowledged, Vanora reads
+until the matching `response.completed` or `response.incomplete` with
+reason `interrupted`. Completed items enter history. Calls that have yet
+to run receive `aborted before dispatch` and unfinished items are discarded.
+
+When the retained history matches the provider's response, Vanora can reuse
+the socket and send just the new input with `previous_response_id`.
+
+A WebSocket connection alone does not guarantee support for interruption.
+If the stream cannot be settled or the ID is unavailable, Vanora drops it
+and sends the revised history in a new request. HTTP streams use this path
+directly. If the Codex endpoint rejects `previous_response_id` before generation,
+Vanora retries with the complete history. The provider determines whether
+a disconnect stops generation and billing. See the
+[transport settings](json-mode.md#default-settings).
 
 ## Reconnect, liveness, and snapshots
 

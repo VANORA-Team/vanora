@@ -169,9 +169,9 @@ pub(crate) enum RunPromptOutcome {
 }
 
 /// Steering ends just the provider request. Cancellation ends the whole run.
-enum RequestOutcome<T> {
-    Completed(T),
-    Steered(Option<ProviderUsage>),
+enum RequestOutcome {
+    Completed(Result<Completion>),
+    Steered(Option<Completion>),
     Cancelled,
 }
 
@@ -1540,16 +1540,16 @@ async fn run_prompt_body(
                             () = &mut steering, if !cancellation.is_cancelled() => {
                                 // Only an active Responses WebSocket can settle this request
                                 // in place. Every other transport is dropped immediately.
-                                let usage = if interrupt.request() {
+                                let settled = if interrupt.request() {
                                     tokio::select! {
                                         biased;
                                         _ = cancellation.cancelled() => return Some(RequestOutcome::Cancelled),
-                                        result = &mut completion_future => result.ok().and_then(|reply| reply.usage),
+                                        result = &mut completion_future => result.ok(),
                                     }
                                 } else {
                                     None
                                 };
-                                Some(RequestOutcome::Steered(usage))
+                                Some(RequestOutcome::Steered(settled))
                             }
                             result = &mut completion_future => Some(RequestOutcome::Completed(result)),
                             _ = cancellation.cancelled() => Some(RequestOutcome::Cancelled),
@@ -1599,32 +1599,43 @@ async fn run_prompt_body(
         let steered = matches!(completion, RequestOutcome::Steered(_));
         let completion = match completion {
             RequestOutcome::Completed(result) => result,
-            RequestOutcome::Steered(usage) => {
-                // Keep only visible text, never unfinished tool arguments or reasoning.
-                if sentinel_buffer
+            RequestOutcome::Steered(settled) => {
+                let buffered = sentinel_buffer
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
-                    .is_some()
-                {
-                    streamed_text.clear();
-                }
-                let stop_reason = Some("steered".to_owned());
+                    .take();
+                // A drained response can contain finished items. Keep only those
+                // items in history, never the streamed draft as fallback text.
+                let reply = match settled {
+                    Some(reply)
+                        if matches!(reply.stop_reason.as_deref(), Some("stop" | "toolUse"))
+                            && !reply.content.is_empty() =>
+                    {
+                        streamed_text.clear();
+                        reply
+                    }
+                    other => {
+                        if buffered.is_some() {
+                            streamed_text.clear();
+                        }
+                        Completion {
+                            usage: other.and_then(|reply| reply.usage),
+                            stop_reason: Some("steered".to_owned()),
+                            ..Completion::default()
+                        }
+                    }
+                };
                 if stream_started.load(Ordering::Relaxed)
                     && !stream_terminal.load(Ordering::Relaxed)
                 {
                     sink(AgentEvent::AssistantStream {
                         event: AssistantStreamEvent::Done {
-                            stop_reason: stop_reason.clone(),
-                            usage: usage.clone(),
+                            stop_reason: reply.stop_reason.clone(),
+                            usage: reply.usage.clone(),
                         },
                     })?;
                 }
-                Ok(Completion {
-                    usage,
-                    stop_reason,
-                    ..Completion::default()
-                })
+                Ok(reply)
             }
             RequestOutcome::Cancelled => {
                 if stream_started.load(Ordering::Relaxed)
@@ -1749,7 +1760,8 @@ async fn run_prompt_body(
             replay.first_token_ms = Some(first_token_ms.min(u128::from(u64::MAX)) as u64);
         }
         let call_count = tool_calls.len();
-        if multi_user_mode != crate::runtime::multi_user::SuperAgentTurnMode::SingleUser
+        if !steered
+            && multi_user_mode != crate::runtime::multi_user::SuperAgentTurnMode::SingleUser
             && call_count == 0
             && !matches!(stop_reason.as_deref(), Some("error" | "aborted"))
             && crate::runtime::multi_user::is_no_reply_sentinel(&completion.text)
@@ -1832,7 +1844,8 @@ async fn run_prompt_body(
                 .unwrap_or(buffered);
             sink(AgentEvent::TextDelta { text: emitted })?;
         }
-        if (!steered || !streamed_text.is_empty())
+        let partial = stop_reason.as_deref() == Some("steered");
+        if (!partial || !streamed_text.is_empty())
             && let Err(error) = append_message(messages, assistant_message, persist)
         {
             // The streamed response is complete, but it is not part of the
@@ -1855,23 +1868,36 @@ async fn run_prompt_body(
         }
         // A partial reply stays visible in the transcript. Exclude it from the
         // replacement request and future requests, even after a session resume.
-        if steered && !streamed_text.is_empty() {
+        if partial && !streamed_text.is_empty() {
             retry_excluded_messages.insert(assistant_message_index);
             persist_retry_exclusion(assistant_message_index, "steered")?;
         }
         sink(AgentEvent::MessageEnd {
             message: assistant_event_value.clone(),
         })?;
+        let response_tokens = usage.as_ref().map_or(0, ProviderUsage::goal_tokens);
+        request_clock.account(goal, request_started + duration, response_tokens);
         if steered {
+            // The server already has these calls in its response prefix. Pair
+            // them with results before the new input, without dispatching them.
+            let mut tool_results = Vec::with_capacity(call_count);
+            for call in &tool_calls {
+                tool_results.push(append_tool_result_message(
+                    messages,
+                    synthetic_interrupted_tool_result(call, "aborted before dispatch".to_owned()),
+                    persist,
+                    sink,
+                )?);
+            }
             sink(AgentEvent::TurnEnd {
                 turn,
-                tool_calls: 0,
+                tool_calls: call_count,
                 usage,
-                stop_reason,
-                response_id: None,
+                stop_reason: Some("steered".to_owned()),
+                response_id,
                 error_message: None,
                 message: Some(assistant_event_value),
-                tool_results: Vec::new(),
+                tool_results,
             })?;
             turn = turn.saturating_add(1);
             continue;
@@ -1886,8 +1912,6 @@ async fn run_prompt_body(
         {
             sink(AgentEvent::PlanQuota { quota })?;
         }
-        let response_tokens = usage.as_ref().map_or(0, ProviderUsage::goal_tokens);
-        request_clock.account(goal, request_started + duration, response_tokens);
         if matches!(stop_reason.as_deref(), Some("error" | "aborted")) {
             let failure = error_message
                 .clone()

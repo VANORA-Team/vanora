@@ -209,11 +209,12 @@ In `--mode rpc`:
   items remain until drained or cleared with `clear_queue`.
 - During generation, `steer` and `prompt` with `streamingBehavior: "steer"`
   interrupt the current model request or skip its retry delay. The same run
-  continues with the new input. An interrupted reply ends with
-  `stopReason: "steered"`. Its partial text stays visible in history and
-  is excluded from future model requests, including after resume. Incomplete
-  tool calls are discarded. Tools already executing and context compaction
-  finish before steering takes effect.
+  continues with the new input. A partial reply marked `stopReason: "steered"`
+  stays visible in history and is excluded from future model requests,
+  including after resume. Codex keeps completed output items in history.
+  It discards unfinished calls and records `aborted before dispatch` for
+  calls that finished generating but never ran. Tools already executing
+  and context compaction finish before steering takes effect.
 - `follow_up` and `prompt` with `streamingBehavior: "followUp"` wait for
   the current work and steering to finish. A `queued` disposition confirms
   receipt. The user message events indicate when the run consumes the input.
@@ -316,8 +317,9 @@ directory for configuration, credentials, and sessions.
 - **Responses Lite** is selected automatically for WebSocket requests to
   the official ChatGPT Codex endpoint when the model is marked for Lite in
   the [Codex 0.177.3 model catalog](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json).
-  Custom endpoints and HTTP requests keep their existing format. The
-  provider must still confirm each interruption before Vanora resumes it.
+  Custom endpoints and HTTP requests keep their existing format. Official
+  models without Lite can finish their current response before taking the
+  new input. See [WebSocket steering](server.md#websocket-steering).
 - **Automatic retries** are enabled by default. If the model stream disconnects
   mid-reply, Vanora sends the request again without the partial answer. Clients
   can discard the interrupted reply when `agent_end.willRetry` is true. The default
