@@ -25,6 +25,7 @@ pub enum ClassifierApi {
     TypesafeSystemOne,
     CloudflareWorkersAiSystemOne,
     LlamaCppClassify,
+    PiDecision,
     #[serde(rename = "openai-decisions")]
     OpenAiDecisions,
 }
@@ -35,6 +36,7 @@ impl ClassifierApi {
         match self {
             Self::TypesafeSystemOne => "typesafe-system-one",
             Self::CloudflareWorkersAiSystemOne => "cloudflare-workers-ai-system-one",
+            Self::PiDecision => "pi-decision",
             Self::LlamaCppClassify => "llama-cpp-classify",
             Self::OpenAiDecisions => "openai-decisions",
         }
@@ -559,6 +561,8 @@ pub struct ClassifierOptions {
     pub on_response: Option<ClassifierResponseHook>,
     /// Optional caller-provided HTTP transport for classifier requests.
     pub http_transport: Option<Arc<dyn ProviderTransport>>,
+    /// Optional session identifier sent to Radius.
+    pub session_id: Option<String>,
     /// Probability temperature used by APIs that support it.
     pub temperature: Option<f64>,
 }
@@ -775,8 +779,17 @@ pub(crate) fn parse_usage(
     }
     let input = token_count(usage.get("input_tokens"));
     let output = token_count(usage.get("output_tokens"));
-    let cache_read = 0.0;
-    let cache_write = 0.0;
+    Some(estimate_usage(model, input, output, 0.0, 0.0))
+}
+
+/// Price cached and uncached tokens at the tier selected by the complete input.
+pub(super) fn estimate_usage(
+    model: &ClassifierModel,
+    input: f64,
+    output: f64,
+    cache_read: f64,
+    cache_write: f64,
+) -> ClassifierUsage {
     let input_tokens = input + cache_read + cache_write;
     let mut rates = (
         model.cost.input,
@@ -796,12 +809,12 @@ pub(crate) fn parse_usage(
     let cost_output = rates.1 / 1_000_000.0 * output;
     let cost_cache_read = rates.2 / 1_000_000.0 * cache_read;
     let cost_cache_write = rates.3 / 1_000_000.0 * cache_write;
-    Some(ClassifierUsage {
+    ClassifierUsage {
         input,
         output,
         cache_read,
         cache_write,
-        total_tokens: input + output,
+        total_tokens: input_tokens + output,
         cost: ClassifierUsageCost {
             input: cost_input,
             output: cost_output,
@@ -810,10 +823,10 @@ pub(crate) fn parse_usage(
             total: cost_input + cost_output + cost_cache_read + cost_cache_write,
             total_from_provider: false,
         },
-    })
+    }
 }
 
-fn token_count(value: Option<&Value>) -> f64 {
+pub(super) fn token_count(value: Option<&Value>) -> f64 {
     value
         .and_then(Value::as_f64)
         .filter(|value| value.is_finite() && *value > 0.0)

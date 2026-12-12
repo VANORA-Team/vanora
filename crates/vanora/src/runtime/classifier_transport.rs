@@ -1,11 +1,19 @@
 //! Shared HTTP request lifecycle for classifier adapters.
 
-use std::{collections::BTreeMap, future::Future, time::Duration};
+use std::{
+    collections::{BTreeMap, hash_map::RandomState},
+    future::Future,
+    hash::{BuildHasher, Hash, Hasher},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
-use reqwest::{Client, Response, header::HeaderMap};
+use reqwest::{Client, Response, StatusCode, Url, header::HeaderMap};
 use serde_json::Value;
 
-use crate::runtime::classifier::{ClassifierSignal, js_order_classifier_value};
+use crate::runtime::classifier::{
+    ClassifierApi, ClassifierSignal, identity_headers, js_order_classifier_value,
+};
+use crate::runtime::provider::retry::http_date_delay_ms;
 use crate::runtime::{
     ClassifierModel, ClassifierOptions, ProviderHttpMethod, ProviderHttpRequest, ProviderResponse,
 };
@@ -362,6 +370,317 @@ fn timeout_error(timeout: Option<Duration>) -> ClassifierRequestError {
 
 fn transport_error(message: String) -> ClassifierRequestError {
     ClassifierRequestError::new(ClassifierRequestErrorKind::Transport, message)
+}
+
+const MAX_ERROR_BODY_CHARS: usize = 4000;
+const DEFAULT_MAX_RETRIES: u32 = 2;
+const DEFAULT_MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+/// Decision endpoints share bearer authentication, request hooks and backoff.
+/// OpenAI's gateway timeout is specific to that API and does not suppress Radius retries.
+pub(super) async fn post_decision_request(
+    label: &str,
+    endpoint: &Url,
+    model: &ClassifierModel,
+    options: &ClassifierOptions,
+    payload: Value,
+    has_images: bool,
+) -> Result<Value, String> {
+    let api_key = options
+        .api_key
+        .as_deref()
+        .filter(|key| !key.is_empty())
+        .ok_or_else(|| format!("No API key for provider: {}", model.provider))?;
+    // Pi runs onPayload before constructing Fetch's request headers. Keep malformed headers
+    // from preventing the hook from observing the logical request.
+    let payload = prepare_classifier_payload(model, options, payload)
+        .await
+        .map_err(|error| error.message)?;
+    let headers = request_headers(model, options, api_key, has_images)?;
+    // Share the runtime's default client so repeated classifications reuse
+    // warm connections instead of paying a TLS handshake each time.
+    let client = crate::runtime::provider::http_client::shared_default_client()
+        .map_err(|error| format!("build {label} HTTP client: {error}"))?;
+
+    let max_retries = options.max_retries.unwrap_or(DEFAULT_MAX_RETRIES);
+    let mut retry_index = 0;
+    loop {
+        let error = match post_classifier_json(
+            &client,
+            label,
+            endpoint.as_str(),
+            &headers,
+            model,
+            options,
+            &payload,
+        )
+        .await
+        {
+            Ok(body) => return Ok(body),
+            Err(error) if error.kind == ClassifierRequestErrorKind::HttpStatus => error,
+            Err(error) if error.kind == ClassifierRequestErrorKind::Timeout => {
+                let message = error.message;
+                if retry_index >= max_retries {
+                    return Err(message);
+                }
+                pause_before_retry(
+                    retry_index,
+                    None,
+                    options.max_retry_delay,
+                    &message,
+                    options.signal.as_ref(),
+                )
+                .await?;
+                retry_index += 1;
+                continue;
+            }
+            Err(error) => return Err(error.message),
+        };
+        let response = error
+            .response
+            .ok_or_else(|| format!("{label} returned an HTTP error without response metadata"))?;
+        let status = StatusCode::from_u16(response.status)
+            .map_err(|error| format!("invalid {label} response status: {error}"))?;
+        let retry_after = retry_after_seconds(&response.headers);
+        let should_retry = response.headers.get("x-should-retry").cloned();
+        let body_text = error.body.unwrap_or_default();
+
+        if model.api == ClassifierApi::OpenAiDecisions && status == StatusCode::GATEWAY_TIMEOUT {
+            return Err(format!(
+                "{label} error (504): the request timed out at the gateway. Very large inputs (above roughly 600K tokens) currently exceed its time limit."
+            ));
+        }
+
+        let message = format_http_error(label, status, &body_text);
+        let retryable = match should_retry.as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => is_retryable(status),
+        };
+        if retry_index >= max_retries || !retryable {
+            return Err(message);
+        }
+        let provider_error_message = format!("{label} returned {}", status.as_u16());
+        pause_before_retry(
+            retry_index,
+            retry_after,
+            options.max_retry_delay,
+            &provider_error_message,
+            options.signal.as_ref(),
+        )
+        .await?;
+        retry_index += 1;
+    }
+}
+
+pub(super) fn decision_endpoint(base_url: &str, label: &str, path: &str) -> Result<Url, String> {
+    let base = base_url.trim_end_matches('/');
+    let base = Url::parse(&format!("{base}/"))
+        .map_err(|error| format!("invalid {label} base URL: {error}"))?;
+    if base.scheme() != "http" && base.scheme() != "https" {
+        return Err(format!("{label} base URL must use http or https"));
+    }
+    base.join(path)
+        .map_err(|error| format!("invalid {label} endpoint: {error}"))
+}
+
+fn request_headers(
+    model: &ClassifierModel,
+    options: &ClassifierOptions,
+    api_key: &str,
+    has_images: bool,
+) -> Result<HeaderMap, String> {
+    let mut headers = HeaderMap::new();
+    let mut identity = identity_headers(model, options.identity.as_ref());
+    let host = Url::parse(&model.base_url)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned));
+    // Pi's identity helper matches these providers by URL hostname, not substring.
+    if model.provider != "nvidia" && host.as_deref() != Some("integrate.api.nvidia.com") {
+        identity.retain(|name, _| !name.eq_ignore_ascii_case("x-billing-invoke-origin"));
+    }
+    if model.provider != "opencode"
+        && model.provider != "opencode-go"
+        && host.as_deref() != Some("opencode.ai")
+    {
+        identity.retain(|name, _| !name.eq_ignore_ascii_case("x-opencode-client"));
+    }
+    for (name, value) in identity {
+        insert_header(&mut headers, &name, &value)?;
+    }
+    insert_header(&mut headers, "authorization", &format!("Bearer {api_key}"))?;
+    insert_header(&mut headers, "content-type", "application/json")?;
+    for (name, value) in &model.headers {
+        insert_header(&mut headers, name, value)?;
+    }
+    if model.provider == "github-copilot" && has_images {
+        insert_header(&mut headers, "Copilot-Vision-Request", "true")?;
+    }
+    for (name, value) in &options.headers {
+        if let Some(value) = value {
+            insert_header(&mut headers, name, value)?;
+        } else {
+            remove_header(&mut headers, name)?;
+        }
+    }
+    Ok(headers)
+}
+
+fn insert_header(headers: &mut HeaderMap, name: &str, value: &str) -> Result<(), String> {
+    let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+        .map_err(|error| format!("invalid request header name: {error}"))?;
+    let value = reqwest::header::HeaderValue::from_str(value)
+        .map_err(|error| format!("invalid value for request header {name}: {error}"))?;
+    headers.insert(name, value);
+    Ok(())
+}
+
+fn remove_header(headers: &mut HeaderMap, name: &str) -> Result<(), String> {
+    let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+        .map_err(|error| format!("invalid request header name: {error}"))?;
+    headers.remove(name);
+    Ok(())
+}
+
+fn is_retryable(status: StatusCode) -> bool {
+    status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::CONFLICT
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status.as_u16() >= 500
+}
+
+fn retry_after_seconds(headers: &BTreeMap<String, String>) -> Option<f64> {
+    if let Some(millis) = headers
+        .get("retry-after-ms")
+        .map(String::as_str)
+        .and_then(parse_finite_f64)
+    {
+        return Some(millis / 1000.0);
+    }
+    let value = headers.get("retry-after")?;
+    parse_finite_f64(value).or_else(|| http_date_delay_ms(value).map(|millis| millis / 1000.0))
+}
+
+fn parse_finite_f64(value: &str) -> Option<f64> {
+    let value = value.trim_start();
+    value
+        .char_indices()
+        .map(|(index, _)| index)
+        .chain(std::iter::once(value.len()))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .find_map(|end| {
+            value[..end]
+                .trim_end()
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+        })
+}
+
+fn format_http_error(label: &str, status: StatusCode, body: &str) -> String {
+    let status = status.as_u16();
+    let body = truncate_error_body(body.trim_matches(is_javascript_trim_whitespace));
+    if body.is_empty() {
+        format!("{label} error ({status}): {label} returned {status}")
+    } else {
+        let message = format!("{label} returned {status}");
+        let detail = if message.contains(&body) {
+            message
+        } else {
+            body
+        };
+        format!("{label} error ({status}): {detail}")
+    }
+}
+
+fn is_javascript_trim_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    ) || ('\u{2000}'..='\u{200A}').contains(&character)
+}
+
+fn truncate_error_body(body: &str) -> String {
+    // Pi measures this cap in JavaScript UTF-16 code units. Rust strings cannot contain an
+    // isolated surrogate, so keep complete Unicode scalars while respecting the same cap.
+    let total_units = body.encode_utf16().count();
+    let mut prefix = String::new();
+    let mut used_units = 0;
+    for character in body.chars() {
+        let units = character.len_utf16();
+        if used_units + units > MAX_ERROR_BODY_CHARS {
+            break;
+        }
+        prefix.push(character);
+        used_units += units;
+    }
+    let remaining = total_units.saturating_sub(used_units);
+    if remaining == 0 {
+        prefix
+    } else {
+        format!("{prefix}... [truncated {remaining} chars]")
+    }
+}
+
+async fn pause_before_retry(
+    retry_index: u32,
+    retry_after_seconds: Option<f64>,
+    max_retry_delay: Option<Duration>,
+    provider_error_message: &str,
+    signal: Option<&ClassifierSignal>,
+) -> Result<(), String> {
+    let max_delay = max_retry_delay.unwrap_or(DEFAULT_MAX_RETRY_DELAY);
+    let delay = match retry_after_seconds {
+        Some(seconds) => {
+            if !max_delay.is_zero() && seconds > max_delay.as_secs_f64() {
+                return Err(format!(
+                    "Server requested {}s retry delay (max: {}s). {provider_error_message}",
+                    seconds.ceil(),
+                    max_delay.as_secs_f64().ceil()
+                ));
+            }
+            retry_delay_from_seconds(seconds)
+        }
+        None => {
+            let seconds = 0.5_f64 * 2_f64.powi(retry_index.min(4) as i32);
+            // Pi applies up to 25% downward jitter to exponential backoff.
+            let mut hasher = RandomState::new().build_hasher();
+            retry_index.hash(&mut hasher);
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                .hash(&mut hasher);
+            let jitter = hasher.finish() as f64 / u64::MAX as f64;
+            Duration::from_secs_f64((seconds.min(8.0) * (1.0 - jitter * 0.25)).max(0.0))
+        }
+    };
+    match signal {
+        Some(signal) => tokio::select! {
+            biased;
+            _ = signal.aborted() => Err("Request aborted".to_owned()),
+            _ = tokio::time::sleep(delay) => Ok(()),
+        },
+        None => {
+            tokio::time::sleep(delay).await;
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

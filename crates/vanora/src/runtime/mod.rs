@@ -10,6 +10,7 @@ pub mod classifier;
 mod classifier_cloudflare_system_one;
 mod classifier_llama_cpp;
 mod classifier_openai_decisions;
+mod classifier_radius;
 mod classifier_transport;
 mod classifier_typesafe;
 mod codemode;
@@ -473,6 +474,11 @@ pub async fn classify(
         }
         ClassifierApi::LlamaCppClassify => {
             classifier_llama_cpp::LlamaCppClassifier
+                .classify(model, context, options)
+                .await
+        }
+        ClassifierApi::PiDecision => {
+            classifier_radius::RadiusClassifier
                 .classify(model, context, options)
                 .await
         }
