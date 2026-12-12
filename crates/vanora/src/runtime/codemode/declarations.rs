@@ -273,11 +273,20 @@ pub(crate) fn create_description(
     mcp: Option<&McpClientManager>,
     inline_budget: Option<usize>,
 ) -> String {
+    description_with_pending(listed, &[], mcp, inline_budget)
+}
+
+fn description_with_pending(
+    listed: &[ToolSpec],
+    pending: &[String],
+    mcp: Option<&McpClientManager>,
+    inline_budget: Option<usize>,
+) -> String {
     let mut sections = vec![
         CODEMODE_DESCRIPTION_INTRO.to_owned(),
         describe_codemode_globals(),
     ];
-    if listed.is_empty() {
+    if listed.is_empty() && pending.is_empty() {
         return sections.join("\n\n");
     }
 
@@ -316,6 +325,12 @@ pub(crate) fn create_description(
     let groups = groups.into_values().collect::<Vec<_>>();
     let shown = select_catalog(&groups, inline_budget.unwrap_or(DEFAULT_INLINE_BUDGET));
     let mut tool_sections = vec!["Nested tools:".to_owned()];
+    if !pending.is_empty() {
+        tool_sections.push(format!(
+            "MCP namespaces still connecting (use `await api(name)` to wait for one): {}",
+            pending.join(", ")
+        ));
+    }
     for group in &groups {
         let visible = group
             .entries
@@ -398,6 +413,7 @@ fn select_catalog(groups: &[CatalogGroup], budget: usize) -> HashSet<String> {
 pub(crate) fn apply_model_tool_descriptions(
     tool_specs: &mut Vec<ToolSpec>,
     listed: &[ToolSpec],
+    pending: &[String],
     mcp: &McpClientManager,
     mode: crate::runtime::CodeModeMode,
     inline_budget: Option<usize>,
@@ -405,7 +421,7 @@ pub(crate) fn apply_model_tool_descriptions(
     if !tool_specs.iter().any(|tool| tool.name == "codemode") {
         return;
     }
-    let description = create_description(listed, Some(mcp), inline_budget);
+    let description = description_with_pending(listed, pending, Some(mcp), inline_budget);
     for tool in tool_specs.iter_mut() {
         if tool.name == "codemode" {
             tool.description = description.clone();

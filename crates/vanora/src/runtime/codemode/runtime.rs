@@ -3,7 +3,7 @@
 use std::{
     collections::HashSet,
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant as StdInstant,
@@ -48,7 +48,7 @@ use crate::runtime::{
         until_deadline,
     },
     mcp::McpClientManager,
-    model::ToolCall,
+    model::{ToolCall, ToolSpec},
     permissions::{
         AutoReviewer, Boundary, DecisionAction, PermissionCall, ReviewDecision, ReviewRequest,
         SessionPermissions, decide,
@@ -68,6 +68,7 @@ pub(crate) fn set_codemode_worker_limit(workers: usize) {
 
 fn render_codemode_source(
     manifest_json: &str,
+    pending_json: &str,
     store_json_literal: &str,
     code_literal: &str,
 ) -> String {
@@ -79,6 +80,7 @@ fn render_codemode_source(
         PRELUDE_SOURCE,
         &[
             ("__VANORA_MANIFEST__", manifest_json),
+            ("__VANORA_PENDING__", pending_json),
             ("__VANORA_STORE__", store_json_literal),
             ("__VANORA_CODE__", code_literal),
             ("__VANORA_MAX_STORE_VALUE_CHARS__", &max_store_value_chars),
@@ -256,6 +258,20 @@ async fn authorize_store_writes(
     .await
 }
 
+fn manifest_entry(tool: &ToolSpec, mcp: &McpClientManager) -> ToolManifestEntry {
+    let namespace = mcp_namespace(&tool.name);
+    ToolManifestEntry::from_spec_with_namespace(
+        tool,
+        namespace
+            .and_then(|name| mcp.namespace_description(name))
+            .map(str::to_owned),
+        namespace
+            .and_then(|name| mcp.namespace_instructions(name))
+            .map(str::to_owned),
+        mcp.output_schema(&tool.name),
+    )
+}
+
 /// Execute an inline CodeMode JavaScript snippet to completion, servicing each
 /// nested tool or model call through the session's permission and workspace gates.
 #[allow(clippy::too_many_arguments)]
@@ -307,32 +323,17 @@ pub(crate) async fn execute(
     if !permissions.action_review.enabled() {
         definitions.retain(|tool| tool.name != crate::runtime::action_review::TOOL_NAME);
     }
-    definitions.extend(
-        mcp.definitions()
-            .iter()
-            .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
-            .cloned(),
-    );
+    let permitted = |tool: &&ToolSpec| {
+        tools::is_codemode_tool(&tool.name)
+            && allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name))
+    };
     let manifest = definitions
-        .into_iter()
-        .filter(|tool| tools::is_codemode_tool(&tool.name))
-        .map(|tool| {
-            let namespace = mcp_namespace(&tool.name);
-            let description = namespace
-                .and_then(|namespace| mcp.namespace_description(namespace))
-                .map(str::to_owned);
-            let instructions = namespace
-                .and_then(|namespace| mcp.namespace_instructions(namespace))
-                .map(str::to_owned);
-            ToolManifestEntry::from_spec_with_namespace(
-                &tool,
-                description,
-                instructions,
-                mcp.output_schema(&tool.name),
-            )
-        })
+        .iter()
+        .chain(mcp.definitions())
+        .filter(permitted)
+        .map(|tool| manifest_entry(tool, mcp))
         .collect::<Vec<_>>();
-    let available = manifest
+    let mut available = manifest
         .iter()
         .map(|tool| tool.name.to_owned())
         .collect::<HashSet<_>>();
@@ -367,14 +368,18 @@ pub(crate) async fn execute(
         }
     };
 
-    let discovery_entries = Arc::new(
+    let discovery_entries = Arc::new(RwLock::new(
         manifest
             .iter()
             .map(ToolSearchEntry::from)
             .collect::<Vec<_>>(),
-    );
+    ));
+    let entries = Arc::clone(&discovery_entries);
     let discovery: DiscoveryHandler = Arc::new(move |operation, arguments_json| {
-        encode_discovery_response(operation, arguments_json, discovery_entries.as_slice())
+        let entries = entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        encode_discovery_response(operation, arguments_json, &entries)
     });
     let manifest_json = match serde_json::to_string(&manifest) {
         Ok(json) => json,
@@ -390,8 +395,13 @@ pub(crate) async fn execute(
         Ok(json) => json,
         Err(error) => return error_result(format!("serialize CodeMode source: {error}")),
     };
-    let rendered_source =
-        render_codemode_source(&manifest_json, &store_json_literal, &code_literal);
+    let pending = mcp.pending_namespaces(allowed_tools);
+    let rendered_source = render_codemode_source(
+        &manifest_json,
+        &serde_json::json!(pending).to_string(),
+        &store_json_literal,
+        &code_literal,
+    );
 
     let (sender, mut receiver) = mpsc::channel::<NestedToolCall>(MAX_TOOL_QUEUE);
     let (model_sender, mut model_receiver) = mpsc::channel::<ModelCall>(MAX_TOOL_QUEUE);
@@ -450,7 +460,10 @@ pub(crate) async fn execute(
     let mut output_receiver_open = true;
     let mut streamed_output = String::new();
     let mut calls: Vec<ScriptNestedCall> = Vec::new();
-    let mcp_snapshot = Arc::new(mcp.clone());
+    let mut mcp_snapshot = Arc::new(mcp.clone());
+    let mut arrivals = Vec::new();
+    let mut namespace_waits =
+        FuturesUnordered::<futures_util::future::BoxFuture<'_, NestedToolCall>>::new();
     let (nested_event_sender, mut nested_event_receiver) = mpsc::unbounded_channel::<AgentEvent>();
     let mut nested_event_receiver_open = true;
     let mut running: FuturesUnordered<NestedCallFuture<'_>> = FuturesUnordered::new();
@@ -607,11 +620,50 @@ pub(crate) async fn execute(
                     let _ = reply_sender.send(outcome.reply);
                 }
             }
+            Some(lookup) = namespace_waits.next(), if !namespace_waits.is_empty() => {
+                // Polls and named waits can resolve out of order. Return all
+                // additions since the requesting script's last snapshot.
+                let offset = lookup.input["offset"].as_u64().unwrap_or(0) as usize;
+                if mcp.finish_background_servers().await {
+                    // Keep existing calls on their original snapshot. New
+                    // calls use the updated routes and the same allowlist.
+                    mcp_snapshot = Arc::new(mcp.clone());
+                    let first = arrivals.len();
+                    for tool in mcp.definitions().iter().filter(permitted) {
+                        if available.insert(tool.name.clone()) {
+                            arrivals.push(manifest_entry(tool, mcp));
+                        }
+                    }
+                    let entries = arrivals[first..].iter().map(ToolSearchEntry::from).collect::<Vec<_>>();
+                    discovery_entries.write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .extend(entries);
+                }
+                let _ = lookup.reply.send(BridgeReply {
+                    ok: true,
+                    value: Some(serde_json::json!({
+                        "pending": mcp.pending_namespaces(allowed_tools),
+                        "tools": arrivals.get(offset..).unwrap_or_default(),
+                    })),
+                    error: None,
+                });
+            }
             nested = receiver.recv(), if tool_receiver_open => {
                 let Some(nested) = nested else {
                     tool_receiver_open = false;
                     continue;
                 };
+                if nested.name == "__vanora_namespace"
+                    && let Some(namespace) = nested.input["namespace"].as_str()
+                    && (namespace.is_empty() || pending.iter().any(|name| name == namespace))
+                {
+                    let ready = mcp.wait_for_namespace(namespace);
+                    namespace_waits.push(Box::pin(async move {
+                        ready.await;
+                        nested
+                    }));
+                    continue;
+                }
                 if !available.contains(&nested.name) {
                     let _ = nested.reply.send(BridgeReply {
                         ok: false,

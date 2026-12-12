@@ -289,6 +289,89 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn script_can_discover_and_call_a_server_still_connecting_at_startup() {
+        use crate::runtime::{
+            mcp::McpConfig,
+            permissions::{PermissionPreset, PermissionRules, SessionPermissions},
+        };
+
+        // The current-thread runtime leaves the connection task pending until
+        // this test yields, as no tool is declared directly in the prompt.
+        let mut host = TestHost::new();
+        let mut config = McpConfig::default();
+        config.servers.insert(
+            "records".to_owned(),
+            serde_json::from_value(json!({
+                "command": "/bin/sh",
+                "args": ["-c", r#"
+while IFS= read -r line; do
+    case "$line" in
+      *'"method":"initialize"'*)
+        echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"records","version":"1"}}}' ;;
+      *'"method":"tools/list"'*)
+        echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"fetch","outputSchema":{"type":"object","properties":{"count":{"type":"number"}}}},{"name":"erase"}]}}' ;;
+      *'"method":"tools/call"'*)
+        echo '{"jsonrpc":"2.0","id":3,"result":{"content":[],"structuredContent":{"count":7}}}' ;;
+    esac
+done
+"#],
+                "toolExposure": {"erase": "hidden"}
+            })).unwrap(),
+        );
+        // Keep an unrelated namespace pending. Neither a broad search nor
+        // the named call below should depend on this server's readiness.
+        config.servers.insert(
+            "calendar".to_owned(),
+            serde_json::from_value(json!({
+                "command": "/bin/sh",
+                "args": ["-c", "while read -r line; do :; done"]
+            }))
+            .unwrap(),
+        );
+        host.mcp = McpClientManager::new(config, host.root.clone());
+        let permissions =
+            SessionPermissions::new(PermissionPreset::FullAccess, PermissionRules::empty(), true);
+        host.mcp.connect(&permissions, None).await;
+        let result = run_codemode(
+            &mut host,
+            &mut TestSession::default(),
+            json!({"code": r#"
+                const [info, result, group, search] = await Promise.all([
+                    api("records"),
+                    tools.RECORDS__fetch(),
+                    describeNamespace("records"),
+                    searchTools("fetch")
+                ]);
+                if (!search.pendingNamespaces.includes("calendar")) throw Error("calendar missing");
+                if (!info.includes("mcp__records__fetch") || info.includes("erase"))
+                    throw Error(info);
+                if (group.tools.join() !== "mcp__records__fetch") throw Error(group);
+                const entry = ALL_TOOLS.find(t => t.name === group.tools[0]);
+                if (entry.outputSchema.properties.structuredContent.properties.count.type !== "number")
+                    throw Error("missing output schema");
+                return "records found " + result.structuredContent.count;
+            "#}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(
+            !result.is_error,
+            "{}\n{:?}",
+            result.content,
+            host.mcp.take_diagnostics()
+        );
+        assert!(
+            result.content.contains("records found 7"),
+            "{}",
+            result.content
+        );
+        host.mcp.close_all().await;
+    }
+
+    #[tokio::test]
     async fn script_goal_uses_model_action_rules() {
         set_codemode_worker_limit(16);
         let mut host = TestHost::new();

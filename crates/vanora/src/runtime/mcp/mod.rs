@@ -582,6 +582,7 @@ struct PreparedMcpServer {
 struct PendingConnect {
     name: String,
     direct: bool,
+    finished: tokio::sync::watch::Sender<()>,
     handle: Option<tokio::task::JoinHandle<Result<PreparedMcpServer>>>,
 }
 
@@ -734,7 +735,11 @@ impl McpClientManager {
             let task_name = name.clone();
             let task_config = config.clone();
             let working_directory = self.working_directory.clone();
+            let (finished, active) = tokio::sync::watch::channel(());
             let handle = tokio::spawn(async move {
+                // A script can await the receiver closing without consuming
+                // the session's join handle, even when the script is aborted.
+                let _active = active;
                 prepare_mcp_server(&task_name, &task_config, &working_directory)
                     .await
                     .with_context(|| format!("connect MCP server {task_name:?}"))
@@ -742,13 +747,14 @@ impl McpClientManager {
             pending.push(PendingConnect {
                 name,
                 direct: server_may_expose_direct(config),
+                finished,
                 handle: Some(handle),
             });
         }
 
         // The first prompt waits only for servers whose tools must be declared
         // in its request, and not indefinitely. Everything else keeps connecting
-        // in the background and becomes available on a later turn.
+        // in the background. Scripts can await individual namespaces.
         let deadline = Instant::now() + MCP_DIRECT_STARTUP_WAIT;
         let mut direct_results = Vec::new();
         for item in pending.iter_mut().filter(|item| item.direct) {
@@ -940,8 +946,61 @@ impl McpClientManager {
         }
     }
 
+    /// Only announce servers that have passed project approval and can
+    /// contribute an indirect tool to this session.
+    pub(crate) fn pending_namespaces(&self, allowed: Option<&HashSet<String>>) -> Vec<String> {
+        self.background_connects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|item| {
+                let config = self.config.servers.get(&item.name)?;
+                let namespace = sanitize_name(&item.name);
+                let indirect = |exposure| {
+                    matches!(
+                        exposure,
+                        McpToolExposure::Codemode | McpToolExposure::Deferred
+                    )
+                };
+                let visible = if let Some(allowed) = allowed {
+                    let prefix = format!("mcp__{namespace}__");
+                    allowed
+                        .iter()
+                        .filter_map(|name| name.strip_prefix(&prefix))
+                        .any(|tool| indirect(tool_exposure_for(config, tool)))
+                } else {
+                    indirect(
+                        config
+                            .tool_exposure
+                            .get("*")
+                            .copied()
+                            .or(config.exposure)
+                            .unwrap_or_default(),
+                    ) || config.tool_exposure.values().copied().any(indirect)
+                };
+                visible.then_some(namespace)
+            })
+            .collect()
+    }
+
+    /// A broad search passes an empty name and only collects ready servers.
+    pub(crate) fn wait_for_namespace(&self, namespace: &str) -> impl Future<Output = ()> + use<> {
+        let signal = self
+            .background_connects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|item| sanitize_name(&item.name) == namespace)
+            .map(|item| item.finished.clone());
+        async move {
+            if let Some(signal) = signal {
+                let _ = tokio::time::timeout(Duration::from_secs(60), signal.closed()).await;
+            }
+        }
+    }
+
     /// Collect finished background connections without blocking a prompt.
-    async fn finish_background_servers(&mut self) {
+    pub(crate) async fn finish_background_servers(&mut self) -> bool {
         let mut remaining = Vec::new();
         let mut changed = false;
         let pending = std::mem::take(
@@ -951,12 +1010,9 @@ impl McpClientManager {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
         for mut item in pending {
-            if item
-                .handle
-                .as_ref()
-                .is_some_and(|handle| handle.is_finished())
+            if item.finished.is_closed()
+                && let Some(handle) = item.handle.take()
             {
-                let handle = item.handle.take().expect("checked background handle");
                 let result = handle.await;
                 self.finish_connect_result(&item.name, result);
                 changed = true;
@@ -971,6 +1027,7 @@ impl McpClientManager {
         if changed {
             self.rebuild_definitions();
         }
+        changed
     }
 
     /// Refresh `tools/list` after `tools/list_changed`, surface server log and

@@ -91,6 +91,9 @@ delete globalThis.WebAssembly;
 })();
 __started();
 const __manifest = __VANORA_MANIFEST__;
+const __pending = new Set(__VANORA_PENDING__);
+const __waiting = new Map();
+let __arrivals = 0;
 const __jsonParse = JSON.parse;
 const __jsonStringify = JSON.stringify;
 const __store = new Map(Object.entries(__jsonParse(__VANORA_STORE__)).map(([key, value]) => [key, __jsonStringify(value)]));
@@ -150,16 +153,57 @@ function __discover(operation, args) {
     if (!result.ok) throw new TypeError(result.error || "tool discovery failed");
     return result.value;
 }
+function __pendingFor(value) {
+    if (typeof value !== "string") value = value?.namespace;
+    if (typeof value !== "string") return;
+    const target = value.replace(/^mcp__/i, "").split(/__|\./, 1)[0];
+    const matches = [...__pending].filter(name => __comparable(name) === __comparable(target));
+    return matches.includes(target) ? target : matches.length === 1 ? matches[0] : undefined;
+}
+function __refresh(namespace = "") {
+    if (!__pending.size) return;
+    if (!__waiting.has(namespace)) {
+        const offset = __arrivals;
+        const ready = __bridge("__vanora_namespace", __jsonStringify({namespace, offset})).then(raw => {
+            const result = __jsonParse(raw);
+            if (!result.ok) throw new Error(result.error || "MCP lookup failed");
+            const tools = result.value.tools.slice(__arrivals - offset);
+            if (tools.length) {
+                __installTools(tools);
+                __arrivals += tools.length;
+            }
+            for (const name of __pending) {
+                if (!result.value.pending.includes(name)) __pending.delete(name);
+            }
+            if (__pending.has(namespace)) throw new Error(namespace + " is still connecting after a minute");
+        }).finally(() => __waiting.delete(namespace));
+        __waiting.set(namespace, ready);
+    }
+    return __waiting.get(namespace);
+}
 async function api(...args) {
-    return __discover("api", args);
+    const named = args.map(__pendingFor).filter(Boolean);
+    if (__pending.size) {
+        if (named.length) await Promise.all(named.map(name => __refresh(name)));
+        else await __refresh();
+    }
+    const value = __discover("api", args);
+    if (__pending.size && named.length < args.length)
+        return [value, "MCP namespaces still connecting: " + [...__pending].join(", ")].filter(Boolean).join("\n\n");
+    return value;
 }
 async function searchTools(query, options = {}) {
-    return __discover("searchTools", [query, options]);
+    if (__pending.size) await __refresh(__pendingFor(options));
+    const results = __discover("searchTools", [query, options]);
+    if (!options?.namespace && __pending.size) results.pendingNamespaces = [...__pending];
+    return results;
 }
 async function describeTool(name) {
+    if (__pending.size) await __refresh(__pendingFor(name));
     return __discover("describeTool", [name]);
 }
 async function describeNamespace(name) {
+    if (__pending.size) await __refresh(__pendingFor(name));
     return __discover("describeNamespace", [name]);
 }
 async function __model(operation, args) {
@@ -303,28 +347,35 @@ function image(value) {
 const console = Object.freeze(Object.fromEntries(
     ["log", "info", "warn", "error", "debug"].map((level) => [level, (...values) => __emitConsole(values)])
 ));
-const tools = Object.create(null);
-const ALL_TOOLS = [];
-for (const item of __manifest) {
-    const invoke = async (...args) => {
-        if (__fatalOutputError) throw new RangeError(__fatalOutputError);
-        const raw = await __bridge(item.name, __jsonStringify(args.length === 0 || args[0] === undefined ? {} : args[0]));
-        const result = __jsonParse(raw);
-        if (!result.ok) throw new Error(result.error || "nested tool call failed");
-        return result.value;
-    };
-    if (!(item.js_name in tools)) {
-        tools[item.js_name] = invoke;
-        ALL_TOOLS.push(Object.freeze({ name: item.js_name, description: item.sample || item.description, outputSchema: item.outputSchema }));
+let tools, toolsProxy, ALL_TOOLS;
+function __installTools(items) {
+    // Replace the frozen snapshots together so scripts never get a mutable
+    // reference to the registry when new namespaces arrive.
+    tools = Object.assign(Object.create(null), tools);
+    ALL_TOOLS = ALL_TOOLS ? [...ALL_TOOLS] : [];
+    for (const item of items) {
+        const invoke = async (...args) => {
+            if (__fatalOutputError) throw new RangeError(__fatalOutputError);
+            const raw = await __bridge(item.name, __jsonStringify(args.length === 0 || args[0] === undefined ? {} : args[0]));
+            const result = __jsonParse(raw);
+            if (!result.ok) throw new Error(result.error || "nested tool call failed");
+            return result.value;
+        };
+        if (!(item.js_name in tools)) {
+            tools[item.js_name] = invoke;
+            ALL_TOOLS.push(Object.freeze({ name: item.js_name, description: item.sample || item.description, outputSchema: item.outputSchema }));
+        }
+        if (!(item.name in tools)) tools[item.name] = invoke;
     }
-    if (!(item.name in tools)) tools[item.name] = invoke;
+    Object.freeze(tools);
+    Object.freeze(ALL_TOOLS);
+    toolsProxy = __guard(tools, "tools", ALL_TOOLS.map((tool) => tool.name), "ALL_TOOLS lists every tool; searchTools(query) finds tools by topic.");
 }
-Object.freeze(tools);
-Object.freeze(ALL_TOOLS);
 const __comparable = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
 function __guard(target, label, names, hint) {
     return new Proxy(target, {
         get(object, property, receiver) {
+            if (object !== tools) return toolsProxy[property];
             if (typeof property !== "string" || property in object || property in Object.prototype || property === "then" || property === "toJSON") {
                 return Reflect.get(object, property, receiver);
             }
@@ -334,6 +385,13 @@ function __guard(target, label, names, hint) {
             if (!exact.length && wanted) {
                 const aliases = names.filter((name) => name.startsWith("mcp__") && __comparable(name.slice(5)) === wanted);
                 if (aliases.length === 1) return object[aliases[0]];
+                const namespace = __pendingFor(property);
+                if (namespace && /__|\./.test(property.replace(/^mcp__/i, ""))) {
+                    return async (...args) => {
+                        await __refresh(namespace);
+                        return toolsProxy[property](...args);
+                    };
+                }
             }
             const close = exact.length > 0
                 ? exact
@@ -346,9 +404,9 @@ function __guard(target, label, names, hint) {
         }
     });
 }
-const toolsProxy = __guard(tools, "tools", ALL_TOOLS.map((tool) => tool.name), "ALL_TOOLS lists every tool; searchTools(query) finds tools by topic.");
-Object.defineProperty(globalThis, "tools", { value: toolsProxy, enumerable: true });
-Object.defineProperty(globalThis, "ALL_TOOLS", { value: ALL_TOOLS, enumerable: true });
+__installTools(__manifest);
+Object.defineProperty(globalThis, "tools", { get: () => toolsProxy, enumerable: true });
+Object.defineProperty(globalThis, "ALL_TOOLS", { get: () => ALL_TOOLS, enumerable: true });
 Object.defineProperty(globalThis, "console", { value: console, enumerable: true });
 Object.defineProperty(globalThis, "text", { value: text, enumerable: true });
 Object.defineProperty(globalThis, "image", { value: image, enumerable: true });

@@ -48,6 +48,7 @@ pub(crate) struct ModelToolCatalog {
     compact: bool,
     codemode_mode: CodeModeMode,
     codemode_tools: Vec<ToolSpec>,
+    pending_namespaces: Vec<String>,
 }
 
 impl ModelToolCatalog {
@@ -88,6 +89,7 @@ impl ModelToolCatalog {
             compact,
             codemode_mode,
             codemode_tools,
+            pending_namespaces: mcp.pending_namespaces(allowed_tools),
         };
         let mut search = None;
         for tool in definitions {
@@ -184,6 +186,7 @@ impl ModelToolCatalog {
         self.write_stdin = None;
         self.exit_plan_mode = None;
         self.codemode_tools.clear();
+        self.pending_namespaces.clear();
         self.compact = false;
     }
 
@@ -280,6 +283,7 @@ impl ModelToolCatalog {
             crate::runtime::codemode::apply_model_tool_descriptions(
                 &mut visible,
                 &self.codemode_tools,
+                &self.pending_namespaces,
                 mcp,
                 self.codemode_mode,
                 codemode_inline_budget,

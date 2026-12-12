@@ -206,6 +206,21 @@ matching `*` wildcard in declaration order:
 
 Start a new session after editing exposure settings.
 
+### Calling a server while it connects
+
+The first prompt waits up to ten seconds for servers with direct tools.
+CodeMode lists connecting namespaces that may expose `codemode` or `deferred`
+tools. A named lookup such as `await api("github")` or a call such as
+`await tools.github__list_issues({})` waits up to one minute for that server,
+subject to the script deadline and cancellation. Concurrent lookups of the
+same namespace share the wait. The script can use the newly available tools
+immediately, with the same visibility and permission checks as later calls.
+
+Searches across namespaces return available tools without waiting. In a
+cross-namespace search, `api({query: "issue"})` also lists servers still
+connecting. The array from `searchTools("issue")` exposes those names through
+its optional `pendingNamespaces` property.
+
 ## Resources
 
 When an enabled, non-hidden MCP server advertises resources, Vanora registers
