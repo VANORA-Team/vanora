@@ -39,11 +39,11 @@ use super::google_genai::{
     GoogleResponse, GoogleSseReader, SendGoogleRequestParams, append_google_function_response_part,
     append_google_text_content, check_google_response, check_google_stream_error,
     emit_google_stream_block_end, google_assistant_parts, google_explicit_thinking_level,
-    google_genai_stream_error_completion, google_genai_usage, google_open_stream_block,
-    google_params_to_rest_body, google_tool_result_content, google_tool_schema,
-    requires_tool_call_id, response_metadata, send_google_request, sleep_before_retry,
-    supports_google_strict_tool_sampling, supports_multimodal_function_response,
-    thinking_level_name,
+    google_finish_reason, google_genai_stream_error_completion, google_genai_usage,
+    google_open_stream_block, google_params_to_rest_body, google_tool_result_content,
+    google_tool_schema, requires_tool_call_id, response_metadata, send_google_request,
+    sleep_before_retry, supports_google_strict_tool_sampling,
+    supports_multimodal_function_response, thinking_level_name,
 };
 use super::request::apply_on_payload_hook;
 
@@ -561,30 +561,9 @@ impl GoogleVertexProvider {
                 },
             ));
         };
-        let (stop_reason, error_message) = match reason {
-            "STOP" if calls.is_empty() => ("stop", None),
-            "STOP" => ("toolUse", None),
-            // Pi maps both a per-request token limit and Gemini's continuation
-            // marker to a completed turn at the length boundary. It does not
-            // transparently resume the stream after CONTINUATION.
-            "MAX_TOKENS" | "CONTINUATION" => ("length", None),
-            "BLOCKLIST"
-            | "PROHIBITED_CONTENT"
-            | "SPII"
-            | "SAFETY"
-            | "IMAGE_SAFETY"
-            | "IMAGE_PROHIBITED_CONTENT"
-            | "IMAGE_RECITATION"
-            | "IMAGE_OTHER"
-            | "RECITATION"
-            | "FINISH_REASON_UNSPECIFIED"
-            | "OTHER"
-            | "LANGUAGE"
-            | "MALFORMED_FUNCTION_CALL"
-            | "UNEXPECTED_TOOL_CALL"
-            | "TOO_MANY_TOOL_CALLS"
-            | "NO_IMAGE" => ("error", Some(format!("Provider stopped with: {reason}"))),
-            other => {
+        let (stop_reason, error_message) = match google_finish_reason(reason, !calls.is_empty()) {
+            Ok(outcome) => outcome,
+            Err(error) => {
                 return Ok(google_genai_stream_error_completion(
                     GoogleGenaiStreamErrorCompletionParams {
                         text,
@@ -593,8 +572,8 @@ impl GoogleVertexProvider {
                         response_id,
                         content,
                         response_model,
-                        raw_stop_reason: finish_reason.clone(),
-                        error: anyhow::anyhow!("Unhandled stop reason: {other}"),
+                        raw_stop_reason: finish_reason,
+                        error,
                         aborted: false,
                     },
                 ));

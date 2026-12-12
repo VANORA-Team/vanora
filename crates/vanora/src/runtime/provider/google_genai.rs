@@ -430,48 +430,23 @@ impl GoogleGenAiProvider {
                 },
             ));
         };
-        if let Err(error) = validate_google_finish_reason(reason) {
-            return Ok(google_genai_stream_error_completion(
-                GoogleGenaiStreamErrorCompletionParams {
-                    text,
-                    tool_calls: calls,
-                    usage,
-                    response_id,
-                    content,
-                    response_model,
-                    raw_stop_reason: finish_reason.clone(),
-                    error,
-                    aborted: false,
-                },
-            ));
-        }
-        let (stop_reason, error_message) = match reason {
-            "STOP" => ("stop", None),
-            // Pi disables SDK-side continuation. A continuation finish is
-            // therefore surfaced as a normal token-limit stop.
-            "MAX_TOKENS" | "CONTINUATION" => ("length", None),
-            "BLOCKLIST"
-            | "PROHIBITED_CONTENT"
-            | "SPII"
-            | "SAFETY"
-            | "IMAGE_SAFETY"
-            | "IMAGE_PROHIBITED_CONTENT"
-            | "IMAGE_RECITATION"
-            | "IMAGE_OTHER"
-            | "RECITATION"
-            | "FINISH_REASON_UNSPECIFIED"
-            | "OTHER"
-            | "LANGUAGE"
-            | "MALFORMED_FUNCTION_CALL"
-            | "UNEXPECTED_TOOL_CALL"
-            | "TOO_MANY_TOOL_CALLS"
-            | "NO_IMAGE" => ("error", Some(format!("Provider stopped with: {reason}"))),
-            other => unreachable!("validated Google finish reason {other}"),
-        };
-        let stop_reason = if stop_reason == "stop" && !calls.is_empty() {
-            "toolUse"
-        } else {
-            stop_reason
+        let (stop_reason, error_message) = match google_finish_reason(reason, !calls.is_empty()) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Ok(google_genai_stream_error_completion(
+                    GoogleGenaiStreamErrorCompletionParams {
+                        text,
+                        tool_calls: calls,
+                        usage,
+                        response_id,
+                        content,
+                        response_model,
+                        raw_stop_reason: finish_reason,
+                        error,
+                        aborted: false,
+                    },
+                ));
+            }
         };
 
         Ok(Completion {
@@ -658,12 +633,18 @@ pub(super) fn supports_multimodal_function_response(model_id: &str) -> bool {
     major.parse::<u32>().map_or(true, |major| major >= 3)
 }
 
-fn validate_google_finish_reason(reason: &str) -> Result<()> {
+/// Both GenerateContent endpoints report candidate finish reasons. Recognized
+/// failures retain the diagnostic used by the agent's retry classifier.
+pub(super) fn google_finish_reason(
+    reason: &str,
+    has_calls: bool,
+) -> Result<(&'static str, Option<String>)> {
     match reason {
-        "STOP"
-        | "MAX_TOKENS"
-        | "CONTINUATION"
-        | "BLOCKLIST"
+        "STOP" if has_calls => Ok(("toolUse", None)),
+        "STOP" => Ok(("stop", None)),
+        // The agent does not transparently resume a continuation token.
+        "MAX_TOKENS" | "CONTINUATION" => Ok(("length", None)),
+        "BLOCKLIST"
         | "PROHIBITED_CONTENT"
         | "SPII"
         | "SAFETY"
@@ -678,7 +659,12 @@ fn validate_google_finish_reason(reason: &str) -> Result<()> {
         | "MALFORMED_FUNCTION_CALL"
         | "UNEXPECTED_TOOL_CALL"
         | "TOO_MANY_TOOL_CALLS"
-        | "NO_IMAGE" => Ok(()),
+        | "NO_IMAGE"
+        | "MISSING_THOUGHT_SIGNATURE"
+        | "MALFORMED_RESPONSE"
+        | "ESCALATION"
+        | "PUP_LIMITED_DISABLED"
+        | "MODEL_ARMOR" => Ok(("error", Some(format!("Provider stopped with: {reason}")))),
         other => bail!("Unhandled stop reason: {other}"),
     }
 }
@@ -2719,6 +2705,7 @@ mod tests {
             ("MAX_TOKENS", "length", false),
             ("CONTINUATION", "length", false),
             ("SAFETY", "error", true),
+            ("MALFORMED_RESPONSE", "error", true),
         ] {
             let transport = Arc::new(ScriptedTransport::with_responses(vec![(
                 200,
@@ -2728,6 +2715,13 @@ mod tests {
             let completion = completion.expect("Google Generative AI completion");
             assert_eq!(completion.stop_reason.as_deref(), Some(expected));
             assert_eq!(completion.error_message.is_some(), error);
+            if error {
+                // Retry classification uses this provider diagnostic.
+                assert_eq!(
+                    completion.error_message.unwrap(),
+                    format!("Provider stopped with: {reason}")
+                );
+            }
             assert!(matches!(events.first(), Some(AssistantStreamEvent::Start)));
         }
     }
