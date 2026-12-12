@@ -210,8 +210,7 @@ impl IsolatedSubagentWorkspace {
             &prepared.worktree_root,
             None,
         ) {
-            // A sandboxed executor opens the worktree with the broker,
-            // synchronously; keep that off the runtime's worker threads.
+            // Opening a sandbox on the worktree can block on the platform probe.
             Ok(tool_root) => {
                 let parent = std::sync::Arc::clone(command_executor);
                 let checkout = prepared.worktree_root.clone();
@@ -293,8 +292,9 @@ impl IsolatedSubagentWorkspace {
 
         let container_owned = container.to_path_buf();
         let parent_for_reopen = canonical_parent.clone();
+        let managed = managed_root.to_owned();
         let reopened = tokio::task::spawn_blocking(move || {
-            reopen_worktree_snapshot(&container_owned, &parent_for_reopen)
+            reopen_worktree_snapshot(&container_owned, &parent_for_reopen, &managed)
         })
         .await
         .context("subagent workspace reopen task failed")??;
@@ -878,6 +878,9 @@ fn create_worktree_snapshot_with_scope(
             repository_workspace_root.display()
         )
     })?;
+    if canonical_path(&repository_workspace_root)? != repository_workspace_root {
+        bail!("managed repository directory was redirected");
+    }
     secure_directory(&repository_workspace_root)?;
 
     let id = next_workspace_id();
@@ -2228,8 +2231,21 @@ fn git_branch_exists(repo_root: &Path, branch: &str) -> bool {
 fn reopen_worktree_snapshot(
     container: &Path,
     expected_parent_root: &Path,
+    managed_root: &Path,
 ) -> Result<Option<(PreparedWorktree, Option<String>)>> {
-    if !container.is_dir() || container.join(PRUNED_MARKER).is_file() {
+    if !container.is_dir() {
+        return Ok(None);
+    }
+    // The manifest describes the retained checkout. Its contents must never
+    // select the directory that receives the host's managed checkout access.
+    let expected_repo = repository_root(expected_parent_root)?;
+    let managed = canonical_path(managed_root)?;
+    let expected_parent = repository_workspace_root(&managed, &expected_repo);
+    let actual = canonical_path(container)?;
+    if actual.parent() != Some(expected_parent.as_path()) || actual != container {
+        bail!("retained worktree is outside its managed repository directory");
+    }
+    if container.join(PRUNED_MARKER).is_file() {
         return Ok(None);
     }
     let manifest_path = container.join("manifest.json");
@@ -2274,8 +2290,10 @@ fn reopen_worktree_snapshot(
         .with_context(|| format!("resolve reopened repository root {}", repo_root.display()))?;
     let worktree_root = canonical_path(&worktree_root)
         .with_context(|| format!("resolve reopened worktree {}", worktree_root.display()))?;
-    let container = canonical_path(container)
-        .with_context(|| format!("resolve reopened container {}", container.display()))?;
+    let container = actual;
+    if repo_root != expected_repo || worktree_root != container.join("worktree") {
+        bail!("retained worktree does not match its managed checkout");
+    }
     let git_dir = PathBuf::from(
         git_text(&repo_root, ["rev-parse", "--absolute-git-dir"])
             .context("locate the parent checkout's Git directory")?
