@@ -79,7 +79,7 @@ pub(crate) async fn start_daemon(
             };
             anyhow::ensure!(
                 same,
-                "Vanora is already running at {}; use `vanora remote-control stop` before changing its endpoint",
+                "Vanora is already running at {}; use `vanora daemon stop` before changing its endpoint",
                 endpoint.url
             );
         }

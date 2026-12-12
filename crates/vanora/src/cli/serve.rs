@@ -316,48 +316,18 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
     };
 
     let grants_database = crate::runtime::storage::state_path(&user_config_dir);
-    let result = match (tls, durable, args.lan_pairing) {
-        (Some(tls), durable, true) => {
-            crate::server::serve_lan(
-                listener,
-                sessions,
-                durable,
-                owner_token,
-                grants_database,
-                tls,
-            )
-            .await
-        }
-        (Some(tls), Some(durable), false) => {
-            crate::server::serve_tls(
-                listener,
-                sessions,
-                durable,
-                owner_token,
-                grants_database,
-                tls,
-            )
-            .await
-        }
-        (Some(tls), None, false) => {
-            crate::server::serve_tls_without_durable(
-                listener,
-                sessions,
-                owner_token,
-                grants_database,
-                tls,
-            )
-            .await
-        }
-        (None, Some(durable), false) => {
-            crate::server::serve(listener, sessions, durable, owner_token, grants_database).await
-        }
-        (None, None, false) => {
-            crate::server::serve_without_durable(listener, sessions, owner_token, grants_database)
-                .await
-        }
-        (None, _, true) => bail!("LAN pairing requires TLS"),
-    };
+    let result = crate::server::serve_inner(
+        listener,
+        sessions,
+        durable,
+        owner_token,
+        grants_database,
+        crate::server::ServeOptions {
+            tls,
+            lan_pairing: args.lan_pairing,
+        },
+    )
+    .await;
     if let Some(im_bridge) = im_bridge {
         im_bridge.stop().await;
     }

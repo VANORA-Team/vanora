@@ -37,7 +37,7 @@ mod json_admin;
 mod json_events;
 mod mcp;
 mod plugin_cmd;
-mod remote_control;
+pub(crate) mod remote_control;
 mod rpc;
 mod serve;
 
