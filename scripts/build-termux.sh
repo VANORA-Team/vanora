@@ -15,9 +15,11 @@ export "CC_${key}=$compiler" "CXX_${key}=$compiler++" "AR_${key}=$toolchain/bin/
 export "CARGO_TARGET_${key^^}_LINKER=$compiler"
 # QuickJS bindgen runs on the host and needs the target's Bionic headers.
 export "BINDGEN_EXTRA_CLANG_ARGS_${key}=--target=${target}24 --sysroot=$toolchain/sysroot"
-# Support both 4 KiB and 16 KiB Android page sizes on older NDKs.
-export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
-# Keep peak link memory within the limits of hosted CI runners.
-export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-off}"
-export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
+# NDK r28 and later already align binaries for 16 KiB Android devices.
+if [[ -f "$ANDROID_NDK_HOME/source.properties" ]]; then
+  ndk_major=$(sed -nE 's/^Pkg\.Revision *= *([0-9]+)\..*/\1/p' "$ANDROID_NDK_HOME/source.properties")
+  if [[ -n "$ndk_major" ]] && (( ndk_major < 28 )); then
+    export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
+  fi
+fi
 python3 scripts/build-release.py --target "$target"

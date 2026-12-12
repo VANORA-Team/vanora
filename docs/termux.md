@@ -92,16 +92,14 @@ To assemble a universal archive, build and package each target, then run
 
 ### Build inside Termux
 
-Keep both the checkout and Cargo output in private Termux storage. Install
-the native tools and use a single build job on memory-constrained devices.
+Keep both the checkout and Cargo output in private Termux storage.
 
 ```sh
 pkg install rust clang make pkg-config git python ca-certificates
 export CC=clang CXX=clang++ AR=llvm-ar
 export LIBCLANG_PATH="$PREFIX/lib"
 export "CARGO_TARGET_$(uname -m | tr '[:lower:]' '[:upper:]')_LINUX_ANDROID_LINKER=clang"
-CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-  CARGO_BUILD_JOBS=1 python3 scripts/build-release.py
+python3 scripts/build-release.py
 install -m 755 target/release/vanora "$PREFIX/bin/vanora"
 ```
 
