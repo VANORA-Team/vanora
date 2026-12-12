@@ -66,12 +66,46 @@ new session starts.
 ```
 
 If `type` is omitted, `command` selects stdio and `url` selects Streamable HTTP.
+The HTTP transport accepts both `"http"` and `"streamable-http"` as its type.
+Server names can contain ASCII letters, digits, underscores and hyphens.
+Use distinct names after replacing hyphens with underscores.
 `timeout` sets per-request timeout in seconds (default `60`). Invalid server
 configs, failed initializations, or malformed tool schemas are skipped with a
 warning so other servers continue loading. Transient startup failures (network,
 408, 429, 5xx) are retried once at startup; later server failures are not
 retried automatically. MCP servers are not inherited by subagents, and remote
 TUI tabs use the Core host's configuration.
+
+### Editor validation
+
+Use the [Vanora MCP schema](mcp.schema.json) for completion and validation in
+editors that support JSON Schema draft 7. For a user file, save a copy of the
+schema beside `~/.vanora/mcp.json` and add `"$schema": "./mcp.schema.json"` at
+the top level of `mcp.json`. The schema flags unknown keys, conflicting
+transports and unsupported protocol versions as you edit. For example, a
+server can have either `command` or `url`.
+
+For a project file, use the `#/definitions/project` fragment. For example,
+this `.vanora/mcp.json` in a Vanora checkout disables an inherited server
+and adds a stateless HTTP server.
+
+```json
+{
+  "$schema": "../docs/mcp.schema.json#/definitions/project",
+  "mcpServers": {
+    "filesystem": { "enabled": false },
+    "docs": {
+      "url": "https://mcp.example.com/docs",
+      "protocol": "2026-07-28"
+    }
+  }
+}
+```
+
+Adjust the relative path if the schema lives elsewhere. A project override
+can set only `enabled`, `exposure` and `toolExposure`. Keep `auth.provider` in
+the user file. Vanora ignores `$schema` and still checks environment expansion,
+credentials, name conflicts and workspace permissions when it loads servers.
 
 ### Protocol versions
 

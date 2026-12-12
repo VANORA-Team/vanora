@@ -1,0 +1,148 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$ref": "#/definitions/user",
+  "definitions": {
+    "file": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "$schema": { "type": "string" },
+        "autoEnableCodemode": {
+          "type": "boolean",
+          "default": true,
+          "description": "Compatibility setting. Vanora reports false as a diagnostic and uses its tool exposure settings for built-in CodeMode."
+        },
+        "mcpServers": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[A-Za-z0-9_-]+$" }
+        }
+      }
+    },
+    "user": {
+      "title": "Vanora user MCP configuration",
+      "allOf": [{ "$ref": "#/definitions/file" }],
+      "properties": {
+        "mcpServers": {
+          "additionalProperties": { "$ref": "#/definitions/server" }
+        }
+      }
+    },
+    "project": {
+      "title": "Vanora project MCP configuration",
+      "allOf": [{ "$ref": "#/definitions/file" }],
+      "properties": {
+        "mcpServers": {
+          "additionalProperties": {
+            "oneOf": [
+              {
+                "allOf": [{ "$ref": "#/definitions/server" }],
+                "properties": { "auth": false }
+              },
+              {
+                "title": "Override an inherited server",
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "enabled": { "type": "boolean" },
+                  "exposure": { "$ref": "#/definitions/exposure" },
+                  "toolExposure": { "$ref": "#/definitions/toolExposure" }
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    "exposure": {
+      "type": "string",
+      "enum": ["codemode", "deferred", "direct", "hidden", "codemode-deferred"],
+      "description": "Place the tool in CodeMode, defer it until discovery, expose it directly, or hide it. codemode-deferred is an alias for codemode."
+    },
+    "toolExposure": {
+      "type": "object",
+      "description": "Exact tool names take precedence over the first matching * pattern in file order.",
+      "additionalProperties": { "$ref": "#/definitions/exposure" }
+    },
+    "stringMap": {
+      "type": "object",
+      "additionalProperties": { "type": "string" }
+    },
+    "server": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": true },
+        "description": { "type": "string" },
+        "exposure": { "$ref": "#/definitions/exposure" },
+        "toolExposure": { "$ref": "#/definitions/toolExposure" },
+        "protocol": {
+          "enum": ["auto", "2026-07-28"],
+          "default": "auto",
+          "description": "Negotiate during initialization or start directly with stateless discovery."
+        },
+        "timeout": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 60,
+          "description": "Per-request timeout in seconds."
+        },
+        "type": { "enum": ["stdio", "http", "streamable-http"] },
+        "command": {
+          "type": "string",
+          "pattern": "\\S",
+          "description": "Executable to launch directly without a shell."
+        },
+        "args": { "type": "array", "items": { "type": "string" } },
+        "cwd": { "type": "string" },
+        "env": { "$ref": "#/definitions/stringMap" },
+        "url": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^[Hh][Tt][Tt][Pp][Ss]?://[^/?#\\s]+(?:[/?#][^\\s]*)?$"
+        },
+        "headers": { "$ref": "#/definitions/stringMap" },
+        "auth": {
+          "type": "object",
+          "description": "Reuse a Vanora provider credential in a user-level HTTP server.",
+          "required": ["provider"],
+          "additionalProperties": false,
+          "properties": {
+            "provider": { "type": "string", "pattern": "\\S" }
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "title": "Stdio",
+          "required": ["command"],
+          "properties": {
+            "type": { "const": "stdio" },
+            "url": false,
+            "headers": { "maxProperties": 0 },
+            "auth": false
+          }
+        },
+        {
+          "title": "Streamable HTTP",
+          "required": ["url"],
+          "properties": {
+            "type": { "enum": ["http", "streamable-http"] },
+            "command": false,
+            "args": { "maxItems": 0 },
+            "env": { "maxProperties": 0 },
+            "cwd": false
+          },
+          "if": { "required": ["auth"] },
+          "then": {
+            "properties": {
+              "url": {
+                "description": "Provider credentials require HTTPS or HTTP on localhost, 127.0.0.1 or [::1].",
+                "pattern": "^[Hh][Tt][Tt][Pp](?:[Ss]://|://(?:[Ll][Oo][Cc][Aa][Ll][Hh][Oo][Ss][Tt]|127\\.0\\.0\\.1|\\[::1\\])(?::[0-9]+)?(?:[/?#]|$))"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
