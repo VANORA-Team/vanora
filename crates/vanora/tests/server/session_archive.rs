@@ -21,7 +21,7 @@ use vanora::protocol::{
     SessionSnapshotResponse,
 };
 use vanora::remote::{
-    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
+    RemoteGrantPermission, RemotePeer, RemoteServerHttpError, RemoteServerHttpErrorCode,
     RemoteSessionReader, RemoteSessionWriter,
 };
 use vanora::runtime::{RunConfig, SessionStore, ThinkingSelection};
@@ -61,7 +61,7 @@ async fn archive_stops_the_session_and_restore_recovers_history_and_sharing() {
     config.base_url = Some(model_url.clone());
     config.base_url_override = Some(model_url);
     let server = TestServer::start(directory.path(), config.clone()).await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let unrelated = owner.create_session().await.expect("create session");
     let (mut owner_writer, mut owner_reader) = owner
         .connect_session(&unrelated)
@@ -93,8 +93,8 @@ async fn archive_stops_the_session_and_restore_recovers_history_and_sharing() {
         .await
         .expect("create grant to revoke while archived");
 
-    let viewer = server.client(&view.bearer_token);
-    let participant = server.client(&full.bearer_token);
+    let viewer = server.peer(&view.bearer_token);
+    let participant = server.peer(&full.bearer_token);
     let (_view_writer, mut view_reader) = viewer
         .connect_session(&session)
         .await
@@ -167,20 +167,20 @@ async fn archive_stops_the_session_and_restore_recovers_history_and_sharing() {
     assert_eq!(summary.session_name.as_deref(), Some(SESSION_NAME));
     assert_eq!(summary.archived_at_ms, Some(archived_at_ms));
 
-    for grant_client in [&viewer, &participant] {
+    for grant_peer in [&viewer, &participant] {
         assert!(
-            grant_client
+            grant_peer
                 .list_sessions()
                 .await
                 .expect("list granted sessions")
                 .is_empty()
         );
-        expect_http(grant_client.list_archived_sessions().await, 403, None);
-        expect_http(grant_client.archive_session(&session).await, 401, None);
-        expect_http(grant_client.restore_session(&session).await, 401, None);
+        expect_http(grant_peer.list_archived_sessions().await, 403, None);
+        expect_http(grant_peer.archive_session(&session).await, 401, None);
+        expect_http(grant_peer.restore_session(&session).await, 401, None);
     }
-    for client in [&owner, &viewer, &participant] {
-        assert_archived(client, &session).await;
+    for peer in [&owner, &viewer, &participant] {
+        assert_archived(peer, &session).await;
     }
     expect_http(
         owner.fork_session(&session, None, None).await,
@@ -195,9 +195,9 @@ async fn archive_stops_the_session_and_restore_recovers_history_and_sharing() {
     server.stop().await;
 
     let reopened = TestServer::start(directory.path(), config).await;
-    let owner = reopened.client(OWNER_TOKEN);
-    let viewer = reopened.client(&view.bearer_token);
-    let participant = reopened.client(&full.bearer_token);
+    let owner = reopened.peer(OWNER_TOKEN);
+    let viewer = reopened.peer(&view.bearer_token);
+    let participant = reopened.peer(&full.bearer_token);
     assert_archived(&viewer, &session).await;
     assert_eq!(
         owner
@@ -233,7 +233,7 @@ async fn archive_stops_the_session_and_restore_recovers_history_and_sharing() {
         viewer.list_sessions().await.expect("list restored grant"),
         [session.as_str()]
     );
-    let denied = reopened.client(&revoked.bearer_token);
+    let denied = reopened.peer(&revoked.bearer_token);
     expect_http(denied.connect_session(&session).await, 401, None);
     let restored = viewer
         .session_snapshot(&session)
@@ -301,10 +301,10 @@ fn last_assistant(snapshot: &SessionSnapshotResponse) -> &Value {
         .expect("assistant in transcript")
 }
 
-async fn assert_archived(client: &RemoteServerClient, session: &str) {
+async fn assert_archived(peer: &RemotePeer, session: &str) {
     let code = Some(RemoteServerHttpErrorCode::SessionArchived);
-    expect_http(client.session_snapshot(session).await, 409, code);
-    expect_http(client.connect_session(session).await, 409, code);
+    expect_http(peer.session_snapshot(session).await, 409, code);
+    expect_http(peer.connect_session(session).await, 409, code);
 }
 
 fn expect_http<T>(result: anyhow::Result<T>, status: u16, code: Option<RemoteServerHttpErrorCode>) {
@@ -489,8 +489,8 @@ impl TestServer {
         }
     }
 
-    fn client(&self, token: &str) -> RemoteServerClient {
-        RemoteServerClient::new(&self.url, token).expect("build remote client")
+    fn peer(&self, token: &str) -> RemotePeer {
+        RemotePeer::new(&self.url, token).expect("build remote peer")
     }
 
     async fn stop(self) {

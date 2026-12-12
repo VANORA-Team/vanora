@@ -66,7 +66,7 @@ struct ServeArgs {
     #[arg(long, value_name = "FILE")]
     daemon_file: Option<PathBuf>,
 
-    /// Override the client URL written to the daemon discovery file.
+    /// Override the connection URL written to the daemon discovery file.
     #[arg(long, requires = "daemon_file", hide = true)]
     daemon_url: Option<String>,
 
@@ -279,7 +279,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
     } else if io::stderr().is_terminal() {
         eprintln!("owner bearer token (shown once): {owner_token}");
     } else {
-        eprintln!("owner bearer token: set VANORA_SERVER_TOKEN for unattended clients");
+        eprintln!("owner bearer token: set VANORA_SERVER_TOKEN for unattended peers");
     }
 
     // The endpoint is published only once the bound port and the owner token
@@ -296,7 +296,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
         })
         .transpose()?;
 
-    // The bridge talks to this server like any client, with the owner token
+    // The bridge talks to this server like any peer, with the owner token
     // held in memory. Its adapters start now; it contacts the server only
     // when chat messages arrive, after `serve` accepts connections below.
     let im_bridge = match im_config {

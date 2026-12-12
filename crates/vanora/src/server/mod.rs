@@ -2,7 +2,7 @@
 //!
 //! A worker owns exactly one [`crate::runtime::AgentSession`]. Requests for that
 //! session are serialized through its command queue, while runtime events are
-//! broadcast to all connected clients. Network transports authenticate clients
+//! broadcast to all connected peers. Network transports authenticate peers
 //! and enforce session grants before calling [`SessionHandle::request`].
 
 mod access;

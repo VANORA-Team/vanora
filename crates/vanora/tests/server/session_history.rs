@@ -9,7 +9,7 @@ use vanora::protocol::{
     MAX_SESSION_HISTORY_PAGE_ENTRIES, RpcCommand, RpcInputRecord, RpcOutputRecord,
 };
 use vanora::remote::{
-    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
+    RemoteGrantPermission, RemotePeer, RemoteServerHttpError, RemoteServerHttpErrorCode,
     RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
     RemoteSessionUpdate,
 };
@@ -46,7 +46,7 @@ async fn remote_history_search_and_preview_are_scoped_to_the_current_host_worksp
     store.delete_session(deleted).unwrap();
 
     let server = TestServer::start(directory.path()).await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let scope = scope.to_string();
     owner
         .archive_session(&archived.to_string())
@@ -122,7 +122,7 @@ async fn remote_history_search_and_preview_are_scoped_to_the_current_host_worksp
             .create_session_grant(&scope, permission)
             .await
             .unwrap();
-        let guest = server.client(&grant.bearer_token);
+        let guest = server.peer(&grant.bearer_token);
         assert_http_error(
             guest
                 .search_session_history::<SessionId, EntryId>(&scope, "needle", None)
@@ -168,7 +168,7 @@ async fn recent_history_follows_the_selected_branch_and_keeps_older_anchors_afte
     let empty_id = create_session(&store, "Empty session").to_string();
 
     let server = TestServer::start(directory.path()).await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let full = owner
         .create_session_grant(&session_id, RemoteGrantPermission::Full)
         .await
@@ -177,8 +177,8 @@ async fn recent_history_follows_the_selected_branch_and_keeps_older_anchors_afte
         .create_session_grant(&session_id, RemoteGrantPermission::View)
         .await
         .expect("create view grant");
-    let viewer = server.client(&view.bearer_token);
-    let participant = server.client(&full.bearer_token);
+    let viewer = server.peer(&view.bearer_token);
+    let participant = server.peer(&full.bearer_token);
 
     let empty = owner
         .session_snapshot_recent(&empty_id, 2)
@@ -216,13 +216,13 @@ async fn recent_history_follows_the_selected_branch_and_keeps_older_anchors_afte
         .expect("cursor before selected branch tail");
     assert_eq!(before, selected.to_string());
 
-    for client in [&viewer, &participant] {
-        let matching = client
+    for peer in [&viewer, &participant] {
+        let matching = peer
             .session_snapshot_recent(&session_id, 2)
             .await
             .expect("read history with a matching grant");
         assert_eq!(matching.entries, page.entries);
-        let older = client
+        let older = peer
             .session_history_before(&session_id, before, 1)
             .await
             .expect("fetch the next older page");
@@ -230,16 +230,14 @@ async fn recent_history_follows_the_selected_branch_and_keeps_older_anchors_afte
         assert_eq!(older.older_before, Some(ancestor.to_string()));
         assert_page_entries(&older.entries, &[ancestor]);
         assert_http_error(
-            client
-                .session_snapshot_recent(&empty_id, 2)
+            peer.session_snapshot_recent(&empty_id, 2)
                 .await
                 .unwrap_err(),
             403,
             None,
         );
         assert_http_error(
-            client
-                .session_history_before(&empty_id, before, 2)
+            peer.session_history_before(&empty_id, before, 2)
                 .await
                 .unwrap_err(),
             403,
@@ -285,8 +283,8 @@ async fn recent_history_follows_the_selected_branch_and_keeps_older_anchors_afte
         .expect("select sibling branch");
     let new_leaf = append_message(&store, session, "appended after first connection");
     let server = TestServer::start(directory.path()).await;
-    let owner = server.client(OWNER_TOKEN);
-    let viewer = server.client(&view.bearer_token);
+    let owner = server.peer(OWNER_TOKEN);
+    let viewer = server.peer(&view.bearer_token);
     let after_restart = viewer
         .session_history_before(&session_id, before, 2)
         .await
@@ -338,7 +336,7 @@ async fn recent_history_pages_losslessly_by_encoded_entry_size() {
     let large = append_message(&store, session, &oversized);
     let leaf = append_message(&store, session, "small newest message");
     let server = TestServer::start(directory.path()).await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
 
     let recent = owner
         .session_snapshot_recent(&session_id, 50)
@@ -371,8 +369,8 @@ async fn recent_history_pages_losslessly_by_encoded_entry_size() {
 }
 
 async fn assert_recovery_and_live_event(
-    viewer: RemoteServerClient,
-    owner: &RemoteServerClient,
+    viewer: RemotePeer,
+    owner: &RemotePeer,
     session_id: &str,
     page: &vanora::protocol::SessionSnapshotResponse,
 ) {
@@ -467,7 +465,7 @@ async fn websocket_undo_request_is_idempotent_and_redo_restores_the_original_lea
     let first = append_message(&store, session, "first");
     let last = append_message(&store, session, "second");
     let server = TestServer::start(directory.path()).await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let (mut writer, mut reader) = owner
         .connect_session(&session.to_string())
         .await
@@ -549,7 +547,7 @@ async fn older_history_pages_reload_after_an_append_invalidates_the_parsed_cache
     let third = append_message(&store, session, "third");
 
     let server = TestServer::start(directory.path()).await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
 
     // Warm the parsed snapshot cache for this session.
     let page = owner
@@ -582,7 +580,7 @@ async fn get_messages_returns_the_recent_history_page_with_an_older_anchor() {
         .collect::<Vec<_>>();
 
     let server = TestServer::start(directory.path()).await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let (mut writer, mut reader) = owner
         .connect_session(&session_id)
         .await
@@ -630,7 +628,7 @@ async fn get_messages_returns_the_recent_history_page_with_an_older_anchor() {
     assert_eq!(older.older_before, None);
     assert_page_entries(&older.entries, &ids[..page_start]);
 
-    // Absent `limit` keeps the pre-patch full-branch response for older clients.
+    // Absent `limit` keeps the pre-patch full-branch response for older peers.
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::GetMessages {
             id: Some("full".to_owned()),
@@ -741,8 +739,8 @@ impl TestServer {
         }
     }
 
-    fn client(&self, token: &str) -> RemoteServerClient {
-        RemoteServerClient::new(&self.url, token).expect("build remote client")
+    fn peer(&self, token: &str) -> RemotePeer {
+        RemotePeer::new(&self.url, token).expect("build remote peer")
     }
 
     async fn stop(self) {

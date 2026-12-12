@@ -189,7 +189,7 @@ pub(super) async fn pairing_listener(
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
     let remote = endpoint
-        .connect(Role::PairingClient(invite_key), host_id, "")
+        .connect(Role::PairingPeer(invite_key), host_id, "")
         .await?;
     let task = tokio::spawn(async move {
         if let Ok(Ok((stream, _))) = timeout(CONNECT_TIMEOUT, listener.accept()).await {
@@ -199,7 +199,7 @@ pub(super) async fn pairing_listener(
     Ok((address, Task(task.abort_handle())))
 }
 
-pub(super) fn client_listener(
+pub(super) fn peer_listener(
     route: &Route,
     settings: &RelaySettings,
     seed: &[u8; 32],
@@ -232,7 +232,7 @@ pub(super) fn client_listener(
                     let endpoint = Arc::clone(&endpoint);
                     let host_id = host_id.clone();
                     tunnels.spawn(async move {
-                        let socket = endpoint.connect(Role::Client, &host_id, "").await?;
+                        let socket = endpoint.connect(Role::Peer, &host_id, "").await?;
                         bridge(local, socket).await
                     });
                 }
@@ -268,9 +268,9 @@ fn bearer_header(token: &str) -> Result<HeaderValue> {
 #[derive(Clone, Copy)]
 enum Role<'a> {
     Host,
-    Client,
+    Peer,
     PairingHost,
-    PairingClient(&'a Ed25519KeyPair),
+    PairingPeer(&'a Ed25519KeyPair),
 }
 
 impl Endpoint {
@@ -314,11 +314,12 @@ impl Endpoint {
             .expect("a Relay URL has a host")
             .pop_if_empty()
             .push("ws");
+        // Relay v1 authenticates these exact role and purpose strings.
         let (wire_role, purpose, pairing) = match role {
             Role::Host => ("server", "ws:server", false),
-            Role::Client => ("client", "ws:client", false),
+            Role::Peer => ("client", "ws:client", false),
             Role::PairingHost => ("server", "ws:server:pair", true),
-            Role::PairingClient(_) => ("client", "ws:client:pair", true),
+            Role::PairingPeer(_) => ("client", "ws:client:pair", true),
         };
         url.query_pairs_mut()
             .append_pair("role", wire_role)
@@ -355,7 +356,7 @@ impl Endpoint {
                 &self.device,
                 &["vanora-relay-host-v1", host_id, connection],
             )?,
-            Role::Client | Role::PairingClient(_) => proof(
+            Role::Peer | Role::PairingPeer(_) => proof(
                 headers,
                 "client",
                 &self.device,
@@ -368,7 +369,7 @@ impl Endpoint {
                 ],
             )?,
         }
-        if let Role::PairingClient(invite) = role {
+        if let Role::PairingPeer(invite) = role {
             proof(
                 headers,
                 "invite",

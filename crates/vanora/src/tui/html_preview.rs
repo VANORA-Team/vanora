@@ -42,9 +42,9 @@ pub(crate) fn open(
         tab.app.status = "This preview is unavailable".to_owned();
         return;
     }
-    let client = match mode {
+    let peer = match mode {
         SessionMode::Local(_) => None,
-        SessionMode::Remote(remote) => Some(remote.client.clone()),
+        SessionMode::Remote(remote) => Some(remote.peer.clone()),
     };
     let remote_session_id = tab.remote_session_id.clone();
     let reader = tab.session_reader.clone();
@@ -54,9 +54,9 @@ pub(crate) fn open(
     tab.app.status = "Opening HTML preview…".to_owned();
     tokio::spawn(async move {
         let result = async {
-            let html = if let Some(client) = client {
+            let html = if let Some(peer) = peer {
                 let session_id = remote_session_id.context("Remote preview needs a session ID")?;
-                client.download_html_preview(&session_id, &id).await?
+                peer.download_html_preview(&session_id, &id).await?
             } else {
                 let reader = reader.context("This tab has no session reader")?;
                 tokio::task::spawn_blocking(move || reader.html_preview(&id))

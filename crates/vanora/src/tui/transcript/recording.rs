@@ -933,7 +933,7 @@ fn trailing_newlines(text: &str) -> usize {
 /// written for the model. Returns whether `text` was such a message.
 ///
 /// The TUI paints the prompts it sends itself, but these answers reach the session from the
-/// question panel, maybe in another client, so this is where the reader sees what they answered.
+/// question panel, maybe in another peer, so this is where the reader sees what they answered.
 pub(crate) fn append_deferred_answers(transcript: &mut Transcript, text: &str) -> bool {
     let Some((_, lines)) = crate::protocol::ask::parse_deferred_answer_message(text) else {
         return false;

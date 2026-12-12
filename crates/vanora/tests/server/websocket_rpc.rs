@@ -18,7 +18,7 @@ use vanora::protocol::{
     SessionEventEnvelope,
 };
 use vanora::remote::{
-    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
+    RemoteGrantPermission, RemotePeer, RemoteServerHttpError, RemoteServerHttpErrorCode,
     RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
     RemoteSessionReader, RemoteSessionUpdate,
 };
@@ -72,8 +72,8 @@ impl TestServer {
         }
     }
 
-    fn client(&self, token: &str) -> RemoteServerClient {
-        RemoteServerClient::new(&self.url, token).expect("build remote client")
+    fn peer(&self, token: &str) -> RemotePeer {
+        RemotePeer::new(&self.url, token).expect("build remote peer")
     }
 
     async fn stop(self) {
@@ -127,13 +127,13 @@ async fn sandbox_host_status_uses_the_attached_workspace_and_requires_host_crede
     std::fs::create_dir(&workspace).unwrap();
     let store = SessionStore::project(directory);
     let session_id = common::saved_session(&store, &workspace, "chat-latest").to_string();
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     for permission in [RemoteGrantPermission::View, RemoteGrantPermission::Full] {
         let grant = owner
             .create_session_grant(&session_id, permission)
             .await
             .unwrap();
-        let guest = server.client(&grant.bearer_token);
+        let guest = server.peer(&grant.bearer_token);
         let error = guest
             .sandbox_host_status(&session_id)
             .await
@@ -174,7 +174,7 @@ async fn remote_scoped_models_preserve_order_and_scope_default_writes() {
     use vanora::protocol::{RpcModelScope, RpcScopedModel, RpcThinkingLevel};
 
     let server = TestServer::start().await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let session = owner.create_session().await.unwrap();
     let (mut writer, mut reader) = owner.connect_session(&session).await.unwrap().into_parts();
     let catalog = read_remote_scoped_models(&mut writer, &mut reader).await;
@@ -212,13 +212,13 @@ async fn remote_scoped_models_preserve_order_and_scope_default_writes() {
         .await
         .unwrap();
     let (mut viewer, mut view_reader) = server
-        .client(&view.bearer_token)
+        .peer(&view.bearer_token)
         .connect_session(&session)
         .await
         .unwrap()
         .into_parts();
     let (mut editor, mut editor_reader) = server
-        .client(&full.bearer_token)
+        .peer(&full.bearer_token)
         .connect_session(&session)
         .await
         .unwrap()
@@ -320,7 +320,7 @@ async fn remote_image_auto_resize_respects_session_and_host_setting_boundaries()
         r#"{"images":{"autoResize":false,"blockImages":true}}"#,
     )
     .unwrap();
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let session_id = owner.create_session().await.unwrap();
     assert_eq!(
         owner
@@ -340,8 +340,8 @@ async fn remote_image_auto_resize_respects_session_and_host_setting_boundaries()
         .create_session_grant(&session_id, RemoteGrantPermission::View)
         .await
         .unwrap();
-    let full = server.client(&full.bearer_token);
-    let view = server.client(&view.bearer_token);
+    let full = server.peer(&full.bearer_token);
+    let view = server.peer(&view.bearer_token);
     let (mut owner_writer, mut owner_reader) = owner
         .connect_session(&session_id)
         .await
@@ -423,7 +423,7 @@ async fn remote_image_auto_resize_respects_session_and_host_setting_boundaries()
 #[tokio::test]
 async fn remote_subagent_snapshots_are_opt_in_and_require_write_access() {
     let server = TestServer::start().await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let directory = server.directory.path();
     let store = SessionStore::project(directory);
     let session_id = common::saved_session(&store, directory, "chat-latest").to_string();
@@ -470,7 +470,7 @@ async fn remote_subagent_snapshots_are_opt_in_and_require_write_access() {
     writer.close().await.expect("close owner socket");
 
     let (mut writer, mut reader) = server
-        .client(&view.bearer_token)
+        .peer(&view.bearer_token)
         .connect_session_with_subagents(&session_id, Some(ready.cursor))
         .await
         .expect("connect viewer")
@@ -481,7 +481,7 @@ async fn remote_subagent_snapshots_are_opt_in_and_require_write_access() {
     ));
     writer.close().await.expect("close view socket");
 
-    let full = server.client(&full.bearer_token);
+    let full = server.peer(&full.bearer_token);
     for after in [None, Some(ready.cursor)] {
         let (mut writer, mut reader) = full
             .connect_session_with_subagents(&session_id, after)
@@ -518,26 +518,25 @@ async fn workspace_reload_reads_the_session_workspace_and_notifies_viewers() {
     std::fs::write(workspace.join("AGENTS.md"), "Original instructions").expect("initial context");
     let store = SessionStore::project(server.directory.path());
     let session_id = common::saved_session(&store, &workspace, "chat-latest").to_string();
-    let client = server.client(OWNER_TOKEN);
-    let reviewed = client
+    let peer = server.peer(OWNER_TOKEN);
+    let reviewed = peer
         .host_workspace(Some(workspace.to_str().expect("workspace path")))
         .await
         .expect("review workspace");
-    client
-        .set_host_workspace_trust(&reviewed.path, true)
+    peer.set_host_workspace_trust(&reviewed.path, true)
         .await
         .expect("trust workspace before attaching");
-    let grant = client
+    let grant = peer
         .create_session_grant(&session_id, RemoteGrantPermission::View)
         .await
         .expect("create viewer grant");
-    let (mut owner_writer, mut owner_reader) = client
+    let (mut owner_writer, mut owner_reader) = peer
         .connect_session(&session_id)
         .await
         .expect("connect owner")
         .into_parts();
     let (mut viewer_writer, mut viewer_reader) = server
-        .client(&grant.bearer_token)
+        .peer(&grant.bearer_token)
         .connect_session(&session_id)
         .await
         .expect("connect viewer")
@@ -641,7 +640,7 @@ async fn writable_tree_updates_the_session_and_notifies_viewers() {
         }))
         .expect("append target");
     let session_id = session.to_string();
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let view_grant = owner
         .create_session_grant(&session_id, RemoteGrantPermission::View)
         .await
@@ -651,13 +650,13 @@ async fn writable_tree_updates_the_session_and_notifies_viewers() {
         .await
         .expect("create full grant");
     let (mut view_writer, mut view_reader) = server
-        .client(&view_grant.bearer_token)
+        .peer(&view_grant.bearer_token)
         .connect_session(&session_id)
         .await
         .expect("connect viewer")
         .into_parts();
     let (mut full_writer, mut full_reader) = server
-        .client(&full_grant.bearer_token)
+        .peer(&full_grant.bearer_token)
         .connect_session(&session_id)
         .await
         .expect("connect participant")
@@ -676,7 +675,7 @@ async fn writable_tree_updates_the_session_and_notifies_viewers() {
     full_writer
         .send_record(label)
         .await
-        .expect("edit label from the remote client");
+        .expect("edit label from the remote peer");
     let receipt: EntryLabelResult = serde_json::from_value(
         next_success(&mut full_reader)
             .await
@@ -745,7 +744,7 @@ async fn writable_tree_updates_the_session_and_notifies_viewers() {
 async fn remote_team_reads_the_host_registry_and_keeps_grants_session_scoped() {
     let server = TestServer::start().await;
     let store = SessionStore::project(server.directory.path());
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let first = common::saved_session(&store, server.directory.path(), "chat-latest").to_string();
     let second = common::saved_session(&store, server.directory.path(), "chat-latest").to_string();
     let team_reply = |data: Option<serde_json::Value>| -> vanora::runtime::TeamSnapshot {
@@ -829,8 +828,8 @@ async fn remote_team_reads_the_host_registry_and_keeps_grants_session_scoped() {
         .create_session_grant(&second, RemoteGrantPermission::Full)
         .await
         .unwrap();
-    let client = server.client(&grant.bearer_token);
-    let (mut writer, mut reader) = client.connect_session(&second).await.unwrap().into_parts();
+    let peer = server.peer(&grant.bearer_token);
+    let (mut writer, mut reader) = peer.connect_session(&second).await.unwrap().into_parts();
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::GetTeam { id: None }))
         .await
@@ -871,7 +870,7 @@ async fn remote_team_reads_the_host_registry_and_keeps_grants_session_scoped() {
 async fn remote_session_picker_mutations_work_without_reopening_closed_sessions() {
     let server = TestServer::start().await;
     let store = SessionStore::project(server.directory.path());
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let session = common::saved_session(&store, server.directory.path(), "chat-latest");
     let id = session.to_string();
 
@@ -891,7 +890,7 @@ async fn remote_session_picker_mutations_work_without_reopening_closed_sessions(
         .create_session_grant(&id, RemoteGrantPermission::Full)
         .await
         .unwrap();
-    let participant = server.client(&grant.bearer_token);
+    let participant = server.peer(&grant.bearer_token);
     for result in [
         participant.rename_saved_session(&id, "Forbidden").await,
         participant.delete_saved_session(&id).await,
@@ -910,7 +909,7 @@ async fn remote_session_picker_mutations_work_without_reopening_closed_sessions(
         .sessions
         .resume_session(session)
         .await
-        .expect("attach client");
+        .expect("attach peer");
     owner
         .rename_saved_session(&id, "While open")
         .await
@@ -941,7 +940,7 @@ async fn remote_session_picker_mutations_work_without_reopening_closed_sessions(
     owner
         .delete_saved_session(&id)
         .await
-        .expect("delete immediately after the client detaches");
+        .expect("delete immediately after the peer detaches");
     assert!(store.load(session).is_err());
     assert!(!owner.list_sessions().await.unwrap().contains(&id));
     server.stop().await;
@@ -950,12 +949,12 @@ async fn remote_session_picker_mutations_work_without_reopening_closed_sessions(
 #[tokio::test]
 async fn silent_websocket_closes_and_session_events_remain_replayable() {
     let server = TestServer::start().await;
-    let client = server.client(OWNER_TOKEN);
-    let session_id = client.create_session().await.expect("create session");
-    let (_idle_writer, mut idle_reader) = client
+    let peer = server.peer(OWNER_TOKEN);
+    let session_id = peer.create_session().await.expect("create session");
+    let (_idle_writer, mut idle_reader) = peer
         .connect_session(&session_id)
         .await
-        .expect("connect idle client")
+        .expect("connect idle peer")
         .into_parts();
     let RpcOutputRecord::SessionEvent(ready) = next_record(&mut idle_reader).await else {
         panic!("expected the stream ready event");
@@ -971,10 +970,10 @@ async fn silent_websocket_closes_and_session_events_remain_replayable() {
         .expect("silent connection must close");
     assert!(!matches!(closed, Ok(Some(_))), "idle socket stayed open");
 
-    let (mut writer, mut reader) = client
+    let (mut writer, mut reader) = peer
         .connect_session(&session_id)
         .await
-        .expect("attach another client to the same session")
+        .expect("attach another peer to the same session")
         .into_parts();
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::SetSessionName {
@@ -986,7 +985,7 @@ async fn silent_websocket_closes_and_session_events_remain_replayable() {
     let live = next_name_event(&mut reader, "after-idle-timeout").await;
     assert_eq!(live.cursor, ready.cursor + 1);
 
-    let (mut resumed_writer, mut resumed_reader) = client
+    let (mut resumed_writer, mut resumed_reader) = peer
         .connect_session_after(&session_id, Some(ready.cursor))
         .await
         .expect("resume from the idle socket's cursor")
@@ -995,8 +994,8 @@ async fn silent_websocket_closes_and_session_events_remain_replayable() {
     assert!(replay.replayed);
     assert_eq!(replay.cursor, live.cursor);
 
-    resumed_writer.close().await.expect("close resumed client");
-    writer.close().await.expect("close second client");
+    resumed_writer.close().await.expect("close resumed peer");
+    writer.close().await.expect("close second peer");
     server.stop().await;
 }
 
@@ -1004,9 +1003,9 @@ async fn silent_websocket_closes_and_session_events_remain_replayable() {
 #[tokio::test]
 async fn websocket_can_read_and_abort_while_bash_and_its_duplicate_are_pending() {
     let server = TestServer::start().await;
-    let client = server.client(OWNER_TOKEN);
-    let session_id = client.create_session().await.expect("create session");
-    let (mut writer, mut reader) = client
+    let peer = server.peer(OWNER_TOKEN);
+    let session_id = peer.create_session().await.expect("create session");
+    let (mut writer, mut reader) = peer
         .connect_session(&session_id)
         .await
         .expect("connect session")
@@ -1034,7 +1033,7 @@ async fn websocket_can_read_and_abort_while_bash_and_its_duplicate_are_pending()
         }
     };
 
-    let before = timeout(RESPONSE_TIMEOUT, client.session_snapshot(&session_id))
+    let before = timeout(RESPONSE_TIMEOUT, peer.session_snapshot(&session_id))
         .await
         .expect("snapshot while Bash is running")
         .expect("read worker snapshot");
@@ -1094,7 +1093,7 @@ async fn websocket_can_read_and_abort_while_bash_and_its_duplicate_are_pending()
         .expect("transcript data");
     assert_eq!(history["messages"].as_array().expect("messages").len(), 1);
 
-    let after = client
+    let after = peer
         .session_snapshot(&session_id)
         .await
         .expect("snapshot after Bash");
@@ -1112,7 +1111,7 @@ async fn websocket_can_read_and_abort_while_bash_and_its_duplicate_are_pending()
 #[tokio::test]
 async fn a_missing_or_unreadable_granted_session_is_omitted_from_listings() {
     let server = TestServer::start().await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let store = SessionStore::project(server.directory.path());
     let id = common::saved_session(&store, server.directory.path(), "chat-latest");
     let session = id.to_string();
@@ -1120,7 +1119,7 @@ async fn a_missing_or_unreadable_granted_session_is_omitted_from_listings() {
         .create_session_grant(&session, RemoteGrantPermission::View)
         .await
         .expect("issue view grant");
-    let viewer = server.client(&grant.bearer_token);
+    let viewer = server.peer(&grant.bearer_token);
     assert_eq!(
         viewer.list_sessions().await.unwrap(),
         std::slice::from_ref(&session)
@@ -1138,15 +1137,15 @@ async fn provider_auth_rejects_session_grants_and_cancels_unanswered_prompts() {
     use vanora::protocol::provider_auth::{LoginAuthType, LoginPrompt, ProviderAuthEvent};
 
     let server = TestServer::start().await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let session = owner.create_session().await.expect("create session");
     for permission in [RemoteGrantPermission::View, RemoteGrantPermission::Full] {
         let grant = owner
             .create_session_grant(&session, permission)
             .await
             .expect("issue session grant");
-        let client = server.client(&grant.bearer_token);
-        let error = client
+        let peer = server.peer(&grant.bearer_token);
+        let error = peer
             .provider_login_catalog()
             .await
             .expect_err("session grants cannot manage provider credentials");
@@ -1176,8 +1175,8 @@ async fn provider_auth_rejects_session_grants_and_cancels_unanswered_prompts() {
     ));
     drop(pending);
 
-    // A disconnected client never gets to store a credential, and it releases
-    // the host's login slot for another client.
+    // A disconnected peer never gets to store a credential, and it releases
+    // the host's login slot for another peer.
     let (mut login, prompt) = timeout(RESPONSE_TIMEOUT, async {
         loop {
             let mut login = owner
@@ -1227,7 +1226,7 @@ async fn provider_auth_rejects_session_grants_and_cancels_unanswered_prompts() {
 #[tokio::test]
 async fn shared_session_grants_enforce_access_and_replay_updates() {
     let server = TestServer::start().await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let session = owner.create_session().await.expect("create shared session");
     let private = owner
         .create_session()
@@ -1241,8 +1240,8 @@ async fn shared_session_grants_enforce_access_and_replay_updates() {
         .create_session_grant(&session, RemoteGrantPermission::Full)
         .await
         .expect("issue full grant");
-    let viewer = server.client(&view.bearer_token);
-    let participant = server.client(&full.bearer_token);
+    let viewer = server.peer(&view.bearer_token);
+    let participant = server.peer(&full.bearer_token);
 
     assert!(
         viewer
@@ -1497,8 +1496,8 @@ async fn resync_restores_a_deep_active_branch_from_one_snapshot() {
     let session_id = session.id.to_string();
     let leaf_id = leaf.id.to_string();
 
-    let client = server.client(OWNER_TOKEN);
-    let wire = client
+    let peer = server.peer(OWNER_TOKEN);
+    let wire = peer
         .session_snapshot(&session_id)
         .await
         .expect("read flat snapshot");
@@ -1506,7 +1505,7 @@ async fn resync_restores_a_deep_active_branch_from_one_snapshot() {
     assert_eq!(wire.entries.leaf_id.as_deref(), Some(leaf_id.as_str()));
     assert_eq!(wire.state.message_count, 81);
 
-    let mut coordinator = RemoteSessionCoordinator::spawn(client, &session_id, Some(u64::MAX))
+    let mut coordinator = RemoteSessionCoordinator::spawn(peer, &session_id, Some(u64::MAX))
         .expect("resume from an expired cursor");
     timeout(RESPONSE_TIMEOUT, async {
         let mut resyncing = false;
@@ -1597,8 +1596,8 @@ async fn deep_history_supports_flat_reads_and_replay_after_a_tree_query() {
     drop(fixture);
 
     let leaf_id = entry_ids.last().expect("fixture leaf");
-    let client = server.client(OWNER_TOKEN);
-    let snapshot = client
+    let peer = server.peer(OWNER_TOKEN);
+    let snapshot = peer
         .session_snapshot(&session_id)
         .await
         .expect("load full HTTP snapshot");
@@ -1609,7 +1608,7 @@ async fn deep_history_supports_flat_reads_and_replay_after_a_tree_query() {
         assert_eq!(entry["id"], id.as_str());
     }
 
-    let (mut writer, mut reader) = client
+    let (mut writer, mut reader) = peer
         .connect_session(&session_id)
         .await
         .expect("attach to deep session")
@@ -1665,7 +1664,7 @@ async fn deep_history_supports_flat_reads_and_replay_after_a_tree_query() {
     assert_eq!(rename.id.as_deref(), Some("rename"));
     writer.close().await.expect("close session socket");
 
-    let (mut writer, mut reader) = client
+    let (mut writer, mut reader) = peer
         .connect_session_after(&session_id, Some(snapshot.cursor))
         .await
         .expect("reconnect from snapshot cursor")
@@ -1713,9 +1712,9 @@ async fn set_goal_applies_persists_and_broadcasts_the_goal_state() {
         config
     })
     .await;
-    let client = server.client(OWNER_TOKEN);
-    let session_id = client.create_session().await.expect("create session");
-    let (mut writer, mut reader) = client
+    let peer = server.peer(OWNER_TOKEN);
+    let session_id = peer.create_session().await.expect("create session");
+    let (mut writer, mut reader) = peer
         .connect_session(&session_id)
         .await
         .expect("connect session")
@@ -1819,7 +1818,7 @@ async fn set_goal_applies_persists_and_broadcasts_the_goal_state() {
         serde_json::Value::Null
     );
 
-    writer.close().await.expect("close client");
+    writer.close().await.expect("close peer");
     server.stop().await;
     model.abort();
     let _ = model.await;
@@ -1853,9 +1852,9 @@ async fn goal_response_and_event(
 #[tokio::test]
 async fn remote_goal_editor_reads_large_text_and_image_paths_from_the_session_host() {
     let server = TestServer::start().await;
-    let client = server.client(OWNER_TOKEN);
-    let session_id = client.create_session().await.unwrap();
-    let (mut writer, mut reader) = client
+    let peer = server.peer(OWNER_TOKEN);
+    let session_id = peer.create_session().await.unwrap();
+    let (mut writer, mut reader) = peer
         .connect_session(&session_id)
         .await
         .unwrap()
@@ -1899,17 +1898,17 @@ async fn remote_goal_editor_reads_large_text_and_image_paths_from_the_session_ho
 #[tokio::test]
 async fn view_grant_request_ids_do_not_starve_shared_idempotency_ledger() {
     let server = TestServer::start().await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let session = owner.create_session().await.expect("create session");
     let view = owner
         .create_session_grant(&session, RemoteGrantPermission::View)
         .await
         .expect("create view grant");
-    let viewer = server.client(&view.bearer_token);
+    let viewer = server.peer(&view.bearer_token);
     let (mut view_writer, mut view_reader) = viewer
         .connect_session(&session)
         .await
-        .expect("connect view client")
+        .expect("connect view peer")
         .into_parts();
 
     // Send more than the 1,024-entry shared ledger capacity of read-only RPCs
@@ -1985,7 +1984,7 @@ async fn http_snapshot_and_get_state_report_permissions_and_initial_model_speed(
         directory.path().join("grants.sqlite"),
     ));
 
-    let owner = RemoteServerClient::new(&url, OWNER_TOKEN).expect("owner client");
+    let owner = RemotePeer::new(&url, OWNER_TOKEN).expect("owner peer");
     let session = owner.create_session().await.expect("create session");
 
     // Immediately after creation (before any live model switch event), HTTP

@@ -1,4 +1,4 @@
-//! The server's Durable task entry point as a client sees it: submit a
+//! The server's Durable task entry point as a peer sees it: submit a
 //! `vanora.agent` prompt, read the admission record, replay the request ID, and
 //! read the persisted transcript through HTTP.
 
@@ -11,7 +11,7 @@ use tokio::{
     net::TcpListener,
     time::{sleep, timeout},
 };
-use vanora::remote::{RemoteDurableTaskSubmission, RemoteServerClient, RemoteServerHttpError};
+use vanora::remote::{RemoteDurableTaskSubmission, RemotePeer, RemoteServerHttpError};
 use vanora::runtime::storage::durable::{
     DurableToolCall, DurableToolContext, DurableToolExecutor, DurableToolFuture, DurableToolResult,
     EntryDraft, EntryHead, GenerationEngine, GenerationFuture, GenerationRequest, GenerationStep,
@@ -73,7 +73,7 @@ fn agent_submission(prompt: &str) -> RemoteDurableTaskSubmission {
 }
 
 #[tokio::test]
-async fn client_submits_replays_and_reads_a_durable_agent_admission() {
+async fn peer_submits_replays_and_reads_a_durable_agent_admission() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
     let sessions = SessionManager::new(
         SessionStore::project(directory.path()),
@@ -100,9 +100,9 @@ async fn client_submits_replays_and_reads_a_durable_agent_admission() {
         OWNER_TOKEN.to_owned(),
         directory.path().join("grants.sqlite"),
     ));
-    let client = RemoteServerClient::new(&url, OWNER_TOKEN).expect("owner client");
+    let peer = RemotePeer::new(&url, OWNER_TOKEN).expect("owner peer");
 
-    let kinds = client.list_durable_task_kinds().await.expect("task kinds");
+    let kinds = peer.list_durable_task_kinds().await.expect("task kinds");
     assert!(
         kinds
             .iter()
@@ -112,7 +112,7 @@ async fn client_submits_replays_and_reads_a_durable_agent_admission() {
 
     let mut submission = agent_submission("say done");
     submission.request_id = Some("req-1".to_owned());
-    let admission = client
+    let admission = peer
         .submit_durable_task(&submission)
         .await
         .expect("submit agent task");
@@ -129,7 +129,7 @@ async fn client_submits_replays_and_reads_a_durable_agent_admission() {
         json!("user")
     );
 
-    let replay = client
+    let replay = peer
         .submit_durable_task(&submission)
         .await
         .expect("replay submission");
@@ -141,7 +141,7 @@ async fn client_submits_replays_and_reads_a_durable_agent_admission() {
 
     let mut conflict = submission.clone();
     conflict.input = json!({ "prompt": "different work" });
-    let error = client
+    let error = peer
         .submit_durable_task(&conflict)
         .await
         .expect_err("different content must conflict");
@@ -156,7 +156,7 @@ async fn client_submits_replays_and_reads_a_durable_agent_admission() {
 
     let mut restart_conflict = submission.clone();
     restart_conflict.abandon_on_restart = true;
-    let error = client
+    let error = peer
         .submit_durable_task(&restart_conflict)
         .await
         .expect_err("different abandonOnRestart must conflict");
@@ -171,7 +171,7 @@ async fn client_submits_replays_and_reads_a_durable_agent_admission() {
 
     let mut background_conflict = submission.clone();
     background_conflict.background = true;
-    let error = client
+    let error = peer
         .submit_durable_task(&background_conflict)
         .await
         .expect_err("agent background replay must conflict");
@@ -189,7 +189,7 @@ async fn client_submits_replays_and_reads_a_durable_agent_admission() {
         json!({ "signal": "approve", "key": "agent-key" }),
     );
     direct_with_agent_key.request_id = Some("req-1".to_owned());
-    let error = client
+    let error = peer
         .submit_durable_task(&direct_with_agent_key)
         .await
         .expect_err("direct task must not reuse an agent request ID");
@@ -207,14 +207,14 @@ async fn client_submits_replays_and_reads_a_durable_agent_admission() {
         json!({ "signal": "approve", "key": "direct-key" }),
     );
     direct.request_id = Some("req-direct".to_owned());
-    let direct_admission = client
+    let direct_admission = peer
         .submit_durable_task(&direct)
         .await
         .expect("submit direct task");
     assert_eq!(direct_admission.task.kind, "server.wait_for_signal");
     let mut agent_with_direct_key = agent_submission("reuse a direct task key");
     agent_with_direct_key.request_id = Some("req-direct".to_owned());
-    let error = client
+    let error = peer
         .submit_durable_task(&agent_with_direct_key)
         .await
         .expect_err("agent submission must not reuse a direct task request ID");
@@ -227,14 +227,14 @@ async fn client_submits_replays_and_reads_a_durable_agent_admission() {
         "{error:#}"
     );
     assert_eq!(
-        client.list_durable_tasks().await.expect("list tasks").len(),
+        peer.list_durable_tasks().await.expect("list tasks").len(),
         2,
         "cross-kind conflicts must not admit another task"
     );
 
     let task = timeout(Duration::from_secs(10), async {
         loop {
-            let task = client
+            let task = peer
                 .get_durable_task(admission.task.id)
                 .await
                 .expect("read task");
@@ -251,7 +251,7 @@ async fn client_submits_replays_and_reads_a_durable_agent_admission() {
         .as_i64()
         .expect("answer entry id");
 
-    let entries = client
+    let entries = peer
         .get_durable_conversation_entries(admission.task.conversation_id)
         .await
         .expect("read transcript");
@@ -265,7 +265,7 @@ async fn client_submits_replays_and_reads_a_durable_agent_admission() {
     assert_eq!(entries[0].id, placed.id);
     assert_eq!(Some(entries[1].id), Some(answer));
 
-    let settled = client
+    let settled = peer
         .get_durable_submission(record.id)
         .await
         .expect("read submission");
@@ -299,11 +299,11 @@ async fn server_starts_without_durable_routes_when_the_store_is_unavailable() {
         OWNER_TOKEN.to_owned(),
         directory.path().join("grants.sqlite"),
     ));
-    let client = RemoteServerClient::new(&url, OWNER_TOKEN).expect("owner client");
+    let peer = RemotePeer::new(&url, OWNER_TOKEN).expect("owner peer");
 
-    let health = client.health().await.expect("server health");
+    let health = peer.health().await.expect("server health");
     assert_eq!(health.status, "ok");
-    let error = client
+    let error = peer
         .list_durable_task_kinds()
         .await
         .expect_err("Durable routes are disabled");

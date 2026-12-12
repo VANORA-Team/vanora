@@ -1,10 +1,10 @@
-//! Wire types for the server's Durable HTTP endpoints, shared by the server and its client.
+//! Wire types for the server's Durable HTTP endpoints, shared by the server and its peer.
 //!
 //! Response envelopes are generic over their record types. The server fills
 //! them with the Durable runtime's own records, whose serialization is the wire
-//! format, while a client decodes them into the `RemoteDurable*` mirrors here.
+//! format, while a peer decodes them into the `RemoteDurable*` mirrors here.
 //! The mirrors keep task input, task state, and transcript payloads as JSON
-//! values so a client never links the Durable runtime or assumes a workflow's
+//! values so a peer never links the Durable runtime or assumes a workflow's
 //! schema. Each envelope's type parameters default to those mirrors.
 
 use std::collections::BTreeMap;
@@ -50,7 +50,7 @@ impl RemoteDurableTaskSubmission {
 
 /// One Durable submission admitted by the server's task entry point.
 ///
-/// `payload` and `detail` remain JSON values because the client does not link
+/// `payload` and `detail` remain JSON values because the peer does not link
 /// the Durable runtime or assume a workflow's input schema.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,7 +77,7 @@ pub struct RemoteDurableSubmission {
 
 /// Persisted task summary and runtime state returned by the server.
 ///
-/// `input` and `state` remain JSON values because the client does not link the
+/// `input` and `state` remain JSON values because the peer does not link the
 /// Durable runtime or assume that the server registers a particular workflow.
 /// Serialization skips the same empty fields the server omits, so a decoded
 /// task re-encodes to the JSON the server sent.

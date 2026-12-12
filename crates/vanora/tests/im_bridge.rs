@@ -22,7 +22,7 @@ use tokio::{
     time::{Instant, sleep},
 };
 use vanora::im::{Bridge, ImConfig, forward_inbound, spawn_channels};
-use vanora::remote::RemoteServerClient;
+use vanora::remote::RemotePeer;
 use vanora::runtime::{
     PermissionMode, ProviderApi, ProviderKind, RunConfig, SessionStore, ThinkingSelection,
     plugins::{PluginManager, PluginManifest},
@@ -44,7 +44,7 @@ async fn a_prompt_creates_one_session_streams_and_ignores_redelivery() {
         .route("/v1/chat/completions", post(slow_text_reply))
         .with_state(requests.clone());
     let mut harness = Harness::start(routes, PermissionMode::default()).await;
-    let client = RemoteServerClient::new(&harness.server_url, OWNER_TOKEN).expect("client");
+    let peer = RemotePeer::new(&harness.server_url, OWNER_TOKEN).expect("peer");
 
     harness.ingest("m1", "Please answer the question.").await;
     harness
@@ -86,7 +86,7 @@ async fn a_prompt_creates_one_session_streams_and_ignores_redelivery() {
         "the streamed message is edited into the final text: {actions:?}"
     );
 
-    let sessions = client.list_session_summaries().await.expect("sessions");
+    let sessions = peer.list_session_summaries().await.expect("sessions");
     assert_eq!(sessions.len(), 1, "the first message created one session");
     let first_session = sessions[0].session_id.clone();
 
@@ -119,7 +119,7 @@ async fn a_prompt_creates_one_session_streams_and_ignores_redelivery() {
                 .map(str::to_owned)
         })
         .expect("the announced draft session ID");
-    let sessions = client.list_session_summaries().await.expect("sessions");
+    let sessions = peer.list_session_summaries().await.expect("sessions");
     assert_eq!(sessions.len(), 1, "the new draft has no saved messages");
     assert_eq!(sessions[0].session_id, first_session);
 
@@ -129,7 +129,7 @@ async fn a_prompt_creates_one_session_streams_and_ignores_redelivery() {
             requests.lock().expect("requests").len() == 2
         })
         .await;
-    let sessions = client.list_session_summaries().await.expect("sessions");
+    let sessions = peer.list_session_summaries().await.expect("sessions");
     assert_eq!(sessions.len(), 2, "the second prompt saved the draft");
     let current = sessions
         .iter()
@@ -266,7 +266,7 @@ async fn two_authorized_chats_share_one_session_and_reply_to_the_origin() {
         })
         .collect();
     let mut harness = Harness::start_with_groups(routes, PermissionMode::default(), groups).await;
-    let client = RemoteServerClient::new(&harness.server_url, OWNER_TOKEN).expect("client");
+    let peer = RemotePeer::new(&harness.server_url, OWNER_TOKEN).expect("peer");
     let kind = vanora::im::channel::ChatKind::Group;
     let delivered = |actions: &[Value], chat: &str, text: &str| {
         actions.iter().any(|action| {
@@ -285,7 +285,7 @@ async fn two_authorized_chats_share_one_session_and_reply_to_the_origin() {
     harness
         .wait_for(OPS_REPLY, |actions| delivered(actions, OPS, OPS_REPLY))
         .await;
-    let sessions = client.list_session_summaries().await.expect("sessions");
+    let sessions = peer.list_session_summaries().await.expect("sessions");
     assert_eq!(sessions.len(), 1);
     let session_id = sessions[0].session_id.clone();
     let prefix: String = session_id.chars().take(8).collect();
@@ -293,10 +293,7 @@ async fn two_authorized_chats_share_one_session_and_reply_to_the_origin() {
     let wait_for_settlement = async || {
         tokio::time::timeout(WAIT, async {
             loop {
-                let snapshot = client
-                    .session_snapshot(&session_id)
-                    .await
-                    .expect("snapshot");
+                let snapshot = peer.session_snapshot(&session_id).await.expect("snapshot");
                 if snapshot.active_run.is_none() && snapshot.last_run.is_some() {
                     break;
                 }
@@ -329,7 +326,7 @@ async fn two_authorized_chats_share_one_session_and_reply_to_the_origin() {
         .wait_for(LAB_REPLY, |actions| delivered(actions, LAB, LAB_REPLY))
         .await;
 
-    let sessions = client.list_session_summaries().await.expect("sessions");
+    let sessions = peer.list_session_summaries().await.expect("sessions");
     assert_eq!(sessions.len(), 1, "both chats use the same session");
     assert_eq!(sessions[0].session_id, session_id);
     let model_requests = requests.lock().expect("requests").clone();
@@ -404,7 +401,7 @@ async fn two_instances_resume_one_session_without_copying_or_reusing_approval_ca
     let mut harness =
         Harness::start_with_channels(routes, PermissionMode::Ask, Vec::new(), &["echo", "phone"])
             .await;
-    let client = RemoteServerClient::new(&harness.server_url, OWNER_TOKEN).expect("client");
+    let peer = RemotePeer::new(&harness.server_url, OWNER_TOKEN).expect("peer");
     std::fs::create_dir_all(harness.directory.join(".vanora")).expect("rules directory");
     std::fs::write(
         harness.directory.join(".vanora/permissions.json"),
@@ -432,12 +429,12 @@ async fn two_instances_resume_one_session_without_copying_or_reusing_approval_ca
                 .any(|action| has_text(action, "The conversation starts here."))
         })
         .await;
-    let sessions = client.list_session_summaries().await.expect("sessions");
+    let sessions = peer.list_session_summaries().await.expect("sessions");
     assert_eq!(sessions.len(), 1);
     let session = &sessions[0].session_id;
     tokio::time::timeout(WAIT, async {
         loop {
-            let snapshot = client.session_snapshot(session).await.expect("snapshot");
+            let snapshot = peer.session_snapshot(session).await.expect("snapshot");
             if snapshot.active_run.is_none() && snapshot.last_run.is_some() {
                 break;
             }
@@ -540,7 +537,7 @@ async fn two_instances_resume_one_session_without_copying_or_reusing_approval_ca
             || has_text(action, "The file was approved and written.")),
         "{observed:?}"
     );
-    let sessions = client.list_session_summaries().await.expect("sessions");
+    let sessions = peer.list_session_summaries().await.expect("sessions");
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].session_id, *session);
     {
@@ -585,8 +582,8 @@ async fn overlapping_prompts_from_two_instances_get_separate_runs_and_replies() 
     const SECOND_PROMPT: &str = "Phone's private turn.";
     const FIRST_REPLY: &str = "Reply to echo only.";
     const SECOND_REPLY: &str = "Reply to phone only.";
-    const CLIENT_PROMPT: &str = "Vanora client's private turn.";
-    const CLIENT_REPLY: &str = "Reply to the Vanora client only.";
+    const PEER_PROMPT: &str = "Vanora peer's private turn.";
+    const PEER_REPLY: &str = "Reply to the Vanora peer only.";
 
     let requests = ModelRequests::default();
     let first_started = Arc::new(tokio::sync::Notify::new());
@@ -617,7 +614,7 @@ async fn overlapping_prompts_from_two_instances_get_separate_runs_and_replies() 
                             FIRST_REPLY
                         }
                         3 => SECOND_REPLY,
-                        4 => CLIENT_REPLY,
+                        4 => PEER_REPLY,
                         _ => "Unexpected extra model request.",
                     };
                     (
@@ -631,7 +628,7 @@ async fn overlapping_prompts_from_two_instances_get_separate_runs_and_replies() 
     let mut harness =
         Harness::start_with_channels(routes, PermissionMode::Ask, Vec::new(), &["echo", "phone"])
             .await;
-    let client = RemoteServerClient::new(&harness.server_url, OWNER_TOKEN).expect("client");
+    let peer = RemotePeer::new(&harness.server_url, OWNER_TOKEN).expect("peer");
     let has_text = |actions: &[Value], text: &str| {
         actions.iter().any(|action| {
             action["document"]["markdown"]
@@ -644,7 +641,7 @@ async fn overlapping_prompts_from_two_instances_get_separate_runs_and_replies() 
     harness
         .wait_for("seed reply", |actions| has_text(actions, "Seed history."))
         .await;
-    let sessions = client
+    let sessions = peer
         .list_session_summaries()
         .await
         .expect("initial session");
@@ -684,11 +681,7 @@ async fn overlapping_prompts_from_two_instances_get_separate_runs_and_replies() 
         .await;
 
     let session_id = &sessions[0].session_id;
-    let (mut writer, mut reader) = client
-        .connect_session(session_id)
-        .await
-        .unwrap()
-        .into_parts();
+    let (mut writer, mut reader) = peer.connect_session(session_id).await.unwrap().into_parts();
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::Steer {
             id: Some("steer".to_owned()),
@@ -714,8 +707,8 @@ async fn overlapping_prompts_from_two_instances_get_separate_runs_and_replies() 
     );
     for command in [
         RpcCommand::Prompt {
-            id: Some("client-prompt".to_owned()),
-            message: CLIENT_PROMPT.to_owned(),
+            id: Some("peer-prompt".to_owned()),
+            message: PEER_PROMPT.to_owned(),
             images: Vec::new(),
             streaming_behavior: Some(StreamingBehavior::Steer),
             intent: None,
@@ -731,11 +724,11 @@ async fn overlapping_prompts_from_two_instances_get_separate_runs_and_replies() 
     }
     assert!(read_reply(&mut reader, "barrier").await.success);
     release_first.notify_one();
-    let reply = read_reply(&mut reader, "client-prompt").await;
+    let reply = read_reply(&mut reader, "peer-prompt").await;
     assert!(reply.success, "{reply:?}");
     let data = reply.data.unwrap();
     assert_eq!(data["disposition"], "started");
-    let client_run_id = data["runId"].as_str().expect("started run id");
+    let peer_run_id = data["runId"].as_str().expect("started run id");
 
     harness
         .wait_for("echo's reply", |actions| has_text(actions, FIRST_REPLY))
@@ -749,11 +742,11 @@ async fn overlapping_prompts_from_two_instances_get_separate_runs_and_replies() 
     assert!(!has_text(&harness.actions_in("phone"), FIRST_REPLY));
     tokio::time::timeout(WAIT, async {
         loop {
-            let snapshot = client.session_snapshot(session_id).await.expect("snapshot");
+            let snapshot = peer.session_snapshot(session_id).await.expect("snapshot");
             if snapshot
                 .last_run
                 .as_ref()
-                .is_some_and(|run| run.run_id == client_run_id)
+                .is_some_and(|run| run.run_id == peer_run_id)
             {
                 break;
             }
@@ -762,8 +755,8 @@ async fn overlapping_prompts_from_two_instances_get_separate_runs_and_replies() 
     })
     .await
     .expect("the ordinary prompt settles");
-    assert!(!has_text(&harness.actions(), CLIENT_REPLY));
-    assert!(!has_text(&harness.actions_in("phone"), CLIENT_REPLY));
+    assert!(!has_text(&harness.actions(), PEER_REPLY));
+    assert!(!has_text(&harness.actions_in("phone"), PEER_REPLY));
     {
         let requests = requests.lock().expect("model request log");
         assert_eq!(requests.len(), 4);
@@ -771,12 +764,12 @@ async fn overlapping_prompts_from_two_instances_get_separate_runs_and_replies() 
         assert!(first.contains(FIRST_PROMPT) && !first.contains(SECOND_PROMPT));
         let second = requests[2]["messages"].to_string();
         assert!(second.contains(SECOND_PROMPT) && second.contains(FIRST_REPLY));
-        assert!(!second.contains(CLIENT_PROMPT));
+        assert!(!second.contains(PEER_PROMPT));
         let ordinary = requests[3]["messages"].to_string();
-        assert!(ordinary.contains(CLIENT_PROMPT) && ordinary.contains(SECOND_REPLY));
+        assert!(ordinary.contains(PEER_PROMPT) && ordinary.contains(SECOND_REPLY));
         assert!(!ordinary.contains("Must not steer an IM run."));
     }
-    assert_eq!(client.list_session_summaries().await.unwrap().len(), 1);
+    assert_eq!(peer.list_session_summaries().await.unwrap().len(), 1);
     harness.stop().await;
 }
 
@@ -1065,7 +1058,7 @@ async fn ordinary_chat_behavior_can_narrow_group_input_but_not_grant_host_contro
         Some(services),
     )
     .await;
-    let client = RemoteServerClient::new(&harness.server_url, OWNER_TOKEN).unwrap();
+    let peer = RemotePeer::new(&harness.server_url, OWNER_TOKEN).unwrap();
     harness
         .ingest_in_chat(
             "team-group",
@@ -1078,7 +1071,7 @@ async fn ordinary_chat_behavior_can_narrow_group_input_but_not_grant_host_contro
         .await;
     let deadline = Instant::now() + WAIT;
     loop {
-        if client
+        if peer
             .list_session_summaries()
             .await
             .is_ok_and(|sessions| sessions.len() == 1 && sessions[0].entry_count > 0)
@@ -1725,7 +1718,7 @@ async fn multi_user_group_chitchat_is_silent_and_owner_controls_are_blocked() {
         })],
     )
     .await;
-    let client = RemoteServerClient::new(&harness.server_url, OWNER_TOKEN).expect("client");
+    let peer = RemotePeer::new(&harness.server_url, OWNER_TOKEN).expect("peer");
 
     // 1. Unlisted stranger and view-only member cannot trigger work or replies.
     harness
@@ -1767,7 +1760,7 @@ async fn multi_user_group_chitchat_is_silent_and_owner_controls_are_blocked() {
         .await;
     let deadline = Instant::now() + WAIT;
     loop {
-        if client
+        if peer
             .list_session_summaries()
             .await
             .is_ok_and(|sessions| sessions.len() == 1 && sessions[0].entry_count > 0)
@@ -1791,12 +1784,9 @@ async fn multi_user_group_chitchat_is_silent_and_owner_controls_are_blocked() {
         harness.actions()
     );
 
-    let sessions = client.list_session_summaries().await.expect("sessions");
+    let sessions = peer.list_session_summaries().await.expect("sessions");
     let session_id = sessions[0].session_id.clone();
-    let grants = client
-        .list_session_grants(&session_id)
-        .await
-        .expect("grants");
+    let grants = peer.list_session_grants(&session_id).await.expect("grants");
     assert!(
         grants.iter().any(|grant| {
             grant.permission == vanora::remote::RemoteGrantPermission::Message
@@ -1826,7 +1816,7 @@ async fn multi_user_group_chitchat_is_silent_and_owner_controls_are_blocked() {
             })
         })
         .await;
-    let sessions_after = client.list_session_summaries().await.expect("sessions");
+    let sessions_after = peer.list_session_summaries().await.expect("sessions");
     assert_eq!(
         sessions_after.len(),
         1,
@@ -1948,7 +1938,7 @@ async fn multi_user_group_targeted_ask_and_owner_dm_permission_approval() {
     .expect("write ask rule");
     std::fs::write(harness.directory.join("notes.txt"), "deploy-ready\n").expect("write notes");
 
-    let client = RemoteServerClient::new(&harness.server_url, OWNER_TOKEN).expect("client");
+    let peer = RemotePeer::new(&harness.server_url, OWNER_TOKEN).expect("peer");
 
     // Step 1: Bob sends a silent `/chat` message so Bob's `message` grant is
     // minted and Bob is registered in the room roster.
@@ -1964,11 +1954,10 @@ async fn multi_user_group_targeted_ask_and_owner_dm_permission_approval() {
         .await;
     let deadline = Instant::now() + WAIT;
     loop {
-        let ready = if let Ok(sessions) = client.list_session_summaries().await
+        let ready = if let Ok(sessions) = peer.list_session_summaries().await
             && let Some(session) = sessions.first()
         {
-            client
-                .list_session_grants(&session.session_id)
+            peer.list_session_grants(&session.session_id)
                 .await
                 .is_ok_and(|grants| {
                     grants

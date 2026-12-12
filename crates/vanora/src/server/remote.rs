@@ -876,7 +876,7 @@ async fn websocket_connection(
                                     Ok(RpcAccess::Allowed) => {
                                         // View grants are restricted to read-only RPCs, which are
                                         // naturally idempotent. Skipping the shared mutating ledger
-                                        // prevents a view-only client from starving owner/full
+                                        // prevents a view-only peer from starving owner/full
                                         // requests across the 1,024-entry retention window.
                                         let request_id = if matches!(
                                             &principal,
@@ -1654,9 +1654,8 @@ mod tests {
         });
 
         let session_text = session_id.to_string();
-        let paired_client =
-            crate::remote::RemoteServerClient::new(&url, &paired.bearer_token).unwrap();
-        let (mut paired_writer, mut paired_reader) = paired_client
+        let paired_peer = crate::remote::RemotePeer::new(&url, &paired.bearer_token).unwrap();
+        let (mut paired_writer, mut paired_reader) = paired_peer
             .connect_session(&session_text)
             .await
             .unwrap()
@@ -1688,8 +1687,8 @@ mod tests {
         assert!(!paired_out.exists());
         paired_writer.close().await.unwrap();
 
-        let owner_client = crate::remote::RemoteServerClient::new(&url, &owner_token).unwrap();
-        let (mut owner_writer, mut owner_reader) = owner_client
+        let owner_peer = crate::remote::RemotePeer::new(&url, &owner_token).unwrap();
+        let (mut owner_writer, mut owner_reader) = owner_peer
             .connect_session(&session_text)
             .await
             .unwrap()

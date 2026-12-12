@@ -1,4 +1,4 @@
-//! Reconnecting session transport for native App clients.
+//! Reconnecting transport for a remote session.
 //!
 //! The coordinator owns a session socket, keeps its event cursor, and
 //! reconnects with bounded exponential backoff until the server rejects access
@@ -37,9 +37,9 @@ use tokio::{
 };
 
 use crate::remote::{
-    ProtocolVersionMismatchError, RemoteServerClient, RemoteServerHttpError,
-    RemoteServerHttpErrorCode, RemoteSessionConnection, RemoteSessionFrame, RemoteSessionReader,
-    RemoteSessionWriter, history::validate_history_page_limit, serialized_record_size,
+    ProtocolVersionMismatchError, RemotePeer, RemoteServerHttpError, RemoteServerHttpErrorCode,
+    RemoteSessionConnection, RemoteSessionFrame, RemoteSessionReader, RemoteSessionWriter,
+    history::validate_history_page_limit, serialized_record_size,
 };
 
 const COMMAND_CHANNEL_CAPACITY: usize = 64;
@@ -74,31 +74,31 @@ impl RemoteSessionCoordinator {
     /// without its corresponding local history cannot by itself reconstruct
     /// the App's view.
     pub fn spawn(
-        client: RemoteServerClient,
+        peer: RemotePeer,
         session_id: impl Into<String>,
         after_cursor: Option<u64>,
     ) -> Result<Self> {
-        Self::spawn_with_snapshot(client, session_id.into(), after_cursor, None)
+        Self::spawn_with_snapshot(peer, session_id.into(), after_cursor, None)
     }
 
     /// Start the actor with a recent active-branch page in each fresh snapshot.
     ///
     /// Pass `after_cursor` only with the matching local session state. A server
     /// with the recent snapshot endpoint is required for initial load and
-    /// resync. Use [`RemoteServerClient::session_history_before`] to page back
+    /// resync. Use [`RemotePeer::session_history_before`] to page back
     /// from [`RemoteSessionSnapshot::recent_history`].
     pub fn spawn_recent(
-        client: RemoteServerClient,
+        peer: RemotePeer,
         session_id: impl Into<String>,
         after_cursor: Option<u64>,
         limit: usize,
     ) -> Result<Self> {
         validate_history_page_limit(limit)?;
-        Self::spawn_with_snapshot(client, session_id.into(), after_cursor, Some(limit))
+        Self::spawn_with_snapshot(peer, session_id.into(), after_cursor, Some(limit))
     }
 
     fn spawn_with_snapshot(
-        client: RemoteServerClient,
+        peer: RemotePeer,
         session_id: String,
         after_cursor: Option<u64>,
         recent_history_limit: Option<usize>,
@@ -111,7 +111,7 @@ impl RemoteSessionCoordinator {
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CHANNEL_CAPACITY);
         let (update_tx, update_rx) = mpsc::channel(UPDATE_CHANNEL_CAPACITY);
         runtime.spawn(run_actor(
-            client,
+            peer,
             session_id,
             after_cursor,
             recent_history_limit,
@@ -402,15 +402,15 @@ enum SessionOpenError {
 }
 
 async fn open_session(
-    client: &RemoteServerClient,
+    peer: &RemotePeer,
     session_id: &str,
     cursor: Option<u64>,
     recent_history_limit: Option<usize>,
 ) -> Result<OpenSession, SessionOpenError> {
     let snapshot = if cursor.is_none() {
         let response = match recent_history_limit {
-            Some(limit) => client.session_snapshot_recent(session_id, limit).await,
-            None => client.session_snapshot(session_id).await,
+            Some(limit) => peer.session_snapshot_recent(session_id, limit).await,
+            None => peer.session_snapshot(session_id).await,
         };
         match response {
             Ok(snapshot) => {
@@ -432,7 +432,7 @@ async fn open_session(
         None
     };
     let resume_after = cursor.or_else(|| snapshot.as_ref().and_then(|value| value.cursor));
-    let connection = client
+    let connection = peer
         .connect_session_after(session_id, resume_after)
         .await
         .map_err(SessionOpenError::WebSocket)?;
@@ -600,7 +600,7 @@ fn project_full_history(
 }
 
 async fn run_actor(
-    client: RemoteServerClient,
+    peer: RemotePeer,
     session_id: String,
     mut cursor: Option<u64>,
     recent_history_limit: Option<usize>,
@@ -630,7 +630,7 @@ async fn run_actor(
         } else {
             RemoteSessionContinuity::Initial
         };
-        let connect = open_session(&client, &session_id, cursor, recent_history_limit);
+        let connect = open_session(&peer, &session_id, cursor, recent_history_limit);
         tokio::pin!(connect);
         let connection = loop {
             tokio::select! {

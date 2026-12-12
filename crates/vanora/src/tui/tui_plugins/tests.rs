@@ -608,7 +608,7 @@ async fn session_queries_and_recent_messages_work_locally_and_remotely_with_caps
         "most recent message must be at the end in chronological order"
     );
 
-    // 3) Test remote `recentMessages` over `RemoteServerClient` against an in-process Axum server!
+    // 3) Test remote `recentMessages` over `RemotePeer` against an in-process Axum server!
     let mut exported_jsonl = Vec::new();
     store.export_jsonl(session_id, &mut exported_jsonl).unwrap();
     let remote_sid = session_id.to_string();
@@ -658,10 +658,10 @@ async fn session_queries_and_recent_messages_work_locally_and_remotely_with_caps
         let _ = axum::serve(listener, app_router).await;
     });
 
-    let client = RemoteServerClient::new(&format!("http://{addr}"), "test-token").unwrap();
+    let peer = RemotePeer::new(&format!("http://{addr}"), "test-token").unwrap();
     let remote_mode = SessionMode::Remote(Box::new(RemoteSessionMode {
         host: Some(Arc::from("prod-box")),
-        client,
+        peer,
         access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),

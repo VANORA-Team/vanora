@@ -19,7 +19,7 @@ use vanora::protocol::{
     RpcInputRecord, RpcOutputRecord, RpcResponse,
 };
 use vanora::remote::{
-    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteSessionReader,
+    RemoteGrantPermission, RemotePeer, RemoteServerHttpError, RemoteSessionReader,
     RemoteSessionWriter,
 };
 use vanora::runtime::{PermissionMode, ProviderApi, SessionStore, ThinkingSelection};
@@ -103,12 +103,12 @@ impl TestEnv {
         }
     }
 
-    fn owner(&self) -> RemoteServerClient {
-        RemoteServerClient::new(&self.url, OWNER_TOKEN).unwrap()
+    fn owner(&self) -> RemotePeer {
+        RemotePeer::new(&self.url, OWNER_TOKEN).unwrap()
     }
 
-    fn client(&self, token: &str) -> RemoteServerClient {
-        RemoteServerClient::new(&self.url, token).unwrap()
+    fn peer(&self, token: &str) -> RemotePeer {
+        RemotePeer::new(&self.url, token).unwrap()
     }
 
     async fn shutdown(self) {
@@ -185,8 +185,8 @@ struct TestSocket {
 }
 
 impl TestSocket {
-    async fn connect(client: &RemoteServerClient, session_id: &str) -> Self {
-        let (writer, reader) = client
+    async fn connect(peer: &RemotePeer, session_id: &str) -> Self {
+        let (writer, reader) = peer
             .connect_session(session_id)
             .await
             .expect("connect session")
@@ -303,11 +303,11 @@ async fn message_grant_enforces_identity_presence_and_permission_boundaries() {
     // Alice tries to spoof the Host Owner's name via ?participantName=Owner,
     // but her grant has a server-bound name "Alice".
     let alice = env
-        .client(&alice_grant.bearer_token)
+        .peer(&alice_grant.bearer_token)
         .with_participant_name("Owner")
         .unwrap();
     let bob = env
-        .client(&bob_grant.bearer_token)
+        .peer(&bob_grant.bearer_token)
         .with_participant_name("Bob")
         .unwrap();
 
@@ -444,8 +444,8 @@ async fn chitchat_shortcut_is_silent_and_excluded_from_llm_context() {
         .unwrap();
 
     let mut owner_ws = TestSocket::connect(&owner, &session).await;
-    let mut alice_ws = TestSocket::connect(&env.client(&alice_grant.bearer_token), &session).await;
-    let mut bob_ws = TestSocket::connect(&env.client(&bob_grant.bearer_token), &session).await;
+    let mut alice_ws = TestSocket::connect(&env.peer(&alice_grant.bearer_token), &session).await;
+    let mut bob_ws = TestSocket::connect(&env.peer(&bob_grant.bearer_token), &session).await;
 
     // 1. Alice sends /chat chitchat: zero provider calls, silent settlement.
     let chat_resp = alice_ws
@@ -596,8 +596,8 @@ async fn targeted_ask_and_owner_only_permission_enforce_author_permissions() {
         .unwrap();
 
     let mut owner_ws = TestSocket::connect(&owner, &session).await;
-    let mut alice_ws = TestSocket::connect(&env.client(&alice_grant.bearer_token), &session).await;
-    let mut bob_ws = TestSocket::connect(&env.client(&bob_grant.bearer_token), &session).await;
+    let mut alice_ws = TestSocket::connect(&env.peer(&alice_grant.bearer_token), &session).await;
+    let mut bob_ws = TestSocket::connect(&env.peer(&bob_grant.bearer_token), &session).await;
 
     // Wait until Bob is registered in the session roster before Alice triggers
     // a turn that targets "Bob".
@@ -816,7 +816,7 @@ async fn multi_user_privacy_denies_secret_files_and_redacts_host_secrets() {
         .await
         .unwrap();
 
-    let mut alice_ws = TestSocket::connect(&env.client(&alice_grant.bearer_token), &session).await;
+    let mut alice_ws = TestSocket::connect(&env.peer(&alice_grant.bearer_token), &session).await;
 
     let prompt_resp = alice_ws
         .command(

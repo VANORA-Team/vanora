@@ -211,7 +211,7 @@ fn prompt_path_source(tab: &Tab, hosts: &hosts::Hosts) -> Option<PathAutocomplet
             .map(PathAutocompleteSource::Local),
         SessionMode::Remote(remote) if !remote.access.is_view_only() => {
             Some(PathAutocompleteSource::Remote {
-                client: remote.client.clone(),
+                peer: remote.peer.clone(),
                 session_id: tab.remote_session_id.clone()?,
             })
         }
@@ -726,7 +726,7 @@ fn resolve_daemon_endpoint() -> Result<crate::runtime::daemon::DaemonEndpoint> {
 
 pub async fn run(
     start_host: hosts::StartHost,
-    local_pairing_admin: fn() -> Result<RemoteServerClient>,
+    local_pairing_admin: fn() -> Result<RemotePeer>,
 ) -> Result<()> {
     run_with_args(Args::parse(), start_host, local_pairing_admin, None).await
 }
@@ -737,7 +737,7 @@ pub async fn resume_local_session(
     pick: history_search::HistoryPick,
     tool_dir: PathBuf,
     start_host: hosts::StartHost,
-    local_pairing_admin: fn() -> Result<RemoteServerClient>,
+    local_pairing_admin: fn() -> Result<RemotePeer>,
 ) -> Result<()> {
     let mut args = Args::try_parse_from(["vanora"])?;
     args.resume = Some(pick.session_id);
@@ -748,7 +748,7 @@ pub async fn resume_local_session(
 async fn run_with_args(
     mut args: Args,
     start_host: hosts::StartHost,
-    local_pairing_admin: fn() -> Result<RemoteServerClient>,
+    local_pairing_admin: fn() -> Result<RemotePeer>,
     search: Option<history_search::HistoryPick>,
 ) -> Result<()> {
     let _clipboard_owner = SystemClipboard::acquire();
@@ -819,18 +819,18 @@ async fn run_with_args(
         {
             bail!("local provider and --resume options cannot be combined with --server or --host");
         }
-        let mut client = if let Some(name) = args.host.as_deref() {
+        let mut peer = if let Some(name) = args.host.as_deref() {
             host_profiles
                 .get(name)
                 .with_context(|| format!("unknown host {name:?} in the host profiles"))?
-                .client(name)?
+                .peer(name)?
         } else {
             let token = args
                 .server_token
                 .clone()
                 .or_else(|| env::var("VANORA_SERVER_TOKEN").ok())
                 .context("provide --server-token or set VANORA_SERVER_TOKEN")?;
-            RemoteServerClient::new(
+            RemotePeer::new(
                 args.server
                     .as_deref()
                     .context("missing remote server URL")?,
@@ -838,10 +838,10 @@ async fn run_with_args(
             )?
         };
         if let Some(participant_name) = args.participant_name.as_deref() {
-            client = client.with_participant_name(participant_name)?;
+            peer = peer.with_participant_name(participant_name)?;
         }
         let remote =
-            RemoteSessionMode::connect(client, args.host.as_deref().map(Arc::from), keymap).await?;
+            RemoteSessionMode::connect(peer, args.host.as_deref().map(Arc::from), keymap).await?;
         if remote.access.is_view_only() && !prompt.trim().is_empty() {
             bail!("view-only session grants cannot submit a startup prompt");
         }
@@ -851,13 +851,13 @@ async fn run_with_args(
                 && remote.access.session_id().is_none())
         {
             match remote
-                .client
+                .peer
                 .host_workspace(args.remote_workspace.as_deref())
                 .await
             {
                 Ok(workspace) => {
                     if !remote_access::review_startup_workspace(
-                        &remote.client,
+                        &remote.peer,
                         args.host.as_deref(),
                         crate::protocol::workspace::WorkspaceTrustStatus {
                             path: workspace.path.clone(),
@@ -885,7 +885,7 @@ async fn run_with_args(
             None
         };
         let session_id = choose_remote_session(
-            &remote.client,
+            &remote.peer,
             &remote.access,
             args.session.as_deref(),
             args.new_session,
@@ -895,7 +895,7 @@ async fn run_with_args(
         if workspace.is_none()
             && let Some(workspace) = remote.workspace_for_session(&session_id).await?
             && !remote_access::review_startup_workspace(
-                &remote.client,
+                &remote.peer,
                 args.host.as_deref(),
                 workspace,
                 keyboard_support,
@@ -2648,7 +2648,7 @@ async fn run_with_args(
                             if let SessionMode::Remote(remote) = &*mode {
                                 request_remote_project_plugin_trust(
                                     &mut tabs[active_tab],
-                                    &remote.client,
+                                    &remote.peer,
                                     Some(update),
                                     &event_tx,
                                 );
@@ -2664,7 +2664,7 @@ async fn run_with_args(
                             ),
                             SessionMode::Remote(remote) => request_remote_saved_session_mutation(
                                 &mut tabs[active_tab],
-                                &remote.client,
+                                &remote.peer,
                                 session_id,
                                 SavedSessionMutation::Rename(name),
                                 &event_tx,
@@ -2695,7 +2695,7 @@ async fn run_with_args(
                                 } else {
                                     request_remote_saved_session_mutation(
                                         &mut tabs[active_tab],
-                                        &remote.client,
+                                        &remote.peer,
                                         session_id,
                                         SavedSessionMutation::Delete,
                                         &event_tx,
@@ -2813,10 +2813,9 @@ async fn run_with_args(
                                     SessionMode::Local(local) => {
                                         ResumeListSource::Local(&local.settings.store)
                                     }
-                                    SessionMode::Remote(remote) => ResumeListSource::Remote(
-                                        &remote.client,
-                                        workspace.as_deref(),
-                                    ),
+                                    SessionMode::Remote(remote) => {
+                                        ResumeListSource::Remote(&remote.peer, workspace.as_deref())
+                                    }
                                 },
                                 current_dir,
                                 session_id,
@@ -3656,7 +3655,7 @@ async fn run_with_args(
                                     .clone()
                                     .context("remote tab has no session ID")?;
                                 let panel = open_access_panel(
-                                    &remote.client,
+                                    &remote.peer,
                                     remote.access.clone(),
                                     session_id,
                                     tabs[active_tab].app.participants.clone(),
@@ -3677,7 +3676,7 @@ async fn run_with_args(
                                 SessionMode::Remote(remote) => {
                                     if let Some(panel) = tabs[active_tab].app.access_panel.as_mut()
                                     {
-                                        handle_access_action(panel, action, &remote.client).await;
+                                        handle_access_action(panel, action, &remote.peer).await;
                                     }
                                 }
                                 SessionMode::Local(_) => {}
@@ -3744,16 +3743,16 @@ async fn run_with_args(
                             SessionMode::Remote(remote)
                                 if matches!(&remote.access, RemoteAccess::Owner) =>
                             {
-                                let client = remote.client.clone();
+                                let peer = remote.peer.clone();
                                 match action {
                                     DurableAction::Refresh => request_durable_tasks(
-                                        client,
+                                        peer,
                                         tabs[active_tab].id,
                                         event_tx.clone(),
                                     ),
                                     DurableAction::OpenDetail(task_id) => {
                                         request_durable_task_detail(
-                                            client,
+                                            peer,
                                             tabs[active_tab].id,
                                             task_id,
                                             event_tx.clone(),
@@ -3764,7 +3763,7 @@ async fn run_with_args(
                                         conversation_id,
                                         after,
                                     } => request_durable_entries_page(
-                                        client,
+                                        peer,
                                         tabs[active_tab].id,
                                         task_id,
                                         conversation_id,

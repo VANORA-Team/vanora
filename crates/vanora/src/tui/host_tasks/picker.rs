@@ -201,10 +201,10 @@ impl Browse {
         }
     }
 
-    async fn load(self, client: RemoteServerClient) -> Result<DirectoryView> {
+    async fn load(self, peer: RemotePeer) -> Result<DirectoryView> {
         match self {
             Self::Roots => Ok(DirectoryView::Roots(
-                client.host_task_directory_roots().await?,
+                peer.host_task_directory_roots().await?,
             )),
             Self::Folder {
                 root,
@@ -213,7 +213,7 @@ impl Browse {
                 after,
                 previous,
             } => {
-                let page = client.host_task_directory(&path, after.as_deref()).await?;
+                let page = peer.host_task_directory(&path, after.as_deref()).await?;
                 let workspace = page.workspace;
                 // The general workspace browser also resolves aliases. Dispatch only descends
                 // to real children of the offered roots, not links that can escape them.
@@ -321,12 +321,12 @@ pub(super) fn perform(tab: &mut Tab, hosts: &hosts::Hosts, event_tx: &EventTx, b
     let generation = ui.next_request();
     event(event_tx.clone(), tab.id, async move {
         let outcome = match choice {
-            Choice::Browse(browse) => Outcome::Directories(browse.load(destination.client).await),
+            Choice::Browse(browse) => Outcome::Directories(browse.load(destination.peer).await),
             Choice::Use(execution) => {
                 let (source, target) = tokio::join!(source.code(), async {
                     match &execution {
                         HostTaskExecution::Directory { path } => destination
-                            .client
+                            .peer
                             .host_task_destination_code(path)
                             .await
                             .unwrap_or_else(|error| {
@@ -493,7 +493,7 @@ impl Picker {
                 };
                 self.destination = Some(Destination {
                     host: target.host.clone(),
-                    client: hosts.client_for(&target.host)?,
+                    peer: hosts.peer_for(&target.host)?,
                 });
                 self.stage = Stage::Location(0);
                 None

@@ -5,7 +5,7 @@ use crate::remote::{RemoteServerHttpError, RemoteServerHttpErrorCode};
 use vanora_tui_sdk::terminal_io::KeyboardSupport;
 
 pub(crate) async fn choose_remote_session(
-    client: &RemoteServerClient,
+    peer: &RemotePeer,
     access: &RemoteAccess,
     selected_session: Option<&str>,
     create_new: bool,
@@ -32,22 +32,22 @@ pub(crate) async fn choose_remote_session(
         return Ok(session_id.to_owned());
     }
     if create_new {
-        return create_remote_session(client, workspace).await;
+        return create_remote_session(peer, workspace).await;
     }
 
     let sessions = match workspace {
-        Some(path) => client
+        Some(path) => peer
             .list_workspace_sessions(path)
             .await?
             .into_iter()
             .map(|summary| summary.session_id)
             .collect(),
-        None => client.list_sessions().await?,
+        None => peer.list_sessions().await?,
     };
     match sessions.as_slice() {
         [] => {
             println!("No remote sessions found; creating one.");
-            create_remote_session(client, workspace).await
+            create_remote_session(peer, workspace).await
         }
         [session_id] => {
             println!("Attaching to remote session {session_id}");
@@ -77,7 +77,7 @@ pub(crate) async fn choose_remote_session(
                 }
                 let choice = choice.trim();
                 if choice.eq_ignore_ascii_case("n") || choice.eq_ignore_ascii_case("new") {
-                    return create_remote_session(client, workspace).await;
+                    return create_remote_session(peer, workspace).await;
                 }
                 if let Some(session_id) = sessions.iter().find(|id| id.as_str() == choice) {
                     return Ok(session_id.clone());
@@ -93,19 +93,16 @@ pub(crate) async fn choose_remote_session(
     }
 }
 
-async fn create_remote_session(
-    client: &RemoteServerClient,
-    workspace: Option<&str>,
-) -> Result<String> {
+async fn create_remote_session(peer: &RemotePeer, workspace: Option<&str>) -> Result<String> {
     match workspace {
-        Some(path) => client.create_workspace_session(path).await,
-        None => client.create_session().await,
+        Some(path) => peer.create_workspace_session(path).await,
+        None => peer.create_session().await,
     }
 }
 
 /// Returns false if the user left the prompt without choosing a mode.
 pub(crate) async fn review_startup_workspace(
-    client: &RemoteServerClient,
+    peer: &RemotePeer,
     host: Option<&str>,
     workspace: crate::protocol::workspace::WorkspaceTrustStatus,
     keyboard_support: KeyboardSupport,
@@ -117,13 +114,13 @@ pub(crate) async fn review_startup_workspace(
         else {
             return Ok(false);
         };
-        client.set_host_workspace_trust(&path, trusted).await?;
+        peer.set_host_workspace_trust(&path, trusted).await?;
     }
     Ok(true)
 }
 
 pub(crate) async fn open_access_panel(
-    client: &RemoteServerClient,
+    peer: &RemotePeer,
     identity: RemoteAccess,
     session_id: String,
     participants: Vec<crate::protocol::SessionParticipant>,
@@ -140,7 +137,7 @@ pub(crate) async fn open_access_panel(
         status: String::new(),
     };
     match &panel.identity {
-        RemoteAccess::Owner => match client.list_session_grants(&panel.session_id).await {
+        RemoteAccess::Owner => match peer.list_session_grants(&panel.session_id).await {
             Ok(grants) => {
                 panel.grants = grants;
                 panel.status = format!("Loaded {} active grant(s)", panel.grants.len());
@@ -160,7 +157,7 @@ pub(crate) async fn open_access_panel(
 pub(crate) async fn handle_access_action(
     panel: &mut AccessPanel,
     action: AccessAction,
-    client: &RemoteServerClient,
+    peer: &RemotePeer,
 ) {
     match action {
         AccessAction::Close => {}
@@ -168,7 +165,7 @@ pub(crate) async fn handle_access_action(
             if !matches!(&panel.identity, RemoteAccess::Owner) {
                 return;
             }
-            match client.list_session_grants(&panel.session_id).await {
+            match peer.list_session_grants(&panel.session_id).await {
                 Ok(grants) => {
                     panel.grants = grants;
                     panel.selected = panel.selected.min(panel.grants.len().saturating_sub(1));
@@ -178,7 +175,7 @@ pub(crate) async fn handle_access_action(
             }
         }
         AccessAction::Create(permission) => {
-            create_grant(panel, client, permission, None, false).await;
+            create_grant(panel, peer, permission, None, false).await;
         }
         AccessAction::BeginNamedCreate(permission) => {
             if !matches!(&panel.identity, RemoteAccess::Owner) {
@@ -210,7 +207,7 @@ pub(crate) async fn handle_access_action(
         AccessAction::SubmitName => {
             if let Some((permission, draft)) = panel.naming.take() {
                 let participant_name = (!draft.trim().is_empty()).then(|| draft.trim().to_owned());
-                create_grant(panel, client, permission, participant_name, false).await;
+                create_grant(panel, peer, permission, participant_name, false).await;
             }
         }
         AccessAction::CancelName => {
@@ -239,7 +236,7 @@ pub(crate) async fn handle_access_action(
         }
         AccessAction::Confirm => match panel.confirmation.take() {
             Some(AccessConfirmation::Revoke(grant_id)) => {
-                match client.revoke_session_grant(&grant_id).await {
+                match peer.revoke_session_grant(&grant_id).await {
                     Ok(()) => {
                         panel.grants.retain(|grant| grant.grant_id != grant_id);
                         panel.selected = panel.selected.min(panel.grants.len().saturating_sub(1));
@@ -251,7 +248,7 @@ pub(crate) async fn handle_access_action(
                 }
             }
             Some(AccessConfirmation::SharePersonalDesktopHistory(permission, participant_name)) => {
-                create_grant(panel, client, permission, participant_name, true).await;
+                create_grant(panel, peer, permission, participant_name, true).await;
             }
             None => {}
         },
@@ -273,7 +270,7 @@ pub(crate) async fn handle_access_action(
 
 async fn create_grant(
     panel: &mut AccessPanel,
-    client: &RemoteServerClient,
+    peer: &RemotePeer,
     permission: RemoteGrantPermission,
     participant_name: Option<String>,
     confirmed: bool,
@@ -292,7 +289,7 @@ async fn create_grant(
         panel.status = format!("Invalid participant name: {reason}");
         return;
     }
-    let response = client
+    let response = peer
         .create_session_grant_with_options(
             &panel.session_id,
             permission,

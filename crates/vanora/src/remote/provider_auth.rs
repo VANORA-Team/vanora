@@ -7,8 +7,7 @@ use crate::protocol::provider_auth::{
 use anyhow::{Context, Result, bail};
 
 use super::{
-    Message, RemoteServerClient, SessionSocket, SinkExt, StreamExt, WEBSOCKET_WRITE_TIMEOUT,
-    timeout,
+    Message, RemotePeer, SessionSocket, SinkExt, StreamExt, WEBSOCKET_WRITE_TIMEOUT, timeout,
 };
 
 /// An interactive provider sign-in tied to one authenticated connection.
@@ -17,7 +16,7 @@ pub struct RemoteProviderAuthLogin {
     socket: SessionSocket,
 }
 
-impl RemoteServerClient {
+impl RemotePeer {
     /// List the host's supported login providers and their credential metadata.
     pub async fn provider_login_catalog(&self) -> Result<Vec<LoginProviderInfo>> {
         let mut connection = self.provider_auth(ProviderAuthRequest::List).await?;

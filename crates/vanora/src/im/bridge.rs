@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::im::channel::{AdapterRecord, BridgeRecord};
-use crate::remote::RemoteServerClient;
+use crate::remote::RemotePeer;
 use crate::runtime::plugins::PluginManager;
 use anyhow::{Context, Result, bail};
 use tokio::{
@@ -35,7 +35,7 @@ pub struct Bridge {
 }
 
 struct BridgeInner {
-    client: RemoteServerClient,
+    peer: RemotePeer,
     state: Arc<State>,
     owners: Arc<Vec<String>>,
     groups: Arc<Vec<GroupConfig>>,
@@ -107,8 +107,8 @@ impl Bridge {
                 .collect()
         });
         let token = config.server_token()?;
-        let client = RemoteServerClient::new(&config.require_server()?.url, token)
-            .context("create the Vanora server client")?;
+        let peer = RemotePeer::new(&config.require_server()?.url, token)
+            .context("configure the remote Vanora peer")?;
         let state =
             Arc::new(State::open(&config.state_path()).context("open the IM bridge state")?);
         let registry = channels
@@ -117,7 +117,7 @@ impl Bridge {
             .collect();
         let bridge = Self {
             inner: Arc::new(BridgeInner {
-                client,
+                peer,
                 state,
                 owners: Arc::new(config.owners),
                 groups: Arc::new(config.groups),
@@ -338,7 +338,7 @@ impl Bridge {
                         group,
                         owner_dm_tokens: self.inner.owner_dm_tokens.clone(),
                         state: self.inner.state.clone(),
-                        client: self.inner.client.clone(),
+                        client: self.inner.peer.clone(),
                         channel: channel.clone(),
                     },
                     self.inner.services.get(&channel.name).cloned(),

@@ -9,7 +9,7 @@ use super::*;
 mod tests;
 
 pub(crate) enum DeviceUpdate {
-    Loaded(Result<(RemoteServerClient, Vec<PairedDevice>), String>),
+    Loaded(Result<(RemotePeer, Vec<PairedDevice>), String>),
     Revoked {
         id: String,
         result: Result<(), String>,
@@ -29,7 +29,7 @@ pub(crate) struct DeviceList {
     outgoing: Vec<String>,
     incoming: Vec<PairedDevice>,
     incoming_status: String,
-    admin: Option<RemoteServerClient>,
+    admin: Option<RemotePeer>,
     mode: Mode,
     error: Option<String>,
 }
@@ -174,7 +174,7 @@ impl DeviceList {
 }
 
 pub(crate) fn open(
-    local_pairing_admin: fn() -> Result<RemoteServerClient>,
+    local_pairing_admin: fn() -> Result<RemotePeer>,
     tab: &mut Tab,
     events: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
@@ -213,7 +213,7 @@ pub(crate) fn revoke(tab: &mut Tab, events: &mpsc::UnboundedSender<(usize, UiEve
     tokio::spawn(async move {
         let result = match admin.revoke_lan_device(&id).await {
             Ok(()) => Ok(()),
-            // The local Core returns 404 if another client already removed this grant.
+            // The local Core returns 404 if another peer already removed this grant.
             Err(error)
                 if error
                     .downcast_ref::<RemoteServerHttpError>()

@@ -145,7 +145,7 @@ struct Target {
 enum Source {
     Local(PathBuf),
     Remote {
-        client: RemoteServerClient,
+        peer: RemotePeer,
         session: String,
         workspace: Option<String>,
     },
@@ -153,7 +153,7 @@ enum Source {
 
 enum RetainOrigin {
     Local(SessionReadHandle),
-    Remote(RemoteServerClient, String),
+    Remote(RemotePeer, String),
 }
 
 impl RetainOrigin {
@@ -165,7 +165,7 @@ impl RetainOrigin {
                     .context("local session is unavailable")?,
             )),
             SessionMode::Remote(remote) => Ok(Self::Remote(
-                remote.client.clone(),
+                remote.peer.clone(),
                 tab.remote_session_id
                     .clone()
                     .context("remote session is unavailable")?,
@@ -179,7 +179,7 @@ impl RetainOrigin {
                 let reader = reader.clone();
                 tokio::task::spawn_blocking(move || reader.persist_draft()).await?
             }
-            Self::Remote(client, id) => client.retain_host_task_origin(id).await,
+            Self::Remote(peer, id) => peer.retain_host_task_origin(id).await,
         }
     }
 }
@@ -202,9 +202,7 @@ impl Source {
                 }
                 .await
             }
-            Self::Remote {
-                client, session, ..
-            } => client.host_task_source_code(&session).await,
+            Self::Remote { peer, session, .. } => peer.host_task_source_code(&session).await,
         };
         result.unwrap_or_else(|error| HostTaskCodeProbe::unknown(format!("{error:#}")))
     }
@@ -213,8 +211,8 @@ impl Source {
         match self {
             Self::Local(directory) => Ok(host_capacity::sample(&directory).await),
             Self::Remote {
-                client, workspace, ..
-            } => client.host_capacity(workspace.as_deref()).await,
+                peer, workspace, ..
+            } => peer.host_capacity(workspace.as_deref()).await,
         }
     }
 }
@@ -239,7 +237,7 @@ struct Origin {
 #[derive(Clone)]
 struct Destination {
     host: String,
-    client: RemoteServerClient,
+    peer: RemotePeer,
 }
 
 struct Selection {
@@ -324,9 +322,9 @@ pub(crate) struct Receipt {
 }
 
 impl Receipt {
-    fn check_destination(&self, client: &RemoteServerClient) -> Result<()> {
+    fn check_destination(&self, peer: &RemotePeer) -> Result<()> {
         ensure!(
-            self.target_binding.as_deref() == Some(client.host_task_destination_binding().as_str()),
+            self.target_binding.as_deref() == Some(peer.host_task_destination_binding().as_str()),
             "the approved Host connection changed; select and approve the destination again"
         );
         Ok(())
@@ -504,7 +502,7 @@ fn origin(tab: &Tab, hosts: &hosts::Hosts) -> Result<Origin> {
             );
             Ok(Origin {
                 source: Source::Remote {
-                    client: remote.client.clone(),
+                    peer: remote.peer.clone(),
                     session: session.clone(),
                     workspace: tab.remote_workspace.as_deref().map(str::to_owned),
                 },
@@ -542,14 +540,13 @@ pub(crate) fn cancel_managed_task(tab: &mut Tab, mode: &SessionMode, event_tx: &
     else {
         return false;
     };
-    let client = remote.client.clone();
+    let peer = remote.peer.clone();
     // The destination worker withdraws the prompt when cancellation takes effect.
     tab.app
         .set_flash("Cancelling Host task…".to_owned(), Duration::from_secs(4));
     event(event_tx.clone(), tab.id, async move {
         Event::Notice(
-            client
-                .cancel_host_task(&id)
+            peer.cancel_host_task(&id)
                 .await
                 .map(|record| format!("Host task · {}", record.status.as_str()))
                 .context("Could not cancel Host task"),
@@ -572,8 +569,8 @@ fn read_capacity(
     let candidates = configured_targets(tab, hosts)
         .into_iter()
         .map(|target| {
-            let client = hosts.client_for(&target.host);
-            (target, client)
+            let peer = hosts.peer_for(&target.host);
+            (target, peer)
         })
         .collect::<Vec<_>>();
     event(event_tx.clone(), tab.id, async move {
@@ -589,10 +586,10 @@ fn read_capacity(
             candidate_capacity(target, workspace, origin.source.capacity().await)
         });
         let mut queries = tokio::task::JoinSet::new();
-        for (target, client) in candidates {
+        for (target, peer) in candidates {
             queries.spawn(async move {
-                let result = match client {
-                    Ok(client) => client.host_capacity(None).await,
+                let result = match peer {
+                    Ok(peer) => peer.host_capacity(None).await,
                     Err(error) => Err(error),
                 };
                 candidate_capacity(target, None, result)
@@ -708,10 +705,10 @@ pub(crate) fn coordinate(
             );
         }
         HostCoordinationRequest::Status { host, id } => {
-            let client = hosts.client_for(&host);
+            let peer = hosts.peer_for(&host);
             event(event_tx.clone(), tab_id, async move {
                 let result = async {
-                    let record = client?.host_task(&id).await?;
+                    let record = peer?.host_task(&id).await?;
                     ensure!(
                         record.request.source_session_id == origin.id.session,
                         "Host task belongs to a different originating session"
@@ -922,9 +919,9 @@ pub(crate) fn perform(
             let Some(row) = active_row(&tab.app.host_tasks).cloned() else {
                 return;
             };
-            let client = hosts.client_for(&row.host);
+            let peer = hosts.peer_for(&row.host);
             event(event_tx.clone(), tab.id, async move {
-                match async { client?.cancel_host_task(row.id()).await }.await {
+                match async { peer?.cancel_host_task(row.id()).await }.await {
                     Ok(record) => Event::Updated {
                         row: Box::new(TaskRow {
                             record: Some(record),
@@ -944,12 +941,12 @@ pub(crate) fn perform(
             let Some(receipt) = row.receipt.clone() else {
                 return;
             };
-            let client = hosts.client_for(&row.host);
+            let peer = hosts.peer_for(&row.host);
             let retain = RetainOrigin::from_tab(tab, hosts);
             tab.app.host_tasks.panel = Some(Panel::Loading("Retrying approved task…"));
             let generation = tab.app.host_tasks.next_request();
             event(event_tx.clone(), tab.id, async move {
-                let row = submit(receipt, client, retain).await;
+                let row = submit(receipt, peer, retain).await;
                 Event::Submitted {
                     generation: Some(generation),
                     row: Box::new(row),
@@ -989,12 +986,12 @@ pub(crate) fn perform(
             {
                 return;
             }
-            let client = hosts.client_for(&key.0);
+            let peer = hosts.peer_for(&key.0);
             let output = resolve_download_directory(tab, &directory);
             event(event_tx.clone(), tab.id, async move {
                 let result = async {
                     let directory = output?;
-                    let changes = client?.host_task_changes(&key.1).await?;
+                    let changes = peer?.host_task_changes(&key.1).await?;
                     let saved =
                         tokio::task::spawn_blocking(move || write_changes(&directory, &changes))
                             .await??;
@@ -1142,7 +1139,7 @@ fn confirm(
     let receipt = Receipt {
         id: approval.id,
         target_host: approval.destination.host,
-        target_binding: Some(approval.destination.client.host_task_destination_binding()),
+        target_binding: Some(approval.destination.peer.host_task_destination_binding()),
         request: approval.request,
         version_source: None,
         selection: Some(approval.selection),
@@ -1168,7 +1165,7 @@ fn confirm(
                 };
             }
         }
-        let row = submit(receipt, Ok(approval.destination.client), retain).await;
+        let row = submit(receipt, Ok(approval.destination.peer), retain).await;
         Event::Submitted {
             generation: Some(generation),
             row: Box::new(row),
@@ -1179,7 +1176,7 @@ fn confirm(
 
 async fn submit(
     receipt: Receipt,
-    client: Result<RemoteServerClient>,
+    peer: Result<RemotePeer>,
     retain: Result<RetainOrigin>,
 ) -> TaskRow {
     let mut row = TaskRow {
@@ -1189,17 +1186,13 @@ async fn submit(
         error: None,
     };
     let result: Result<()> = async {
-        let client = client?;
-        receipt.check_destination(&client)?;
+        let peer = peer?;
+        receipt.check_destination(&peer)?;
         let directory = receipt_directory(&receipt.request.source_session_id, &receipt.id)?;
         let persisted = receipt.clone();
         tokio::task::spawn_blocking(move || save_receipt(&directory, &persisted)).await??;
         retain?.retain().await?;
-        row.record = Some(
-            client
-                .host_task_submit(&receipt.id, &receipt.request)
-                .await?,
-        );
+        row.record = Some(peer.host_task_submit(&receipt.id, &receipt.request).await?);
         Ok(())
     }
     .await;
@@ -1307,7 +1300,7 @@ fn refresh(
         .autocomplete
         .iter()
         .filter(|item| item.value != "local")
-        .map(|item| (item.value.clone(), hosts.client_for(&item.value)))
+        .map(|item| (item.value.clone(), hosts.peer_for(&item.value)))
         .collect();
     event(event_tx.clone(), tab.id, async move {
         let local_session = session.clone();
@@ -1315,14 +1308,14 @@ fn refresh(
             .await
             .unwrap_or_default();
         let mut queries = tokio::task::JoinSet::new();
-        for (host, client) in profiles {
+        for (host, peer) in profiles {
             let id = session.clone();
             let known = receipts.iter().any(|receipt| receipt.target_host == host);
             if !interactive && !known {
                 continue;
             }
             queries.spawn(async move {
-                let result = async { client?.host_tasks(Some(&id)).await }.await;
+                let result = async { peer?.host_tasks(Some(&id)).await }.await;
                 (host, result)
             });
         }
@@ -1397,11 +1390,11 @@ fn monitor(tab: &mut Tab, hosts: &hosts::Hosts, row: &TaskRow, event_tx: &EventT
     {
         return;
     }
-    let Ok(client) = hosts.client_for(&row.host) else {
+    let Ok(peer) = hosts.peer_for(&row.host) else {
         return;
     };
     let task = tokio::spawn(poll_task(
-        client,
+        peer,
         tab.id,
         event_tx.clone(),
         row.clone(),
@@ -1411,7 +1404,7 @@ fn monitor(tab: &mut Tab, hosts: &hosts::Hosts, row: &TaskRow, event_tx: &EventT
 }
 
 async fn poll_task(
-    client: RemoteServerClient,
+    peer: RemotePeer,
     tab_id: usize,
     tx: EventTx,
     mut row: TaskRow,
@@ -1424,7 +1417,7 @@ async fn poll_task(
         if tx.is_closed() {
             return;
         }
-        let (observation, interactions) = match client.observe_host_task(&id_on_host).await {
+        let (observation, interactions) = match peer.observe_host_task(&id_on_host).await {
             Ok(HostTaskObservation {
                 record: current,
                 interactions,
@@ -1495,7 +1488,7 @@ fn open_task_session(
     id: usize,
     event_tx: &EventTx,
 ) {
-    let client = hosts.client_for(&row.host);
+    let peer = hosts.peer_for(&row.host);
     let managed_task_id = row.id().to_owned();
     let name: Arc<str> = Arc::from(row.host);
     let keymap = tab.app.keymap.clone();
@@ -1505,7 +1498,7 @@ fn open_task_session(
     tab.app.status = format!("Connecting to {name}…");
     tokio::spawn(async move {
         let result = async {
-            let remote = RemoteSessionMode::connect(client?, Some(name.clone()), keymap).await?;
+            let remote = RemoteSessionMode::connect(peer?, Some(name.clone()), keymap).await?;
             let workspace = remote.workspace_for_session(&session).await?;
             let path = workspace
                 .as_ref()
@@ -1513,7 +1506,7 @@ fn open_task_session(
                 .or_else(|| row.record.and_then(|record| record.working_directory))
                 .context("task session workspace is not available")?;
             let connection = remote
-                .client
+                .peer
                 .connect_session_with_subagents(&session, None)
                 .await?;
             Ok::<_, anyhow::Error>((
@@ -2033,10 +2026,8 @@ fn deliver_completion(
                 RetainOrigin::Local(_) => queue
                     .context("source session has no agent queue")?
                     .send_background_input(completion.background_message())?,
-                RetainOrigin::Remote(client, id) => {
-                    client
-                        .publish_host_task_completion(&id, &completion)
-                        .await?;
+                RetainOrigin::Remote(peer, id) => {
+                    peer.publish_host_task_completion(&id, &completion).await?;
                 }
             }
             if let Some(directory) = stored {

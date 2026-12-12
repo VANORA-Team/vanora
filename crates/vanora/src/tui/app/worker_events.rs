@@ -1400,9 +1400,7 @@ impl App {
             }
             UiEvent::Interaction(request) => {
                 if self.is_view_only() && request.remote_id().is_some() {
-                    self.status =
-                        "View-only guest · answer this interaction from an owner/full-access client"
-                            .to_owned();
+                    self.status = "View-only guest · you cannot answer this request".to_owned();
                     return;
                 }
                 if request.remote_id().is_some_and(|id| {
@@ -1629,9 +1627,9 @@ impl App {
                                 "Background turn failed · enter another prompt".to_owned()
                             }
                         } else if success {
-                            "Shared session idle · another client completed a prompt".to_owned()
+                            "Shared session idle · another peer completed a prompt".to_owned()
                         } else {
-                            "Shared session idle · another client prompt failed".to_owned()
+                            "Shared session idle · another peer's prompt failed".to_owned()
                         };
                         self.status = self.with_uncertain_session_status(status);
                     } else {
@@ -1773,7 +1771,7 @@ impl App {
                 self.manual_compaction_pending = false;
                 self.state = RunState::Unavailable;
                 self.status = self.with_uncertain_session_status(format!(
-                    "Incompatible server protocol · update the Vanora client or server · {}",
+                    "Incompatible server protocol · update Vanora on the local or remote host · {}",
                     sanitize_terminal_text(&message)
                 ));
             }

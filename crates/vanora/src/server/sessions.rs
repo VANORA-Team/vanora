@@ -1,4 +1,4 @@
-//! Session workers, supervisors, event hubs, and client attachments.
+//! Session workers, supervisors, event hubs, and peer attachments.
 
 use crate::protocol::{
     InteractionRequestMessage, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
@@ -187,7 +187,7 @@ impl SessionWorkerRetirement {
         let mut sessions = write_lock(&sessions);
         let worker = sessions.get_mut(&self.session_id)?;
         // get() takes this same lock before handing out a sender. A detached
-        // event subscriber also counts as a client even after its handle drops.
+        // event subscriber also counts as a peer even after its handle drops.
         if !can_restore
             || *worker.shutdown.borrow()
             || worker.commands.strong_count() != 1
@@ -383,7 +383,7 @@ impl SessionSupervisor {
         )
     }
 
-    /// Serialize opening a persisted session so concurrent clients cannot
+    /// Serialize opening a persisted session so concurrent peers cannot
     /// construct competing workers for it. This is separate from the
     /// operation gate, which a running worker may hold for a whole turn.
     pub(crate) fn attach_gate(&self, session_id: SessionId) -> Arc<AsyncMutex<()>> {
@@ -725,7 +725,7 @@ impl SessionSupervisor {
     }
 }
 
-/// Workers are opened lazily when a client attaches. Every worker resumes the
+/// Workers are opened lazily when a peer attaches. Every worker resumes the
 /// selected branch from the same project store; newly created sessions inherit
 /// the server's startup provider and tool configuration.
 #[derive(Clone)]
@@ -1870,7 +1870,7 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Delete a persisted session after all its clients have detached.
+    /// Delete a persisted session after all its peers have detached.
     pub(crate) async fn delete_saved_session(
         &self,
         session_id: SessionId,
@@ -1886,7 +1886,7 @@ impl SessionManager {
             {
                 return Err(SessionAccessError::Archived(session_id));
             }
-            // The attach gate prevents new clients. A detached worker may
+            // The attach gate prevents new peers. A detached worker may
             // still be busy and must finish before its file can be deleted.
             let stopped_live = sessions.supervisor.stop_closed_session(session_id).await?;
             let store = sessions.store.clone();
@@ -2039,7 +2039,7 @@ impl SessionManager {
             None => {
                 // Startup thinking selection configures new sessions. An
                 // existing branch restores its persisted selection instead of
-                // appending an override entry when a client reopens it.
+                // appending an override entry when a peer reopens it.
                 let mut base = self.base_run_config();
                 base.thinking_selection = ThinkingSelection::Unspecified;
                 crate::runtime::restore_session_run_config_with_auth(
@@ -2085,7 +2085,7 @@ fn session_list_item(
         last_message_at_ms: summary.last_message_at_ms,
         first_message_preview: summary.first_message_preview,
         // Imported session metadata can contain a local file path. Only
-        // publish parent IDs that a remote client can actually resolve.
+        // publish parent IDs that a remote peer can actually resolve.
         parent_session: summary
             .parent_session
             .and_then(|parent| parent.parse::<SessionId>().ok())
@@ -2098,7 +2098,7 @@ fn session_list_item(
 
 /// The public, credential-free subset of a Pi-compatible model record.
 ///
-/// Server clients need these fields to display and select models. Endpoint
+/// Remote peers need these fields to display and select models. Endpoint
 /// configuration, headers, compatibility hooks, and provider credentials stay
 /// on the server.
 #[derive(Serialize)]
@@ -2274,7 +2274,7 @@ impl std::error::Error for SessionAccessError {
     }
 }
 
-/// A client attachment to one server-owned session worker.
+/// A peer attachment to one server-owned session worker.
 #[derive(Clone)]
 pub struct SessionHandle {
     pub(crate) session_id: SessionId,
@@ -2487,7 +2487,7 @@ impl SessionHandle {
         let mut records = VecDeque::new();
         if include_cursor_controls && replay.gap {
             // The resync control must precede the authoritative interaction
-            // snapshot so clients clear stale requests before rebuilding it.
+            // snapshot so peers clear stale requests before rebuilding it.
             records.push_back(cursor_control_event(
                 replay.cursor,
                 "server_resync_required",

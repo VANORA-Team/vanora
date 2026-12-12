@@ -1,4 +1,4 @@
-//! Read-only history search shared by Core clients.
+//! Read-only history search shared by Core peers.
 
 use serde::{Deserialize, Serialize};
 

@@ -18,7 +18,7 @@ use vanora::protocol::{
     RpcThinkingLevel,
 };
 use vanora::remote::{
-    RemoteForkPosition, RemoteForkedSession, RemoteGrantPermission, RemoteServerClient,
+    RemoteForkPosition, RemoteForkedSession, RemoteGrantPermission, RemotePeer,
     RemoteServerHttpError, RemoteServerHttpErrorCode,
 };
 use vanora::runtime::{
@@ -92,7 +92,7 @@ async fn project_plugin_trust_uses_the_attached_workspace_and_rejects_stale_revi
     let store = SessionStore::project(startup);
     let id = common::saved_session(&store, &workspace, MODEL).to_string();
     let server = TestServer::start(startup, config).await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let initial = owner.project_plugin_trust(&id).await.unwrap();
     assert_eq!(
         Path::new(&initial.workspace),
@@ -107,7 +107,7 @@ async fn project_plugin_trust_uses_the_attached_workspace_and_rejects_stale_revi
         reviewed: initial.plugins.clone(),
         trusted: true,
     };
-    update.reviewed[0].1 = "client-supplied".to_owned();
+    update.reviewed[0].1 = "peer-supplied".to_owned();
     expect_http(
         owner.update_project_plugin_trust(&id, &update).await,
         409,
@@ -161,7 +161,7 @@ async fn project_plugin_trust_uses_the_attached_workspace_and_rejects_stale_revi
         .create_session_grant(&id, RemoteGrantPermission::Full)
         .await
         .unwrap();
-    let guest = server.client(&grant.bearer_token);
+    let guest = server.peer(&grant.bearer_token);
     expect_http(guest.project_plugin_trust(&id).await, 401, None);
     expect_http(
         guest.update_project_plugin_trust(&id, &update).await,
@@ -201,7 +201,7 @@ async fn remote_session_import_preserves_history_and_serializes_the_destination_
     let workspace = host.join("workspace");
     fs::create_dir_all(&workspace).unwrap();
     fs::write(workspace.join("imported context.txt"), "").unwrap();
-    let source = SessionStore::project(directory.path().join("client"));
+    let source = SessionStore::project(directory.path().join("peer"));
     let id = common::saved_session(&source, &workspace, MODEL);
     let expected = source.load(id).unwrap();
     let mut jsonl = Vec::new();
@@ -212,7 +212,7 @@ async fn remote_session_import_preserves_history_and_serializes_the_destination_
         test_config(&host, MODEL, ThinkingSelection::Unspecified),
     )
     .await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let (first, second) = tokio::join!(
         owner.import_session_jsonl(jsonl.clone()),
         owner.import_session_jsonl(jsonl.clone()),
@@ -242,7 +242,7 @@ async fn remote_session_import_preserves_history_and_serializes_the_destination_
         .create_session_grant(&imported, RemoteGrantPermission::Full)
         .await
         .unwrap();
-    let guest = server.client(&full.bearer_token);
+    let guest = server.peer(&full.bearer_token);
     expect_http(guest.import_session_jsonl(jsonl.clone()).await, 401, None);
 
     owner.archive_session(&imported).await.unwrap();
@@ -286,7 +286,7 @@ async fn remote_session_import_rejects_invalid_oversized_and_reserved_uploads() 
         test_config(host, MODEL, ThinkingSelection::Unspecified),
     )
     .await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     expect_http(
         owner
             .import_session_jsonl(b"not a session file".to_vec())
@@ -322,7 +322,7 @@ async fn remote_session_import_rejects_invalid_oversized_and_reserved_uploads() 
         .create_session_with_request_id(CREATE_REQUEST)
         .await
         .unwrap();
-    let source = SessionStore::project(host.join("client"));
+    let source = SessionStore::project(host.join("peer"));
     let id = reserved.parse().unwrap();
     source
         .create_with_id(id, SessionMetadata::default(), None)
@@ -381,7 +381,7 @@ async fn path_completion_uses_the_attached_workspace_for_writers_only() {
         test_config(startup, MODEL, ThinkingSelection::Unspecified),
     )
     .await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let expected = [vanora::protocol::WorkspacePathCompletion {
         path: "./topic notes.txt".to_owned(),
         is_directory: false,
@@ -405,7 +405,7 @@ async fn path_completion_uses_the_attached_workspace_for_writers_only() {
         .create_session_grant(&id, RemoteGrantPermission::Full)
         .await
         .unwrap();
-    let writer = server.client(&full.bearer_token);
+    let writer = server.peer(&full.bearer_token);
     assert_eq!(
         writer
             .complete_workspace_paths(&id, "./topic n")
@@ -423,7 +423,7 @@ async fn path_completion_uses_the_attached_workspace_for_writers_only() {
         .create_session_grant(&id, RemoteGrantPermission::View)
         .await
         .unwrap();
-    let viewer = server.client(&view.bearer_token);
+    let viewer = server.peer(&view.bearer_token);
     expect_http(viewer.complete_workspace_paths(&id, "").await, 403, None);
     server.stop().await;
 }
@@ -465,12 +465,12 @@ async fn replays_session_requests_across_connections_and_restart() {
     let entry_id = selected_entry.id.to_string();
 
     let server = TestServer::start(directory.path(), config.clone()).await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let grant = owner
         .create_session_grant(&source_id, RemoteGrantPermission::Full)
         .await
         .expect("grant access to source");
-    let guest = server.client(&grant.bearer_token);
+    let guest = server.peer(&grant.bearer_token);
     expect_http(
         guest
             .fork_session_with_request_id(&source_id, Some(&entry_id), None, CREATE_REQUEST)
@@ -479,7 +479,7 @@ async fn replays_session_requests_across_connections_and_restart() {
         None,
     );
 
-    let second_owner = server.client(OWNER_TOKEN);
+    let second_owner = server.peer(OWNER_TOKEN);
     let (created, retried_create) = timeout(WAIT, async {
         tokio::join!(
             owner.create_session_with_request_id(CREATE_REQUEST),
@@ -558,7 +558,7 @@ async fn replays_session_requests_across_connections_and_restart() {
     server.stop().await;
 
     let server = TestServer::start(directory.path(), config).await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     assert_eq!(
         owner
             .create_session_with_request_id(CREATE_REQUEST)
@@ -633,7 +633,7 @@ async fn remote_branch_picker_reads_active_choices_and_opens_the_new_session() {
 
     let config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
     let server = TestServer::start(directory.path(), config).await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let source_id = source.to_string();
     let connection = owner
         .connect_session(&source_id)
@@ -706,7 +706,7 @@ async fn a_create_retry_cannot_reopen_a_deleted_saved_session() {
     let store = SessionStore::project(directory.path());
     let config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
     let server = TestServer::start(directory.path(), config.clone()).await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let created = owner
         .create_session_with_request_id(CREATE_REQUEST)
         .await
@@ -722,7 +722,7 @@ async fn a_create_retry_cannot_reopen_a_deleted_saved_session() {
         )
         .expect("save the reserved session");
     let server = TestServer::start(directory.path(), config).await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     owner
         .delete_saved_session(&created)
         .await
@@ -747,7 +747,7 @@ async fn retry_finishes_a_reserved_session_after_restart() {
         test_config(&missing_tool_dir, MODEL, selection),
     )
     .await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     expect_http(
         owner.create_session_with_request_id(CREATE_REQUEST).await,
         500,
@@ -778,7 +778,7 @@ async fn retry_finishes_a_reserved_session_after_restart() {
         test_config(directory.path(), MODEL, selection),
     )
     .await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let created = owner
         .create_session_with_request_id(CREATE_REQUEST)
         .await
@@ -802,7 +802,7 @@ async fn unsaved_live_session_can_be_deleted_without_resurrection() {
         test_config(directory.path(), MODEL, ThinkingSelection::Unspecified),
     )
     .await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let created = owner
         .create_session_with_request_id("unsaved-delete-request")
         .await
@@ -817,7 +817,7 @@ async fn unsaved_live_session_can_be_deleted_without_resurrection() {
         .create_session_grant(&created, RemoteGrantPermission::View)
         .await
         .expect("grant access to unsaved live session");
-    let guest = server.client(&grant.bearer_token);
+    let guest = server.peer(&grant.bearer_token);
     assert!(
         guest
             .list_session_summaries()
@@ -935,8 +935,8 @@ impl TestServer {
         }
     }
 
-    fn client(&self, token: &str) -> RemoteServerClient {
-        RemoteServerClient::new(&self.url, token).expect("build remote client")
+    fn peer(&self, token: &str) -> RemotePeer {
+        RemotePeer::new(&self.url, token).expect("build remote peer")
     }
 
     async fn stop(self) {

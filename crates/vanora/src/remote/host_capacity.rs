@@ -3,9 +3,9 @@
 use crate::protocol::host_capacity::HostCapacity;
 use anyhow::{Context, Result};
 
-use crate::remote::RemoteServerClient;
+use crate::remote::RemotePeer;
 
-impl RemoteServerClient {
+impl RemotePeer {
     pub async fn host_capacity(&self, workspace: Option<&str>) -> Result<HostCapacity> {
         let mut url = self.endpoint(&["v2", "host-capacity"])?;
         if let Some(workspace) = workspace {

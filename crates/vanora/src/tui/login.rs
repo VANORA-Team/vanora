@@ -11,7 +11,7 @@ use std::{
 };
 
 use crate::protocol::provider_auth::ProviderAuthEvent;
-use crate::remote::{RemoteModel, RemoteServerClient};
+use crate::remote::{RemoteModel, RemotePeer};
 use crate::runtime::{
     CancellationToken, LoginAuthType, LoginInteraction, LoginNotice, LoginOptions, LoginOutcome,
     LoginPrompt, LoginProviderInfo, ModelRecord, login_device_id, login_provider_models,
@@ -65,19 +65,19 @@ struct SignIn {
 
 /// Host credential operations and the model catalog shared by that host's tabs.
 pub(crate) struct RemoteProviderAuth {
-    client: RemoteServerClient,
+    peer: RemotePeer,
     catalog: Arc<Mutex<Arc<RemoteModelCatalog>>>,
     applied_catalog: Arc<RemoteModelCatalog>,
 }
 
 impl RemoteProviderAuth {
     pub(crate) fn new(
-        client: RemoteServerClient,
+        peer: RemotePeer,
         catalog: Arc<Mutex<Arc<RemoteModelCatalog>>>,
         applied_catalog: Arc<RemoteModelCatalog>,
     ) -> Self {
         Self {
-            client,
+            peer,
             catalog,
             applied_catalog,
         }
@@ -263,10 +263,10 @@ pub(crate) fn blocked_status(app: &App) -> Option<crate::tui::ProgramStatus> {
 }
 
 fn load_catalog(app: &mut App, action: CatalogAction) {
-    if let Some(client) = app
+    if let Some(peer) = app
         .remote_provider_auth
         .as_ref()
-        .map(|auth| auth.client.clone())
+        .map(|auth| auth.peer.clone())
     {
         spawn_worker(
             app,
@@ -274,7 +274,7 @@ fn load_catalog(app: &mut App, action: CatalogAction) {
             AuthOperation::Catalog,
             "Loading provider credentials…",
             move |events, _, _| async move {
-                let result = client.provider_login_catalog().await;
+                let result = peer.provider_login_catalog().await;
                 let _ = events.send(LoginEvent::Catalog(action, result));
             },
         );
@@ -479,10 +479,10 @@ fn show_logout_picker(app: &mut App, providers: Vec<LoginProviderInfo>) {
 
 fn start_login(app: &mut App, provider_id: String, auth_type: LoginAuthType) {
     let name = sanitize_single_line(login_provider_name(&provider_id).unwrap_or(&provider_id));
-    if let Some(client) = app
+    if let Some(peer) = app
         .remote_provider_auth
         .as_ref()
-        .map(|auth| auth.client.clone())
+        .map(|auth| auth.peer.clone())
     {
         spawn_worker(
             app,
@@ -491,7 +491,7 @@ fn start_login(app: &mut App, provider_id: String, auth_type: LoginAuthType) {
             "Starting login on the Core host…",
             move |events, inputs, _| async move {
                 if let Err(error) =
-                    run_remote_login(client, &provider_id, auth_type, &events, inputs).await
+                    run_remote_login(peer, &provider_id, auth_type, &events, inputs).await
                 {
                     let _ = events.send(LoginEvent::Finished(Box::new(LoginCompletion {
                         outcome: None,
@@ -539,20 +539,20 @@ fn start_login(app: &mut App, provider_id: String, auth_type: LoginAuthType) {
 
 pub(super) fn start_logout(app: &mut App, provider_id: String) {
     let name = sanitize_single_line(login_provider_name(&provider_id).unwrap_or(&provider_id));
-    let client = app
+    let peer = app
         .remote_provider_auth
         .as_ref()
-        .map(|auth| auth.client.clone());
+        .map(|auth| auth.peer.clone());
     spawn_worker(
         app,
         &name,
         AuthOperation::Logout,
         "Removing stored credentials…",
         move |events, _, _| async move {
-            let (result, models) = if let Some(client) = client {
-                let result = client.logout_provider(&provider_id).await;
+            let (result, models) = if let Some(peer) = peer {
+                let result = peer.logout_provider(&provider_id).await;
                 let models = if matches!(result, Ok(true)) {
-                    client.list_models().await.ok()
+                    peer.list_models().await.ok()
                 } else {
                     None
                 };
@@ -606,13 +606,13 @@ fn spawn_worker<F, Fut>(
 }
 
 async fn run_remote_login(
-    client: RemoteServerClient,
+    peer: RemotePeer,
     provider: &str,
     auth_type: LoginAuthType,
     events: &mpsc::UnboundedSender<LoginEvent>,
     mut inputs: mpsc::UnboundedReceiver<LoginInput>,
 ) -> Result<()> {
-    let mut connection = client.login_provider(provider, auth_type).await?;
+    let mut connection = peer.login_provider(provider, auth_type).await?;
     loop {
         tokio::select! {
             biased;
@@ -626,7 +626,7 @@ async fn run_remote_login(
                 ProviderAuthEvent::Failed { error } => bail!("{error}"),
                 ProviderAuthEvent::LoggedIn { outcome } => {
                     let _ = events.send(LoginEvent::Notice(LoginNotice::progress("Refreshing the authenticated model catalog…")));
-                    let models = client.list_models().await;
+                    let models = peer.list_models().await;
                     let _ = events.send(LoginEvent::RemoteLoggedIn(outcome, models));
                     return Ok(());
                 }
@@ -2376,7 +2376,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_credentials_commands_leave_the_client_store_alone() {
+    fn remote_credentials_commands_leave_the_local_store_alone() {
         init_theme();
         let mut app = App::new("OpenAI", None, "gpt", String::new(), None);
         app.remote_access = Some(crate::remote::RemoteAccess::Owner);
@@ -2399,7 +2399,7 @@ mod tests {
         let mut owner = App::new("Remote", None, "host model", String::new(), None);
         owner.remote_access = Some(crate::remote::RemoteAccess::Owner);
         owner.remote_provider_auth = Some(RemoteProviderAuth::new(
-            RemoteServerClient::new("http://127.0.0.1:1", "test-owner").unwrap(),
+            RemotePeer::new("http://127.0.0.1:1", "test-owner").unwrap(),
             Default::default(),
             Default::default(),
         ));

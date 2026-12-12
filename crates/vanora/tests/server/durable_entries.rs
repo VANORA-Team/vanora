@@ -10,7 +10,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
 };
-use vanora::remote::{RemoteDurableEntry, RemoteServerClient};
+use vanora::remote::{RemoteDurableEntry, RemotePeer};
 use vanora::runtime::storage::durable::{ROOT_CONVERSATION_ID, SignalDelivery};
 use vanora::runtime::{SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, WAIT_FOR_SIGNAL_TASK_KIND, serve};
@@ -105,11 +105,11 @@ async fn durable_entry_pages_advance_by_cursor_and_reject_bad_arguments() {
         OWNER_TOKEN.to_owned(),
         directory.path().join("grants.sqlite"),
     ));
-    let client = RemoteServerClient::new(&url, OWNER_TOKEN).expect("owner client");
+    let peer = RemotePeer::new(&url, OWNER_TOKEN).expect("owner peer");
     let conversation_id = ROOT_CONVERSATION_ID.get();
 
     // The no-argument read keeps the original response shape and full list.
-    let full = client
+    let full = peer
         .get_durable_conversation_entries(conversation_id)
         .await
         .expect("full read");
@@ -130,7 +130,7 @@ async fn durable_entry_pages_advance_by_cursor_and_reject_bad_arguments() {
     assert_eq!(legacy_ids, id_order);
 
     // First page, next page, exact boundary, and an empty last page.
-    let first = client
+    let first = peer
         .get_durable_conversation_entries_page(conversation_id, None, Some(2))
         .await
         .expect("first page");
@@ -138,14 +138,14 @@ async fn durable_entry_pages_advance_by_cursor_and_reject_bad_arguments() {
     assert_eq!(first.next_after, Some(expected[1]));
     assert!(first.has_more());
 
-    let second = client
+    let second = peer
         .get_durable_conversation_entries_page(conversation_id, first.next_after, Some(2))
         .await
         .expect("second page");
     assert_eq!(entry_ids(&second.entries), expected[2..4]);
     assert_eq!(second.next_after, Some(expected[3]));
 
-    let boundary = client
+    let boundary = peer
         .get_durable_conversation_entries_page(conversation_id, Some(expected[2]), Some(2))
         .await
         .expect("exact boundary page");
@@ -153,7 +153,7 @@ async fn durable_entry_pages_advance_by_cursor_and_reject_bad_arguments() {
     assert_eq!(boundary.next_after, None);
     assert!(!boundary.has_more());
 
-    let empty = client
+    let empty = peer
         .get_durable_conversation_entries_page(conversation_id, Some(expected[4]), Some(2))
         .await
         .expect("empty last page");
@@ -163,14 +163,14 @@ async fn durable_entry_pages_advance_by_cursor_and_reject_bad_arguments() {
 
     // A limit alone starts at the beginning; a cursor alone uses the default
     // page size.
-    let limit_only = client
+    let limit_only = peer
         .get_durable_conversation_entries_page(conversation_id, None, Some(3))
         .await
         .expect("limit-only page");
     assert_eq!(entry_ids(&limit_only.entries), expected[0..3]);
     assert_eq!(limit_only.next_after, Some(expected[2]));
 
-    let cursor_only = client
+    let cursor_only = peer
         .get_durable_conversation_entries_page(conversation_id, Some(expected[2]), None)
         .await
         .expect("cursor-only page");
@@ -234,7 +234,7 @@ async fn durable_entry_pages_advance_by_cursor_and_reject_bad_arguments() {
     assert_eq!(status, 404);
 
     // The task list keeps its unpaged shape and pages forward by task ID.
-    let all_tasks = client.list_durable_tasks().await.expect("list tasks");
+    let all_tasks = peer.list_durable_tasks().await.expect("list tasks");
     let task_ids: Vec<i64> = all_tasks.iter().map(|task| task.id).collect();
     assert_eq!(task_ids.len(), 5, "five signal tasks");
     let (status, body) = raw_get(address, "/v2/durable/tasks").await;
@@ -242,7 +242,7 @@ async fn durable_entry_pages_advance_by_cursor_and_reject_bad_arguments() {
     assert!(body.get("nextAfter").is_none(), "{body}");
     assert_eq!(body["tasks"].as_array().expect("tasks").len(), 5);
 
-    let first_tasks = client
+    let first_tasks = peer
         .list_durable_tasks_page(None, Some(2))
         .await
         .expect("first task page");
@@ -255,7 +255,7 @@ async fn durable_entry_pages_advance_by_cursor_and_reject_bad_arguments() {
         task_ids[0..2]
     );
     assert_eq!(first_tasks.next_after, Some(task_ids[1]));
-    let last_tasks = client
+    let last_tasks = peer
         .list_durable_tasks_page(first_tasks.next_after, Some(3))
         .await
         .expect("last task page");

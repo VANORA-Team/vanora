@@ -23,7 +23,7 @@ fn picker(update: DeviceUpdate) -> HostPicker {
 }
 
 fn loaded_devices(url: &str) -> HostPicker {
-    let admin = RemoteServerClient::new(url, "fixture").unwrap();
+    let admin = RemotePeer::new(url, "fixture").unwrap();
     let devices = [FIRST_ID, SECOND_ID]
         .map(|id| PairedDevice {
             id: id.into(),

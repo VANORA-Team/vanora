@@ -3,7 +3,7 @@ use std::{fs, net::Ipv4Addr, path::Path, time::Duration};
 use serde_json::json;
 use tokio::{net::TcpListener, time::timeout};
 use vanora::protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
-use vanora::remote::{RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError};
+use vanora::remote::{RemoteGrantPermission, RemotePeer, RemoteServerHttpError};
 use vanora::runtime::{SessionMetadata, SessionStore, ThinkingSelection};
 use vanora::server::{SessionManager, serve_without_durable};
 
@@ -38,14 +38,14 @@ fn host_selects_multiple_workspaces_and_restores_the_saved_directory() {
             OWNER.to_owned(),
             files.path().join("grants.sqlite"),
         ));
-        let client = RemoteServerClient::new(&url, OWNER).unwrap();
+        let peer = RemotePeer::new(&url, OWNER).unwrap();
 
-        let first_workspace = client.host_workspace(None).await.unwrap();
+        let first_workspace = peer.host_workspace(None).await.unwrap();
         assert_eq!(
             Path::new(&first_workspace.path),
             vanora::runtime::workspace_trust::resolve_workspace(&first).unwrap()
         );
-        let second_workspace = client
+        let second_workspace = peer
             .create_host_workspace(second.to_str().unwrap())
             .await
             .unwrap();
@@ -53,10 +53,9 @@ fn host_selects_multiple_workspaces_and_restores_the_saved_directory() {
             second_workspace.parent.as_deref(),
             Some(first_workspace.path.as_str())
         );
-        assert!(client.host_workspace(Some("relative/path")).await.is_err());
+        assert!(peer.host_workspace(Some("relative/path")).await.is_err());
         assert!(
-            client
-                .host_workspace(Some(&first_workspace.path))
+            peer.host_workspace(Some(&first_workspace.path))
                 .await
                 .unwrap()
                 .directories
@@ -70,10 +69,7 @@ fn host_selects_multiple_workspaces_and_restores_the_saved_directory() {
             (&first_workspace, first_saved),
             (&second_workspace, second_saved),
         ] {
-            let found = client
-                .list_workspace_sessions(&workspace.path)
-                .await
-                .unwrap();
+            let found = peer.list_workspace_sessions(&workspace.path).await.unwrap();
             assert_eq!(
                 found
                     .into_iter()
@@ -82,17 +78,16 @@ fn host_selects_multiple_workspaces_and_restores_the_saved_directory() {
                 [saved.to_string()]
             );
 
-            let draft = client
+            let draft = peer
                 .create_workspace_session(&workspace.path)
                 .await
                 .unwrap();
             assert_eq!(
-                client.session_workspace(&draft).await.unwrap().path,
+                peer.session_workspace(&draft).await.unwrap().path,
                 workspace.path
             );
             assert_eq!(
-                client
-                    .session_workspace(&saved.to_string())
+                peer.session_workspace(&saved.to_string())
                     .await
                     .unwrap()
                     .path,
@@ -100,11 +95,11 @@ fn host_selects_multiple_workspaces_and_restores_the_saved_directory() {
             );
         }
 
-        let grant = client
+        let grant = peer
             .create_session_grant(&second_saved.to_string(), RemoteGrantPermission::Full)
             .await
             .unwrap();
-        let guest = RemoteServerClient::new(&url, grant.bearer_token).unwrap();
+        let guest = RemotePeer::new(&url, grant.bearer_token).unwrap();
         for error in [
             guest.host_workspace(None).await.unwrap_err(),
             guest
@@ -143,10 +138,9 @@ fn host_selects_multiple_workspaces_and_restores_the_saved_directory() {
             OWNER.to_owned(),
             files.path().join("grants.sqlite"),
         ));
-        let client = RemoteServerClient::new(&url, OWNER).unwrap();
+        let peer = RemotePeer::new(&url, OWNER).unwrap();
         assert_eq!(
-            client
-                .session_workspace(&second_saved.to_string())
+            peer.session_workspace(&second_saved.to_string())
                 .await
                 .unwrap()
                 .path,
@@ -179,22 +173,22 @@ async fn remote_workspace_trust_controls_project_templates_per_directory() {
         OWNER.to_owned(),
         files.path().join("grants.sqlite"),
     ));
-    let client = RemoteServerClient::new(&url, OWNER).unwrap();
-    let work = client
+    let peer = RemotePeer::new(&url, OWNER).unwrap();
+    let work = peer
         .host_workspace(Some(work.to_str().unwrap()))
         .await
         .unwrap();
     assert_eq!(work.trusted, None);
     for decision in [None, Some(true), Some(false)] {
         if let Some(trusted) = decision {
-            let updated = client
+            let updated = peer
                 .set_host_workspace_trust(&work.path, trusted)
                 .await
                 .unwrap();
             assert_eq!(updated.trusted, decision);
         }
-        let draft = client.create_workspace_session(&work.path).await.unwrap();
-        let (mut writer, mut reader) = client.connect_session(&draft).await.unwrap().into_parts();
+        let draft = peer.create_workspace_session(&work.path).await.unwrap();
+        let (mut writer, mut reader) = peer.connect_session(&draft).await.unwrap().into_parts();
         writer
             .send_record(RpcInputRecord::Command(RpcCommand::GetCommands {
                 id: Some("commands".to_owned()),
@@ -221,7 +215,7 @@ async fn remote_workspace_trust_controls_project_templates_per_directory() {
             .any(|command| command["name"] == "project-only");
         assert_eq!(has_project_prompt, decision == Some(true));
     }
-    assert_eq!(client.host_workspace(None).await.unwrap().trusted, None);
+    assert_eq!(peer.host_workspace(None).await.unwrap().trusted, None);
     server.abort();
     let _ = server.await;
     manager.shutdown_workers().await.unwrap();
@@ -269,13 +263,10 @@ async fn trusted_remote_workspace_recovers_legacy_history_on_open() {
         OWNER.to_owned(),
         files.path().join("grants.sqlite"),
     ));
-    let client = RemoteServerClient::new(&url, OWNER).unwrap();
-    let startup = client.host_workspace(None).await.unwrap();
-    let workspace = client.host_workspace(project.to_str()).await.unwrap();
-    let live = client
-        .create_workspace_session(&startup.path)
-        .await
-        .unwrap();
+    let peer = RemotePeer::new(&url, OWNER).unwrap();
+    let startup = peer.host_workspace(None).await.unwrap();
+    let workspace = peer.host_workspace(project.to_str()).await.unwrap();
+    let live = peer.create_workspace_session(&startup.path).await.unwrap();
     legacy
         .create_with_id(live.parse().unwrap(), history(), None)
         .unwrap();
@@ -283,24 +274,19 @@ async fn trusted_remote_workspace_recovers_legacy_history_on_open() {
     let old_id = old.to_string();
     assert_eq!(workspace.trusted, None);
     assert!(
-        client
-            .list_workspace_sessions(&workspace.path)
+        peer.list_workspace_sessions(&workspace.path)
             .await
             .unwrap()
             .is_empty()
     );
-    assert!(client.session_workspace(&old_id).await.is_err());
-    assert!(client.session_snapshot(&old_id).await.is_err());
+    assert!(peer.session_workspace(&old_id).await.is_err());
+    assert!(peer.session_snapshot(&old_id).await.is_err());
     assert!(!current.session_path(old).exists());
 
-    client
-        .set_host_workspace_trust(&workspace.path, true)
+    peer.set_host_workspace_trust(&workspace.path, true)
         .await
         .unwrap();
-    let listed = client
-        .list_workspace_sessions(&workspace.path)
-        .await
-        .unwrap();
+    let listed = peer.list_workspace_sessions(&workspace.path).await.unwrap();
     assert_eq!(listed.len(), 2);
     assert!(listed.iter().any(|item| item.session_id == old_id));
     assert!(
@@ -309,45 +295,33 @@ async fn trusted_remote_workspace_recovers_legacy_history_on_open() {
             .any(|item| item.session_id == untouched.to_string())
     );
     assert_eq!(
-        client.session_workspace(&old_id).await.unwrap().path,
+        peer.session_workspace(&old_id).await.unwrap().path,
         workspace.path
     );
-    assert!(
-        client
-            .session_workspace(&foreign.to_string())
-            .await
-            .is_err()
-    );
-    assert!(
-        client
-            .session_workspace(&unscoped.to_string())
-            .await
-            .is_err()
-    );
+    assert!(peer.session_workspace(&foreign.to_string()).await.is_err());
+    assert!(peer.session_workspace(&unscoped.to_string()).await.is_err());
     assert_eq!(
-        client
-            .session_workspace(&collision.to_string())
+        peer.session_workspace(&collision.to_string())
             .await
             .unwrap()
             .path,
         startup.path
     );
     assert_eq!(
-        client.session_workspace(&live).await.unwrap().path,
+        peer.session_workspace(&live).await.unwrap().path,
         startup.path
     );
     assert!(!current.session_path(old).exists());
 
     let (first, retry) = tokio::join!(
-        client.session_snapshot(&old_id),
-        client.session_snapshot(&old_id)
+        peer.session_snapshot(&old_id),
+        peer.session_snapshot(&old_id)
     );
     first.unwrap();
     retry.unwrap();
     assert_eq!(current.load(old).unwrap(), legacy.load(old).unwrap());
     assert!(!current.session_path(untouched).exists());
-    client
-        .rename_saved_session(&old_id, "Resumed on B")
+    peer.rename_saved_session(&old_id, "Resumed on B")
         .await
         .unwrap();
     assert_eq!(
@@ -356,40 +330,27 @@ async fn trusted_remote_workspace_recovers_legacy_history_on_open() {
     );
     assert_eq!(fs::read(legacy.session_path(old)).unwrap(), original);
 
-    client
-        .set_host_workspace_trust(&workspace.path, false)
+    peer.set_host_workspace_trust(&workspace.path, false)
         .await
         .unwrap();
-    let listed = client
-        .list_workspace_sessions(&workspace.path)
-        .await
-        .unwrap();
+    let listed = peer.list_workspace_sessions(&workspace.path).await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].session_id, old_id);
     assert_eq!(
-        client.session_workspace(&old_id).await.unwrap().trusted,
+        peer.session_workspace(&old_id).await.unwrap().trusted,
         Some(false)
     );
-    client.session_snapshot(&old_id).await.unwrap();
-    assert!(
-        client
-            .session_snapshot(&untouched.to_string())
-            .await
-            .is_err()
-    );
+    peer.session_snapshot(&old_id).await.unwrap();
+    assert!(peer.session_snapshot(&untouched.to_string()).await.is_err());
 
-    client.delete_saved_session(&old_id).await.unwrap();
-    client
-        .set_host_workspace_trust(&workspace.path, true)
+    peer.delete_saved_session(&old_id).await.unwrap();
+    peer.set_host_workspace_trust(&workspace.path, true)
         .await
         .unwrap();
-    let listed = client
-        .list_workspace_sessions(&workspace.path)
-        .await
-        .unwrap();
+    let listed = peer.list_workspace_sessions(&workspace.path).await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].session_id, untouched.to_string());
-    assert!(client.session_snapshot(&old_id).await.is_err());
+    assert!(peer.session_snapshot(&old_id).await.is_err());
     assert_eq!(fs::read(legacy.session_path(old)).unwrap(), original);
 
     server.abort();

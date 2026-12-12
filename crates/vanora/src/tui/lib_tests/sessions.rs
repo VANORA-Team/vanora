@@ -2960,9 +2960,9 @@ async fn remote_export_replaces_the_destination_only_after_a_complete_download()
                 .await
                 .expect("send export response");
         });
-        let client = RemoteServerClient::new(&url, "test-token").expect("remote client");
+        let peer = RemotePeer::new(&url, "test-token").expect("remote peer");
         let result = export_remote_session(
-            client,
+            peer,
             id,
             Some(destination.to_string_lossy().into_owned()),
             SessionExportFormat::Html,

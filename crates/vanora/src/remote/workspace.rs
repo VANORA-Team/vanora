@@ -7,10 +7,10 @@ use crate::protocol::{
 use anyhow::{Context, Result};
 
 use crate::remote::{
-    CreatedSessionResponse, RemoteServerClient, SessionListResponse, check_protocol_version,
+    CreatedSessionResponse, RemotePeer, SessionListResponse, check_protocol_version,
 };
 
-impl RemoteServerClient {
+impl RemotePeer {
     /// Browse an absolute path interpreted by Core, or the host's startup directory when omitted.
     pub async fn host_workspace(&self, path: Option<&str>) -> Result<HostWorkspace> {
         let mut url = self.endpoint(&["v2", "workspaces"])?;

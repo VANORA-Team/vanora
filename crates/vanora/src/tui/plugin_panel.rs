@@ -13,7 +13,7 @@ static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone)]
 enum Target {
     Local(Box<LocalTarget>),
-    Remote(RemoteServerClient),
+    Remote(RemotePeer),
 }
 
 #[derive(Clone)]
@@ -103,7 +103,7 @@ pub(crate) fn open(
             }))
         }
         SessionMode::Remote(remote) if matches!(remote.access, RemoteAccess::Owner) => {
-            Target::Remote(remote.client.clone())
+            Target::Remote(remote.peer.clone())
         }
         SessionMode::Remote(_) => {
             tab.app.status = "Managing Core plugins requires owner access".to_owned();
@@ -167,15 +167,14 @@ impl Target {
     async fn run(self, operation: Operation) -> Result<Snapshot> {
         match self {
             Self::Local(local) => local.run(operation).await,
-            Self::Remote(client) => {
+            Self::Remote(peer) => {
                 let value = match operation {
-                    Operation::List => client.server_plugins().await?,
-                    Operation::Reload => client.reload_server_plugins().await?,
+                    Operation::List => peer.server_plugins().await?,
+                    Operation::Reload => peer.reload_server_plugins().await?,
                     Operation::SetEnabled(row) => {
-                        client
-                            .set_server_plugin_enabled(&row.id, !row.enabled)
+                        peer.set_server_plugin_enabled(&row.id, !row.enabled)
                             .await?;
-                        client.server_plugins().await?
+                        peer.server_plugins().await?
                     }
                     Operation::Add(_) | Operation::Remove(_) => {
                         bail!("Packages are managed on the Core host")

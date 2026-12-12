@@ -24,7 +24,7 @@ fn mcp_command_is_discoverable_in_local_sessions() {
 fn test_slash_dispatcher() -> impl FnMut(&mut [Tab], &str) -> SubmissionOutcome {
     let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
         host: None,
-        client: RemoteServerClient::new("http://127.0.0.1:1", "fixture").unwrap(),
+        peer: RemotePeer::new("http://127.0.0.1:1", "fixture").unwrap(),
         access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
@@ -134,7 +134,7 @@ fn share_confirms_the_current_session_and_blocks_session_grants() {
     tabs[0].app.remote_access = Some(RemoteAccess::Owner);
     let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
         host: None,
-        client: RemoteServerClient::new("http://127.0.0.1:1", "fixture").unwrap(),
+        peer: RemotePeer::new("http://127.0.0.1:1", "fixture").unwrap(),
         access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
@@ -197,7 +197,7 @@ fn bug_asks_before_sending_and_defaults_to_diagnostics_only() {
     tabs[0].remote_session_id = Some(SessionId::new().to_string());
     let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
         host: None,
-        client: RemoteServerClient::new("http://127.0.0.1:1", "fixture").unwrap(),
+        peer: RemotePeer::new("http://127.0.0.1:1", "fixture").unwrap(),
         access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
@@ -723,11 +723,11 @@ async fn sandbox_status_is_the_only_subcommand_and_requires_a_connected_remote_s
     assert!(!app.sandbox_command_pending);
     assert!(event_rx.try_recv().is_err());
 
-    let client = RemoteServerClient::new("http://127.0.0.1:1", "fixture").unwrap();
+    let peer = RemotePeer::new("http://127.0.0.1:1", "fixture").unwrap();
     assert!(handle_tui_sandbox_command(
         &mut app,
         1,
-        Some((&client, "remote-session")),
+        Some((&peer, "remote-session")),
         None,
         &event_tx,
         "/sandbox status"
@@ -1147,7 +1147,7 @@ async fn remote_session_import_starts_from_the_tui_file_and_requires_host_access
     let mut tabs = [test_tab(1)];
     let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
         host: None,
-        client: RemoteServerClient::new("http://127.0.0.1:1", "test").unwrap(),
+        peer: RemotePeer::new("http://127.0.0.1:1", "test").unwrap(),
         access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
@@ -1768,7 +1768,7 @@ async fn find_opens_the_conversation_search_on_its_text() {
     tabs[0].app.state = RunState::Running;
     let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
         host: None,
-        client: RemoteServerClient::new("http://127.0.0.1:1", "test").unwrap(),
+        peer: RemotePeer::new("http://127.0.0.1:1", "test").unwrap(),
         access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
@@ -1806,7 +1806,7 @@ async fn search_opens_the_history_page_with_its_query() {
     tabs[0].app.state = RunState::Running;
     let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
         host: None,
-        client: RemoteServerClient::new("http://127.0.0.1:1", "test").unwrap(),
+        peer: RemotePeer::new("http://127.0.0.1:1", "test").unwrap(),
         access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),

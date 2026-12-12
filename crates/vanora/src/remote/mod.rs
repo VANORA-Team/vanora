@@ -61,7 +61,7 @@ pub use durable::{
 
 /// An HTTP error returned by a Vanora API request or WebSocket handshake.
 ///
-/// Client methods include this as an error source, so callers can inspect the
+/// Remote operations include this as an error source, so callers can inspect the
 /// status code with `anyhow::Error::downcast_ref` without parsing its display
 /// text. WebSocket RPC failures remain protocol responses instead.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -205,7 +205,7 @@ impl fmt::Display for ProtocolVersionMismatchError {
         match self {
             Self::HttpVersion { server_version } => write!(
                 f,
-                "Vanora protocol version mismatch: server is {server_version}, client is {PROTOCOL_VERSION}"
+                "Vanora protocol version mismatch: remote is {server_version}, local is {PROTOCOL_VERSION}"
             ),
             Self::WebSocketSubprotocol { expected } => {
                 write!(f, "Vanora server did not negotiate the {expected} protocol")
@@ -278,13 +278,13 @@ fn http_client_builder() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
 }
 
-/// Authenticated access to a Vanora server.
+/// An authenticated handle to a remote Vanora host.
 ///
 /// The bearer token is deliberately omitted from formatting and error
 /// messages. Server URLs may include a path prefix, but cannot include user
 /// information, a query, or a fragment.
 #[derive(Clone)]
-pub struct RemoteServerClient {
+pub struct RemotePeer {
     base_url: Url,
     bearer_token: String,
     http: HttpClient,
@@ -294,8 +294,12 @@ pub struct RemoteServerClient {
     participant_name: Option<String>,
 }
 
-impl RemoteServerClient {
-    /// Create a client for an `http` or `https` Vanora server URL.
+/// Historical name for a remote peer.
+#[doc(hidden)]
+pub use RemotePeer as RemoteServerClient;
+
+impl RemotePeer {
+    /// Configure a remote peer at an `http` or `https` Vanora server URL.
     pub fn new(server_url: &str, bearer_token: impl Into<String>) -> Result<Self> {
         let mut base_url = Url::parse(server_url).context("parse Vanora server URL")?;
         if !matches!(base_url.scheme(), "http" | "https") {
@@ -344,10 +348,10 @@ impl RemoteServerClient {
             .map_or(self.base_url.authority(), |relay| relay.authority.as_str())
     }
 
-    /// Derive a scoped client targeting the same server and TLS roots with a
+    /// Derive a scoped handle targeting the same server and TLS roots with a
     /// different bearer token (for example a per-member `message` grant).
     /// Host-only flags (`host_coordination`, `participant_name`)
-    /// are cleared on the derived client.
+    /// are cleared on the derived handle.
     pub fn with_bearer_token(&self, bearer_token: impl Into<String>) -> Result<Self> {
         let bearer_token = bearer_token.into();
         if bearer_token.trim().is_empty() {
@@ -366,7 +370,7 @@ impl RemoteServerClient {
         })
     }
 
-    /// Create a client that additionally trusts one or more PEM-encoded CA
+    /// Configure a remote peer with one or more PEM-encoded CA
     /// certificates for HTTPS and WSS connections.
     ///
     /// The PEM input must contain one or more `CERTIFICATE` blocks. These
@@ -379,7 +383,7 @@ impl RemoteServerClient {
         ca_certificates_pem: &[u8],
     ) -> Result<Self> {
         let additional_roots = parse_ca_certificates(ca_certificates_pem)?;
-        let mut client = Self::new(server_url, bearer_token)?;
+        let mut peer = Self::new(server_url, bearer_token)?;
 
         let mut http_builder = http_client_builder();
         for (index, root) in additional_roots.iter().enumerate() {
@@ -387,14 +391,14 @@ impl RemoteServerClient {
                 .with_context(|| format!("parse additional CA certificate {}", index + 1))?;
             http_builder = http_builder.add_root_certificate(certificate);
         }
-        client.http = http_builder
+        peer.http = http_builder
             .build()
             .context("build Vanora HTTP client with additional CA roots")?;
-        client.websocket_tls = Some(build_websocket_tls_config(&additional_roots)?);
-        Ok(client)
+        peer.websocket_tls = Some(build_websocket_tls_config(&additional_roots)?);
+        Ok(peer)
     }
 
-    /// Check that the server is healthy and speaks this client's protocol.
+    /// Check that the remote host is healthy and uses the expected protocol.
     pub async fn health(&self) -> Result<RemoteServerHealth> {
         let url = self.endpoint(&["v2", "health"])?;
         let response: HealthResponse = self
@@ -1438,7 +1442,7 @@ pub struct RemoteModel {
     pub supports_fast: bool,
 }
 
-/// Health status returned by a Vanora server compatible with this client.
+/// Health status returned by a compatible Vanora host.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RemoteServerHealth {
     pub status: String,
@@ -1593,7 +1597,7 @@ fn check_protocol_version(version: u32) -> Result<()> {
 }
 
 /// A connected session socket, split into independently usable read/write
-/// halves so a client can wait for server events while sending commands.
+/// halves so a peer can receive events and requests while sending commands.
 pub struct RemoteSessionConnection {
     session_id: String,
     writer: RemoteSessionWriter,
@@ -1711,7 +1715,7 @@ impl RemoteSessionReader {
     /// Return the cursor of the last session event received on this connection.
     ///
     /// Save this value before reconnecting and pass it to
-    /// [`RemoteServerClient::connect_session_after`] to replay retained events.
+    /// [`RemotePeer::connect_session_after`] to replay retained events.
     /// The server may still require the caller to resynchronize the persisted
     /// session state if the cursor is outside the retained event window.
     pub fn last_event_cursor(&self) -> Option<u64> {
@@ -1779,8 +1783,8 @@ mod tests {
             stream.shutdown().await.unwrap();
         });
 
-        let client = RemoteServerClient::new(&redirector_url, "secret-token").unwrap();
-        let error = client.health().await.unwrap_err();
+        let peer = RemotePeer::new(&redirector_url, "secret-token").unwrap();
+        let error = peer.health().await.unwrap_err();
         let http = error.downcast_ref::<RemoteServerHttpError>().unwrap();
         assert_eq!(http.status(), 302);
         redirect_task.await.unwrap();
@@ -1826,17 +1830,17 @@ mod tests {
             }
         });
 
-        let client = RemoteServerClient::new(&base_url, "test-token").unwrap();
+        let peer = RemotePeer::new(&base_url, "test-token").unwrap();
         // A declared length over the cap is rejected before the body is read;
         // an unbounded chunked body with no declared length is rejected while
         // streaming. The body is valid health JSON either way, so a missing
         // cap would make the call succeed instead of failing on decoding.
         assert!(
-            client.health().await.is_err(),
+            peer.health().await.is_err(),
             "declared oversized response was accepted"
         );
         assert!(
-            client.health().await.is_err(),
+            peer.health().await.is_err(),
             "chunked oversized response was accepted"
         );
         server.await.unwrap();

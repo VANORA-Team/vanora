@@ -419,7 +419,7 @@ fn automatic_remote_settlement_and_status_band_runs_summary_stay_accurate() {
     });
     assert_eq!(app.state, RunState::Editing);
     assert_eq!(app.status, App::completed_status());
-    assert!(!app.status.contains("another client"), "{}", app.status);
+    assert!(!app.status.contains("another peer"), "{}", app.status);
 
     app.workflow_runs.push(WorkflowRunSnapshot {
         id: "wf-failed".to_owned(),

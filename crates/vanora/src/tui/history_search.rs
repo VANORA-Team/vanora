@@ -291,7 +291,7 @@ impl Browser {
     }
 
     fn remote(
-        client: RemoteServerClient,
+        peer: RemotePeer,
         session_id: String,
         scope: String,
         ready: impl Fn() + Send + 'static,
@@ -301,7 +301,7 @@ impl Browser {
         Self::start(
             scope,
             move |query| {
-                runtime.block_on(client.search_session_history(
+                runtime.block_on(peer.search_session_history(
                     &session_id,
                     query,
                     Some(DEFAULT_SESSION_SEARCH_LIMIT),
@@ -459,7 +459,7 @@ pub(crate) fn open(
         (mode, &tab.remote_session_id)
     {
         let scope = tab.host.as_deref().unwrap_or("Core host").to_owned();
-        Browser::remote(remote.client.clone(), session_id.clone(), scope, ready)
+        Browser::remote(remote.peer.clone(), session_id.clone(), scope, ready)
     } else if let (Some(store), Some(directory)) = (&tab.session_store, &tab.app.workspace_root) {
         Browser::new(store.clone(), directory.clone(), ready)
     } else {

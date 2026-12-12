@@ -159,7 +159,7 @@ declarations and session state:
 
 | Capability / Operation | Required manifest declarations | Behavior |
 | --- | --- | --- |
-| `getSession`, `listSessions` | `"permissions": { "session": "read" }` | Reads the current session summary or up to 200 summaries from the local `SessionStore` or remote `RemoteServerClient`. |
+| `getSession`, `listSessions` | `"permissions": { "session": "read" }` | Reads the current session summary or up to 200 summaries from the local `SessionStore` or remote `RemotePeer`. |
 | `recentMessages` | `"permissions": { "session": "read" }` and `"session.recentMessages"` in `ui.tui.capabilities` (or `permissions.tui`) | Reads up to `limit` (max `50`, `<= 64 KiB` UTF-8) recent visible `user`/`assistant` messages (`[{ "role": "user" \| "assistant", "text": "..." }]`), excluding thinking blocks and synthetic shell metadata. |
 | `draftInsert` / `{ "kind": "draft.insert", "text": "..." }` | `"draft.insert"` in `ui.tui.capabilities` (or `permissions.tui`) | Allowed only during direct user interaction (`tui-init` or user-driven `tui-update`) in writable sessions; rejected on async result delivery. Strips terminal escape/control sequences, inserts at the cursor (undoable), and does not auto-submit. |
 

@@ -21,7 +21,7 @@ use vanora::protocol::{
     PermissionPreset, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, SandboxMode,
 };
 use vanora::remote::{
-    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
+    RemoteGrantPermission, RemotePeer, RemoteServerHttpError, RemoteServerHttpErrorCode,
     RemoteSessionReader,
 };
 use vanora::runtime::{SessionId, SessionMetadata, SessionStore, ThinkingSelection};
@@ -69,7 +69,7 @@ async fn downloads_the_saved_tree_with_session_scoped_authorization() {
     let source_path = store.sessions_dir().join(format!("{session_id}.jsonl"));
     let source = fs::read(&source_path).expect("read saved session before download");
     let server = TestServer::start(project).await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let session = session_id.to_string();
     let other = other_id.to_string();
 
@@ -117,13 +117,13 @@ async fn downloads_the_saved_tree_with_session_scoped_authorization() {
         .expect("download session JSONL");
     assert_eq!(jsonl, source);
 
-    let viewer = server.client(&view.bearer_token);
-    let participant = server.client(&full.bearer_token);
-    for client in [&viewer, &participant] {
-        assert_eq!(download(client, &session).await, html);
-        assert_download_error(client, &other, 403, None).await;
+    let viewer = server.peer(&view.bearer_token);
+    let participant = server.peer(&full.bearer_token);
+    for peer in [&viewer, &participant] {
+        assert_eq!(download(peer, &session).await, html);
+        assert_download_error(peer, &other, 403, None).await;
         let mut jsonl = Vec::new();
-        let error = timeout(WAIT, client.download_session_jsonl(&session, &mut jsonl))
+        let error = timeout(WAIT, peer.download_session_jsonl(&session, &mut jsonl))
             .await
             .expect("unauthorized JSONL download timeout")
             .expect_err("session grants cannot download the native JSONL");
@@ -162,9 +162,9 @@ async fn downloads_the_saved_tree_with_session_scoped_authorization() {
         .archive_session(&session)
         .await
         .expect("archive session");
-    for client in [&owner, &viewer] {
+    for peer in [&owner, &viewer] {
         assert_download_error(
-            client,
+            peer,
             &session,
             409,
             Some(RemoteServerHttpErrorCode::SessionArchived),
@@ -183,9 +183,9 @@ async fn downloads_the_saved_tree_with_session_scoped_authorization() {
     server.stop().await;
 
     let server = TestServer::start(project).await;
-    let participant = server.client(&full.bearer_token);
+    let participant = server.peer(&full.bearer_token);
     assert_eq!(download(&participant, &session).await, html);
-    let viewer = server.client(&view.bearer_token);
+    let viewer = server.peer(&view.bearer_token);
     assert_download_error(&viewer, &session, 401, None).await;
     server.stop().await;
 
@@ -223,7 +223,7 @@ async fn export_html_rpc_requires_owner_writable_permissions_and_html_extension(
         .expect("append entry");
 
     let server = TestServer::start_in(project, project).await;
-    let owner = server.client(OWNER_TOKEN);
+    let owner = server.peer(OWNER_TOKEN);
     let session = session_id.to_string();
 
     let view = owner
@@ -237,8 +237,8 @@ async fn export_html_rpc_requires_owner_writable_permissions_and_html_extension(
 
     // 1. Both View and Full grants are forbidden from invoking export_html.
     for (label, token) in [("view", &view.bearer_token), ("full", &full.bearer_token)] {
-        let client = server.client(token);
-        let (mut writer, mut reader) = client
+        let peer = server.peer(token);
+        let (mut writer, mut reader) = peer
             .connect_session(&session)
             .await
             .expect("connect grant socket")
@@ -401,9 +401,9 @@ async fn next_response_with_id(reader: &mut RemoteSessionReader, expected_id: &s
     .unwrap_or_else(|_| panic!("timed out waiting for response {expected_id}"))
 }
 
-async fn download(client: &RemoteServerClient, session: &str) -> String {
+async fn download(peer: &RemotePeer, session: &str) -> String {
     let mut html = Vec::new();
-    timeout(WAIT, client.download_session_html(session, &mut html))
+    timeout(WAIT, peer.download_session_html(session, &mut html))
         .await
         .expect("HTML download timeout")
         .expect("download session HTML");
@@ -411,13 +411,13 @@ async fn download(client: &RemoteServerClient, session: &str) -> String {
 }
 
 async fn assert_download_error(
-    client: &RemoteServerClient,
+    peer: &RemotePeer,
     session: &str,
     status: u16,
     code: Option<RemoteServerHttpErrorCode>,
 ) {
     let mut html = Vec::new();
-    let error = timeout(WAIT, client.download_session_html(session, &mut html))
+    let error = timeout(WAIT, peer.download_session_html(session, &mut html))
         .await
         .expect("failed HTML download timeout")
         .expect_err("expected download error");
@@ -487,8 +487,8 @@ impl TestServer {
         }
     }
 
-    fn client(&self, token: &str) -> RemoteServerClient {
-        RemoteServerClient::new(&format!("http://{}", self.address), token).expect("remote client")
+    fn peer(&self, token: &str) -> RemotePeer {
+        RemotePeer::new(&format!("http://{}", self.address), token).expect("remote peer")
     }
 
     async fn head(&self, session: &str, token: Option<&str>) -> (u16, HashMap<String, String>) {

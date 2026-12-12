@@ -12,9 +12,9 @@ use reqwest::Url;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::remote::{RemoteServerClient, check_protocol_version};
+use crate::remote::{RemotePeer, check_protocol_version};
 
-impl RemoteServerClient {
+impl RemotePeer {
     /// Read session state and the complete persisted tree at one event cursor.
     /// Connect with [`Self::connect_session_after`] and the returned cursor to
     /// receive the events that followed the snapshot.

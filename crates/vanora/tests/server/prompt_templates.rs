@@ -22,7 +22,7 @@ use tokio::{
 use vanora::protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, SessionRunOutcome, StreamingBehavior,
 };
-use vanora::remote::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
+use vanora::remote::{RemotePeer, RemoteSessionReader, RemoteSessionWriter};
 use vanora::runtime::{ProviderApi, SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};
 
@@ -77,9 +77,9 @@ async fn project_templates_expand_direct_and_queued_websocket_input() {
         OWNER_TOKEN.to_owned(),
         directory.path().join("grants.sqlite"),
     ));
-    let client = RemoteServerClient::new(&url, OWNER_TOKEN).expect("owner client");
-    let session = client.create_session().await.expect("create session");
-    let (mut writer, mut reader) = client
+    let peer = RemotePeer::new(&url, OWNER_TOKEN).expect("owner peer");
+    let session = peer.create_session().await.expect("create session");
+    let (mut writer, mut reader) = peer
         .connect_session(&session)
         .await
         .expect("connect WebSocket")
@@ -205,7 +205,7 @@ async fn project_templates_expand_direct_and_queued_websocket_input() {
         .collect::<Vec<_>>();
     assert_eq!(sent, expected);
 
-    let snapshot = client.session_snapshot(&session).await.expect("snapshot");
+    let snapshot = peer.session_snapshot(&session).await.expect("snapshot");
     let persisted = snapshot
         .entries
         .entries

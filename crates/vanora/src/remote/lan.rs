@@ -17,8 +17,7 @@ use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 
 use crate::remote::{
-    LanPairingCode, RemoteServerClient, RemoteServerHttpError, build_tls_config,
-    http_client_builder,
+    LanPairingCode, RemotePeer, RemoteServerHttpError, build_tls_config, http_client_builder,
     lan_discovery::{LanPairingLink, fill_random},
     parse_ca_certificates,
 };
@@ -88,9 +87,8 @@ impl LanInvitation {
 
     pub async fn pair(self, device_name: String) -> Result<LanHostCredentials> {
         self.validate()?;
-        let client =
-            RemoteServerClient::with_lan_certificate(&self.url, &self.code, &self.certificate)?;
-        let response = client.redeem_pairing(device_name).await?;
+        let peer = RemotePeer::with_lan_certificate(&self.url, &self.code, &self.certificate)?;
+        let response = peer.redeem_pairing(device_name).await?;
         Ok(LanHostCredentials {
             url: self.url,
             certificate: self.certificate,
@@ -107,8 +105,14 @@ pub struct LanHostCredentials {
 }
 
 impl LanHostCredentials {
-    pub fn client(&self) -> Result<RemoteServerClient> {
-        RemoteServerClient::with_lan_certificate(&self.url, &self.bearer_token, &self.certificate)
+    /// Use the paired host certificate and device token to configure a remote peer.
+    pub fn peer(&self) -> Result<RemotePeer> {
+        RemotePeer::with_lan_certificate(&self.url, &self.bearer_token, &self.certificate)
+    }
+
+    #[doc(hidden)]
+    pub fn client(&self) -> Result<RemotePeer> {
+        self.peer()
     }
 
     pub fn same_host(&self, other: &Self) -> bool {
@@ -145,7 +149,7 @@ pub(crate) fn endpoint_address(raw: &str) -> Result<SocketAddr> {
     Ok(SocketAddr::new(ip, port))
 }
 
-impl RemoteServerClient {
+impl RemotePeer {
     /// Connect to a LAN host using only the certificate delivered in its invitation.
     pub fn with_lan_certificate(
         server_url: &str,
@@ -181,14 +185,14 @@ impl RemoteServerClient {
         token: impl Into<String>,
         tls: Arc<ClientConfig>,
     ) -> Result<Self> {
-        let mut client = Self::new(server_url, token)?;
-        client.http = http_client_builder()
+        let mut peer = Self::new(server_url, token)?;
+        peer.http = http_client_builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .use_preconfigured_tls((*tls).clone())
             .build()?;
-        client.websocket_tls = Some(tls);
-        Ok(client)
+        peer.websocket_tls = Some(tls);
+        Ok(peer)
     }
 
     pub(crate) async fn redeem_pairing(&self, device_name: String) -> Result<PairingResponse> {

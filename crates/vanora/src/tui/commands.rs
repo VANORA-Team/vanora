@@ -893,7 +893,7 @@ fn request_session_picker(
 /// Where `/resume` lists sessions from: this machine's store or a server.
 pub(crate) enum ResumeListSource<'a> {
     Local(&'a SessionStore),
-    Remote(&'a RemoteServerClient, Option<&'a str>),
+    Remote(&'a RemotePeer, Option<&'a str>),
 }
 
 pub(crate) fn handle_tui_resume_command(
@@ -932,9 +932,9 @@ pub(crate) fn handle_tui_resume_command(
             current_session,
             event_tx,
         ),
-        ResumeListSource::Remote(client, workspace) => request_remote_session_picker(
+        ResumeListSource::Remote(peer, workspace) => request_remote_session_picker(
             tab_id,
-            client.clone(),
+            peer.clone(),
             workspace.map(str::to_owned),
             app.session_picker_request_id,
             current_session,
@@ -948,7 +948,7 @@ pub(crate) fn handle_tui_resume_command(
 /// Lists the server's sessions for the `/resume` picker off the event loop.
 fn request_remote_session_picker(
     tab_id: usize,
-    client: RemoteServerClient,
+    peer: RemotePeer,
     workspace: Option<String>,
     request_id: u64,
     current_session: Option<SessionId>,
@@ -957,8 +957,8 @@ fn request_remote_session_picker(
     let event_tx = event_tx.clone();
     tokio::spawn(async move {
         let listed = match workspace.as_deref() {
-            Some(path) => client.list_workspace_sessions(path).await,
-            None => client.list_session_summaries().await,
+            Some(path) => peer.list_workspace_sessions(path).await,
+            None => peer.list_session_summaries().await,
         }
         .map(|items| {
             items
@@ -2620,7 +2620,7 @@ pub(crate) fn open_project_plugin_trust_picker(
 
 pub(crate) fn request_remote_project_plugin_trust(
     tab: &mut Tab,
-    client: &RemoteServerClient,
+    peer: &RemotePeer,
     update: Option<crate::protocol::ProjectPluginTrustUpdate>,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
@@ -2634,11 +2634,11 @@ pub(crate) fn request_remote_project_plugin_trust(
         "Reading Core project trust…".to_owned()
     };
     let tab_id = tab.id;
-    let client = client.clone();
+    let peer = peer.clone();
     let event_tx = event_tx.clone();
     tokio::spawn(async move {
         let event = if let Some(update) = update {
-            let result = client
+            let result = peer
                 .update_project_plugin_trust(&session_id, &update)
                 .await
                 .map_err(|error| {
@@ -2657,7 +2657,7 @@ pub(crate) fn request_remote_project_plugin_trust(
                 result,
             }
         } else {
-            let result = client
+            let result = peer
                 .project_plugin_trust(&session_id)
                 .await
                 .map_err(|error| format!("{error:#}"));
@@ -2671,7 +2671,7 @@ pub(crate) fn request_remote_project_plugin_trust(
 pub(crate) fn handle_tui_sandbox_command(
     app: &mut App,
     tab_id: usize,
-    remote: Option<(&RemoteServerClient, &str)>,
+    remote: Option<(&RemotePeer, &str)>,
     reader: Option<&SessionReadHandle>,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     prompt: &str,
@@ -2701,14 +2701,14 @@ pub(crate) fn handle_tui_sandbox_command(
             .is_some()
         {
             app.status = "Sandbox host status requires owner or paired-device access".to_owned();
-        } else if let Some((client, session_id)) = remote {
+        } else if let Some((peer, session_id)) = remote {
             app.sandbox_command_pending = true;
             app.status = "Checking the sandbox…".to_owned();
-            let client = client.clone();
+            let peer = peer.clone();
             let session_id = session_id.to_owned();
             let event_tx = event_tx.clone();
             tokio::spawn(async move {
-                let (markdown, status) = match client.sandbox_host_status(&session_id).await {
+                let (markdown, status) = match peer.sandbox_host_status(&session_id).await {
                     Ok(report) => (Some(report.markdown), report.headline),
                     Err(error) => (
                         None,
@@ -2773,10 +2773,7 @@ pub(crate) fn is_jsonl_export_path(output_path: &str) -> bool {
 
 pub(crate) enum SessionExportSource {
     Local(SessionReadHandle),
-    Remote {
-        client: RemoteServerClient,
-        id: SessionId,
-    },
+    Remote { peer: RemotePeer, id: SessionId },
 }
 
 pub(crate) fn handle_tui_export_command(
@@ -2822,8 +2819,8 @@ pub(crate) fn handle_tui_export_command(
                 .map_err(anyhow::Error::from)
                 .and_then(std::convert::identity)
             }
-            SessionExportSource::Remote { client, id } => {
-                export_remote_session(client, id, output_path, format).await
+            SessionExportSource::Remote { peer, id } => {
+                export_remote_session(peer, id, output_path, format).await
             }
         }
         .map_err(|error| format!("{error:#}"));
@@ -2833,7 +2830,7 @@ pub(crate) fn handle_tui_export_command(
 }
 
 pub(crate) async fn export_remote_session(
-    client: RemoteServerClient,
+    peer: RemotePeer,
     id: SessionId,
     output_path: Option<String>,
     format: crate::runtime::SessionExportFormat,
@@ -2867,12 +2864,8 @@ pub(crate) async fn export_remote_session(
     let mut file = tokio::fs::File::from_std(file);
     let session_id = id.to_string();
     match format {
-        SessionExportFormat::Html => client.download_session_html(&session_id, &mut file).await?,
-        SessionExportFormat::Jsonl => {
-            client
-                .download_session_jsonl(&session_id, &mut file)
-                .await?
-        }
+        SessionExportFormat::Html => peer.download_session_html(&session_id, &mut file).await?,
+        SessionExportFormat::Jsonl => peer.download_session_jsonl(&session_id, &mut file).await?,
     }
     file.flush().await.context("flush session export")?;
     drop(file);
@@ -3623,12 +3616,12 @@ pub(crate) fn durable_detail_append_page(
 }
 
 pub(crate) fn request_durable_tasks(
-    client: RemoteServerClient,
+    peer: RemotePeer,
     tab_id: usize,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
     tokio::spawn(async move {
-        let result = client
+        let result = peer
             .list_durable_tasks()
             .await
             .map_err(|error| format!("{error:#}"));
@@ -3637,15 +3630,15 @@ pub(crate) fn request_durable_tasks(
 }
 
 pub(crate) fn request_durable_task_detail(
-    client: RemoteServerClient,
+    peer: RemotePeer,
     tab_id: usize,
     task_id: i64,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
     tokio::spawn(async move {
         let result = async {
-            let task = client.get_durable_task(task_id).await?;
-            let page = client
+            let task = peer.get_durable_task(task_id).await?;
+            let page = peer
                 .get_durable_conversation_entries_page(task.conversation_id, None, Some(50))
                 .await?;
             Ok::<_, anyhow::Error>((task, page))
@@ -3657,7 +3650,7 @@ pub(crate) fn request_durable_task_detail(
 }
 
 pub(crate) fn request_durable_entries_page(
-    client: RemoteServerClient,
+    peer: RemotePeer,
     tab_id: usize,
     task_id: i64,
     conversation_id: i64,
@@ -3665,7 +3658,7 @@ pub(crate) fn request_durable_entries_page(
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
     tokio::spawn(async move {
-        let result = client
+        let result = peer
             .get_durable_conversation_entries_page(conversation_id, Some(after), Some(50))
             .await
             .map_err(|error| format!("{error:#}"));
@@ -3692,7 +3685,7 @@ pub(crate) fn parse_tui_durable_command(prompt: &str) -> Option<std::result::Res
 pub(crate) fn handle_tui_durable_command(
     app: &mut App,
     tab_id: usize,
-    remote: Option<(RemoteServerClient, RemoteAccess)>,
+    remote: Option<(RemotePeer, RemoteAccess)>,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     prompt: &str,
 ) -> bool {
@@ -3702,7 +3695,7 @@ pub(crate) fn handle_tui_durable_command(
     match parsed {
         Err(message) => app.status = message,
         Ok(()) => match remote {
-            Some((client, RemoteAccess::Owner)) => {
+            Some((peer, RemoteAccess::Owner)) => {
                 app.durable_panel = Some(DurablePanel {
                     tasks: Vec::new(),
                     selected: 0,
@@ -3711,7 +3704,7 @@ pub(crate) fn handle_tui_durable_command(
                 });
                 app.scroll_from_bottom = 0;
                 app.status = "Loading Durable tasks…".to_owned();
-                request_durable_tasks(client, tab_id, event_tx.clone());
+                request_durable_tasks(peer, tab_id, event_tx.clone());
             }
             Some((_, RemoteAccess::Grant { .. } | RemoteAccess::Paired { .. })) => {
                 app.status = "Durable tasks require the host owner".to_owned();

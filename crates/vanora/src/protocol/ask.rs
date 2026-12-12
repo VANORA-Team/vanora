@@ -66,7 +66,7 @@ impl AskQuestion {
     }
 
     /// A single-choice question offering `labels`, the shape of a question
-    /// from a client that predates forms.
+    /// from a peer that predates forms.
     pub fn with_choices(question: impl Into<String>, labels: &[String]) -> Self {
         Self {
             question: question.into(),

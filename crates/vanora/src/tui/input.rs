@@ -1661,7 +1661,7 @@ fn prompt_command_argument_suggestions(
 pub(crate) enum PathAutocompleteSource {
     Local(PathBuf),
     Remote {
-        client: RemoteServerClient,
+        peer: RemotePeer,
         session_id: String,
     },
 }
@@ -1799,8 +1799,8 @@ async fn prompt_path_suggestions(
         PathAutocompleteSource::Local(root) => {
             crate::runtime::complete_workspace_paths(root, raw_query).await
         }
-        PathAutocompleteSource::Remote { client, session_id } => {
-            client.complete_workspace_paths(session_id, raw_query).await
+        PathAutocompleteSource::Remote { peer, session_id } => {
+            peer.complete_workspace_paths(session_id, raw_query).await
         }
     };
     candidates
@@ -5728,7 +5728,7 @@ mod modal_ctrl_c_and_paste_tests {
         };
         let mode = SessionMode::Remote(Box::new(RemoteSessionMode {
             host: None,
-            client: RemoteServerClient::new("http://127.0.0.1:1", "test-owner").unwrap(),
+            peer: RemotePeer::new("http://127.0.0.1:1", "test-owner").unwrap(),
             access: RemoteAccess::Owner,
             model_catalog: Default::default(),
             keymap: keymap::KeymapCell::default(),

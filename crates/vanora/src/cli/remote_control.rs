@@ -11,7 +11,7 @@ use std::{
 
 use crate::protocol::lan::{INVITE_TTL_SECONDS, is_direct_ip, is_lan_ip};
 use crate::remote::{
-    LanPairingInvitation, RemoteServerClient,
+    LanPairingInvitation, RemotePeer,
     relay::{RelayInvitation, RelayInviteOptions, RelayPairingDecision, RelaySettings},
 };
 use crate::tui::{HostTransport, RemoteOptions};
@@ -80,7 +80,7 @@ struct StartArgs {
     /// PEM private key for the listener.
     #[arg(long, requires = "tls_cert")]
     tls_key: Option<PathBuf>,
-    /// URL published for clients, including the certificate hostname or proxy prefix.
+    /// URL published for remote peers, including the certificate hostname or proxy prefix.
     #[arg(long)]
     url: Option<String>,
     /// Host workspace. Defaults to the current folder.
@@ -128,28 +128,27 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Devices => {
-            let (_, _, client) = pairing_admin(&path)?;
-            for device in client.list_lan_devices().await? {
+            let (_, _, peer) = pairing_admin(&path)?;
+            for device in peer.list_lan_devices().await? {
                 println!("{}  {}", device.id, device.name);
             }
             Ok(ExitCode::SUCCESS)
         }
         Command::Pending => {
-            let (_, _, client) = pairing_admin(&path)?;
-            if let Some(device) = client.pending_relay_pairing(None).await? {
+            let (_, _, peer) = pairing_admin(&path)?;
+            if let Some(device) = peer.pending_relay_pairing(None).await? {
                 println!("{}  {}  {}", device.id, device.name, device.fingerprint);
             }
             Ok(ExitCode::SUCCESS)
         }
         Command::Approve { ref request } | Command::Decline { ref request } => {
-            let (_, _, client) = pairing_admin(&path)?;
-            client
-                .decide_relay_pairing(&RelayPairingDecision {
-                    id: request.clone(),
-                    approve: matches!(args.command, Command::Approve { .. }),
-                })
-                .await
-                .context("respond to the pending Relay device")?;
+            let (_, _, peer) = pairing_admin(&path)?;
+            peer.decide_relay_pairing(&RelayPairingDecision {
+                id: request.clone(),
+                approve: matches!(args.command, Command::Approve { .. }),
+            })
+            .await
+            .context("respond to the pending Relay device")?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Tasks { id } => {
@@ -166,8 +165,8 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Revoke { device } => {
-            let (_, _, client) = pairing_admin(&path)?;
-            client.revoke_lan_device(&device).await?;
+            let (_, _, peer) = pairing_admin(&path)?;
+            peer.revoke_lan_device(&device).await?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -243,19 +242,19 @@ async fn start_pairing_core(
 async fn start_relay_and_invite(
     tool_dir: Option<PathBuf>,
     options: RemoteOptions,
-) -> Result<(RelayInvitation, RemoteServerClient)> {
+) -> Result<(RelayInvitation, RemotePeer)> {
     let settings = RelaySettings::from_configured_url(options.relay_url.as_deref())?;
     if settings.uses_vanora_account() {
         crate::runtime::resolve_vanora_relay_token().await?;
     }
     let path =
         start_pairing_core(tool_dir, options.listen_address()?, HostTransport::Relay).await?;
-    let (url, certificate, client) = pairing_admin(&path)?;
+    let (url, certificate, peer) = pairing_admin(&path)?;
     let name = match options.hostname {
         Some(name) => name,
         None => default_pair_name(host_ip(&Url::parse(&url)?)?),
     };
-    let invitation = client
+    let invitation = peer
         .create_relay_invitation(&RelayInviteOptions {
             settings,
             name,
@@ -264,7 +263,7 @@ async fn start_relay_and_invite(
         })
         .await
         .context("register Core with the configured Relay")?;
-    Ok((invitation, client))
+    Ok((invitation, peer))
 }
 
 async fn start(path: &Path, mut args: StartArgs, allow_loopback_pairing: bool) -> Result<()> {
@@ -292,7 +291,7 @@ async fn start(path: &Path, mut args: StartArgs, allow_loopback_pairing: bool) -
     );
     ensure!(
         !listen.ip().is_unspecified() || args.url.is_some(),
-        "a wildcard listener requires --url for client connections"
+        "a wildcard listener requires --url for peer connections"
     );
     let scheme = if args.tls_cert.is_some() {
         "https"
@@ -326,9 +325,8 @@ async fn start(path: &Path, mut args: StartArgs, allow_loopback_pairing: bool) -
     }
     crate::cli::daemon::start_daemon(path, &forwarded, Some(&expected)).await?;
     if args.lan {
-        let (_, _, client) = pairing_admin(path)?;
-        client
-            .list_lan_devices()
+        let (_, _, peer) = pairing_admin(path)?;
+        peer.list_lan_devices()
             .await
             .context("check the running LAN pairing listener")?;
     }
@@ -336,13 +334,12 @@ async fn start(path: &Path, mut args: StartArgs, allow_loopback_pairing: bool) -
 }
 
 async fn create_invitation(path: &Path, name: Option<String>) -> Result<LanPairingInvitation> {
-    let (url, certificate, client) = pairing_admin(path)?;
+    let (url, certificate, peer) = pairing_admin(path)?;
     let name = match name {
         Some(name) => name,
         None => default_pair_name(host_ip(&Url::parse(&url)?)?),
     };
-    client
-        .create_lan_pairing_invitation(name, url, certificate)
+    peer.create_lan_pairing_invitation(name, url, certificate)
         .await
 }
 
@@ -357,7 +354,7 @@ fn print_invitation(pairing: &LanPairingInvitation) -> Result<()> {
         None
     };
     eprintln!(
-        "Open /remote > Pair with a LAN host on the client. The pairing invitation expires in {} minutes.",
+        "Open /remote > Pair with a LAN host on the other device. The pairing invitation expires in {} minutes.",
         INVITE_TTL_SECONDS / 60
     );
     writeln!(output, "{invitation}")?;
@@ -474,12 +471,12 @@ fn lan_identity(daemon_file: &Path, ip: IpAddr) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub(super) fn local_pairing_admin() -> Result<RemoteServerClient> {
+pub(super) fn local_pairing_admin() -> Result<RemotePeer> {
     let path = crate::runtime::daemon::daemon_file_path()?;
-    pairing_admin(&path).map(|(_, _, client)| client)
+    pairing_admin(&path).map(|(_, _, peer)| peer)
 }
 
-fn pairing_admin(path: &Path) -> Result<(String, String, RemoteServerClient)> {
+fn pairing_admin(path: &Path) -> Result<(String, String, RemotePeer)> {
     let endpoint = crate::cli::daemon::live_daemon_endpoint(path)?
         .context("start the host with `vanora remote-control start --lan`")?;
     let ip = host_ip(&Url::parse(&endpoint.url)?)?;
@@ -490,12 +487,9 @@ fn pairing_admin(path: &Path) -> Result<(String, String, RemoteServerClient)> {
         .split_once(marker)
         .context("invalid LAN identity file")?;
     let certificate = format!("{public}{marker}\n");
-    let client = RemoteServerClient::with_core_pairing_certificate(
-        &endpoint.url,
-        endpoint.token,
-        &certificate,
-    )?;
-    Ok((endpoint.url, certificate, client))
+    let peer =
+        RemotePeer::with_core_pairing_certificate(&endpoint.url, endpoint.token, &certificate)?;
+    Ok((endpoint.url, certificate, peer))
 }
 
 pub(super) fn advertised_url(raw: &str) -> Result<String> {

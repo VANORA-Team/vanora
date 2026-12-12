@@ -47,7 +47,7 @@ pub(super) async fn download_jsonl(
     let session_id = authorize_http_session_id(&principal, &raw_session_id)?;
     let store = state.sessions.store.clone();
     let mut file = read_saved_http_session(&state, &principal, session_id, move |_| {
-        // Release the session file lock before streaming to a client.
+        // Release the session file lock before streaming to a peer.
         let prepare = || -> anyhow::Result<_> {
             let mut file = tempfile::tempfile()?;
             store.export_jsonl(session_id, &mut file)?;
@@ -138,7 +138,7 @@ fn download_body(
         output.flush()
     });
     // Surface renderer failure as a body error. Dropping the response closes
-    // the receiver, so a disconnected client also releases a blocked writer.
+    // the receiver, so a disconnected peer also releases a blocked writer.
     Body::from_stream(stream::try_unfold(
         (receiver, render),
         |(mut receiver, render)| async move {

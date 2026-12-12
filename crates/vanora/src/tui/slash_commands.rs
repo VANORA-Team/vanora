@@ -417,7 +417,7 @@ impl CommandContext<'_> {
         match &*self.mode {
             SessionMode::Local(_) => tab.session_reader.clone().map(SessionExportSource::Local),
             SessionMode::Remote(mode) => Some(SessionExportSource::Remote {
-                client: mode.client.clone(),
+                peer: mode.peer.clone(),
                 id: tab.remote_session_id.as_deref()?.parse().ok()?,
             }),
         }
@@ -537,7 +537,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         Session(|ctx, prompt, _| {
             let tab = &mut ctx.tabs[ctx.active_tab];
             let remote = match ctx.mode {
-                SessionMode::Remote(remote) => Some((remote.client.clone(), remote.access.clone())),
+                SessionMode::Remote(remote) => Some((remote.peer.clone(), remote.access.clone())),
                 SessionMode::Local(_) => None,
             };
             handle_tui_durable_command(&mut tab.app, tab.id, remote, ctx.event_tx, prompt)
@@ -800,7 +800,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
             let source = match ctx.mode {
                 SessionMode::Local(local) => ResumeListSource::Local(&local.settings.store),
                 SessionMode::Remote(remote) => {
-                    ResumeListSource::Remote(&remote.client, tab.remote_workspace.as_deref())
+                    ResumeListSource::Remote(&remote.peer, tab.remote_workspace.as_deref())
                 }
             };
             handle_tui_resume_command(
@@ -835,7 +835,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
                 SessionMode::Remote(remote) => tab
                     .remote_session_id
                     .as_deref()
-                    .map(|session_id| (&remote.client, session_id)),
+                    .map(|session_id| (&remote.peer, session_id)),
                 SessionMode::Local(_) => None,
             };
             handle_tui_sandbox_command(
@@ -1022,12 +1022,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
                 }
                 SessionMode::Remote(remote) => {
                     if argument.trim().is_empty() {
-                        request_remote_project_plugin_trust(
-                            tab,
-                            &remote.client,
-                            None,
-                            ctx.event_tx,
-                        );
+                        request_remote_project_plugin_trust(tab, &remote.peer, None, ctx.event_tx);
                     } else {
                         tab.app.status = "Use /trust without arguments".to_owned();
                     }

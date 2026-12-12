@@ -12,7 +12,7 @@ use ring::{
 use serde::{Deserialize, Serialize};
 
 use crate::remote::{
-    LanPairingCode, RemoteServerClient, RemoteServerHttpError, http_client_builder,
+    LanPairingCode, RemotePeer, RemoteServerHttpError, http_client_builder,
     lan::validate_pairing_name, read_json_with_limit,
 };
 
@@ -272,7 +272,7 @@ impl RelayHost {
     }
 }
 
-impl RemoteServerClient {
+impl RemotePeer {
     pub async fn create_relay_invitation(
         &self,
         options: &RelayInviteOptions,

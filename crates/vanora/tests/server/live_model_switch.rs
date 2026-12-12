@@ -21,7 +21,7 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
 use vanora::protocol::{
     RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcResponse,
 };
-use vanora::remote::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
+use vanora::remote::{RemotePeer, RemoteSessionReader, RemoteSessionWriter};
 use vanora::runtime::{
     ProviderApi, RunConfig, ScopedModel, SessionStore, ThinkingLevel, ThinkingSelection,
 };
@@ -42,9 +42,9 @@ async fn switching_models_during_a_run_uses_the_new_model_and_persists_the_chang
     let (first_request, release_first) = model.pause_reply(0);
     let store = SessionStore::project(directory.path());
     let server = TestServer::start(directory.path(), model.config(directory.path())).await;
-    let client = server.client();
-    let session = client.create_session().await.expect("create session");
-    let (mut writer, mut reader) = client
+    let peer = server.peer();
+    let session = peer.create_session().await.expect("create session");
+    let (mut writer, mut reader) = peer
         .connect_session(&session)
         .await
         .expect("connect session")
@@ -150,7 +150,7 @@ async fn switching_models_during_a_run_uses_the_new_model_and_persists_the_chang
             .contains(FIRST_MODEL)
     );
 
-    let snapshot = client.session_snapshot(&session).await.expect("snapshot");
+    let snapshot = peer.session_snapshot(&session).await.expect("snapshot");
     let changes: Vec<_> = snapshot
         .entries
         .entries
@@ -190,9 +190,9 @@ async fn cycling_models_and_thinking_during_a_run_applies_at_the_next_turn() {
     let (first_request, release_first) = model.pause_reply(0);
     let server =
         TestServer::start(directory.path(), cycle_config(directory.path(), &model.url)).await;
-    let client = server.client();
-    let session = client.create_session().await.expect("create session");
-    let (mut writer, mut reader) = client
+    let peer = server.peer();
+    let session = peer.create_session().await.expect("create session");
+    let (mut writer, mut reader) = peer
         .connect_session(&session)
         .await
         .expect("connect session")
@@ -341,7 +341,7 @@ async fn cycling_models_and_thinking_during_a_run_applies_at_the_next_turn() {
     assert_eq!(requests[1]["model"], CYCLE_SECOND_MODEL);
     assert_eq!(requests[1]["reasoning"]["effort"], "low");
 
-    let snapshot = client.session_snapshot(&session).await.expect("snapshot");
+    let snapshot = peer.session_snapshot(&session).await.expect("snapshot");
     assert_eq!(
         snapshot
             .state
@@ -686,8 +686,8 @@ impl TestServer {
         }
     }
 
-    fn client(&self) -> RemoteServerClient {
-        RemoteServerClient::new(&self.url, OWNER_TOKEN).expect("build remote client")
+    fn peer(&self) -> RemotePeer {
+        RemotePeer::new(&self.url, OWNER_TOKEN).expect("build remote peer")
     }
 
     async fn stop(self) {

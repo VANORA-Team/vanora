@@ -17,7 +17,7 @@ use tokio::{net::TcpListener, sync::oneshot, time::timeout};
 use vanora::protocol::{
     InteractionKind, InteractionResponse, RpcCommand, RpcInputRecord, RpcOutputRecord,
 };
-use vanora::remote::{RemoteGrantPermission, RemoteServerClient, RemoteSessionReader};
+use vanora::remote::{RemoteGrantPermission, RemotePeer, RemoteSessionReader};
 use vanora::runtime::{ProviderApi, SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};
 
@@ -64,13 +64,13 @@ async fn snapshot_restores_unfinished_output_at_the_websocket_cursor() {
         OWNER_TOKEN.to_owned(),
         directory.path().join("grants.sqlite"),
     ));
-    let owner = RemoteServerClient::new(&server_url, OWNER_TOKEN).expect("owner client");
+    let owner = RemotePeer::new(&server_url, OWNER_TOKEN).expect("owner peer");
     let session_id = owner.create_session().await.expect("create session");
     let grant = owner
         .create_session_grant(&session_id, RemoteGrantPermission::View)
         .await
         .expect("issue view grant");
-    let viewer = RemoteServerClient::new(&server_url, &grant.bearer_token).expect("view client");
+    let viewer = RemotePeer::new(&server_url, &grant.bearer_token).expect("view peer");
     let (mut owner_writer, mut owner_reader) = owner
         .connect_session(&session_id)
         .await

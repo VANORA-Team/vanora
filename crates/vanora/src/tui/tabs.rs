@@ -275,7 +275,7 @@ impl Tab {
             crate::remote::RemoteAccess::Owner | crate::remote::RemoteAccess::Paired { .. }
         ) {
             app.remote_provider_auth = Some(login::RemoteProviderAuth::new(
-                remote.client.clone(),
+                remote.peer.clone(),
                 Arc::clone(&remote.model_catalog),
                 model_catalog,
             ));
@@ -307,7 +307,7 @@ impl Tab {
             tab_id: id,
             session_id: session_id.clone(),
             history_anchor,
-            client: remote.client.clone(),
+            peer: remote.peer.clone(),
             writer,
             reader,
             prompt_rx,
@@ -840,7 +840,7 @@ pub(crate) fn finish_saved_session_mutation(
 
 pub(crate) fn request_remote_saved_session_mutation(
     tab: &mut Tab,
-    client: &RemoteServerClient,
+    peer: &RemotePeer,
     session_id: SessionId,
     mutation: SavedSessionMutation,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
@@ -855,12 +855,12 @@ pub(crate) fn request_remote_saved_session_mutation(
     .to_owned();
     let tab_id = tab.id;
     let event_tx = event_tx.clone();
-    let client = client.clone();
+    let peer = peer.clone();
     tokio::spawn(async move {
         let target = session_id.to_string();
         let result = match &mutation {
-            SavedSessionMutation::Rename(name) => client.rename_saved_session(&target, name).await,
-            SavedSessionMutation::Delete => client.delete_saved_session(&target).await,
+            SavedSessionMutation::Rename(name) => peer.rename_saved_session(&target, name).await,
+            SavedSessionMutation::Delete => peer.delete_saved_session(&target).await,
         }
         .map_err(|error| {
             if error

@@ -1,8 +1,7 @@
 //! Lightweight HTTP types and methods for the server-owned Durable API.
 //!
-//! This client surface intentionally does not depend on the local durable runtime.
-//! Durable task input, state, and transcript payloads remain JSON values so
-//! clients can consume server-defined workflows without linking the runtime.
+//! Task input, state, and transcript payloads remain JSON values so remote
+//! peers can use host-defined workflows without linking the durable runtime.
 //! The wire records and response envelopes are defined once in
 //! `crate::protocol::durable` and shared with the server.
 
@@ -21,9 +20,9 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{RemoteServerClient, check_protocol_version};
+use super::{RemotePeer, check_protocol_version};
 
-impl RemoteServerClient {
+impl RemotePeer {
     /// List Durable task kinds compiled into this server. Owner credentials are
     /// required; the list describes this server's actual workflow registry.
     pub async fn list_durable_task_kinds(&self) -> Result<Vec<RemoteDurableTaskKind>> {

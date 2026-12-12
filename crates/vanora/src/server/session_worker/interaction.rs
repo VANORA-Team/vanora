@@ -185,7 +185,7 @@ pub(super) async fn forward_interactions(
 }
 
 /// Drop a pending request the agent no longer waits for and tell remote
-/// clients to remove its prompt.
+/// peers to remove its prompt.
 fn withdraw_interaction(events: &SessionEventHub, pending: &PendingInteractions, id: u64) {
     let mut pending = mutex_lock(pending);
     if pending.requests.remove(&id).is_none() {

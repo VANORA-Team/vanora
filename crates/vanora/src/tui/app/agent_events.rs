@@ -730,7 +730,7 @@ impl App {
     }
 
     /// Appends a user message consumed during an active run (such as a queued steer or follow-up,
-    /// or another client's prompt on a shared session) when this tab has not already painted it.
+    /// or another peer's prompt on a shared session) when this tab has not already painted it.
     fn handle_user_message_end(&mut self, message: &Value, started: bool) {
         if self.show_deferred_answers(message) {
             return;

@@ -15,9 +15,7 @@ use tokio::{net::TcpListener, time::timeout};
 use vanora::protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, SessionRunOutcome,
 };
-use vanora::remote::{
-    RemoteGrantPermission, RemoteServerClient, RemoteSessionReader, RemoteSessionWriter,
-};
+use vanora::remote::{RemoteGrantPermission, RemotePeer, RemoteSessionReader, RemoteSessionWriter};
 use vanora::runtime::{PermissionMode, ProviderApi, SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};
 
@@ -78,13 +76,13 @@ async fn skills_are_discoverable_and_loaded_on_demand_over_websocket() {
         OWNER_TOKEN.to_owned(),
         root.join("grants.sqlite"),
     ));
-    let owner = RemoteServerClient::new(&server_url, OWNER_TOKEN).expect("owner client");
+    let owner = RemotePeer::new(&server_url, OWNER_TOKEN).expect("owner peer");
     let session = owner.create_session().await.expect("create session");
     let grant = owner
         .create_session_grant(&session, RemoteGrantPermission::View)
         .await
         .expect("issue view grant");
-    let viewer = RemoteServerClient::new(&server_url, &grant.bearer_token).expect("view client");
+    let viewer = RemotePeer::new(&server_url, &grant.bearer_token).expect("view peer");
     let mut view = Socket::connect(&viewer, &session).await;
 
     let response = view
@@ -331,8 +329,8 @@ struct Socket {
 }
 
 impl Socket {
-    async fn connect(client: &RemoteServerClient, session: &str) -> Self {
-        let (writer, reader) = client
+    async fn connect(peer: &RemotePeer, session: &str) -> Self {
+        let (writer, reader) = peer
             .connect_session(session)
             .await
             .expect("connect session")

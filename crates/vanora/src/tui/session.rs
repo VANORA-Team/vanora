@@ -218,7 +218,7 @@ pub(crate) struct RemoteModelCatalog {
 #[derive(Clone)]
 pub(crate) struct RemoteSessionMode {
     pub(crate) host: Option<Arc<str>>,
-    pub(crate) client: RemoteServerClient,
+    pub(crate) peer: RemotePeer,
     pub(crate) access: RemoteAccess,
     pub(crate) model_catalog: Arc<std::sync::Mutex<Arc<RemoteModelCatalog>>>,
     pub(crate) keymap: keymap::KeymapCell,
@@ -262,19 +262,18 @@ async fn read_session_import(path: &Path) -> Result<Vec<u8>> {
 
 impl RemoteSessionMode {
     pub(crate) async fn connect(
-        client: RemoteServerClient,
+        peer: RemotePeer,
         host: Option<Arc<str>>,
         keymap: keymap::KeymapCell,
     ) -> Result<Self> {
-        let access = client.access().await?;
-        let client = if access.session_id().is_none() {
-            client.with_host_coordination()
+        let access = peer.access().await?;
+        let peer = if access.session_id().is_none() {
+            peer.with_host_coordination()
         } else {
-            client
+            peer
         };
         let model_catalog = if !access.is_view_only()
-            && let Ok(Ok(models)) =
-                time::timeout(Duration::from_secs(5), client.list_models()).await
+            && let Ok(Ok(models)) = time::timeout(Duration::from_secs(5), peer.list_models()).await
         {
             remote_model_catalog(models)
         } else {
@@ -282,7 +281,7 @@ impl RemoteSessionMode {
         };
         Ok(Self {
             host,
-            client,
+            peer,
             access,
             model_catalog: Arc::new(std::sync::Mutex::new(Arc::new(model_catalog))),
             keymap,
@@ -297,7 +296,7 @@ impl RemoteSessionMode {
     ) -> Result<Tab> {
         let workspace = self.workspace_for_session(session_id).await?;
         let connection = self
-            .client
+            .peer
             .connect_session_with_subagents(session_id, None)
             .await?;
         Ok(Tab::new_remote(
@@ -312,7 +311,7 @@ impl RemoteSessionMode {
         if self.access.session_id().is_some() {
             return Ok(None);
         }
-        match self.client.session_workspace(id).await {
+        match self.peer.session_workspace(id).await {
             Ok(workspace) => Ok(Some(workspace)),
             // An older Core can still open sessions through its original routes.
             Err(error)
@@ -329,8 +328,8 @@ impl RemoteSessionMode {
     async fn new_session_id(&self, workspace: Option<&str>) -> Result<String> {
         match (self.access.session_id(), workspace) {
             (Some(id), _) => Ok(id.to_owned()),
-            (None, Some(workspace)) => self.client.create_workspace_session(workspace).await,
-            (None, None) => self.client.create_session().await,
+            (None, Some(workspace)) => self.peer.create_workspace_session(workspace).await,
+            (None, None) => self.peer.create_session().await,
         }
     }
 
@@ -356,7 +355,7 @@ impl RemoteSessionMode {
                     RemoteTabTarget::New => remote.new_session_id(workspace.as_deref()).await?,
                     RemoteTabTarget::Import(path) => {
                         let jsonl = read_session_import(&path).await?;
-                        remote.client.import_session_jsonl(jsonl).await?
+                        remote.peer.import_session_jsonl(jsonl).await?
                     }
                     RemoteTabTarget::Branch(id, point) => {
                         let entry = match point {
@@ -364,7 +363,7 @@ impl RemoteSessionMode {
                             BranchPoint::Before(entry) => Some(entry.to_string()),
                         };
                         let fork = remote
-                            .client
+                            .peer
                             .fork_session(&id.to_string(), entry.as_deref(), None)
                             .await?;
                         let images = fork
@@ -382,13 +381,13 @@ impl RemoteSessionMode {
                             SessionResumeTarget::Prefix(prefix) => {
                                 let ids = match workspace.as_deref() {
                                     Some(path) => remote
-                                        .client
+                                        .peer
                                         .list_workspace_sessions(path)
                                         .await?
                                         .into_iter()
                                         .map(|item| item.session_id)
                                         .collect(),
-                                    None => remote.client.list_sessions().await?,
+                                    None => remote.peer.list_sessions().await?,
                                 };
                                 resolve_session_prefix(
                                     &prefix,
@@ -447,7 +446,7 @@ impl PendingRemoteTab {
             id: 1,
             remote: RemoteSessionMode {
                 host: Some(Arc::from("build-host")),
-                client: RemoteServerClient::new("http://127.0.0.1:1", "tok").unwrap(),
+                peer: RemotePeer::new("http://127.0.0.1:1", "tok").unwrap(),
                 access: RemoteAccess::Owner,
                 model_catalog: Arc::new(std::sync::Mutex::new(Arc::new(
                     RemoteModelCatalog::default(),
@@ -487,13 +486,13 @@ impl PendingRemoteTab {
         {
             *workspace = self
                 .remote
-                .client
+                .peer
                 .set_host_workspace_trust(&workspace.path, trusted)
                 .await?;
         }
         let connection = self
             .remote
-            .client
+            .peer
             .connect_session_with_subagents(&self.session_id, None)
             .await;
         let connection = if self.importing {
@@ -1072,7 +1071,7 @@ pub(crate) struct RemoteSessionWorkerParams {
     pub(crate) tab_id: usize,
     pub(crate) session_id: String,
     pub(crate) history_anchor: Option<EntryId>,
-    pub(crate) client: RemoteServerClient,
+    pub(crate) peer: RemotePeer,
     pub(crate) writer: RemoteSessionWriter,
     pub(crate) reader: RemoteSessionReader,
     pub(crate) prompt_rx: mpsc::UnboundedReceiver<TuiPrompt>,
@@ -1087,7 +1086,7 @@ pub(crate) struct RemoteSessionWorkerParams {
 pub(crate) struct RemoteConnectionParams<'a> {
     pub(crate) tab_id: usize,
     pub(crate) session_id: &'a str,
-    pub(crate) client: &'a RemoteServerClient,
+    pub(crate) peer: &'a RemotePeer,
     pub(crate) writer: RemoteSessionWriter,
     pub(crate) reader: RemoteSessionReader,
     pub(crate) prompt_rx: &'a mut mpsc::UnboundedReceiver<TuiPrompt>,

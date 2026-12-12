@@ -22,7 +22,7 @@
 //! server-generated `runId`. `session_settled` carries both IDs when the
 //! current run ends. Its `outcome` is a [`SessionRunOutcome`]. RPC IDs correlate
 //! requests and responses on a connection. The `runId` identifies a shared
-//! execution across clients. The `agent_end` event ends one agent pass. A
+//! execution across peers. The `agent_end` event ends one agent pass. A
 //! retry or queued work may start another pass. Use `session_settled` to detect
 //! when the run is over.
 
@@ -53,7 +53,7 @@ pub mod session_search;
 pub mod workspace;
 
 /// Current Vanora server protocol version. The WebSocket subprotocol and HTTP
-/// `protocolVersion` reject clients that do not understand session event
+/// `protocolVersion` reject peers that do not understand session event
 /// envelopes and reconnect cursors. Pi-compatible JSONL records stay unversioned.
 pub const PROTOCOL_VERSION: u32 = 4;
 
@@ -62,7 +62,7 @@ pub const PROTOCOL_VERSION: u32 = 4;
 pub const MAX_RPC_TREE_JSON_DEPTH: usize = 125;
 
 /// Maximum encoded Vanora JSON record accepted in one WebSocket message.
-/// Keep the server and TUI client message and frame limits aligned.
+/// Keep the server and TUI message and frame limits aligned.
 pub const MAX_WEBSOCKET_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum JSONL upload accepted by the HTTP session import route.
 pub const MAX_SESSION_IMPORT_BYTES: usize = 32 * 1024 * 1024;
@@ -237,7 +237,7 @@ pub const COMMAND_SET_PERMISSION_PRESET: &str = "set_permission_preset";
 pub const COMMAND_SET_PERMISSIONS: &str = "set_permissions";
 /// Manually compact the current session context.
 pub const COMMAND_COMPACT: &str = "compact";
-/// Replace the current session with a fresh one. Server WebSocket clients stay
+/// Replace the current session with a fresh one. WebSocket peers stay
 /// connected and are rebound to the new session when the command succeeds.
 pub const COMMAND_NEW_SESSION: &str = "new_session";
 /// Start a new session before a selected user message.
@@ -271,7 +271,7 @@ pub const EVENT_WORKSPACE_RESOURCES_RELOADED: &str = "workspace_resources_reload
 /// Connected session participants changed.
 pub const EVENT_SESSION_PARTICIPANTS_CHANGED: &str = "session_participants_changed";
 
-/// Permission bundles a client may apply to a session.
+/// Permission bundles a peer may apply to a session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PermissionPreset {
@@ -398,7 +398,7 @@ pub enum RpcCommand {
     CycleModel {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
-        /// Direction defaults to forward for clients that predate reverse cycling.
+        /// Direction defaults to forward for peers that predate reverse cycling.
         #[serde(default, skip_serializing_if = "is_forward_cycle_direction")]
         direction: RpcCycleDirection,
     },
@@ -684,7 +684,7 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         /// Maximum entries in the returned recent page. Omitted for the full
-        /// branch so older clients keep their existing behavior.
+        /// branch so older peers keep their existing behavior.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<usize>,
     },
@@ -1881,8 +1881,8 @@ pub enum InteractionResponseType {
 pub enum InteractionKind {
     /// Questions an `ask` call puts to the user. `questions` holds the whole
     /// form; `question` and `choices` repeat the first question's text and
-    /// option labels for clients written before forms existed, and are all a
-    /// request from such a client carries. Read the form with
+    /// option labels for peers written before forms existed, and are all a
+    /// request from such a peer carries. Read the form with
     /// [`InteractionKind::questions`].
     Question {
         question: String,
@@ -1935,7 +1935,7 @@ pub enum InteractionResponse {
 
 impl InteractionKind {
     /// A form of `ask` questions, with the first question repeated in the
-    /// fields older clients read.
+    /// fields older peers read.
     pub fn ask(questions: Vec<AskQuestion>) -> Self {
         Self::ask_targeted(questions, None)
     }
@@ -2042,7 +2042,7 @@ pub struct ReplyInteractionResult {
     pub status: InteractionReplyStatus,
 }
 
-/// Delivery outcome reported to the client that submitted the reply.
+/// Delivery outcome reported to the peer that submitted the reply.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InteractionReplyStatus {

@@ -23,7 +23,7 @@ use vanora::protocol::{
     SessionCompactionSummary, SessionEventEnvelope, SessionRunOutcome, SessionRunSummary,
     SessionSnapshotResponse,
 };
-use vanora::remote::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
+use vanora::remote::{RemotePeer, RemoteSessionReader, RemoteSessionWriter};
 use vanora::runtime::{ProviderApi, RunConfig, SessionMetadata, SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};
 
@@ -51,9 +51,9 @@ async fn overflow_summarizes_the_failed_turn_and_retries_with_compacted_context(
     let model = ModelStub::start([failed_reply, completion(SUMMARY), completion(FINAL_TEXT)]).await;
     let (summarizing, finish_summary) = model.pause_reply(1);
     let server = TestServer::start(directory.path(), model.config(directory.path())).await;
-    let client = server.client();
-    let session = client.create_session().await.expect("create session");
-    let (mut writer, mut reader) = client
+    let peer = server.peer();
+    let session = peer.create_session().await.expect("create session");
+    let (mut writer, mut reader) = peer
         .connect_session(&session)
         .await
         .expect("connect session")
@@ -68,8 +68,8 @@ async fn overflow_summarizes_the_failed_turn_and_retries_with_compacted_context(
     writer.close().await.expect("disconnect during summary");
     drop((writer, reader));
 
-    let before = active_compaction_snapshot(&client, &session, &start).await;
-    let (mut writer, mut reader) = reconnect_while_compacting(&client, &session, &before).await;
+    let before = active_compaction_snapshot(&peer, &session, &start).await;
+    let (mut writer, mut reader) = reconnect_while_compacting(&peer, &session, &before).await;
     finish_summary.send(()).expect("finish overflow summary");
     let end = resumed_compaction_end(&mut reader, &before, false).await;
     assert_eq!(end["reason"], "overflow");
@@ -106,7 +106,7 @@ async fn overflow_summarizes_the_failed_turn_and_retries_with_compacted_context(
     assert!(!retry_text.contains("Fixture input to compact."));
     assert!(!retry_text.contains(FAILED_TEXT));
 
-    let snapshot = client.session_snapshot(&session).await.expect("snapshot");
+    let snapshot = peer.session_snapshot(&session).await.expect("snapshot");
     assert_compaction_settled(
         &snapshot,
         &before,
@@ -159,9 +159,9 @@ async fn compact_during_a_running_prompt_aborts_the_run_and_completes() {
     .await;
     let (requested, _release) = model.pause_reply(1);
     let server = TestServer::start(directory.path(), model.config(directory.path())).await;
-    let client = server.client();
-    let session = client.create_session().await.expect("create session");
-    let (mut writer, mut reader) = client
+    let peer = server.peer();
+    let session = peer.create_session().await.expect("create session");
+    let (mut writer, mut reader) = peer
         .connect_session(&session)
         .await
         .expect("connect session")
@@ -178,7 +178,7 @@ async fn compact_during_a_running_prompt_aborts_the_run_and_completes() {
     assert!(summary.contains(SUMMARY));
     assert_eq!(compaction["retainedMessages"], 3);
 
-    let snapshot = client.session_snapshot(&session).await.expect("snapshot");
+    let snapshot = peer.session_snapshot(&session).await.expect("snapshot");
     assert_eq!(
         snapshot.last_run,
         Some(SessionRunSummary {
@@ -284,9 +284,9 @@ async fn manual_compaction_keeps_the_tool_exchange_across_server_restart() {
     let (summarizing, blocked_summary) = model.pause_reply(0);
     let config = model.config(directory.path());
     let server = TestServer::start(directory.path(), config.clone()).await;
-    let client = server.client();
+    let peer = server.peer();
     let session = id.to_string();
-    let (mut writer, mut reader) = client
+    let (mut writer, mut reader) = peer
         .connect_session(&session)
         .await
         .expect("connect source session")
@@ -300,12 +300,11 @@ async fn manual_compaction_keeps_the_tool_exchange_across_server_restart() {
     writer
         .close()
         .await
-        .expect("disconnect the initiating client");
+        .expect("disconnect the initiating peer");
     drop((writer, reader));
 
-    let before_abort = active_compaction_snapshot(&client, &session, &start).await;
-    let (mut writer, mut reader) =
-        reconnect_while_compacting(&client, &session, &before_abort).await;
+    let before_abort = active_compaction_snapshot(&peer, &session, &start).await;
+    let (mut writer, mut reader) = reconnect_while_compacting(&peer, &session, &before_abort).await;
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::Abort {
             id: Some("abort-summary".to_owned()),
@@ -318,7 +317,7 @@ async fn manual_compaction_keeps_the_tool_exchange_across_server_restart() {
     assert!(end.get("result").is_none());
     assert!(response_for(&mut reader, "abort-summary").await.success);
     drop(blocked_summary);
-    let aborted = client
+    let aborted = peer
         .session_snapshot(&session)
         .await
         .expect("aborted snapshot");
@@ -338,7 +337,7 @@ async fn manual_compaction_keeps_the_tool_exchange_across_server_restart() {
     assert_eq!(start.event["commandId"], "compact");
     assert_ne!(start.event["compactionId"], end["compactionId"]);
     wait_for_summary(summarizing).await;
-    let before = active_compaction_snapshot(&client, &session, &start).await;
+    let before = active_compaction_snapshot(&peer, &session, &start).await;
     assert_eq!(before.last_compaction, aborted.last_compaction);
     finish_summary.send(()).expect("finish manual summary");
 
@@ -354,7 +353,7 @@ async fn manual_compaction_keeps_the_tool_exchange_across_server_restart() {
         .expect("close before replaying compaction");
     drop((writer, reader));
 
-    let (mut writer, mut reader) = client
+    let (mut writer, mut reader) = peer
         .connect_session_after(&session, Some(before.cursor))
         .await
         .expect("resume from the active compaction cursor")
@@ -362,7 +361,7 @@ async fn manual_compaction_keeps_the_tool_exchange_across_server_restart() {
     let end = resumed_compaction_end(&mut reader, &before, true).await;
     assert_eq!(end["outcome"], "completed");
     assert_eq!(end["result"]["summary"], summary);
-    let compacted = client.session_snapshot(&session).await.expect("snapshot");
+    let compacted = peer.session_snapshot(&session).await.expect("snapshot");
     assert_compaction_settled(
         &compacted,
         &before,
@@ -379,8 +378,8 @@ async fn manual_compaction_keeps_the_tool_exchange_across_server_restart() {
     server.stop().await;
 
     let reopened = TestServer::start(directory.path(), config).await;
-    let client = reopened.client();
-    let restored = client
+    let peer = reopened.peer();
+    let restored = peer
         .session_snapshot(&session)
         .await
         .expect("restore compacted snapshot");
@@ -388,7 +387,7 @@ async fn manual_compaction_keeps_the_tool_exchange_across_server_restart() {
     assert_eq!(restored.state.is_compacting, Some(false));
     assert!(restored.active_compaction.is_none());
     assert!(restored.last_compaction.is_none());
-    let (mut writer, mut reader) = client
+    let (mut writer, mut reader) = peer
         .connect_session(&session)
         .await
         .expect("connect restarted session")
@@ -442,11 +441,11 @@ async fn start_manual_compaction(writer: &mut RemoteSessionWriter, id: &str) {
 }
 
 async fn active_compaction_snapshot(
-    client: &RemoteServerClient,
+    peer: &RemotePeer,
     session: &str,
     start: &SessionEventEnvelope,
 ) -> SessionSnapshotResponse {
-    let snapshot = timeout(WAIT, client.session_snapshot(session))
+    let snapshot = timeout(WAIT, peer.session_snapshot(session))
         .await
         .expect("snapshot while compaction is paused")
         .expect("read live snapshot");
@@ -466,11 +465,11 @@ async fn active_compaction_snapshot(
 }
 
 async fn reconnect_while_compacting(
-    client: &RemoteServerClient,
+    peer: &RemotePeer,
     session: &str,
     snapshot: &SessionSnapshotResponse,
 ) -> (RemoteSessionWriter, RemoteSessionReader) {
-    let (mut writer, mut reader) = client
+    let (mut writer, mut reader) = peer
         .connect_session_after(session, Some(snapshot.cursor))
         .await
         .expect("connect from the compaction snapshot cursor")
@@ -857,8 +856,8 @@ impl TestServer {
         }
     }
 
-    fn client(&self) -> RemoteServerClient {
-        RemoteServerClient::new(&self.url, OWNER_TOKEN).expect("build remote client")
+    fn peer(&self) -> RemotePeer {
+        RemotePeer::new(&self.url, OWNER_TOKEN).expect("build remote peer")
     }
 
     async fn stop(self) {

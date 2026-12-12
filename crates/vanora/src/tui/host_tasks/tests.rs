@@ -292,11 +292,11 @@ async fn pending_interactions_change_without_updating_the_task_record() -> Resul
 async fn cancelling_a_managed_tab_preserves_the_prompt_until_core_withdraws_it() -> Result<()> {
     let row = recovered_row();
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    let client = RemoteServerClient::new(&format!("http://{}", listener.local_addr()?), "token")?;
+    let peer = RemotePeer::new(&format!("http://{}", listener.local_addr()?), "token")?;
     let mut tab = crate::tui::widgets::equivalence::test_tab(7, "Task", RunState::Running);
     let mode = SessionMode::Remote(Box::new(RemoteSessionMode {
         host: Some(row.host.clone().into()),
-        client,
+        peer,
         access: crate::remote::RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: tab.app.keymap.clone(),
@@ -771,7 +771,7 @@ impl DispatchFixture {
         let url = format!("http://{}", listener.local_addr()?);
         let mode = SessionMode::Remote(Box::new(RemoteSessionMode {
             host: Some("worker".into()),
-            client: RemoteServerClient::new(&url, "fixture-token")?,
+            peer: RemotePeer::new(&url, "fixture-token")?,
             access: crate::remote::RemoteAccess::Owner,
             model_catalog: Default::default(),
             keymap: source.app.keymap.clone(),
@@ -965,7 +965,7 @@ async fn observe<const N: usize>(
     responses: [(&'static str, String); N],
 ) -> Result<Vec<TaskUpdate>> {
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    let client = RemoteServerClient::new(&format!("http://{}", listener.local_addr()?), "token")?;
+    let peer = RemotePeer::new(&format!("http://{}", listener.local_addr()?), "token")?;
     let request_line = format!("GET /v2/host-tasks/{} HTTP/1.1\r\n", row.id());
     let server = async move {
         for (status, body) in responses {
@@ -976,7 +976,7 @@ async fn observe<const N: usize>(
     let (tx, mut rx) = mpsc::unbounded_channel();
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::try_join!(server, async {
-            poll_task(client, 7, tx, row, Duration::ZERO).await;
+            poll_task(peer, 7, tx, row, Duration::ZERO).await;
             Ok(())
         })
     })

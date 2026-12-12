@@ -305,7 +305,7 @@ pub(crate) struct App {
     pub(crate) goal_confirmation: Option<GoalConfirmation>,
     /// Only a stopped goal present when the tab opens offers a resume prompt.
     pub(crate) goal_state_received: bool,
-    /// A draft opened for one goal can outlive that goal on another client.
+    /// A draft opened for one goal can outlive that goal on another peer.
     pub(crate) goal_editor: Option<GoalEditor>,
     pub(crate) goal_edit_request: Option<u64>,
     pub(crate) goal_creation_request: Option<GoalDraft>,
@@ -951,7 +951,7 @@ impl App {
         self.participants.len() > 1 || self.is_message_only()
     }
 
-    /// Whether this client is permitted to resolve `kind`.
+    /// Whether this peer is permitted to resolve `kind`.
     pub(crate) fn can_answer_interaction(&self, kind: &InteractionKind) -> bool {
         match kind {
             InteractionKind::Permission { .. } => {

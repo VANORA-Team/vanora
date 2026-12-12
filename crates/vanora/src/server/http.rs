@@ -93,7 +93,7 @@ pub(crate) fn session_http_error_response(
         })),
     )
         .into_response();
-    // An upgrade client may have only read the headers when it sees the
+    // A peer requesting an upgrade may have only read the headers when it sees the
     // rejection. Keep the failure code available without the JSON body.
     response
         .headers_mut()
@@ -171,7 +171,7 @@ impl TlsConfig {
 ///
 /// The listener must be loopback-only. Use [`serve_tls`] for a remote listener.
 /// Every session route requires the configured bearer token. Browser-origin
-/// WebSocket upgrades are rejected; native clients negotiate `vanora.v4`.
+/// WebSocket upgrades are rejected; native peers negotiate `vanora.v4`.
 pub async fn serve(
     listener: TcpListener,
     sessions: SessionManager,

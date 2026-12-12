@@ -19,9 +19,7 @@ use vanora::protocol::{
     RpcInputRecord, RpcOutputRecord, RpcResponse,
     host_task::{HostCoordinationRequest, HostCoordinationResponse},
 };
-use vanora::remote::{
-    RemoteGrantPermission, RemoteServerClient, RemoteSessionReader, RemoteSessionWriter,
-};
+use vanora::remote::{RemoteGrantPermission, RemotePeer, RemoteSessionReader, RemoteSessionWriter};
 use vanora::runtime::{PermissionMode, ProviderApi, SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};
 
@@ -61,13 +59,13 @@ async fn host_coordination_hands_pending_requests_to_the_reconnected_owner() {
         OWNER_TOKEN.to_owned(),
         directory.path().join("grants.sqlite"),
     ));
-    let owner = RemoteServerClient::new(&url, OWNER_TOKEN).unwrap();
+    let owner = RemotePeer::new(&url, OWNER_TOKEN).unwrap();
     let session = owner.create_session().await.unwrap();
     let grant = owner
         .create_session_grant(&session, RemoteGrantPermission::Full)
         .await
         .unwrap();
-    let guest = RemoteServerClient::new(&url, &grant.bearer_token)
+    let guest = RemotePeer::new(&url, &grant.bearer_token)
         .unwrap()
         .with_host_coordination();
     let mut plain = Socket::connect(&owner, &session).await;
@@ -265,9 +263,9 @@ async fn deferred_request_keeps_its_submission_reference_live_and_on_replay() {
         directory.path().join("grants.sqlite"),
     ));
 
-    let client = RemoteServerClient::new(&url, OWNER_TOKEN).unwrap();
-    let session = client.create_session().await.unwrap();
-    let mut socket = Socket::connect(&client, &session).await;
+    let peer = RemotePeer::new(&url, OWNER_TOKEN).unwrap();
+    let session = peer.create_session().await.unwrap();
+    let mut socket = Socket::connect(&peer, &session).await;
 
     // The first prompt leaves a deferred question pending.
     socket
@@ -289,7 +287,7 @@ async fn deferred_request_keeps_its_submission_reference_live_and_on_replay() {
     assert_eq!(question.submission_ref.as_deref(), Some(FIRST_REFERENCE));
     socket.settles_without_host_coordination("first").await;
 
-    // Correlation IDs and published references can be seen by other clients.
+    // Correlation IDs and published references can be seen by other peers.
     // Reusing either one cannot impersonate the original private submission.
     socket
         .writer
@@ -312,7 +310,7 @@ async fn deferred_request_keeps_its_submission_reference_live_and_on_replay() {
     socket.settles_without_host_coordination("first").await;
 
     socket.disconnect().await;
-    let mut socket = Socket::connect(&client, &session).await;
+    let mut socket = Socket::connect(&peer, &session).await;
     let replayed = socket
         .receive("replay of the original question", |record| match record {
             RpcOutputRecord::InteractionRequest(request) if request.id == question.id => {
@@ -368,9 +366,9 @@ async fn deferred_answer_resumes_the_session_after_the_original_run_settles() {
         directory.path().join("grants.sqlite"),
     ));
 
-    let client = RemoteServerClient::new(&url, OWNER_TOKEN).unwrap();
-    let session = client.create_session().await.unwrap();
-    let mut socket = Socket::connect(&client, &session).await;
+    let peer = RemotePeer::new(&url, OWNER_TOKEN).unwrap();
+    let session = peer.create_session().await.unwrap();
+    let mut socket = Socket::connect(&peer, &session).await;
     socket
         .send(RpcInputRecord::Command(RpcCommand::Prompt {
             id: Some("first".to_owned()),
@@ -408,7 +406,7 @@ async fn deferred_answer_resumes_the_session_after_the_original_run_settles() {
     }
 
     socket.disconnect().await;
-    let mut socket = Socket::connect(&client, &session).await;
+    let mut socket = Socket::connect(&peer, &session).await;
     assert_eq!(socket.interaction().await, question);
     assert_reply(
         &socket
@@ -495,7 +493,7 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
         OWNER_TOKEN.to_owned(),
         directory.path().join("grants.sqlite"),
     ));
-    let owner = RemoteServerClient::new(&server_url, OWNER_TOKEN).expect("owner client");
+    let owner = RemotePeer::new(&server_url, OWNER_TOKEN).expect("owner peer");
     let session_id = owner.create_session().await.expect("create session");
     let view_grant = owner
         .create_session_grant(&session_id, RemoteGrantPermission::View)
@@ -505,10 +503,8 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
         .create_session_grant(&session_id, RemoteGrantPermission::Full)
         .await
         .expect("create full grant");
-    let viewer =
-        RemoteServerClient::new(&server_url, &view_grant.bearer_token).expect("view client");
-    let operator =
-        RemoteServerClient::new(&server_url, &full_grant.bearer_token).expect("full client");
+    let viewer = RemotePeer::new(&server_url, &view_grant.bearer_token).expect("view peer");
+    let operator = RemotePeer::new(&server_url, &full_grant.bearer_token).expect("full peer");
 
     let mut owner_socket = Socket::connect(&owner, &session_id).await;
     let owner_cursor = owner_socket.ready_cursor().await;
@@ -714,7 +710,7 @@ async fn pending_questions_and_permissions_can_be_answered_after_reconnect() {
     {
         let requests = model_requests.lock().expect("model requests");
         assert_eq!(requests.len(), 3);
-        // The typed reply of a client that predates forms picks the option it names.
+        // The typed reply of a peer that predates forms picks the option it names.
         for request in &requests[1..] {
             assert_tool_result(
                 request,
@@ -745,8 +741,8 @@ pub(super) struct Socket {
 }
 
 impl Socket {
-    pub(super) async fn connect(client: &RemoteServerClient, session_id: &str) -> Self {
-        let (writer, reader) = client
+    pub(super) async fn connect(peer: &RemotePeer, session_id: &str) -> Self {
+        let (writer, reader) = peer
             .connect_session(session_id)
             .await
             .expect("connect session")
@@ -758,8 +754,8 @@ impl Socket {
         }
     }
 
-    async fn connect_after(client: &RemoteServerClient, session_id: &str, cursor: u64) -> Self {
-        let (writer, reader) = client
+    async fn connect_after(peer: &RemotePeer, session_id: &str, cursor: u64) -> Self {
+        let (writer, reader) = peer
             .connect_session_after(session_id, Some(cursor))
             .await
             .expect("reconnect session")

@@ -296,7 +296,7 @@ pub(crate) fn execute(
                 Some(view) => {
                     let client = match mode {
                         SessionMode::Local(_) => SessionSource::Local(tab.session_store.clone()),
-                        SessionMode::Remote(remote) => SessionSource::Remote(remote.client.clone()),
+                        SessionMode::Remote(remote) => SessionSource::Remote(remote.peer.clone()),
                     };
                     let mut panel = OpenPanel::new(
                         name,
@@ -631,7 +631,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for BoundedAsyncWriter<W> {
 #[derive(Clone)]
 enum SessionSource {
     Local(Option<SessionStore>),
-    Remote(RemoteServerClient),
+    Remote(RemotePeer),
 }
 
 impl SessionSource {
@@ -665,7 +665,7 @@ impl SessionSource {
                             .take(MAX_SESSIONS)
                             .collect()
                     }
-                    Self::Remote(client) => client
+                    Self::Remote(peer) => peer
                         .list_session_summaries()
                         .await?
                         .into_iter()
@@ -703,7 +703,7 @@ impl SessionSource {
                 let parsed: SessionId = session_id.parse().context("invalid local session ID")?;
                 Ok(tokio::task::spawn_blocking(move || store.load(parsed)).await??)
             }
-            Self::Remote(client) => {
+            Self::Remote(peer) => {
                 use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 
                 let file = tokio::task::spawn_blocking(tempfile::tempfile).await??;
@@ -711,9 +711,7 @@ impl SessionSource {
                     tokio::fs::File::from_std(file),
                     MAX_REMOTE_SESSION_JSONL_BYTES,
                 );
-                client
-                    .download_session_jsonl(session_id, &mut writer)
-                    .await?;
+                peer.download_session_jsonl(session_id, &mut writer).await?;
                 let mut file = writer.into_inner();
                 file.flush().await?;
                 file.rewind().await?;

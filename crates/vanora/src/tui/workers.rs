@@ -94,7 +94,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
         tab_id,
         session_id,
         history_anchor,
-        client,
+        peer,
         writer,
         reader,
         mut prompt_rx,
@@ -170,7 +170,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                 }
             }
 
-            let connect = client.connect_session_with_subagents(
+            let connect = peer.connect_session_with_subagents(
                 &session_id,
                 event_cursors.get(&session_id).copied(),
             );
@@ -266,7 +266,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
         match run_remote_session_connection(RemoteConnectionParams {
             tab_id,
             session_id: &session_id,
-            client: &client,
+            peer: &peer,
             writer,
             reader,
             prompt_rx: &mut prompt_rx,
@@ -923,7 +923,7 @@ pub(crate) async fn run_remote_session_connection(
     let RemoteConnectionParams {
         tab_id,
         session_id,
-        client,
+        peer,
         mut writer,
         mut reader,
         prompt_rx,
@@ -1842,7 +1842,7 @@ pub(crate) async fn run_remote_session_connection(
                         let anchored = if response.success && !*history_loaded_once
                             && let Some(anchor) = history_anchor
                         {
-                            remote_history_at(client, session_id, anchor).await.ok()
+                            remote_history_at(peer, session_id, anchor).await.ok()
                         } else {
                             None
                         };
@@ -1850,7 +1850,7 @@ pub(crate) async fn run_remote_session_connection(
                             Ok(history)
                         } else if response.success {
                             match response.data.as_ref() {
-                                Some(data) => remote_history_messages(client, session_id, data)
+                                Some(data) => remote_history_messages(peer, session_id, data)
                                     .await
                                     .map(|messages| (remote_transcript_from_messages(&messages), None)),
                                 None => Err(anyhow::anyhow!(
@@ -3083,17 +3083,17 @@ pub(crate) async fn run_remote_session_connection(
 /// Read linked entries for a tab opened from a search match. The normal
 /// message history omits entry IDs, which are needed to land on the match.
 async fn remote_history_at(
-    client: &RemoteServerClient,
+    peer: &RemotePeer,
     session_id: &str,
     anchor: EntryId,
 ) -> Result<(Transcript, Option<usize>)> {
-    let recent = client
+    let recent = peer
         .session_snapshot_recent(session_id, MAX_SESSION_HISTORY_PAGE_ENTRIES)
         .await?;
     let mut older = recent.recent_history.and_then(|page| page.older_before);
     let mut pages = vec![recent.entries.entries];
     while let Some(before) = older {
-        let page = client
+        let page = peer
             .session_history_before(session_id, &before, MAX_SESSION_HISTORY_PAGE_ENTRIES)
             .await?;
         pages.push(page.entries);
@@ -3112,7 +3112,7 @@ async fn remote_history_at(
 /// reports an `olderBefore` anchor. The recent page is authoritative for the
 /// branch tail; older pages only contribute message entries.
 pub(crate) async fn remote_history_messages(
-    client: &RemoteServerClient,
+    peer: &RemotePeer,
     session_id: &str,
     history: &serde_json::Value,
 ) -> Result<Vec<serde_json::Value>> {
@@ -3129,7 +3129,7 @@ pub(crate) async fn remote_history_messages(
     }
     let mut older_pages = Vec::new();
     while let Some(before) = older.take() {
-        let page = client
+        let page = peer
             .session_history_before(session_id, &before, MAX_SESSION_HISTORY_PAGE_ENTRIES)
             .await?;
         older_pages.push(remote_page_messages(&page.entries));
@@ -3647,7 +3647,7 @@ pub(crate) fn handle_remote_record(
                             .insert(run_id.clone(), PendingRemoteSettlement { success, error });
                     }
                     // Keep shared session observers informed without treating
-                    // another client's settlement as this client's result.
+                    // another peer's settlement as this peer's result.
                     let automatic = event
                         .get("automatic")
                         .and_then(serde_json::Value::as_bool)

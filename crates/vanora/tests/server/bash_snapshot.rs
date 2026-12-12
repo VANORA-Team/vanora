@@ -12,7 +12,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use vanora::protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
-use vanora::remote::{RemoteGrantPermission, RemoteServerClient, RemoteSessionReader};
+use vanora::remote::{RemoteGrantPermission, RemotePeer, RemoteSessionReader};
 use vanora::runtime::{SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};
 
@@ -53,13 +53,13 @@ async fn bash_activity_survives_websocket_disconnect_and_replays_after_the_snaps
         root.join("grants.sqlite"),
     ));
 
-    let owner = RemoteServerClient::new(&url, OWNER_TOKEN).expect("owner client");
+    let owner = RemotePeer::new(&url, OWNER_TOKEN).expect("owner peer");
     let session = owner.create_session().await.expect("create session");
     let grant = owner
         .create_session_grant(&session, RemoteGrantPermission::View)
         .await
         .expect("issue view grant");
-    let viewer = RemoteServerClient::new(&url, &grant.bearer_token).expect("view client");
+    let viewer = RemotePeer::new(&url, &grant.bearer_token).expect("view peer");
     let (mut writer, mut reader) = owner
         .connect_session(&session)
         .await
@@ -104,7 +104,7 @@ async fn bash_activity_survives_websocket_disconnect_and_replays_after_the_snaps
     writer
         .close()
         .await
-        .expect("disconnect the initiating client");
+        .expect("disconnect the initiating peer");
     drop((writer, reader));
 
     let before = snapshot(&viewer, &session).await;
@@ -269,8 +269,8 @@ async fn bash_activity_survives_websocket_disconnect_and_replays_after_the_snaps
     sessions.shutdown_workers().await.expect("stop workers");
 }
 
-async fn snapshot(client: &RemoteServerClient, session: &str) -> Value {
-    let response = timeout(WAIT, client.session_snapshot(session))
+async fn snapshot(peer: &RemotePeer, session: &str) -> Value {
+    let response = timeout(WAIT, peer.session_snapshot(session))
         .await
         .expect("snapshot timeout")
         .expect("read session snapshot");

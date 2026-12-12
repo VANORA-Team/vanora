@@ -10,8 +10,8 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
-use crate::remote::RemoteServerClient;
-use transport::{Route, Task, client_listener};
+use crate::remote::RemotePeer;
+use transport::{Route, Task, peer_listener};
 
 pub use pairing::{
     RelayInvitation, RelayInviteOptions, RelayPairingCode, RelayPairingDecision, RelayPairingGrant,
@@ -138,12 +138,13 @@ pub struct RelayHostCredentials {
 }
 
 impl RelayHostCredentials {
-    pub fn client(
+    /// Open a local forwarder to the paired host through its Relay.
+    pub fn peer(
         &self,
         settings: &RelaySettings,
         resolve_account_token: RelayAccountToken,
-    ) -> Result<RemoteServerClient> {
-        relay_client(
+    ) -> Result<RemotePeer> {
+        relay_peer(
             &self.route,
             settings,
             &self.device_seed,
@@ -151,6 +152,15 @@ impl RelayHostCredentials {
             &self.bearer_token,
             resolve_account_token,
         )
+    }
+
+    #[doc(hidden)]
+    pub fn client(
+        &self,
+        settings: &RelaySettings,
+        resolve_account_token: RelayAccountToken,
+    ) -> Result<RemotePeer> {
+        self.peer(settings, resolve_account_token)
     }
 
     pub fn same_host(&self, other: &Self) -> bool {
@@ -166,24 +176,23 @@ pub(crate) struct Forwarder {
     pub(crate) binding: String,
 }
 
-fn relay_client(
+fn relay_peer(
     route: &Route,
     settings: &RelaySettings,
     device_seed: &[u8; 32],
     certificate: &str,
     token: &str,
     resolve_account_token: RelayAccountToken,
-) -> Result<RemoteServerClient> {
+) -> Result<RemotePeer> {
     let tls = tls::pinned_loopback_tls(certificate)?;
-    let (address, task) = client_listener(route, settings, device_seed, resolve_account_token)?;
-    let mut client =
-        RemoteServerClient::with_pairing_tls(&format!("https://{address}"), token, tls)?;
-    client.relay = Some(Arc::new(Forwarder {
+    let (address, task) = peer_listener(route, settings, device_seed, resolve_account_token)?;
+    let mut peer = RemotePeer::with_pairing_tls(&format!("https://{address}"), token, tls)?;
+    peer.relay = Some(Arc::new(Forwarder {
         _task: task,
         authority: service_url(&route.relay)?.authority().to_owned(),
         binding: format!("{}/{}", route.relay, route.host_id),
     }));
-    Ok(client)
+    Ok(peer)
 }
 
 #[cfg(test)]

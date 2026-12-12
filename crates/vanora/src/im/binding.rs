@@ -19,7 +19,7 @@ use crate::protocol::{
     serialized_json_size,
 };
 use crate::remote::{
-    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
+    RemoteGrantPermission, RemotePeer, RemoteServerHttpError, RemoteServerHttpErrorCode,
     RemoteSessionCoordinator, RemoteSessionUpdate, RemoteSessionWriter,
 };
 use anyhow::{Context, Result, bail};
@@ -126,7 +126,8 @@ pub struct ActorContext {
     pub group: Option<GroupConfig>,
     pub owner_dm_tokens: Arc<Mutex<HashMap<String, BindingKey>>>,
     pub state: Arc<State>,
-    pub client: RemoteServerClient,
+    /// The remote peer for this binding. Keep the field name for existing struct literals.
+    pub client: RemotePeer,
     pub channel: Arc<Channel>,
 }
 
@@ -668,7 +669,7 @@ enum InboundSender {
 struct MemberGrant {
     session_id: String,
     participant_id: String,
-    client: RemoteServerClient,
+    peer: RemotePeer,
 }
 
 /// Live WebSocket held open for one active group member so presence and
@@ -714,7 +715,7 @@ struct BindingActor {
     group: Option<GroupConfig>,
     owner_dm_tokens: Arc<Mutex<HashMap<String, BindingKey>>>,
     state: Arc<State>,
-    client: RemoteServerClient,
+    peer: RemotePeer,
     channel: Arc<Channel>,
     services: ChannelServices,
     self_sender: mpsc::WeakUnboundedSender<ActorMessage>,
@@ -767,7 +768,7 @@ impl BindingActor {
             group: context.group,
             owner_dm_tokens: context.owner_dm_tokens,
             state: context.state,
-            client: context.client,
+            peer: context.client,
             channel: context.channel,
             services: ChannelServices::default(),
             self_sender,
@@ -2180,7 +2181,7 @@ impl BindingActor {
             ChatCommand::Use(prefix) => self.use_session(&prefix).await?,
             ChatCommand::Sessions => {
                 let current = self.session_id.clone();
-                let sessions = self.client.list_session_summaries().await?;
+                let sessions = self.peer.list_session_summaries().await?;
                 self.post_text(&commands::sessions_text(current.as_deref(), &sessions));
             }
             ChatCommand::Status => self.show_status().await?,
@@ -2201,7 +2202,7 @@ impl BindingActor {
     async fn new_session(&mut self, event_id: &str) -> Result<()> {
         let request_id = self.inbound_request_id("session-new", event_id);
         let session_id = self
-            .client
+            .peer
             .create_session_with_request_id(&request_id)
             .await
             .context("create a new session")?;
@@ -2214,7 +2215,7 @@ impl BindingActor {
     }
 
     async fn use_session(&mut self, prefix: &str) -> Result<()> {
-        let sessions = self.client.list_session_summaries().await?;
+        let sessions = self.peer.list_session_summaries().await?;
         let matches: Vec<&SessionListItem> = sessions
             .iter()
             .filter(|session| session.session_id.starts_with(prefix))
@@ -2264,7 +2265,7 @@ impl BindingActor {
         self.session_id = Some(session_id.to_owned());
         self.coordinator = Some(
             RemoteSessionCoordinator::spawn_recent(
-                self.client.clone(),
+                self.peer.clone(),
                 session_id.to_owned(),
                 None,
                 RECENT_HISTORY_LIMIT,
@@ -2605,7 +2606,7 @@ impl BindingActor {
         let connection = loop {
             if mint_needed {
                 let created = match self
-                    .client
+                    .peer
                     .create_session_grant_with_options(
                         session_id,
                         RemoteGrantPermission::Message,
@@ -2632,10 +2633,10 @@ impl BindingActor {
                     }
                 };
                 let participant_id = format!("grant:{}", created.grant.grant_id);
-                let client = self
-                    .client
+                let peer = self
+                    .peer
                     .with_bearer_token(created.bearer_token)
-                    .context("create scoped member client")?
+                    .context("create scoped member peer")?
                     .with_participant_name(&member.name)
                     .context("set member participant name")?;
                 self.member_grants.insert(
@@ -2643,17 +2644,17 @@ impl BindingActor {
                     MemberGrant {
                         session_id: session_id.to_owned(),
                         participant_id,
-                        client,
+                        peer,
                     },
                 );
             }
-            let client = self
+            let peer = self
                 .member_grants
                 .get(&member.sender_id)
                 .expect("member grant cached")
-                .client
+                .peer
                 .clone();
-            match client.connect_session(session_id).await {
+            match peer.connect_session(session_id).await {
                 Ok(connection) => break connection,
                 Err(error) => {
                     let unauthorized = error
@@ -2768,7 +2769,7 @@ impl BindingActor {
             None => {
                 let request_id = format!("im-session-{}", self.key.hash());
                 let session_id = self
-                    .client
+                    .peer
                     .create_session_with_request_id(&request_id)
                     .await
                     .context("create a session for this chat")?;
@@ -2785,7 +2786,7 @@ impl BindingActor {
         };
         self.coordinator = Some(
             RemoteSessionCoordinator::spawn_recent(
-                self.client.clone(),
+                self.peer.clone(),
                 session_id.clone(),
                 None,
                 RECENT_HISTORY_LIMIT,
@@ -3360,7 +3361,7 @@ mod tests {
                 group: None,
                 owner_dm_tokens: Arc::default(),
                 state: state.clone(),
-                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                client: RemotePeer::new("http://127.0.0.1:9", "token").expect("peer"),
                 channel: Arc::new(channel),
             },
             receiver,
@@ -3519,7 +3520,7 @@ mod tests {
                 group: None,
                 owner_dm_tokens: Arc::default(),
                 state,
-                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                client: RemotePeer::new("http://127.0.0.1:9", "token").expect("peer"),
                 channel,
             },
             receiver,
@@ -3607,7 +3608,7 @@ mod tests {
                 group: None,
                 owner_dm_tokens: Arc::default(),
                 state: state.clone(),
-                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                client: RemotePeer::new("http://127.0.0.1:9", "token").expect("peer"),
                 channel: Arc::new(channel),
             },
             receiver,
@@ -3645,7 +3646,7 @@ mod tests {
                 group: None,
                 owner_dm_tokens: Arc::default(),
                 state: state.clone(),
-                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                client: RemotePeer::new("http://127.0.0.1:9", "token").expect("peer"),
                 channel: Arc::new(channel),
             },
             None,
@@ -3730,7 +3731,7 @@ mod tests {
                 group: None,
                 owner_dm_tokens: Arc::default(),
                 state: state.clone(),
-                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                client: RemotePeer::new("http://127.0.0.1:9", "token").expect("peer"),
                 channel: Arc::new(channel),
             },
             receiver,
@@ -3856,7 +3857,7 @@ mod tests {
                 group: None,
                 owner_dm_tokens: Arc::default(),
                 state,
-                client: RemoteServerClient::new("http://127.0.0.1:9", "token").unwrap(),
+                client: RemotePeer::new("http://127.0.0.1:9", "token").unwrap(),
                 channel: Arc::new(channel),
             },
             receiver,
@@ -3958,7 +3959,7 @@ mod tests {
                 group: None,
                 owner_dm_tokens: Arc::default(),
                 state: state.clone(),
-                client: RemoteServerClient::new("http://127.0.0.1:9", "token").unwrap(),
+                client: RemotePeer::new("http://127.0.0.1:9", "token").unwrap(),
                 channel: Arc::new(channel),
             },
             receiver,
@@ -4027,7 +4028,7 @@ mod tests {
                 group: None,
                 owner_dm_tokens: Arc::default(),
                 state,
-                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                client: RemotePeer::new("http://127.0.0.1:9", "token").expect("peer"),
                 channel: Arc::new(channel),
             },
             receiver,
@@ -4168,7 +4169,7 @@ mod tests {
                 ),
                 owner_dm_tokens: Arc::default(),
                 state,
-                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                client: RemotePeer::new("http://127.0.0.1:9", "token").expect("peer"),
                 channel: Arc::new(channel),
             },
             receiver,
@@ -4236,7 +4237,7 @@ mod tests {
                 group: None,
                 owner_dm_tokens: Arc::default(),
                 state,
-                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                client: RemotePeer::new("http://127.0.0.1:9", "token").expect("peer"),
                 channel: Arc::new(channel),
             },
             receiver,
@@ -4308,7 +4309,7 @@ mod tests {
                 group: None,
                 owner_dm_tokens: Arc::default(),
                 state,
-                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                client: RemotePeer::new("http://127.0.0.1:9", "token").expect("peer"),
                 channel: Arc::new(channel),
             },
             receiver,
@@ -4389,7 +4390,7 @@ mod tests {
                 group: None,
                 owner_dm_tokens: Arc::default(),
                 state,
-                client: RemoteServerClient::new("http://127.0.0.1:9", "token").expect("client"),
+                client: RemotePeer::new("http://127.0.0.1:9", "token").expect("peer"),
                 channel: Arc::new(channel),
             },
             receiver,

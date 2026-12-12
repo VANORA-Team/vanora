@@ -84,9 +84,8 @@ use crate::protocol::{
 };
 use crate::remote::{
     RemoteAccess, RemoteCreatedGrant, RemoteDurableEntriesPage, RemoteDurableEntry,
-    RemoteDurableTask, RemoteGrantPermission, RemoteModel, RemoteServerClient,
-    RemoteSessionConnection, RemoteSessionGrant, RemoteSessionReader, RemoteSessionWriter,
-    serialized_record_size,
+    RemoteDurableTask, RemoteGrantPermission, RemoteModel, RemotePeer, RemoteSessionConnection,
+    RemoteSessionGrant, RemoteSessionReader, RemoteSessionWriter, serialized_record_size,
 };
 use crate::runtime::{
     AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, BRANCH_SUMMARY_ENTRY_KIND,

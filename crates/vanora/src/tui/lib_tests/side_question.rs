@@ -62,7 +62,7 @@ async fn a_remote_session_does_not_offer_btw() {
     tabs[0].app.remote_access = Some(RemoteAccess::Owner);
     let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
         host: None,
-        client: RemoteServerClient::new("http://127.0.0.1:1", "test").unwrap(),
+        peer: RemotePeer::new("http://127.0.0.1:1", "test").unwrap(),
         access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),

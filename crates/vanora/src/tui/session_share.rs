@@ -58,13 +58,12 @@ pub(crate) async fn load_session_snapshot(
         SessionExportSource::Local(reader) => {
             tokio::task::spawn_blocking(move || reader.share_snapshot()).await?
         }
-        SessionExportSource::Remote { client, id } => {
+        SessionExportSource::Remote { peer, id } => {
             use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 
             let file = tokio::task::spawn_blocking(tempfile::tempfile).await??;
             let mut file = tokio::fs::File::from_std(file);
-            client
-                .download_session_jsonl(&id.to_string(), &mut file)
+            peer.download_session_jsonl(&id.to_string(), &mut file)
                 .await?;
             file.flush().await?;
             file.rewind().await?;

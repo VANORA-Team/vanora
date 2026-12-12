@@ -24,7 +24,7 @@ use vanora::protocol::{
         HostTaskCodePresence, HostTaskExecution, HostTaskRecord, HostTaskRequest, HostTaskStatus,
     },
 };
-use vanora::remote::{RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError};
+use vanora::remote::{RemoteGrantPermission, RemotePeer, RemoteServerHttpError};
 use vanora::runtime::{
     ProviderApi, SessionId, SessionStore, ThinkingSelection, host_task_files,
     permissions::{ApprovalPolicy, PermissionAxes, SandboxMode},
@@ -139,26 +139,23 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
         sessions.clone(),
         axes,
         model.clone(),
-        async |client, url| {
+        async |peer, url| {
             assert_eq!(
-                client
-                    .host_task_destination_version(&request.workspace)
+                peer.host_task_destination_version(&request.workspace)
                     .await
                     .unwrap(),
                 version
             );
             assert_ne!(
-                client
-                    .host_task_destination_version(&non_git_request.workspace)
+                peer.host_task_destination_version(&non_git_request.workspace)
                     .await
                     .unwrap(),
                 version
             );
-            client
-                .host_task_submit(&ids[3], &non_git_request)
+            peer.host_task_submit(&ids[3], &non_git_request)
                 .await
                 .unwrap();
-            let mismatched = wait_terminal(&client, &ids[3]).await;
+            let mismatched = wait_terminal(&peer, &ids[3]).await;
             assert_eq!(mismatched.status, HostTaskStatus::Failed, "{mismatched:?}");
             assert!(mismatched.session_id.is_none());
             assert!(mismatched.started_at_ms.is_none());
@@ -177,15 +174,13 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
             write_task_files(&non_git);
             fs::copy(source.join(".gitmodules"), non_git.join(".gitmodules")).unwrap();
             assert_eq!(
-                client
-                    .host_task_destination_version(&non_git_request.workspace)
+                peer.host_task_destination_version(&non_git_request.workspace)
                     .await
                     .unwrap(),
                 version
             );
             assert_eq!(
-                client
-                    .host_task_submit(&ids[3], &non_git_request)
+                peer.host_task_submit(&ids[3], &non_git_request)
                     .await
                     .unwrap()
                     .status,
@@ -194,25 +189,22 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
 
             let id = &ids[0];
             let (first, duplicate) = tokio::join!(
-                client.host_task_submit(id, &request),
-                client.host_task_submit(id, &request),
+                peer.host_task_submit(id, &request),
+                peer.host_task_submit(id, &request),
             );
             let first = first.unwrap();
             assert_eq!(duplicate.unwrap().checkout, first.checkout);
             assert!(Path::new(&first.checkout).starts_with(&b_workspace));
             let mut changed = request.clone();
             changed.task.push_str(" Change the request.");
-            assert_status(
-                client.host_task_submit(id, &changed).await.unwrap_err(),
-                409,
-            );
+            assert_status(peer.host_task_submit(id, &changed).await.unwrap_err(), 409);
 
-            let guest_session = client.create_session().await.unwrap();
-            let grant = client
+            let guest_session = peer.create_session().await.unwrap();
+            let grant = peer
                 .create_session_grant(&guest_session, RemoteGrantPermission::Full)
                 .await
                 .unwrap();
-            let guest = RemoteServerClient::new(&url, grant.bearer_token).unwrap();
+            let guest = RemotePeer::new(&url, grant.bearer_token).unwrap();
             assert_status(guest.host_task_submit(id, &request).await.unwrap_err(), 401);
             assert_status(
                 guest
@@ -223,7 +215,7 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
             );
             assert_status(guest.host_task(id).await.unwrap_err(), 401);
 
-            let running = wait_started(&client, id).await;
+            let running = wait_started(&peer, id).await;
             let checkout = Path::new(&running.checkout);
             let working_directory = Path::new(
                 running
@@ -251,11 +243,11 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
             );
             assert_eq!(running.status, HostTaskStatus::Running, "{running:?}");
             let session = session_id(&running);
-            let mut socket = Socket::connect(&client, session).await;
+            let mut socket = Socket::connect(&peer, session).await;
             let approval = socket.interaction().await;
             assert!(matches!(approval.kind, InteractionKind::Permission { .. }));
             socket.disconnect().await;
-            let mut socket = Socket::connect(&client, session).await;
+            let mut socket = Socket::connect(&peer, session).await;
             assert_eq!(socket.interaction().await, approval);
             let reply = socket
                 .reply(
@@ -266,12 +258,12 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
                 )
                 .await;
             assert!(reply.success, "{reply:?}");
-            let finished = wait_terminal(&client, id).await;
+            let finished = wait_terminal(&peer, id).await;
             assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
             assert_eq!(finished.result.as_deref(), Some(RESULT));
             assert_eq!(calls.load(Ordering::SeqCst), completion_calls);
             assert!(finished.changes_available);
-            let changes = client.host_task_changes(id).await.unwrap();
+            let changes = peer.host_task_changes(id).await.unwrap();
             assert_eq!(changes.len(), 1);
             assert_eq!(changes[0].path, format!("{WORKING_DIRECTORY}/result.txt"));
             assert!(changes[0].before.is_none());
@@ -290,13 +282,13 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
             assert_eq!(fs::read_to_string(target.join("input.txt")).unwrap(), INPUT);
             assert_eq!(git(&target, &["rev-parse", "HEAD"]), original_b_head);
             assert_eq!(git(&target, &["show", ":input.txt"]), "B staged file");
-            let retry = client.host_task_submit(id, &request).await.unwrap();
+            let retry = peer.host_task_submit(id, &request).await.unwrap();
             assert_eq!(retry.session_id, finished.session_id);
             assert_eq!(retry.status, HostTaskStatus::Completed);
             assert_eq!(calls.load(Ordering::SeqCst), completion_calls);
             drop(socket);
 
-            let cancelled = open_pending(&client, &ids[1], &non_git_request).await;
+            let cancelled = open_pending(&peer, &ids[1], &non_git_request).await;
             let work = Path::new(cancelled.working_directory.as_deref().unwrap());
             assert!(work.starts_with(&non_git_workspace));
             assert_eq!(cancelled.observed_version.as_ref(), Some(&version));
@@ -305,11 +297,11 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
                 fs::read_to_string(work.join("input.txt")).unwrap(),
                 DEPENDENCY
             );
-            client.cancel_host_task(&ids[1]).await.unwrap();
-            let cancelled = wait_terminal(&client, &cancelled.id).await;
+            peer.cancel_host_task(&ids[1]).await.unwrap();
+            let cancelled = wait_terminal(&peer, &cancelled.id).await;
             assert_eq!(cancelled.status, HostTaskStatus::Cancelled, "{cancelled:?}");
             assert!(!cancelled.changes_available);
-            let interrupted = open_pending(&client, &ids[2], &request).await;
+            let interrupted = open_pending(&peer, &ids[2], &request).await;
             assert_eq!(calls.load(Ordering::SeqCst), completion_calls + 2);
             [finished, cancelled, interrupted, mismatched]
         },
@@ -337,7 +329,7 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
             .any(|item| item.data.to_string().contains(RESULT))
     );
 
-    run_on_core(&target, &data, sessions, axes, model, async |client, _| {
+    run_on_core(&target, &data, sessions, axes, model, async |peer, _| {
         for (index, expected) in [
             HostTaskStatus::Completed,
             HostTaskStatus::Cancelled,
@@ -347,7 +339,7 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
         .into_iter()
         .enumerate()
         {
-            let replayed = client
+            let replayed = peer
                 .host_task_submit(
                     &ids[index],
                     [&request, &non_git_request, &request, &non_git_request][index],
@@ -387,12 +379,12 @@ fn delegated_native_command_uses_b_policy_and_gets_approval_from_a() {
         SessionStore::from_data_dir(&data),
         axes,
         model,
-        async |client, _| {
-            client.host_task_submit(&id, &request).await.unwrap();
-            let running = wait_started(&client, &id).await;
+        async |peer, _| {
+            peer.host_task_submit(&id, &request).await.unwrap();
+            let running = wait_started(&peer, &id).await;
             assert_eq!(running.status, HostTaskStatus::Running, "{running:?}");
             let session = session_id(&running);
-            let mut socket = Socket::connect(&client, session).await;
+            let mut socket = Socket::connect(&peer, session).await;
             let required = socket.interaction().await;
             let InteractionKind::Permission {
                 tool_name,
@@ -422,10 +414,10 @@ fn delegated_native_command_uses_b_policy_and_gets_approval_from_a() {
                 )
                 .await;
             assert!(reply.success, "{reply:?}");
-            let finished = wait_terminal(&client, &id).await;
+            let finished = wait_terminal(&peer, &id).await;
             assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
             assert_eq!(finished.result.as_deref(), Some(RESULT));
-            let changes = client.host_task_changes(&id).await.unwrap();
+            let changes = peer.host_task_changes(&id).await.unwrap();
             assert_eq!(changes.len(), 1);
             assert_eq!(changes[0].path, format!("{WORKING_DIRECTORY}/shell.txt"));
             let output = fs::read(working_directory.join("shell.txt")).unwrap();
@@ -439,7 +431,7 @@ fn delegated_native_command_uses_b_policy_and_gets_approval_from_a() {
                 INPUT
             );
             assert_eq!(
-                reported_permissions(&client, session).await,
+                reported_permissions(&peer, session).await,
                 permission_settings(axes)
             );
         },
@@ -482,12 +474,12 @@ fn delegated_sandbox_escalation_waits_for_requester_decisions() {
         SessionStore::from_data_dir(&data),
         axes,
         model,
-        async |client, _| {
-            client.host_task_submit(&id, &request).await.unwrap();
-            let running = wait_started(&client, &id).await;
+        async |peer, _| {
+            peer.host_task_submit(&id, &request).await.unwrap();
+            let running = wait_started(&peer, &id).await;
             let working_directory = Path::new(&running.checkout).join(WORKING_DIRECTORY);
             if !cfg!(target_os = "linux") {
-                let finished = wait_terminal(&client, &id).await;
+                let finished = wait_terminal(&peer, &id).await;
                 assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
                 assert_eq!(finished.result.as_deref(), Some(RESULT));
                 assert!(finished.changes_available);
@@ -498,7 +490,7 @@ fn delegated_sandbox_escalation_waits_for_requester_decisions() {
                 return;
             }
             if !sandbox_ready {
-                let finished = wait_terminal(&client, &id).await;
+                let finished = wait_terminal(&peer, &id).await;
                 assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
                 assert_eq!(finished.result.as_deref(), Some(RESULT));
                 assert!(!finished.changes_available);
@@ -507,11 +499,11 @@ fn delegated_sandbox_escalation_waits_for_requester_decisions() {
                 }
                 return;
             }
-            let mut observed = wait_pending_task_interaction(&client, &id).await;
-            let mut socket = Socket::connect(&client, session_id(&running)).await;
+            let mut observed = wait_pending_task_interaction(&peer, &id).await;
+            let mut socket = Socket::connect(&peer, session_id(&running)).await;
             for (index, (path, decision)) in ESCALATION_CASES.into_iter().enumerate() {
                 if index != 0 {
-                    observed = wait_pending_task_interaction(&client, &id).await;
+                    observed = wait_pending_task_interaction(&peer, &id).await;
                 }
                 let pending = socket.interaction().await;
                 assert_eq!(pending, observed);
@@ -539,17 +531,17 @@ fn delegated_sandbox_escalation_waits_for_requester_decisions() {
                 assert!(reply.success, "{reply:?}");
             }
 
-            let finished = wait_terminal(&client, &id).await;
+            let finished = wait_terminal(&peer, &id).await;
             assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
             assert_eq!(finished.result.as_deref(), Some(RESULT));
-            let changes = client.host_task_changes(&id).await.unwrap();
+            let changes = peer.host_task_changes(&id).await.unwrap();
             assert_eq!(changes.len(), 1);
             assert_eq!(changes[0].path, format!("{WORKING_DIRECTORY}/approved.txt"));
             assert!(!working_directory.join("denied.txt").exists());
             assert!(working_directory.join("approved.txt").is_file());
             assert!(!target.join(WORKING_DIRECTORY).join("approved.txt").exists());
             assert_eq!(
-                reported_permissions(&client, session_id(&finished)).await,
+                reported_permissions(&peer, session_id(&finished)).await,
                 permission_settings(axes)
             );
         },
@@ -578,9 +570,9 @@ fn delegated_task_respects_b_read_only_policy() {
         SessionStore::from_data_dir(&data),
         axes,
         model,
-        async |client, _| {
-            client.host_task_submit(&id, &request).await.unwrap();
-            let finished = wait_terminal(&client, &id).await;
+        async |peer, _| {
+            peer.host_task_submit(&id, &request).await.unwrap();
+            let finished = wait_terminal(&peer, &id).await;
             assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
             assert_eq!(finished.result.as_deref(), Some(RESULT));
             assert!(!finished.changes_available);
@@ -592,7 +584,7 @@ fn delegated_task_respects_b_read_only_policy() {
             );
             assert!(!target.join(WORKING_DIRECTORY).join("denied.txt").exists());
             assert_eq!(
-                reported_permissions(&client, session_id(&finished)).await,
+                reported_permissions(&peer, session_id(&finished)).await,
                 permission_settings(axes)
             );
         },
@@ -616,14 +608,14 @@ fn delegated_ask_waits_for_requester_and_replays_after_disconnect() {
         SessionStore::from_data_dir(&data),
         PermissionAxes::new(SandboxMode::ReadOnly, ApprovalPolicy::Never),
         model,
-        async |client, _| {
-            client.host_task_submit(&id, &request).await.unwrap();
-            let running = wait_started(&client, &id).await;
+        async |peer, _| {
+            peer.host_task_submit(&id, &request).await.unwrap();
+            let running = wait_started(&peer, &id).await;
             assert_eq!(running.status, HostTaskStatus::Running, "{running:?}");
             let session = session_id(&running);
-            let pending = wait_pending_task_interaction(&client, &id).await;
+            let pending = wait_pending_task_interaction(&peer, &id).await;
 
-            let mut socket = Socket::connect(&client, session).await;
+            let mut socket = Socket::connect(&peer, session).await;
             socket
                 .send(RpcInputRecord::Command(RpcCommand::Prompt {
                     id: Some("protected-task-prompt".to_owned()),
@@ -648,13 +640,13 @@ fn delegated_ask_waits_for_requester_and_replays_after_disconnect() {
                 .await;
             assert!(!prompt.success, "{prompt:?}");
             assert!(prompt.error.unwrap().contains("belongs to a Host task"));
-            let observed = client.observe_host_task(&id).await.unwrap();
+            let observed = peer.observe_host_task(&id).await.unwrap();
             assert_eq!(observed.record.status, HostTaskStatus::Running);
             assert_eq!(
                 observed.interactions.as_slice(),
                 std::slice::from_ref(&pending)
             );
-            let mut socket = Socket::connect(&client, session).await;
+            let mut socket = Socket::connect(&peer, session).await;
             let replayed = socket.interaction().await;
             assert_eq!(replayed, pending);
 
@@ -682,12 +674,11 @@ fn delegated_ask_waits_for_requester_and_replays_after_disconnect() {
                     .await;
                 assert!(reply.success, "{reply:?}");
             }
-            let finished = wait_terminal(&client, &id).await;
+            let finished = wait_terminal(&peer, &id).await;
             assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
             assert_eq!(finished.result.as_deref(), Some(RESULT));
             assert!(
-                client
-                    .observe_host_task(&id)
+                peer.observe_host_task(&id)
                     .await
                     .unwrap()
                     .interactions
@@ -740,15 +731,14 @@ fn directory_task_runs_in_place_without_copy_or_review() {
         sessions.clone(),
         axes,
         model.clone(),
-        async |client, _| {
+        async |peer, _| {
             // A stored trust preference is not an implicit grant to the task.
-            client
-                .set_host_workspace_trust(&directory, true)
+            peer.set_host_workspace_trust(&directory, true)
                 .await
                 .unwrap();
-            let queued = client.host_task_submit(&id, &request).await.unwrap();
+            let queued = peer.host_task_submit(&id, &request).await.unwrap();
             assert_eq!(queued.checkout, directory);
-            let finished = wait_terminal(&client, &id).await;
+            let finished = wait_terminal(&peer, &id).await;
             assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
             assert_eq!(finished.result.as_deref(), Some(RESULT));
             assert_eq!(finished.workspace, directory);
@@ -769,18 +759,14 @@ fn directory_task_runs_in_place_without_copy_or_review() {
                     WRITTEN
                 );
             }
-            assert_status(client.host_task_changes(&id).await.unwrap_err(), 404);
+            assert_status(peer.host_task_changes(&id).await.unwrap_err(), 404);
             assert_status(
-                client
-                    .host_task_source_code(session_id(&finished))
+                peer.host_task_source_code(session_id(&finished))
                     .await
                     .unwrap_err(),
                 403,
             );
-            let status = client
-                .session_workspace(session_id(&finished))
-                .await
-                .unwrap();
+            let status = peer.session_workspace(session_id(&finished)).await.unwrap();
             assert_eq!(status.path, directory);
             assert_eq!(status.trusted, Some(false));
             let expected_mode = if !cfg!(target_os = "linux") {
@@ -789,7 +775,7 @@ fn directory_task_runs_in_place_without_copy_or_review() {
                 SandboxMode::WorkspaceWrite
             };
             assert_eq!(
-                reported_permissions(&client, session_id(&finished)).await,
+                reported_permissions(&peer, session_id(&finished)).await,
                 permission_settings(PermissionAxes::new(expected_mode, ApprovalPolicy::Never))
             );
             assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -809,15 +795,12 @@ fn directory_task_runs_in_place_without_copy_or_review() {
     fs::rename(&target, &moved).unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(&moved, &target).unwrap();
-    run_on_core(&startup, &data, sessions, axes, model, async |client, _| {
-        let retry = client.host_task_submit(&id, &request).await.unwrap();
+    run_on_core(&startup, &data, sessions, axes, model, async |peer, _| {
+        let retry = peer.host_task_submit(&id, &request).await.unwrap();
         assert_eq!(retry.session_id, finished.session_id);
         assert_eq!(retry.status, HostTaskStatus::Completed);
         assert_status(
-            client
-                .session_snapshot(session_id(&retry))
-                .await
-                .unwrap_err(),
+            peer.session_snapshot(session_id(&retry)).await.unwrap_err(),
             503,
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -892,13 +875,13 @@ fn temporary_task_starts_empty_and_retains_one_directory_across_retry() {
         sessions.clone(),
         axes,
         model.clone(),
-        async |client, _| {
+        async |peer, _| {
             let (first, duplicate) = tokio::join!(
-                client.host_task_submit(&id, &request),
-                client.host_task_submit(&id, &request),
+                peer.host_task_submit(&id, &request),
+                peer.host_task_submit(&id, &request),
             );
             assert_eq!(first.unwrap().id, duplicate.unwrap().id);
-            let finished = wait_terminal(&client, &id).await;
+            let finished = wait_terminal(&peer, &id).await;
             assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
             assert_eq!(finished.result.as_deref(), Some(RESULT));
             assert!(finished.workspace.is_empty());
@@ -915,22 +898,19 @@ fn temporary_task_starts_empty_and_retains_one_directory_across_retry() {
             changed.execution = Some(HostTaskExecution::Directory {
                 path: canonical_directory_text(&startup),
             });
-            assert_status(
-                client.host_task_submit(&id, &changed).await.unwrap_err(),
-                409,
-            );
+            assert_status(peer.host_task_submit(&id, &changed).await.unwrap_err(), 409);
             finished
         },
     );
     let cwd = Path::new(&finished.checkout);
     assert!(cwd.is_dir());
-    run_on_core(&startup, &data, sessions, axes, model, async |client, _| {
-        let replay = client.host_task_submit(&id, &request).await.unwrap();
+    run_on_core(&startup, &data, sessions, axes, model, async |peer, _| {
+        let replay = peer.host_task_submit(&id, &request).await.unwrap();
         assert_eq!(replay.status, HostTaskStatus::Completed);
         assert_eq!(replay.working_directory, finished.working_directory);
         assert_eq!(replay.session_id, finished.session_id);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        client.session_snapshot(session_id(&replay)).await.unwrap();
+        peer.session_snapshot(session_id(&replay)).await.unwrap();
     });
     // Clean up only this test's Core-owned scratch directory.
     fs::remove_dir_all(cwd).unwrap();
@@ -986,7 +966,7 @@ fn direct_task_rejects_invalid_and_stale_targets() {
         SessionStore::from_data_dir(&data),
         PermissionAxes::new(SandboxMode::ReadOnly, ApprovalPolicy::Never),
         model,
-        async |client, _| {
+        async |peer, _| {
             let startup_path = Path::new(&startup_directory);
             for invalid in [
                 "relative".to_owned(),
@@ -1005,8 +985,7 @@ fn direct_task_rejects_invalid_and_stale_targets() {
                 let mut invalid_request = request.clone();
                 invalid_request.execution = Some(HostTaskExecution::Directory { path: invalid });
                 assert_status(
-                    client
-                        .host_task_submit(&uuid::Uuid::new_v4().to_string(), &invalid_request)
+                    peer.host_task_submit(&uuid::Uuid::new_v4().to_string(), &invalid_request)
                         .await
                         .unwrap_err(),
                     400,
@@ -1025,8 +1004,7 @@ fn direct_task_rejects_invalid_and_stale_targets() {
                     TASK,
                 );
                 assert_status(
-                    client
-                        .host_task_submit(&uuid::Uuid::new_v4().to_string(), &invalid)
+                    peer.host_task_submit(&uuid::Uuid::new_v4().to_string(), &invalid)
                         .await
                         .unwrap_err(),
                     400,
@@ -1051,7 +1029,7 @@ fn direct_task_rejects_invalid_and_stale_targets() {
                     ..request.clone()
                 },
             ] {
-                let error = client
+                let error = peer
                     .host_task_submit(&uuid::Uuid::new_v4().to_string(), &mixed)
                     .await
                     .unwrap_err();
@@ -1065,23 +1043,23 @@ fn direct_task_rejects_invalid_and_stale_targets() {
             );
             let busy = [(); 2].map(|()| uuid::Uuid::new_v4().to_string());
             for id in &busy {
-                client.host_task_submit(id, &occupying).await.unwrap();
+                peer.host_task_submit(id, &occupying).await.unwrap();
                 assert_eq!(
-                    wait_started(&client, id).await.status,
+                    wait_started(&peer, id).await.status,
                     HostTaskStatus::Running
                 );
-                wait_pending_task_interaction(&client, id).await;
+                wait_pending_task_interaction(&peer, id).await;
             }
             let id = uuid::Uuid::new_v4().to_string();
             assert_eq!(
-                client.host_task_submit(&id, &request).await.unwrap().status,
+                peer.host_task_submit(&id, &request).await.unwrap().status,
                 HostTaskStatus::Queued
             );
             let moved = target.with_file_name("original-queued-directory");
             fs::rename(&target, moved).unwrap();
             fs::create_dir(&target).unwrap();
-            client.cancel_host_task(&busy[0]).await.unwrap();
-            let failed = wait_terminal(&client, &id).await;
+            peer.cancel_host_task(&busy[0]).await.unwrap();
+            let failed = wait_terminal(&peer, &id).await;
             assert_eq!(failed.status, HostTaskStatus::Failed, "{failed:?}");
             assert!(failed.session_id.is_none());
             assert!(failed.started_at_ms.is_none());
@@ -1093,21 +1071,20 @@ fn direct_task_rejects_invalid_and_stale_targets() {
                     .contains("directory changed")
             );
             assert_eq!(
-                client.host_task_submit(&id, &request).await.unwrap().status,
+                peer.host_task_submit(&id, &request).await.unwrap().status,
                 HostTaskStatus::Failed
             );
             fs::remove_dir(&target).unwrap();
             assert_status(
-                client
-                    .host_task_submit(&uuid::Uuid::new_v4().to_string(), &request)
+                peer.host_task_submit(&uuid::Uuid::new_v4().to_string(), &request)
                     .await
                     .unwrap_err(),
                 400,
             );
-            client.cancel_host_task(&busy[1]).await.unwrap();
+            peer.cancel_host_task(&busy[1]).await.unwrap();
             for id in busy {
                 assert_eq!(
-                    wait_terminal(&client, &id).await.status,
+                    wait_terminal(&peer, &id).await.status,
                     HostTaskStatus::Cancelled
                 );
             }
@@ -1116,7 +1093,7 @@ fn direct_task_rejects_invalid_and_stale_targets() {
 }
 
 fn execution_request(execution: HostTaskExecution, task: &str) -> HostTaskRequest {
-    // A new client need not send otherwise unused legacy fields or trust.
+    // A new peer need not send otherwise unused legacy fields or trust.
     serde_json::from_value(json!({
         "sourceSessionId": SessionId::new().to_string(),
         "sourceHost": "source-A",
@@ -1161,8 +1138,8 @@ fn permission_settings(axes: PermissionAxes) -> PermissionSettings {
     }
 }
 
-async fn reported_permissions(client: &RemoteServerClient, session: &str) -> PermissionSettings {
-    let (mut writer, mut reader) = client.connect_session(session).await.unwrap().into_parts();
+async fn reported_permissions(peer: &RemotePeer, session: &str) -> PermissionSettings {
+    let (mut writer, mut reader) = peer.connect_session(session).await.unwrap().into_parts();
     let id = "report-task-state";
     writer
         .send_record(RpcInputRecord::Command(RpcCommand::GetState {
@@ -1192,7 +1169,7 @@ fn run_on_core<R>(
     sessions: SessionStore,
     axes: PermissionAxes,
     model: Router,
-    test: impl AsyncFnOnce(RemoteServerClient, String) -> R,
+    test: impl AsyncFnOnce(RemotePeer, String) -> R,
 ) -> R {
     // Each run owns its connections and locks, as separate B processes do.
     tokio::runtime::Builder::new_current_thread()
@@ -1221,11 +1198,11 @@ fn run_on_core<R>(
                 OWNER.to_owned(),
                 data.join("state.sqlite"),
             );
-            let client = RemoteServerClient::new(&url, OWNER).unwrap();
+            let peer = RemotePeer::new(&url, OWNER).unwrap();
             tokio::select! {
                 biased;
                 result = server => panic!("Host Task test server stopped early: {result:#?}"),
-                result = test(client, url) => result,
+                result = test(peer, url) => result,
             }
         })
 }
@@ -1293,15 +1270,11 @@ fn session_id(record: &HostTaskRecord) -> &str {
         .unwrap_or_else(|| panic!("task session is missing: {record:?}"))
 }
 
-async fn open_pending(
-    client: &RemoteServerClient,
-    id: &str,
-    request: &HostTaskRequest,
-) -> HostTaskRecord {
-    client.host_task_submit(id, request).await.unwrap();
-    let record = wait_started(client, id).await;
+async fn open_pending(peer: &RemotePeer, id: &str, request: &HostTaskRequest) -> HostTaskRecord {
+    peer.host_task_submit(id, request).await.unwrap();
+    let record = wait_started(peer, id).await;
     assert_eq!(record.status, HostTaskStatus::Running, "{record:?}");
-    let mut socket = Socket::connect(client, session_id(&record)).await;
+    let mut socket = Socket::connect(peer, session_id(&record)).await;
     assert!(matches!(
         socket.interaction().await.kind,
         InteractionKind::Permission { .. }
@@ -1310,24 +1283,21 @@ async fn open_pending(
     record
 }
 
-async fn wait_started(client: &RemoteServerClient, id: &str) -> HostTaskRecord {
-    poll_task(client, id, |status| {
+async fn wait_started(peer: &RemotePeer, id: &str) -> HostTaskRecord {
+    poll_task(peer, id, |status| {
         status == HostTaskStatus::Running || status.is_terminal()
     })
     .await
 }
 
-async fn wait_terminal(client: &RemoteServerClient, id: &str) -> HostTaskRecord {
-    poll_task(client, id, HostTaskStatus::is_terminal).await
+async fn wait_terminal(peer: &RemotePeer, id: &str) -> HostTaskRecord {
+    poll_task(peer, id, HostTaskStatus::is_terminal).await
 }
 
-async fn wait_pending_task_interaction(
-    client: &RemoteServerClient,
-    id: &str,
-) -> InteractionRequestMessage {
+async fn wait_pending_task_interaction(peer: &RemotePeer, id: &str) -> InteractionRequestMessage {
     timeout(WAIT, async {
         loop {
-            let observed = client.observe_host_task(id).await.unwrap();
+            let observed = peer.observe_host_task(id).await.unwrap();
             assert_eq!(observed.record.status, HostTaskStatus::Running);
             if let [request] = observed.interactions.as_slice() {
                 break request.clone();
@@ -1340,13 +1310,13 @@ async fn wait_pending_task_interaction(
 }
 
 async fn poll_task(
-    client: &RemoteServerClient,
+    peer: &RemotePeer,
     id: &str,
     finish: impl Fn(HostTaskStatus) -> bool,
 ) -> HostTaskRecord {
     timeout(WAIT, async {
         loop {
-            let record = client.host_task(id).await.unwrap();
+            let record = peer.host_task(id).await.unwrap();
             if finish(record.status) {
                 return record;
             }
@@ -1578,47 +1548,40 @@ fn code_discovery_is_host_authenticated_and_scoped_to_the_selected_directory() {
         sessions.clone(),
         PermissionAxes::new(SandboxMode::ReadOnly, ApprovalPolicy::Never),
         Router::new(),
-        async |client, url| {
-            let roots = client.host_task_directory_roots().await.unwrap();
+        async |peer, url| {
+            let roots = peer.host_task_directory_roots().await.unwrap();
             let root = Path::new(&work).ancestors().last().unwrap();
             assert!(roots.iter().any(|entry| Path::new(&entry.path) == root));
             #[cfg(unix)]
             assert_eq!(roots.len(), 1);
-            let listing = client
+            let listing = peer
                 .host_task_directory(root.to_str().unwrap(), None)
                 .await
                 .unwrap();
             assert_eq!(Path::new(&listing.workspace.path), root);
 
-            let origin = client.create_workspace_session(&work).await.unwrap();
-            let startup_session = client.create_session().await.unwrap();
-            let probe = client.host_task_source_code(&origin).await.unwrap();
+            let origin = peer.create_workspace_session(&work).await.unwrap();
+            let startup_session = peer.create_session().await.unwrap();
+            let probe = peer.host_task_source_code(&origin).await.unwrap();
             assert_eq!(probe.presence, HostTaskCodePresence::Present);
-            assert_eq!(
-                probe,
-                client.host_task_destination_code(&work).await.unwrap()
-            );
+            assert_eq!(probe, peer.host_task_destination_code(&work).await.unwrap());
             assert!(!sessions.session_path(origin.parse().unwrap()).exists());
-            let startup_probe = client
-                .host_task_source_code(&startup_session)
-                .await
-                .unwrap();
+            let startup_probe = peer.host_task_source_code(&startup_session).await.unwrap();
             assert_eq!(startup_probe.presence, HostTaskCodePresence::Absent);
             assert!(startup_probe.fingerprint.is_none());
             assert_status(
-                client
-                    .host_task_destination_code("relative/path")
+                peer.host_task_destination_code("relative/path")
                     .await
                     .unwrap_err(),
                 400,
             );
 
-            let grant = client
+            let grant = peer
                 .create_session_grant(&origin, RemoteGrantPermission::Full)
                 .await
                 .unwrap();
             for token in ["not-a-valid-host-token".to_owned(), grant.bearer_token] {
-                let guest = RemoteServerClient::new(&url, token).unwrap();
+                let guest = RemotePeer::new(&url, token).unwrap();
                 assert_status(guest.host_task_directory_roots().await.unwrap_err(), 401);
                 assert_status(
                     guest.host_task_directory(&work, None).await.unwrap_err(),
@@ -1645,11 +1608,7 @@ fn code_discovery_is_host_authenticated_and_scoped_to_the_selected_directory() {
                 fs::rename(&source, files.path().join("moved-source")).unwrap();
                 std::os::unix::fs::symlink(&startup, &source).unwrap();
                 assert_eq!(
-                    client
-                        .host_task_source_code(&origin)
-                        .await
-                        .unwrap()
-                        .presence,
+                    peer.host_task_source_code(&origin).await.unwrap().presence,
                     HostTaskCodePresence::Unknown
                 );
             }
@@ -1678,29 +1637,29 @@ fn source_version_is_metadata_scoped_to_the_session_workspace() {
         sessions.clone(),
         PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest),
         Router::new(),
-        async |client, url| {
-            let origin = client.create_workspace_session(work).await.unwrap();
-            let other = client.create_session().await.unwrap();
+        async |peer, url| {
+            let origin = peer.create_workspace_session(work).await.unwrap();
+            let other = peer.create_session().await.unwrap();
             let source_id: SessionId = origin.parse().unwrap();
             assert!(!sessions.session_path(source_id).exists());
-            let reviewed = client.host_task_source_version(&origin).await.unwrap();
+            let reviewed = peer.host_task_source_version(&origin).await.unwrap();
             assert_eq!(reviewed, host_task_files::inspect(&source).unwrap());
             assert_eq!(reviewed.files, 1);
             assert_eq!(reviewed.bytes, input.len() as u64);
             assert_eq!(
-                client.host_task_destination_version(work).await.unwrap(),
+                peer.host_task_destination_version(work).await.unwrap(),
                 reviewed
             );
             assert!(!sessions.session_path(source_id).exists());
 
-            let startup_version = client.host_task_source_version(&other).await.unwrap();
+            let startup_version = peer.host_task_source_version(&other).await.unwrap();
             assert_eq!(startup_version, host_task_files::inspect(&startup).unwrap());
             assert_ne!(startup_version, reviewed);
-            let grant = client
+            let grant = peer
                 .create_session_grant(&origin, RemoteGrantPermission::Full)
                 .await
                 .unwrap();
-            let guest = RemoteServerClient::new(&url, grant.bearer_token).unwrap();
+            let guest = RemotePeer::new(&url, grant.bearer_token).unwrap();
             assert_status(
                 guest.host_task_source_version(&origin).await.unwrap_err(),
                 401,
@@ -1710,10 +1669,10 @@ fn source_version_is_metadata_scoped_to_the_session_workspace() {
             // evidence can still be used to require its exact version at B.
             fs::write(source.join("input.txt"), "later unapproved contents").unwrap();
             assert_ne!(
-                client.host_task_source_version(&origin).await.unwrap(),
+                peer.host_task_source_version(&origin).await.unwrap(),
                 reviewed
             );
-            client.retain_host_task_origin(&origin).await.unwrap();
+            peer.retain_host_task_origin(&origin).await.unwrap();
             assert!(sessions.session_path(source_id).exists());
             assert_eq!(
                 sessions.load(source_id).unwrap().cwd(),

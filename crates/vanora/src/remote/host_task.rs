@@ -11,13 +11,13 @@ use crate::protocol::{
 };
 use anyhow::{Context, Result, ensure};
 
-use crate::remote::{RemoteServerClient, RemoteServerHttpError};
+use crate::remote::{RemotePeer, RemoteServerHttpError};
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PROBE_RESPONSE_BYTES: usize = 32 * 1024;
 const MAX_DIRECTORY_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-impl RemoteServerClient {
+impl RemotePeer {
     /// Bind an approval receipt to this endpoint and its authorization, not a mutable Host alias.
     pub fn host_task_destination_binding(&self) -> String {
         use ring::digest::{Context, SHA256};

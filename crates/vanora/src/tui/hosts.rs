@@ -52,7 +52,7 @@ impl HostTransport {
 pub enum PairingInvite {
     Relay {
         invitation: RelayInvitation,
-        admin: RemoteServerClient,
+        admin: RemotePeer,
     },
     Lan(LanPairingInvitation),
 }
@@ -76,7 +76,7 @@ pub(crate) struct HostInvitation {
 
 struct RelayApproval {
     id: String,
-    admin: RemoteServerClient,
+    admin: RemotePeer,
     pending: Option<RelayPendingDevice>,
     responding: bool,
     _monitor: Option<tokio::sync::watch::Sender<()>>,
@@ -1005,11 +1005,11 @@ pub(crate) fn decide_relay_pairing(
     };
     relay.responding = true;
     let id = requester.id;
-    let client = relay.admin.clone();
+    let peer = relay.admin.clone();
     let invitation_id = relay.id.clone();
     let event_tx = event_tx.clone();
     tokio::spawn(async move {
-        let result = client
+        let result = peer
             .decide_relay_pairing(&request)
             .await
             .map(|()| approve)
@@ -1193,19 +1193,19 @@ impl Hosts {
         &self.primary_mode
     }
 
-    pub(crate) fn client_for(&self, name: &str) -> Result<RemoteServerClient> {
+    pub(crate) fn peer_for(&self, name: &str) -> Result<RemotePeer> {
         if self.primary_host.as_deref() == Some(name)
             && let SessionMode::Remote(remote) = &self.primary_mode
         {
-            return Ok(remote.client.clone());
+            return Ok(remote.peer.clone());
         }
         if let Some(SessionMode::Remote(remote)) = self.modes.get(&Some(Arc::from(name))) {
-            return Ok(remote.client.clone());
+            return Ok(remote.peer.clone());
         }
         self.profiles
             .get(name)
             .with_context(|| format!("unknown Host {name:?}"))?
-            .client(name)
+            .peer(name)
     }
 
     pub(crate) fn purpose(&self, name: &str) -> Option<&str> {
@@ -1315,8 +1315,8 @@ impl Hosts {
         requester: &mut Tab,
         event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {
-        let client = match self.client_for(&name) {
-            Ok(client) => client,
+        let peer = match self.peer_for(&name) {
+            Ok(peer) => peer,
             Err(error) => {
                 requester
                     .app
@@ -1329,8 +1329,8 @@ impl Hosts {
         let event_tx = event_tx.clone();
         tokio::spawn(async move {
             let result = match (create, path.as_deref()) {
-                (true, Some(path)) => client.create_host_workspace(path).await,
-                _ => client.host_workspace(path.as_deref()).await,
+                (true, Some(path)) => peer.create_host_workspace(path).await,
+                _ => peer.host_workspace(path.as_deref()).await,
             }
             .map_err(|error| format!("{error:#}"));
             let _ = event_tx.send((id, UiEvent::HostWorkspaceBrowsed { name, path, result }));
@@ -1376,8 +1376,8 @@ impl Hosts {
                     return;
                 }
                 let requester = &mut tabs[*active];
-                let client = match self.client_for(&host) {
-                    Ok(client) => client,
+                let peer = match self.peer_for(&host) {
+                    Ok(peer) => peer,
                     Err(error) => {
                         requester.app.status = sanitize_single_line(&format!("{error:#}"));
                         return;
@@ -1387,7 +1387,7 @@ impl Hosts {
                 if self.pending.insert((host.clone(), path.clone())) {
                     requester.app.status = format!("Connecting to {host}…");
                     request_host_tab(
-                        client,
+                        peer,
                         host,
                         path,
                         decision,
@@ -1402,7 +1402,7 @@ impl Hosts {
                 if let SessionMode::Remote(remote) = self.mode(&tabs[*active]) {
                     set_remote_workspace_trust(
                         &mut tabs[*active],
-                        &remote.client,
+                        &remote.peer,
                         path,
                         Some(trusted),
                         event_tx,
@@ -1615,13 +1615,13 @@ pub(crate) enum PairedHost {
 }
 
 impl PairedHost {
-    fn client(&self) -> Result<RemoteServerClient> {
+    fn peer(&self) -> Result<RemotePeer> {
         match self {
-            Self::Lan(credentials) => credentials.client(),
+            Self::Lan(credentials) => credentials.peer(),
             Self::Relay(credentials) => {
                 let options = RemoteOptions::load()?;
                 let settings = RelaySettings::from_configured_url(options.relay_url.as_deref())?;
-                credentials.client(&settings, || {
+                credentials.peer(&settings, || {
                     Box::pin(crate::runtime::resolve_vanora_relay_token())
                 })
             }
@@ -1750,15 +1750,14 @@ fn validate_host_url(raw: &str) -> Result<()> {
 }
 
 impl HostProfile {
-    pub(crate) fn client(&self, name: &str) -> Result<RemoteServerClient> {
+    pub(crate) fn peer(&self, name: &str) -> Result<RemotePeer> {
         match self {
-            Self::Paired(credentials) => credentials.client(),
+            Self::Paired(credentials) => credentials.peer(),
             Self::Configured(profile) => {
                 validate_host_url(&profile.url).with_context(|| format!("host {name:?}"))?;
                 let token = env::var(&profile.token_env)
                     .with_context(|| format!("read {} for host {name:?}", profile.token_env))?;
-                RemoteServerClient::new(&profile.url, token)
-                    .with_context(|| format!("host {name:?}"))
+                RemotePeer::new(&profile.url, token).with_context(|| format!("host {name:?}"))
             }
         }
     }
@@ -1783,7 +1782,7 @@ pub(crate) fn autocomplete_items(
 }
 
 pub(crate) fn request_host_tab(
-    client: RemoteServerClient,
+    peer: RemotePeer,
     name: Arc<str>,
     path: Arc<str>,
     decision: Option<bool>,
@@ -1795,22 +1794,18 @@ pub(crate) fn request_host_tab(
     let keymap = requester.app.keymap.clone();
     tokio::spawn(async move {
         let result = async {
-            let remote =
-                RemoteSessionMode::connect(client, Some(Arc::clone(&name)), keymap).await?;
+            let remote = RemoteSessionMode::connect(peer, Some(Arc::clone(&name)), keymap).await?;
             let workspace = if let Some(trusted) = decision {
-                remote
-                    .client
-                    .set_host_workspace_trust(&path, trusted)
-                    .await?
+                remote.peer.set_host_workspace_trust(&path, trusted).await?
             } else {
-                remote.client.host_workspace_trust(&path).await?
+                remote.peer.host_workspace_trust(&path).await?
             };
             anyhow::ensure!(
                 workspace.path == path.as_ref(),
                 "workspace moved; reopen it by its actual path"
             );
             let session_id = if let Some(item) = remote
-                .client
+                .peer
                 .list_workspace_sessions(&path)
                 .await?
                 .into_iter()
@@ -1818,10 +1813,10 @@ pub(crate) fn request_host_tab(
             {
                 item.session_id
             } else {
-                remote.client.create_workspace_session(&path).await?
+                remote.peer.create_workspace_session(&path).await?
             };
             let connection = remote
-                .client
+                .peer
                 .connect_session_with_subagents(&session_id, None)
                 .await?;
             Ok::<_, anyhow::Error>(ConnectedRemoteTab {
@@ -1885,13 +1880,13 @@ fn review_remote_workspace(
     if remote.access.session_id().is_some() {
         return;
     }
-    let client = remote.client.clone();
+    let peer = remote.peer.clone();
     let host = remote.host.clone();
     let event_tx = event_tx.clone();
     let tab_id = tab.id;
     tab.app.host_picker = Some(HostPicker::WorkspaceTrustLoading { path: path.clone() });
     tokio::spawn(async move {
-        let result = client
+        let result = peer
             .host_workspace_trust(&path)
             .await
             .map_err(|error| format!("{error:#}"));
@@ -1948,30 +1943,24 @@ pub(crate) fn remote_workspace_trust_action(
         tab.app.status = "The remote workspace is unavailable".to_owned();
         return;
     };
-    set_remote_workspace_trust(
-        tab,
-        &remote.client,
-        workspace.to_owned(),
-        decision,
-        event_tx,
-    );
+    set_remote_workspace_trust(tab, &remote.peer, workspace.to_owned(), decision, event_tx);
 }
 
 fn set_remote_workspace_trust(
     tab: &mut Tab,
-    client: &RemoteServerClient,
+    peer: &RemotePeer,
     path: String,
     decision: Option<bool>,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
     let id = tab.id;
-    let client = client.clone();
+    let peer = peer.clone();
     let event_tx = event_tx.clone();
     tab.app.status = "Checking workspace trust on the Core host…".to_owned();
     tokio::spawn(async move {
         let result = match decision {
-            Some(trusted) => client.set_host_workspace_trust(&path, trusted).await,
-            None => client.host_workspace_trust(&path).await,
+            Some(trusted) => peer.set_host_workspace_trust(&path, trusted).await,
+            None => peer.host_workspace_trust(&path).await,
         }
         .map_err(|error| format!("{error:#}"));
         let _ = event_tx.send((id, UiEvent::HostWorkspaceTrustChanged { decision, result }));
@@ -2081,7 +2070,7 @@ mod tests {
                     name: "fixture-host".into(),
                     code: code.into(),
                 },
-                admin: RemoteServerClient::new("http://127.0.0.1:7717", "fixture").unwrap(),
+                admin: RemotePeer::new("http://127.0.0.1:7717", "fixture").unwrap(),
             }),
             None,
         );

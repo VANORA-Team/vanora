@@ -7,7 +7,7 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
 use vanora::protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState,
 };
-use vanora::remote::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
+use vanora::remote::{RemotePeer, RemoteSessionReader, RemoteSessionWriter};
 use vanora::runtime::{CodeModeMode, QueueMode, SessionDefaults, SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};
 
@@ -45,16 +45,16 @@ async fn captures_startup_defaults_for_new_sessions_and_restores_session_setting
     };
 
     let server = TestServer::start(directory.path(), initial).await;
-    let client = server.client();
-    let ordinary = client.create_session().await.expect("create session");
-    let reserved = client
+    let peer = server.peer();
+    let ordinary = peer.create_session().await.expect("create session");
+    let reserved = peer
         .create_session_with_request_id(CREATE_REQUEST)
         .await
         .expect("create session with stable request ID");
     assert_ne!(ordinary, reserved);
     for session_id in [&ordinary, &reserved] {
-        assert_snapshot(&client, session_id, initial).await;
-        let mut socket = SessionSocket::connect(&client, session_id).await;
+        assert_snapshot(&peer, session_id, initial).await;
+        let mut socket = SessionSocket::connect(&peer, session_id).await;
         socket.assert_state(initial).await;
         let commands = socket
             .request(RpcCommand::GetCommands {
@@ -75,7 +75,7 @@ async fn captures_startup_defaults_for_new_sessions_and_restores_session_setting
     let store = SessionStore::project(directory.path());
     assert!(store.list_session_ids().unwrap().is_empty());
 
-    let mut socket = SessionSocket::connect(&client, &ordinary).await;
+    let mut socket = SessionSocket::connect(&peer, &ordinary).await;
     socket
         .request(RpcCommand::SetAutoRetry {
             id: Some("enable-retry".into()),
@@ -100,7 +100,7 @@ async fn captures_startup_defaults_for_new_sessions_and_restores_session_setting
     );
     socket.start_history().await;
     socket.close().await;
-    let mut reserved_socket = SessionSocket::connect(&client, &reserved).await;
+    let mut reserved_socket = SessionSocket::connect(&peer, &reserved).await;
     reserved_socket.start_history().await;
     reserved_socket.close().await;
     let saved = store.list_session_ids().unwrap();
@@ -110,19 +110,18 @@ async fn captures_startup_defaults_for_new_sessions_and_restores_session_setting
     server.stop().await;
 
     let server = TestServer::start(directory.path(), restarted).await;
-    let client = server.client();
+    let peer = server.peer();
     assert_eq!(
-        client
-            .create_session_with_request_id(CREATE_REQUEST)
+        peer.create_session_with_request_id(CREATE_REQUEST)
             .await
             .expect("replay reserved create after restart"),
         reserved
     );
-    let fresh = client
+    let fresh = peer
         .create_session()
         .await
         .expect("create under new startup defaults");
-    let fork = client
+    let fork = peer
         .fork_session(&ordinary, None, None)
         .await
         .expect("fork after runtime settings change");
@@ -133,16 +132,16 @@ async fn captures_startup_defaults_for_new_sessions_and_restores_session_setting
         (&fresh, restarted),
         (&fork.session_id, updated),
     ] {
-        assert_snapshot(&client, session_id, expected).await;
-        let mut socket = SessionSocket::connect(&client, session_id).await;
+        assert_snapshot(&peer, session_id, expected).await;
+        let mut socket = SessionSocket::connect(&peer, session_id).await;
         socket.assert_state(expected).await;
         socket.close().await;
     }
     server.stop().await;
 }
 
-async fn assert_snapshot(client: &RemoteServerClient, session_id: &str, expected: SessionDefaults) {
-    let snapshot = timeout(WAIT, client.session_snapshot(session_id))
+async fn assert_snapshot(peer: &RemotePeer, session_id: &str, expected: SessionDefaults) {
+    let snapshot = timeout(WAIT, peer.session_snapshot(session_id))
         .await
         .expect("HTTP snapshot timeout")
         .expect("read HTTP session snapshot");
@@ -174,8 +173,8 @@ struct SessionSocket {
 }
 
 impl SessionSocket {
-    async fn connect(client: &RemoteServerClient, session_id: &str) -> Self {
-        let (writer, reader) = timeout(WAIT, client.connect_session(session_id))
+    async fn connect(peer: &RemotePeer, session_id: &str) -> Self {
+        let (writer, reader) = timeout(WAIT, peer.connect_session(session_id))
             .await
             .expect("WebSocket connection timeout")
             .expect("connect WebSocket")
@@ -314,8 +313,8 @@ impl TestServer {
         }
     }
 
-    fn client(&self) -> RemoteServerClient {
-        RemoteServerClient::new(&self.url, OWNER_TOKEN).expect("build remote client")
+    fn peer(&self) -> RemotePeer {
+        RemotePeer::new(&self.url, OWNER_TOKEN).expect("build remote peer")
     }
 
     async fn stop(self) {
