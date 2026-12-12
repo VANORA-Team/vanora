@@ -74,13 +74,10 @@ jobs:
         include:
           - platform: Linux
             runner: ubuntu-latest
-            packages: -p linux-agent-sandbox -p agent-sandbox-core
           - platform: macOS
             runner: macos-latest
-            packages: -p macos-agent-sandbox
           - platform: Windows
             runner: windows-latest
-            packages: -p windows-agent-sandbox
     steps:
       - uses: actions/checkout@v7
         with:
@@ -92,6 +89,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run sandbox Clippy
         working-directory: crates/vanora-sandbox
-        run: >-
-          cargo clippy -p agent-sandbox ${{ matrix.packages }}
-          --all-targets --locked --keep-going -- -D warnings
+        run: cargo clippy --all-targets --locked --keep-going -- -D warnings

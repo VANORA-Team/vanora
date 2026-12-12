@@ -80,7 +80,7 @@ Write protection still permits reads. Use `denyRead` to hide files from
 shell commands. On Linux, newly created matches for `denyWrite` globs can
 remain visible until the command exits. On Windows, MXC protects exact
 paths in existing directories. New nested directories are checked on the
-next launch. See the [Windows backend guide](../crates/vanora-sandbox/backends/windows/README.md).
+next launch. See the [Windows backend guide](../crates/vanora-sandbox/src/backend/windows/README.md).
 
 ## Building from source
 
@@ -414,7 +414,7 @@ Only the host policy grants egress (default deny; deny rules win over allow
 rules). The proxy supports HTTP `CONNECT` and bodyless HTTP `GET`/`HEAD` via
 proxy environment variables (tools that ignore proxy env vars are not routed).
 See the
-[Linux backend guide](../crates/vanora-sandbox/backends/linux/README.md#proxy-only-egress)
+[Linux backend guide](../crates/vanora-sandbox/src/backend/linux/README.md#proxy-only-egress)
 for rule syntax. `readRoots` and `writeRoots` in `linux-policy.json`
 apply to every command. The same fields in `sandbox-policy.json` only limit
 what the agent can request.
@@ -428,7 +428,7 @@ matching request behavior in [Networking](#networking).
 {"network":"proxy-only","domains":["index.crates.io:443","static.crates.io:443"]}
 ```
 
-The [Seatbelt backend](../crates/vanora-sandbox/backends/macos/README.md)
+The [Seatbelt backend](../crates/vanora-sandbox/src/backend/macos/README.md)
 checks that a command can reach its authenticated proxy endpoint and cannot
 reach another listening port. Domain requests require this probe to succeed.
 System privacy controls can limit access further. Process cleanup uses a

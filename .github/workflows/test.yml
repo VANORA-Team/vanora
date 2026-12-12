@@ -36,13 +36,10 @@ jobs:
         include:
           - platform: Linux
             runner: ubuntu-latest
-            packages: -p linux-agent-sandbox -p agent-sandbox-core
           - platform: macOS
             runner: macos-latest
-            packages: -p macos-agent-sandbox
           - platform: Windows
             runner: windows-latest
-            packages: -p windows-agent-sandbox -p agent-sandbox-core
             test-args: -- --test-threads=1
     steps:
       - uses: actions/checkout@v7
@@ -66,6 +63,4 @@ jobs:
       - name: Test the native sandbox
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         working-directory: crates/vanora-sandbox
-        run: >-
-          cargo test -p agent-sandbox ${{ matrix.packages }}
-          --locked --no-fail-fast ${{ matrix.test-args }}
+        run: cargo test --locked --no-fail-fast ${{ matrix.test-args }}
