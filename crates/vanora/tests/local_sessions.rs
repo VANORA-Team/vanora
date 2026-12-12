@@ -1474,12 +1474,9 @@ async fn rpc_goal_continuation_steers_a_prompt_typed_during_the_run() {
     );
     let ask = json!({"index":0,"id":"ask-one","type":"function","function":{"name":"ask",
         "arguments":json!({"questions":[{"question":"Which file should I use?"}],"blocking":true}).to_string()}});
-    let chunk = json!({"id":"fixture-tool","object":"chat.completion.chunk","model":MODEL,
-        "choices":[{"index":0,"delta":{"tool_calls":[ask]},"finish_reason":"tool_calls"}]});
-    let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-    next_request.write_all(format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
-    ).as_bytes()).await.unwrap();
+    write_fixture_reply(&mut next_request, json!({"tool_calls":[ask]}), "tool_calls")
+        .await
+        .unwrap();
     let ask_id = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let line = stdout.next_line().await.unwrap().expect("RPC output");
@@ -1591,6 +1588,239 @@ async fn json_retries_a_disconnected_stream_without_replaying_partial_answers() 
         .unwrap();
     assert_eq!(last_turn["message"]["content"][0]["text"], "recovered");
     Ok(())
+}
+
+// Exercise approval and execution in the same CLI session so a grant
+// leaking into the next command is observable.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result<()> {
+    let project = TestProject::new();
+    let home = project.1.canonicalize()?;
+    let workspace = project.0.canonicalize()?;
+    let probe = project
+        .binary_command()
+        .args(["sandbox", "--json", "status", "--workspace"])
+        .arg(&workspace)
+        .output()?;
+    let status: Value = serde_json::from_slice(&probe.stdout)?;
+    if status["isReady"] != true {
+        let reason = status["details"].as_str().unwrap_or_default();
+        assert!(
+            std::env::var("VANORA_SANDBOX_REQUIRE_E2E").as_deref() != Ok("1")
+                && reason.contains("Bubblewrap"),
+            "Linux sandbox prerequisites: {status}"
+        );
+        eprintln!("skipping Linux sandbox workload: {reason}");
+        return Ok(());
+    }
+    vanora::runtime::workspace_trust::WorkspaceTrustStore::new(home.join(".vanora"))
+        .set(&workspace, true)?;
+    fs::write(
+        home.join(".vanora/settings.json"),
+        r#"{"toolExposure":"full"}"#,
+    )?;
+    let source = home.join("input");
+    let output = home.join("output");
+    fs::create_dir(&source)?;
+    fs::create_dir(&output)?;
+    fs::write(source.join("data"), "fixture data")?;
+    let src = shell_words::quote(source.to_str().unwrap());
+    let dst = shell_words::quote(output.to_str().unwrap());
+    let copy = json!({
+        "command":format!("test ! -w {src}/data && cat {src}/data > {dst}/copy"),
+        "sandboxPermissions":"with_additional_permissions",
+        "justification":"Copy the fixture into the output directory",
+        "additionalPermissions":{"fileSystem":{"readRoots":[source, source], "writeRoots":[output]}}
+    });
+    let scope = json!({
+        "fileSystem":{"readRoots":[source], "writeRoots":[output]},
+        "network":{"domains":[]}
+    });
+    // Strict providers send null for omitted optional fields. An ordinary
+    // command must still run with the default sandbox after the scoped one.
+    let follow_up = json!({
+        "command":format!("test ! -e {src}/data && test ! -e {dst}/copy && echo isolated"),
+        "sandboxPermissions":null,
+        "additionalPermissions":null
+    });
+    // A script discovers the same scope and needs its own approval even
+    // when repeating an already approved command verbatim.
+    let scripted = json!({"code": format!(
+        "const declaration = await describeTool('bash'); \
+         if (!declaration.includes('additionalPermissions')) throw Error('missing resource schema'); \
+         return await tools.bash({copy});"
+    )});
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let models = project.write_model_config_at(&format!("http://{}/v1", listener.local_addr()?));
+    let mut config: Value = serde_json::from_slice(&fs::read(&models)?)?;
+    config["providers"][PROVIDER]["models"][0]["compat"] = json!({"supportsStrictMode":true});
+    fs::write(&models, config.to_string())?;
+    let mut child = project.spawn_rpc(
+        &[
+            "--provider",
+            PROVIDER,
+            "--model",
+            MODEL,
+            "--permissions",
+            "ask-for-approval",
+        ],
+        &models,
+    );
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    stdin
+        .write_all(b"{\"type\":\"prompt\",\"message\":\"Copy the fixture and check access\"}\n")
+        .await?;
+
+    let cases = [
+        ("approved", &copy, Some("allow_scoped_once"), None),
+        ("ordinary", &follow_up, None, None),
+        ("denied", &scripted, Some("deny"), Some("approval_denied")),
+        (
+            "replaced",
+            &copy,
+            Some("allow_scoped_once"),
+            Some("grant_expired"),
+        ),
+    ];
+    let provider = async {
+        for (id, args, _, _) in cases {
+            let mut socket = listener.accept().await?.0;
+            let request = read_fixture_request(&mut socket).await;
+            if id == "approved" {
+                let bash = &request["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|tool| tool["function"]["name"] == "bash")
+                    .unwrap()["function"];
+                assert_eq!(bash["strict"], true);
+                let properties = &bash["parameters"]["properties"];
+                assert!(
+                    properties["sandboxPermissions"]["anyOf"][0]["enum"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("with_additional_permissions"))
+                );
+                let extra = &properties["additionalPermissions"]["anyOf"][0]["properties"];
+                let roots = &extra["fileSystem"]["anyOf"][0]["properties"];
+                for field in ["readRoots", "writeRoots"] {
+                    assert_eq!(roots[field]["anyOf"][0]["type"], "array");
+                }
+                assert!(extra.get("network").is_none());
+                let snapshot = request["messages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|message| message["role"] == "system")
+                    .filter_map(|message| message["content"].as_str())
+                    .find_map(|prompt| prompt.split_once("<sandbox_capabilities>"))
+                    .expect("system prompt with sandbox capabilities")
+                    .1
+                    .split_once("</sandbox_capabilities>")
+                    .unwrap()
+                    .0;
+                let capabilities: Value = serde_json::from_str(snapshot)?;
+                assert_eq!(
+                    capabilities["requestable"],
+                    json!({
+                        "readRoots":true, "writeRoots":true, "domains":false
+                    })
+                );
+                assert_eq!(capabilities["effective"]["network"], "offline");
+            }
+            let name = if id == "denied" { "codemode" } else { "bash" };
+            let call = json!({"index":0,"id":id,"type":"function","function":{
+                "name":name,"arguments":args.to_string()
+            }});
+            write_fixture_reply(&mut socket, json!({"tool_calls":[call]}), "tool_calls").await?;
+        }
+        let mut socket = listener.accept().await?.0;
+        read_fixture_request(&mut socket).await;
+        write_fixture_reply(&mut socket, json!({"content":"Done"}), "stop").await?;
+        anyhow::Ok(())
+    };
+    let client = async {
+        for (id, _, mut pending, error) in cases {
+            let event = loop {
+                let line = stdout.next_line().await?.expect("RPC output");
+                let record: Value = serde_json::from_str(&line)?;
+                match record["type"].as_str() {
+                    Some("interaction_request") => {
+                        let kind = &record["kind"];
+                        assert_eq!(kind["owner_only"], true, "{record}");
+                        let input = &kind["input"];
+                        assert_eq!(input["command"], copy["command"]);
+                        assert_eq!(input["additionalPermissions"], scope);
+                        let approval = &input["approvalScope"];
+                        assert_eq!(approval["workspace"], json!(workspace));
+                        assert_eq!(approval["mode"], "workspace-write");
+                        assert_eq!(approval["backend"], "bubblewrap-seccomp");
+                        assert!(
+                            approval["policyVersion"]
+                                .as_str()
+                                .is_some_and(|s| !s.is_empty())
+                        );
+                        if id == "replaced" {
+                            // A different directory now occupies the approved path.
+                            fs::rename(&output, home.join("old-output"))?;
+                            fs::create_dir(&output)?;
+                        }
+                        let value = pending.take().expect("unexpected approval");
+                        let reply = json!({"type":"interaction_response","id":record["id"],
+                        "response":{"type":"permission","value":value}});
+                        stdin.write_all(format!("{reply}\n").as_bytes()).await?;
+                    }
+                    Some("tool_execution_end") => break record,
+                    Some("response") if record["success"] == false => panic!("{record}"),
+                    Some("agent_error" | "agent_end") => panic!("missing {id} result: {record}"),
+                    _ => {}
+                }
+            };
+            assert_eq!(event["toolCallId"], id);
+            assert_eq!(event["isError"], error.is_some(), "{event}");
+            assert!(pending.is_none(), "missing {id} approval: {event}");
+            let result = &event["result"];
+            let text = result["content"][0]["text"].as_str().unwrap();
+            if let Some(code) = error {
+                assert!(text.contains(code), "{event}");
+                assert!(!output.join("copy").exists());
+                assert!(!home.join("old-output/copy").exists());
+            } else if id == "approved" {
+                assert_eq!(result["details"]["effectiveAdditionalPermissions"], scope);
+                assert_eq!(fs::read_to_string(output.join("copy"))?, "fixture data");
+            } else {
+                assert!(text.contains("isolated"), "{event}");
+                fs::remove_file(output.join("copy"))?;
+            }
+        }
+        loop {
+            let line = stdout.next_line().await?.expect("RPC output");
+            if serde_json::from_str::<Value>(&line)?["type"] == "agent_end" {
+                break;
+            }
+        }
+        anyhow::Ok(())
+    };
+    tokio::try_join!(provider, client)?;
+    drop(stdin);
+    successful_stdout(child.wait_with_output().await?);
+    Ok(())
+}
+
+async fn write_fixture_reply(
+    socket: &mut tokio::net::TcpStream,
+    delta: Value,
+    reason: &str,
+) -> std::io::Result<()> {
+    let chunk = json!({"id":"fixture-tool","object":"chat.completion.chunk","model":MODEL,
+        "choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+    let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+    socket.write_all(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+    ).as_bytes()).await
 }
 
 async fn read_fixture_request(socket: &mut tokio::net::TcpStream) -> Value {

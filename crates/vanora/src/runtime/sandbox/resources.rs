@@ -442,6 +442,80 @@ pub(crate) struct Requestable {
 }
 
 impl SessionPermissions {
+    pub(crate) fn sandbox_capabilities(&self, interactive: bool) -> Option<Value> {
+        let mode = self.effective_sandbox_mode();
+        if mode == SandboxMode::DangerFullAccess {
+            return None;
+        }
+        if self.sandbox_refusal.is_some() {
+            return Some(json!({
+                "backend":backend_name(), "policyVersion":null,
+                "supported":{"readRoots":false,"writeRoots":false,"domains":false,"offline":false,
+                    "unrestricted":false,"privateTemp":false},
+                "requestable":Requestable::default(),
+                "effective":{"mode":mode,"network":null,"toolRootCount":0},
+                "limitations":["Sandbox unavailable. Restricted commands cannot start."]
+            }));
+        }
+        let host = self.sandbox_authority.as_ref()?;
+        let requestable = if interactive {
+            self.requestable()
+        } else {
+            Requestable::default()
+        };
+        Some(host.capabilities(mode, requestable))
+    }
+
+    /// A catalog can survive several changes of mode during the same turn.
+    /// Remove the previous grant shape before adding the current one.
+    pub(crate) fn apply_sandbox_tools(
+        &self,
+        specs: &mut [crate::runtime::model::ToolSpec],
+        interactive: bool,
+    ) {
+        let Some(bash) = specs.iter_mut().find(|spec| spec.name == "bash") else {
+            return;
+        };
+        let Some(props) = bash.input_schema["properties"].as_object_mut() else {
+            return;
+        };
+        props.remove("additionalPermissions");
+        let Some(modes) = props
+            .get_mut("sandboxPermissions")
+            .and_then(|v| v["enum"].as_array_mut())
+        else {
+            return;
+        };
+        modes.retain(|v| v != SCOPED);
+        let allowed = self.requestable();
+        if !interactive || !(allowed.read_roots || allowed.write_roots || allowed.domains) {
+            return;
+        }
+        modes.push(json!(SCOPED));
+        let mut resources = json!({});
+        if allowed.read_roots || allowed.write_roots {
+            let mut fs = json!({});
+            let roots = json!({"type":"array","items":{"type":"string","minLength":1},
+                "description":"Absolute paths of existing directories outside the workspace."});
+            if allowed.read_roots {
+                fs["readRoots"] = roots.clone();
+            }
+            if allowed.write_roots {
+                fs["writeRoots"] = roots;
+            }
+            resources["fileSystem"] =
+                json!({"type":"object","properties":fs,"additionalProperties":false});
+        }
+        if allowed.domains {
+            resources["network"] = json!({"type":"object","additionalProperties":false,
+                "properties":{"domains":{"type":"array","items":{"type":"string","minLength":1},
+                    "description":"Exact DNS names, optionally with a port. Defaults to port 443."}}});
+        }
+        props.insert("additionalPermissions".to_owned(),json!({"type":"object",
+            "description":"Use with_additional_permissions and a non-empty justification to request these resources for this sandboxed command only. Omit prefixRule and desktopSessionId.",
+            "properties":resources,"additionalProperties":false}));
+    }
+
     pub(crate) fn requestable(&self) -> Requestable {
         let Some(host) = self.sandbox_authority.as_ref() else {
             return Requestable::default();

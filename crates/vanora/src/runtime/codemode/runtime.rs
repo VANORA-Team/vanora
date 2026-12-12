@@ -296,6 +296,8 @@ pub(crate) async fn execute(
         Ok(definitions) => definitions,
         Err(error) => return error_result(format!("codemode tool setup failed: {error:#}")),
     };
+    // describeTool and searchTools must see the same resources as the model.
+    permissions.apply_sandbox_tools(&mut definitions, interaction.is_some());
     if !permissions.web_search.enabled() {
         definitions.retain(|tool| tool.name != "web_search");
     }

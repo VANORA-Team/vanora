@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use crate::runtime::model::ToolSpec;
+use crate::runtime::{model::ToolSpec, permissions::SessionPermissions};
 
 /// The default system prompt before its sentence about the shell.
 const SYSTEM_PROMPT_BEFORE_SHELL: &str = concat!(
@@ -44,6 +44,33 @@ pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> Str
     prompt.push_str("\n\n");
     prompt.push_str(NO_IDLE_WAITING);
     prompt
+}
+
+/// Keep the model's permissions in sync with the shell schema. The snapshot
+/// contains capability flags, not the host's lists of private paths.
+pub(crate) fn append_sandbox_capabilities(
+    prompt: &mut String,
+    permissions: &SessionPermissions,
+    interactive: bool,
+) {
+    let Some(snapshot) = permissions.sandbox_capabilities(interactive) else {
+        return;
+    };
+    prompt.push_str("\n\n<sandbox_capabilities>");
+    prompt.push_str(&snapshot.to_string());
+    prompt.push_str("</sandbox_capabilities>");
+    if snapshot["requestable"]
+        .as_object()
+        .is_some_and(|flags| flags.values().any(|enabled| enabled == true))
+    {
+        prompt.push_str(
+            "\nUse the default sandbox when possible. For one command that needs extra access, \
+             set `sandboxPermissions` to `with_additional_permissions`, explain why in `justification`, \
+             and include only the needed requestable resources in `additionalPermissions`. \
+             This requires one-time approval and keeps the command sandboxed. Omit `prefixRule` \
+             and `desktopSessionId`. A denial does not authorize an unconfined retry.",
+        );
+    }
 }
 
 /// The system prompt used when no custom prompt replaces it. It names the

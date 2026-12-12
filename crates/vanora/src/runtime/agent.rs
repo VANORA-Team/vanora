@@ -18,7 +18,9 @@ pub(crate) use context::{
     context_checkpoint_index, context_projection, request_context_messages,
 };
 pub(crate) use retry::{RetryPolicy, is_permanent_provider_limit_error};
-pub(crate) use system_prompt::{build_system_prompt, default_system_prompt, model_system_prompt};
+pub(crate) use system_prompt::{
+    append_sandbox_capabilities, build_system_prompt, default_system_prompt, model_system_prompt,
+};
 pub(crate) use tool_catalog::ModelToolCatalog;
 #[cfg(test)]
 pub(crate) use tool_catalog::current_model_tool_specs;
@@ -827,6 +829,9 @@ async fn run_prompt_body(
         if let Some(control) = live_goals {
             control.begin_request(goal);
         }
+        // The catalog outlives a turn. Rebuild the shell schema after a
+        // permission change and before rendering any nested declarations.
+        catalog.apply_sandbox_tools(permissions, interaction.is_some());
         let mut tool_specs = catalog.visible(
             messages,
             mcp,
@@ -942,6 +947,9 @@ async fn run_prompt_body(
                     prompt.push_str("\n\n");
                     prompt.push_str(&goal_context);
                 }
+            }
+            if catalog.exposes_shell(tools) {
+                append_sandbox_capabilities(&mut prompt, permissions, interaction.is_some());
             }
             if multi_user_mode != crate::runtime::multi_user::SuperAgentTurnMode::SingleUser {
                 let participants = multi_user

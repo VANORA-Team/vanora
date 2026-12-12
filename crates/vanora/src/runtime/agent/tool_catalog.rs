@@ -9,6 +9,7 @@ use crate::runtime::{
     CodeModeMode, ToolWorkspace,
     mcp::McpClientManager,
     model::{Message, ToolSpec},
+    permissions::SessionPermissions,
     plugins::PluginManager,
     tools,
 };
@@ -137,6 +138,26 @@ impl ModelToolCatalog {
 
     pub(crate) fn disable_web_search(&mut self) {
         self.remove("web_search");
+    }
+
+    pub(crate) fn apply_sandbox_tools(
+        &mut self,
+        permissions: &SessionPermissions,
+        interactive: bool,
+    ) {
+        permissions.apply_sandbox_tools(&mut self.direct, interactive);
+        // In scripts-only mode the model learns the shell signature from
+        // CodeMode's nested tool declarations instead of a top-level tool.
+        if self.codemode_mode == CodeModeMode::Only {
+            permissions.apply_sandbox_tools(&mut self.codemode_tools, interactive);
+        }
+    }
+
+    pub(super) fn exposes_shell(&self, visible: &[ToolSpec]) -> bool {
+        visible.iter().any(|tool| tool.name == "bash")
+            || (self.codemode_mode == CodeModeMode::Only
+                && visible.iter().any(|tool| tool.name == "codemode")
+                && self.codemode_tools.iter().any(|tool| tool.name == "bash"))
     }
 
     pub(crate) fn remove(&mut self, name: &str) {

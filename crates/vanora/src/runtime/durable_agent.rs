@@ -357,15 +357,25 @@ impl Runtime {
             .mcp
             .connect(&state.tool_runtime.permissions, None)
             .await;
-        let tool_specs = model_tool_specs(
+        let mut tool_specs = model_tool_specs(
             &messages,
             &state.mcp,
             state.tool_runtime.permissions.web_search.enabled(),
             state.tool_runtime.permissions.action_review.enabled(),
         )?;
 
+        // Durable executions have no interactive approval channel.
+        state
+            .tool_runtime
+            .permissions
+            .apply_sandbox_tools(&mut tool_specs, false);
         let base = agent::model_system_prompt(&self.system_prompt, &tool_specs);
-        let system_prompt = active_system_prompt(&base, &state.tool_runtime.permissions);
+        let mut system_prompt = active_system_prompt(&base, &state.tool_runtime.permissions);
+        agent::append_sandbox_capabilities(
+            &mut system_prompt,
+            &state.tool_runtime.permissions,
+            false,
+        );
         let mut cancellation = request.cancellation.clone();
         let started = Instant::now();
         let mut streamed_text = String::new();

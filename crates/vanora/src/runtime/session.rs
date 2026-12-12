@@ -778,6 +778,7 @@ impl AgentSession {
             self.compact_tool_catalog(),
         )?;
         catalog.restrict_to_workspace(&self.tool_workspace);
+        catalog.apply_sandbox_tools(&self.permission, self.interaction.is_some());
         if !self.permission.action_review.enabled() {
             catalog.remove(crate::runtime::action_review::TOOL_NAME);
         }
@@ -1375,6 +1376,11 @@ impl AgentSession {
         let tools = self.model_tool_specs()?;
         let base = agent::model_system_prompt(&base, &tools);
         let mut system_prompt = active_system_prompt(&base, &self.permission);
+        agent::append_sandbox_capabilities(
+            &mut system_prompt,
+            &self.permission,
+            self.interaction.is_some(),
+        );
         if let Some(goal_context) = self.goal.request_context() {
             system_prompt.push_str("\n\n");
             system_prompt.push_str(&goal_context);
