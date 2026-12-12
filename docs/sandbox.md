@@ -240,8 +240,13 @@ requests.
 ## Windows commands, tool roots, and Git
 
 Windows AppContainer sessions use Windows PowerShell 5.1 for shell commands,
-including approved escalations. Unconfined sessions prefer Git Bash and fall
-back to Windows PowerShell. Add specific user tool directories (such as
+including approved escalations. Inside the AppContainer, PowerShell runs in a
+multithreaded apartment (MTA) by default. COM components that require a
+single-threaded apartment may be incompatible. Approved escalations run
+outside the AppContainer with PowerShell's usual threading model.
+
+Unconfined sessions prefer Git Bash and fall back to Windows PowerShell.
+Add specific user tool directories (such as
 `~\.cargo\bin`) to `toolRoots` when commands need binaries outside the workspace.
 
 For Git ownership checks inside the AppContainer, Vanora injects a command-only
