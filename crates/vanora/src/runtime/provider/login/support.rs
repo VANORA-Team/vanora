@@ -204,6 +204,15 @@ pub(super) fn open_browser(url: &str) {
     {
         return;
     }
+    #[cfg(target_os = "android")]
+    let mut command = {
+        if !crate::runtime::termux::is_termux() {
+            return;
+        }
+        let mut command = std::process::Command::new("termux-open-url");
+        command.arg(&url);
+        command
+    };
     #[cfg(target_os = "linux")]
     let mut command = {
         let mut command = std::process::Command::new("xdg-open");
@@ -222,7 +231,12 @@ pub(super) fn open_browser(url: &str) {
         command.args(["url.dll,FileProtocolHandler", url.as_str()]);
         command
     };
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    )))]
     let mut command = {
         let mut command = std::process::Command::new("true");
         command.arg(&url);
@@ -337,17 +351,15 @@ fn is_ipv6_unavailable(error: &std::io::Error) -> bool {
     ) {
         return true;
     }
-    #[cfg(target_os = "linux")]
-    const EAFNOSUPPORT: i32 = 97;
-    #[cfg(target_os = "macos")]
-    const EAFNOSUPPORT: i32 = 47;
+    #[cfg(unix)]
+    const EAFNOSUPPORT: i32 = libc::EAFNOSUPPORT;
     #[cfg(windows)]
     const EAFNOSUPPORT: i32 = 10047;
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[cfg(any(unix, windows))]
     {
         error.raw_os_error() == Some(EAFNOSUPPORT)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[cfg(not(any(unix, windows)))]
     {
         false
     }

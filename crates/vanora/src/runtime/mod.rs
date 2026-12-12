@@ -53,6 +53,7 @@ mod provider;
 mod queue;
 mod rpc_bash;
 mod sandbox;
+pub(crate) use sandbox::OS_SANDBOX_DISABLED;
 pub use sandbox::admin as sandbox_admin;
 #[cfg(target_os = "linux")]
 pub use sandbox::{is_linux_sandbox_runner_invocation, register_builtin_linux_runner};
@@ -78,6 +79,7 @@ pub mod subagent_runtime;
 mod subagent_workspace;
 pub mod subagents;
 mod team;
+pub(crate) mod termux;
 pub mod todo;
 mod tool_command;
 mod tool_fs;

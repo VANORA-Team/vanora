@@ -210,6 +210,29 @@ fn send_native_notification(notification: &TaskCompletionNotification) -> bool {
     )
 }
 
+#[cfg(target_os = "android")]
+fn send_native_notification(notification: &TaskCompletionNotification) -> bool {
+    if !super::termux::is_termux() {
+        return false;
+    }
+    spawn_silent(
+        "termux-notification",
+        &[
+            "--title".to_owned(),
+            notification.title.clone(),
+            "--content".to_owned(),
+            notification.message.clone(),
+        ],
+    ) || spawn_silent(
+        "termux-toast",
+        &[format!(
+            "{}: {}",
+            notification.title,
+            notification.message.replace('\n', " ")
+        )],
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn send_native_notification(notification: &TaskCompletionNotification) -> bool {
     let title = apple_script_string(&notification.title);
@@ -246,7 +269,12 @@ fn send_native_notification(notification: &TaskCompletionNotification) -> bool {
     )
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows"
+)))]
 fn send_native_notification(_notification: &TaskCompletionNotification) -> bool {
     false
 }

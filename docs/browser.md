@@ -11,6 +11,9 @@ transcripts that still use `browser` keep working and are treated as
 requests (`browser_start`, `browser_status`, and `browser_stop`) keep their
 names because they are not tool calls.
 
+[Termux](termux.md) can open links in the Android browser. Managed Chromium
+and Firefox sessions require a supported desktop runtime.
+
 ## Agent workflow
 
 Supported actions are listing, opening, navigating, and closing tabs, snapshots,

@@ -489,7 +489,7 @@ fn delegated_sandbox_escalation_waits_for_requester_decisions() {
             client.host_task_submit(&id, &request).await.unwrap();
             let running = wait_started(&client, &id).await;
             let working_directory = Path::new(&running.checkout).join(WORKING_DIRECTORY);
-            if cfg!(any(windows, target_os = "macos")) {
+            if !cfg!(target_os = "linux") {
                 let finished = wait_terminal(&client, &id).await;
                 assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
                 assert_eq!(finished.result.as_deref(), Some(RESULT));
@@ -764,7 +764,7 @@ fn directory_task_runs_in_place_without_copy_or_review() {
             assert!(!finished.changes_available);
             assert!(!target.join(".vanora/host-tasks").exists());
             assert!(!startup.join("result.txt").exists());
-            if cfg!(any(windows, target_os = "macos")) {
+            if !cfg!(target_os = "linux") {
                 assert!(!target.join("result.txt").exists());
             } else {
                 assert_eq!(
@@ -786,7 +786,7 @@ fn directory_task_runs_in_place_without_copy_or_review() {
                 .unwrap();
             assert_eq!(status.path, directory);
             assert_eq!(status.trusted, Some(false));
-            let expected_mode = if cfg!(any(windows, target_os = "macos")) {
+            let expected_mode = if !cfg!(target_os = "linux") {
                 SandboxMode::ReadOnly
             } else {
                 SandboxMode::WorkspaceWrite
@@ -844,7 +844,7 @@ async fn direct_model_reply(
         .find(|message| message["tool_call_id"] == "direct_write")
     {
         let content = tool["content"].to_string();
-        if cfg!(any(windows, target_os = "macos")) {
+        if !cfg!(target_os = "linux") {
             assert!(
                 content.contains("read-only sandbox denies file writes"),
                 "{tool:?}"
@@ -1473,7 +1473,7 @@ async fn escalation_model_reply(
         .collect::<Vec<_>>();
     if let Some(first) = results.first() {
         let content = first["content"].to_string();
-        if cfg!(any(windows, target_os = "macos")) {
+        if !cfg!(target_os = "linux") {
             assert!(content.contains(ESCALATION_OUTPUT), "{content}");
         } else if !sandbox_ready {
             assert!(

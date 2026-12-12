@@ -361,6 +361,54 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # Android uses Bionic and the NDK, so the Linux ARM64 binary cannot run in Termux.
+  termux-build:
+    name: Termux build (aarch64-linux-android)
+    needs: source-checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      TARGET: aarch64-linux-android
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: ${{ env.VANORA_RUST_TOOLCHAIN }}
+          targets: ${{ env.TARGET }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - name: Install libclang for QuickJS bindings
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends libclang-dev
+      - name: Build Termux release with the runner's Android NDK
+        run: bash scripts/build-termux.sh
+      - name: Verify Android binary and package Termux archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          binary="target/$TARGET/release/vanora"
+          readelf -h "$binary" | grep -E 'Machine: +AArch64'
+          readelf -l "$binary" | grep -F 'Requesting program interpreter: /system/bin/linker64'
+          staging=$(mktemp -d)
+          trap 'rm -rf "$staging"' EXIT
+          install -m 755 "$binary" "$staging/vanora"
+          python3 scripts/release-metadata.py "$staging" --termux
+          tar -czf "target/vanora-$TARGET.tar.gz" -C "$staging" \
+            vanora LICENSE THIRD_PARTY_NOTICES.md SOURCE.txt third-party-licenses
+      - name: Upload Termux archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vanora-${{ env.TARGET }}
+          path: target/vanora-${{ env.TARGET }}.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
   # Windows
   windows-checks:
     if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)

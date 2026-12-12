@@ -12,7 +12,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat&colorA=222222&logo=rust&logoColor=white" alt="Rust Edition 2024" />
-  <img src="https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-3B82F6?style=flat&colorA=222222" alt="Linux, macOS, Windows" />
+  <img src="https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows%20%C2%B7%20Termux-3B82F6?style=flat&colorA=222222" alt="Linux、macOS、Windows、Termux" />
   <img src="https://img.shields.io/badge/sandbox-Linux%20NS%20%7C%20Windows%20AppContainer-2DD4BF?style=flat&colorA=222222" alt="OS Sandbox" />
   <img src="https://img.shields.io/badge/codemode-rquickjs-A855F7?style=flat&colorA=222222" alt="Embedded QuickJS CodeMode" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-58A6FF?style=flat&colorA=222222" alt="GPL-3.0-or-later License" /></a>
@@ -34,6 +34,8 @@ cargo build --release --locked -p vanora --bin vanora
 ```
 
 在 Linux 与 Windows 上，`vanora` / `vanora.exe` 内置沙箱运行时。Windows 按需以当前用户启动 AppContainer。详见[沙箱构建说明](docs/sandbox.md#building-from-source)。
+
+Android ARM64 设备请使用 [Termux 专用构建](docs/termux.md)，可下载 CI 产物或从源码编译。
 
 在项目目录运行 `vanora`，进入后使用 `/login`（API Key 或内置 OAuth）、`/model` 和 `/thinking`。
 输入 `/exit` 或 `/quit` 即可退出 TUI。
@@ -87,7 +89,7 @@ _[嵌入式 CodeMode](docs/codemode.md)_
 
 ### 05 · 系统级 Shell 沙箱与细粒度权限控制
 
-Linux 上，Agent 的 `bash` 和手动输入的 `!` 命令使用独立命名空间。Windows 使用 AppContainer。macOS 暂无系统沙箱，新会话默认只读。用 `--sandbox-mode` 和 `--approval-policy` 分别设置隔离级别和确认策略，也可以用 `/permissions` 切换预设。Workspace Trust 管理仓库配置的信任。
+Linux 上，Agent 的 `bash` 和手动输入的 `!` 命令使用独立命名空间。Windows 使用 AppContainer。macOS 和 Android 没有命令级系统沙箱，新会话默认使用 `full-access`，Shell 命令以当前用户权限执行。用 `--sandbox-mode` 和 `--approval-policy` 分别设置隔离级别和确认策略，也可以用 `/permissions` 切换预设。Workspace Trust 管理仓库配置的信任。
 
 ![跑 Shell 命令前先弹出权限确认，放行后在系统沙箱里安全执行。](assets/screenshots/tui-permissions.gif)
 

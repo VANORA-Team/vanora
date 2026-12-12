@@ -59,7 +59,7 @@ fn busy_percent((start, start_idle): (u64, u64), (end, end_idle): (u64, u64)) ->
         .and_then(|percent| percent.try_into().ok())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod platform {
     use super::*;
     use std::{collections::HashSet, fs};
@@ -300,7 +300,12 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    windows
+)))]
 mod platform {
     use super::*;
 

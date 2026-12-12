@@ -130,6 +130,7 @@ pub(crate) fn osc8_label(url: &str, label: &str) -> Option<String> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum OpenPlatform {
     Linux,
+    Termux,
     MacOs,
     Windows,
 }
@@ -147,6 +148,10 @@ fn open_command(platform: OpenPlatform, url: &str) -> OpenCommand<'_> {
             program: "xdg-open",
             args: vec![url],
         },
+        OpenPlatform::Termux => OpenCommand {
+            program: "termux-open-url",
+            args: vec![url],
+        },
         OpenPlatform::MacOs => OpenCommand {
             program: "open",
             args: vec![url],
@@ -158,13 +163,15 @@ fn open_command(platform: OpenPlatform, url: &str) -> OpenCommand<'_> {
     }
 }
 
-fn current_platform() -> OpenPlatform {
-    if cfg!(target_os = "macos") {
-        OpenPlatform::MacOs
+fn current_platform() -> Option<OpenPlatform> {
+    if cfg!(target_os = "android") {
+        crate::runtime::termux::is_termux().then_some(OpenPlatform::Termux)
+    } else if cfg!(target_os = "macos") {
+        Some(OpenPlatform::MacOs)
     } else if cfg!(target_os = "windows") {
-        OpenPlatform::Windows
+        Some(OpenPlatform::Windows)
     } else {
-        OpenPlatform::Linux
+        Some(OpenPlatform::Linux)
     }
 }
 
@@ -204,10 +211,13 @@ fn browser_command_from_env(value: Option<&OsStr>) -> Option<OsString> {
 /// Plain SSH, WezTerm remote mux, and headless Linux sessions without a bridge
 /// return `false` so clicks and `/login` avoid spawning a dead remote opener.
 pub(crate) fn can_open_browser_locally() -> bool {
-    can_open_browser_with_env(|name| env::var_os(name), cfg!(target_os = "linux"))
+    can_open_browser_with_env(|name| env::var_os(name), current_platform())
 }
 
-fn can_open_browser_with_env(read_env: impl Fn(&str) -> Option<OsString>, is_linux: bool) -> bool {
+fn can_open_browser_with_env(
+    read_env: impl Fn(&str) -> Option<OsString>,
+    platform: Option<OpenPlatform>,
+) -> bool {
     let has_non_empty = |name: &str| read_env(name).is_some_and(|value| !value.is_empty());
     if browser_command_from_env(read_env("BROWSER").as_deref()).is_some()
         || has_non_empty("VSCODE_IPC_HOOK_CLI")
@@ -229,8 +239,8 @@ fn can_open_browser_with_env(read_env: impl Fn(&str) -> Option<OsString>, is_lin
     }) {
         return false;
     }
-    if is_linux {
-        let has_local_display = [
+    match platform {
+        Some(OpenPlatform::Linux) => [
             "DISPLAY",
             "WAYLAND_DISPLAY",
             "TERMUX_VERSION",
@@ -238,12 +248,10 @@ fn can_open_browser_with_env(read_env: impl Fn(&str) -> Option<OsString>, is_lin
             "WSL_INTEROP",
         ]
         .into_iter()
-        .any(has_non_empty);
-        if !has_local_display {
-            return false;
-        }
+        .any(has_non_empty),
+        Some(OpenPlatform::Termux | OpenPlatform::MacOs | OpenPlatform::Windows) => true,
+        None => false,
     }
-    true
 }
 
 /// Whether opening an OSC 8 link directly from the terminal requires holding
@@ -252,16 +260,19 @@ fn can_open_browser_with_env(read_env: impl Fn(&str) -> Option<OsString>, is_lin
 /// defaults to `SHIFT`), and over remote SSH without a browser bridge only the
 /// outer terminal can open links locally.
 pub(crate) fn uses_shift_click_to_open() -> bool {
-    uses_shift_click_with_env(|name| env::var_os(name), cfg!(target_os = "linux"))
+    uses_shift_click_with_env(|name| env::var_os(name), current_platform())
 }
 
-fn uses_shift_click_with_env(read_env: impl Fn(&str) -> Option<OsString>, is_linux: bool) -> bool {
+fn uses_shift_click_with_env(
+    read_env: impl Fn(&str) -> Option<OsString>,
+    platform: Option<OpenPlatform>,
+) -> bool {
     let is_wezterm = read_env("TERM_PROGRAM")
         .and_then(|value| value.into_string().ok())
         .is_some_and(|value| value.eq_ignore_ascii_case("WezTerm"))
         || read_env("WEZTERM_EXECUTABLE").is_some_and(|value| !value.is_empty())
         || read_env("WEZTERM_UNIX_SOCKET").is_some_and(|value| !value.is_empty());
-    is_wezterm || !can_open_browser_with_env(&read_env, is_linux)
+    is_wezterm || !can_open_browser_with_env(&read_env, platform)
 }
 
 fn launch_url(url: &str) -> Result<(), String> {
@@ -277,7 +288,9 @@ fn launch_url(url: &str) -> Result<(), String> {
     {
         return Ok(());
     }
-    let command = open_command(current_platform(), url);
+    let platform =
+        current_platform().ok_or("Opening links on Android requires Termux or BROWSER")?;
+    let command = open_command(platform, url);
     Command::new(command.program)
         .env_remove(crate::runtime::OSC7577_TOKEN_ENV)
         .args(&command.args)
@@ -378,6 +391,13 @@ mod tests {
             }
         );
         assert_eq!(
+            open_command(OpenPlatform::Termux, "https://example.com"),
+            OpenCommand {
+                program: "termux-open-url",
+                args: vec!["https://example.com"],
+            }
+        );
+        assert_eq!(
             open_command(OpenPlatform::MacOs, "https://example.com"),
             OpenCommand {
                 program: "open",
@@ -405,9 +425,15 @@ mod tests {
             }
         }
 
+        let linux = Some(OpenPlatform::Linux);
+        assert!(can_open_browser_with_env(
+            lookup(&[]),
+            Some(OpenPlatform::Termux)
+        ));
+        assert!(!can_open_browser_with_env(lookup(&[]), None));
         assert!(!can_open_browser_with_env(
             lookup(&[("SSH_CONNECTION", "1 2 3 4"), ("DISPLAY", ":0")]),
-            true
+            linux
         ));
         assert!(can_open_browser_with_env(
             lookup(&[
@@ -417,49 +443,49 @@ mod tests {
                     "/usr/lib/code-server/lib/vscode/bin/helpers/browser.sh"
                 ),
             ]),
-            true
+            linux
         ));
         assert!(can_open_browser_with_env(
             lookup(&[
                 ("SSH_CONNECTION", "1 2 3 4"),
                 ("VSCODE_IPC_HOOK_CLI", "/tmp/vscode-ipc.sock"),
             ]),
-            true
+            linux
         ));
         assert!(!can_open_browser_with_env(
             lookup(&[
                 ("WEZTERM_UNIX_SOCKET", "/run/user/1000/wezterm/sock"),
                 ("DISPLAY", ":0"),
             ]),
-            true
+            linux
         ));
         assert!(can_open_browser_with_env(
             lookup(&[
                 ("WEZTERM_UNIX_SOCKET", "/run/user/1000/wezterm/gui-sock-123"),
                 ("DISPLAY", ":0"),
             ]),
-            true
+            linux
         ));
-        assert!(!can_open_browser_with_env(lookup(&[]), true));
+        assert!(!can_open_browser_with_env(lookup(&[]), linux));
         assert!(can_open_browser_with_env(
             lookup(&[("WSL_DISTRO_NAME", "Ubuntu")]),
-            true
+            linux
         ));
 
         assert!(uses_shift_click_with_env(
             lookup(&[("TERM_PROGRAM", "WezTerm"), ("DISPLAY", ":0")]),
-            true
+            linux
         ));
         assert!(uses_shift_click_with_env(
             lookup(&[("SSH_TTY", "/dev/pts/0")]),
-            true
+            linux
         ));
         assert!(!uses_shift_click_with_env(
             lookup(&[
                 ("TERM_PROGRAM", "vscode"),
                 ("VSCODE_IPC_HOOK_CLI", "/tmp/vscode-ipc.sock"),
             ]),
-            true
+            linux
         ));
     }
 }

@@ -61,9 +61,16 @@ use crate::runtime::permissions::SandboxMode;
 use pool::SandboxPool;
 use runtime::Overrides;
 
-pub(crate) const MACOS_SANDBOX_DISABLED: bool = cfg!(target_os = "macos");
-pub(crate) const MACOS_SANDBOX_DISABLED_MESSAGE: &str =
-    "OS sandbox is temporarily disabled on macOS";
+// Only hosts with a command sandbox can enforce workspace-write. A failed
+// sandbox probe on a supported host must never change its startup permissions.
+pub(crate) const OS_SANDBOX_DISABLED: bool = !cfg!(any(target_os = "linux", windows));
+pub(crate) const OS_SANDBOX_DISABLED_MESSAGE: &str = if cfg!(target_os = "android") {
+    "Android provides app isolation only. Vanora cannot sandbox individual commands"
+} else if cfg!(target_os = "macos") {
+    "OS sandbox is temporarily disabled on macOS"
+} else {
+    "No OS sandbox is available on this platform"
+};
 
 /// `~/.vanora/sandbox.json` as read by this executor.
 ///
@@ -465,10 +472,10 @@ pub(crate) fn refuse_unconfined_commands(error: anyhow::Error) -> Arc<dyn ToolCo
     })
 }
 
-pub(crate) fn refuse_restricted_shell_on_macos() -> Arc<dyn ToolCommandExecutor> {
+pub(crate) fn refuse_restricted_shell_without_sandbox() -> Arc<dyn ToolCommandExecutor> {
     Arc::new(RefusedCommandExecutor {
         reason: format!(
-            "{MACOS_SANDBOX_DISABLED_MESSAGE}. Restricted sessions cannot run shell commands"
+            "{OS_SANDBOX_DISABLED_MESSAGE}. Restricted sessions cannot run shell commands"
         ),
         retry: false,
         notice_taken: AtomicBool::new(false),
@@ -1126,7 +1133,7 @@ fn build_sandbox(config: &SandboxExecutorConfig, mode: SandboxMode) -> Result<Sa
             config.sdk_config(mode)?
         }
     };
-    anyhow::ensure!(!MACOS_SANDBOX_DISABLED, "{MACOS_SANDBOX_DISABLED_MESSAGE}");
+    anyhow::ensure!(!OS_SANDBOX_DISABLED, "{OS_SANDBOX_DISABLED_MESSAGE}");
     Sandbox::open(sdk_config).map_err(|error| anyhow::Error::new(SandboxOpenError(error)))
 }
 

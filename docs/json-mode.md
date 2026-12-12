@@ -293,6 +293,8 @@ directory for configuration, credentials, and sessions.
 - **`notifications.taskCompletion`:** `background` (default — unfocused TUI,
   CLI, and RPC), `always`, or `off`. Uses `notify-send`/`kdialog`/`zenity` on
   Linux, `osascript` on macOS, and Windows toast APIs via PowerShell.
+  On [Termux](termux.md), Vanora runs `termux-notification` and tries
+  `termux-toast` if the notification command cannot start.
 - **`retry.provider`:** HTTP-level retries and timeouts (`maxRetries >= 0`,
   `maxRetryDelayMs >= 0` where `0` disables the 60,000 ms cap,
   `timeoutMs > 0`), independent of agent-level `retry.enabled`.

@@ -752,9 +752,9 @@ fn user_data_directory() -> PathBuf {
 }
 
 fn host_task_sandbox_ceiling(mode: SandboxMode) -> SandboxMode {
-    // The Windows broker can reuse a parent's writable grant, and macOS does
-    // not confine workspace-write shell commands. Do not widen this approval.
-    if cfg!(any(windows, target_os = "macos")) || mode == SandboxMode::ReadOnly {
+    // The Windows broker can reuse a parent's writable grant. Hosts without
+    // a command sandbox cannot confine workspace-write shell commands at all.
+    if cfg!(windows) || crate::runtime::OS_SANDBOX_DISABLED || mode == SandboxMode::ReadOnly {
         SandboxMode::ReadOnly
     } else {
         SandboxMode::WorkspaceWrite
@@ -802,7 +802,7 @@ impl ToolCommandExecutor for HostTaskShellUnavailable {
 
     fn awaits_sandbox(&self) -> bool {
         // Shell availability can recover without ever adopting a local executor.
-        !cfg!(target_os = "macos")
+        !crate::runtime::OS_SANDBOX_DISABLED
     }
 
     fn execute(&self, _request: ToolCommandRequest) -> ToolCommandFuture<'_, ToolCommandOutput> {

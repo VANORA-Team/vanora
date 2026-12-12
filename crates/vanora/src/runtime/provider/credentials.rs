@@ -2015,7 +2015,12 @@ async fn execute_default_shell_command(command: &str) -> std::io::Result<Option<
     }
     #[cfg(not(windows))]
     {
-        let mut shell = Command::new("/bin/sh");
+        // Termux installs sh under its package prefix, which is already on PATH.
+        let mut shell = Command::new(if cfg!(target_os = "android") {
+            "sh"
+        } else {
+            "/bin/sh"
+        });
         shell.arg("-c");
         execute_shell_command(&mut shell, command, CommandInput::Argument).await
     }

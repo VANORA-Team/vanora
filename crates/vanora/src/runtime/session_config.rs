@@ -193,8 +193,8 @@ pub enum ToolExecutionMode {
 impl PermissionMode {
     /// Default for frontends starting a session on this host.
     pub const fn startup_default() -> Self {
-        if crate::runtime::sandbox::MACOS_SANDBOX_DISABLED {
-            Self::ReadOnly
+        if crate::runtime::sandbox::OS_SANDBOX_DISABLED {
+            Self::Allow
         } else {
             Self::Ask
         }

@@ -138,8 +138,8 @@ or assuming matching commits have identical uncommitted files). You then review
 and approve execution at that location.
 
 - Tasks run in place under the destination Core's command, sandbox, and approval
-  policy. On Windows and macOS, in-place and temporary host tasks enforce a
-  `read-only` boundary.
+  policy. On Windows and hosts without a command sandbox, in-place and
+  temporary host tasks enforce a `read-only` boundary.
 - Project resources default to restricted mode (explicit task trust is separate).
 - Built-in file tools are confined to the task directory; plugins, MCP servers,
   and LSP processes are disabled. Owner-submitted tasks can access a matching
@@ -352,8 +352,9 @@ same file under an external supervisor.
 `vanora --daemon` opens a new session unless `--session <id>` is given and
 cannot be combined with `--server`, `--server-token`, local provider flags, or
 `--resume`. Disconnecting leaves active runs and automatic goal continuation
-running. Defaults to `--permission-mode ask` (`read-only` on macOS; see
-[sandbox.md](sandbox.md)). For unattended full access, start with
+running. Linux and Windows default to `--permission-mode ask`. Hosts without a
+command sandbox, including macOS and Android, default to `full-access`
+(see [sandbox.md](sandbox.md)). For unattended full access, start with
 `vanora serve --daemon-file <path> --permission-mode allow`.
 
 ## HTTP API
@@ -502,9 +503,9 @@ matching wrappers using JSON values):
   `background: true`, blank `prompt`, or unknown kind returns `400`). Returns
   `task`, `submission`, and `entry`. Transcript entries live in `durable.sqlite`
   (`/v2/durable/conversations/1/entries`) as `message` and `tool_result` records.
-  - Reuses the server's provider, model, workspace, permissions (`ask` default;
-    `read-only` on macOS), MCP servers, and subagent config. With no interactive
-    frontend, any call needing approval or `ask` fails closed. Background
+  - Reuses the server's provider, model, workspace, permissions, MCP servers,
+    and subagent config. The [platform defaults](sandbox.md) apply. Without an
+    interactive frontend, any call needing approval or `ask` fails closed. Background
     subagents are rejected; Goal, TODO, and CodeMode store state are in-memory
     only.
   - Crashed tasks resume from their last committed checkpoint (up to 4 restarts;

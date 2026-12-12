@@ -35,7 +35,7 @@ mod tests {
     use crate::runtime::{
         AgentEvent, CancellationToken, PermissionMode, ProviderRequestOptions, SubagentConfig,
         classifier::test_support::{MockResponse, MockTransport},
-        interaction::{InteractionClient, InteractionEvent, InteractionResponse},
+        interaction::InteractionClient,
         mcp::McpClientManager,
         subagent_runtime::BackgroundSubagentManager,
         tool_command::{LocalToolCommandExecutor, ToolCommandExecutor},
@@ -982,12 +982,13 @@ mod tests {
         );
     }
 
-    // macOS has no workspace-write sandbox, so the external-directory approval flow it tests
-    // does not run there.
-    #[cfg(not(target_os = "macos"))]
+    // External-directory approval requires a working workspace-write sandbox.
+    #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
     async fn workflow_edits_an_external_directory_and_reports_each_denial() {
-        use crate::runtime::interaction::{InteractionKind, PermissionDecision};
+        use crate::runtime::interaction::{
+            InteractionEvent, InteractionKind, InteractionResponse, PermissionDecision,
+        };
         use std::fs;
 
         let mut host = TestHost::new();

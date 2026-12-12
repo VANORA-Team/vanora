@@ -8,7 +8,7 @@ use std::{
 use anyhow::{Context as _, Result};
 
 use super::{
-    MACOS_SANDBOX_DISABLED, MACOS_SANDBOX_DISABLED_MESSAGE, SandboxExecutorConfig, SandboxPaths,
+    OS_SANDBOX_DISABLED, OS_SANDBOX_DISABLED_MESSAGE, SandboxExecutorConfig, SandboxPaths,
     SandboxSettings, linux_runtime,
     runtime::{self, Overrides},
 };
@@ -71,7 +71,10 @@ impl SandboxStatus {
             );
         }
         if !self.enabled {
-            if MACOS_SANDBOX_DISABLED {
+            if cfg!(target_os = "android") {
+                return "Sandbox off on Android (app isolation only)".to_owned();
+            }
+            if cfg!(target_os = "macos") {
                 return "Sandbox off on macOS (temporarily disabled)".to_owned();
             }
             return "Sandbox off (unconfined)".to_owned();
@@ -87,6 +90,7 @@ impl SandboxStatus {
             "windows" => "Windows",
             "linux" => "Linux",
             "macos" => "macOS",
+            "android" => "Android",
             other => other,
         };
         let mut rows = vec![
@@ -117,7 +121,9 @@ impl SandboxStatus {
             ),
             (
                 "Runtime",
-                if self.runtime_builtin {
+                if OS_SANDBOX_DISABLED {
+                    "unavailable"
+                } else if self.runtime_builtin {
                     "built-in"
                 } else {
                     "external"
@@ -151,9 +157,9 @@ impl SandboxStatus {
             );
             return verdict;
         }
-        if MACOS_SANDBOX_DISABLED && !self.enabled {
+        if OS_SANDBOX_DISABLED && !self.enabled {
             return format!(
-                "{MACOS_SANDBOX_DISABLED_MESSAGE}. Full-access shell commands use the local executor."
+                "{OS_SANDBOX_DISABLED_MESSAGE}. Full-access shell commands use the local executor."
             );
         }
         if !self.enabled || self.mode == SandboxMode::DangerFullAccess {
@@ -205,7 +211,7 @@ pub struct SandboxAdmin {
 impl SandboxAdmin {
     pub fn from_environment() -> Result<Self> {
         let paths = SandboxPaths::from_environment()?;
-        if MACOS_SANDBOX_DISABLED {
+        if OS_SANDBOX_DISABLED {
             return Ok(Self {
                 settings: SandboxSettings {
                     enabled: false,
@@ -293,11 +299,10 @@ impl SandboxAdmin {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(windows, target_os = "linux")))]
 mod tests {
     use super::*;
 
-    #[cfg(any(windows, target_os = "linux"))]
     fn admin_in(dir: &Path, settings: &str) -> SandboxAdmin {
         let paths = SandboxPaths {
             config_file: dir.join("sandbox.json"),

@@ -15,7 +15,6 @@ vertex = ["dep:google-cloud-auth"]
 agent-client-protocol.workspace = true
 agent-sandbox.workspace = true
 anyhow.workspace = true
-arboard.workspace = true
 aws-config = { workspace = true, optional = true }
 aws-sdk-bedrockruntime = { workspace = true, optional = true }
 aws-smithy-http-client = { workspace = true, optional = true }
@@ -77,6 +76,13 @@ wit-component.workspace = true
 wit-parser.workspace = true
 yaml-rust2.workspace = true
 zstd.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+arboard.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+# QuickJS ships no generated Rust bindings for Android.
+rquickjs = { workspace = true, features = ["bindgen"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 agent-sandbox = { workspace = true, features = ["linux-programs"] }

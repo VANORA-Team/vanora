@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Copy release licenses and record the exact source revisions."""
 
+import argparse
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,7 +27,7 @@ def revision(ref):
     ).strip()
 
 
-def stage(destination):
+def stage(destination, *, termux=False):
     licenses = destination / "third-party-licenses"
     licenses.mkdir(parents=True, exist_ok=True)
     for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
@@ -42,6 +42,11 @@ def stage(destination):
     install_license("crates/vanora/assets/lovely-mermaid.LICENSE", licenses / "lovely-mermaid.txt")
 
     commit = revision("HEAD")
+    build = "python3 scripts/build-release.py"
+    if termux:
+        build = """# See docs/termux.md for NDK and libclang prerequisites.
+rustup target add aarch64-linux-android
+bash scripts/build-termux.sh"""
     source = f"""Vanora source
 
 {UPSTREAM}/vanora/tree/{commit}
@@ -51,7 +56,7 @@ cd vanora
 git checkout {commit}
 git submodule update --init --recursive
 cargo fetch --locked
-python3 scripts/build-release.py
+{build}
 
 Pinned submodule source
 
@@ -63,7 +68,8 @@ Pinned submodule source
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        print(f"Usage: {sys.argv[0]} <package directory>", file=sys.stderr)
-        sys.exit(2)
-    stage(Path(sys.argv[1]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("destination", type=Path)
+    parser.add_argument("--termux", action="store_true", help="Record the Android NDK build instructions")
+    args = parser.parse_args()
+    stage(args.destination, termux=args.termux)

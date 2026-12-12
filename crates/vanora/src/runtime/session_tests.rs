@@ -257,8 +257,8 @@ mod session_initialization_tests {
         Ok(())
     }
 
-    // macOS has no workspace-write sandbox; its restricted modes resolve to read-only.
-    #[cfg(not(target_os = "macos"))]
+    // This test requires a writable workspace sandbox.
+    #[cfg(any(target_os = "linux", windows))]
     #[tokio::test]
     async fn task_file_tools_use_the_private_checkout_from_a_nested_directory() -> Result<()> {
         use crate::runtime::{model::ToolCall, tools};
@@ -910,14 +910,23 @@ mod session_initialization_tests {
         assert!(*tokens > 0, "the prompt and the instructions count");
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(not(any(target_os = "linux", windows)))]
     #[tokio::test]
-    async fn macos_requires_explicit_full_access_for_local_shell() -> Result<()> {
+    async fn macos_and_android_start_with_local_shell_and_honor_restrictions() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut config = run_config(directory.path());
         config.permission_mode = PermissionMode::startup_default();
         let mut session = AgentSession::new(config)?;
-        assert_eq!(session.permission_axes(), PermissionPreset::ReadOnly.axes());
+        assert_eq!(
+            session.permission_axes(),
+            PermissionPreset::FullAccess.axes()
+        );
+        let output = session
+            .rpc_bash_execution_handle()
+            .start("printf 'local shell'", false)
+            .execute_and_record(&mut |_| Ok(()))
+            .await?;
+        assert_eq!(output.output.trim(), "local shell");
 
         let approval = crate::runtime::permissions::ApprovalPolicy::UnlessTrusted;
         session.set_permission_axes(crate::runtime::permissions::PermissionAxes::new(
@@ -940,12 +949,7 @@ mod session_initialization_tests {
         assert!(session.command_executor.sandbox_refusal().is_some());
 
         session.set_permission_preset(PermissionPreset::FullAccess)?;
-        let output = session
-            .rpc_bash_execution_handle()
-            .start("printf 'macOS local shell'", false)
-            .execute_and_record(&mut |_| Ok(()))
-            .await?;
-        assert_eq!(output.output.trim(), "macOS local shell");
+        assert!(session.command_executor.sandbox_refusal().is_none());
         Ok(())
     }
 
@@ -1459,7 +1463,7 @@ mod session_initialization_tests {
     async fn direct_rpc_bash_honors_standing_rules_and_rejects_retired_permission_handles() {
         let directory = tempfile::tempdir().unwrap();
         let mut config = run_config(directory.path());
-        if cfg!(target_os = "macos") {
+        if crate::runtime::sandbox::OS_SANDBOX_DISABLED {
             config.permission_preset = Some(PermissionPreset::FullAccess);
             config.approval_policy =
                 Some(crate::runtime::permissions::ApprovalPolicy::UnlessTrusted);

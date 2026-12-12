@@ -1252,7 +1252,12 @@ fn clipboard_fallback_tools() -> Vec<ClipboardTool> {
     }]
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(
+    target_os = "android",
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows"
+)))]
 fn clipboard_fallback_tools() -> Vec<ClipboardTool> {
     Vec::new()
 }
@@ -1316,7 +1321,7 @@ impl SystemClipboard {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn open_and_write_clipboard(text: &str) -> std::result::Result<arboard::Clipboard, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
     clipboard
@@ -1473,7 +1478,7 @@ fn write_wsl_clipboard(text: &str) -> std::result::Result<(), String> {
     result
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 impl SystemClipboard {
     fn write_text(&self, text: &str) -> std::result::Result<(), String> {
         match open_and_write_clipboard(text) {
@@ -1484,6 +1489,25 @@ impl SystemClipboard {
                     .map_err(|fallback_error| format!("{arboard_error}; {fallback_error}"))
             }
         }
+    }
+}
+
+#[cfg(target_os = "android")]
+const TERMUX_CLIPBOARD_SETUP: &str =
+    "Use Termux with the Termux:API app and run `pkg install termux-api`";
+
+#[cfg(target_os = "android")]
+impl SystemClipboard {
+    fn write_text(&self, text: &str) -> std::result::Result<(), String> {
+        if !crate::runtime::termux::is_termux() {
+            return Err(TERMUX_CLIPBOARD_SETUP.to_owned());
+        }
+        let tool = ClipboardTool {
+            program: "termux-clipboard-set",
+            args: &[],
+        };
+        write_clipboard_with_tools(&[tool], text, run_clipboard_tool)
+            .map_err(|error| format!("{error}. {TERMUX_CLIPBOARD_SETUP}"))
     }
 }
 
@@ -1657,7 +1681,7 @@ fn read_clipboard_text_with_tools() -> Option<String> {
     None
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn read_clipboard_text_with_tools() -> Option<String> {
     None
 }
@@ -1684,7 +1708,7 @@ fn preferred_clipboard_image_type(list: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn run_clipboard_read_command(program: &str, args: &[&str]) -> Option<Vec<u8>> {
     use std::process::{Command, Stdio};
 
@@ -1734,11 +1758,12 @@ fn read_clipboard_image_with_tools() -> Option<Vec<u8>> {
     None
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn read_clipboard_image_with_tools() -> Option<Vec<u8>> {
     None
 }
 
+#[cfg(not(target_os = "android"))]
 fn clipboard_file_paths_text(clipboard: &mut arboard::Clipboard) -> Option<String> {
     let paths = clipboard.get().file_list().ok()?;
     let paths: Vec<String> = paths
@@ -1749,6 +1774,24 @@ fn clipboard_file_paths_text(clipboard: &mut arboard::Clipboard) -> Option<Strin
     (!paths.is_empty()).then(|| paths.join("\n"))
 }
 
+// Termux:API only exposes clipboard text. An empty clipboard is a successful read.
+#[cfg(target_os = "android")]
+fn read_clipboard_payload(_allow_image: bool) -> ClipboardPayload {
+    if !crate::runtime::termux::is_termux() {
+        return ClipboardPayload::Error(TERMUX_CLIPBOARD_SETUP.to_owned());
+    }
+    match run_clipboard_read_command("termux-clipboard-get", &[]) {
+        Some(bytes) => choose_clipboard_payload(
+            None,
+            Some(normalize_bracketed_paste(&String::from_utf8_lossy(&bytes))),
+        ),
+        None => ClipboardPayload::Error(format!(
+            "termux-clipboard-get failed. {TERMUX_CLIPBOARD_SETUP}"
+        )),
+    }
+}
+
+#[cfg(not(target_os = "android"))]
 fn read_clipboard_payload(allow_image: bool) -> ClipboardPayload {
     let tool_text = read_clipboard_text_with_tools();
     let (mut clipboard, open_error) = match arboard::Clipboard::new() {
@@ -2198,6 +2241,7 @@ pub(crate) fn spawn_clipboard_copy(
     });
 }
 
+#[cfg(not(target_os = "android"))]
 fn clipboard_image_png(image: arboard::ImageData<'_>) -> Result<Vec<u8>> {
     let width = u32::try_from(image.width).context("clipboard image width")?;
     let height = u32::try_from(image.height).context("clipboard image height")?;

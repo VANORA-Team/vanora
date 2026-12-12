@@ -277,9 +277,9 @@ pub(crate) fn build_command_executor(
     match sandbox_mode {
         SandboxMode::DangerFullAccess => Arc::new(LocalToolCommandExecutor::default()),
         SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite
-            if crate::runtime::sandbox::MACOS_SANDBOX_DISABLED =>
+            if crate::runtime::sandbox::OS_SANDBOX_DISABLED =>
         {
-            crate::runtime::sandbox::refuse_restricted_shell_on_macos()
+            crate::runtime::sandbox::refuse_restricted_shell_without_sandbox()
         }
         _ => command_executor_from_config(
             SandboxExecutorConfig::from_environment(tool_dir, workspace_trusted),

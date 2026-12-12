@@ -8,12 +8,16 @@ submodule (`agent_sandbox::Sandbox`) and embedded in the `vanora` executable.
 | --- | --- | --- |
 | Windows | Per-user AppContainer profiles, write-restricted tokens, package-scoped file permissions, and Windows Job objects. | None. Starts with ordinary user permissions. |
 | Linux | Fresh unprivileged namespaces per command via `vanora`'s in-binary runner. | Kernel must allow unprivileged user namespaces. |
-| macOS | No OS sandbox enabled. Restricted sessions default to `read-only`; `full-access` runs local shell commands. | None. |
-| Others | No OS sandbox backend. Restricted shell commands are refused. | |
+| macOS | No command sandbox. New sessions default to `full-access`. | None. |
+| [Android (Termux)](termux.md) | Commands run as the Termux app. New sessions default to `full-access`. | None. |
+| Others | No command sandbox. New sessions default to `full-access`. | |
 
-On macOS, new sessions default to `read-only`, any `workspace-write` preset or
-setting resolves to `read-only` (refusing shell commands), and `sandbox.json`
-is ignored. Select `full-access` explicitly to run local shell commands.
+On platforms without a command sandbox, the system default is `full-access`
+and `sandbox.json` is ignored. Shell commands run with the current user's
+permissions. Select `read-only` to refuse shell commands. Explicit
+`workspace-write` settings also resolve to `read-only` and preserve the
+approval policy. A failed sandbox startup on Linux or Windows never grants
+full access.
 
 When the sandbox is enabled but cannot start, restricted shell commands are
 refused. Check readiness with `vanora sandbox status` (or `/sandbox status` in
@@ -137,8 +141,7 @@ and `--permission-mode` take precedence over the saved default. Explicit
 `--sandbox-mode`, `--approval-policy`, and `--auto-review` flags override the
 corresponding preset values. Combinations that match no preset display as
 `custom`. Plan mode narrows `sandbox_mode` to `read-only`
-without altering `approval_policy`, restoring the saved mode on exit. On macOS,
-custom `workspace-write` configurations also resolve to `read-only`.
+without altering `approval_policy`, restoring the saved mode on exit.
 
 ### Interactive approvals and rules
 

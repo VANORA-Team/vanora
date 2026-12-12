@@ -333,7 +333,7 @@ impl PermissionAxes {
 
     /// Restrict writable sandbox sessions when the host cannot confine shell commands.
     pub(crate) fn for_host(self) -> Self {
-        if !crate::runtime::sandbox::MACOS_SANDBOX_DISABLED
+        if !crate::runtime::sandbox::OS_SANDBOX_DISABLED
             || self.sandbox_mode != SandboxMode::WorkspaceWrite
         {
             return self;

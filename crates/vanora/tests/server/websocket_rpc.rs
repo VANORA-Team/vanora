@@ -1994,17 +1994,16 @@ async fn http_snapshot_and_get_state_report_permissions_and_initial_model_speed(
         .session_snapshot(&session)
         .await
         .expect("read initial HTTP snapshot");
-    let (expected_preset, expected_mode, expected_review) = if cfg!(target_os = "macos") {
-        (
-            vanora::protocol::PermissionPreset::FullAccess,
-            vanora::protocol::SandboxMode::DangerFullAccess,
-            false,
-        )
-    } else {
+    let (expected_preset, expected_mode) = if cfg!(any(target_os = "linux", windows)) {
         (
             vanora::protocol::PermissionPreset::ApproveForMe,
             vanora::protocol::SandboxMode::WorkspaceWrite,
-            true,
+        )
+    } else {
+        // An explicit approve-for-me request keeps auto-review under the read-only fallback.
+        (
+            vanora::protocol::PermissionPreset::Custom,
+            vanora::protocol::SandboxMode::ReadOnly,
         )
     };
     assert_eq!(snapshot.state.permission_preset, Some(expected_preset));
@@ -2013,7 +2012,7 @@ async fn http_snapshot_and_get_state_report_permissions_and_initial_model_speed(
         .permission
         .expect("initial snapshot must populate permission axes");
     assert_eq!(permission.sandbox_mode, expected_mode);
-    assert_eq!(permission.auto_review, expected_review);
+    assert!(permission.auto_review);
     assert_eq!(
         snapshot
             .state
