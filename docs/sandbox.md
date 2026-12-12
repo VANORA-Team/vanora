@@ -76,8 +76,13 @@ host user and request approval before starting in sandboxed sessions (see
 For a Host task or subagent checkout under `.vanora`, the sandbox exposes
 only the selected workspace. Its parent and sibling checkouts stay private.
 
-Write protection still permits reads. Use `denyRead` to hide files from
-shell commands. On Linux, newly created matches for `denyWrite` globs can
+Write protection still permits reads. The [host policy](#host-policy) applies
+to sandboxed commands and the built-in file tools. Use `denyRead` to block
+access and hide entries from `ls`, `find` and `grep`. Use `denyWrite` to
+prevent changes. File tools refuse hard links when the applicable rules
+cannot exclude a protected alias.
+
+On Linux, newly created matches for `denyWrite` globs can
 remain visible until the command exits. On Windows, MXC protects exact
 paths in existing directories. New nested directories are checked on the
 next launch. See the [Windows backend guide](../crates/vanora-sandbox/src/backend/windows/README.md).

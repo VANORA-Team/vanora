@@ -1604,6 +1604,119 @@ async fn json_retries_a_disconnected_stream_without_replaying_partial_answers() 
     Ok(())
 }
 
+// File tools run on the host, so shell sandbox tests cannot detect a policy
+// that fails to reach directory listings, recursive searches, or direct I/O.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[tokio::test]
+async fn host_file_tools_enforce_sandbox_policy() -> anyhow::Result<()> {
+    let project = TestProject::new();
+    let root = dunce::canonicalize(&project.0)?;
+    let config = project.1.join(".vanora");
+    vanora::runtime::workspace_trust::WorkspaceTrustStore::new(&config).set(&root, true)?;
+    fs::write(config.join("settings.json"), r#"{"toolExposure":"full"}"#)?;
+    let hidden = root.join("hidden");
+    let locked = root.join("locked.txt");
+    fs::create_dir(&hidden)?;
+    fs::write(hidden.join("record.txt"), "marker private")?;
+    fs::hard_link(hidden.join("record.txt"), root.join("link.txt"))?;
+    fs::write(&locked, "marker public")?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(hidden.join("record.txt"), root.join("alias.txt"))?;
+    fs::write(
+        config.join("sandbox-policy.json"),
+        json!({"denyRead":[hidden],"denyWrite":[locked]}).to_string(),
+    )?;
+
+    let cases = [
+        ("direct", "read", json!({"path":"hidden/record.txt"}), true),
+        #[cfg(unix)]
+        ("alias", "read", json!({"path":"alias.txt"}), true),
+        ("link", "read", json!({"path":"link.txt"}), true),
+        ("list", "ls", json!({}), false),
+        ("find", "find", json!({"pattern":"*.txt"}), false),
+        ("grep", "grep", json!({"pattern":"marker"}), false),
+        ("readable", "read", json!({"path":"locked.txt"}), false),
+        (
+            "denied",
+            "write",
+            json!({"path":"locked.txt","content":"replaced"}),
+            true,
+        ),
+        (
+            "allowed",
+            "write",
+            json!({"path":"normal.txt","content":"saved"}),
+            false,
+        ),
+    ];
+    let calls = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (id, name, args, _))| {
+            json!({"index":index,"id":id,"type":"function","function":{
+                "name":name,"arguments":args.to_string()
+            }})
+        })
+        .collect::<Vec<_>>();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let models = project.write_model_config_at(&format!("http://{}/v1", listener.local_addr()?));
+    let mut command = tokio::process::Command::from(project.command());
+    command
+        .env("VANORA_MODELS_PATH", models)
+        .args([
+            "--mode",
+            "json",
+            "--provider",
+            PROVIDER,
+            "--model",
+            MODEL,
+            "--permissions",
+            "ask-for-approval",
+            "Check project files",
+        ])
+        .kill_on_drop(true);
+    let output = command.output();
+    tokio::pin!(output);
+    for (delta, reason) in [
+        (json!({"tool_calls":calls}), "tool_calls"),
+        (json!({"content":"Done"}), "stop"),
+    ] {
+        let mut socket = tokio::select! {
+            result = listener.accept() => result?.0,
+            result = &mut output => panic!("prompt ended before {reason}: {:?}", result?),
+        };
+        read_fixture_request(&mut socket).await;
+        write_fixture_reply(&mut socket, delta, reason).await?;
+    }
+    let events = successful_stdout(output.await?)
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    for (id, _, _, denied) in cases {
+        let event = events
+            .iter()
+            .find(|event| event["type"] == "tool_execution_end" && event["toolCallId"] == id)
+            .unwrap_or_else(|| panic!("missing {id} result"));
+        assert_eq!(event["isError"], denied, "{event}");
+        let text = event["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("marker private"), "{event}");
+        if matches!(id, "list" | "find" | "grep") {
+            assert!(
+                text.contains("locked.txt")
+                    && !["hidden", "alias.txt", "link.txt"]
+                        .iter()
+                        .any(|name| text.contains(name)),
+                "{event}"
+            );
+        } else if id == "readable" {
+            assert!(text.contains("marker public"), "{event}");
+        }
+    }
+    assert_eq!(fs::read_to_string(locked)?, "marker public");
+    assert_eq!(fs::read_to_string(root.join("normal.txt"))?, "saved");
+    Ok(())
+}
+
 // Exercise approval and execution in the same CLI session so a grant
 // leaking into the next command is observable.
 #[cfg(target_os = "linux")]

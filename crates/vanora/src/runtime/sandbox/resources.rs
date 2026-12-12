@@ -146,6 +146,22 @@ fn normalize_roots(roots: &mut Vec<PathBuf>, ceiling: Option<&[PathBuf]>) -> Res
     Ok(())
 }
 
+#[cfg(windows)]
+fn file_information(
+    file: &std::fs::File,
+) -> Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file holds the handle open and info is writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(info)
+}
+
 /// A directory handle keeps the approved object alive even if its name is
 /// moved. Compare the new lookup with that object immediately before launch.
 #[derive(Debug)]
@@ -191,15 +207,7 @@ impl Directory {
         };
         #[cfg(windows)]
         let identity = |file: &std::fs::File| -> Result<_> {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Storage::FileSystem::{
-                BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-            };
-            let mut info = BY_HANDLE_FILE_INFORMATION::default();
-            // SAFETY: the file holds the directory handle open and info is writable.
-            if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
+            let info = file_information(file)?;
             Ok((
                 info.dwVolumeSerialNumber,
                 info.nFileIndexHigh,
@@ -239,10 +247,140 @@ fn read_policy_file(path: &Path, workspace: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(std::fs::read(path)?))
 }
 
+fn read_host_policy(settings: &Path, workspace: &Path) -> Result<(HostPolicy, Option<Vec<u8>>)> {
+    let path = settings.with_file_name("sandbox-policy.json");
+    let Some(bytes) = read_policy_file(&path, workspace)? else {
+        return Ok((HostPolicy::default(), None));
+    };
+    let policy: HostPolicy =
+        serde_json::from_slice(&bytes).context("invalid sandbox-policy.json")?;
+    for path in policy.deny_read.iter().chain(&policy.deny_write) {
+        ensure!(
+            path.is_absolute()
+                && path.parent().is_some()
+                && !path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+                && !dunce::simplified(path)
+                    .to_string_lossy()
+                    .contains(['*', '?']),
+            "policy_denied: expected an exact absolute path in sandbox-policy.json"
+        );
+    }
+    Ok((policy, Some(bytes)))
+}
+
+/// Host file tools retain these restrictions even if the command backend
+/// cannot start. A command's extra roots never change the file tool policy.
+#[derive(Debug, Default)]
+pub(crate) struct FileDenials {
+    read: Vec<PathBuf>,
+    write: Vec<PathBuf>,
+}
+
+impl FileDenials {
+    pub(crate) fn load(workspace: &Path) -> Result<Self> {
+        if OS_SANDBOX_DISABLED {
+            return Ok(Self::default());
+        }
+        let Ok(paths) = SandboxPaths::from_environment() else {
+            return Ok(Self::default());
+        };
+        let (policy, _) = read_host_policy(paths.selected()?, workspace)?;
+        let mut rules = Self {
+            read: policy.deny_read,
+            write: policy.deny_write,
+        };
+        for paths in [&mut rules.read, &mut rules.write] {
+            for i in 0..paths.len() {
+                let resolved = crate::runtime::privacy::canonicalize_best_effort(&paths[i])
+                    .context("policy_denied: cannot resolve protected path")?;
+                if resolved != paths[i] {
+                    paths.push(resolved);
+                }
+            }
+        }
+        Ok(rules)
+    }
+
+    pub(crate) fn check_read(&self, path: &Path) -> Result<()> {
+        self.check(path, false)
+    }
+
+    pub(crate) fn check_write(&self, path: &Path) -> Result<()> {
+        self.check(path, true)
+    }
+
+    fn covers(denied: &Path, path: &Path) -> bool {
+        // Only fold names for denials. Applying this to a grant would widen
+        // it on a case-sensitive volume.
+        #[cfg(target_os = "macos")]
+        {
+            use unicode_normalization::UnicodeNormalization;
+            let fold = |p: &Path| {
+                PathBuf::from(p.to_string_lossy().nfd().collect::<String>().to_lowercase())
+            };
+            fold(path).starts_with(fold(denied))
+        }
+        #[cfg(windows)]
+        {
+            within(path, denied)
+                || path.file_name().is_some_and(|name| {
+                    name.to_string_lossy()
+                        .split_once(':')
+                        .is_some_and(|(file, _)| within(&path.with_file_name(file), denied))
+                })
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        path.starts_with(denied)
+    }
+
+    fn check(&self, path: &Path, write: bool) -> Result<()> {
+        let writes = if write { self.write.as_slice() } else { &[] };
+        if self.read.is_empty() && writes.is_empty() {
+            return Ok(());
+        }
+        let resolved = crate::runtime::privacy::canonicalize_best_effort(path)
+            .context("policy_denied: cannot resolve file tool path")?;
+        ensure!(
+            !self
+                .read
+                .iter()
+                .chain(writes)
+                .any(|denied| Self::covers(denied, path) || Self::covers(denied, &resolved)),
+            "access denied by host policy: {}",
+            path.display()
+        );
+        // Another name for a file may be inside a hidden directory. A path
+        // comparison alone cannot authorize a multiply linked file.
+        match resolved.metadata() {
+            Ok(meta) if meta.is_file() => {
+                #[cfg(unix)]
+                ensure!(
+                    std::os::unix::fs::MetadataExt::nlink(&meta) == 1,
+                    "access denied by host policy: ambiguous hard link"
+                );
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    let file = std::fs::OpenOptions::new().access_mode(0).open(&resolved)?;
+                    ensure!(
+                        file_information(&file)?.nNumberOfLinks == 1,
+                        "access denied by host policy: ambiguous hard link"
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        Ok(())
+    }
+}
+
 fn host_configuration(config: &SandboxExecutorConfig) -> Result<(HostPolicy, String)> {
     let mut digest = Sha256::new();
-    let path = config.settings_file.with_file_name("sandbox-policy.json");
-    let policy = read_policy_file(&path, &config.workspace_root)?;
+    let (policy, policy_bytes) = read_host_policy(&config.settings_file, &config.workspace_root)?;
     if let Some(bytes) = read_policy_file(&config.settings_file, &config.workspace_root)? {
         digest.update(b"sandbox.json");
         digest.update(Sha256::digest(&bytes));
@@ -257,14 +395,10 @@ fn host_configuration(config: &SandboxExecutorConfig) -> Result<(HostPolicy, Str
     if let Some(version) = agent_sandbox::policy_version()? {
         digest.update(version);
     }
-    let policy = match policy {
-        Some(bytes) => {
-            digest.update(b"sandbox-policy.json");
-            digest.update(Sha256::digest(&bytes));
-            serde_json::from_slice::<HostPolicy>(&bytes).context("invalid sandbox-policy.json")?
-        }
-        None => HostPolicy::default(),
-    };
+    if let Some(bytes) = policy_bytes {
+        digest.update(b"sandbox-policy.json");
+        digest.update(Sha256::digest(&bytes));
+    }
     use std::fmt::Write;
     let mut version = String::with_capacity(64);
     for byte in digest.finalize() {

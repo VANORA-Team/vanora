@@ -275,7 +275,7 @@ fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
     PathBuf::from(raw)
 }
 
-fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
+pub(crate) fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
     if let Ok(canonical) = dunce::canonicalize(path) {
         return Some(canonical);
     }

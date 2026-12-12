@@ -120,6 +120,14 @@ impl SandboxPaths {
         Self::from_vars(|name| std::env::var_os(name))
     }
 
+    fn selected(&self) -> Result<&Path> {
+        if self.config_file.try_exists()? || !self.legacy_config_file.try_exists()? {
+            Ok(&self.config_file)
+        } else {
+            Ok(&self.legacy_config_file)
+        }
+    }
+
     /// Locates the settings files from the environment variables `var`
     /// returns. The home folder is `HOME`, or `USERPROFILE` when `HOME` is
     /// unset, as for Vanora's other user files: Windows shells other than Git
@@ -200,28 +208,25 @@ impl SandboxSettings {
     }
 
     fn load_from_paths(paths: &SandboxPaths) -> Result<(Self, PathBuf)> {
-        for candidate in [&paths.config_file, &paths.legacy_config_file] {
-            match std::fs::read_to_string(candidate) {
-                Ok(text) => {
-                    let settings = (|| {
-                        let settings: Self = serde_json::from_str(&text)?;
-                        settings.validate_network_configuration()?;
-                        Ok::<_, anyhow::Error>(settings)
-                    })()
-                    .with_context(|| {
-                        format!("invalid sandbox settings in {}", candidate.display())
-                    })?;
-                    return Ok((settings, candidate.clone()));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(error).with_context(|| {
-                        format!("cannot read sandbox settings {}", candidate.display())
-                    });
-                }
+        let candidate = paths.selected()?;
+        let text = match std::fs::read_to_string(candidate) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((Self::default(), paths.config_file.clone()));
             }
-        }
-        Ok((Self::default(), paths.config_file.clone()))
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("cannot read sandbox settings {}", candidate.display())
+                });
+            }
+        };
+        let settings = (|| {
+            let settings: Self = serde_json::from_str(&text)?;
+            settings.validate_network_configuration()?;
+            Ok::<_, anyhow::Error>(settings)
+        })()
+        .with_context(|| format!("invalid sandbox settings in {}", candidate.display()))?;
+        Ok((settings, candidate.to_owned()))
     }
 }
 

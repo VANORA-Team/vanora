@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 use futures_util::{StreamExt, stream};
 use tokio::fs;
 
-use crate::runtime::CancellationToken;
+use crate::runtime::{CancellationToken, sandbox::resources::FileDenials};
 
 #[cfg(target_os = "linux")]
 use super::linux_task_files;
@@ -42,6 +42,7 @@ pub struct LocalToolFileSystem {
     read_outside: AtomicBool,
     write_outside: AtomicBool,
     privacy_filter: AtomicBool,
+    denials: Arc<FileDenials>,
     #[cfg(unix)]
     workspace_root: Option<PathBuf>,
     additional_roots: std::sync::RwLock<Arc<[PathBuf]>>,
@@ -53,9 +54,8 @@ pub struct LocalToolFileSystem {
 
 impl LocalToolFileSystem {
     pub(super) fn for_workspace(root: &Path, host_task_checkout: Option<&Path>) -> Result<Self> {
-        #[cfg(not(unix))]
-        let _ = root;
         Ok(Self {
+            denials: Arc::new(FileDenials::load(root)?),
             #[cfg(unix)]
             workspace_root: Some(root.to_path_buf()),
             host_task_checkout: host_task_checkout.map(Path::to_path_buf),
@@ -92,6 +92,7 @@ impl LocalToolFileSystem {
 
     fn check_read_target(&self, path: PathBuf) -> Result<PathBuf> {
         self.check_privacy_path(&path)?;
+        self.denials.check_read(&path)?;
         match &self.host_task_checkout {
             Some(checkout) => checked_task_read(&path, checkout),
             None => Ok(path),
@@ -123,7 +124,9 @@ impl ToolFileSystem for LocalToolFileSystem {
 
     fn local_path(&self, path: &ToolPath) -> Option<PathBuf> {
         // Preserve scoped path checks when grep opens a file from a walk.
-        self.host_task_checkout.is_none().then(|| local_path(path))
+        let path = local_path(path);
+        (self.host_task_checkout.is_none() && self.denials.check_read(&path).is_ok())
+            .then_some(path)
     }
 
     fn resolve_existing<'a>(
@@ -135,6 +138,7 @@ impl ToolFileSystem for LocalToolFileSystem {
             let root = local_path(root);
             let candidate = resolve_path(&root, input);
             self.check_privacy_path(&candidate)?;
+            self.denials.check_read(&candidate)?;
             if let Some(checkout) = &self.host_task_checkout {
                 ensure_inside_task(&normalize_absolute_path(&candidate), checkout)?;
             }
@@ -148,6 +152,7 @@ impl ToolFileSystem for LocalToolFileSystem {
                 }
             };
             self.check_privacy_path(&canonical)?;
+            self.denials.check_read(&canonical)?;
             if let Some(checkout) = &self.host_task_checkout {
                 ensure_inside_task(&canonical, checkout)?;
             } else if !self.read_outside.load(Ordering::Acquire)
@@ -169,6 +174,7 @@ impl ToolFileSystem for LocalToolFileSystem {
             let root = local_path(root);
             let candidate = normalize_absolute_path(&resolve_path(&root, input));
             self.check_privacy_path(&candidate)?;
+            self.denials.check_write(&candidate)?;
             let extra = self.additional_root(&candidate);
             let root = self
                 .host_task_checkout
@@ -218,12 +224,14 @@ impl ToolFileSystem for LocalToolFileSystem {
                 .context("file path has no file name")?;
             let target = canonical_parent.join(file_name);
             self.check_privacy_path(&target)?;
+            self.denials.check_write(&target)?;
             match fs::symlink_metadata(&target).await {
                 Ok(_) => {
                     let canonical_target = fs::canonicalize(&target)
                         .await
                         .with_context(|| format!("resolve {}", target.display()))?;
                     self.check_privacy_path(&canonical_target)?;
+                    self.denials.check_write(&canonical_target)?;
                     if !requested_outside && !starts_with_native(&canonical_target, root) {
                         bail!("path escapes the working directory: {input}");
                     }
@@ -249,15 +257,15 @@ impl ToolFileSystem for LocalToolFileSystem {
         path: &'a ToolPath,
     ) -> ToolFileSystemFuture<'a, ()> {
         Box::pin(async move {
+            let path = local_path(path);
+            self.denials.check_write(&path)?;
             #[cfg(target_os = "linux")]
             if let Some(files) = self.linux_task_files.clone() {
-                let path = local_path(path);
                 return tokio::task::spawn_blocking(move || files.prepare_parent(&path, true))
                     .await
                     .context("prepare Host task write")?;
             }
             let root = local_path(root);
-            let path = local_path(path);
             let extra = self.additional_root(&path);
             let root = self
                 .host_task_checkout
@@ -379,15 +387,15 @@ impl ToolFileSystem for LocalToolFileSystem {
         path: &'a ToolPath,
     ) -> ToolFileSystemFuture<'a, ()> {
         Box::pin(async move {
+            let path = local_path(path);
+            self.denials.check_write(&path)?;
             #[cfg(target_os = "linux")]
             if let Some(files) = self.linux_task_files.clone() {
-                let path = local_path(path);
                 return tokio::task::spawn_blocking(move || files.prepare_parent(&path, false))
                     .await
                     .context("verify Host task edit parent")?;
             }
             let root = local_path(root);
-            let path = local_path(path);
             let extra = self.additional_root(&path);
             let root = self
                 .host_task_checkout
@@ -503,7 +511,9 @@ impl ToolFileSystem for LocalToolFileSystem {
                     return Ok((names, true));
                 }
                 scanned = scanned.saturating_add(1);
-                names.push(entry.file_name().to_string_lossy().into_owned());
+                if self.check_read_target(entry.path()).is_ok() {
+                    names.push(entry.file_name().to_string_lossy().into_owned());
+                }
             }
         })
     }
@@ -620,6 +630,7 @@ impl ToolFileSystem for LocalToolFileSystem {
         let root = local_path(root);
         let host_task_checkout = self.host_task_checkout.clone();
         let privacy_filter = self.privacy_filter.load(Ordering::Acquire);
+        let denials = Arc::clone(&self.denials);
         let cancellation = cancellation.clone();
         // Entries cross to the async side in batches, so the walk does not pay
         // a channel handoff per entry. A small queue still stops the walk soon
@@ -630,6 +641,7 @@ impl ToolFileSystem for LocalToolFileSystem {
                 Some(checkout) => checked_task_read(&root, checkout)?,
                 None => root,
             };
+            denials.check_read(&walk_root)?;
             if privacy_filter && crate::runtime::privacy::is_privacy_protected_path(&walk_root) {
                 bail!(
                     "access denied: {} is protected by multi-user privacy policy",
@@ -651,6 +663,7 @@ impl ToolFileSystem for LocalToolFileSystem {
                 .require_git(require_git)
                 .filter_entry(move |entry| {
                     entry.file_name() != std::ffi::OsStr::new(".git")
+                        && denials.check_read(entry.path()).is_ok()
                         && !(privacy_filter
                             && crate::runtime::privacy::is_privacy_protected_path(entry.path()))
                 })
@@ -766,6 +779,7 @@ impl ToolFileSystem for LocalToolFileSystem {
             #[cfg(target_os = "linux")]
             if let Some(files) = self.linux_task_files.clone() {
                 let path = local_path(path);
+                self.denials.check_read(&path)?;
                 return tokio::task::spawn_blocking(move || files.read_text(&path))
                     .await
                     .context("read Host task edit target")?;
@@ -798,6 +812,7 @@ impl ToolFileSystem for LocalToolFileSystem {
     fn write<'a>(&'a self, path: &'a ToolPath, contents: Vec<u8>) -> ToolFileSystemFuture<'a, ()> {
         Box::pin(async move {
             let path = local_path(path);
+            self.denials.check_write(&path)?;
             #[cfg(target_os = "linux")]
             if let Some(files) = self.linux_task_files.clone() {
                 return tokio::task::spawn_blocking(move || files.write(&path, &contents))
