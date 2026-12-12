@@ -2340,7 +2340,7 @@ impl BindingActor {
     async fn model(&mut self, argument: Option<&str>) -> Result<()> {
         match argument {
             None => {
-                let session_id = self.ensure_session().await?;
+                self.ensure_session().await?;
                 let models = self
                     .query(RpcCommand::GetAvailableModels {
                         id: Some(format!("im-query-{}", Uuid::new_v4())),
@@ -2362,7 +2362,6 @@ impl BindingActor {
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
-                let _ = session_id;
                 self.post_text(&commands::models_text(current.as_deref(), &models));
                 Ok(())
             }

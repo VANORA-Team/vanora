@@ -455,10 +455,7 @@ async fn channel_task(
         backoff = next_backoff(backoff, started.elapsed());
         tokio::select! {
             _ = sleep(backoff) => {}
-            changed = shutdown.changed() => {
-                let _ = changed;
-                break;
-            }
+            _ = shutdown.changed() => break,
         }
     }
     while let Ok(outbound) = outbound.try_recv() {
