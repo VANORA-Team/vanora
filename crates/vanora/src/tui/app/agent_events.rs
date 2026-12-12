@@ -299,7 +299,6 @@ impl App {
         self.follow_stream_output();
     }
 
-    #[allow(unreachable_patterns)]
     pub(crate) fn handle_agent_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::AgentStart => {

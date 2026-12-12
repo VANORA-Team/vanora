@@ -22,9 +22,7 @@ pub(crate) enum ConstrainedSampling {
     JsonSchema {
         strict: StrictSampling,
     },
-    // Provider adapters already preserve Pi's grammar path, but no built-in tool
-    // requests grammar sampling yet.
-    #[allow(dead_code)]
+    /// A grammar supplied by a tool declaration during a conversation.
     Grammar {
         openai_lark: Option<String>,
         openai_regex: Option<String>,

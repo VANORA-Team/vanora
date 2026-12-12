@@ -718,7 +718,6 @@ pub(crate) fn fg(token: &str) -> Style {
 }
 
 /// The style for one background token.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn bg(token: &str) -> Style {
     Style::new().bg(color(token).unwrap_or(Color::Reset))
 }
