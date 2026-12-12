@@ -140,17 +140,17 @@ fn parse_allow(arguments: &str) -> ChatCommand {
     }
 }
 
-fn parse_index(arguments: &str) -> Option<usize> {
+fn parse_index(arguments: &str) -> Option<u64> {
     split_index(arguments).0
 }
 
-fn split_index(arguments: &str) -> (Option<usize>, &str) {
+fn split_index(arguments: &str) -> (Option<u64>, &str) {
     let arguments = arguments.trim();
     let (first, rest) = match arguments.split_once(char::is_whitespace) {
         Some((first, rest)) => (first, rest.trim()),
         None => (arguments, ""),
     };
-    (first.parse::<usize>().ok().filter(|index| *index > 0), rest)
+    (first.parse::<u64>().ok().filter(|index| *index > 0), rest)
 }
 
 /// The text listed by `/sessions`.

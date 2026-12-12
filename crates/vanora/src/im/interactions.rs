@@ -192,10 +192,10 @@ impl PendingKind {
     }
 }
 
-/// A pending interaction addressable by its stable 1-based number in one chat.
+/// A pending interaction addressable by its request number in one chat.
 #[derive(Clone, Debug)]
 pub struct PendingEntry {
-    pub index: usize,
+    pub index: u64,
     pub interaction_id: u64,
     pub kind: PendingKind,
     /// The questions a question request asks, in order.
@@ -210,7 +210,7 @@ pub struct PendingEntry {
 #[derive(Debug, Default)]
 pub struct PendingInteractions {
     entries: Vec<PendingEntry>,
-    next_index: usize,
+    next_index: u32,
 }
 
 impl PendingInteractions {
@@ -221,8 +221,8 @@ impl PendingInteractions {
         }
     }
 
-    /// Remember a supported interaction and return its stable 1-based chat number.
-    pub fn push(&mut self, interaction_id: u64, kind: &InteractionKind) -> Option<usize> {
+    /// Remember a supported interaction and return its stable request number.
+    pub fn push(&mut self, interaction_id: u64, kind: &InteractionKind) -> Option<u64> {
         let entry_kind = PendingKind::of(kind)?;
         let questions = kind
             .questions()
@@ -238,21 +238,22 @@ impl PendingInteractions {
                     ..
                 }
             );
-        if let Some(existing) = self
+        let existing = self
             .entries
             .iter_mut()
-            .find(|entry| entry.interaction_id == interaction_id)
-        {
-            existing.kind = entry_kind;
-            existing.questions = questions;
-            existing.legacy_question = legacy_question;
-            existing.prefix_offered = prefix_offered;
-            existing.scoped_permission = scoped_permission;
-            return Some(existing.index);
-        }
-        self.next_index = self.next_index.saturating_add(1);
-        let index = self.next_index;
-        self.entries.push(PendingEntry {
+            .find(|entry| entry.interaction_id == interaction_id);
+        let index = if scoped_permission {
+            // Ordinary chat numbers restart at one when the queue drains.
+            // Use the server's session-unique request ID in a disjoint range
+            // so a delayed approval cannot authorize another command.
+            (1u64 << 32).checked_add(interaction_id)?
+        } else if let Some(entry) = existing.as_ref().filter(|entry| !entry.scoped_permission) {
+            entry.index
+        } else {
+            self.next_index = self.next_index.checked_add(1)?;
+            u64::from(self.next_index)
+        };
+        let entry = PendingEntry {
             index,
             interaction_id,
             kind: entry_kind,
@@ -260,7 +261,12 @@ impl PendingInteractions {
             legacy_question,
             prefix_offered,
             scoped_permission,
-        });
+        };
+        if let Some(existing) = existing {
+            *existing = entry;
+        } else {
+            self.entries.push(entry);
+        }
         Some(index)
     }
 
@@ -283,8 +289,8 @@ impl PendingInteractions {
         }
     }
 
-    /// The interaction assigned a 1-based chat number.
-    pub fn get(&self, index: usize) -> Option<&PendingEntry> {
+    /// The interaction assigned to this request number.
+    pub fn get(&self, index: u64) -> Option<&PendingEntry> {
         if index == 0 {
             return None;
         }
@@ -308,10 +314,10 @@ impl PendingInteractions {
 /// A numbered reply command for one pending interaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InteractionCommand {
-    Allow { index: usize, session: bool },
-    AllowPrefix { index: usize },
-    Deny { index: usize },
-    Answer { index: usize, text: String },
+    Allow { index: u64, session: bool },
+    AllowPrefix { index: u64 },
+    Deny { index: u64 },
+    Answer { index: u64, text: String },
 }
 
 /// Map a numbered command to the interaction reply it produces.
@@ -536,7 +542,7 @@ pub fn describe(kind: &InteractionKind) -> String {
 }
 
 /// The numbered commands that answer one interaction.
-pub fn numbered_fallback(index: usize, kind: &InteractionKind) -> String {
+pub fn numbered_fallback(index: u64, kind: &InteractionKind) -> String {
     match kind {
         InteractionKind::Question { .. } => {
             let questions = kind.questions().unwrap_or_default();
@@ -880,7 +886,27 @@ mod tests {
             reason: None,
             prefix_rule: None,
         };
-        let index = pending.push(13, &scoped).unwrap();
+        // A reply to a resolved request can arrive after the next command
+        // has asked for a different directory, even across a reconnect.
+        pending.clear();
+        let stale = InteractionCommand::Allow {
+            index: 1,
+            session: false,
+        };
+        let previous = pending.push(13, &scoped).unwrap();
+        assert!(resolve_command(&pending, &stale).is_err());
+        assert!(pending.remove(13));
+        let index = pending.push(14, &scoped).unwrap();
+        assert!(
+            resolve_command(
+                &pending,
+                &InteractionCommand::Allow {
+                    index: previous,
+                    session: false
+                }
+            )
+            .is_err()
+        );
         assert!(
             resolve_command(
                 &pending,
@@ -891,16 +917,15 @@ mod tests {
             )
             .is_err()
         );
+        let Some(crate::im::commands::ChatCommand::Interaction(approval)) =
+            crate::im::commands::parse(&format!("/allow {index} once"))
+        else {
+            panic!("scoped request number was not accepted");
+        };
         assert_eq!(
-            resolve_command(
-                &pending,
-                &InteractionCommand::Allow {
-                    index,
-                    session: false
-                }
-            ),
+            resolve_command(&pending, &approval),
             Ok((
-                13,
+                14,
                 InteractionResponse::Permission(PermissionDecision::AllowScopedOnce)
             ))
         );
