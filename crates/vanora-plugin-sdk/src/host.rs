@@ -431,7 +431,7 @@ pub mod service {
 #[cfg(target_arch = "wasm32")]
 mod backend {
     use crate::{
-        types::{HttpRequest, HttpResponse, PluginError, PluginResult, QueueMode},
+        types::{HttpRequest, HttpResponse, PluginResult, QueueMode},
         wasm::{
             from_wit_error, from_wit_http_response, to_wit_http_request, to_wit_queue_mode, wit,
         },
@@ -542,9 +542,6 @@ mod backend {
     ) -> PluginResult<String> {
         wit_host::call_service(service, method, payload_json).map_err(from_wit_error)
     }
-
-    #[allow(dead_code)]
-    fn _assert_error_used(_: PluginError) {}
 }
 
 #[cfg(not(target_arch = "wasm32"))]

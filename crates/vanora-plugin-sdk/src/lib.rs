@@ -452,16 +452,10 @@ macro_rules! export_plugin {
             $crate::wasm::wit::export_wit_plugin!(__VanoraWitGuest with_types_in $crate::wasm::wit);
         };
 
-        #[cfg(not(target_arch = "wasm32"))]
-        #[allow(dead_code)]
-        static __VANORA_PLUGIN_INSTANCE: ::std::sync::OnceLock<$plugin_ty> =
-            ::std::sync::OnceLock::new();
-
         /// Construct an isolated [`NativePluginRunner`]($crate::NativePluginRunner) for native tests.
         #[cfg(not(target_arch = "wasm32"))]
         #[allow(dead_code, private_interfaces)]
         pub fn plugin_runner() -> $crate::NativePluginRunner<$plugin_ty> {
-            let _ = &__VANORA_PLUGIN_INSTANCE;
             $crate::NativePluginRunner::<$plugin_ty>::new()
         }
     };
