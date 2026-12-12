@@ -1335,8 +1335,11 @@ impl AgentSession {
         let context =
             agent::context_projection(&self.messages, identity, &self.retry_excluded_messages);
         let tool_specs = self.model_tool_specs().ok()?;
-        let system_prompt =
-            agent::model_system_prompt(&self.system_prompt_with_skills(), &tool_specs);
+        let system_prompt = agent::model_system_prompt(
+            &self.system_prompt_with_skills(),
+            &tool_specs,
+            &self.provider,
+        );
         let tokens =
             provider::estimate::estimate_context_tokens(&context, &system_prompt, &tool_specs);
         let percent = tokens as f64 / context_window as f64 * 100.0;
@@ -1438,7 +1441,7 @@ impl AgentSession {
             with_skills
         };
         let tools = self.model_tool_specs()?;
-        let base = agent::model_system_prompt(&base, &tools);
+        let base = agent::model_system_prompt(&base, &tools, &self.provider);
         let mut system_prompt = active_system_prompt(&base, &self.permission);
         agent::append_sandbox_capabilities(
             &mut system_prompt,

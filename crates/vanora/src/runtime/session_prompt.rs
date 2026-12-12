@@ -333,10 +333,12 @@ impl AgentSession {
             .id
             .to_string();
         let actions = self.plugin_actions(&CancellationToken::new());
+        let mut hook_prompt = system_prompt.clone();
+        agent::append_model_identity(&mut hook_prompt, &self.provider);
         let appended = self
             .plugins
             .bus_with_actions(Some(actions))
-            .before_agent_start(prompt, &system_prompt, &self.tool_dir, &session_id)
+            .before_agent_start(prompt, &hook_prompt, &self.tool_dir, &session_id)
             .await?;
         if appended.is_empty() {
             Ok(system_prompt)
@@ -1496,8 +1498,11 @@ impl AgentSession {
                 sink(AgentEvent::Warning { message })?;
             }
             let tool_specs = self.model_tool_specs()?;
-            let system_prompt =
-                agent::model_system_prompt(&self.system_prompt_with_skills(), &tool_specs);
+            let system_prompt = agent::model_system_prompt(
+                &self.system_prompt_with_skills(),
+                &tool_specs,
+                &self.provider,
+            );
             let persistence = self.persistence.as_ref();
             let read_snapshot = &self.read_snapshot;
             let message_entry_ids = active_message_entry_ids(persistence, read_snapshot)?;

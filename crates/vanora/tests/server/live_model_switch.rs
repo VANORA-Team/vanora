@@ -138,6 +138,17 @@ async fn switching_models_during_a_run_uses_the_new_model_and_persists_the_chang
     assert_eq!(requests.len(), 2, "expected one provider request per turn");
     assert_eq!(requests[0]["model"], FIRST_MODEL);
     assert_eq!(requests[1]["model"], SECOND_MODEL, "{}", requests[1]);
+    for (request, model) in requests.iter().zip([FIRST_MODEL, SECOND_MODEL]) {
+        let prompt = request["messages"][0]["content"].to_string();
+        assert!(prompt.contains(model), "{prompt}");
+        let transcript = request["messages"].to_string();
+        assert_eq!(transcript.matches("<model provider=").count(), 1);
+    }
+    assert!(
+        !requests[1]["messages"][0]["content"]
+            .to_string()
+            .contains(FIRST_MODEL)
+    );
 
     let snapshot = client.session_snapshot(&session).await.expect("snapshot");
     let changes: Vec<_> = snapshot

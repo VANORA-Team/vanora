@@ -19,7 +19,8 @@ pub(crate) use context::{
 };
 pub(crate) use retry::{RetryPolicy, is_permanent_provider_limit_error};
 pub(crate) use system_prompt::{
-    append_sandbox_capabilities, build_system_prompt, default_system_prompt, model_system_prompt,
+    append_model_identity, append_sandbox_capabilities, build_system_prompt, default_system_prompt,
+    model_system_prompt,
 };
 pub(crate) use tool_catalog::ModelToolCatalog;
 #[cfg(test)]
@@ -85,6 +86,7 @@ use crate::runtime::{
 /// emits no update on its first turn.
 #[derive(Default)]
 pub(crate) struct MidConvoState {
+    identity: Option<(String, String, String)>,
     pub(crate) system_prompt: Option<String>,
     pub(crate) tools: Vec<Value>,
 }
@@ -93,6 +95,7 @@ pub(crate) struct MidConvoState {
 /// return the update to send at this point in the conversation, if anything changed.
 fn mid_convo_updates(
     state: &mut MidConvoState,
+    identity: (&str, &str, &str),
     system_prompt: &str,
     tools: &[ToolSpec],
 ) -> Option<Vec<MidConvoUpdate>> {
@@ -102,11 +105,23 @@ fn mid_convo_updates(
         .as_ref()
         .is_some_and(|previous| previous != system_prompt);
     let previous_tools = std::mem::replace(&mut state.tools, declarations.clone());
-    let previous_prompt = state.system_prompt.replace(system_prompt.to_owned());
+    state.system_prompt = Some(system_prompt.to_owned());
 
-    // Nothing was declared before this turn: the first turn carries the full prompt and
-    // tool list in the request itself, so there is nothing to update.
-    previous_prompt.as_ref()?;
+    // A newly selected model receives a full declaration. Replaying the
+    // previous model's delta would duplicate the prompt and could hide tools.
+    if state
+        .identity
+        .as_ref()
+        .map(|(provider, api, model)| (provider.as_str(), api.as_str(), model.as_str()))
+        != Some(identity)
+    {
+        state.identity = Some((
+            identity.0.to_owned(),
+            identity.1.to_owned(),
+            identity.2.to_owned(),
+        ));
+        return None;
+    }
     if !prompt_changed && previous_tools == declarations {
         return None;
     }
@@ -947,7 +962,7 @@ async fn run_prompt_body(
             }
         }
         let make_system_prompt = |tools: &[ToolSpec], goal: &GoalState| {
-            let mut prompt = model_system_prompt(base_system_prompt, tools);
+            let mut prompt = model_system_prompt(base_system_prompt, tools, provider);
             if session_permissions.is_some() {
                 prompt = crate::runtime::session::active_system_prompt(&prompt, permissions);
                 if let Some(goal_context) = goal.request_context() {
@@ -1224,6 +1239,7 @@ async fn run_prompt_body(
         if pending_mid_convo.is_none() {
             pending_mid_convo = mid_convo_updates(
                 mid_convo_state,
+                (provider_id, api, model_id),
                 effective_system_prompt.as_ref(),
                 &tool_specs,
             );

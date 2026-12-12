@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use crate::runtime::{model::ToolSpec, permissions::SessionPermissions};
+use crate::runtime::{model::ToolSpec, permissions::SessionPermissions, provider::ProviderClient};
 
 /// The default system prompt before its sentence about the shell.
 const SYSTEM_PROMPT_BEFORE_SHELL: &str = concat!(
@@ -26,7 +26,22 @@ const NO_IDLE_WAITING: &str = concat!(
     "this turn, return control.",
 );
 
-pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> String {
+/// Render the selected identity at request time. A shared base prompt can outlive
+/// model switches or be inherited by a subagent with a different provider.
+pub(crate) fn append_model_identity(prompt: &mut String, provider: &ProviderClient) {
+    let (provider_id, _, model_id) = provider.history_identity();
+    prompt.push_str("\n\n<model provider=\"");
+    prompt.push_str(&escape_xml_attribute(provider_id));
+    prompt.push_str("\" id=\"");
+    prompt.push_str(&escape_xml_attribute(model_id));
+    prompt.push_str("\" />");
+}
+
+pub(crate) fn model_system_prompt(
+    base: &str,
+    visible_tools: &[ToolSpec],
+    provider: &ProviderClient,
+) -> String {
     let has = |name| visible_tools.iter().any(|tool| tool.name == name);
     let delegation = has("agent") || has("workflow") || has("list_agents");
     let mut prompt = if delegation {
@@ -43,6 +58,7 @@ pub(crate) fn model_system_prompt(base: &str, visible_tools: &[ToolSpec]) -> Str
     }
     prompt.push_str("\n\n");
     prompt.push_str(NO_IDLE_WAITING);
+    append_model_identity(&mut prompt, provider);
     prompt
 }
 
