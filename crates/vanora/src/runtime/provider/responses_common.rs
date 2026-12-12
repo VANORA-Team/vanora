@@ -31,6 +31,39 @@ pub(super) fn request_service_tier(options: &ProviderRequestOptions) -> Option<&
     }
 }
 
+pub(super) fn request_effort_baseline(
+    input: &mut Vec<Value>,
+    effort: Option<&str>,
+) -> Option<String> {
+    let effort = effort?;
+    input.push(json!({
+        "type": "configuration_update",
+        "reasoning": {"effort": effort}
+    }));
+    // The first effort sets the request baseline. Replaying it as an update
+    // can lower the initial effort and invalidate an otherwise reusable prefix.
+    let mut baseline = None;
+    let mut previous = None;
+    input.retain(|item| {
+        if item["type"] != "configuration_update" {
+            return true;
+        }
+        let Some(effort) = item["reasoning"]["effort"].as_str() else {
+            return true;
+        };
+        if previous.as_deref() == Some(effort) {
+            return false;
+        }
+        previous = Some(effort.to_owned());
+        if baseline.is_none() {
+            baseline.clone_from(&previous);
+            return false;
+        }
+        true
+    });
+    baseline
+}
+
 /// Apply Pi's Responses transcript repair rules that fit the current message
 /// contract: drop failed assistant turns and empty user block lists, and close
 /// tool calls that never received a result.

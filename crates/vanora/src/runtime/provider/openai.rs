@@ -18,7 +18,7 @@ use super::callbacks::{StreamEventCallback, TextCallback};
 use super::responses_common::{
     PartialToolCall, emit_tool_call_start, event_index, finish_partial_response_tool_calls,
     merge_partial_tool_call, partial_tool_identity, prepare_responses_messages,
-    request_service_tier, response_tool_call, set_final_text,
+    request_effort_baseline, request_service_tier, response_tool_call, set_final_text,
 };
 use super::retry;
 use super::sse::{SseFramer, SseFraming, data_line_values, join_data_lines};
@@ -45,7 +45,6 @@ const RESPONSES_ABORTED: &str = "OpenAI Responses request was aborted";
 
 const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 const CHATGPT_WORKSPACE_LIMIT_HINT: &str = "You've reached your ChatGPT workspace's usage limit. Ask your workspace admin to increase it at admin.openai.com → Workspace → Usage limits.";
-const CONFIGURATION_UPDATE_REQUEST_EFFORT: &str = "medium";
 const NON_VISION_USER_IMAGE_PLACEHOLDER: &str = "(image omitted: model does not support images)";
 const NON_VISION_TOOL_IMAGE_PLACEHOLDER: &str =
     "(tool image omitted: model does not support images)";
@@ -395,12 +394,8 @@ impl OpenAiProvider {
             }
             message_index += 1;
         }
-        if let Some(effort) = configuration_update_effort.as_deref() {
-            input.push(json!({
-                "type": "configuration_update",
-                "reasoning": {"effort": effort}
-            }));
-        }
+        let effort_baseline =
+            request_effort_baseline(&mut input, configuration_update_effort.as_deref());
 
         let supports_strict_mode = self
             .compat
@@ -495,7 +490,7 @@ impl OpenAiProvider {
             compat: self.compat.as_ref(),
             options,
             is_chatgpt_sign_in,
-            configuration_update_effort: configuration_update_effort.as_deref(),
+            effort_baseline: effort_baseline.as_deref(),
         })?;
 
         let endpoint = format!(
@@ -2318,7 +2313,7 @@ struct ApplyResponsesOptionsParams<'a> {
     compat: Option<&'a Value>,
     options: &'a ProviderRequestOptions,
     is_chatgpt_sign_in: bool,
-    configuration_update_effort: Option<&'a str>,
+    effort_baseline: Option<&'a str>,
 }
 
 fn apply_responses_options(params: ApplyResponsesOptionsParams<'_>) -> Result<()> {
@@ -2330,8 +2325,15 @@ fn apply_responses_options(params: ApplyResponsesOptionsParams<'_>) -> Result<()
         compat,
         options,
         is_chatgpt_sign_in,
-        configuration_update_effort,
+        effort_baseline,
     } = params;
+    if let Some(verbosity) = options
+        .text_verbosity
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        request_body["text"]["verbosity"] = json!(verbosity);
+    }
     if let Some(service_tier) = request_service_tier(options) {
         request_body["service_tier"] = json!(service_tier);
     }
@@ -2379,8 +2381,8 @@ fn apply_responses_options(params: ApplyResponsesOptionsParams<'_>) -> Result<()
         let requested_reasoning = options
             .reasoning
             .or_else(|| reasoning_summary.map(|_| ThinkingLevel::Medium));
-        let effort = if configuration_update_effort.is_some() {
-            Some(CONFIGURATION_UPDATE_REQUEST_EFFORT.to_owned())
+        let effort = if let Some(baseline) = effort_baseline {
+            Some(baseline.to_owned())
         } else if options.reasoning.is_none() && reasoning_summary.is_some() {
             // Pi uses the literal medium effort when a summary alone enables
             // reasoning; it does not resolve this fallback through the model map.

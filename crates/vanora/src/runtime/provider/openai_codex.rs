@@ -36,7 +36,9 @@ use tokio_tungstenite::{
 
 use super::ServerCompaction;
 use super::callbacks::{StreamEventCallback, TextCallback};
-use super::responses_common::{prepare_responses_messages, request_service_tier};
+use super::responses_common::{
+    prepare_responses_messages, request_effort_baseline, request_service_tier,
+};
 use super::sse::{SseFramer, SseFraming, join_data_lines};
 use crate::runtime::tool_sampling::{
     GrammarToolInputBuffer, append_grammar_tool_input_json_delta, close_grammar_tool_input_json,
@@ -494,7 +496,7 @@ impl OpenAiCodexResponsesProvider {
             )?;
         }
         let request_effort_baseline =
-            codex_request_effort_baseline(&mut input, configuration_update_effort.as_deref());
+            request_effort_baseline(&mut input, configuration_update_effort.as_deref());
 
         let endpoint = codex_endpoint(self.base_url.as_deref())?;
         let prompt_cache_key = codex_prompt_cache_key(options);
@@ -710,7 +712,7 @@ impl OpenAiCodexResponsesProvider {
             )?;
         }
         let request_effort_baseline =
-            codex_request_effort_baseline(&mut input, configuration_update_effort.as_deref());
+            request_effort_baseline(&mut input, configuration_update_effort.as_deref());
         // This control is sent only with the compaction request; it is not
         // persisted as part of the compacted transcript.
         input.push(json!({"type": "compaction_trigger"}));
@@ -2493,36 +2495,6 @@ fn codex_configuration_update_effort(
             None => Some("none".to_owned()),
         },
     }
-}
-
-fn codex_request_effort_baseline(input: &mut Vec<Value>, effort: Option<&str>) -> Option<String> {
-    let effort = effort?;
-    input.push(json!({
-        "type": "configuration_update",
-        "reasoning": {"effort": effort}
-    }));
-    // Codex can apply less reasoning if the first effort is sent as an update.
-    // Match Pi's initial baseline and keep only subsequent changes in the input.
-    let mut baseline = None;
-    let mut previous = None;
-    input.retain(|item| {
-        if item["type"] != "configuration_update" {
-            return true;
-        }
-        let Some(effort) = item["reasoning"]["effort"].as_str() else {
-            return true;
-        };
-        if previous.as_deref() == Some(effort) {
-            return false;
-        }
-        previous = Some(effort.to_owned());
-        if baseline.is_none() {
-            baseline.clone_from(&previous);
-            return false;
-        }
-        true
-    });
-    baseline
 }
 
 fn apply_codex_generation_options(

@@ -804,6 +804,7 @@ impl ProviderClient {
         match self.adapter.as_ref() {
             ProviderAdapter::OpenAiResponses(_) => &[
                 "api_key",
+                "text_verbosity",
                 "env",
                 "headers",
                 "identity",
@@ -2161,12 +2162,17 @@ mod tests {
     }
 
     async fn captured_body(api: ChatApi) -> Value {
-        let (client, transport) = configured_client(api);
+        let mut compat = configured_model(api).compat.unwrap();
+        let responses = api == ChatApi::OpenAiResponses;
+        if responses {
+            compat["supportsMidConvoEffort"] = json!(true);
+        }
+        let (client, transport) = configured_client_with_compat(api, compat);
         let options = ProviderRequestOptions {
             http_transport: Some(transport.clone()),
             reasoning: Some(ThinkingLevel::High),
-            model_speed: (api == ChatApi::OpenAiResponses)
-                .then_some(crate::runtime::ModelSpeed::Fast),
+            text_verbosity: responses.then(|| "low".to_owned()),
+            model_speed: responses.then_some(crate::runtime::ModelSpeed::Fast),
             mid_convo: Some(vec![MidConvoUpdate {
                 text: "late instruction".to_owned(),
                 ..Default::default()
@@ -2219,9 +2225,15 @@ mod tests {
     async fn configured_model_capabilities_reach_responses_request() {
         let body = captured_body(ChatApi::OpenAiResponses).await;
         assert_eq!(body["reasoning"]["effort"], "custom-high");
+        assert_eq!(body["text"]["verbosity"], "low");
         assert_eq!(body["service_tier"], "priority");
 
         let input = body["input"].as_array().expect("input");
+        assert!(
+            !input
+                .iter()
+                .any(|item| item["type"] == "configuration_update")
+        );
         assert!(input.iter().any(|item| {
             item["content"].as_array().is_some_and(|parts| {
                 parts.iter().any(|part| {

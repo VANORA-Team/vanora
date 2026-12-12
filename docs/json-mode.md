@@ -297,7 +297,9 @@ directory for configuration, credentials, and sessions.
   `medium` (default), `high`, `xhigh`, or `max`. `modelThinkingLevels` sets
   per-model defaults keyed by `provider/modelId`. `--thinking` overrides for
   the invocation. In the TUI `/thinking` picker, `Enter` applies to the session
-  and `Ctrl+S` saves as default.
+  and `Ctrl+S` saves as default. OpenAI Responses and Codex models that
+  accept mid-conversation effort changes use the first level as the request
+  baseline and send only subsequent changes as `configuration_update` items.
 - **Compaction:** triggers when estimated usage exceeds
   `contextWindow - reserveTokens`, or at `compaction.triggerPercent` (`1–100`,
   or `null` to restore reserve-based calculation; configurable in `/settings` →

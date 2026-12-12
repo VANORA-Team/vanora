@@ -597,7 +597,7 @@ pub struct ProviderRequestOptions {
     pub model_speed: Option<ModelSpeed>,
     /// Provider reasoning summary mode, where supported.
     pub reasoning_summary: Option<String>,
-    /// OpenAI Codex text verbosity, where supported.
+    /// OpenAI Responses text verbosity, where supported.
     pub text_verbosity: Option<String>,
 }
 
