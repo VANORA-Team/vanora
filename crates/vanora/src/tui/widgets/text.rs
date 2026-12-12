@@ -126,7 +126,7 @@ pub(crate) fn copy_row_text(line: &Line<'_>) -> String {
             }
             continue;
         }
-        let visible = crate::tui::line_text(&Line::from(span.clone()));
+        let visible = crate::tui::visible_span_text(&span.content);
         if tags.contains(DECORATION_TAG) {
             if tags.contains(FRAME_ROW_TAG) && !prefix.contains(COPY_FRAME_ROW) {
                 prefix.push(COPY_FRAME_ROW);
@@ -139,6 +139,9 @@ pub(crate) fn copy_row_text(line: &Line<'_>) -> String {
         } else {
             body.push_str(&visible);
         }
+    }
+    if prefix.is_empty() {
+        return body;
     }
     prefix.push_str(&body);
     prefix
@@ -153,17 +156,14 @@ pub(crate) fn copy_row_text(line: &Line<'_>) -> String {
 pub(crate) fn copied_text<'a>(rows: impl IntoIterator<Item = (&'a str, String)>) -> String {
     let mut copied = String::new();
     let mut first = true;
-    for (row, slice) in rows {
-        let text = slice
-            .chars()
-            .filter(|character| {
-                !matches!(
-                    *character,
-                    COPY_DECORATION | COPY_FRAME_ROW | COPY_JOIN | COPY_JOIN_SPACE
-                )
-            })
-            .collect::<String>();
-        let text = text.trim_end_matches(' ');
+    for (row, mut slice) in rows {
+        slice.retain(|character| {
+            !matches!(
+                character,
+                COPY_DECORATION | COPY_FRAME_ROW | COPY_JOIN | COPY_JOIN_SPACE
+            )
+        });
+        let text = slice.trim_end_matches(' ');
         if row.contains(COPY_FRAME_ROW) && text.trim().is_empty() {
             continue;
         }

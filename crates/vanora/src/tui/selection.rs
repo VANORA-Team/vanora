@@ -553,26 +553,34 @@ pub(crate) fn repeats_pointer_cell(event: &Event, app: &App) -> bool {
 
 /// The visible text of `line`, dropping the zero-width terminal sequences a span may carry.
 pub(crate) fn line_text(line: &Line<'_>) -> String {
+    line.spans
+        .iter()
+        .map(|span| visible_span_text(&span.content))
+        .collect()
+}
+
+/// Most spans are already plain text. A hyperlink keeps only its visible label.
+pub(crate) fn visible_span_text(mut rest: &str) -> std::borrow::Cow<'_, str> {
+    if !rest.contains('\x1b') {
+        return std::borrow::Cow::Borrowed(rest);
+    }
     let mut text = String::new();
-    for span in &line.spans {
-        let mut rest = span.content.as_ref();
-        // A sequence can only start at an ESC, and ESC is a control character, which a grapheme
-        // boundary always surrounds, so the text between two ESCs is copied whole.
-        while let Some(escape) = rest.find('\x1b') {
-            text.push_str(&rest[..escape]);
-            rest = &rest[escape..];
-            match terminal_escape_sequence_len(rest) {
-                Some(len) => rest = &rest[len..],
-                None => {
-                    text.push('\x1b');
-                    rest = &rest['\x1b'.len_utf8()..];
-                }
+    // ESC is a control character, so both ends of every copied run are grapheme boundaries.
+    while let Some(escape) = rest.find('\x1b') {
+        text.push_str(&rest[..escape]);
+        rest = &rest[escape..];
+        match terminal_escape_sequence_len(rest) {
+            Some(len) => rest = &rest[len..],
+            None => {
+                text.push('\x1b');
+                rest = &rest['\x1b'.len_utf8()..];
             }
         }
-        text.push_str(rest);
     }
-    text
+    text.push_str(rest);
+    std::borrow::Cow::Owned(text)
 }
+
 /// The text of `text` that covers the display-column cells `start..=end`.
 pub(crate) fn slice_display_columns(text: &str, start: usize, end: usize) -> String {
     let mut selected = String::new();
