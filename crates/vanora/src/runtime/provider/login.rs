@@ -30,6 +30,7 @@ use serde_json::{Map, Value, json};
 use crate::runtime::{CancellationToken, ModelConfig, ModelRecord, ProviderKind, all_providers};
 
 use super::credentials;
+pub(crate) use super::credentials::device_key::device_login;
 
 // `/logout` reads and removes the same auth.json entries this module writes.
 pub use super::credentials::{

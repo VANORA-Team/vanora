@@ -38,6 +38,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) async fn websocket(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    access: Option<axum::Extension<super::pairing::remote::SocketAccess>>,
     websocket: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
     let principal = authenticate_host(&headers, &state)?;
@@ -59,7 +60,13 @@ pub(crate) async fn websocket(
         .protocols([PROVIDER_AUTH_SUBPROTOCOL])
         .max_message_size(MAX_PROVIDER_AUTH_MESSAGE_BYTES)
         .max_frame_size(MAX_PROVIDER_AUTH_MESSAGE_BYTES)
-        .on_upgrade(move |socket| connection(socket, state, principal)))
+        .on_upgrade(move |socket| async move {
+            tokio::select! {
+                biased;
+                _ = super::pairing::remote::revoked(access) => {}
+                _ = connection(socket, state, principal) => {}
+            }
+        }))
 }
 
 async fn connection(mut socket: WebSocket, state: ServerState, principal: AuthenticatedPrincipal) {

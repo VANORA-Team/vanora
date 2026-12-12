@@ -92,6 +92,7 @@ pub(crate) async fn session_websocket(
     Path(raw_session_id): Path<String>,
     Query(mut options): Query<SessionWebSocketQuery>,
     headers: HeaderMap,
+    access: Option<axum::Extension<super::pairing::remote::SocketAccess>>,
     websocket: WebSocketUpgrade,
 ) -> Result<Response, SessionHttpError> {
     let principal = authenticate(&headers, &state)?;
@@ -118,10 +119,7 @@ pub(crate) async fn session_websocket(
     let host_tasks = state.host_tasks.clone();
     let host_session = !matches!(principal, AuthenticatedPrincipal::Grant { .. });
     let task = if !host_session || options.host_coordination {
-        host_tasks
-            .for_session(session.session_id())
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        host_tasks.for_session(session.session_id()).await?
     } else {
         None
     };
@@ -144,6 +142,7 @@ pub(crate) async fn session_websocket(
                 author,
                 revocations,
                 options,
+                access,
             )
         }))
 }
@@ -526,6 +525,7 @@ async fn websocket_connection(
     author: crate::protocol::MessageAuthor,
     mut revocations: broadcast::Receiver<SessionGrantId>,
     options: SessionWebSocketQuery,
+    access: Option<axum::Extension<super::pairing::remote::SocketAccess>>,
 ) {
     let is_owner = matches!(principal, AuthenticatedPrincipal::Owner);
     let resume_after = options.after;
@@ -941,6 +941,10 @@ async fn websocket_connection(
     };
     tokio::select! {
         biased;
+        _ = super::pairing::remote::revoked(access) => {
+            connection_revoked.store(true, Ordering::SeqCst);
+            let _ = outbound.try_send(SocketOutput::Close);
+        }
         _ = wait_for_attached_worker_stop(&mut session_shutdown) => {
             connection_revoked.store(true, Ordering::SeqCst);
             let _ = outbound.try_send(SocketOutput::Close);

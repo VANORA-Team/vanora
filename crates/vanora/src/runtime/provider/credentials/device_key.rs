@@ -19,7 +19,18 @@ const MAX_RESPONSE_BYTES: usize = 4096;
 
 /// Read the signed-in account's key locally, even when its access token has expired.
 pub fn account_device_key() -> Result<Option<[u8; 32]>> {
-    Ok(auth_location_for(ID)?.and_then(|location| cached_key(location.data.get(ID)?)))
+    Ok(device_login()?.1)
+}
+
+pub(crate) fn device_login() -> Result<(Option<String>, Option<[u8; 32]>)> {
+    let Some(location) = auth_location_for(ID)? else {
+        return Ok((None, None));
+    };
+    let credential = &location.data[ID];
+    Ok((
+        oauth_access(credential).and_then(oauth_subject),
+        cached_key(credential),
+    ))
 }
 
 /// Backfill pre-upgrade OAuth logins. A cache hit never refreshes a token or contacts the issuer.
