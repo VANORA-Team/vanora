@@ -1,7 +1,8 @@
 //! Core invitations and authenticated connections carried through a remote Relay.
 
 mod pairing;
-mod tls;
+mod peers;
+pub(super) mod tls;
 mod transport;
 
 use std::{env, future::Future, pin::Pin, sync::Arc};
@@ -17,8 +18,9 @@ pub use pairing::{
     RelayInvitation, RelayInviteOptions, RelayPairingCode, RelayPairingDecision, RelayPairingGrant,
     RelayPairingRequest, RelayPendingDevice,
 };
-pub use transport::{RelayHost, RelayHostIdentity};
-pub(crate) use transport::{Task as SharedRelayTask, shared_host};
+pub use peers::{RelayPeer, RelayPeers};
+pub(crate) use transport::tunnel_finished;
+pub use transport::{RelayHost, RelayHostIdentity, RelayRemoteDisabled};
 
 const OFFICIAL_RELAY_URL: &str = "wss://relay.vanora.dev";
 
@@ -32,6 +34,9 @@ pub struct RelaySettings {
     url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     token: Option<String>,
+    #[cfg(test)]
+    #[serde(skip)]
+    test_account_addr: Option<std::net::SocketAddr>,
 }
 
 impl RelaySettings {
@@ -61,11 +66,23 @@ impl RelaySettings {
         Self::new(url.as_str(), token)
     }
 
-    fn official() -> Result<Self> {
+    pub fn official() -> Result<Self> {
         Ok(Self {
             url: service_url(OFFICIAL_RELAY_URL)?.to_string(),
             token: None,
+            #[cfg(test)]
+            test_account_addr: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_account(addr: std::net::SocketAddr) -> Self {
+        assert!(addr.ip().is_loopback());
+        Self {
+            url: format!("ws://{addr}/"),
+            token: None,
+            test_account_addr: Some(addr),
+        }
     }
 
     pub fn new(url: &str, token: String) -> Result<Self> {
@@ -76,6 +93,8 @@ impl RelaySettings {
         Ok(Self {
             url: service_url(url)?.to_string(),
             token: Some(token),
+            #[cfg(test)]
+            test_account_addr: None,
         })
     }
 
@@ -83,16 +102,34 @@ impl RelaySettings {
         self.token.is_none()
     }
 
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    fn checked_url(&self) -> Result<Url> {
+        let url = service_url(&self.url)?;
+        #[cfg(test)]
+        if let Some(addr) = self.test_account_addr {
+            ensure!(
+                addr.ip().is_loopback() && self.url == format!("ws://{addr}/"),
+                "invalid test Relay address"
+            );
+            return Ok(url);
+        }
+        ensure!(
+            !self.uses_vanora_account() || url == service_url(OFFICIAL_RELAY_URL)?,
+            "Vanora account login requires the official Relay"
+        );
+        Ok(url)
+    }
+
     /// Recheck values from the owner API before using their credentials.
-    pub fn validate(self) -> Result<Self> {
+    pub fn validate(mut self) -> Result<Self> {
         if let Some(token) = self.token {
             return Self::new(&self.url, token);
         }
-        ensure!(
-            service_url(&self.url)? == service_url(OFFICIAL_RELAY_URL)?,
-            "Vanora account login requires the official Relay"
-        );
-        Self::official()
+        self.url = self.checked_url()?.to_string();
+        Ok(self)
     }
 }
 
@@ -139,6 +176,20 @@ pub struct RelayHostCredentials {
 }
 
 impl RelayHostCredentials {
+    pub(crate) fn certificate(&self) -> &str {
+        &self.certificate
+    }
+
+    pub(crate) fn parts(&self) -> (&str, &str, &[u8; 32], &str, &str) {
+        (
+            &self.route.host_id,
+            &self.route.relay,
+            &self.device_seed,
+            &self.certificate,
+            &self.bearer_token,
+        )
+    }
+
     /// Open a local forwarder to the paired host through its Relay.
     pub fn peer(
         &self,
@@ -156,7 +207,8 @@ impl RelayHostCredentials {
     }
 
     #[doc(hidden)]
-    pub fn client(
+    /// Open a local forwarder to the paired host through its Relay.
+    pub fn peer(
         &self,
         settings: &RelaySettings,
         resolve_account_token: RelayAccountToken,
@@ -196,21 +248,26 @@ fn relay_peer(
     Ok(peer)
 }
 
-pub(crate) async fn shared_circle_client(
-    relay: &str,
+pub(crate) fn device_client(
+    settings: &RelaySettings,
     host_id: &str,
+    seed: &[u8; 32],
     certificate: &str,
-    ticket: String,
-) -> Result<(reqwest::Client, String, SharedRelayTask)> {
-    let tls = tls::pinned_loopback_tls(certificate)?;
-    let (address, forwarder) = transport::shared_client(relay, host_id, ticket).await?;
-    let client = super::http_client_builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(25))
-        .use_preconfigured_tls((*tls).clone())
-        .build()?;
-    Ok((client, format!("https://{address}"), forwarder))
+    token: &str,
+    resolve_account_token: RelayAccountToken,
+) -> Result<RemoteServerClient> {
+    let route = Route {
+        relay: service_url(settings.url())?.to_string(),
+        host_id: host_id.to_owned(),
+    };
+    relay_client(
+        &route,
+        settings,
+        seed,
+        certificate,
+        token,
+        resolve_account_token,
+    )
 }
 
 #[cfg(test)]
