@@ -75,7 +75,8 @@ async fn authorize_current(
 
     if requests_resources(call) {
         let interaction = interaction
-            .context("approval_denied: scoped permissions require an interactive owner")?;
+            .filter(|client| client.supports_sandbox_review())
+            .context("approval_denied: the client cannot review additional sandbox permissions")?;
         let input = call.input.clone();
         let cwd = root.to_path_buf();
         let snapshot = permissions.clone();

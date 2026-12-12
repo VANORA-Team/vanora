@@ -836,7 +836,8 @@ async fn run_prompt_body(
         }
         // The catalog outlives a turn. Rebuild the shell schema after a
         // permission change and before rendering any nested declarations.
-        catalog.apply_sandbox_tools(permissions, interaction.is_some());
+        let sandbox_review = interaction.is_some_and(InteractionClient::supports_sandbox_review);
+        catalog.apply_sandbox_tools(permissions, sandbox_review);
         let mut tool_specs = catalog.visible(
             messages,
             mcp,
@@ -954,7 +955,7 @@ async fn run_prompt_body(
                 }
             }
             if catalog.exposes_shell(tools) {
-                append_sandbox_capabilities(&mut prompt, permissions, interaction.is_some());
+                append_sandbox_capabilities(&mut prompt, permissions, sandbox_review);
             }
             if multi_user_mode != crate::runtime::multi_user::SuperAgentTurnMode::SingleUser {
                 let participants = multi_user

@@ -489,6 +489,124 @@ async fn editor_approval_rejection_and_cancellation_leave_files_unchanged() {
     client.close_process().await;
 }
 
+// Approval options are opaque to an ACP client. Exercise separate handshakes
+// against a trusted workspace so ordinary permission support cannot opt it in.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn editor_must_opt_in_to_review_additional_sandbox_permissions() {
+    let project = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let models = test_models(project.path(), &listener);
+    let config = home.path().join(".vanora");
+    vanora::runtime::workspace_trust::WorkspaceTrustStore::new(&config)
+        .set(project.path(), true)
+        .unwrap();
+    std::fs::write(config.join("settings.json"), r#"{"toolExposure":"full"}"#).unwrap();
+    let sdk = home.path().join("sdk");
+    std::fs::create_dir(&sdk).unwrap();
+    std::fs::write(sdk.join("version"), "approved-sdk-version").unwrap();
+    let input = json!({
+        "command": format!("cat {}/version", shell_words::quote(sdk.to_str().unwrap())),
+        "sandboxPermissions":"with_additional_permissions",
+        "justification":"Read the SDK version",
+        "additionalPermissions":{"fileSystem":{"readRoots":[sdk]}}
+    });
+    for (capabilities, enabled) in [
+        (json!({}), false),
+        (
+            json!({"_meta":{"com.vanora/additionalSandboxPermissions":true}}),
+            true,
+        ),
+    ] {
+        let mut client = Client::start(home.path(), &models);
+        client.init(capabilities).await;
+        client
+            .request(
+                "new",
+                "session/new",
+                json!({"cwd":project.path(),"mcpServers":[]}),
+            )
+            .await;
+        let session = client.result("new").await["sessionId"].clone();
+        client
+            .request(
+                "prompt",
+                "session/prompt",
+                json!({
+                    "sessionId":session, "prompt":[{"type":"text","text":"Check the SDK version"}]
+                }),
+            )
+            .await;
+        let mut socket = listener.accept().await.unwrap().0;
+        let request = request_body(&mut socket).await;
+        let bash = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["function"]["name"] == "bash")
+            .unwrap();
+        assert_eq!(
+            bash["function"]["parameters"]["properties"]
+                .get("additionalPermissions")
+                .is_some(),
+            enabled
+        );
+        // A model can send a request even when the tool schema omits it.
+        reply(
+            &mut socket,
+            vec![tool_delta("sdk", "bash", input.clone())],
+            "tool_calls",
+        )
+        .await;
+        let editor = async {
+            if enabled {
+                let approval = loop {
+                    let frame = client.next().await;
+                    if frame["method"] == "session/request_permission" {
+                        break frame;
+                    }
+                    assert_eq!(frame["method"], "session/update", "{frame}");
+                };
+                let details = &approval["params"]["toolCall"]["rawInput"];
+                assert_eq!(
+                    details["additionalPermissions"]["fileSystem"]["readRoots"],
+                    json!([sdk])
+                );
+                assert_same_path(&details["approvalScope"]["workspace"], project.path());
+                assert!(
+                    approval["params"]["options"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|option| option["optionId"] == "scoped-once")
+                );
+                client.send(json!({"jsonrpc":"2.0","id":approval["id"],"result":{"outcome":{"outcome":"selected","optionId":"scoped-once"}}})).await;
+            }
+            assert_eq!(client.result("prompt").await["stopReason"], "end_turn");
+        };
+        let provider = async {
+            let mut follow_up = listener.accept().await.unwrap().0;
+            let body = request_body(&mut follow_up).await;
+            let result = body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["role"] == "tool")
+                .expect("tool result");
+            let expected = if enabled {
+                "approved-sdk-version"
+            } else {
+                "approval_denied"
+            };
+            assert!(result["content"].to_string().contains(expected), "{result}");
+            reply(&mut follow_up, vec![json!({"content":"Done"})], "stop").await;
+        };
+        tokio::join!(editor, provider);
+        client.close_process().await;
+    }
+}
+
 #[tokio::test]
 async fn reads_editor_buffer_and_refuses_to_overwrite_its_unsaved_changes() {
     let project = TempDir::new().unwrap();

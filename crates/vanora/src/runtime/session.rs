@@ -136,7 +136,7 @@ pub(crate) fn excluded_matches(
 pub struct SessionPermissionControl {
     pub(crate) command_executor_handle: Arc<Mutex<Arc<dyn ToolCommandExecutor>>>,
     sandbox_capabilities: Arc<std::sync::RwLock<Option<serde_json::Value>>>,
-    interactive: bool,
+    sandbox_review: bool,
     state: Arc<Mutex<ActivePermissionState>>,
     persistence: Option<Persistence>,
     read_snapshot: Arc<Mutex<crate::runtime::storage::transcript::SessionSnapshot>>,
@@ -205,7 +205,7 @@ impl SessionPermissionControl {
                 .sandbox_capabilities
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                permission.sandbox_capabilities(self.interactive);
+                permission.sandbox_capabilities(self.sandbox_review);
             state.permission = permission.clone();
             state.changed = true;
         }
@@ -245,7 +245,7 @@ impl SessionPermissionControl {
             .sandbox_capabilities
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            permission.sandbox_capabilities(self.interactive);
+            permission.sandbox_capabilities(self.sandbox_review);
         state.permission = permission.clone();
         changed
     }
@@ -827,7 +827,7 @@ impl AgentSession {
             self.compact_tool_catalog(),
         )?;
         catalog.restrict_to_workspace(&self.tool_workspace);
-        catalog.apply_sandbox_tools(&self.permission, self.interaction.is_some());
+        catalog.apply_sandbox_tools(&self.permission, self.supports_sandbox_review());
         if !self.permission.action_review.enabled() {
             catalog.remove(crate::runtime::action_review::TOOL_NAME);
         }
@@ -1428,7 +1428,7 @@ impl AgentSession {
         agent::append_sandbox_capabilities(
             &mut system_prompt,
             &self.permission,
-            self.interaction.is_some(),
+            self.supports_sandbox_review(),
         );
         if let Some(goal_context) = self.goal.request_context() {
             system_prompt.push_str("\n\n");
@@ -1710,13 +1710,19 @@ impl AgentSession {
             .clone()
     }
 
+    fn supports_sandbox_review(&self) -> bool {
+        self.interaction
+            .as_ref()
+            .is_some_and(InteractionClient::supports_sandbox_review)
+    }
+
     fn publish_sandbox_capabilities(&self) {
         *self
             .sandbox_capabilities
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = self
             .permission
-            .sandbox_capabilities(self.interaction.is_some());
+            .sandbox_capabilities(self.supports_sandbox_review());
     }
 
     /// Propagate the current multi-user privacy enforcement flag to permissions,
@@ -2023,7 +2029,7 @@ impl AgentSession {
         let control = SessionPermissionControl {
             command_executor_handle: Arc::clone(&self.command_executor_handle),
             sandbox_capabilities: Arc::clone(&self.sandbox_capabilities),
-            interactive: self.interaction.is_some(),
+            sandbox_review: self.supports_sandbox_review(),
             state: Arc::new(Mutex::new(ActivePermissionState {
                 permission: self.permission.clone(),
                 changed: false,

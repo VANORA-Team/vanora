@@ -43,9 +43,15 @@ settings.
   file tools. Shell commands follow the primary
   workspace's [sandbox and approval settings](sandbox.md).
 - **[Additional sandbox permissions](sandbox.md#additional-sandbox-permissions):**
-  When `bash` requests extra access, `session/request_permission` includes
-  the command, reason, and requested access in `toolCall.rawInput` and
-  `toolCall.content`. The option IDs are `scoped-once` and `deny`.
+  Editors that can show the full request must set
+  `com.vanora/additionalSandboxPermissions` to `true` in
+  [`clientCapabilities._meta`](https://agentclientprotocol.com/protocol/v1/extensibility)
+  during initialization. Otherwise Vanora hides extra access from the model
+  and denies requests for it. Ordinary approvals still work.
+  When `bash` requests extra access, `session/request_permission` includes the
+  command, reason, host, workspace, and requested directories or network targets
+  in `toolCall.rawInput` and `toolCall.content`. The option IDs are `scoped-once`
+  and `deny`.
 - **[Files and diffs](https://agentclientprotocol.com/protocol/v1/file-system):**
   Replies, tool output, and file locations stream live.
   When the client supports editor-buffer reads, Vanora reads unsaved text and

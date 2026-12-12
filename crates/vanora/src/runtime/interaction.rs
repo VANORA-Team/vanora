@@ -25,6 +25,7 @@ pub struct InteractionClient {
     id_allocator: InteractionIdAllocator,
     queue: Option<AgentQueueHandle>,
     deferred_capacity: Arc<Semaphore>,
+    sandbox_review: bool,
     host_coordination: Option<Arc<AtomicBool>>,
     subagent_step: Option<crate::runtime::subagent_runtime::StepProgress>,
     tool_call_id: Option<Arc<str>>,
@@ -161,6 +162,8 @@ impl InteractionClient {
                 id_allocator,
                 queue: None,
                 deferred_capacity: Arc::new(Semaphore::new(16)),
+                // Native clients must send AllowScopedOnce to approve additional resources.
+                sandbox_review: true,
                 host_coordination: None,
                 subagent_step: None,
                 tool_call_id: None,
@@ -174,6 +177,15 @@ impl InteractionClient {
                 withdrawn: withdrawn_receiver,
             },
         )
+    }
+
+    pub(crate) fn with_sandbox_review(mut self, supported: bool) -> Self {
+        self.sandbox_review = supported;
+        self
+    }
+
+    pub(crate) fn supports_sandbox_review(&self) -> bool {
+        self.sandbox_review
     }
 
     pub(crate) fn with_multi_user(
