@@ -479,24 +479,6 @@ impl ProviderClient {
                 kind.id()
             ),
         };
-        if api_key.is_empty()
-            && !matches!(
-                api,
-                ChatApi::OpenAiResponses
-                    | ChatApi::OpenAiCompletions
-                    | ChatApi::AzureOpenAiResponses
-                    | ChatApi::OpenAiCodexResponses
-                    | ChatApi::BedrockConverseStream
-                    | ChatApi::AnthropicMessages
-                    | ChatApi::GoogleGenerativeAi
-                    | ChatApi::GoogleVertex
-                    | ChatApi::MistralConversations
-                    | ChatApi::PiMessages
-                    | ChatApi::PluginSeam
-            )
-        {
-            bail!("provider API credential is empty");
-        }
         let mut model_headers = HeaderMap::new();
         if let Some(model_record) = model_record.as_ref() {
             for (name, value) in &model_record.headers {
