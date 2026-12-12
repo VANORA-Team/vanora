@@ -34,6 +34,9 @@ use tokio_tungstenite::{
 };
 
 mod coordinator;
+mod device_route;
+pub(crate) mod devices;
+use device_route::{SessionSocket, SocketAccess};
 mod durable;
 mod history;
 mod host_capacity;
@@ -272,7 +275,7 @@ const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WEBSOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const MAX_JSON_RESPONSE_BYTES: usize = MAX_WEBSOCKET_MESSAGE_BYTES;
 
-type SessionSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type RawSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type SessionSocketWriter = SplitSink<SessionSocket, Message>;
 type SessionSocketReader = SplitStream<SessionSocket>;
 
@@ -280,6 +283,7 @@ pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
     HttpClient::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(HTTP_READ_TIMEOUT)
+        .retry(reqwest::retry::never())
         // Never follow 3xx redirects so bearer credentials cannot be leaked or downgraded.
         .redirect(reqwest::redirect::Policy::none())
 }
@@ -292,7 +296,8 @@ pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
 #[derive(Clone)]
 pub struct RemotePeer {
     base_url: Url,
-    bearer_token: String,
+    bearer_token: Option<String>,
+    device: Option<Arc<devices::Device>>,
     http: HttpClient,
     websocket_tls: Option<Arc<ClientConfig>>,
     relay: Option<Arc<relay::Forwarder>>,
@@ -334,9 +339,18 @@ impl RemotePeer {
             base_url.set_path(&path);
         }
 
+        Self::from_target(base_url, Some(bearer_token), None)
+    }
+
+    fn from_target(
+        base_url: Url,
+        bearer_token: Option<String>,
+        device: Option<Arc<devices::Device>>,
+    ) -> Result<Self> {
         Ok(Self {
             base_url,
             bearer_token,
+            device,
             http: http_client_builder()
                 .build()
                 .context("build Vanora HTTP client")?,
@@ -347,8 +361,11 @@ impl RemotePeer {
         })
     }
 
-    /// Display the server host and optional port without the reverse-proxy path.
+    /// Display the selected device name or server authority without a path.
     pub fn server_authority(&self) -> &str {
+        if let Some(device) = &self.device {
+            return &device.name;
+        }
         self.relay
             .as_ref()
             .map_or(self.base_url.authority(), |relay| relay.authority.as_str())
@@ -367,7 +384,8 @@ impl RemotePeer {
             .context("Vanora server bearer token is not valid for an HTTP header")?;
         Ok(Self {
             base_url: self.base_url.clone(),
-            bearer_token,
+            bearer_token: Some(bearer_token),
+            device: self.device.clone(),
             http: self.http.clone(),
             websocket_tls: self.websocket_tls.clone(),
             relay: self.relay.clone(),
@@ -875,10 +893,16 @@ impl RemotePeer {
             bail!("Vanora session and preview IDs must not be empty");
         }
         let url = self.endpoint(&["v2", "sessions", session_id, "previews", preview_id])?;
-        let mut response = self
-            .send_request(self.http.get(url).header(header::ACCEPT, "text/html"))
-            .await
-            .context("request Vanora HTML preview")?;
+        self.request_with(
+            self.http.get(url).header(header::ACCEPT, "text/html"),
+            Self::read_html_preview,
+        )
+        .await
+        .context("request Vanora HTML preview")
+    }
+
+    async fn read_html_preview(response: reqwest::Response) -> Result<String> {
+        let mut response = Self::check_response(response)?;
         let is_html = response
             .headers()
             .get(header::CONTENT_TYPE)
@@ -955,10 +979,6 @@ impl RemotePeer {
             bail!("Vanora session ID must not be empty");
         }
 
-        self.health()
-            .await
-            .context("check Vanora server protocol before connecting")?;
-
         let mut websocket_url = self.endpoint(&["v2", "sessions", session_id, "ws"])?;
         if let Some(cursor) = after_cursor {
             websocket_url
@@ -1001,10 +1021,37 @@ impl RemotePeer {
 
     async fn connect_websocket(
         &self,
-        mut websocket_url: Url,
+        websocket_url: Url,
         subprotocol: &'static str,
         max_message_bytes: usize,
     ) -> Result<SessionSocket> {
+        self.on_route(
+            websocket_url,
+            |url| Some(url.clone()),
+            |client, url| async move {
+                let access = SocketAccess::for_route(self, &client)?;
+                if subprotocol == WEBSOCKET_SUBPROTOCOL {
+                    client
+                        .health()
+                        .await
+                        .context("check Vanora server protocol before connecting")?;
+                }
+                let url = self.route_url(&client, url)?;
+                let socket = client
+                    .open_websocket(url, subprotocol, max_message_bytes)
+                    .await?;
+                Ok(SessionSocket::new(socket, &client, access))
+            },
+        )
+        .await
+    }
+
+    async fn open_websocket(
+        &self,
+        mut websocket_url: Url,
+        subprotocol: &'static str,
+        max_message_bytes: usize,
+    ) -> Result<RawSocket> {
         let websocket_scheme = match websocket_url.scheme() {
             "http" => "ws",
             "https" => "wss",
@@ -1017,11 +1064,9 @@ impl RemotePeer {
             .as_str()
             .into_client_request()
             .context("build Vanora WebSocket request")?;
-        let authorization = HeaderValue::from_str(&format!("Bearer {}", self.bearer_token))
-            .context("Vanora server bearer token is not valid for a WebSocket header")?;
         request
             .headers_mut()
-            .insert(header::AUTHORIZATION, authorization);
+            .insert(header::AUTHORIZATION, self.authorization()?);
         request.headers_mut().insert(
             header::SEC_WEBSOCKET_PROTOCOL,
             HeaderValue::from_static(subprotocol),
@@ -1072,11 +1117,11 @@ impl RemotePeer {
     }
 
     async fn send_request(&self, request: reqwest::RequestBuilder) -> Result<reqwest::Response> {
-        let response = request
-            .bearer_auth(&self.bearer_token)
-            .send()
+        self.request_with(request, async |response| Self::check_response(response))
             .await
-            .context("send authenticated request to Vanora server")?;
+    }
+
+    fn check_response(response: reqwest::Response) -> Result<reqwest::Response> {
         let status = response.status();
         if !status.is_success() {
             return Err(
@@ -1090,8 +1135,10 @@ impl RemotePeer {
     where
         T: for<'de> Deserialize<'de>,
     {
-        let response = self.send_request(request).await?;
-        read_json_with_limit(response, MAX_JSON_RESPONSE_BYTES).await
+        self.request_with(request, async |response| {
+            read_json_with_limit(Self::check_response(response)?, MAX_JSON_RESPONSE_BYTES).await
+        })
+        .await
     }
 
     async fn post_session_request<T>(

@@ -18,19 +18,25 @@ const MAX_PROBE_RESPONSE_BYTES: usize = 32 * 1024;
 const MAX_DIRECTORY_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 impl RemotePeer {
-    /// Bind an approval receipt to this endpoint and its authorization, not a mutable Host alias.
+    /// Bind an approval to a stable destination and any explicit grant.
     pub fn host_task_destination_binding(&self) -> String {
         use ring::digest::{Context, SHA256};
 
         let mut digest = Context::new(&SHA256);
         digest.update(b"vanora-host-dispatch-receipt-v1\0");
-        let destination = self
-            .relay
-            .as_ref()
-            .map_or(self.base_url.as_str(), |relay| relay.binding.as_str());
+        let destination = if let Some(device) = &self.device {
+            digest.update(b"device\0");
+            device.host_id.as_str()
+        } else {
+            self.relay
+                .as_ref()
+                .map_or(self.base_url.as_str(), |relay| relay.binding.as_str())
+        };
         digest.update(destination.as_bytes());
         digest.update(b"\0");
-        digest.update(self.bearer_token.as_bytes());
+        if let Some(token) = &self.bearer_token {
+            digest.update(token.as_bytes());
+        }
         data_encoding::HEXLOWER.encode(digest.finish().as_ref())
     }
 
@@ -164,8 +170,11 @@ impl RemotePeer {
         completion: &HostTaskCompletion,
     ) -> Result<()> {
         let url = self.endpoint(&["v2", "sessions", session_id, "host-task-result"])?;
-        self.send_host_task_request(self.http.post(url).json(completion))
-            .await?;
+        self.request_with(
+            self.http.post(url).json(completion),
+            Self::check_host_task_response,
+        )
+        .await?;
         Ok(())
     }
 
@@ -174,7 +183,17 @@ impl RemotePeer {
         request: reqwest::RequestBuilder,
         limit: usize,
     ) -> Result<T> {
-        let mut response = self.send_host_task_request(request).await?;
+        self.request_with(request, |response| async move {
+            let response = Self::check_host_task_response(response).await?;
+            Self::read_discovery_response(response, limit).await
+        })
+        .await
+    }
+
+    async fn read_discovery_response<T: serde::de::DeserializeOwned>(
+        mut response: reqwest::Response,
+        limit: usize,
+    ) -> Result<T> {
         ensure!(
             response
                 .content_length()
@@ -200,21 +219,18 @@ impl RemotePeer {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<T> {
-        let response = self.send_host_task_request(request).await?;
-        crate::remote::read_json_with_limit(response, crate::remote::MAX_JSON_RESPONSE_BYTES)
-            .await
-            .context("decode Host task response")
+        self.request_with(request, async |response| {
+            let response = Self::check_host_task_response(response).await?;
+            crate::remote::read_json_with_limit(response, crate::remote::MAX_JSON_RESPONSE_BYTES)
+                .await
+                .context("decode Host task response")
+        })
+        .await
     }
 
-    async fn send_host_task_request(
-        &self,
-        request: reqwest::RequestBuilder,
+    async fn check_host_task_response(
+        mut response: reqwest::Response,
     ) -> Result<reqwest::Response> {
-        let mut response = request
-            .bearer_auth(&self.bearer_token)
-            .send()
-            .await
-            .context("send authenticated request to Vanora Core")?;
         if response.status().is_success() {
             return Ok(response);
         }
