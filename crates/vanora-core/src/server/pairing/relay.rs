@@ -1,15 +1,16 @@
 //! Relay pairing rendezvous and host-local approval.
 
 use std::{
-    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
-use crate::remote::relay::{
-    RelayHost, RelayHostIdentity, RelayInvitation, RelayInviteOptions, RelayPairingDecision,
-    RelayPairingGrant, RelayPairingRequest, RelayPendingDevice,
+use crate::client::relay::{
+    RelayHost, RelayInvitation, RelayInviteOptions, RelayPairingDecision, RelayPairingGrant,
+    RelayPairingRequest, RelayPendingDevice,
 };
+use crate::client::{LanInvitation, LanPairingCode};
+use crate::protocol::lan::PairingAdvertisement;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Query, State},
@@ -36,27 +37,25 @@ pub(super) fn routes(router: Router<ServerState>) -> Router<ServerState> {
     )
 }
 
+#[derive(Default)]
 pub(super) struct RelayPairing {
-    host: tokio::sync::Mutex<Option<Arc<RelayHost>>>,
-    identity: PathBuf,
-    active: Mutex<Option<ActiveInvitation>>,
+    pub(super) host: Mutex<Option<Arc<RelayHost>>>,
+    pub(super) connecting: tokio::sync::Mutex<()>,
+    pub(super) retiring: Mutex<Option<tokio::sync::watch::Receiver<()>>>,
+    pub(super) active: Mutex<Option<ActiveInvitation>>,
 }
 
 impl RelayPairing {
-    pub(super) fn new(grants_database: &Path) -> Self {
-        Self {
-            host: tokio::sync::Mutex::default(),
-            identity: grants_database.to_path_buf(),
-            active: Mutex::default(),
-        }
+    pub(super) fn clear_invite(&self) {
+        *mutex_lock(&self.active) = None;
     }
 }
 
-struct ActiveInvitation {
+pub(super) struct ActiveInvitation {
     id: String,
     challenge: [u8; 32],
     deadline: Instant,
-    host: Arc<RelayHost>,
+    pub(super) host: Arc<RelayHost>,
     auto_approve: bool,
     started: bool,
     pending: Option<PendingApproval>,
@@ -88,45 +87,44 @@ async fn invite(
     // that registered the code. An operator's static token is not an account.
     let auto_approve = options.auto_approve_same_account && settings.uses_vanora_account();
     let discovery = state.lan_pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-    let relay = &discovery.relay;
-    let mut hosting = relay.host.lock().await;
-    *mutex_lock(&relay.active) = None;
-    if hosting
-        .as_ref()
-        .is_none_or(|host| !host.uses_settings(&settings))
-    {
-        let path = relay.identity.clone();
-        let identity = blocking(move || relay_host_identity(&path)).await?;
-        let grants = Arc::clone(&state.grants);
-        let host = RelayHost::start(settings, identity, discovery.address, || {
-            Box::pin(crate::runtime::resolve_vanora_relay_token())
-        }, Arc::new(move |fingerprint| {
-            grants.connection().and_then(|connection| {
-                Ok(connection.query_row(
-                    "SELECT EXISTS (SELECT 1 FROM relay_paired_devices r JOIN lan_devices d ON d.id=r.device_id WHERE r.fingerprint=?1)",
-                    [fingerprint], |row| row.get::<_, bool>(0),
-                )?)
-            }).unwrap_or(false)
-        }))
+    if !discovery.remote.matches(&settings, &options.certificate) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let host = discovery
+        .ensure_host(&state.grants)
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
-        *hosting = Some(Arc::new(host));
-    }
-    let host = hosting.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let lan = LanInvitation {
+        name: options.name.clone(),
+        certificate: options.certificate.clone(),
+        url: format!("https://{}", discovery.address),
+        code: secret(),
+    };
     let challenge = secret();
     let invitation = host
         .publish_pairing_code(options.name, options.certificate, challenge.clone())
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    *mutex_lock(&relay.active) = Some(ActiveInvitation {
+    let code =
+        LanPairingCode::parse(&invitation.code).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let advertisement = PairingAdvertisement {
+        locator: code.locator(),
+        sealed_invitation: code
+            .seal(&lan)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        code: lan.code,
+    };
+    let active = ActiveInvitation {
         id: invitation.id.clone(),
         challenge: token_digest(&challenge),
         deadline: Instant::now() + Duration::from_secs(INVITE_TTL_SECONDS),
-        host: Arc::clone(host),
+        host,
         auto_approve,
         started: false,
         pending: None,
-    });
+    };
+    let discovery = Arc::clone(discovery);
+    blocking(move || discovery.advertise(&state.grants, advertisement, Some(active))).await?;
     Ok(private_json(invitation))
 }
 
@@ -158,26 +156,35 @@ async fn decide(
 ) -> Result<StatusCode, StatusCode> {
     reject_browser(&headers)?;
     authorize(&headers, &state.owner_token)?;
-    let discovery = state.lan_pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
-    let mut active = mutex_lock(&discovery.relay.active);
-    let invite = active
-        .as_mut()
-        .filter(|invite| {
+    let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
+    let outcome = blocking(move || {
+        let mut advertised = mutex_lock(&discovery.state);
+        let mut active = mutex_lock(&discovery.relay.active);
+        let Some(invite) = active.as_mut().filter(|invite| {
             invite.deadline > Instant::now()
                 && invite
                     .pending
                     .as_ref()
                     .is_some_and(|pending| pending.device.id == decision.id)
-        })
-        .ok_or(StatusCode::NOT_FOUND)?;
-    invite
-        .pending
-        .take()
-        .expect("matching pending device")
-        .reply
-        .send(decision.approve)
-        .map_err(|_| StatusCode::GONE)?;
-    Ok(StatusCode::NO_CONTENT)
+        }) else {
+            return Ok(Err(StatusCode::NOT_FOUND));
+        };
+        let pending = invite.pending.take().expect("matching pending device");
+        if !decision.approve {
+            state
+                .grants
+                .connection()?
+                .execute("DELETE FROM lan_invitation", [])?;
+            advertised.clear();
+            *active = None;
+        }
+        Ok(pending
+            .reply
+            .send(decision.approve)
+            .map_err(|_| StatusCode::GONE))
+    })
+    .await?;
+    outcome.map(|()| StatusCode::NO_CONTENT)
 }
 
 async fn pair(
@@ -240,6 +247,7 @@ async fn pair(
     let grant = blocking(move || {
         // Validate again under the same lock used to rotate a code so approval
         // for a replaced invitation cannot create a grant.
+        let mut advertised = mutex_lock(&discovery.state);
         let mut active = mutex_lock(&discovery.relay.active);
         let Some(invite) = active.as_ref().filter(|invite| {
             invite.deadline > Instant::now() && fixed_digest_equal(&invite.challenge, &digest)
@@ -248,6 +256,13 @@ async fn pair(
         };
         let mut connection = state.grants.connection()?;
         let transaction = connection.transaction()?;
+        if transaction.execute(
+            "DELETE FROM lan_invitation WHERE slot = 1 AND expires_ms > ?1",
+            [super::now_ms()?],
+        )? != 1
+        {
+            return Ok(None);
+        }
         let device = insert_device(&transaction, name)?;
         transaction.execute(
             "INSERT INTO relay_paired_devices VALUES (?1, ?2)",
@@ -256,6 +271,7 @@ async fn pair(
         transaction.commit()?;
         let grant = invite.host.pairing_grant(device);
         *active = None;
+        advertised.clear();
         Ok(Some(grant))
     })
     .await?

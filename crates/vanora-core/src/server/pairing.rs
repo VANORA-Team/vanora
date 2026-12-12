@@ -9,7 +9,7 @@ use std::{
 
 use crate::protocol::lan::{
     INVITE_TTL_SECONDS, MAX_SEALED_INVITATION_LEN, PAIRING_SERVICE, PairedDevice,
-    PairingAdvertisement, PairingChallenge, PairingRequest, PairingResponse,
+    PairingAdvertisement, PairingChallenge, PairingResponse,
 };
 use anyhow::{Result, anyhow};
 use axum::{
@@ -30,6 +30,7 @@ use crate::server::{
 };
 
 mod relay;
+pub(crate) mod remote;
 
 pub(crate) const DEVICE_TOKEN_PREFIX: &str = "vlan_";
 /// Minimum interval between expired pairing invitation DELETE writes triggered
@@ -105,10 +106,20 @@ impl SessionGrantStore {
         Ok(())
     }
 
+    #[cfg(test)]
     fn redeem_invitation(
         &self,
         code: &str,
         device_name: String,
+    ) -> Result<Option<PairingResponse>> {
+        self.redeem_device(code, device_name, None)
+    }
+
+    fn redeem_device(
+        &self,
+        code: &str,
+        device_name: String,
+        fingerprint: Option<String>,
     ) -> Result<Option<PairingResponse>> {
         let provided_digest = token_digest(code);
         let now = now_ms()?;
@@ -142,6 +153,12 @@ impl SessionGrantStore {
             return Ok(None);
         }
         let response = insert_device(&transaction, device_name)?;
+        if let Some(fingerprint) = fingerprint {
+            transaction.execute(
+                "INSERT INTO relay_paired_devices VALUES (?1, ?2)",
+                params![response.device.id, fingerprint],
+            )?;
+        }
         transaction.commit()?;
         Ok(Some(response))
     }
@@ -207,11 +224,13 @@ pub(crate) struct PairingDiscovery {
     address: SocketAddr,
     state: Mutex<DiscoveryState>,
     relay: relay::RelayPairing,
+    remote: remote::Remote,
 }
 
 #[derive(Default)]
 struct DiscoveryState {
     daemon: Option<ServiceDaemon>,
+    device: Option<String>,
     active: Option<Advertisement>,
 }
 
@@ -243,21 +262,37 @@ impl Drop for DiscoveryState {
 }
 
 impl PairingDiscovery {
-    pub(crate) fn new(address: SocketAddr, grants_database: &FsPath) -> Self {
-        Self {
+    pub(crate) fn new(
+        address: SocketAddr,
+        grants_database: &FsPath,
+        certificate: String,
+    ) -> Result<Self> {
+        Ok(Self {
             address,
             state: Mutex::default(),
-            relay: relay::RelayPairing::new(grants_database),
-        }
+            relay: relay::RelayPairing::default(),
+            remote: remote::Remote::new(grants_database, certificate)?,
+        })
     }
 
     fn advertise(
         self: &Arc<Self>,
         grants: &SessionGrantStore,
         request: PairingAdvertisement,
+        relay: Option<relay::ActiveInvitation>,
     ) -> Result<()> {
         let mut state = mutex_lock(&self.state);
+        anyhow::ensure!(self.remote.enabled(), "Remote is off");
+        if let Some(invite) = &relay {
+            anyhow::ensure!(
+                mutex_lock(&self.relay.host)
+                    .as_ref()
+                    .is_some_and(|host| Arc::ptr_eq(host, &invite.host)),
+                "Relay changed while issuing the invitation"
+            );
+        }
         grants.issue_invitation(&request.code)?;
+        *mutex_lock(&self.relay.active) = relay;
         state.clear();
 
         // If multicast is unavailable, the same invitation still works
@@ -328,10 +363,12 @@ async fn issue_invite(state: &ServerState) -> Result<String, StatusCode> {
     let discovery = state.lan_pairing.clone().ok_or(StatusCode::NOT_FOUND)?;
     let grants = Arc::clone(&state.grants);
     blocking(move || {
-        let mut discovery = mutex_lock(&discovery.state);
+        let mut advertised = mutex_lock(&discovery.state);
+        anyhow::ensure!(discovery.remote.enabled(), "Remote is off");
+        discovery.relay.clear_invite();
         let code = secret();
         grants.issue_invitation(&code)?;
-        discovery.clear();
+        advertised.clear();
         Ok(code)
     })
     .await
@@ -360,7 +397,7 @@ async fn advertise_invite(
         return Err(StatusCode::BAD_REQUEST);
     }
     let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
-    blocking(move || discovery.advertise(&state.grants, request)).await?;
+    blocking(move || discovery.advertise(&state.grants, request, None)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -381,25 +418,48 @@ async fn sealed_invitation(
     ))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum DeviceRequest {
+    Signed(crate::client::relay::RelayPairingRequest),
+    Direct(DirectRequest),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DirectRequest {
+    device_name: String,
+}
+
 async fn pair(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Json(request): Json<PairingRequest>,
+    Json(request): Json<DeviceRequest>,
 ) -> Result<PrivateJson<PairingResponse>, StatusCode> {
     if headers.contains_key(header::ORIGIN) {
         return Err(StatusCode::FORBIDDEN);
     }
     let code = bearer(&headers)?.to_owned();
-    let name = request.device_name.trim().to_owned();
+    let (device_name, fingerprint) = match request {
+        DeviceRequest::Signed(request) => {
+            let fingerprint = request
+                .verify(&code)
+                .map_err(|_| StatusCode::UNAUTHORIZED)?;
+            (request.device_name, Some(fingerprint))
+        }
+        DeviceRequest::Direct(request) => (request.device_name, None),
+    };
+    let name = device_name.trim().to_owned();
     if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
     let response = blocking(move || {
-        let mut discovery = mutex_lock(&discovery.state);
-        let result = state.grants.redeem_invitation(&code, name)?;
+        let mut advertised = mutex_lock(&discovery.state);
+        let result = state.grants.redeem_device(&code, name, fingerprint)?;
         if result.is_some() {
-            discovery.clear();
+            advertised.clear();
+            discovery.relay.clear_invite();
         }
         Ok(result)
     })
