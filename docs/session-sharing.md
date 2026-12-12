@@ -5,8 +5,10 @@ prints the link (clickable in the transcript) and copies it to the clipboard.
 Anyone with the link can view the active branch's messages and text tool
 output.
 
-Run `/export [path]` to save a standalone HTML copy locally; click the printed
-path to open it.
+Run `/export [path]` to save a standalone HTML copy locally. Click the printed
+path to open it. The export includes the full session tree. Its header uses
+the same token and cost totals as `/session`, including reported usage for
+tools, compactions, branch summaries and other model calls.
 
 `/share` uploads up to 4 MiB to `https://vanora.dev` using your Vanora sign-in
 or `VANORA_API_KEY`. It works in local sessions and remote sessions with Core

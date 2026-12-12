@@ -273,6 +273,19 @@ details{margin:8px 0}summary{cursor:pointer;color:var(--summary)}.images{display
         snapshot.created_at_ms,
         snapshot.entries.len()
     );
+    // The export covers the whole tree, including model calls outside assistant replies.
+    let stats = crate::runtime::session_read::compute_session_stats(snapshot, Some(snapshot.id));
+    let tokens = stats.tokens;
+    if tokens.total > 0 {
+        let _ = write!(
+            html,
+            "<p>{} tokens · {} input · {} output · {} cache read · {} cache write</p>",
+            tokens.total, tokens.input, tokens.output, tokens.cache_read, tokens.cache_write
+        );
+    }
+    if stats.cost.is_finite() && stats.cost > 0.0 {
+        let _ = write!(html, "<p>Cost: ${:.3}</p>", stats.cost);
+    }
     if let Some(active_leaf) = snapshot.active_leaf {
         html.push_str("<p>Active leaf: <code>");
         push_escaped(&mut html, &active_leaf.to_string());
@@ -1820,11 +1833,18 @@ mod tests {
                 "firstKeptEntryId": root.id.to_string(),
                 "tokensBefore": 50_000,
                 "details": {"kind": "vanora_compaction_checkpoint"},
+                "usage": {"input_tokens": 18000, "cost": {"total": 0.25}},
                 "fromHook": false
             }),
         };
-        let html = render_snapshot(vec![root, compaction]);
+        let mut tool = tool_result_entry(Some(compaction.id), "codemode", "Done", Value::Null);
+        tool.data["payload"]["replay"]["usage"] = json!({"output": 123, "cost": {"total": 0.125}});
+        let html = render_snapshot(vec![root, compaction, tool]);
 
+        // The header reports billed usage across entry types, independently of the context estimate.
+        let header = html.split_once("</header>").unwrap().0;
+        assert!(header.contains("18123"));
+        assert!(header.contains("$0.375"));
         assert!(html.contains("The checkpoint keeps &lt;this&gt; summary"));
         assert!(!html.contains("<div class=\"content\"><div class=\"content\">"));
     }
