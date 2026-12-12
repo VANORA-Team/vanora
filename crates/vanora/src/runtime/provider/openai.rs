@@ -1382,12 +1382,11 @@ async fn send_responses_request(
                 }
                 return Ok(response);
             }
-            Err(error) if retryable_send_error && retry_index < max_retries => {
+            Err(_) if retryable_send_error && retry_index < max_retries => {
                 let delay = retry::backoff_delay(retry_index);
                 retry_index += 1;
                 retry::sleep_unless_aborted(delay, options.signal.as_ref(), RESPONSES_ABORTED)
                     .await?;
-                let _ = error;
             }
             Err(error) => return Err(error),
         }

@@ -812,12 +812,11 @@ async fn send_anthropic_body(
                     .await?;
             }
             Ok(response) => return Ok(response),
-            Err((error, retryable)) if retryable && retry_index < max_retries => {
+            Err((_, true)) if retry_index < max_retries => {
                 let delay = retry::backoff_delay(retry_index);
                 retry_index += 1;
                 retry::sleep_unless_aborted(delay, options.signal.as_ref(), ANTHROPIC_ABORTED)
                     .await?;
-                let _ = error;
             }
             Err((error, _)) => return Err(error),
         }
