@@ -212,6 +212,85 @@ impl Drop for Core<'_> {
 }
 
 #[tokio::test]
+#[ignore = "requires local multicast and two active private addresses with port 7717 available"]
+async fn lan_remote_default_pairs_once_across_multiple_interfaces() -> anyhow::Result<()> {
+    use anyhow::{Context, ensure};
+    use std::net::SocketAddr;
+    use vanora::client::{LanInvitation, RemoteServerClient};
+
+    let project = TestProject::new();
+    let core = Core(&project);
+    let endpoint = core.start_lan(None)?;
+    let primary = reqwest::Url::parse(&endpoint.url)?.socket_addrs(|| None)?[0];
+    let status = successful_stdout(core.command().args(["remote-control", "status"]).output()?);
+    assert!(status.contains(&endpoint.url));
+    for address in &endpoint.additional_lan_addresses {
+        assert!(status.contains(&format!("lan: https://{address}")));
+    }
+    let invitation = LanInvitation::decode(&successful_stdout(
+        core.command().args(["remote-control", "pair"]).output()?,
+    ))?;
+    let admin = RemoteServerClient::with_lan_certificate(
+        &endpoint.url,
+        &endpoint.token,
+        &invitation.certificate,
+    )?;
+    let pairing = admin
+        .create_lan_pairing_invitation_on(
+            invitation.name,
+            endpoint.url.clone(),
+            invitation.certificate,
+            &endpoint.additional_lan_addresses,
+        )
+        .await?;
+    let link = |address: SocketAddr| {
+        format!(
+            "VANORA-LAN:{}:{}:{}",
+            address.ip(),
+            address.port(),
+            pairing.pairing_code
+        )
+    };
+    let first = LanInvitation::from_pairing_input(&link(primary)).await?;
+    let discovered = pairing.pairing_code.discover_invitation().await?;
+    ensure!(discovered.code == first.code && discovered.certificate == first.certificate);
+    let mut other = None;
+    for interface in if_addrs::get_if_addrs()? {
+        let ip = interface.ip();
+        if !interface.is_oper_up() || !vanora::protocol::lan::is_lan_ip(ip) || ip == primary.ip() {
+            continue;
+        }
+        let address = SocketAddr::new(ip, primary.port());
+        assert!(endpoint.additional_lan_addresses.contains(&address));
+        let invite = LanInvitation::from_pairing_input(&link(address))
+            .await
+            .with_context(|| format!("fetch invitation from {address}"))?;
+        ensure!(invite.url == format!("https://{address}"));
+        ensure!(invite.code == first.code && invite.certificate == first.certificate);
+        other = Some(invite);
+    }
+    let credentials = other
+        .context("test needs a second LAN address")?
+        .pair("phone".into())
+        .await?;
+    credentials.client()?.access().await?;
+    assert!(first.pair("second phone".into()).await.is_err());
+    assert!(
+        LanInvitation::from_pairing_input(&link(primary))
+            .await
+            .is_err()
+    );
+    assert_eq!(admin.list_lan_devices().await?.len(), 1);
+    let narrowed = core
+        .command()
+        .args(["remote-control", "start", "--listen", &primary.to_string()])
+        .output()?;
+    assert!(!narrowed.status.success());
+    assert!(String::from_utf8(narrowed.stderr)?.contains("vanora daemon stop"));
+    Ok(())
+}
+
+#[tokio::test]
 #[ignore = "requires a private network interface"]
 async fn lan_remote_disable_keeps_core_and_pairings_for_reenable() -> anyhow::Result<()> {
     use anyhow::{Context, ensure};
@@ -249,6 +328,7 @@ async fn lan_remote_disable_keeps_core_and_pairings_for_reenable() -> anyhow::Re
     let project = TestProject::new();
     let core = Core(&project);
     let endpoint = core.start_lan(Some(std::net::SocketAddr::new(ip, 0)))?;
+    assert!(endpoint.additional_lan_addresses.is_empty());
     let url = reqwest::Url::parse(&endpoint.url)?;
     assert_eq!(url.scheme(), "https");
     let port = url.port_or_known_default().context("missing LAN port")?;

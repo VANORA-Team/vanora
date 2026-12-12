@@ -10,7 +10,6 @@ use crate::client::relay::{
     RelayPairingRequest, RelayPendingDevice,
 };
 use crate::client::{LanInvitation, LanPairingCode};
-use crate::protocol::lan::PairingAdvertisement;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Query, State},
@@ -107,13 +106,14 @@ async fn invite(
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     let code =
         LanPairingCode::parse(&invitation.code).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let advertisement = PairingAdvertisement {
-        locator: code.locator(),
-        sealed_invitation: code
-            .seal(&lan)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        code: lan.code,
-    };
+    let addresses = discovery
+        .lan_ips
+        .iter()
+        .skip(1)
+        .map(|ip| std::net::SocketAddr::new(*ip, discovery.address.port()));
+    let registration = code
+        .registration(&lan, addresses)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let active = ActiveInvitation {
         id: invitation.id.clone(),
         challenge: token_digest(&challenge),
@@ -124,7 +124,7 @@ async fn invite(
         pending: None,
     };
     let discovery = Arc::clone(discovery);
-    blocking(move || discovery.advertise(&state.grants, advertisement, Some(active))).await?;
+    blocking(move || discovery.advertise(&state.grants, registration, Some(active))).await?;
     Ok(private_json(invitation))
 }
 

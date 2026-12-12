@@ -139,6 +139,7 @@ pub(crate) fn lan_state_for_test(
         owner_token: Arc::from("test-lan-owner-token-for-workspace-access"),
         lan_pairing: Some(Arc::new(crate::server::pairing::PairingDiscovery::new(
             std::net::SocketAddr::from(([192, 168, 1, 1], 7717)),
+            [],
             grants_database,
             rcgen::generate_simple_self_signed(vec!["192.168.1.1".into()])?
                 .cert
@@ -285,6 +286,7 @@ pub async fn serve_lan(
         ServeOptions {
             tls: Some(tls),
             lan_pairing: true,
+            ..ServeOptions::default()
         },
     )
     .await
@@ -294,6 +296,7 @@ pub async fn serve_lan(
 pub(crate) struct ServeOptions {
     pub(crate) tls: Option<TlsConfig>,
     pub(crate) lan_pairing: bool,
+    pub(crate) lan_listeners: Vec<TcpListener>,
 }
 
 pub(crate) async fn serve_inner(
@@ -304,7 +307,11 @@ pub(crate) async fn serve_inner(
     grants_database: impl AsRef<std::path::Path>,
     options: ServeOptions,
 ) -> Result<()> {
-    let ServeOptions { tls, lan_pairing } = options;
+    let ServeOptions {
+        tls,
+        lan_pairing,
+        lan_listeners,
+    } = options;
     let address = listener
         .local_addr()
         .context("read Vanora server listener address")?;
@@ -315,6 +322,18 @@ pub(crate) async fn serve_inner(
         "device pairing requires a private or loopback address"
     );
     anyhow::ensure!(!lan_pairing || tls.is_some(), "LAN pairing requires TLS");
+    let mut additional_ips = Vec::new();
+    for listener in &lan_listeners {
+        let extra = listener.local_addr()?;
+        anyhow::ensure!(
+            lan_pairing
+                && extra.port() == address.port()
+                && crate::protocol::lan::is_lan_ip(extra.ip())
+                && crate::protocol::lan::is_lan_ip(address.ip()),
+            "additional LAN listeners require private addresses on the same port"
+        );
+        additional_ips.push(extra.ip());
+    }
     if !address.ip().is_loopback() && tls.is_none() {
         bail!("Vanora server requires HTTPS/TLS for non-loopback listeners, got {address}");
     }
@@ -341,6 +360,7 @@ pub(crate) async fn serve_inner(
         lan_pairing: if lan_pairing {
             Some(Arc::new(crate::server::pairing::PairingDiscovery::new(
                 address,
+                additional_ips,
                 grants_database,
                 tls.as_ref().context("LAN pairing requires TLS")?.1.clone(),
             )?))
@@ -488,26 +508,29 @@ pub(crate) async fn serve_inner(
     let (durable_shutdown, durable_shutdown_rx) = tokio::sync::watch::channel(false);
     let server: Pin<Box<dyn Future<Output = Result<()>> + Send>> = match tls {
         Some(tls) => {
-            let listener = listener
-                .into_std()
-                .context("convert bound Vanora listener for HTTPS")?;
-            Box::pin(async move {
-                let handle = axum_server::Handle::new();
-                let shutdown_handle = handle.clone();
-                let server = axum_server::from_tcp_rustls(listener, tls.0)
+            let handle = axum_server::Handle::new();
+            let mut servers = Vec::new();
+            for listener in std::iter::once(listener).chain(lan_listeners) {
+                let local = listener.local_addr()?;
+                let service = app.clone().layer(axum::Extension(local));
+                let server = axum_server::from_tcp_rustls(listener.into_std()?, tls.0.clone())
                     .context("create Vanora HTTPS listener")?
-                    .handle(handle)
-                    .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>());
+                    .handle(handle.clone())
+                    .serve(service.into_make_service_with_connect_info::<std::net::SocketAddr>());
+                servers.push(server);
+            }
+            Box::pin(async move {
+                let server = futures_util::future::try_join_all(servers);
                 tokio::pin!(server);
-                tokio::select! {
-                    result = &mut server => {
-                        result.context("serve Vanora HTTPS/WebSocket API")
-                    }
+                let result = tokio::select! {
+                    result = &mut server => result,
                     _ = shutdown_signal => {
-                        shutdown_handle.graceful_shutdown(Some(SERVER_SHUTDOWN_GRACE));
-                        server.await.context("serve Vanora HTTPS/WebSocket API")
+                        handle.graceful_shutdown(Some(SERVER_SHUTDOWN_GRACE));
+                        server.await
                     }
-                }
+                };
+                result.context("serve Vanora HTTPS/WebSocket API")?;
+                Ok(())
             })
         }
         None => Box::pin(async move {

@@ -24,6 +24,8 @@ pub const DAEMON_FILE_ENV: &str = "VANORA_DAEMON_FILE";
 pub struct DaemonEndpoint {
     /// Base URL such as `http://127.0.0.1:41234`.
     pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_lan_addresses: Vec<std::net::SocketAddr>,
     /// Owner bearer token for that server.
     pub token: String,
     /// Process ID that published the file.
@@ -454,6 +456,7 @@ mod tests {
     fn endpoint() -> DaemonEndpoint {
         DaemonEndpoint {
             url: "http://127.0.0.1:41234".to_owned(),
+            additional_lan_addresses: Vec::new(),
             token: "owner-token-with-at-least-32-visible-ascii-chars".to_owned(),
             pid: std::process::id(),
             pid_start_ticks: process_start_ticks(std::process::id()),
