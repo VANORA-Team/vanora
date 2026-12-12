@@ -140,7 +140,10 @@ pub(crate) fn lan_state_for_test(
         lan_pairing: Some(Arc::new(crate::server::pairing::PairingDiscovery::new(
             std::net::SocketAddr::from(([192, 168, 1, 1], 7717)),
             grants_database,
-        ))),
+            rcgen::generate_simple_self_signed(vec!["192.168.1.1".into()])?
+                .cert
+                .pem(),
+        )?)),
         grants: Arc::new(SessionGrantStore::open_in(core)?),
         provider_auth: Arc::new(tokio::sync::Semaphore::new(1)),
         grant_revocations,
@@ -152,7 +155,7 @@ pub(crate) fn lan_state_for_test(
 ///
 /// Construct this before binding a non-loopback listener so malformed or
 /// mismatched PEM files cannot leave a network socket open without TLS.
-pub struct TlsConfig(RustlsConfig);
+pub struct TlsConfig(RustlsConfig, String);
 
 impl TlsConfig {
     /// Load and validate a PEM certificate chain and private key.
@@ -160,10 +163,15 @@ impl TlsConfig {
         certificate: impl AsRef<std::path::Path>,
         private_key: impl AsRef<std::path::Path>,
     ) -> Result<Self> {
+        let pem = tokio::fs::read_to_string(certificate.as_ref()).await?;
         let config = RustlsConfig::from_pem_file(certificate, private_key)
             .await
             .context("load and validate Vanora TLS certificate and private key")?;
-        Ok(Self(config))
+        let begin = "-----BEGIN CERTIFICATE-----";
+        let end = "-----END CERTIFICATE-----";
+        let (_, body) = pem.split_once(begin).context("missing TLS certificate")?;
+        let (leaf, _) = body.split_once(end).context("incomplete TLS certificate")?;
+        Ok(Self(config, format!("{begin}{leaf}{end}\n")))
     }
 }
 
@@ -185,8 +193,7 @@ pub async fn serve(
         Some(durable),
         owner_token,
         grants_database,
-        None,
-        false,
+        ServeOptions::default(),
     )
     .await
 }
@@ -207,8 +214,7 @@ pub async fn serve_without_durable(
         None,
         owner_token,
         grants_database,
-        None,
-        false,
+        ServeOptions::default(),
     )
     .await
 }
@@ -231,8 +237,10 @@ pub async fn serve_tls(
         Some(durable),
         owner_token,
         grants_database,
-        Some(tls),
-        false,
+        ServeOptions {
+            tls: Some(tls),
+            ..ServeOptions::default()
+        },
     )
     .await
 }
@@ -251,8 +259,10 @@ pub async fn serve_tls_without_durable(
         None,
         owner_token,
         grants_database,
-        Some(tls),
-        false,
+        ServeOptions {
+            tls: Some(tls),
+            ..ServeOptions::default()
+        },
     )
     .await
 }
@@ -272,21 +282,29 @@ pub async fn serve_lan(
         durable,
         owner_token,
         grants_database,
-        Some(tls),
-        true,
+        ServeOptions {
+            tls: Some(tls),
+            lan_pairing: true,
+        },
     )
     .await
 }
 
-async fn serve_inner(
+#[derive(Default)]
+pub(crate) struct ServeOptions {
+    pub(crate) tls: Option<TlsConfig>,
+    pub(crate) lan_pairing: bool,
+}
+
+pub(crate) async fn serve_inner(
     listener: TcpListener,
     sessions: SessionManager,
     durable: Option<DurableManager>,
     owner_token: String,
     grants_database: impl AsRef<std::path::Path>,
-    tls: Option<TlsConfig>,
-    lan_pairing: bool,
+    options: ServeOptions,
 ) -> Result<()> {
+    let ServeOptions { tls, lan_pairing } = options;
     let address = listener
         .local_addr()
         .context("read Vanora server listener address")?;
@@ -296,6 +314,7 @@ async fn serve_inner(
             || crate::protocol::lan::is_direct_ip(address.ip()),
         "device pairing requires a private or loopback address"
     );
+    anyhow::ensure!(!lan_pairing || tls.is_some(), "LAN pairing requires TLS");
     if !address.ip().is_loopback() && tls.is_none() {
         bail!("Vanora server requires HTTPS/TLS for non-loopback listeners, got {address}");
     }
@@ -319,12 +338,15 @@ async fn serve_inner(
         host_tasks,
         durable,
         owner_token: Arc::from(owner_token),
-        lan_pairing: lan_pairing.then(|| {
-            Arc::new(crate::server::pairing::PairingDiscovery::new(
+        lan_pairing: if lan_pairing {
+            Some(Arc::new(crate::server::pairing::PairingDiscovery::new(
                 address,
                 grants_database,
-            ))
-        }),
+                tls.as_ref().context("LAN pairing requires TLS")?.1.clone(),
+            )?))
+        } else {
+            None
+        },
         grants: Arc::new(grants),
         provider_auth: Arc::new(tokio::sync::Semaphore::new(1)),
         grant_revocations,
@@ -455,8 +477,14 @@ async fn serve_inner(
     if lan_pairing {
         app = crate::server::pairing::routes(app);
     }
-    let app = crate::server::plugins_http::routes(crate::server::host_tasks::routes(app))
-        .with_state(state);
+    let mut app = crate::server::plugins_http::routes(crate::server::host_tasks::routes(app));
+    let _remote = if let Some(discovery) = &state.lan_pairing {
+        app = crate::server::pairing::remote::routes(app, &state);
+        Some(discovery.start(&state.grants))
+    } else {
+        None
+    };
+    let app = app.with_state(state);
     let (durable_shutdown, durable_shutdown_rx) = tokio::sync::watch::channel(false);
     let server: Pin<Box<dyn Future<Output = Result<()>> + Send>> = match tls {
         Some(tls) => {
@@ -469,7 +497,7 @@ async fn serve_inner(
                 let server = axum_server::from_tcp_rustls(listener, tls.0)
                     .context("create Vanora HTTPS listener")?
                     .handle(handle)
-                    .serve(app.into_make_service());
+                    .serve(app.into_make_service_with_connect_info::<std::net::SocketAddr>());
                 tokio::pin!(server);
                 tokio::select! {
                     result = &mut server => {
@@ -1191,11 +1219,7 @@ pub(crate) async fn authorized_task_session(
     principal: &AuthenticatedPrincipal,
     session_id: SessionId,
 ) -> Result<Option<HostTaskRecord>, StatusCode> {
-    let task = state
-        .host_tasks
-        .for_session(session_id)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let task = state.host_tasks.for_session(session_id).await?;
     if let Some(task) = &task
         && (matches!(principal, AuthenticatedPrincipal::Grant { .. })
             || crate::server::host_tasks::submitter(principal)
