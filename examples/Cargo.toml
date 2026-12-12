@@ -36,11 +36,3 @@ wasmtime = { version = "=51.0.1", default-features = false, features = ["std", "
 wat = "=1.263.0"
 wit-component = "=0.263.0"
 wit-parser = "=0.263.0"
-
-[profile.test]
-debug = "line-tables-only"
-
-[profile.release]
-lto = "thin"
-codegen-units = 1
-strip = "symbols"
