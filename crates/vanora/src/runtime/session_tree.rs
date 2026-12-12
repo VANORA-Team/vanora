@@ -898,9 +898,6 @@ impl AgentSession {
 
         let snapshot = self.active_session_snapshot()?;
         let old_leaf = snapshot.active_leaf;
-        if old_leaf == Some(target) {
-            return Ok(NavigateTreeResult::default());
-        }
         let target_entry = snapshot
             .entry(target)
             .ok_or_else(|| anyhow::anyhow!("Entry {target} not found"))?;
@@ -914,8 +911,15 @@ impl AgentSession {
             None => (Some(target), None),
         };
 
+        if old_leaf == Some(target) && new_leaf == old_leaf {
+            return Ok(NavigateTreeResult::default());
+        }
+
+        // A prompt restored to the editor is part of the abandoned branch.
         let (entries_to_summarize, _common_ancestor) =
-            agent::branch_summary::collect_entries_for_branch_summary(&snapshot, old_leaf, target)?;
+            agent::branch_summary::collect_entries_for_branch_summary(
+                &snapshot, old_leaf, new_leaf,
+            )?;
         let generated = if options.summarize && !entries_to_summarize.is_empty() {
             let cancellation = CancellationToken::new();
             Some(
@@ -1267,8 +1271,8 @@ pub(crate) mod branch_navigation_tests {
         let body = String::from_utf8(requests[0].body.clone().unwrap()).unwrap();
         assert!(body.contains("Create a structured summary of this conversation branch"));
         assert!(body.contains("Additional focus: Focus on files"));
-        // The target entry is the common ancestor, so Pi summarizes only the
-        // abandoned entries after it.
+        // The selected prompt leaves the context along with its replies.
+        assert!(body.contains("first prompt"));
         assert!(body.contains("second prompt"));
         drop(requests);
 
@@ -1314,6 +1318,14 @@ pub(crate) mod branch_navigation_tests {
             .unwrap();
         assert_eq!(no_op, NavigateTreeResult::default());
         assert_eq!(store.load(session_id).unwrap().entries.len(), entry_count);
+
+        let unanswered = append_message(&mut session, user("unanswered", 3));
+        let selected = session
+            .navigate_tree(unanswered.id, NavigateTreeOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(selected.editor_text.as_deref(), Some("unanswered"));
+        assert_eq!(store.load(session_id).unwrap().active_leaf, Some(answer.id));
 
         let result = session
             .navigate_tree(

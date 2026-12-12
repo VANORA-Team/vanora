@@ -77,43 +77,29 @@ pub(crate) fn branch_summary_context_text(summary: &str) -> String {
     format!("{BRANCH_SUMMARY_PREFIX}{summary}{BRANCH_SUMMARY_SUFFIX}")
 }
 
-/// Collect chronological entries from `old_leaf` back to the common ancestor
-/// with `target`. The returned ancestor is `None` when the paths only meet at
-/// the session root.
+/// Return the abandoned path in chronological order and its common ancestor
+/// with the actual destination. A missing leaf represents the session root.
 pub(crate) fn collect_entries_for_branch_summary(
     snapshot: &SessionSnapshot,
     old_leaf: Option<EntryId>,
-    target: EntryId,
+    new_leaf: Option<EntryId>,
 ) -> Result<(Vec<&SessionEntry>, Option<EntryId>)> {
-    let target_path = snapshot.branch_to(target)?;
-    let Some(old_leaf_id) = old_leaf else {
+    let Some(old_leaf) = old_leaf else {
         return Ok((Vec::new(), None));
     };
-    let old_path = snapshot.branch_to(old_leaf_id)?;
-    let old_ids = old_path
+    let mut old_path = snapshot.branch_to(old_leaf)?;
+    let new_path = new_leaf
+        .map(|id| snapshot.branch_to(id))
+        .transpose()?
+        .unwrap_or_default();
+    let shared = old_path
         .iter()
-        .map(|entry| entry.id)
-        .collect::<HashSet<_>>();
-    let common_ancestor = target_path
-        .iter()
-        .rev()
-        .find(|entry| old_ids.contains(&entry.id))
-        .map(|entry| entry.id);
-
-    let mut entries = Vec::new();
-    let mut cursor = Some(old_leaf_id);
-    while let Some(entry_id) = cursor {
-        if Some(entry_id) == common_ancestor {
-            break;
-        }
-        let entry = snapshot
-            .entry(entry_id)
-            .context("abandoned branch references a missing entry")?;
-        entries.push(entry);
-        cursor = entry.parent_id;
-    }
-    entries.reverse();
-    Ok((entries, common_ancestor))
+        .zip(new_path)
+        .take_while(|(old, new)| old.id == new.id)
+        .count();
+    let common_ancestor = old_path[..shared].last().map(|entry| entry.id);
+    old_path.drain(..shared);
+    Ok((old_path, common_ancestor))
 }
 
 /// One model-facing contribution from the abandoned path.
