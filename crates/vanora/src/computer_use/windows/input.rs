@@ -33,7 +33,7 @@ use super::{
     Geometry, Input, Source, Target, clipboard, display_contains_window, input_cancelled,
     input_failure, picker::PickedCapture, session_watch, virtual_desktop, window_bounds,
 };
-use crate::desktop::{Button, Modifier, Point};
+use crate::computer_use::{Button, Modifier, Point};
 
 pub(super) enum Action<'a> {
     Input(&'a Input),

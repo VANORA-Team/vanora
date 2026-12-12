@@ -56,7 +56,7 @@ use windows::{
     core::BOOL,
 };
 
-use crate::desktop::{
+use crate::computer_use::{
     AccessibilitySnapshot, Backend, BackendInputFailure, Capabilities, Capture, Geometry, Input,
     Target, TargetKind, target_ids::TargetIds,
 };

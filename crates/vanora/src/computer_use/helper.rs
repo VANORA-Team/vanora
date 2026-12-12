@@ -19,7 +19,7 @@ use crate::protocol::computer_use::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 
-use crate::desktop::{
+use crate::computer_use::{
     Backend, DesktopSession,
     session::{
         OperationCancellation, user_paused_failure, validate_clipboard_access,
@@ -756,7 +756,7 @@ fn cancelled_reply() -> HelperReply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::desktop::{BackendInputFailure, Capture, Geometry, Input};
+    use crate::computer_use::{BackendInputFailure, Capture, Geometry, Input};
     use crate::protocol::computer_use::SessionState;
     use crate::protocol::computer_use::{
         ACCESSIBILITY_PROTOCOL_VERSION, Access, Action, Capabilities, Delivery,

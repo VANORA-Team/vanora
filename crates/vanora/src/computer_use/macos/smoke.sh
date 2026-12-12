@@ -156,7 +156,7 @@ if (( negative_origin )); then
 fi
 VANORA_MACOS_DESKTOP_HELPER="$helper" VANORA_MACOS_DESKTOP_FIXTURE="$fixture" \
   VANORA_MACOS_DESKTOP_NEGATIVE_ORIGIN="$negative_origin" \
-  cargo test -p vanora --lib --locked desktop::macos::tests::native_desktop -- --ignored --exact --nocapture \
+  cargo test -p vanora --lib --locked computer_use::macos::tests::native_desktop -- --ignored --exact --nocapture \
   | tee "$temporary/native-tests.log"
 if ! grep -Fxq 'running 1 test' "$temporary/native-tests.log"; then
   printf 'Expected the native macOS desktop smoke test.\n' >&2

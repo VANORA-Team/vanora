@@ -22,7 +22,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use image::{ExtendedColorType, ImageEncoder, RgbaImage, codecs::png::PngEncoder, imageops};
 use uuid::Uuid;
 
-use crate::desktop::{Backend, Capture, Geometry, Input};
+use crate::computer_use::{Backend, Capture, Geometry, Input};
 
 const MAX_CAPTURE_PIXELS: u64 = 32 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -1264,7 +1264,7 @@ mod tests {
     use std::{cell::RefCell, rc::Rc};
 
     use super::*;
-    use crate::desktop::{AccessibilitySnapshot, Button};
+    use crate::computer_use::{AccessibilitySnapshot, Button};
 
     #[derive(Default)]
     struct Calls {

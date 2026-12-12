@@ -28,7 +28,7 @@ use self::{
     portal::{InputScope, Notification, Session, Source},
 };
 use super::x11::keyboard::{char_keysym, keysym};
-use crate::desktop::{
+use crate::computer_use::{
     Backend, BackendInputFailure, Button, Capabilities, Capture, Geometry, Input, Modifier, Point,
     Target, TargetKind,
 };

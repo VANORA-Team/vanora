@@ -27,7 +27,7 @@ use zbus::{
 };
 
 use super::{AtomEnum, Geometry, Target, TargetKind, Window, X11Backend};
-use crate::desktop::AccessibilitySnapshot;
+use crate::computer_use::AccessibilitySnapshot;
 
 pub(super) const BUS_ENV: &str = "VANORA_COMPUTER_USE_X11_A11Y_BUS";
 const REGISTRY: &str = "org.a11y.atspi.Registry";

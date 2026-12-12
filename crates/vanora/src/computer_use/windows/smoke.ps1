@@ -284,7 +284,7 @@ try {
         Invoke-SmokeFixture -Source $fixtureScript -Test {
             Invoke-DesktopSmoke -Package vanora -Filter 'runtime::computer_use_transport::installed_tests::installed_clipboard_paste_reaches_the_native_editor' -ExpectedTests 1 -Exact
         }
-        Invoke-DesktopSmoke -Package vanora -Filter 'desktop::windows::native_tests::pastes_unicode_into_a_native_window' -ExpectedTests 1 -Exact
+        Invoke-DesktopSmoke -Package vanora -Filter 'computer_use::windows::native_tests::pastes_unicode_into_a_native_window' -ExpectedTests 1 -Exact
     }
     $coordinateCase = 'maps_scaled_and_cropped_frames_to_real_windows_pointer_input'
     if ($VerifyMixedDpi) {
@@ -297,11 +297,11 @@ try {
         'reads_only_visible_labels_from_the_authorized_window',
         'invokes_a_native_button_once_from_its_scoped_snapshot'
     )) {
-        Invoke-DesktopSmoke -Package vanora -Filter "desktop::windows::native_tests::$case" -ExpectedTests 1 -Exact
+        Invoke-DesktopSmoke -Package vanora -Filter "computer_use::windows::native_tests::$case" -ExpectedTests 1 -Exact
     }
-    Invoke-DesktopSmoke -Package vanora -Filter 'desktop::windows::session_watch::tests::queued_lock_and_unlock_revoke_an_existing_grant' -ExpectedTests 1 -Exact
+    Invoke-DesktopSmoke -Package vanora -Filter 'computer_use::windows::session_watch::tests::queued_lock_and_unlock_revoke_an_existing_grant' -ExpectedTests 1 -Exact
     if ($VerifySessionLock) {
-        Invoke-DesktopSmoke -Package vanora -Filter 'desktop::windows::session_watch::tests::real_lock_and_unlock_revoke_an_existing_grant' -ExpectedTests 1 -Exact
+        Invoke-DesktopSmoke -Package vanora -Filter 'computer_use::windows::session_watch::tests::real_lock_and_unlock_revoke_an_existing_grant' -ExpectedTests 1 -Exact
     }
 } finally {
     Set-SmokeEnvironment $previousEnvironment

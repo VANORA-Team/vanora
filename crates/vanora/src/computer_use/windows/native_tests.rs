@@ -43,7 +43,7 @@ use windows::{
 };
 
 use super::{Input, PhysicalPixels, TargetKind, connect, from_wide, monitor_info};
-use crate::desktop::{Backend, Capture, DesktopSession, Modifier, Point, Target};
+use crate::computer_use::{Backend, Capture, DesktopSession, Modifier, Point, Target};
 
 static NATIVE_DESKTOP: Mutex<()> = Mutex::new(());
 const SHORTCUT_LABEL: &str = "Vanora Ctrl+F2 received";
@@ -379,7 +379,7 @@ fn verify_held_key_focus(
     cancelled: &AtomicBool,
 ) -> Result<()> {
     use super::{Source, display_contains_window, input, window_bounds};
-    use crate::desktop::BackendInputFailure;
+    use crate::computer_use::BackendInputFailure;
 
     let source = Source::Display(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) });
     let geometry = source.geometry()?;
@@ -437,7 +437,7 @@ fn verify_display_keyboard_boundary(
     cancelled: &AtomicBool,
 ) -> Result<()> {
     use super::{Source, input};
-    use crate::desktop::BackendInputFailure;
+    use crate::computer_use::BackendInputFailure;
 
     let source = Source::Display(placement.monitor);
     let geometry = source.geometry()?;

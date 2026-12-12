@@ -30,7 +30,7 @@ use x11rb::{
 };
 
 use self::keyboard::{Key, Keymap};
-use crate::desktop::{
+use crate::computer_use::{
     AccessibilitySnapshot, Backend, BackendInputFailure, Button, Capabilities, Capture, Geometry,
     Input, Modifier, Point, Target, TargetKind,
 };

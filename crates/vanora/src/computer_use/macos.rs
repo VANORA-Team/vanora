@@ -22,7 +22,7 @@ use image::{ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use crate::desktop::{
+use crate::computer_use::{
     AccessibilitySnapshot, Backend, BackendInputFailure, Button, Capabilities, Capture, Geometry,
     Input, Point, Target, target_ids::TargetIds,
 };
@@ -935,7 +935,7 @@ impl Drop for Helper {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use crate::desktop::DesktopSession;
+    use crate::computer_use::DesktopSession;
     use crate::protocol::computer_use::{
         ActResult, Action, ActionOutcome, Crop, Frame, Modifier, Observation, Reply, Request,
         SessionState, TypeMethod,

@@ -34,7 +34,7 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 | `crates/vanora/src/client` | Client of the server API used by other front ends |
 | `crates/vanora/src/protocol` | Shared command and durable-run types |
 | `crates/vanora/src/browser_use` | Managed browser automation backend (Chromium CDP and Firefox WebDriver BiDi) |
-| `crates/vanora/src/desktop` | Scoped desktop inspection and input automation (macOS, Windows, and Linux) |
+| `crates/vanora/src/computer_use` | Scoped desktop inspection and input automation (macOS, Windows, and Linux) |
 | `crates/vanora/src/im` | Native IM bridge and adapter supervision |
 | `crates/vanora-sandbox` | OS sandbox (crate `agent-sandbox`) |
 | `crates/tenon` | Plugin lifecycle and composition library |

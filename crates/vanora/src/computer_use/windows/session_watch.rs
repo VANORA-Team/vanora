@@ -234,7 +234,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::desktop::DesktopSession;
+    use crate::computer_use::DesktopSession;
     use crate::protocol::computer_use::{
         Access, ErrorCode, Grant, Reply, Request, Scope, SessionState,
     };

@@ -22,7 +22,7 @@ use zbus::{
     zvariant::{DynamicDeserialize, DynamicType, OwnedObjectPath, OwnedValue, Str},
 };
 
-use crate::desktop::{Capabilities, TargetKind};
+use crate::computer_use::{Capabilities, TargetKind};
 
 use self::clipboard::Clipboard;
 

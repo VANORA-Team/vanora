@@ -1,4 +1,4 @@
-//! Capturing and controlling an authorized graphical desktop.
+//! Native Computer Use backends for capture, accessibility, and input on authorized desktops.
 
 mod helper;
 #[cfg(target_os = "linux")]

@@ -45,7 +45,7 @@ use super::{
     PhysicalPixels, Source, Target, WindowIdentity, WindowsDesktop, display_contains_window,
     geometry_rect, intersection, window_identity,
 };
-use crate::desktop::{AccessibilitySnapshot, BackendInputFailure, Geometry, TargetKind};
+use crate::computer_use::{AccessibilitySnapshot, BackendInputFailure, Geometry, TargetKind};
 
 const CALL_TIMEOUT_MS: u32 = 120;
 const READ_TIMEOUT: Duration = Duration::from_millis(2200);

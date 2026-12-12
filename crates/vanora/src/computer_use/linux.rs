@@ -3,7 +3,7 @@
 mod wayland;
 mod x11;
 
-use crate::desktop::Backend;
+use crate::computer_use::Backend;
 use anyhow::Result;
 
 pub(crate) fn connect(display: Option<&str>) -> Result<Box<dyn Backend>> {

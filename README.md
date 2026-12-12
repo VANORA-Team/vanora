@@ -161,7 +161,7 @@ The root Cargo workspace has two members: the `vanora` application (the default)
 | :--- | :--- |
 | **Runtime & CLI** | [`vanora`](crates/vanora) (`src/cli`: headless CLI, JSON mode, RPC mode; `src/main.rs` entry) · [shared runtime](crates/vanora/src/runtime), including [transcript and durable storage](crates/vanora/src/runtime/storage) · [`protocol`](crates/vanora/src/protocol) |
 | **Terminal UI** | [`vanora`](crates/vanora/src/tui) (`src/tui`) · [Teahouse](crates/teahouse) *(submodule)* |
-| **Sandbox & UI Control** | `vanora-sandbox` *(submodule)* · [`browser`](crates/vanora/src/browser) · [`desktop`](crates/vanora/src/desktop) |
+| **Sandbox & UI Control** | `vanora-sandbox` *(submodule)* · [`browser`](crates/vanora/src/browser) · [`computer_use`](crates/vanora/src/computer_use) |
 | **Server, Client & IM** | [`src/server`](crates/vanora/src/server) · [`client`](crates/vanora/src/client) · [`im`](crates/vanora/src/im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
 | **Plugins** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`wasm_host`](crates/vanora/src/wasm_host) · `tenon` *(submodule)* |
 

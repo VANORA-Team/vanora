@@ -7,7 +7,7 @@ use x11rb::{
     rust_connection::RustConnection,
 };
 
-use crate::desktop::Modifier;
+use crate::computer_use::Modifier;
 
 const SHIFT: u32 = 0xffe1;
 
@@ -99,7 +99,7 @@ impl Keymap {
     }
 }
 
-pub(in crate::desktop::linux) fn keysym(name: &str) -> Option<u32> {
+pub(in crate::computer_use::linux) fn keysym(name: &str) -> Option<u32> {
     let symbol = match name {
         "Backspace" => 0xff08,
         "Tab" => 0xff09,
@@ -136,7 +136,7 @@ pub(in crate::desktop::linux) fn keysym(name: &str) -> Option<u32> {
     Some(symbol)
 }
 
-pub(in crate::desktop::linux) fn char_keysym(character: char) -> u32 {
+pub(in crate::computer_use::linux) fn char_keysym(character: char) -> u32 {
     let unicode = u32::from(character);
     if unicode < 0x100 {
         unicode

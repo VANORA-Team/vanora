@@ -1,7 +1,7 @@
 //! The GTK 3 AT-SPI button action within a verified X11 window.
 
 use super::*;
-use crate::desktop::{BackendInputFailure, Point};
+use crate::computer_use::{BackendInputFailure, Point};
 use crate::protocol::computer_use::Delivery;
 use zbus::OwnedGuid;
 
@@ -26,7 +26,7 @@ struct Button {
     ancestry: Vec<(Object, i32)>,
 }
 
-pub(in crate::desktop::linux::x11) struct LiveSnapshot {
+pub(in crate::computer_use::linux::x11) struct LiveSnapshot {
     address: Address,
     bus_id: OwnedGuid,
     window: WindowIdentity,
@@ -81,7 +81,7 @@ pub(super) async fn remember(
 }
 
 impl X11Backend {
-    pub(in crate::desktop::linux::x11) fn invoke_button(
+    pub(in crate::computer_use::linux::x11) fn invoke_button(
         &mut self,
         target: &Target,
         node_index: usize,

@@ -1,4 +1,4 @@
-//! Desktop helper entry point and host diagnostics.
+//! Computer Use helper entry point and host diagnostics.
 
 use std::{
     env,
@@ -81,7 +81,7 @@ pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode>
     match command {
         DesktopCommand::Status => {
             desktop_key(display.as_deref())?;
-            let backend = crate::desktop::connect(display.as_deref())?;
+            let backend = crate::computer_use::connect(display.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&backend.status()?)?);
         }
         DesktopCommand::Helper {
@@ -99,16 +99,16 @@ pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode>
                 if desktop_lock.is_none() {
                     desktop_lock = Some(lock_desktop(config, &key)?);
                 }
-                crate::desktop::connect(display.as_deref())
+                crate::computer_use::connect(display.as_deref())
             };
             if registered {
-                crate::desktop::run_registered_helper(
+                crate::computer_use::run_registered_helper(
                     connect,
                     allow_control,
                     allow_clipboard_write,
                 )?;
             } else {
-                crate::desktop::run_helper(connect)?;
+                crate::computer_use::run_helper(connect)?;
             }
         }
         #[cfg(windows)]
@@ -125,7 +125,7 @@ pub(super) fn run(arguments: impl Iterator<Item = OsString>) -> Result<ExitCode>
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(crate::desktop::listen_registered_windows_helper(
+                .block_on(crate::computer_use::listen_registered_windows_helper(
                     &executable,
                     &name,
                     &runtime_sid,

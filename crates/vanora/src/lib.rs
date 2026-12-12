@@ -7,7 +7,7 @@
 pub mod browser_use;
 pub mod cli;
 pub mod client;
-pub mod desktop;
+pub mod computer_use;
 pub mod im;
 pub mod protocol;
 pub mod runtime;
@@ -17,3 +17,7 @@ pub mod wasm_host;
 
 /// Managed-browser backend under its historical module name.
 pub use browser_use as browser;
+
+/// Native Computer Use backend under its historical module name.
+#[doc(hidden)]
+pub use computer_use as desktop;

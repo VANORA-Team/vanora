@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use anyhow::{Context, Result};
 use uuid::Uuid;
 
-use crate::desktop::Target;
+use crate::computer_use::Target;
 
 #[derive(Default)]
 pub(crate) struct TargetIds {
