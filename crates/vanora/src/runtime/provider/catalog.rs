@@ -15,6 +15,7 @@ pub enum ChatApi {
     AnthropicMessages,
     BedrockConverseStream,
     GoogleGenerativeAi,
+    GoogleInteractions,
     GoogleVertex,
     MistralConversations,
     PiMessages,
@@ -31,6 +32,7 @@ impl ChatApi {
             Self::AnthropicMessages => "anthropic-messages",
             Self::BedrockConverseStream => "bedrock-converse-stream",
             Self::GoogleGenerativeAi => "google-generative-ai",
+            Self::GoogleInteractions => "google-interactions",
             Self::GoogleVertex => "google-vertex",
             Self::MistralConversations => "mistral-conversations",
             Self::PiMessages => "pi-messages",
@@ -57,6 +59,7 @@ impl FromStr for ChatApi {
             "anthropic-messages" => Ok(Self::AnthropicMessages),
             "bedrock-converse-stream" => Ok(Self::BedrockConverseStream),
             "google-generative-ai" => Ok(Self::GoogleGenerativeAi),
+            "google-interactions" => Ok(Self::GoogleInteractions),
             "google-vertex" => Ok(Self::GoogleVertex),
             "mistral-conversations" => Ok(Self::MistralConversations),
             "pi-messages" => Ok(Self::PiMessages),
@@ -72,8 +75,8 @@ pub struct ProviderSpec {
     pub name: &'static str,
     /// `None` means the endpoint is model- or credential-specific in Pi's catalog.
     pub base_url: Option<&'static str>,
-    /// Supported chat APIs in Pi's declaration order. A single API is the default;
-    /// multi-API providers select the API per model or require an explicit choice.
+    /// Supported chat APIs in declaration order. Providers with more than
+    /// one API normally require a model-specific or explicit choice.
     pub chat_apis: &'static [ChatApi],
     /// Environment variables recognized by Pi's API-key discovery, plus direct
     /// bearer-token values the Rust adapter passes to requests. The Bedrock
@@ -111,7 +114,7 @@ const C: &[ChatApi] = &[ChatApi::OpenAiCompletions];
 const R: &[ChatApi] = &[ChatApi::OpenAiResponses];
 const A: &[ChatApi] = &[ChatApi::AnthropicMessages];
 const B: &[ChatApi] = &[ChatApi::BedrockConverseStream];
-const G: &[ChatApi] = &[ChatApi::GoogleGenerativeAi];
+const G: &[ChatApi] = &[ChatApi::GoogleGenerativeAi, ChatApi::GoogleInteractions];
 const V: &[ChatApi] = &[ChatApi::GoogleVertex];
 const M: &[ChatApi] = &[ChatApi::MistralConversations];
 const P: &[ChatApi] = &[ChatApi::PiMessages];

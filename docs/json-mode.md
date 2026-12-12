@@ -294,6 +294,12 @@ directory for configuration, credentials, and sessions.
   catalog from `/v1/config`. Bundled provider metadata is tracked in
   [`pi-catalog-manifest.json`](../crates/vanora/src/runtime/model_catalog/pi-catalog-manifest.json)
   and refreshed from `pi.dev`.
+- **Google Interactions** uses `GEMINI_API_KEY` with
+  `--provider google --api google-interactions --model gemini-4-hydrogen`.
+  Vanora sends the full conversation with `store: false` and keeps the
+  history locally. The default Google API remains `google-generative-ai` (GenerateContent).
+  [Google Interactions](https://aistudio.google.com/docs/interactions-overview)
+  requests use your Gemini API key's quota.
 - **Fast mode** is available on supported OpenAI Responses and Codex models,
   including `gpt-6.2-sol`. Select **Fast** in the TUI model picker or
   pass `fast: true` to `set_model` for a model with `supportsFast: true`.

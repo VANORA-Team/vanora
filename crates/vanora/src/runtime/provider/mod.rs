@@ -10,6 +10,7 @@ mod credentials;
 mod default_model;
 pub(crate) mod estimate;
 mod google_genai;
+mod google_interactions;
 mod google_vertex;
 pub(crate) mod http_client;
 pub mod login;
@@ -57,6 +58,7 @@ use crate::runtime::{
         catalog::{ChatApi, get_provider},
         completions::OpenAiCompletionsProvider,
         google_genai::GoogleGenAiProvider,
+        google_interactions::GoogleInteractionsProvider,
         google_vertex::{GoogleVertexProvider, GoogleVertexProviderParams},
         mistral::MistralProvider,
         openai::OpenAiProvider,
@@ -189,6 +191,18 @@ impl ProviderKind {
             }
         }
         apis
+    }
+
+    /// Google accepts Interactions by explicit selection. Older sessions and
+    /// uncatalogued Gemini models still use GenerateContent by default.
+    pub(crate) fn implicit_chat_api(&self) -> Option<ChatApi> {
+        match self.chat_apis().as_slice() {
+            [api] => Some(*api),
+            [ChatApi::GoogleGenerativeAi, ChatApi::GoogleInteractions] if self.id() == "google" => {
+                Some(ChatApi::GoogleGenerativeAi)
+            }
+            _ => None,
+        }
     }
 
     fn supports_chat_api(&self, api: ChatApi) -> bool {
@@ -359,6 +373,7 @@ enum ProviderAdapter {
     Bedrock(BedrockProvider),
     Anthropic(AnthropicProvider),
     GoogleGenAi(GoogleGenAiProvider),
+    GoogleInteractions(GoogleInteractionsProvider),
     GoogleVertex(GoogleVertexProvider),
     Mistral(MistralProvider),
     PiMessages(PiMessagesProvider),
@@ -460,10 +475,12 @@ impl ProviderClient {
                     .with_context(|| format!("model catalog has unknown API {:?}", record.api))
             })
             .transpose()?;
-        let api = match requested_api.or(model_api) {
+        let api = match requested_api
+            .or(model_api)
+            .or_else(|| kind.implicit_chat_api())
+        {
             Some(api) if kind.supports_chat_api(api) => api,
             Some(api) => bail!("provider {} does not use chat API {api}", kind.id()),
-            None if kind.chat_apis().len() == 1 => kind.chat_apis()[0],
             None if kind.chat_apis().is_empty() => {
                 bail!("provider {} does not expose a chat API", kind.id())
             }
@@ -683,6 +700,20 @@ impl ProviderClient {
                     model_headers,
                 })
             }
+            ChatApi::GoogleInteractions => {
+                ProviderAdapter::GoogleInteractions(GoogleInteractionsProvider {
+                    client,
+                    context: ProviderCallContext {
+                        provider: kind.id().to_owned(),
+                        model: model.to_owned(),
+                        api: api.as_str().to_owned(),
+                    },
+                    base_url: base_url.expect("Google Interactions has a default endpoint"),
+                    api_key,
+                    model_headers,
+                    model_record: model_record.clone(),
+                })
+            }
             ChatApi::GoogleVertex => ProviderAdapter::GoogleVertex(GoogleVertexProvider::new(
                 GoogleVertexProviderParams {
                     client,
@@ -881,7 +912,7 @@ impl ProviderClient {
                 "disable_continuation",
                 "metadata",
             ],
-            ProviderAdapter::GoogleGenAi(_) => &[
+            ProviderAdapter::GoogleGenAi(_) | ProviderAdapter::GoogleInteractions(_) => &[
                 "api_key",
                 "env",
                 "headers",
@@ -1557,6 +1588,18 @@ impl ProviderClient {
                     )
                     .await
             }
+            ProviderAdapter::GoogleInteractions(provider) => {
+                provider
+                    .complete_with_stream_events(
+                        model,
+                        system,
+                        tools,
+                        options,
+                        on_text,
+                        &mut emit_stream_event,
+                    )
+                    .await
+            }
             ProviderAdapter::GoogleVertex(provider) => {
                 provider
                     .complete_with_stream_events(
@@ -1682,6 +1725,7 @@ impl ProviderClient {
             ProviderAdapter::Bedrock(_) => "bedrock-converse-stream",
             ProviderAdapter::Anthropic(_) => "anthropic-messages",
             ProviderAdapter::GoogleGenAi(_) => "google-generative-ai",
+            ProviderAdapter::GoogleInteractions(_) => "google-interactions",
             ProviderAdapter::GoogleVertex(_) => "google-vertex",
             ProviderAdapter::Mistral(_) => "mistral-conversations",
             ProviderAdapter::PiMessages(_) => "pi-messages",
@@ -1808,7 +1852,9 @@ fn default_base_url(api: ChatApi) -> Option<&'static str> {
     match api {
         ChatApi::OpenAiCompletions | ChatApi::OpenAiResponses => Some("https://api.openai.com/v1"),
         ChatApi::AnthropicMessages => Some("https://api.anthropic.com"),
-        ChatApi::GoogleGenerativeAi => Some("https://generativelanguage.googleapis.com/v1beta"),
+        ChatApi::GoogleGenerativeAi | ChatApi::GoogleInteractions => {
+            Some("https://generativelanguage.googleapis.com/v1beta")
+        }
         ChatApi::MistralConversations => Some("https://api.mistral.ai"),
         ChatApi::PiMessages => Some("https://radius.pi.dev"),
         ChatApi::AzureOpenAiResponses
@@ -2261,7 +2307,7 @@ mod tests {
         }));
     }
 
-    fn all_chat_apis() -> [ChatApi; 10] {
+    fn all_chat_apis() -> [ChatApi; 11] {
         [
             ChatApi::OpenAiCompletions,
             ChatApi::OpenAiResponses,
@@ -2270,6 +2316,7 @@ mod tests {
             ChatApi::AnthropicMessages,
             ChatApi::BedrockConverseStream,
             ChatApi::GoogleGenerativeAi,
+            ChatApi::GoogleInteractions,
             ChatApi::GoogleVertex,
             ChatApi::MistralConversations,
             ChatApi::PiMessages,

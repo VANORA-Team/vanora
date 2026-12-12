@@ -1562,7 +1562,7 @@ pub(super) fn supports_google_strict_tool_sampling(model_id: &str) -> bool {
 }
 
 /// Build Gemini's generation configuration from the request options supported by Pi.
-fn google_thinking_config(
+pub(super) fn google_thinking_config(
     model_id: &str,
     model: Option<&ModelRecord>,
     options: &ProviderRequestOptions,
@@ -2180,7 +2180,7 @@ pub(super) fn google_assistant_parts(params: GoogleAssistantPartsParams<'_>) -> 
     parts
 }
 
-fn google_replay_content(
+pub(super) fn google_replay_content(
     replay: Option<&PiAssistantMessage>,
     text: &str,
     tool_calls: &[ToolCall],
@@ -2229,7 +2229,15 @@ fn google_replay_content(
                 let signature = block
                     .thinking_signature
                     .as_deref()
-                    .filter(|signature| valid_google_thought_signature(signature))
+                    // Interactions signs an entire thought step with an opaque
+                    // string. GenerateContent signatures are protobuf bytes.
+                    .filter(|signature| {
+                        if api == "google-interactions" {
+                            !signature.is_empty()
+                        } else {
+                            valid_google_thought_signature(signature)
+                        }
+                    })
                     .map(str::to_owned);
                 if block.thinking.trim().is_empty() && signature.is_none() {
                     return None;
@@ -2626,6 +2634,161 @@ mod tests {
 
     fn sse(payload: Value) -> String {
         format!("data: {payload}\n\n")
+    }
+
+    // Exercise both sides of an Interactions tool turn through the same HTTP fixture
+    // as GenerateContent. These protocols use different endpoints and replay formats.
+    #[tokio::test]
+    async fn google_interactions_replays_signed_calls_and_reports_usage() -> Result<()> {
+        use crate::runtime::provider::ProviderClient;
+
+        let first = [
+            json!({"event_type":"step.start", "index":0, "step":{"type":"thought"}}),
+            json!({"event_type":"step.delta", "index":0, "delta":{"type":"thought_signature","signature":"signed-"}}),
+            json!({"event_type":"step.delta", "index":0, "delta":{"type":"thought_signature","signature":"step"}}),
+            json!({"event_type":"step.stop", "index":0}),
+            json!({"event_type":"step.start", "index":1, "step":{"type":"function_call","id":"c1","name":"lookup"}}),
+            json!({"event_type":"step.delta", "index":1, "delta":{"type":"arguments_delta","arguments":"{\"key\":"}}),
+            json!({"event_type":"step.delta", "index":1, "delta":{"type":"arguments_delta","arguments":"17}"}}),
+            json!({"event_type":"step.stop", "index":1}),
+            json!({"event_type":"interaction.completed","interaction":{"id":"turn-1","status":"requires_action","usage":{
+                "total_input_tokens":13,"total_cached_tokens":4,"total_output_tokens":6,"total_thought_tokens":2,"total_tokens":21
+            }}}),
+        ].into_iter().map(sse).collect();
+        let follow = [
+            json!({"event_type":"step.start","index":0,"step":{"type":"model_output"}}),
+            json!({"event_type":"step.delta","index":0,"delta":{"type":"text","text":"found"}}),
+            json!({"event_type":"step.stop","index":0}),
+            json!({"event_type":"interaction.completed","interaction":{"status":"completed"}}),
+        ]
+        .into_iter()
+        .map(sse)
+        .collect();
+        let transport = Arc::new(ScriptedTransport::with_responses(vec![
+            (200, first),
+            (200, follow),
+        ]));
+        let options = ProviderRequestOptions {
+            http_transport: Some(transport.clone()),
+            ..Default::default()
+        };
+        let provider = ProviderClient::new(
+            "google".parse()?,
+            Some("google-interactions".parse()?),
+            "gemini-test",
+            "test-key".to_owned(),
+            Some("https://example.test/v1beta".to_owned()),
+            None,
+            None,
+        )?;
+        let mut messages = vec![Message::User("look it up".to_owned())];
+        let tools = [ToolSpec {
+            name: "lookup".to_owned(),
+            description: "Look up a record".to_owned(),
+            input_schema: json!({"type":"object","properties":{"key":{"type":"integer"}}}),
+            constrained_sampling: None,
+            execution_mode: None,
+        }];
+        let result = provider
+            .complete(&messages, "system", &tools, &options, &mut |_| Ok(()))
+            .await?;
+        assert_eq!(result.stop_reason.as_deref(), Some("toolUse"));
+        assert_eq!(result.tool_calls[0].input, json!({"key":17}));
+        let usage = result.usage.as_ref().expect("usage for tool call");
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_tokens,
+                usage.reasoning_tokens,
+                usage.total_tokens
+            ),
+            (9, 8, 4, Some(2), 21)
+        );
+        let (provider_id, api, model) = provider.history_identity();
+        let replay = result.to_pi_assistant_message(provider_id, api, model, None, "", 0, None);
+        messages.push(Message::Assistant {
+            text: result.text,
+            tool_calls: result.tool_calls,
+            usage: result.usage,
+            stop_reason: result.stop_reason,
+            response_id: result.response_id,
+            replay: Some(replay),
+        });
+        messages.push(Message::ToolResult {
+            id: "c1".to_owned(),
+            content: "match".to_owned(),
+            is_error: false,
+            replay: None,
+        });
+        let mut streamed = String::new();
+        let result = provider
+            .complete(&messages, "system", &tools, &options, &mut |text| {
+                streamed.push_str(text);
+                Ok(())
+            })
+            .await?;
+        assert_eq!(result.stop_reason.as_deref(), Some("stop"));
+        assert_eq!(streamed, "found");
+        let requests = transport.requests.lock().unwrap();
+        let request = requests.last().unwrap();
+        assert_eq!(request.url, "https://example.test/v1beta/interactions");
+        assert_eq!(request.headers["x-goog-api-key"], "test-key");
+        assert!(!request.headers.contains_key("authorization"));
+        let body: Value = serde_json::from_slice(request.body.as_deref().unwrap())?;
+        assert_eq!(body["store"], false);
+        assert_eq!(body["tools"][0]["name"], "lookup");
+        assert_eq!(
+            body["input"][1],
+            json!({"type":"thought","signature":"signed-step"})
+        );
+        assert_eq!(
+            body["input"][2],
+            json!({"type":"function_call","id":"c1","name":"lookup","arguments":{"key":17}})
+        );
+        assert_eq!(
+            body["input"][3],
+            json!({"type":"function_result","call_id":"c1","name":"lookup","result":"match"})
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn google_interactions_preserves_truncated_output_without_reporting_success() -> Result<()>
+    {
+        let body = sse(json!({"event_type":"step.start","index":0,"step":{"type":"model_output"}}))
+            + &sse(
+                json!({"event_type":"step.delta","index":0,"delta":{"type":"text","text":"partial"}}),
+            )
+            + "data: [DONE]\n\n";
+        let options = ProviderRequestOptions {
+            http_transport: Some(Arc::new(ScriptedTransport::with_responses(vec![(
+                200, body,
+            )]))),
+            ..Default::default()
+        };
+        let provider = crate::runtime::provider::ProviderClient::new(
+            "google".parse()?,
+            Some("google-interactions".parse()?),
+            "gemini-test",
+            "test-key".to_owned(),
+            None,
+            None,
+            None,
+        )?;
+        let result = provider
+            .complete(
+                &[Message::User("go".to_owned())],
+                "",
+                &[],
+                &options,
+                &mut |_| Ok(()),
+            )
+            .await?;
+        assert_eq!(result.text, "partial");
+        assert_eq!(result.stop_reason.as_deref(), Some("error"));
+        assert!(result.stream_error.is_some());
+        Ok(())
     }
 
     fn stream_body(reason: &str) -> String {
