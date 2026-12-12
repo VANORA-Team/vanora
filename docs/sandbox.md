@@ -6,7 +6,7 @@ submodule (`agent_sandbox::Sandbox`) and embedded in the `vanora` executable.
 
 | Platform | Confinement | Setup |
 | --- | --- | --- |
-| Windows | Per-user AppContainer profiles, package-scoped file permissions, and Windows Job objects. | None. Starts with ordinary user permissions. |
+| Windows | Per-user AppContainer profiles, write-restricted tokens, package-scoped file permissions, and Windows Job objects. | None. Starts with ordinary user permissions. |
 | Linux | Fresh unprivileged namespaces per command via `vanora`'s in-binary runner. | Kernel must allow unprivileged user namespaces. |
 | macOS | No OS sandbox enabled. Restricted sessions default to `read-only`; `full-access` runs local shell commands. | None. |
 | Others | No OS sandbox backend. Restricted shell commands are refused. | |
@@ -55,6 +55,11 @@ tools:
   Explicit `write`/`edit` calls to `.vanora` require outside-sandbox approval;
   symlinks resolving into `.vanora` without approval and writes during
   delegated Host tasks are refused.
+
+On Windows, Vanora checks the suspended process's write and append permissions
+before running the command. It refuses to start the command if those permissions
+are present on a protected entry or on the root of a read-only workspace, or
+if it cannot verify them.
 
 ## Building from source
 
