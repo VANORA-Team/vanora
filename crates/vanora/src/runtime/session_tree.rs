@@ -1188,7 +1188,7 @@ pub(crate) mod branch_navigation_tests {
         }
     }
 
-    pub(crate) fn assistant(text: &str, _timestamp: u64) -> model::Message {
+    pub(crate) fn assistant(text: &str) -> model::Message {
         model::Message::Assistant {
             text: text.to_owned(),
             tool_calls: Vec::new(),
@@ -1210,7 +1210,7 @@ pub(crate) mod branch_navigation_tests {
         let session_id = session.session_id().unwrap();
 
         let first = append_message(&mut session, user("first prompt", 1));
-        let mut assistant_one = assistant("working", 2);
+        let mut assistant_one = assistant("working");
         if let model::Message::Assistant { tool_calls, .. } = &mut assistant_one {
             tool_calls.push(model::ToolCall {
                 id: "call_read".to_owned(),
@@ -1221,7 +1221,7 @@ pub(crate) mod branch_navigation_tests {
         }
         append_message(&mut session, assistant_one);
         append_message(&mut session, user("second prompt", 3));
-        let old_leaf = append_message(&mut session, assistant("abandoned", 4));
+        let old_leaf = append_message(&mut session, assistant("abandoned"));
 
         let result = session
             .navigate_tree(
@@ -1311,7 +1311,7 @@ pub(crate) mod branch_navigation_tests {
         let session_id = session.session_id().unwrap();
 
         let first = append_message(&mut session, user("first prompt", 1));
-        let answer = append_message(&mut session, assistant("answer", 2));
+        let answer = append_message(&mut session, assistant("answer"));
         let entry_count = store.load(session_id).unwrap().entries.len();
 
         let no_op = session
@@ -1364,7 +1364,7 @@ pub(crate) mod branch_navigation_tests {
             session.persistence.as_ref(),
             &session.read_snapshot,
             "message",
-            serde_json::to_value(assistant("answer", 2)).unwrap(),
+            serde_json::to_value(assistant("answer")).unwrap(),
         )
         .unwrap();
 
@@ -1429,7 +1429,7 @@ pub(crate) mod branch_navigation_tests {
         let mut session = AgentSession::create(config.clone(), store.clone()).unwrap();
         let id = session.session_id().unwrap();
         let first = append_message(&mut session, user("first prompt", 1));
-        let second = append_message(&mut session, assistant("answer", 2));
+        let second = append_message(&mut session, assistant("answer"));
         // Retain only the final assistant message so the checkpoint exercises
         // both the summarized prefix and the entry-ID boundary mapping.
         session.compaction_settings.keep_recent_tokens = 1;
@@ -1884,7 +1884,7 @@ pub(crate) mod branch_navigation_tests {
         let transport = Arc::new(SummaryTransport::new("Summary"));
         let mut session = goal_session(directory.path(), &transport);
         append_message(&mut session, user("first prompt", 1));
-        append_message(&mut session, assistant("answer", 2));
+        append_message(&mut session, assistant("answer"));
         session.compaction_settings.keep_recent_tokens = 1;
         session
             .apply_goal_action(&json!({

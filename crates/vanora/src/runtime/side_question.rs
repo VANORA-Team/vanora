@@ -281,7 +281,7 @@ mod tests {
         config.request_options.http_transport = Some(transport.clone());
         let mut session = AgentSession::create(config, store).unwrap();
         append_message(&mut session, user("fix the loader", 1));
-        append_message(&mut session, assistant("Looking at the loader.", 2));
+        append_message(&mut session, assistant("Looking at the loader."));
 
         let source = session.side_question_source().unwrap();
         let mut streamed = String::new();

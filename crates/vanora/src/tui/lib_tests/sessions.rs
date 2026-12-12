@@ -153,12 +153,9 @@ fn session_tree_hides_bookkeeping_entries_by_default() {
     let model = EntryId::new();
     let assistant = EntryId::new();
     let mut nodes = HashMap::new();
-    nodes.insert(root, tree_node(root, None, "user: hello"));
-    nodes.insert(model, tree_node(model, Some(root), "[model: claude]"));
-    nodes.insert(
-        assistant,
-        tree_node(assistant, Some(model), "assistant: done"),
-    );
+    nodes.insert(root, tree_node(None, "user: hello"));
+    nodes.insert(model, tree_node(Some(root), "[model: claude]"));
+    nodes.insert(assistant, tree_node(Some(model), "assistant: done"));
     nodes.get_mut(&root).unwrap().children = vec![model];
     nodes.get_mut(&model).unwrap().children = vec![assistant];
     let mut active_path = HashSet::new();
@@ -547,7 +544,7 @@ fn remote_queue_texts_fill_the_pending_area() {
     assert!(lines.is_empty(), "an empty queue takes no rows");
 }
 
-fn tree_node(_id: EntryId, parent_id: Option<EntryId>, text: &str) -> SessionTreeNode {
+fn tree_node(parent_id: Option<EntryId>, text: &str) -> SessionTreeNode {
     SessionTreeNode {
         parent_id,
         children: Vec::new(),
@@ -584,12 +581,9 @@ fn sample_session_tree() -> (SessionTreeState, EntryId, EntryId, EntryId) {
     let assistant = EntryId::new();
     let sibling = EntryId::new();
     let mut nodes = HashMap::new();
-    nodes.insert(root, tree_node(root, None, "user: hello"));
-    nodes.insert(
-        assistant,
-        tree_node(assistant, Some(root), "assistant: done"),
-    );
-    nodes.insert(sibling, tree_node(sibling, Some(root), "user: follow-up"));
+    nodes.insert(root, tree_node(None, "user: hello"));
+    nodes.insert(assistant, tree_node(Some(root), "assistant: done"));
+    nodes.insert(sibling, tree_node(Some(root), "user: follow-up"));
     nodes.get_mut(&root).unwrap().children = vec![assistant, sibling];
     let mut active_path = HashSet::new();
     active_path.insert(root);
@@ -616,24 +610,20 @@ fn session_tree_rows_use_pis_branch_indentation_and_gutters() {
     let branch_a_child = EntryId::new();
     let branch_a_leaf = EntryId::new();
     let mut nodes = HashMap::new();
-    nodes.insert(root, tree_node(root, None, "user: root"));
-    nodes.insert(branch_b, tree_node(branch_b, Some(root), "user: branch B"));
+    nodes.insert(root, tree_node(None, "user: root"));
+    nodes.insert(branch_b, tree_node(Some(root), "user: branch B"));
     nodes.insert(
         branch_b_leaf,
-        tree_node(branch_b_leaf, Some(branch_b), "assistant: branch B answer"),
+        tree_node(Some(branch_b), "assistant: branch B answer"),
     );
-    nodes.insert(branch_a, tree_node(branch_a, Some(root), "user: branch A"));
+    nodes.insert(branch_a, tree_node(Some(root), "user: branch A"));
     nodes.insert(
         branch_a_child,
-        tree_node(branch_a_child, Some(branch_a), "assistant: branch A answer"),
+        tree_node(Some(branch_a), "assistant: branch A answer"),
     );
     nodes.insert(
         branch_a_leaf,
-        tree_node(
-            branch_a_leaf,
-            Some(branch_a_child),
-            "user: branch A follow-up",
-        ),
+        tree_node(Some(branch_a_child), "user: branch A follow-up"),
     );
     nodes.get_mut(&root).unwrap().children = vec![branch_b, branch_a];
     nodes.get_mut(&branch_b).unwrap().children = vec![branch_b_leaf];
@@ -702,7 +692,7 @@ fn session_tree_rows_use_pis_branch_indentation_and_gutters() {
 fn session_tree_hides_tool_call_only_assistant_rows() {
     let (mut tree, root, assistant, _sibling) = sample_session_tree();
     let tool_only = EntryId::new();
-    let mut node = tree_node(tool_only, Some(root), "assistant: (no content)");
+    let mut node = tree_node(Some(root), "assistant: (no content)");
     node.tool_call_only = true;
     tree.nodes.insert(tool_only, node);
     tree.nodes.get_mut(&root).unwrap().children.push(tool_only);
@@ -738,20 +728,20 @@ fn session_tree_fold_and_unfold_jump_between_branch_segments() {
     let branch_b = EntryId::new();
     let branch_b_child = EntryId::new();
     let mut nodes = HashMap::new();
-    nodes.insert(root, tree_node(root, None, "user: root"));
-    nodes.insert(branch_a, tree_node(branch_a, Some(root), "user: branch A"));
+    nodes.insert(root, tree_node(None, "user: root"));
+    nodes.insert(branch_a, tree_node(Some(root), "user: branch A"));
     nodes.insert(
         branch_a_child,
-        tree_node(branch_a_child, Some(branch_a), "assistant: branch A answer"),
+        tree_node(Some(branch_a), "assistant: branch A answer"),
     );
     nodes.insert(
         branch_a_leaf,
-        tree_node(branch_a_leaf, Some(branch_a_child), "user: branch A leaf"),
+        tree_node(Some(branch_a_child), "user: branch A leaf"),
     );
-    nodes.insert(branch_b, tree_node(branch_b, Some(root), "user: branch B"));
+    nodes.insert(branch_b, tree_node(Some(root), "user: branch B"));
     nodes.insert(
         branch_b_child,
-        tree_node(branch_b_child, Some(branch_b), "assistant: branch B answer"),
+        tree_node(Some(branch_b), "assistant: branch B answer"),
     );
     nodes.get_mut(&root).unwrap().children = vec![branch_a, branch_b];
     nodes.get_mut(&branch_a).unwrap().children = vec![branch_a_child];
@@ -851,7 +841,7 @@ fn session_tree_keeps_the_selection_through_an_empty_filter() {
 #[test]
 fn tree_labels_and_timestamps_render_and_toggle() {
     let root = EntryId::new();
-    let mut node = tree_node(root, None, "user: hello");
+    let mut node = tree_node(None, "user: hello");
     node.label = Some("checkpoint".to_owned());
     node.label_timestamp = Some("2024-07-15T12:34:00.000Z".to_owned());
     let mut tree = SessionTreeState {
@@ -1022,13 +1012,10 @@ fn filtered_tree_fixture() -> (SessionTreeState, EntryId, EntryId, EntryId, Entr
     let assistant = EntryId::new();
     let tool = EntryId::new();
     let mut nodes = HashMap::new();
-    nodes.insert(root, tree_node(root, None, "user: hello"));
-    nodes.insert(model, tree_node(model, Some(root), "[model: claude]"));
-    nodes.insert(
-        assistant,
-        tree_node(assistant, Some(root), "assistant: done"),
-    );
-    nodes.insert(tool, tree_node(tool, Some(root), "tool_result read: file"));
+    nodes.insert(root, tree_node(None, "user: hello"));
+    nodes.insert(model, tree_node(Some(root), "[model: claude]"));
+    nodes.insert(assistant, tree_node(Some(root), "assistant: done"));
+    nodes.insert(tool, tree_node(Some(root), "tool_result read: file"));
     nodes.get_mut(&root).unwrap().children = vec![model, assistant, tool];
     nodes.get_mut(&assistant).unwrap().label = Some("answer".to_owned());
     let mut active_path = HashSet::new();
