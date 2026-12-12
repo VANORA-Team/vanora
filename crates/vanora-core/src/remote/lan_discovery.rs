@@ -6,7 +6,10 @@ use std::{
     time::Duration,
 };
 
-use crate::protocol::lan::{MAX_SEALED_INVITATION_LEN, PAIRING_SERVICE, is_direct_ip};
+use crate::protocol::lan::{
+    MAX_SEALED_INVITATION_LEN, PAIRING_SERVICE, PairingAdvertisement, PairingRegistration,
+    is_direct_ip,
+};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use data_encoding::BASE32_NOPAD;
@@ -81,6 +84,32 @@ impl LanPairingCode {
 
     pub(crate) fn seal(&self, invitation: &LanInvitation) -> Result<String> {
         self.seal_payload(invitation, INVITATION_CONTEXT, MAX_SEALED_INVITATION_LEN)
+    }
+
+    pub(crate) fn registration(
+        &self,
+        invitation: &LanInvitation,
+        additional_addresses: impl IntoIterator<Item = SocketAddr>,
+    ) -> Result<PairingRegistration> {
+        let mut registration = PairingRegistration {
+            advertisement: PairingAdvertisement {
+                code: invitation.code.clone(),
+                locator: self.locator(),
+                sealed_invitation: self.seal(invitation)?,
+            },
+            additional_invitations: Default::default(),
+        };
+        for address in additional_addresses {
+            let alternate = LanInvitation {
+                url: format!("https://{address}"),
+                ..invitation.clone()
+            };
+            alternate.validate()?;
+            registration
+                .additional_invitations
+                .insert(address, self.seal(&alternate)?);
+        }
+        Ok(registration)
     }
 
     pub(crate) fn seal_payload(
@@ -289,6 +318,32 @@ mod tests {
         let mut corrupt = URL_SAFE_NO_PAD.decode(&sealed)?;
         corrupt[aead::NONCE_LEN] ^= 1;
         assert!(code.open(&URL_SAFE_NO_PAD.encode(corrupt)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn one_pairing_code_authenticates_each_listener_at_its_own_address() -> Result<()> {
+        let code = LanPairingCode::generate()?;
+        let invite = LanInvitation {
+            name: "office".into(),
+            url: "https://192.168.1.42:7717".into(),
+            certificate: "fixture".into(),
+            code: "a".repeat(64),
+        };
+        let secondary = "[fd00::42]:7717".parse()?;
+        let registration = code.registration(&invite, [secondary])?;
+        let wire = serde_json::to_string(&registration)?;
+        assert!(!wire.contains(&code.to_string()));
+        let decoded: PairingRegistration = serde_json::from_str(&wire)?;
+        let primary = code.open(&decoded.advertisement.sealed_invitation)?;
+        let other = code.open(&decoded.additional_invitations[&secondary])?;
+        assert_eq!(primary.url, invite.url);
+        assert_eq!(other.url, format!("https://{secondary}"));
+        assert_eq!(other.code, primary.code);
+        assert_eq!(other.certificate, primary.certificate);
+        let legacy: PairingRegistration =
+            serde_json::from_value(serde_json::to_value(&decoded.advertisement)?)?;
+        assert!(legacy.additional_invitations.is_empty());
         Ok(())
     }
 

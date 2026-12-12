@@ -1,6 +1,9 @@
 //! Challenge and device records for pairing with a Vanora host on a LAN.
 
-use std::net::IpAddr;
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +49,15 @@ pub struct PairingAdvertisement {
     pub code: String,
     pub locator: String,
     pub sealed_invitation: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PairingRegistration {
+    #[serde(flatten)]
+    pub advertisement: PairingAdvertisement,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub additional_invitations: BTreeMap<SocketAddr, String>,
 }
 
 #[derive(Deserialize, Serialize)]

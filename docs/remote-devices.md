@@ -98,7 +98,9 @@ it on both routes.
   16-byte AES-GCM tag. Use `context = "vanora encrypted LAN invitation v1"`
   as AAD and the first 16 bytes of `hash(context || rawCode)` as AES key.
   Verify the returned `{name,url,certificate,code}` matches the endpoint,
-  pin the certificate and verify the device identity.
+  pin the certificate and verify the device identity. A Core listening on
+  multiple interfaces serves a separately encrypted invitation at each
+  address. All use the same single-use credential and certificate.
 - Send `POST /v2/lan/pair` with the decrypted 64-hex `code` as bearer and
   `{"deviceName":"phone","publicKey":[...],"signature":[...]}`. The last
   two fields are byte arrays of length 32 and 64, as in Relay pairing.
