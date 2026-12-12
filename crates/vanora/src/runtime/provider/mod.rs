@@ -561,6 +561,7 @@ impl ProviderClient {
                     .unwrap_or(true);
                 let base_url = base_url.expect("OpenAI Responses has a registered endpoint");
                 ProviderAdapter::OpenAiResponses(OpenAiProvider {
+                    websockets: Default::default(),
                     client,
                     provider: kind.id().to_owned(),
                     model: model.to_owned(),
@@ -825,6 +826,8 @@ impl ProviderClient {
                 "mid_convo",
                 "reasoning",
                 "service_tier",
+                "websocket_connect_timeout_ms",
+                "transport",
                 "reasoning_summary",
                 "cache_retention",
                 "session_id",
@@ -1475,6 +1478,7 @@ impl ProviderClient {
                         system,
                         tools,
                         options,
+                        interrupt,
                         on_text,
                         &mut emit_stream_event,
                     )
@@ -2295,7 +2299,11 @@ mod tests {
             session_id: Some("test-session".to_owned()),
             ..Default::default()
         };
-        for api in [ChatApi::OpenAiCodexResponses, ChatApi::AnthropicMessages] {
+        for api in [
+            ChatApi::OpenAiResponses,
+            ChatApi::OpenAiCodexResponses,
+            ChatApi::AnthropicMessages,
+        ] {
             let (client, _) = configured_client(api);
             let request = client.request_options_without_continuation(&conversation);
             assert_eq!(request.transport, Some(PreferredTransport::Sse));
@@ -2589,25 +2597,31 @@ mod tests {
         }
     }
 
-    // Exercise steering through the agent and inspect the next Codex request
+    type Socket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+    async fn receive(socket: &mut Socket) -> Result<Value> {
+        use futures_util::StreamExt;
+
+        let frame = socket.next().await.context("missing client frame")??;
+        Ok(serde_json::from_str(frame.to_text()?)?)
+    }
+
+    async fn send(socket: &mut Socket, event: Value) -> Result<()> {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message as Frame;
+
+        socket.send(Frame::text(event.to_string())).await?;
+        Ok(())
+    }
+
+    // Exercise steering through the agent and inspect the next Responses request
     // on the same socket. A normal reconnect cannot prove incremental reuse.
     #[tokio::test]
     async fn steering_resumes_only_the_interrupted_websocket_response() -> Result<()> {
         use crate::runtime::{
             AgentEvent, AgentSession, session_tree::branch_navigation_tests::run_config,
         };
-        use futures_util::{SinkExt, StreamExt};
-        use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message as Frame};
-
-        type Socket = WebSocketStream<tokio::net::TcpStream>;
-        async fn receive(socket: &mut Socket) -> Result<Value> {
-            let frame = socket.next().await.context("missing client frame")??;
-            Ok(serde_json::from_str(frame.to_text()?)?)
-        }
-        async fn send(socket: &mut Socket, event: Value) -> Result<()> {
-            socket.send(Frame::text(event.to_string())).await?;
-            Ok(())
-        }
+        use tokio_tungstenite::accept_async;
 
         #[derive(Clone, Copy, PartialEq)]
         enum Interrupt {
@@ -2617,15 +2631,27 @@ mod tests {
             CompletedTool,
             WrongId,
         }
+        use ChatApi::{OpenAiCodexResponses, OpenAiResponses};
         use Interrupt::*;
-        for outcome in [Accepted, Rejected, MissingAck, CompletedTool, WrongId] {
+        for (api, outcome) in [
+            (OpenAiCodexResponses, Accepted),
+            (OpenAiCodexResponses, Rejected),
+            (OpenAiCodexResponses, MissingAck),
+            (OpenAiCodexResponses, CompletedTool),
+            (OpenAiCodexResponses, WrongId),
+            (OpenAiResponses, CompletedTool),
+        ] {
             let directory = tempfile::tempdir()?;
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
             let mut config = run_config(directory.path());
-            config.provider = "openai-codex".parse()?;
-            config.api = Some(ChatApi::OpenAiCodexResponses);
+            if api == OpenAiCodexResponses {
+                config.provider = "openai-codex".parse()?;
+                config.api_key = codex_jwt("account", "steer");
+            } else {
+                config.request_options.transport = Some(PreferredTransport::WebsocketCached);
+            }
+            config.api = Some(api);
             config.model = "gpt-fixture".into();
-            config.api_key = codex_jwt("account", "steer");
             config.api_key_override = Some(config.api_key.clone());
             config.base_url = Some(format!("http://{}/v1", listener.local_addr()?));
             let mut session = AgentSession::new(config)?;
@@ -2659,6 +2685,10 @@ mod tests {
                 let mut ws = accept_async(listener.accept().await?.0).await?;
                 let first = receive(&mut ws).await?;
                 assert_eq!(first["type"], "response.create");
+                if api == OpenAiResponses {
+                    assert!(first.get("client_metadata").is_none());
+                    assert!(first["reasoning"].get("context").is_none());
+                }
                 send(
                     &mut ws,
                     json!({"type":"response.created","response":{"id":"old"}}),
@@ -2753,6 +2783,158 @@ mod tests {
             assert_eq!(interrupted_tokens, (outcome != WrongId).then_some(2));
             assert_eq!(text, "draftrevised");
         }
+        Ok(())
+    }
+
+    // A gateway can reject an expired ID after acknowledging the request.
+    // Unlike steering, this must replay both sides on a new authenticated socket.
+    #[tokio::test]
+    async fn openai_websocket_replays_history_when_gateway_rejects_continuation() -> Result<()> {
+        use crate::runtime::{AgentSession, session_tree::branch_navigation_tests::run_config};
+        use tokio_tungstenite::{accept_hdr_async, tungstenite::handshake::server::Request};
+
+        let directory = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let mut config = run_config(directory.path());
+        config.model = "gpt-fixture".into();
+        config.base_url = Some(format!("http://{}/v1", listener.local_addr()?));
+        config.api_key_override = Some(config.api_key.clone());
+        config.request_options.transport = Some(PreferredTransport::WebsocketCached);
+        config.request_options.headers =
+            Some(BTreeMap::from([("x-route".into(), Some("test".into()))]));
+        let mut session = AgentSession::new(config)?;
+        let accept = async || -> Result<Socket> {
+            let (socket, _) = listener.accept().await?;
+            // Tungstenite fixes the handshake callback's error type to an HTTP response.
+            #[allow(clippy::result_large_err)]
+            let check_headers = |request: &Request, response| {
+                assert_eq!(request.uri().path(), "/v1/responses");
+                let headers = request.headers();
+                assert_eq!(headers["authorization"], "Bearer test-key");
+                assert_eq!(headers["x-route"], "test");
+                assert!(!headers.contains_key("chatgpt-account-id"));
+                assert!(!headers.contains_key("originator"));
+                Ok(response)
+            };
+            Ok(accept_hdr_async(socket, check_headers).await?)
+        };
+        let server = async {
+            let mut ws = accept().await?;
+            let first = receive(&mut ws).await?;
+            assert!(first.get("stream").is_none());
+            assert!(first.get("background").is_none());
+            send(
+                &mut ws,
+                json!({"type":"response.output_item.done","output_index":0,
+                    "item":{"type":"message","role":"assistant","id":"msg_a",
+                        "content":[{"type":"output_text","text":"answer"}]}
+                }),
+            )
+            .await?;
+            send(
+                &mut ws,
+                json!({"type":"response.completed",
+                    "response":{"id":"resp_a","status":"completed"}
+                }),
+            )
+            .await?;
+            let delta = receive(&mut ws).await?;
+            assert_eq!(delta["previous_response_id"], "resp_a");
+            assert_eq!(delta["input"].as_array().unwrap().len(), 1);
+            assert_eq!(delta["input"][0]["content"][0]["text"], "next");
+            send(
+                &mut ws,
+                json!({"type":"response.created","response":{"id":"expired"}}),
+            )
+            .await?;
+            send(
+                &mut ws,
+                json!({"type":"response.failed","response":{"id":"expired","error":{
+                    "code":"previous_response_not_found","message":"Expired continuation"
+                }}}),
+            )
+            .await?;
+            let mut ws = accept().await?;
+            let retry = receive(&mut ws).await?;
+            assert!(retry.get("previous_response_id").is_none());
+            let history = first["input"].as_array().unwrap();
+            let input = retry["input"].as_array().unwrap();
+            assert_eq!(&input[..history.len()], history);
+            assert_eq!(input[history.len()]["id"], "msg_a");
+            assert_eq!(input[history.len()]["content"][0]["text"], "answer");
+            assert_eq!(
+                &input[history.len() + 1..],
+                delta["input"].as_array().unwrap()
+            );
+            send(
+                &mut ws,
+                json!({"type":"response.completed",
+                    "response":{"id":"resp_b","status":"completed"}
+                }),
+            )
+            .await
+        };
+        let conversation = async {
+            session.prompt("first".into(), &mut |_| Ok(())).await?;
+            session
+                .prompt("next".into(), &mut |event| {
+                    if let crate::runtime::AgentEvent::TurnEnd { stop_reason, .. } = event {
+                        assert_ne!(stop_reason.as_deref(), Some("error"));
+                    }
+                    Ok(())
+                })
+                .await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(server, conversation)?;
+        Ok(())
+    }
+
+    // A terminal-only output is invisible to the transcript. Even a matching
+    // visible prefix must not inherit that hidden server-side context.
+    #[tokio::test]
+    async fn openai_websocket_omits_continuation_after_unobserved_output() -> Result<()> {
+        use crate::runtime::{AgentSession, session_tree::branch_navigation_tests::run_config};
+
+        let directory = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let mut config = run_config(directory.path());
+        config.model = "gpt-fixture".into();
+        config.base_url = Some(format!("http://{}/v1", listener.local_addr()?));
+        config.api_key_override = Some(config.api_key.clone());
+        config.request_options.transport = Some(PreferredTransport::WebsocketCached);
+        let mut session = AgentSession::new(config)?;
+        let server = async {
+            let mut ws = tokio_tungstenite::accept_async(listener.accept().await?.0).await?;
+            let first = receive(&mut ws).await?;
+            send(
+                &mut ws,
+                json!({"type":"response.completed","response":{
+                    "id":"resp_hidden","status":"completed",
+                    "output":[{"type":"function_call","id":"missing","name":"hidden"}]
+                }}),
+            )
+            .await?;
+            let next = receive(&mut ws).await?;
+            assert!(next.get("previous_response_id").is_none());
+            assert!(
+                next["input"]
+                    .as_array()
+                    .unwrap()
+                    .starts_with(first["input"].as_array().unwrap())
+            );
+            send(
+                &mut ws,
+                json!({"type":"response.completed","response":{"id":"done","status":"completed"}}),
+            )
+            .await
+        };
+        let conversation = async {
+            session.prompt("first".into(), &mut |_| Ok(())).await?;
+            session.prompt("next".into(), &mut |_| Ok(())).await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(server, conversation)?;
         Ok(())
     }
 

@@ -141,7 +141,8 @@ paste shortcut could be confirmed, the call returns `clipboard_changed`.
 
 If a grant is paused or revoked before a model response begins, pending desktop
 observations are stripped from the request. Requests carrying desktop
-observations use SSE on Codex and disable provider continuation where supported.
+observations use SSE on OpenAI Responses and Codex and disable provider
+continuation where supported.
 
 To save the latest frame to a new workspace-relative `.png` in an interactive
 session with file writes enabled, ask Vanora to export it and confirm the

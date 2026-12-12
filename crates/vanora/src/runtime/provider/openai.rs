@@ -19,6 +19,7 @@ use super::responses_common::{
     prepare_responses_messages, request_effort_baseline, request_service_tier,
 };
 use super::responses_stream::ResponseStream;
+use super::responses_websocket::{ResponseInterrupt, WebSocketPool, WebSocketRequest, start_once};
 use super::retry;
 use super::sse::{SseFramer, SseFraming, data_line_values, join_data_lines};
 use crate::runtime::tool_sampling::{
@@ -58,6 +59,7 @@ fn is_chatgpt_sign_in(
 }
 
 pub(crate) struct OpenAiProvider {
+    pub websockets: WebSocketPool,
     pub client: Client,
     pub provider: String,
     pub model: String,
@@ -142,6 +144,7 @@ impl OpenAiProvider {
                 system,
                 tools,
                 &options,
+                &ResponseInterrupt::default(),
                 &mut |_| Ok(()),
                 &mut |_| Ok(()),
             )
@@ -192,26 +195,38 @@ impl OpenAiProvider {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn complete_with_stream_events(
         &self,
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
+        interrupt: &ResponseInterrupt,
         on_text: &mut TextCallback<'_>,
         on_stream_event: &mut StreamEventCallback<'_>,
     ) -> Result<Completion> {
-        self.complete_request(messages, system, tools, options, on_text, on_stream_event)
-            .await
-            .map_err(|error| add_chatgpt_usage_hint(&self.provider, error))
+        self.complete_request(
+            messages,
+            system,
+            tools,
+            options,
+            interrupt,
+            on_text,
+            &mut start_once(on_stream_event),
+        )
+        .await
+        .map_err(|error| add_chatgpt_usage_hint(&self.provider, error))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn complete_request(
         &self,
         messages: &[Message],
         system: &str,
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
+        interrupt: &ResponseInterrupt,
         on_text: &mut TextCallback<'_>,
         on_stream_event: &mut StreamEventCallback<'_>,
     ) -> Result<Completion> {
@@ -451,7 +466,7 @@ impl OpenAiProvider {
             "model": self.model,
             "input": input,
             "stream": true,
-            // Match pi-ai's stateless transcript replay behavior.
+            // Cached WebSocket continuations are scoped to a live socket even with storage disabled.
             "store": false
         });
         if let Some(ResponsesCompactionMode::Inline { threshold }) = options.responses_compaction
@@ -521,6 +536,66 @@ impl OpenAiProvider {
         {
             bail!("OpenAI Responses request was aborted");
         }
+        let official = self.provider == "openai" && self.base_url == "https://api.openai.com/v1";
+        // The WebSocket client connects directly. Keep automatic requests on
+        // reqwest when it needs to resolve the user's HTTPS proxy settings.
+        let websocket = match options.transport.unwrap_or(super::PreferredTransport::Auto) {
+            super::PreferredTransport::Sse => false,
+            super::PreferredTransport::Auto => {
+                official
+                    && !["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+                        .iter()
+                        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+            }
+            super::PreferredTransport::Websocket | super::PreferredTransport::WebsocketCached => {
+                true
+            }
+        };
+        if websocket
+            && !is_chatgpt_sign_in
+            && options.http_transport.is_none()
+            && request_body.is_object()
+            && request_body["background"] != true
+        {
+            let mut handshake = headers.clone();
+            handshake.remove(ACCEPT);
+            handshake.remove(CONTENT_TYPE);
+            let request = WebSocketRequest {
+                endpoint: &endpoint,
+                headers: handshake,
+                body: &request_body,
+                session_id: options
+                    .session_id
+                    .as_deref()
+                    .filter(|_| resolve_responses_cache_retention(options) != CacheRetention::None),
+                options,
+                context: &call_context,
+                interrupt,
+                grammar: &grammar_tool_input_properties,
+                message_index,
+                prepare_frame: Some(|body| {
+                    // These HTTP delivery options are invalid in response.create.
+                    if let Some(fields) = body.as_object_mut() {
+                        fields.remove("stream");
+                        fields.remove("background");
+                    }
+                }),
+                send_interrupt: !official,
+                io_timeout_ms: Some(
+                    options
+                        .timeout_ms
+                        .unwrap_or(OPENAI_SDK_DEFAULT_TIMEOUT.as_millis() as u64),
+                ),
+            };
+            if let Some(mut completion) = request
+                .complete(&self.websockets, on_text, on_stream_event)
+                .await?
+            {
+                completion.provider_thinking_level = configuration_update_effort;
+                return Ok(completion);
+            }
+        }
+
         let response = loop {
             let body =
                 serde_json::to_vec(&request_body).context("encode OpenAI Responses request")?;

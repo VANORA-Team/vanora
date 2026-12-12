@@ -208,11 +208,12 @@ In `--mode rpc`:
   attachment preparation) and responds once settled. Queued steering/follow-up
   items remain until drained or cleared with `clear_queue`.
 - During generation, `steer` and `prompt` with `streamingBehavior: "steer"`
-  interrupt the current model request or skip its retry delay. The same run
+  request an interruption or skip the current retry delay. The same run
   continues with the new input. A partial reply marked `stopReason: "steered"`
   stays visible in history and is excluded from future model requests,
-  including after resume. Codex keeps completed output items in history.
-  It discards unfinished calls and records `aborted before dispatch` for
+  including after resume. On OpenAI Responses and Codex WebSockets, Vanora
+  keeps completed output items when the response settles. It discards
+  unfinished calls and records `aborted before dispatch` for
   calls that finished generating but never ran. Tools already executing
   and context compaction finish before steering takes effect.
 - `follow_up` and `prompt` with `streamingBehavior: "followUp"` wait for
@@ -321,16 +322,22 @@ directory for configuration, credentials, and sessions.
   `one-at-a-time`), `compaction.enabled`, and `retry.enabled` are captured per
   session at creation and restored on resume/fork (changes to auto-compaction
   and auto-retry save on the active branch).
-- **Provider transport** applies to OpenAI Codex (`openai-codex-responses`).
-  The default `auto` and `websocket-cached` allow incremental continuation
-  when the previous response has ended and its history matches. `websocket`
-  sends the full input even when reusing the connection. `sse` forces HTTP.
+- **Provider transport** applies to OpenAI Responses (`openai-responses`)
+  and Codex (`openai-codex-responses`). The default `auto` tries WebSocket
+  for Codex and for OpenAI API keys at `https://api.openai.com/v1`.
+  Custom OpenAI Responses gateways and OpenAI clients with `HTTPS_PROXY`
+  or `ALL_PROXY` configured default to HTTP. Set `transport` to
+  `websocket-cached` or `websocket` to request a direct WebSocket connection.
+  With `auto` or `websocket-cached`, a matching history lets Vanora send
+  only new input after the previous response ends. `websocket` sends the
+  full input even on a reused connection. `sse` forces HTTP. OpenAI Responses
+  also uses HTTP for ChatGPT sign-in, injected HTTP transports and side requests.
 - **Responses Lite** is selected automatically for WebSocket requests to
   the official ChatGPT Codex endpoint when the model is marked for Lite in
   the [Codex 0.177.3 model catalog](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json).
-  Custom endpoints and HTTP requests keep their existing format. Official
-  models without Lite can finish their current response before taking the
-  new input. See [WebSocket steering](server.md#websocket-steering).
+  On the public OpenAI API and on official Codex models without Lite,
+  Vanora waits for the current WebSocket response to finish before sending
+  new steering input. See [WebSocket steering](server.md#websocket-steering).
 - **Automatic retries** are enabled by default. If the model stream disconnects
   mid-reply, Vanora sends the request again without the partial answer. Clients
   can discard the interrupted reply when `agent_end.willRetry` is true. The default

@@ -750,10 +750,15 @@ order.
 
 #### WebSocket steering
 
-On the official Codex endpoint, steering sends `response.interrupt` for
-Responses Lite models once a response ID is available. Other official
-models finish the current response normally. Custom Codex endpoints
-continue to receive the interrupt frame.
+Once the provider returns a response ID, Vanora handles steering on the
+active WebSocket according to the endpoint.
+
+- On the public OpenAI Responses API, Vanora lets the current response
+  finish before sending new input. It never requests Codex Responses Lite.
+- On the official Codex endpoint, Vanora sends `response.interrupt` for
+  Responses Lite models and lets other models finish normally.
+- Custom Codex endpoints and custom OpenAI Responses gateways with
+  WebSocket enabled receive `response.interrupt`.
 
 Even if the interrupt is rejected or never acknowledged, Vanora reads
 until the matching `response.completed` or `response.incomplete` with
@@ -766,7 +771,7 @@ the socket and send just the new input with `previous_response_id`.
 A WebSocket connection alone does not guarantee support for interruption.
 If the stream cannot be settled or the ID is unavailable, Vanora drops it
 and sends the revised history in a new request. HTTP streams use this path
-directly. If the Codex endpoint rejects `previous_response_id` before generation,
+directly. If the endpoint rejects `previous_response_id` before generation,
 Vanora retries with the complete history. The provider determines whether
 a disconnect stops generation and billing. See the
 [transport settings](json-mode.md#default-settings).

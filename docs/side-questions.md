@@ -21,9 +21,9 @@ Run `/btw` with no arguments to list and reopen earlier side questions.
   `model_usage` entry (`reason: "side_question"`) once the active turn finishes,
   counting toward `/session` and status-band token/spend totals and remaining
   readable after restart or `/resume`.
-- **Prompt cache reuse:** reuses the conversation's system prompt and tool
-  declarations without provider-side continuation state (Codex uses SSE;
-  Anthropic sets `disable_continuation`).
+- **Prompt cache reuse** lets side questions share the conversation's system
+  prompt and tool declarations without changing provider continuation state.
+  OpenAI Responses and Codex use SSE. Anthropic sets `disable_continuation`.
 
 ## The card
 
