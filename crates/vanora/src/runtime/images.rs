@@ -1,8 +1,4 @@
-//! OpenRouter's non-streaming image generation API over Chat Completions.
-//!
-//! This module is intentionally self-contained until image APIs are wired into
-//! the provider registry. Its public types describe only the inputs and output
-//! needed by image generation.
+//! Non-streaming image generation over the OpenRouter chat and image endpoints.
 
 use std::{
     collections::BTreeMap,
@@ -26,7 +22,8 @@ use tokio::time::sleep;
 
 use crate::runtime::{CancellationToken, ProviderEnv, classifier::ClassifierClientIdentity};
 
-const OPENROUTER_IMAGES_API: &str = "openrouter-images";
+pub(super) const OPENROUTER_IMAGES_API: &str = "openrouter-images";
+pub(super) const OPENROUTER_CHAT_IMAGES_API: &str = "openrouter-chat-images";
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// An output modality supported by an image model.
@@ -55,6 +52,12 @@ pub struct ImageModelCost {
     pub cache_write: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tiers: Vec<ImagesCostTier>,
+    /// Image tokens can have a different rate than text from the same model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_output: Option<f64>,
+    /// Some models also advertise a fixed price by resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_image: Option<Value>,
 }
 
 /// Cost rates selected when a request exceeds an input-token threshold.
@@ -128,9 +131,9 @@ pub struct ImagesOptions {
     pub max_retries: Option<u32>,
     /// Maximum provider-requested retry delay. Defaults to 60 seconds; zero disables the limit.
     pub max_retry_delay: Option<Duration>,
-    /// Optional target aspect ratio forwarded as `image_config.aspect_ratio`.
+    /// Optional target aspect ratio, such as `16:9`.
     pub aspect_ratio: Option<String>,
-    /// Optional target resolution/size forwarded as `image_config.image_size`.
+    /// Optional target resolution, such as `2K`.
     pub size: Option<String>,
     /// Cancels an active request or retry delay.
     pub cancellation: Option<CancellationToken>,
@@ -225,6 +228,10 @@ pub struct ImagesUsage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_output: Option<u64>,
     pub total_tokens: u64,
     pub cost: ImagesCost,
 }
@@ -287,7 +294,7 @@ impl AssistantImages {
     }
 }
 
-/// Generate images through OpenRouter's Chat Completions endpoint.
+/// Generate images using the protocol declared by the selected model.
 ///
 /// The response always uses `AssistantImages`, including authentication,
 /// transport, HTTP, and response-decoding failures.
@@ -307,14 +314,20 @@ pub async fn generate_images(
         return result;
     }
 
-    if model.api != OPENROUTER_IMAGES_API {
-        fail_or_abort(
-            &mut result,
-            options,
-            format!("OpenRouter Images API requires api={OPENROUTER_IMAGES_API:?}"),
-        );
-        return result;
-    }
+    let api = match model.api.as_str() {
+        OPENROUTER_CHAT_IMAGES_API => ImageApi::Chat,
+        // Older Radius gateways may still publish chat image models under the original API name.
+        OPENROUTER_IMAGES_API if model.provider == "radius" => ImageApi::Chat,
+        OPENROUTER_IMAGES_API => ImageApi::Direct,
+        _ => {
+            fail_or_abort(
+                &mut result,
+                options,
+                format!("Unsupported image API: {}", model.api),
+            );
+            return result;
+        }
+    };
 
     let Some(api_key) = options.api_key.as_deref().filter(|key| !key.is_empty()) else {
         fail_or_abort(
@@ -343,42 +356,13 @@ pub async fn generate_images(
         }
     };
 
-    let content = context
-        .input
-        .iter()
-        .map(|item| match item {
-            ImagesInputContent::Text { text } => json!({"type": "text", "text": text}),
-            ImagesInputContent::Image { mime_type, data } => json!({
-                "type": "image_url",
-                "image_url": { "url": format!("data:{mime_type};base64,{data}") }
-            }),
-        })
-        .collect::<Vec<_>>();
-    let modalities = if model.output.contains(&ImageModality::Text) {
-        json!(["image", "text"])
-    } else {
-        json!(["image"])
+    let (path, mut body) = match api.request(model, context, options) {
+        Ok(request) => request,
+        Err(error) => {
+            fail_or_abort(&mut result, options, error);
+            return result;
+        }
     };
-    let mut body = json!({
-        "model": model.id,
-        "messages": [{ "role": "user", "content": content }],
-        "stream": false,
-        "modalities": modalities,
-    });
-    let mut image_config = serde_json::Map::new();
-    if let Some(aspect_ratio) = options
-        .aspect_ratio
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    {
-        image_config.insert("aspect_ratio".to_owned(), json!(aspect_ratio));
-    }
-    if let Some(size) = options.size.as_deref().filter(|value| !value.is_empty()) {
-        image_config.insert("image_size".to_owned(), json!(size));
-    }
-    if !image_config.is_empty() {
-        body["image_config"] = Value::Object(image_config);
-    }
     if let Some(on_payload) = &options.on_payload {
         match on_payload(&mut body, model.clone()).await {
             Ok(Some(next_body)) => body = next_body,
@@ -389,9 +373,8 @@ pub async fn generate_images(
             }
         }
     }
-    // Pi constructs plain default-header records with the client, but the OpenAI SDK validates
-    // them while making the request, after onPayload has run. Keep malformed headers from
-    // preventing the payload hook from observing the logical request.
+    // Validate headers after the payload hook so it can observe the logical request even
+    // when an invalid header prevents the HTTP request from being sent.
     let headers = match request_headers(model, options) {
         Ok(headers) => headers,
         Err(error) => {
@@ -399,7 +382,7 @@ pub async fn generate_images(
             return result;
         }
     };
-    let endpoint = format!("{}/chat/completions", model.base_url.trim_end_matches('/'));
+    let endpoint = format!("{}/{path}", model.base_url.trim_end_matches('/'));
     let response =
         match send_with_retry(&client, &endpoint, api_key, &headers, &body, options).await {
             Ok(response) => response,
@@ -442,66 +425,7 @@ pub async fn generate_images(
         return result;
     }
 
-    // OpenAI SDK 7.19.0's defaultParseResponse returns null for 204 without
-    // reading the body. The OpenRouter image adapter then dereferences
-    // `imageResponse.id`; preserve both the response-hook order and resulting
-    // null-property error.
-    if status == reqwest::StatusCode::NO_CONTENT {
-        if let Err(error) =
-            call_response_hook(options, model, status.as_u16(), &response_headers).await
-        {
-            fail_or_abort(&mut result, options, error);
-            return result;
-        }
-        fail_or_abort(
-            &mut result,
-            options,
-            "Cannot read properties of null (reading 'id')",
-        );
-        return result;
-    }
-
-    if !is_json_content_type(response_headers.get("content-type")) {
-        if let Err(error) =
-            call_response_hook(options, model, status.as_u16(), &response_headers).await
-        {
-            fail_or_abort(&mut result, options, error);
-            return result;
-        }
-        fail_or_abort(
-            &mut result,
-            options,
-            "Cannot read properties of undefined (reading '0')",
-        );
-        return result;
-    }
-
-    // The SDK treats a declared zero-length JSON response, or an empty body
-    // with JSON content type, as `undefined` instead of parsing it. The image
-    // adapter's first access is `.id`, so report that same failure after the
-    // response hook has run.
-    if response_headers
-        .get("content-length")
-        .is_some_and(|length| length == "0")
-        || response_body.is_empty()
-    {
-        if let Err(error) =
-            call_response_hook(options, model, status.as_u16(), &response_headers).await
-        {
-            fail_or_abort(&mut result, options, error);
-            return result;
-        }
-        fail_or_abort(
-            &mut result,
-            options,
-            "Cannot read properties of undefined (reading 'id')",
-        );
-        return result;
-    }
-
-    // OpenAI's SDK parses JSON only when the response Content-Type is JSON. Fetch's
-    // Response.text() strips an initial UTF-8 BOM before JSON.parse; reqwest's text()
-    // does not, so mirror that decoding step here.
+    // A JSON response may arrive with a vendor-specific content type or a UTF-8 BOM.
     let json_response = response_body
         .strip_prefix('\u{feff}')
         .unwrap_or(&response_body);
@@ -523,129 +447,213 @@ pub async fn generate_images(
         return result;
     }
 
-    if response.is_null() {
-        fail_or_abort(
-            &mut result,
-            options,
-            "Cannot read properties of null (reading 'id')",
-        );
-        return result;
+    match api.parse_response(&mut result, &response, model) {
+        Ok(output) => result.output = output,
+        Err(error) => fail_or_abort(&mut result, options, error),
     }
+    result
+}
 
-    result.response_id = response
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    if let Some(usage) = response
-        .get("usage")
-        .filter(|usage| is_javascript_truthy(usage))
-    {
-        result.usage = Some(parse_usage(usage, &model.cost));
-    }
+#[derive(Clone, Copy)]
+enum ImageApi {
+    Chat,
+    Direct,
+}
 
-    let Some(raw_choices) = response.get("choices") else {
-        fail_or_abort(
-            &mut result,
-            options,
-            "Cannot read properties of undefined (reading '0')",
-        );
-        return result;
-    };
-    if raw_choices.is_null() {
-        fail_or_abort(
-            &mut result,
-            options,
-            "Cannot read properties of null (reading '0')",
-        );
-        return result;
-    }
-    // Pi indexes `imageResponse.choices[0]`, so arrays, objects with a `"0"` property, and
-    // strings all follow JavaScript property lookup rather than requiring an array. A missing
-    // property (or a falsy first value) simply leaves the output empty.
-    let first_choice = match raw_choices {
-        Value::Array(choices) => choices.first(),
-        Value::Object(object) => object.get("0"),
-        Value::String(choices) => {
-            if choices.is_empty() {
-                None
-            } else {
-                // The first character is truthy, but a string has no `message` property.
-                fail_or_abort(
-                    &mut result,
-                    options,
-                    "Cannot read properties of undefined (reading 'content')",
-                );
-                return result;
+impl ImageApi {
+    fn request(
+        self,
+        model: &ImagesModel,
+        context: &ImagesContext,
+        options: &ImagesOptions,
+    ) -> Result<(&'static str, Value), String> {
+        let aspect_ratio = options.aspect_ratio.as_deref().filter(|v| !v.is_empty());
+        let size = options.size.as_deref().filter(|v| !v.is_empty());
+        match self {
+            Self::Chat => {
+                let content = context
+                    .input
+                    .iter()
+                    .map(openrouter_content)
+                    .collect::<Vec<_>>();
+                let modalities = if model.output.contains(&ImageModality::Text) {
+                    json!(["image", "text"])
+                } else {
+                    json!(["image"])
+                };
+                let mut body = json!({
+                    "model": model.id,
+                    "messages": [{ "role": "user", "content": content }],
+                    "stream": false,
+                    "modalities": modalities,
+                });
+                if let Some(ratio) = aspect_ratio {
+                    body["image_config"]["aspect_ratio"] = json!(ratio);
+                }
+                if let Some(size) = size {
+                    body["image_config"]["image_size"] = json!(size);
+                }
+                Ok(("chat/completions", body))
             }
-        }
-        _ => None,
-    };
-
-    if let Some(choice) = first_choice.filter(|choice| is_javascript_truthy(choice)) {
-        let Some(message) = choice.get("message") else {
-            fail_or_abort(
-                &mut result,
-                options,
-                "Cannot read properties of undefined (reading 'content')",
-            );
-            return result;
-        };
-        if message.is_null() {
-            fail_or_abort(
-                &mut result,
-                options,
-                "Cannot read properties of null (reading 'content')",
-            );
-            return result;
-        }
-        if let Some(text) = message.get("content").and_then(Value::as_str)
-            && !text.is_empty()
-        {
-            result
-                .output
-                .push(ImagesOutputContent::Text { text: text.into() });
-        }
-        match message.get("images") {
-            None | Some(Value::Null) => {}
-            Some(Value::Array(images)) => {
-                for image in images {
-                    if image.is_null() {
-                        fail_or_abort(
-                            &mut result,
-                            options,
-                            "Cannot read properties of null (reading 'image_url')",
-                        );
-                        return result;
-                    }
-                    let image_url = image
-                        .get("image_url")
-                        .and_then(|value| value.as_str().or_else(|| value.get("url")?.as_str()));
-                    if let Some(image_url) = image_url
-                        && let Some((mime_type, data)) = parse_base64_data_url(image_url)
-                    {
-                        result.output.push(ImagesOutputContent::Image {
-                            mime_type: mime_type.to_owned(),
-                            data: data.to_owned(),
-                        });
+            Self::Direct => {
+                let mut text = Vec::new();
+                let mut references = Vec::new();
+                for item in &context.input {
+                    match item {
+                        ImagesInputContent::Text { text: prompt } => text.push(prompt.as_str()),
+                        ImagesInputContent::Image { .. } => {
+                            references.push(openrouter_content(item))
+                        }
                     }
                 }
-            }
-            // JavaScript strings are iterable in the upstream adapter; their
-            // characters simply have no `image_url` property, so they add no
-            // output. Other JSON primitives and objects are not iterable.
-            Some(Value::String(_)) => {}
-            Some(_) => {
-                fail_or_abort(
-                    &mut result,
-                    options,
-                    "choice.message.images is not iterable",
-                );
-                return result;
+                let prompt = text.join("\n\n");
+                let prompt = prompt.trim();
+                if prompt.is_empty() {
+                    return Err("Image generation requires a text prompt".to_owned());
+                }
+                let mut body =
+                    json!({"model": model.id, "prompt":prompt, "response_format":"b64_json"});
+                if let Some(ratio) = aspect_ratio {
+                    body["aspect_ratio"] = json!(ratio);
+                }
+                if let Some(size) = size {
+                    body["resolution"] = json!(size);
+                }
+                if !references.is_empty() {
+                    body["input_references"] = Value::Array(references);
+                }
+                Ok(("images", body))
             }
         }
     }
 
-    result
+    fn parse_response(
+        self,
+        result: &mut AssistantImages,
+        response: &Value,
+        model: &ImagesModel,
+    ) -> Result<Vec<ImagesOutputContent>, String> {
+        // Even a malformed or filtered response can be billed. Do not expose partial output.
+        result.usage = response
+            .get("usage")
+            .filter(|u| u.is_object())
+            .map(|usage| parse_usage(usage, &model.cost, self));
+        match self {
+            Self::Chat => {
+                result.response_id = response["id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
+                parse_chat_images(response)
+            }
+            Self::Direct => parse_direct_images(response),
+        }
+    }
+}
+
+fn openrouter_content(item: &ImagesInputContent) -> Value {
+    match item {
+        ImagesInputContent::Text { text } => json!({"type":"text","text":text}),
+        ImagesInputContent::Image { mime_type, data } => json!({
+            "type":"image_url",
+            "image_url":{"url":format!("data:{mime_type};base64,{data}")}
+        }),
+    }
+}
+
+fn openrouter_error(error: &Value) -> Option<String> {
+    if let Some(message) = error["message"]
+        .as_str()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        return Some(message.to_owned());
+    }
+    match &error["code"] {
+        Value::String(code) if !code.trim().is_empty() => {
+            Some(format!("Provider error ({})", code.trim()))
+        }
+        Value::Number(code) => Some(format!("Provider error ({code})")),
+        _ => None,
+    }
+}
+
+fn parse_chat_images(response: &Value) -> Result<Vec<ImagesOutputContent>, String> {
+    let choice = &response["choices"][0];
+    if let Some(error) =
+        openrouter_error(&choice["error"]).or_else(|| openrouter_error(&response["error"]))
+    {
+        return Err(error);
+    }
+    if !choice.is_object() {
+        return Err("Provider returned no choices".to_owned());
+    }
+    if let Some(reason) = choice["finish_reason"]
+        .as_str()
+        .filter(|r| !matches!(*r, "" | "stop" | "end"))
+    {
+        let native = choice["native_finish_reason"]
+            .as_str()
+            .filter(|n| !n.is_empty() && *n != reason);
+        return Err(match native {
+            Some(native) => {
+                format!("Provider finish_reason: {reason} (native_finish_reason: {native})")
+            }
+            None => format!("Provider finish_reason: {reason}"),
+        });
+    }
+    let message = &choice["message"];
+    let mut output = Vec::new();
+    if let Some(text) = message["content"].as_str().filter(|t| !t.is_empty()) {
+        output.push(ImagesOutputContent::Text {
+            text: text.to_owned(),
+        });
+    }
+    if let Some(images) = message["images"].as_array() {
+        for image in images {
+            let image_url = &image["image_url"];
+            if let Some(url) = image_url.as_str().or_else(|| image_url["url"].as_str())
+                && let Some((mime_type, data)) = parse_base64_data_url(url)
+            {
+                output.push(ImagesOutputContent::Image {
+                    mime_type: mime_type.to_owned(),
+                    data: data.to_owned(),
+                });
+            }
+        }
+    }
+    Ok(output)
+}
+
+fn parse_direct_images(response: &Value) -> Result<Vec<ImagesOutputContent>, String> {
+    if let Some(error) = openrouter_error(&response["error"]) {
+        return Err(error);
+    }
+    let mut output = Vec::new();
+    for item in response["data"].as_array().into_iter().flatten() {
+        let Some(encoded) = item["b64_json"].as_str().filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let (mime_type, data) = match parse_base64_data_url(encoded) {
+            Some(parts) => parts,
+            None => {
+                let mime_type = item["media_type"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .ok_or_else(|| "Provider returned an image without a media type".to_owned())?;
+                (mime_type, encoded)
+            }
+        };
+        output.push(ImagesOutputContent::Image {
+            mime_type: mime_type.to_owned(),
+            data: data.to_owned(),
+        });
+    }
+    if output.is_empty() {
+        return Err("Provider returned no inline image data".to_owned());
+    }
+    Ok(output)
 }
 
 /// Generate images using the same provider credential sources as Pi's
@@ -817,17 +825,6 @@ async fn call_response_hook(
         .await?;
     }
     Ok(())
-}
-
-fn is_json_content_type(content_type: Option<&String>) -> bool {
-    let Some(media_type) = content_type
-        .and_then(|content_type| content_type.split(';').next())
-        .map(str::trim)
-    else {
-        return false;
-    };
-    let media_type = media_type.to_ascii_lowercase();
-    media_type.contains("application/json") || media_type.ends_with("+json")
 }
 
 struct ImageHttpResponse {
@@ -1345,7 +1342,7 @@ fn parse_base64_data_url(url: &str) -> Option<(&str, &str)> {
     Some((mime_type, data))
 }
 
-fn parse_usage(raw: &Value, cost: &ImageModelCost) -> ImagesUsage {
+fn parse_usage(raw: &Value, cost: &ImageModelCost, api: ImageApi) -> ImagesUsage {
     let prompt_tokens = raw
         .get("prompt_tokens")
         .and_then(Value::as_u64)
@@ -1368,28 +1365,74 @@ fn parse_usage(raw: &Value, cost: &ImageModelCost) -> ImagesUsage {
         .get("completion_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let cost_input = token_cost(input, cost.input);
-    let cost_output = token_cost(output, cost.output);
-    let cost_cache_read = token_cost(cache_read_tokens, cost.cache_read);
-    let cost_cache_write = token_cost(cache_write_tokens, cost.cache_write);
-
-    ImagesUsage {
+    let mut usage = ImagesUsage {
         input,
         output,
         cache_read: cache_read_tokens,
         cache_write: cache_write_tokens,
-        total_tokens: input
-            .saturating_add(output)
-            .saturating_add(cache_read_tokens)
-            .saturating_add(cache_write_tokens),
-        cost: ImagesCost {
-            input: cost_input,
-            output: cost_output,
-            cache_read: cost_cache_read,
-            cache_write: cost_cache_write,
-            total: cost_input + cost_output + cost_cache_read + cost_cache_write,
-            total_from_provider: false,
-        },
+        reasoning: raw
+            .pointer("/completion_tokens_details/reasoning_tokens")
+            .and_then(Value::as_u64),
+        image_output: raw
+            .pointer("/completion_tokens_details/image_tokens")
+            .and_then(Value::as_u64),
+        total_tokens: raw["total_tokens"].as_u64().unwrap_or_default().max(
+            input
+                .saturating_add(output)
+                .saturating_add(cache_read_tokens)
+                .saturating_add(cache_write_tokens),
+        ),
+        ..Default::default()
+    };
+    usage.cost = estimated_cost(&usage, cost);
+    let mut billed = crate::runtime::ProviderUsage::default();
+    crate::runtime::provider::apply_openrouter_reported_cost(&mut billed, raw);
+    let total = billed.cost.map(|cost| cost.total).or_else(|| {
+        // The dedicated endpoint also reports a complete cost without a BYOK flag.
+        if matches!(api, ImageApi::Direct) && !raw["is_byok"].is_boolean() {
+            raw["cost"].as_f64().filter(|v| v.is_finite() && *v >= 0.0)
+        } else {
+            None
+        }
+    });
+    if let Some(total) = total {
+        usage.cost.total = total;
+        usage.cost.total_from_provider = true;
+    }
+    usage
+}
+
+fn estimated_cost(usage: &ImagesUsage, cost: &ImageModelCost) -> ImagesCost {
+    let input_tokens = usage
+        .input
+        .saturating_add(usage.cache_read)
+        .saturating_add(usage.cache_write);
+    let rates = cost
+        .tiers
+        .iter()
+        .filter(|tier| input_tokens > tier.input_tokens_above)
+        .max_by_key(|tier| tier.input_tokens_above);
+    // If the provider omits the split, price all output as image tokens.
+    let image_tokens = usage.image_output.unwrap_or(usage.output).min(usage.output);
+    let output_rate = rates.map_or(cost.output, |tier| tier.output);
+    let input = token_cost(usage.input, rates.map_or(cost.input, |tier| tier.input));
+    let output = token_cost(usage.output - image_tokens, output_rate)
+        + token_cost(image_tokens, cost.image_output.unwrap_or(output_rate));
+    let cache_read = token_cost(
+        usage.cache_read,
+        rates.map_or(cost.cache_read, |tier| tier.cache_read),
+    );
+    let cache_write = token_cost(
+        usage.cache_write,
+        rates.map_or(cost.cache_write, |tier| tier.cache_write),
+    );
+    ImagesCost {
+        input,
+        output,
+        cache_read,
+        cache_write,
+        total: input + output + cache_read + cache_write,
+        total_from_provider: false,
     }
 }
 
@@ -1719,7 +1762,7 @@ mod tests {
     fn model(base_url: &str) -> ImagesModel {
         ImagesModel {
             provider: "openrouter".to_owned(),
-            api: OPENROUTER_IMAGES_API.to_owned(),
+            api: "openrouter-chat-images".to_owned(),
             id: "image-test".to_owned(),
             name: "Image Test".to_owned(),
             base_url: base_url.to_owned(),
@@ -1833,13 +1876,18 @@ mod tests {
 
     #[tokio::test]
     async fn plus_json_content_types_are_accepted_and_non_string_ids_are_ignored() {
-        let mut response = TestResponse::json(&success_body("img-1"));
+        let mut body = success_body("img-1");
+        body["usage"]["completion_tokens_details"] = json!({"image_tokens":1});
+        let mut response = TestResponse::json(&body);
         response.headers.insert(
             "content-type".to_owned(),
             "application/vnd.test+json; charset=utf-8".to_owned(),
         );
         let server = TestHttpServer::start(vec![response]).await;
-        let result = generate_images(&model(&server.url), &context(), &options()).await;
+        let mut chat_model = model(&server.url);
+        chat_model.cost.output = 2.0;
+        chat_model.cost.image_output = Some(30.0);
+        let result = generate_images(&chat_model, &context(), &options()).await;
         assert_eq!(result.stop_reason, ImagesStopReason::Stop);
         assert_eq!(result.response_id.as_deref(), Some("img-1"));
         let usage = result.usage.expect("usage is parsed");
@@ -1848,6 +1896,7 @@ mod tests {
         assert_eq!(usage.cache_write, 1);
         assert_eq!(usage.output, 2);
         assert_eq!(usage.total_tokens, 12);
+        assert!((usage.cost.output - 0.000032).abs() < f64::EPSILON);
 
         let server = TestHttpServer::start(vec![TestResponse::json(&json!({
             "id": 42,
@@ -1856,7 +1905,7 @@ mod tests {
         }))])
         .await;
         let result = generate_images(&model(&server.url), &context(), &options()).await;
-        assert_eq!(result.stop_reason, ImagesStopReason::Stop);
+        assert_eq!(result.stop_reason, ImagesStopReason::Error);
         assert_eq!(result.response_id, None);
         assert!(result.output.is_empty());
     }
@@ -1939,12 +1988,65 @@ mod tests {
         };
         let result = generate_images(&model(&server.url), &context(), &opts).await;
         assert_eq!(result.stop_reason, ImagesStopReason::Stop);
-        let requests = server.requests();
-        assert_eq!(requests.len(), 1);
-        let body: Value = serde_json::from_slice(&requests[0].body).expect("json body");
+        let body = server.request(0).body_json();
         assert_eq!(
             body["image_config"],
             json!({"aspect_ratio": "16:9", "image_size": "2K"})
         );
+    }
+
+    #[tokio::test]
+    async fn direct_images_use_inline_references_and_keep_billed_cost_on_invalid_output() {
+        let server = TestHttpServer::start(vec![
+            TestResponse::json(&json!({
+                "data": [{"b64_json":"QUJD","media_type":"image/webp"}, {"b64_json":"data:image/png;base64,REVG"}],
+                "usage": {"cost":0.42}
+            })),
+            TestResponse::json(&json!({
+                "data": [{"b64_json":"QUJD","media_type":"image/webp"}, {"b64_json":"REVG"}],
+                "usage": {"cost":0.55}
+            })),
+        ]).await;
+        let mut model = model(&server.url);
+        model.api = "openrouter-images".into();
+        model.input.push(ImagesInputModality::Image);
+        let mut input = context();
+        input.input.push(ImagesInputContent::Image {
+            mime_type: "image/png".into(),
+            data: "AA==".into(),
+        });
+        input.input.push(ImagesInputContent::Text {
+            text: " outside ".into(),
+        });
+        let options = ImagesOptions {
+            aspect_ratio: Some("3:2".into()),
+            size: Some("2K".into()),
+            ..options()
+        };
+        let result = generate_images_with_pi_credentials(&model, &input, &options).await;
+        let request = server.request(0);
+        assert_eq!(request.path, "/v1/images");
+        assert_eq!(
+            request.body_json(),
+            json!({
+                "model":"image-test","prompt":"draw a cat\n\n outside","response_format":"b64_json",
+                "aspect_ratio":"3:2","resolution":"2K",
+                "input_references":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]
+            })
+        );
+        assert_eq!(result.stop_reason, ImagesStopReason::Stop);
+        assert_eq!(result.usage.unwrap().cost.total, 0.42);
+        assert_eq!(
+            serde_json::to_value(result.output).unwrap(),
+            json!([
+                {"type":"image","mimeType":"image/webp","data":"QUJD"},
+                {"type":"image","mimeType":"image/png","data":"REVG"}
+            ])
+        );
+        let failed = generate_images(&model, &input, &options).await;
+        assert_eq!(failed.stop_reason, ImagesStopReason::Error);
+        assert!(failed.output.is_empty());
+        assert_eq!(failed.usage.unwrap().cost.total, 0.55);
+        server._task.await.unwrap();
     }
 }

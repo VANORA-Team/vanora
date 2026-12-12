@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::runtime::classifier::ClassifierModel;
-use crate::runtime::images::ImagesModel;
+use crate::runtime::images::{ImagesModel, OPENROUTER_CHAT_IMAGES_API, OPENROUTER_IMAGES_API};
 
 use super::{
     ModelCapabilities, ModelCost, ModelInputLimits, ModelRecord, PI_CATALOG_COMPAT_VERSION,
@@ -613,6 +613,20 @@ pub fn parse_remote_model_catalog_cache(
         }
     }
 
+    // Older OpenRouter caches used one API name for chat-based image generation.
+    // A catalog written after the endpoint split contains both APIs.
+    if provider_id == "openrouter"
+        && !images
+            .values()
+            .any(|model| model.api == OPENROUTER_CHAT_IMAGES_API)
+    {
+        for model in images
+            .values_mut()
+            .filter(|model| model.api == OPENROUTER_IMAGES_API)
+        {
+            model.api = OPENROUTER_CHAT_IMAGES_API.to_owned();
+        }
+    }
     let last_modified = optional_timestamp(&object, "lastModified")?;
     let checked_at = optional_timestamp(&object, "checkedAt")?;
     let etag = object
@@ -983,4 +997,33 @@ fn parse_calendar_date_ms(year: i64, month: i64, day: i64, time: &str) -> Option
     let days_since_epoch = era * 146_097 + day_of_era - 719_468;
     let seconds = days_since_epoch * 86_400 + hour * 3_600 + minute * 60 + second;
     u64::try_from(seconds).ok()?.checked_mul(1_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_remote_model_catalog_cache;
+    use serde_json::json;
+
+    #[test]
+    fn restores_legacy_openrouter_image_models_without_rerouting_new_direct_models() {
+        let image = json!({
+            "type":"image","api":"openrouter-images","id":"old","name":"Draw",
+            "input":["text"],"output":["image"],"baseUrl":"https://example.test",
+            "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}
+        });
+        let legacy =
+            parse_remote_model_catalog_cache("openrouter", json!({"models":[image]})).unwrap();
+        assert_eq!(legacy.images[0].api, "openrouter-chat-images");
+        let mut direct = image;
+        direct["id"] = json!("new");
+        let mut chat = direct.clone();
+        chat["id"] = json!("old");
+        chat["api"] = json!("openrouter-chat-images");
+        let mixed = parse_remote_model_catalog_cache("openrouter", json!({"models":[chat,direct]}))
+            .unwrap();
+        assert_eq!(
+            mixed.images.iter().find(|m| m.id == "new").unwrap().api,
+            "openrouter-images"
+        );
+    }
 }

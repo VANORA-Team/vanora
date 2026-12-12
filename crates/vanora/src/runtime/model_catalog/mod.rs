@@ -638,9 +638,18 @@ fn static_catalog() -> &'static StaticModelCatalog {
 }
 
 fn build_static_catalog() -> StaticModelCatalog {
-    let providers =
+    let mut providers =
         serde_json::from_str::<BTreeMap<String, Vec<serde_json::Value>>>(STATIC_CATALOG_JSON)
             .expect("bundled Pi model catalog JSON must be valid");
+    // The bundled OpenRouter snapshot predates the separate images endpoint.
+    if let Some(entries) = providers.get_mut("openrouter") {
+        for entry in entries
+            .iter_mut()
+            .filter(|entry| entry["api"] == "openrouter-images")
+        {
+            entry["api"] = Value::from("openrouter-chat-images");
+        }
+    }
     let mut catalog = StaticModelCatalog {
         models: Vec::new(),
         images: Vec::new(),

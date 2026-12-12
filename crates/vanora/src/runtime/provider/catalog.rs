@@ -394,7 +394,7 @@ const PROVIDER_LIST: &[ProviderSpec] = &[
         chat_apis: OPENROUTER,
         api_key_env: &["OPENROUTER_API_KEY"],
         classifier_apis: TYPE_SAFE,
-        image_apis: &["openrouter-images"],
+        image_apis: &["openrouter-chat-images", "openrouter-images"],
     },
     ProviderSpec {
         id: "qwen-token-plan",
