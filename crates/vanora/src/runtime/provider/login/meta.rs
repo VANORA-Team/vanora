@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::support::{
     DevicePoll, http_client, poll_device, post_json, require_string, trusted_http_url,
 };
-use super::{LoginInteraction, LoginNotice, LoginOptions, oauth_json};
+use super::{LoginInteraction, LoginNotice, oauth_json};
 
 const CLIENT_ID: &str = "1031625952748946";
 const DEVICE_AUTHORIZATION_URL: &str = "https://auth.meta.com/oidc/device/authorization/";
@@ -15,10 +15,7 @@ const DEVICE_TOKEN_URL: &str = "https://auth.meta.com/oidc/device/token/";
 const API_KEY_MINT_URL: &str = "https://api.meta.ai/muse-code/key";
 const API_KEY_LIFETIME_MS: u128 = 24 * 60 * 60 * 1000;
 
-pub(super) async fn login(
-    interaction: &LoginInteraction,
-    _options: &LoginOptions,
-) -> Result<Value> {
+pub(super) async fn login(interaction: &LoginInteraction) -> Result<Value> {
     let client = http_client()?;
     let (status, payload) = post_json(
         &client,

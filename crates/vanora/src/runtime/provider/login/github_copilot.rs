@@ -8,17 +8,14 @@ use super::support::{
     DevicePoll, http_client, poll_device, post_form, require_string, require_trusted_http_url,
     trusted_http_url,
 };
-use super::{LoginInteraction, LoginNotice, LoginOptions, LoginPrompt, oauth_json};
+use super::{LoginInteraction, LoginNotice, LoginPrompt, oauth_json};
 
 const CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
 const COPILOT_API_VERSION: &str = "2026-06-01";
 const EXPIRY_SKEW_MS: u128 = 5 * 60 * 1000;
 const USER_AGENT: &str = "GitHubCopilotChat/0.35.0";
 
-pub(super) async fn login(
-    interaction: &LoginInteraction,
-    _options: &LoginOptions,
-) -> Result<Value> {
+pub(super) async fn login(interaction: &LoginInteraction) -> Result<Value> {
     let input = interaction
         .prompt(LoginPrompt::text_with_placeholder(
             "GitHub Enterprise URL/domain (blank for github.com)",
@@ -40,7 +37,7 @@ pub(super) async fn login(
     let github_token = poll_for_access_token(domain, &device, interaction).await?;
     let (access, expires) = fetch_copilot_token(domain, &github_token, interaction).await?;
     let base_url = copilot_base_url(&access, enterprise_domain.as_deref());
-    let (available, policy) = fetch_models(&base_url, domain, &access, interaction).await?;
+    let (available, policy) = fetch_models(&base_url, &access, interaction).await?;
     let mut enabled = Vec::new();
     if !policy.is_empty() {
         interaction.notify(LoginNotice::progress("Enabling models..."));
@@ -259,7 +256,6 @@ pub(super) fn copilot_base_url(access_token: &str, enterprise_domain: Option<&st
 
 async fn fetch_models(
     base_url: &str,
-    domain: &str,
     access_token: &str,
     interaction: &LoginInteraction,
 ) -> Result<(Vec<String>, Vec<String>)> {
@@ -315,7 +311,7 @@ async fn fetch_models(
         .map(|(id, _, _)| id.clone())
         .collect::<Vec<_>>();
     let use_policy_fallback = allow_policy_fallback && picker_ids.is_empty();
-    let available = if picker_ids.is_empty() && allow_policy_fallback {
+    let available = if use_policy_fallback {
         account_models
             .iter()
             .filter(|(_, _, state)| state.as_deref() == Some("enabled"))
@@ -324,6 +320,7 @@ async fn fetch_models(
     } else {
         picker_ids
     };
+    // Enterprise and github.com accounts share the same catalog provider.
     let policy = account_models
         .iter()
         .filter(|(id, picker_enabled, state)| {
@@ -331,17 +328,11 @@ async fn fetch_models(
                 && (*picker_enabled || use_policy_fallback)
                 && crate::runtime::model_catalog::static_models()
                     .iter()
-                    .any(|model| model.provider == domain_provider_id(domain) && model.id == *id)
+                    .any(|model| model.provider == "github-copilot" && model.id == *id)
         })
         .map(|(id, _, _)| id.clone())
         .collect();
     Ok((available, policy))
-}
-
-/// Copilot's model catalog lives under the `github-copilot` provider for both
-/// github.com and enterprise domains.
-fn domain_provider_id(_domain: &str) -> &'static str {
-    "github-copilot"
 }
 
 async fn enable_models(

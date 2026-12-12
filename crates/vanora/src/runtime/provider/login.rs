@@ -563,15 +563,15 @@ async fn oauth_credential(
 ) -> Result<Value> {
     match provider_id {
         "anthropic" => anthropic::login(interaction, options).await,
-        "github-copilot" => github_copilot::login(interaction, options).await,
-        "kimi-coding" => kimi_coding::login(interaction, options).await,
-        "meta" => meta::login(interaction, options).await,
+        "github-copilot" => github_copilot::login(interaction).await,
+        "kimi-coding" => kimi_coding::login(interaction).await,
+        "meta" => meta::login(interaction).await,
         "openai" => openai_chatgpt::login(interaction, options).await,
         "openai-codex" => openai_codex::login(interaction, options).await,
         "openrouter" => openrouter::login(interaction, options).await,
         "radius" => radius::login(interaction, options).await,
         super::vanora_api::ID => vanora_api::login(interaction, options).await,
-        "xai" => xai::login(interaction, options).await,
+        "xai" => xai::login(interaction).await,
         other => bail!("provider {other:?} does not support account login"),
     }
 }

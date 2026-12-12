@@ -5,7 +5,7 @@ use reqwest::Url;
 use serde_json::Value;
 
 use super::support::{DevicePoll, http_client, poll_device, post_form, require_string};
-use super::{LoginInteraction, LoginNotice, LoginOptions, oauth_json};
+use super::{LoginInteraction, LoginNotice, oauth_json};
 
 const CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 const SCOPE: &str = "openid profile email offline_access grok-cli:access api:access";
@@ -14,10 +14,7 @@ const TOKEN_URL: &str = "https://auth.x.ai/oauth2/token";
 const REFRESH_SKEW_MS: u128 = 5 * 60 * 1000;
 const DEFAULT_TOKEN_LIFETIME_SECONDS: f64 = 3600.0;
 
-pub(super) async fn login(
-    interaction: &LoginInteraction,
-    _options: &LoginOptions,
-) -> Result<Value> {
+pub(super) async fn login(interaction: &LoginInteraction) -> Result<Value> {
     let client = http_client()?;
     let (status, payload) = post_form(
         &client,
