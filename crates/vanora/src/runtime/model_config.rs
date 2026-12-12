@@ -38,7 +38,7 @@ struct ModelsFile {
         default,
         deserialize_with = "deserialize_non_null_option"
     )]
-    schema: Option<String>,
+    _schema: Option<String>,
     #[serde(default)]
     providers: BTreeMap<String, Value>,
 }
@@ -386,7 +386,6 @@ impl ModelConfig {
         let contents = strip_json_comments(contents);
         let file: ModelsFile = serde_json::from_str(&contents)
             .with_context(|| format!("parse model configuration {}", path.display()))?;
-        let _ = file.schema;
         let mut providers = BTreeMap::new();
         let mut warnings = Vec::new();
         for (provider_id, value) in file.providers {

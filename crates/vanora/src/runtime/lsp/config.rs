@@ -297,8 +297,7 @@ struct LspFile {
     #[serde(default)]
     servers: BTreeMap<String, Value>,
     #[serde(default, rename = "$schema")]
-    #[allow(dead_code)]
-    schema: Option<Value>,
+    _schema: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -331,7 +331,7 @@ struct ThemeManager {
 #[serde(deny_unknown_fields)]
 struct ThemeDocument {
     #[serde(rename = "$schema")]
-    schema: Option<String>,
+    _schema: Option<String>,
     name: String,
     appearance: Option<String>,
     #[serde(default)]
@@ -840,7 +840,6 @@ fn read_theme_file(path: &Path) -> Result<Theme> {
 fn parse_theme(source: &str, label: &str, source_path: Option<PathBuf>) -> Result<Theme> {
     let document: ThemeDocument =
         serde_json::from_str(source).with_context(|| format!("parse theme {label}"))?;
-    let _schema = document.schema;
     validate_theme_name(&document.name)?;
     let colors = document.colors;
     let known_tokens = REQUIRED_TOKENS
