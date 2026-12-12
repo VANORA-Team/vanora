@@ -1098,15 +1098,18 @@ fn remote_paired_devices_opens_on_one_click() {
     crate::tui::widgets::init_test_theme();
     for (height, selected) in [(20, 0), (11, hosts::REMOTE_ADVANCED)] {
         let mut app = test_app();
-        app.host_picker = Some(hosts::HostPicker::RemoteMenu { selected });
+        app.host_picker = Some(hosts::HostPicker::RemoteMenu {
+            selected,
+            switches: Default::default(),
+        });
         let (rows, menu) = draw_rows(&app, &[], 80, height);
         let row = rows
             .iter()
-            .position(|line| line.contains("Paired devices"))
-            .expect("Paired devices should be visible");
+            .position(|line| line.contains("My devices"))
+            .expect("My devices should be visible");
         let click = mouse_event(MouseEventKind::Down(MouseButton::Left), row as u16, 4);
         let PickerMouseEvent::Key(key) = handle_picker_mouse(&mut app, &menu.picker, click) else {
-            panic!("Paired devices should activate on the first click at height {height}");
+            panic!("My devices should activate on the first click at height {height}");
         };
         assert!(matches!(
             hosts::handle_picker_key(&mut app, key),
@@ -1119,7 +1122,10 @@ fn remote_paired_devices_opens_on_one_click() {
 fn remote_advanced_opens_on_one_click_and_field_click_only_focuses() {
     crate::tui::widgets::init_test_theme();
     let mut tab = test_tab(1);
-    tab.app.host_picker = Some(hosts::HostPicker::RemoteMenu { selected: 0 });
+    tab.app.host_picker = Some(hosts::HostPicker::RemoteMenu {
+        selected: 0,
+        switches: Default::default(),
+    });
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
     let mut frame = terminal.get_frame();
     let menu = draw(&tab.app, &[], 0, &mut frame, ImageProtocol::Off);
@@ -1204,7 +1210,8 @@ fn remote_advanced_opens_on_one_click_and_field_click_only_focuses() {
     assert!(matches!(
         tab.app.host_picker,
         Some(hosts::HostPicker::RemoteMenu {
-            selected: hosts::REMOTE_ADVANCED
+            selected: hosts::REMOTE_ADVANCED,
+            ..
         })
     ));
 }

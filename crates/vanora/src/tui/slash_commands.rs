@@ -440,7 +440,7 @@ use SlashCommand as Command;
 pub(crate) static COMMANDS: &[SlashCommand] = &[
     Command::new(
         "host",
-        "Open a workspace on a named Vanora Host",
+        "Choose a device and open a workspace",
         "[name [path]]",
         Handler::ImmediateWithArgument(|name| Action::OpenHost(name.to_owned())),
     )
@@ -459,7 +459,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .requires_host_access(),
     Command::new(
         "remote",
-        "Host or pair over Relay or LAN",
+        "Manage Remote, Relay, pairing and my devices",
         "",
         Immediate(|| Action::OpenRemote),
     )

@@ -1166,11 +1166,10 @@ fn a_short_dock_keeps_the_selected_model_and_setting_on_their_mouse_rows() {
 fn a_short_dock_keeps_the_selected_host_visible() {
     init_test_theme();
     let mut app = test_app();
-    app.host_picker = Some(crate::tui::hosts::HostPicker::List {
-        names: (0..12).map(|index| format!("host-{index}")).collect(),
-        selected: 10,
-        can_review: true,
-    });
+    let mut list =
+        hosts::directory::Picker::new((0..12).map(|index| format!("host-{index}")), true);
+    list.selected = 10;
+    app.host_picker = Some(hosts::HostPicker::List(Box::new(list)));
     let (rows, _) = draw_rows(&app, &[], 80, 10);
     assert!(rows.iter().any(|row| row.contains("› host-10")), "{rows:?}");
 }

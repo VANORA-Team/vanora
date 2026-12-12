@@ -87,7 +87,18 @@ impl App {
             UiEvent::RemoteTabReady { .. }
             | UiEvent::HostTabOpened { .. }
             | UiEvent::HostTask(_)
-            | UiEvent::HostPairingFinished { .. } => {}
+            | UiEvent::HostDirectory(_) => {}
+            UiEvent::RemoteSwitchesChanged(result) => {
+                if let Some(hosts::HostPicker::Switching { selected }) = self.host_picker {
+                    hosts::open_remote(self, selected);
+                }
+                if let Err(error) = result {
+                    self.report_diagnostic(
+                        &format!("Could not update Remote · {error}"),
+                        Duration::from_secs(5),
+                    );
+                }
+            }
             UiEvent::HostWorkspaceBrowsed { name, path, result } => {
                 crate::tui::hosts::finish_workspace_browse(self, name, path, result);
             }
