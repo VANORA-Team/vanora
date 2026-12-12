@@ -3028,7 +3028,15 @@ fn append_openai_reasoning_detail(details: &mut Vec<Value>, detail: &Value) -> b
         "reasoning.encrypted" => "data",
         _ => return false,
     };
-    if detail.get(value_key).and_then(Value::as_str).is_none() {
+    // Some streams send a final signature without a text delta. Keep it on
+    // the corresponding block even if the provider only returns a signature.
+    let signature_only = kind == "reasoning.text"
+        && detail.get("text").is_none_or(Value::is_null)
+        && detail
+            .get("signature")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+    if !signature_only && detail.get(value_key).and_then(Value::as_str).is_none() {
         return false;
     }
     if kind == "reasoning.text"
@@ -3042,6 +3050,7 @@ fn append_openai_reasoning_detail(details: &mut Vec<Value>, detail: &Value) -> b
     if kind != "reasoning.encrypted"
         && let Some(Value::Object(previous)) = details.last_mut()
         && previous.get("type").and_then(Value::as_str) == Some(kind)
+        && !matches!((previous.get("index"), detail.get("index")), (Some(a), Some(b)) if a != b)
     {
         if let (Some(previous_text), Some(next_text)) = (
             previous.get(value_key).and_then(Value::as_str),
@@ -3088,7 +3097,11 @@ fn append_openai_reasoning_detail(details: &mut Vec<Value>, detail: &Value) -> b
         return true;
     }
 
-    details.push(detail.clone());
+    let mut entry = detail.clone();
+    if signature_only {
+        entry["text"] = Value::String(String::new());
+    }
+    details.push(entry);
     true
 }
 
@@ -3567,7 +3580,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn copilot_reasoning_opaque_round_trips_across_turns() {
+    async fn reasoning_replays_opaque_and_indexed_signatures_across_turns() {
+        let sse_turn_1 = concat!(
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"reasoning_text\":\"step 1\"}}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"reasoning_opaque\":\"opaque-sig-abc\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        )
+        .to_owned();
+        let (text, signature, assistant) = replay_reasoning(sse_turn_1).await;
+        assert_eq!(text, "step 1");
+        assert_eq!(signature.as_deref(), Some("opaque-sig-abc"));
+        assert_eq!(assistant["reasoning_text"], "step 1");
+        assert_eq!(assistant["reasoning_opaque"], "opaque-sig-abc");
+
+        // A signature can arrive by itself after the final text fragment.
+        let turn = [
+            json!({"type":"reasoning.text","index":0,"text":"one"}),
+            json!({"type":"reasoning.text","index":0,"signature":"first"}),
+            json!({"type":"reasoning.text","index":1,"text":"two"}),
+            json!({"type":"reasoning.text","index":1,"text":null,"signature":"second"}),
+        ]
+        .into_iter()
+        .map(|detail| {
+            let event = json!({"choices":[{"delta":{"reasoning_details":[detail]}}]});
+            format!("data: {event}\n\n")
+        })
+        .collect::<String>()
+            + "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let (_, _, assistant) = replay_reasoning(turn).await;
+        assert_eq!(
+            assistant["reasoning_details"],
+            json!([
+                {"type":"reasoning.text","index":0,"text":"one","signature":"first"},
+                {"type":"reasoning.text","index":1,"text":"two","signature":"second"}
+            ])
+        );
+    }
+
+    async fn replay_reasoning(sse_turn_1: String) -> (String, Option<String>, Value) {
         use std::collections::VecDeque;
         use std::sync::Mutex;
 
@@ -3604,12 +3654,6 @@ mod tests {
             }
         }
 
-        let sse_turn_1 = concat!(
-            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"reasoning_text\":\"step 1\"}}]}\n\n",
-            "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"reasoning_opaque\":\"opaque-sig-abc\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n",
-            "data: [DONE]\n\n"
-        )
-        .to_owned();
         let sse_turn_2 = concat!(
             "data: {\"id\":\"chatcmpl-2\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
             "data: [DONE]\n\n"
@@ -3652,11 +3696,8 @@ mod tests {
                 _ => None,
             })
             .expect("thinking block captured");
-        assert_eq!(thinking.thinking, "step 1");
-        assert_eq!(
-            thinking.thinking_signature.as_deref(),
-            Some("opaque-sig-abc")
-        );
+        let text = thinking.thinking.clone();
+        let signature = thinking.thinking_signature.clone();
 
         let replay_msg = Message::Assistant {
             text: first.text.clone(),
@@ -3701,9 +3742,7 @@ mod tests {
             .await
             .expect("second turn");
         let bodies = transport.bodies.lock().unwrap();
-        let assistant = &bodies[1]["messages"][1];
-        assert_eq!(assistant["reasoning_text"], "step 1");
-        assert_eq!(assistant["reasoning_opaque"], "opaque-sig-abc");
+        (text, signature, bodies[1]["messages"][1].clone())
     }
 
     #[tokio::test]
