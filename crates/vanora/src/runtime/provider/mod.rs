@@ -394,7 +394,7 @@ fn vanora_model_record(credential: &str, model: &str) -> Option<ModelRecord> {
 
 impl ProviderClient {
     /// Constructs a [`ProviderClient`] directly from an active [`crate::runtime::plugins::PluginProviderAdapter`].
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn from_plugin_adapter(
         adapter: crate::runtime::plugins::PluginProviderAdapter,
         model_record: Option<ModelRecord>,

@@ -580,7 +580,7 @@ fn tool_title_row(segments: Vec<ToolTitleSegment>) -> Line<'static> {
 }
 
 /// The title's text alone, for the places that only compare or search it.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn tool_call_summary(detail: &ToolCallDetails, workspace_root: Option<&Path>) -> String {
     tool_title_segments(detail, workspace_root)
         .into_iter()

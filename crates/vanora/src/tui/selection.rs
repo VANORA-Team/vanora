@@ -693,7 +693,7 @@ pub(crate) fn visible_search_highlights(
 }
 
 /// The dark theme's default `searchMatchBg` colour (`okhsl(53 51% 24%)`).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) const SEARCH_MATCH_BG: Color = Color::Rgb(78, 47, 27);
 /// The background of the current match: orange, set apart from the other matches the way
 /// a browser's find bar marks the match it moved to.
