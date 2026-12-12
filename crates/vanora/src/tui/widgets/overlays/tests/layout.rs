@@ -1,4 +1,4 @@
-use super::super::{DockPickerRows, transcript_dock, transcript_overlay};
+use super::super::{transcript_dock, transcript_overlay};
 use super::cases::overlay_cases;
 use super::fixtures::{WIDTHS, app_with, frame_width, model_items, row_text, test_app};
 use crate::tui::widgets::{init_test_theme, text};
@@ -6,17 +6,19 @@ use crate::tui::{
     BranchSummaryPicker, EntryId, ModelThinkingPicker, ModelThinkingStage, PickerMouseTarget,
     overlay_lines,
 };
-use ratatui::text::Line;
-use std::{collections::BTreeMap, ops::Range, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf};
 
 #[test]
 fn the_login_panel_is_framed_by_rules_around_a_plain_title() {
     init_test_theme();
     let width = 80u16;
-    let border = "─".repeat(usize::from(width));
     let app = app_with(crate::tui::login::open_test_auth_type_panel);
     let (rows, hits) = transcript_dock(&app, width, usize::from(width), usize::MAX);
-    let panel = picker_panel_rows(&rows, &hits, Some(PickerMouseTarget::Login), &border);
+    let (panel, _) = hits
+        .panels
+        .iter()
+        .find(|(_, target)| *target == PickerMouseTarget::Login)
+        .expect("the login picker paints a panel");
     let unframed = crate::tui::login::render_panel(&app, usize::from(width), usize::MAX)
         .expect("the fixture opens a login panel");
     assert_eq!(
@@ -88,36 +90,6 @@ fn every_overlay_state_frames_its_panels_inside_the_width() {
                 }
             }
             assert!(!inside, "{label}: every panel closes");
-        }
-    }
-}
-
-/// The rows one picker panel covers in the wrapped dock, its top border through its bottom
-/// border.
-fn picker_panel_rows(
-    rows: &[Line<'static>],
-    hits: &DockPickerRows,
-    target: Option<PickerMouseTarget>,
-    border: &str,
-) -> Range<usize> {
-    match target {
-        Some(target) => hits
-            .panels
-            .iter()
-            .find(|(_, panel_target)| *panel_target == target)
-            .map(|(range, _)| range.clone())
-            .unwrap_or_else(|| panic!("{target:?} paints no panel")),
-        None => {
-            let _ = border;
-            let first = rows
-                .iter()
-                .position(|row| row_text(row).starts_with('╭'))
-                .expect("the picker paints a top border");
-            let last = rows
-                .iter()
-                .rposition(|row| row_text(row).starts_with('╰'))
-                .expect("the picker paints a bottom border");
-            first..last + 1
         }
     }
 }
