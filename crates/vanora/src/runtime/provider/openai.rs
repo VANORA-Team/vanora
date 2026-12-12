@@ -16,15 +16,14 @@ use serde_json::{Map, Value, json};
 use super::ServerCompaction;
 use super::callbacks::{StreamEventCallback, TextCallback};
 use super::responses_common::{
-    PartialToolCall, emit_tool_call_start, event_index, finish_partial_response_tool_calls,
-    merge_partial_tool_call, partial_tool_identity, prepare_responses_messages,
-    request_effort_baseline, request_service_tier, response_tool_call, set_final_text,
+    prepare_responses_messages, request_effort_baseline, request_service_tier,
 };
+use super::responses_stream::ResponseStream;
 use super::retry;
 use super::sse::{SseFramer, SseFraming, data_line_values, join_data_lines};
 use crate::runtime::tool_sampling::{
-    append_grammar_tool_input_json_delta, close_grammar_tool_input_json, get_grammar_tool_input,
-    resolve_grammar_constrained_sampling, resolve_grammar_tool_input_properties,
+    get_grammar_tool_input, resolve_grammar_constrained_sampling,
+    resolve_grammar_tool_input_properties,
 };
 use crate::runtime::{
     AssistantStreamEvent, CacheRetention, ClientIdentity, ConstrainedSampling, ProviderHttpMethod,
@@ -33,14 +32,11 @@ use crate::runtime::{
     ToolChoice, UserAgentMode, make_strict_json_schema,
     model::{
         Completion, Message, PiAssistantContent, PiAssistantMessageDiagnostic, PiInputContent,
-        PiTextContent, PiThinkingContent, PiToolCall, PiToolResultMessage,
-        ResponsesCompactionOutput, ToolCall, ToolSpec, is_server_compaction_item,
+        PiTextContent, PiThinkingContent, PiToolCall, PiToolResultMessage, ToolCall, ToolSpec,
         server_compaction_checkpoint,
     },
 };
 
-/// Label the shared Responses item helpers put in this adapter's errors.
-const RESPONSES_LABEL: &str = "OpenAI Responses";
 const RESPONSES_ABORTED: &str = "OpenAI Responses request was aborted";
 
 const CHATGPT_USAGE_URL: &str = "https://chatgpt.com/settings/usage";
@@ -562,26 +558,12 @@ impl OpenAiProvider {
         // even if the first SSE payload never arrives or fails to parse.
         on_stream_event(AssistantStreamEvent::Start)?;
 
-        let mut text_by_index = BTreeMap::<usize, String>::new();
-        let mut text_delta_indexes = BTreeSet::<usize>::new();
-        let mut active_text_indexes = BTreeSet::<usize>::new();
-        let mut finalized_text_indexes = BTreeSet::<usize>::new();
-        let mut started_tool_indexes = BTreeSet::<usize>::new();
-        let mut content_by_index = BTreeMap::<usize, PiAssistantContent>::new();
-        let mut compaction_item = None;
-        let mut calls = BTreeMap::<usize, ToolCall>::new();
-        let mut partial_calls = BTreeMap::<usize, PartialToolCall>::new();
-        let mut terminal = false;
-        let mut usage = None;
-        let mut stop_reason = None;
-        let mut response_id = None;
-        let mut response_model = None;
-        let mut raw_stop_reason = None;
-        let mut cost_multiplier = None;
-        let mut error_message = None;
+        let mut stream = ResponseStream::new(
+            &grammar_tool_input_properties,
+            &call_context,
+            request_service_tier(options),
+        );
         let mut provider_hook_error = None;
-        let mut diagnostics = Vec::new();
-
         let mut event_stream = OpenAiResponsesSseReader::new(response);
         let stream_result = async {
             while let Some(event) = event_stream.next_event(options.signal.as_ref()).await? {
@@ -598,423 +580,9 @@ impl OpenAiProvider {
                         "OpenAI Responses provider stream hook failed"
                     ));
                 }
-                match payload.get("type").and_then(Value::as_str) {
-                    Some("response.created") => {
-                        if let Some(response) = payload.get("response") {
-                            response_id = response
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned);
-                            response_model = response
-                                .get("model")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned);
-                        }
-                    }
-                    Some("response.output_item.added") => {
-                        let Some(item) = payload.get("item") else {
-                            continue;
-                        };
-                        if matches!(
-                            item.get("type").and_then(Value::as_str),
-                            Some("function_call" | "custom_tool_call")
-                        ) {
-                            let index = event_index(&payload, RESPONSES_LABEL)?;
-                            let partial = partial_calls.entry(index).or_default();
-                            merge_partial_tool_call(
-                                partial,
-                                item,
-                                &grammar_tool_input_properties,
-                                RESPONSES_LABEL,
-                            )?;
-                            if let Some((id, name)) = partial_tool_identity(partial)
-                                && started_tool_indexes.insert(index)
-                            {
-                                on_stream_event(AssistantStreamEvent::ToolCallStart {
-                                    content_index: index,
-                                    id,
-                                    name,
-                                    arguments: partial.arguments.clone(),
-                                })?;
-                            }
-                        } else if item.get("type").and_then(Value::as_str) == Some("message") {
-                            let index = event_index(&payload, RESPONSES_LABEL)?;
-                            active_text_indexes.insert(index);
-                            on_stream_event(AssistantStreamEvent::TextStart {
-                                content_index: index,
-                            })?;
-                            content_by_index.entry(index).or_insert_with(|| {
-                                PiAssistantContent::Text(PiTextContent {
-                                    text: String::new(),
-                                    text_signature: None,
-                                })
-                            });
-                        } else if item.get("type").and_then(Value::as_str) == Some("reasoning") {
-                            let index = event_index(&payload, RESPONSES_LABEL)?;
-                            on_stream_event(AssistantStreamEvent::ThinkingStart {
-                                content_index: index,
-                            })?;
-                            content_by_index.entry(index).or_insert_with(|| {
-                                PiAssistantContent::Thinking(PiThinkingContent {
-                                    thinking: String::new(),
-                                    thinking_signature: None,
-                                    redacted: None,
-                                })
-                            });
-                        }
-                    }
-                    Some("response.reasoning_summary_text.delta")
-                    | Some("response.reasoning_text.delta") => {
-                        let index = event_index(&payload, RESPONSES_LABEL)?;
-                        if let (Some(delta), Some(PiAssistantContent::Thinking(block))) = (
-                            payload.get("delta").and_then(Value::as_str),
-                            content_by_index.get_mut(&index),
-                        ) {
-                            block.thinking.push_str(delta);
-                            if let Some(delta) = payload.get("delta").and_then(Value::as_str)
-                                && !delta.is_empty()
-                            {
-                                on_stream_event(AssistantStreamEvent::ThinkingDelta {
-                                    content_index: index,
-                                    delta: delta.to_owned(),
-                                })?;
-                            }
-                        }
-                    }
-                    Some("response.reasoning_summary_part.done") => {
-                        let index = event_index(&payload, RESPONSES_LABEL)?;
-                        if let Some(PiAssistantContent::Thinking(block)) =
-                            content_by_index.get_mut(&index)
-                        {
-                            block.thinking.push_str("\n\n");
-                            on_stream_event(AssistantStreamEvent::ThinkingDelta {
-                                content_index: index,
-                                delta: "\n\n".to_owned(),
-                            })?;
-                        }
-                    }
-                    Some("response.output_text.delta") | Some("response.refusal.delta") => {
-                        let index = event_index(&payload, RESPONSES_LABEL)?;
-                        if active_text_indexes.contains(&index)
-                            && let Some(delta) = payload.get("delta").and_then(Value::as_str)
-                            && !delta.is_empty()
-                        {
-                            text_by_index.entry(index).or_default().push_str(delta);
-                            text_delta_indexes.insert(index);
-                            if let Some(PiAssistantContent::Text(block)) =
-                                content_by_index.get_mut(&index)
-                            {
-                                block.text.push_str(delta);
-                            }
-                            on_text(delta)?;
-                            on_stream_event(AssistantStreamEvent::TextDelta {
-                                content_index: index,
-                                delta: delta.to_owned(),
-                            })?;
-                        }
-                    }
-                    Some("response.function_call_arguments.delta") => {
-                        let index = event_index(&payload, RESPONSES_LABEL)?;
-                        let delta = payload
-                            .get("delta")
-                            .and_then(Value::as_str)
-                            .context("OpenAI Responses tool argument delta is missing delta")?;
-                        if let Some(partial) = partial_calls.get_mut(&index)
-                            && !partial.is_custom
-                        {
-                            emit_tool_call_start(
-                                index,
-                                partial,
-                                &mut started_tool_indexes,
-                                on_stream_event,
-                            )?;
-                            partial.arguments.push_str(delta);
-                            on_stream_event(AssistantStreamEvent::ToolCallDelta {
-                                content_index: index,
-                                delta: delta.to_owned(),
-                            })?;
-                        }
-                    }
-                    Some("response.function_call_arguments.done") => {
-                        let index = event_index(&payload, RESPONSES_LABEL)?;
-                        let arguments = payload
-                            .get("arguments")
-                            .and_then(Value::as_str)
-                            .context("OpenAI Responses completed tool arguments are missing")?;
-                        if let Some(partial) = partial_calls.get_mut(&index)
-                            && !partial.is_custom
-                        {
-                            // Pi forwards the not-yet-streamed tail as a delta so the
-                            // accumulated tool arguments stay contiguous.
-                            if let Some(tail) = arguments.strip_prefix(partial.arguments.as_str())
-                                && !tail.is_empty()
-                            {
-                                on_stream_event(AssistantStreamEvent::ToolCallDelta {
-                                    content_index: index,
-                                    delta: tail.to_owned(),
-                                })?;
-                            }
-                            partial.arguments = arguments.to_owned();
-                        }
-                    }
-                    Some("response.custom_tool_call_input.delta") => {
-                        let index = event_index(&payload, RESPONSES_LABEL)?;
-                        if let Some(partial) = partial_calls
-                            .get_mut(&index)
-                            .filter(|partial| partial.is_custom && !partial.name.is_empty())
-                        {
-                            let delta = payload.get("delta").and_then(Value::as_str).context(
-                                "OpenAI Responses custom tool input delta is missing delta",
-                            )?;
-                            let input_property = grammar_tool_input_properties
-                                .get(&partial.name)
-                                .map(String::as_str)
-                                .unwrap_or("input");
-                            let buffer = partial.grammar_input.get_or_insert_default();
-                            if let Some(json_delta) =
-                                append_grammar_tool_input_json_delta(buffer, input_property, delta)?
-                            {
-                                emit_tool_call_start(
-                                    index,
-                                    partial,
-                                    &mut started_tool_indexes,
-                                    on_stream_event,
-                                )?;
-                                partial.arguments.push_str(&json_delta);
-                                on_stream_event(AssistantStreamEvent::ToolCallDelta {
-                                    content_index: index,
-                                    delta: json_delta,
-                                })?;
-                            }
-                        }
-                    }
-                    Some("response.custom_tool_call_input.done") => {
-                        let index = event_index(&payload, RESPONSES_LABEL)?;
-                        if let Some(partial) = partial_calls
-                            .get_mut(&index)
-                            .filter(|partial| partial.is_custom && !partial.name.is_empty())
-                        {
-                            let final_input = payload.get("input").and_then(Value::as_str);
-                            let input_property = grammar_tool_input_properties
-                                .get(&partial.name)
-                                .map(String::as_str)
-                                .unwrap_or("input");
-                            let buffer = partial.grammar_input.get_or_insert_default();
-                            if let Some(json_delta) =
-                                close_grammar_tool_input_json(buffer, input_property, final_input)?
-                            {
-                                emit_tool_call_start(
-                                    index,
-                                    partial,
-                                    &mut started_tool_indexes,
-                                    on_stream_event,
-                                )?;
-                                partial.arguments.push_str(&json_delta);
-                                on_stream_event(AssistantStreamEvent::ToolCallDelta {
-                                    content_index: index,
-                                    delta: json_delta,
-                                })?;
-                            }
-                        }
-                    }
-                    Some("response.output_item.done") => {
-                        let index = event_index(&payload, RESPONSES_LABEL)?;
-                        if let Some(item) = payload.get("item") {
-                            match item.get("type").and_then(Value::as_str) {
-                                Some("function_call" | "custom_tool_call") => {
-                                    let partial = partial_calls.remove(&index);
-                                    let call = match response_tool_call(
-                                        item,
-                                        partial.as_ref(),
-                                        &grammar_tool_input_properties,
-                                        RESPONSES_LABEL,
-                                    ) {
-                                        Ok(call) => call,
-                                        Err(error) => {
-                                            if let Some(partial) = partial {
-                                                partial_calls.insert(index, partial);
-                                            }
-                                            return Err(error);
-                                        }
-                                    };
-                                    emit_tool_call_start(
-                                        index,
-                                        &PartialToolCall {
-                                            call_id: call.id.clone(),
-                                            name: call.name.clone(),
-                                            arguments: String::new(),
-                                            ..PartialToolCall::default()
-                                        },
-                                        &mut started_tool_indexes,
-                                        on_stream_event,
-                                    )?;
-                                    on_stream_event(AssistantStreamEvent::ToolCallEnd {
-                                        content_index: index,
-                                        id: call.id.clone(),
-                                        name: call.name.clone(),
-                                        arguments: call.input.clone(),
-                                        arguments_error: call.arguments_error.clone(),
-                                    })?;
-                                    content_by_index
-                                        .insert(index, response_tool_content(&call, item));
-                                    calls.insert(index, call);
-                                }
-                                Some("compaction") if is_server_compaction_item(item) => {
-                                    compaction_item = Some((index, item.clone()));
-                                }
-                                Some("message") => {
-                                    active_text_indexes.remove(&index);
-                                    let final_text = response_message_text(item);
-                                    set_final_text(
-                                        index,
-                                        final_text.clone(),
-                                        &mut text_by_index,
-                                        &text_delta_indexes,
-                                        &mut finalized_text_indexes,
-                                        on_text,
-                                    )?;
-                                    on_stream_event(AssistantStreamEvent::TextEnd {
-                                        content_index: index,
-                                        content: final_text.clone(),
-                                    })?;
-                                    content_by_index
-                                        .insert(index, response_text_content(item, final_text));
-                                }
-                                Some("reasoning") => {
-                                    let fallback = match content_by_index.get(&index) {
-                                        Some(PiAssistantContent::Thinking(block)) => {
-                                            block.thinking.as_str()
-                                        }
-                                        _ => "",
-                                    };
-                                    content_by_index
-                                        .insert(index, response_thinking_content(item, fallback)?);
-                                    if let Some(PiAssistantContent::Thinking(block)) =
-                                        content_by_index.get(&index)
-                                    {
-                                        on_stream_event(AssistantStreamEvent::ThinkingEnd {
-                                            content_index: index,
-                                            content: block.thinking.clone(),
-                                        })?;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    Some("response.completed") | Some("response.incomplete") => {
-                        let response = payload
-                            .get("response")
-                            .context("OpenAI terminal event is missing its response")?;
-                        if let Some(output) = response.get("output").and_then(Value::as_array)
-                            && let Some((index, item)) = output
-                                .iter()
-                                .enumerate()
-                                .rev()
-                                .find(|(_, item)| is_server_compaction_item(item))
-                        {
-                            compaction_item = Some((index, item.clone()));
-                        }
-                        if let Some(id) = response.get("id").and_then(Value::as_str) {
-                            response_id = Some(id.to_owned());
-                        }
-                        if let Some(model) = response.get("model").and_then(Value::as_str) {
-                            response_model = Some(model.to_owned());
-                        }
-                        cost_multiplier = openai_service_tier_cost_multiplier(
-                            &self.model,
-                            response
-                                .get("service_tier")
-                                .and_then(Value::as_str)
-                                .or_else(|| request_service_tier(options)),
-                        );
-                        if let Some(raw_usage) = response
-                            .get("usage")
-                            .filter(|usage| openai_js_truthy(usage))
-                        {
-                            usage = openai_responses_usage(raw_usage);
-                        }
-                        let status = response.get("status").and_then(Value::as_str);
-                        let incomplete_reason = response
-                            .get("incomplete_details")
-                            .and_then(|details| details.get("reason"))
-                            .and_then(Value::as_str);
-                        raw_stop_reason = raw_responses_stop_reason(status, incomplete_reason);
-                        let incomplete_reason =
-                            incomplete_reason.filter(|reason| !reason.is_empty());
-                        stop_reason = Some(match status.filter(|status| !status.is_empty()) {
-                            None | Some("completed") => "stop".to_owned(),
-                            Some("incomplete")
-                                if incomplete_reason == Some("max_output_tokens") =>
-                            {
-                                "length".to_owned()
-                            }
-                            // Keep Pi's error stop reason in Completion so partial usage and
-                            // streamed assistant content survive wrapper handling.
-                            Some("incomplete") => {
-                                error_message = Some(match incomplete_reason {
-                                    Some(reason) => format!("Response incomplete: {reason}"),
-                                    None => {
-                                        "Response incomplete without a provider reason".to_owned()
-                                    }
-                                });
-                                "error".to_owned()
-                            }
-                            Some("failed" | "cancelled") => {
-                                error_message = Some("An unknown error occurred".to_owned());
-                                "error".to_owned()
-                            }
-                            // pi-ai currently maps these unexpected terminal statuses to stop.
-                            Some("in_progress" | "queued") => "stop".to_owned(),
-                            Some(other) => {
-                                error_message = Some(format!("Unhandled stop reason: {other}"));
-                                "error".to_owned()
-                            }
-                        });
-                        if stop_reason.as_deref() == Some("stop")
-                            && (!calls.is_empty() || !partial_calls.is_empty())
-                        {
-                            stop_reason = Some("toolUse".to_owned());
-                        }
-                        backfill_response_reasoning_signatures(&mut content_by_index, response);
-                        diagnostics.extend(responses_input_transformation_diagnostics(
-                            response.get("input_transformations"),
-                        ));
-                        terminal = true;
-                    }
-                    Some("error") => {
-                        error_message = Some(format!(
-                            "Error Code {}: {}",
-                            payload
-                                .get("code")
-                                .and_then(Value::as_str)
-                                .unwrap_or("undefined"),
-                            payload
-                                .get("message")
-                                .and_then(Value::as_str)
-                                .unwrap_or("undefined")
-                        ));
-                        stop_reason = Some("error".to_owned());
-                        terminal = true;
-                        break;
-                    }
-                    Some("response.failed") => {
-                        let response = payload.get("response").unwrap_or(&payload);
-                        raw_stop_reason = response
-                            .get("status")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
-                        error_message = Some(response_error(response));
-                        stop_reason = Some("error".to_owned());
-                        terminal = true;
-                        break;
-                    }
-                    // Pi does not treat response.cancelled as a terminal event; a stream containing
-                    // only this event fails the terminal-event check after iteration.
-                    Some("response.cancelled") => {}
-                    // The Responses stream includes events for content types the current
-                    // shared types cannot represent, plus metadata-only lifecycle events.
-                    _ => {}
+                stream.consume(payload, on_text, on_stream_event)?;
+                if stream.terminal {
+                    break;
                 }
             }
             Ok::<(), anyhow::Error>(())
@@ -1035,75 +603,18 @@ impl OpenAiProvider {
         if let Some(error) = provider_hook_error {
             return Err(error.context("OpenAI Responses provider stream hook"));
         }
-        if let Err(error) = &stream_result {
-            let aborted = options
-                .signal
-                .as_ref()
-                .is_some_and(crate::runtime::CancellationToken::is_cancelled);
-            stop_reason = Some(if aborted { "aborted" } else { "error" }.to_owned());
-            error_message = Some(format!("{error:#}"));
-        }
-        if options
+        let aborted = options
             .signal
             .as_ref()
-            .is_some_and(crate::runtime::CancellationToken::is_cancelled)
-        {
-            stop_reason = Some("aborted".to_owned());
-            error_message.get_or_insert_with(|| "OpenAI Responses request was aborted".to_owned());
+            .is_some_and(crate::runtime::CancellationToken::is_cancelled);
+        if let Err(error) = stream_result {
+            stream.record_stream_error(error, aborted);
+        } else if aborted {
+            stream.record_error(RESPONSES_ABORTED.to_owned(), true);
         }
-        if !terminal && stop_reason.is_none() {
-            stop_reason = Some("error".to_owned());
-            error_message.get_or_insert_with(|| {
-                "OpenAI Responses stream ended before a terminal response event".to_owned()
-            });
-        }
-        if stop_reason.as_deref() == Some("toolUse")
-            && let Some((index, partial)) = partial_calls.first_key_value()
-        {
-            error_message = Some(format!(
-                "OpenAI Responses stream completed with an unfinished function call: {} at output index {index}",
-                if partial.name.is_empty() {
-                    "<unknown>"
-                } else {
-                    &partial.name
-                }
-            ));
-            stop_reason = Some("error".to_owned());
-        }
-        if error_message.is_some() {
-            finish_partial_response_tool_calls(
-                &mut partial_calls,
-                &mut calls,
-                &mut content_by_index,
-                &grammar_tool_input_properties,
-                RESPONSES_LABEL,
-            );
-        }
-
-        let responses_compaction = compaction_item
-            .filter(|_| terminal && error_message.is_none())
-            .map(|(index, item)| ResponsesCompactionOutput {
-                item,
-                preceding_assistant_blocks: content_by_index.range(..index).count(),
-            });
-        Ok(Completion {
-            text: text_by_index.into_values().collect(),
-            tool_calls: calls.into_values().collect(),
-            usage,
-            cost_multiplier,
-            stop_reason,
-            response_id,
-            content: content_by_index.into_values().collect(),
-            response_model,
-            raw_stop_reason,
-            error_message,
-            stream_error: stream_result.err(),
-            // The public Responses adapter does not consume an explicit end_turn field.
-            end_turn: None,
-            provider_thinking_level: configuration_update_effort,
-            diagnostics,
-            responses_compaction,
-        })
+        let mut completion = stream.finish().completion;
+        completion.provider_thinking_level = configuration_update_effort;
+        Ok(completion)
     }
 }
 
@@ -1149,7 +660,10 @@ pub(super) fn responses_input_transformation_diagnostics(
     }]
 }
 
-fn openai_service_tier_cost_multiplier(model: &str, service_tier: Option<&str>) -> Option<f64> {
+pub(super) fn openai_service_tier_cost_multiplier(
+    model: &str,
+    service_tier: Option<&str>,
+) -> Option<f64> {
     let multiplier = match service_tier {
         Some("flex") => 0.5,
         Some("priority" | "fast") if model == "gpt-5.5" => 2.5,
@@ -2932,7 +2446,7 @@ fn normalize_responses_custom_item_id(id: &str) -> String {
     }
 }
 
-fn openai_responses_usage(value: &Value) -> Option<ProviderUsage> {
+pub(super) fn openai_responses_usage(value: &Value) -> Option<ProviderUsage> {
     let reported_input_tokens = value
         .get("input_tokens")
         .and_then(Value::as_u64)
@@ -2974,7 +2488,7 @@ fn openai_responses_usage(value: &Value) -> Option<ProviderUsage> {
     })
 }
 
-fn response_error(response: &Value) -> String {
+pub(super) fn response_error(response: &Value) -> String {
     if let Some(error) = response
         .get("error")
         .filter(|error| openai_js_truthy(error))

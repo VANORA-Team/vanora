@@ -39,20 +39,16 @@ use super::callbacks::{StreamEventCallback, TextCallback};
 use super::responses_common::{
     prepare_responses_messages, request_effort_baseline, request_service_tier,
 };
+use super::responses_stream::{ResponseStream, StreamResult};
 use super::sse::{SseFramer, SseFraming, join_data_lines};
 use crate::runtime::tool_sampling::{
-    GrammarToolInputBuffer, append_grammar_tool_input_json_delta, close_grammar_tool_input_json,
     resolve_grammar_constrained_sampling, resolve_grammar_tool_input_properties,
 };
 use crate::runtime::{
     AssistantStreamEvent, CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod,
     ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
     StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
-    model::{
-        Completion, Message, PiAssistantContent, PiAssistantMessageDiagnostic, PiTextContent,
-        PiThinkingContent, ToolCall, ToolSpec, normalize_tool_call_arguments,
-        parse_tool_call_arguments,
-    },
+    model::{Completion, Message, ToolSpec},
 };
 
 use super::responses_websocket::{self, Continuation, ResponseInterrupt};
@@ -78,12 +74,6 @@ const WEBSOCKET_CACHE_RETENTION: Duration = Duration::from_secs(5 * 60);
 const MIN_OUTPUT_TOKENS: u32 = 16;
 
 type CodexWebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-struct CodexSseResult {
-    completion: Completion,
-    compaction_items: Vec<Value>,
-    output_item_count: usize,
-}
 
 #[derive(Default)]
 struct CodexWebSocketState {
@@ -123,9 +113,9 @@ struct CodexWebSocketCacheKey {
 }
 
 #[derive(Debug)]
-struct CodexApiError {
+pub(super) struct CodexApiError {
     code: Option<String>,
-    message: String,
+    pub message: String,
 }
 
 impl fmt::Display for CodexApiError {
@@ -1118,19 +1108,18 @@ impl OpenAiCodexResponsesProvider {
                 remember_sse_fallback: false,
             });
         }
-        let mut accumulator = CodexStreamAccumulator::new(
-            grammar_tool_input_properties.clone(),
-            &self.model,
+        let mut accumulator = ResponseStream::new(
+            grammar_tool_input_properties,
+            call_context,
             request_service_tier(options),
         );
-        accumulator.stream_started = true;
         let mut saw_event = false;
         macro_rules! finish_stream_error {
             ($error:expr) => {{
                 let error = $error;
                 accumulator.record_stream_error(error, codex_request_cancelled(options));
                 clear_websocket_session(&mut state);
-                return Ok(accumulator.finish());
+                return Ok(accumulator.finish().completion);
             }};
         }
         loop {
@@ -1292,7 +1281,7 @@ impl OpenAiCodexResponsesProvider {
                 if let Err(error) = accumulator.drain(payload) {
                     finish_stream_error!(error);
                 }
-                if accumulator.saw_terminal_response {
+                if accumulator.terminal {
                     break;
                 }
                 continue;
@@ -1338,7 +1327,7 @@ impl OpenAiCodexResponsesProvider {
             if let Err(error) = accumulator.consume(payload, on_text, on_stream_event) {
                 finish_stream_error!(error);
             }
-            if accumulator.saw_terminal_response {
+            if accumulator.terminal {
                 break;
             }
         }
@@ -1346,10 +1335,10 @@ impl OpenAiCodexResponsesProvider {
         if codex_request_cancelled(options) {
             accumulator.record_error("OpenAI Codex request was aborted".to_owned(), true);
         }
-        let drained_items = accumulator
-            .draining
-            .then_some(accumulator.completed_indexes.len());
-        let completion = accumulator.finish();
+        let draining = accumulator.draining;
+        let result = accumulator.finish();
+        let drained_items = draining.then_some(result.output_item_count);
+        let completion = result.completion;
         if matches!(completion.stop_reason.as_deref(), Some("error" | "aborted")) {
             clear_websocket_session(&mut state);
             return Ok(completion);
@@ -1426,7 +1415,7 @@ impl OpenAiCodexResponsesProvider {
         params: RequestSseParams<'_>,
         on_text: &mut TextCallback<'_>,
         on_stream_event: &mut StreamEventCallback<'_>,
-    ) -> Result<CodexSseResult> {
+    ) -> Result<StreamResult> {
         let RequestSseParams {
             endpoint,
             request_body,
@@ -1558,12 +1547,11 @@ impl OpenAiCodexResponsesProvider {
             on_stream_event(AssistantStreamEvent::Start)?;
 
             let mut reader = CodexSseReader::new(response);
-            let mut accumulator = CodexStreamAccumulator::new(
-                grammar_tool_input_properties.clone(),
-                &self.model,
+            let mut accumulator = ResponseStream::new(
+                grammar_tool_input_properties,
+                call_context,
                 request_service_tier(options),
             );
-            accumulator.stream_started = true;
             let mut raw_hook_error = None;
             let stream_result = async {
                 while let Some(event) = reader.next_event(options.signal.as_ref()).await? {
@@ -1585,7 +1573,7 @@ impl OpenAiCodexResponsesProvider {
                         return Err(anyhow::anyhow!("OpenAI Codex stream event hook failed"));
                     }
                     accumulator.consume(payload, on_text, on_stream_event)?;
-                    if accumulator.saw_terminal_response {
+                    if accumulator.terminal {
                         break;
                     }
                 }
@@ -1612,7 +1600,7 @@ impl OpenAiCodexResponsesProvider {
             if codex_request_cancelled(options) {
                 accumulator.record_error("OpenAI Codex request was aborted".to_owned(), true);
             }
-            return Ok(accumulator.finish_with_compaction_items());
+            return Ok(accumulator.finish());
         }
 
         bail!("OpenAI Codex SSE request exhausted retries")
@@ -2621,634 +2609,7 @@ fn codex_thinking_level_key(level: ThinkingLevel) -> &'static str {
     }
 }
 
-#[derive(Default)]
-struct CodexStreamAccumulator {
-    text_by_index: BTreeMap<usize, String>,
-    content_by_index: BTreeMap<usize, PiAssistantContent>,
-    message_output_indexes: BTreeSet<usize>,
-    text_delta_indexes: BTreeSet<usize>,
-    text_callback_indexes: BTreeSet<usize>,
-    started_tool_indexes: BTreeSet<usize>,
-    calls: BTreeMap<usize, ToolCall>,
-    partial_calls: BTreeMap<usize, CodexPartialToolCall>,
-    compaction_items: Vec<Value>,
-    completed_indexes: BTreeSet<usize>,
-    draining: bool,
-    grammar_tool_input_properties: BTreeMap<String, String>,
-    saw_terminal_response: bool,
-    usage: Option<crate::runtime::ProviderUsage>,
-    model: String,
-    request_service_tier: Option<String>,
-    cost_multiplier: Option<f64>,
-    stop_reason: Option<String>,
-    response_id: Option<String>,
-    response_model: Option<String>,
-    raw_stop_reason: Option<String>,
-    error_message: Option<String>,
-    stream_error: Option<anyhow::Error>,
-    end_turn: Option<bool>,
-    diagnostics: Vec<PiAssistantMessageDiagnostic>,
-    stream_started: bool,
-}
-
-#[derive(Default)]
-struct CodexPartialToolCall {
-    call_id: String,
-    item_id: String,
-    name: String,
-    arguments: String,
-    is_custom: bool,
-    grammar_input: Option<GrammarToolInputBuffer>,
-}
-
-fn emit_codex_tool_call_start(
-    content_index: usize,
-    partial: &CodexPartialToolCall,
-    started_indexes: &mut BTreeSet<usize>,
-    on_stream_event: &mut StreamEventCallback<'_>,
-) -> Result<()> {
-    if partial.call_id.is_empty()
-        || partial.name.is_empty()
-        || !started_indexes.insert(content_index)
-    {
-        return Ok(());
-    }
-    let id = if partial.item_id.is_empty() {
-        partial.call_id.clone()
-    } else {
-        format!("{}|{}", partial.call_id, partial.item_id)
-    };
-    on_stream_event(AssistantStreamEvent::ToolCallStart {
-        content_index,
-        id,
-        name: partial.name.clone(),
-        arguments: partial.arguments.clone(),
-    })
-}
-
-impl CodexStreamAccumulator {
-    fn new(
-        grammar_tool_input_properties: BTreeMap<String, String>,
-        model: &str,
-        request_service_tier: Option<&str>,
-    ) -> Self {
-        Self {
-            grammar_tool_input_properties,
-            model: model.to_owned(),
-            request_service_tier: request_service_tier.map(str::to_owned),
-            ..Self::default()
-        }
-    }
-
-    fn record_error(&mut self, message: String, aborted: bool) {
-        self.error_message = Some(message);
-        self.stop_reason = Some(if aborted { "aborted" } else { "error" }.to_owned());
-        self.saw_terminal_response = true;
-    }
-
-    fn record_stream_error(&mut self, error: anyhow::Error, aborted: bool) {
-        self.record_error(format!("{error:#}"), aborted);
-        self.stream_error = Some(error);
-    }
-
-    /// Steering is settled by the original response's terminal event, even
-    /// when the service rejects the interrupt or sends no acknowledgement.
-    fn drain(&mut self, payload: Value) -> Result<()> {
-        let id = self.response_id.as_deref().context("missing response ID")?;
-        if payload.get("response_id").is_some_and(|value| value != id) {
-            bail!("Codex drain received an event for a different response");
-        }
-        match payload["type"].as_str() {
-            Some("response.output_item.done") => {}
-            Some("response.completed" | "response.done" | "response.incomplete") => {
-                let response = &payload["response"];
-                let interrupted = response["status"] == "incomplete"
-                    && response["incomplete_details"]["reason"] == "interrupted";
-                if response["id"] != id || !(interrupted || response["status"] == "completed") {
-                    bail!("Codex drain did not settle the active response");
-                }
-                // The accumulator also holds streamed drafts. Only a finished
-                // output item belongs to the server's continuation prefix.
-                self.partial_calls.clear();
-                self.text_by_index
-                    .retain(|index, _| self.completed_indexes.contains(index));
-                self.content_by_index
-                    .retain(|index, _| self.completed_indexes.contains(index));
-                if let Some(output) = response["output"].as_array()
-                    && output.len() > self.completed_indexes.len()
-                {
-                    bail!("Codex drain is missing completed output items");
-                }
-            }
-            Some("response.created" | "response.failed" | "response.cancelled" | "error") => {
-                bail!("Codex drain ended without a reusable response");
-            }
-            _ => return Ok(()),
-        }
-        self.consume(payload, &mut |_| Ok(()), &mut |_| Ok(()))
-    }
-
-    fn consume(
-        &mut self,
-        payload: Value,
-        on_text: &mut TextCallback<'_>,
-        on_stream_event: &mut StreamEventCallback<'_>,
-    ) -> Result<()> {
-        if payload.get("type").and_then(Value::as_str).is_some() && !self.stream_started {
-            on_stream_event(AssistantStreamEvent::Start)?;
-            self.stream_started = true;
-        }
-        match payload.get("type").and_then(Value::as_str) {
-            Some("response.created") => {
-                if let Some(response) = payload.get("response") {
-                    self.response_id = response
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    self.response_model = response
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                }
-            }
-            Some("response.output_item.added") => {
-                if let Some(item) = payload.get("item") {
-                    match item.get("type").and_then(Value::as_str) {
-                        Some("function_call" | "custom_tool_call") => {
-                            let index = output_index(&payload)?;
-                            let partial = self.partial_calls.entry(index).or_default();
-                            codex_merge_partial_tool_call(
-                                partial,
-                                item,
-                                &self.grammar_tool_input_properties,
-                            )?;
-                            emit_codex_tool_call_start(
-                                index,
-                                partial,
-                                &mut self.started_tool_indexes,
-                                on_stream_event,
-                            )?;
-                        }
-                        Some("message") => {
-                            let index = output_index(&payload)?;
-                            self.message_output_indexes.insert(index);
-                            on_stream_event(AssistantStreamEvent::TextStart {
-                                content_index: index,
-                            })?;
-                            self.content_by_index.entry(index).or_insert_with(|| {
-                                PiAssistantContent::Text(PiTextContent {
-                                    text: String::new(),
-                                    text_signature: None,
-                                })
-                            });
-                        }
-                        Some("reasoning") => {
-                            let index = output_index(&payload)?;
-                            on_stream_event(AssistantStreamEvent::ThinkingStart {
-                                content_index: index,
-                            })?;
-                            self.content_by_index.entry(index).or_insert_with(|| {
-                                PiAssistantContent::Thinking(PiThinkingContent {
-                                    thinking: String::new(),
-                                    thinking_signature: None,
-                                    redacted: None,
-                                })
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Some("response.reasoning_summary_text.delta")
-            | Some("response.reasoning_text.delta") => {
-                let index = output_index(&payload)?;
-                if let (Some(delta), Some(PiAssistantContent::Thinking(block))) = (
-                    payload.get("delta").and_then(Value::as_str),
-                    self.content_by_index.get_mut(&index),
-                ) {
-                    block.thinking.push_str(delta);
-                    if let Some(delta) = payload.get("delta").and_then(Value::as_str)
-                        && !delta.is_empty()
-                    {
-                        on_stream_event(AssistantStreamEvent::ThinkingDelta {
-                            content_index: index,
-                            delta: delta.to_owned(),
-                        })?;
-                    }
-                }
-            }
-            Some("response.reasoning_summary_part.done") => {
-                let index = output_index(&payload)?;
-                if let Some(PiAssistantContent::Thinking(block)) =
-                    self.content_by_index.get_mut(&index)
-                {
-                    block.thinking.push_str("\n\n");
-                    on_stream_event(AssistantStreamEvent::ThinkingDelta {
-                        content_index: index,
-                        delta: "\n\n".to_owned(),
-                    })?;
-                }
-            }
-            Some("response.function_call_arguments.delta") => {
-                let index = output_index(&payload)?;
-                let delta = payload
-                    .get("delta")
-                    .and_then(Value::as_str)
-                    .context("Codex Responses tool argument delta is missing delta")?;
-                if let Some(partial) = self.partial_calls.get_mut(&index)
-                    && !partial.is_custom
-                {
-                    emit_codex_tool_call_start(
-                        index,
-                        partial,
-                        &mut self.started_tool_indexes,
-                        on_stream_event,
-                    )?;
-                    partial.arguments.push_str(delta);
-                    on_stream_event(AssistantStreamEvent::ToolCallDelta {
-                        content_index: index,
-                        delta: delta.to_owned(),
-                    })?;
-                }
-            }
-            Some("response.function_call_arguments.done") => {
-                let index = output_index(&payload)?;
-                let arguments = payload
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .context("Codex Responses completed tool arguments are missing")?;
-                if let Some(partial) = self.partial_calls.get_mut(&index)
-                    && !partial.is_custom
-                {
-                    partial.arguments = arguments.to_owned();
-                }
-            }
-            Some("response.custom_tool_call_input.delta") => {
-                let index = output_index(&payload)?;
-                if let Some(partial) = self
-                    .partial_calls
-                    .get_mut(&index)
-                    .filter(|partial| partial.is_custom && !partial.name.is_empty())
-                {
-                    let delta = payload
-                        .get("delta")
-                        .and_then(Value::as_str)
-                        .context("Codex Responses custom tool input delta is missing delta")?;
-                    let input_property = self
-                        .grammar_tool_input_properties
-                        .get(&partial.name)
-                        .map(String::as_str)
-                        .unwrap_or("input");
-                    let buffer = partial.grammar_input.get_or_insert_default();
-                    if let Some(json_delta) =
-                        append_grammar_tool_input_json_delta(buffer, input_property, delta)?
-                    {
-                        emit_codex_tool_call_start(
-                            index,
-                            partial,
-                            &mut self.started_tool_indexes,
-                            on_stream_event,
-                        )?;
-                        partial.arguments.push_str(&json_delta);
-                        on_stream_event(AssistantStreamEvent::ToolCallDelta {
-                            content_index: index,
-                            delta: json_delta,
-                        })?;
-                    }
-                }
-            }
-            Some("response.custom_tool_call_input.done") => {
-                let index = output_index(&payload)?;
-                if let Some(partial) = self
-                    .partial_calls
-                    .get_mut(&index)
-                    .filter(|partial| partial.is_custom && !partial.name.is_empty())
-                {
-                    let final_input = payload.get("input").and_then(Value::as_str);
-                    let input_property = self
-                        .grammar_tool_input_properties
-                        .get(&partial.name)
-                        .map(String::as_str)
-                        .unwrap_or("input");
-                    let buffer = partial.grammar_input.get_or_insert_default();
-                    if let Some(json_delta) =
-                        close_grammar_tool_input_json(buffer, input_property, final_input)?
-                    {
-                        emit_codex_tool_call_start(
-                            index,
-                            partial,
-                            &mut self.started_tool_indexes,
-                            on_stream_event,
-                        )?;
-                        partial.arguments.push_str(&json_delta);
-                        on_stream_event(AssistantStreamEvent::ToolCallDelta {
-                            content_index: index,
-                            delta: json_delta,
-                        })?;
-                    }
-                }
-            }
-            Some("response.output_text.delta") | Some("response.refusal.delta") => {
-                if let Some(delta) = payload.get("delta").and_then(Value::as_str)
-                    && !delta.is_empty()
-                {
-                    let index = output_index(&payload)?;
-                    if !self.message_output_indexes.contains(&index) {
-                        return Ok(());
-                    }
-                    self.text_by_index.entry(index).or_default().push_str(delta);
-                    self.text_delta_indexes.insert(index);
-                    if let Some(PiAssistantContent::Text(block)) =
-                        self.content_by_index.get_mut(&index)
-                    {
-                        block.text.push_str(delta);
-                    }
-                    on_text(delta)?;
-                    on_stream_event(AssistantStreamEvent::TextDelta {
-                        content_index: index,
-                        delta: delta.to_owned(),
-                    })?;
-                }
-            }
-            Some("response.output_item.done") => {
-                let index = output_index(&payload)?;
-                self.completed_indexes.insert(index);
-                if let Some(item) = payload.get("item") {
-                    if item.get("type").and_then(Value::as_str) == Some("compaction") {
-                        self.compaction_items.push(item.clone());
-                    }
-                    match item.get("type").and_then(Value::as_str) {
-                        Some("function_call" | "custom_tool_call") => {
-                            let partial = self.partial_calls.remove(&index);
-                            let call = match response_tool_call(
-                                item,
-                                partial.as_ref(),
-                                &self.grammar_tool_input_properties,
-                            ) {
-                                Ok(call) => call,
-                                Err(error) => {
-                                    if let Some(partial) = partial {
-                                        self.partial_calls.insert(index, partial);
-                                    }
-                                    return Err(error);
-                                }
-                            };
-                            emit_codex_tool_call_start(
-                                index,
-                                &CodexPartialToolCall {
-                                    call_id: call.id.clone(),
-                                    name: call.name.clone(),
-                                    arguments: String::new(),
-                                    ..CodexPartialToolCall::default()
-                                },
-                                &mut self.started_tool_indexes,
-                                on_stream_event,
-                            )?;
-                            on_stream_event(AssistantStreamEvent::ToolCallEnd {
-                                content_index: index,
-                                id: call.id.clone(),
-                                name: call.name.clone(),
-                                arguments: call.input.clone(),
-                                arguments_error: call.arguments_error.clone(),
-                            })?;
-                            self.content_by_index
-                                .insert(index, super::openai::response_tool_content(&call, item));
-                            self.calls.insert(index, call);
-                        }
-                        Some("message") => {
-                            let final_text = response_message_text(item);
-                            if !self.text_delta_indexes.contains(&index)
-                                && self.text_callback_indexes.insert(index)
-                                && !final_text.is_empty()
-                            {
-                                on_text(&final_text)?;
-                            }
-                            on_stream_event(AssistantStreamEvent::TextEnd {
-                                content_index: index,
-                                content: final_text.clone(),
-                            })?;
-                            self.text_by_index.insert(index, final_text.clone());
-                            self.content_by_index.insert(
-                                index,
-                                super::openai::response_text_content(item, final_text),
-                            );
-                        }
-                        Some("reasoning") => {
-                            let fallback = match self.content_by_index.get(&index) {
-                                Some(PiAssistantContent::Thinking(block)) => {
-                                    block.thinking.as_str()
-                                }
-                                _ => "",
-                            };
-                            self.content_by_index.insert(
-                                index,
-                                super::openai::response_thinking_content(item, fallback)?,
-                            );
-                            if let Some(PiAssistantContent::Thinking(block)) =
-                                self.content_by_index.get(&index)
-                            {
-                                on_stream_event(AssistantStreamEvent::ThinkingEnd {
-                                    content_index: index,
-                                    content: block.thinking.clone(),
-                                })?;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            Some("response.done") | Some("response.completed") | Some("response.incomplete") => {
-                let response = payload
-                    .get("response")
-                    .context("Codex terminal event is missing its response")?;
-                self.usage = response.get("usage").and_then(codex_responses_usage);
-                let response_service_tier = response.get("service_tier").and_then(Value::as_str);
-                self.cost_multiplier = codex_service_tier_cost_multiplier(
-                    &self.model,
-                    resolve_codex_service_tier(
-                        response_service_tier,
-                        self.request_service_tier.as_deref(),
-                    ),
-                );
-                let status = response.get("status").and_then(Value::as_str);
-                let incomplete_reason = response
-                    .get("incomplete_details")
-                    .and_then(|details| details.get("reason"))
-                    .and_then(Value::as_str);
-                if let Some(model) = response.get("model").and_then(Value::as_str) {
-                    self.response_model = Some(model.to_owned());
-                }
-                self.raw_stop_reason = super::openai::raw_responses_stop_reason(
-                    normalized_codex_status(status),
-                    incomplete_reason,
-                );
-                self.end_turn = response.get("end_turn").and_then(Value::as_bool);
-                let reason = if self.draining {
-                    Ok(if self.content_by_index.is_empty() {
-                        "steered"
-                    } else {
-                        "stop"
-                    })
-                } else {
-                    map_terminal_stop_reason(status, incomplete_reason)
-                };
-                match reason {
-                    Ok(mapped_reason) => {
-                        self.stop_reason = Some(
-                            if mapped_reason == "stop"
-                                && (!self.calls.is_empty() || !self.partial_calls.is_empty())
-                            {
-                                "toolUse".to_owned()
-                            } else {
-                                mapped_reason.to_owned()
-                            },
-                        );
-                    }
-                    Err(error) => self.record_error(format!("{error:#}"), false),
-                }
-                if let Some(id) = response.get("id").and_then(Value::as_str) {
-                    self.response_id = Some(id.to_owned());
-                }
-                super::openai::backfill_response_reasoning_signatures(
-                    &mut self.content_by_index,
-                    response,
-                );
-                self.diagnostics
-                    .extend(super::openai::responses_input_transformation_diagnostics(
-                        response.get("input_transformations"),
-                    ));
-                self.saw_terminal_response = true;
-            }
-            Some("response.failed") | Some("error") => {
-                if let Some(response) = payload.get("response") {
-                    if let Some(status) = response.get("status").and_then(Value::as_str) {
-                        self.raw_stop_reason = Some(status.to_owned());
-                    }
-                    if let Some(id) = response.get("id").and_then(Value::as_str) {
-                        self.response_id = Some(id.to_owned());
-                    }
-                    if let Some(model) = response.get("model").and_then(Value::as_str) {
-                        self.response_model = Some(model.to_owned());
-                    }
-                    self.usage = response.get("usage").and_then(codex_responses_usage);
-                    let response_service_tier =
-                        response.get("service_tier").and_then(Value::as_str);
-                    self.cost_multiplier = codex_service_tier_cost_multiplier(
-                        &self.model,
-                        resolve_codex_service_tier(
-                            response_service_tier,
-                            self.request_service_tier.as_deref(),
-                        ),
-                    );
-                }
-                let error = codex_api_error(&payload)
-                    .map(|error| error.message)
-                    .unwrap_or_else(|| "An unknown error occurred".to_owned());
-                self.record_error(error, false);
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> Completion {
-        self.finish_with_compaction_items().completion
-    }
-
-    fn finish_with_compaction_items(mut self) -> CodexSseResult {
-        if !self.saw_terminal_response {
-            self.record_error(
-                "OpenAI Codex Responses stream ended before a terminal response event".to_owned(),
-                false,
-            );
-        }
-        if self.stop_reason.as_deref() == Some("toolUse")
-            && let Some((index, partial)) = self.partial_calls.first_key_value()
-        {
-            let message = format!(
-                "OpenAI Codex Responses stream completed with an unfinished tool call: {} at output index {index}",
-                if partial.name.is_empty() {
-                    "<unknown>"
-                } else {
-                    &partial.name
-                }
-            );
-            self.record_error(message, false);
-        }
-        if self.error_message.is_some() {
-            self.finish_partial_tool_calls();
-        }
-        CodexSseResult {
-            completion: Completion {
-                text: self.text_by_index.into_values().collect(),
-                tool_calls: self.calls.into_values().collect(),
-                usage: self.usage,
-                cost_multiplier: self.cost_multiplier,
-                stop_reason: self.stop_reason,
-                response_id: self.response_id,
-                content: self.content_by_index.into_values().collect(),
-                response_model: self.response_model,
-                raw_stop_reason: self.raw_stop_reason,
-                error_message: self.error_message,
-                stream_error: self.stream_error,
-                end_turn: self.end_turn,
-                diagnostics: self.diagnostics,
-                ..Completion::default()
-            },
-            compaction_items: self.compaction_items,
-            output_item_count: self.completed_indexes.len(),
-        }
-    }
-
-    fn finish_partial_tool_calls(&mut self) {
-        for (index, partial) in std::mem::take(&mut self.partial_calls) {
-            if partial.call_id.is_empty() || partial.name.is_empty() {
-                continue;
-            }
-            let item_type = if partial.is_custom {
-                "custom_tool_call"
-            } else {
-                "function_call"
-            };
-            let item = json!({
-                "type": item_type,
-                "id": partial.item_id.as_str(),
-                "call_id": partial.call_id.as_str(),
-                "name": partial.name.as_str(),
-                "arguments": ""
-            });
-            let Ok(call) =
-                response_tool_call(&item, Some(&partial), &self.grammar_tool_input_properties)
-            else {
-                continue;
-            };
-            self.content_by_index
-                .insert(index, super::openai::response_tool_content(&call, &item));
-            self.calls.insert(index, call);
-        }
-    }
-}
-
-fn resolve_codex_service_tier<'a>(
-    response_tier: Option<&'a str>,
-    request_tier: Option<&'a str>,
-) -> Option<&'a str> {
-    if response_tier == Some("default") && matches!(request_tier, Some("flex" | "priority")) {
-        return request_tier;
-    }
-    response_tier.or(request_tier)
-}
-
-fn codex_service_tier_cost_multiplier(model: &str, service_tier: Option<&str>) -> Option<f64> {
-    match service_tier {
-        Some("flex") => Some(0.5),
-        Some("priority" | "fast") if model == "gpt-5.5" => Some(2.5),
-        Some("priority" | "fast") => Some(2.0),
-        _ => None,
-    }
-}
-
-fn codex_api_error(payload: &Value) -> Option<CodexApiError> {
+pub(super) fn codex_api_error(payload: &Value) -> Option<CodexApiError> {
     let event_type = payload.get("type").and_then(Value::as_str)?;
     if event_type == "response.failed" {
         let error = payload
@@ -3778,276 +3139,6 @@ fn normalize_call_id(id: &str) -> String {
         .to_owned()
 }
 
-fn output_index(payload: &Value) -> Result<usize> {
-    payload
-        .get("output_index")
-        .and_then(Value::as_u64)
-        .map(|index| index as usize)
-        .context("Codex output item is missing its index")
-}
-
-fn map_terminal_stop_reason(
-    status: Option<&str>,
-    incomplete_reason: Option<&str>,
-) -> Result<&'static str> {
-    let status = normalized_codex_status(status);
-    match status {
-        Some("completed" | "queued" | "in_progress") | None => Ok("stop"),
-        Some("incomplete") if incomplete_reason == Some("max_output_tokens") => Ok("length"),
-        Some("incomplete") => bail!("{}", codex_incomplete_error(incomplete_reason)),
-        Some("failed" | "cancelled") => bail!("An unknown error occurred"),
-        Some(other) => bail!("unknown OpenAI Codex response status {other:?}"),
-    }
-}
-
-fn codex_incomplete_error(reason: Option<&str>) -> String {
-    match reason {
-        Some(reason) => format!("Response incomplete: {reason}"),
-        None => "Response incomplete without a provider reason".to_owned(),
-    }
-}
-
-fn normalized_codex_status(status: Option<&str>) -> Option<&str> {
-    match status {
-        Some("completed" | "incomplete" | "failed" | "cancelled" | "queued" | "in_progress") => {
-            status
-        }
-        _ => None,
-    }
-}
-
-fn codex_responses_usage(value: &Value) -> Option<crate::runtime::ProviderUsage> {
-    if !value.is_object() {
-        return None;
-    }
-    let input_tokens = value
-        .get("input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let output_tokens = value
-        .get("output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let details = value.get("input_tokens_details");
-    let cache_read_tokens = details
-        .and_then(|details| details.get("cached_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let cache_write_tokens = details
-        .and_then(|details| details.get("cache_write_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    Some(crate::runtime::ProviderUsage {
-        input_tokens: input_tokens
-            .saturating_sub(cache_read_tokens)
-            .saturating_sub(cache_write_tokens),
-        output_tokens,
-        cache_read_tokens,
-        cache_write_tokens,
-        cost: None,
-        cache_write_1h_tokens: None,
-        reasoning_tokens: Some(
-            value
-                .get("output_tokens_details")
-                .and_then(|details| details.get("reasoning_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or_default(),
-        ),
-        total_tokens: value
-            .get("total_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or_default(),
-    })
-}
-
-fn codex_merge_partial_tool_call(
-    partial: &mut CodexPartialToolCall,
-    item: &Value,
-    grammar_tool_input_properties: &BTreeMap<String, String>,
-) -> Result<()> {
-    if let Some(value) = item.get("call_id").and_then(Value::as_str) {
-        partial.call_id = value.to_owned();
-    }
-    if let Some(value) = item.get("id").and_then(Value::as_str) {
-        partial.item_id = value.to_owned();
-    }
-    if let Some(value) = item.get("name").and_then(Value::as_str) {
-        partial.name = value.to_owned();
-    }
-    match item.get("type").and_then(Value::as_str) {
-        Some("custom_tool_call") => {
-            partial.is_custom = true;
-            if partial.grammar_input.is_none() {
-                let input_property = grammar_tool_input_properties
-                    .get(&partial.name)
-                    .map(String::as_str)
-                    .unwrap_or("input");
-                let initial_input = match item.get("input") {
-                    Some(Value::String(input)) => input.as_str(),
-                    Some(Value::Null) | None => "",
-                    Some(other) => {
-                        bail!("Codex Responses custom tool input must be a string, got {other}")
-                    }
-                };
-                let mut buffer = GrammarToolInputBuffer::default();
-                if let Some(json_delta) = append_grammar_tool_input_json_delta(
-                    &mut buffer,
-                    input_property,
-                    initial_input,
-                )? {
-                    partial.arguments.push_str(&json_delta);
-                }
-                partial.grammar_input = Some(buffer);
-            }
-        }
-        Some("function_call") => {
-            if let Some(value) = item.get("arguments").and_then(Value::as_str)
-                && !value.is_empty()
-            {
-                partial.arguments = value.to_owned();
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-fn response_tool_call(
-    item: &Value,
-    partial: Option<&CodexPartialToolCall>,
-    grammar_tool_input_properties: &BTreeMap<String, String>,
-) -> Result<ToolCall> {
-    let is_custom = item.get("type").and_then(Value::as_str) == Some("custom_tool_call")
-        || partial.is_some_and(|partial| partial.is_custom);
-    let call_id = item
-        .get("call_id")
-        .and_then(Value::as_str)
-        .filter(|call_id| !call_id.is_empty())
-        .or_else(|| {
-            partial
-                .map(|partial| partial.call_id.as_str())
-                .filter(|id| !id.is_empty())
-        })
-        .with_context(|| {
-            if is_custom {
-                "Codex custom tool call is missing call_id"
-            } else {
-                "Codex function call is missing call_id"
-            }
-        })?;
-    let name = item
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .or_else(|| {
-            partial
-                .map(|partial| partial.name.as_str())
-                .filter(|name| !name.is_empty())
-        })
-        .with_context(|| {
-            if is_custom {
-                "Codex custom tool call is missing name"
-            } else {
-                "Codex function call is missing name"
-            }
-        })?;
-    if is_custom {
-        let input_property = grammar_tool_input_properties
-            .get(name)
-            .map(String::as_str)
-            .unwrap_or("input");
-        let final_input = match item.get("input") {
-            Some(Value::String(input)) => Some(input.as_str()),
-            Some(Value::Null) | None => None,
-            Some(other) => bail!("Codex Responses custom tool input must be a string, got {other}"),
-        };
-        let mut buffer = partial
-            .and_then(|partial| partial.grammar_input.clone())
-            .unwrap_or_default();
-        let mut serialized_arguments = partial
-            .map(|partial| partial.arguments.clone())
-            .unwrap_or_default();
-        if let Some(json_delta) =
-            close_grammar_tool_input_json(&mut buffer, input_property, final_input)?
-        {
-            serialized_arguments.push_str(&json_delta);
-        }
-        let (input, arguments_error) = if serialized_arguments.is_empty() {
-            (json!({(input_property): buffer.input()}), None)
-        } else {
-            parse_tool_call_arguments(&serialized_arguments)
-        };
-        let item_id = item
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .or_else(|| {
-                partial
-                    .map(|partial| partial.item_id.as_str())
-                    .filter(|id| !id.is_empty())
-            });
-        let id = item_id.map_or_else(
-            || call_id.to_owned(),
-            |item_id| format!("{call_id}|{item_id}"),
-        );
-        return Ok(ToolCall {
-            id,
-            name: name.to_owned(),
-            input,
-            arguments_error,
-        });
-    }
-    let arguments = item
-        .get("arguments")
-        .filter(|arguments| !arguments.is_null());
-    let (input, arguments_error) = match arguments {
-        Some(Value::String(arguments)) if !arguments.trim().is_empty() => {
-            parse_tool_call_arguments(arguments)
-        }
-        Some(Value::Object(_) | Value::Array(_))
-        | Some(Value::Bool(_))
-        | Some(Value::Number(_)) => {
-            normalize_tool_call_arguments(arguments.expect("matched Some").clone())
-        }
-        Some(Value::String(_)) | Some(Value::Null) | None => {
-            if let Some(arguments) = partial.map(|partial| partial.arguments.as_str())
-                && !arguments.trim().is_empty()
-            {
-                parse_tool_call_arguments(arguments)
-            } else {
-                (json!({}), None)
-            }
-        }
-    };
-    let id = match item.get("id").and_then(Value::as_str) {
-        Some(item_id) if !item_id.is_empty() => format!("{call_id}|{item_id}"),
-        _ => call_id.to_owned(),
-    };
-    Ok(ToolCall {
-        id,
-        name: name.to_owned(),
-        input,
-        arguments_error,
-    })
-}
-
-fn response_message_text(item: &Value) -> String {
-    item.get("content")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|block| {
-            let content = if block.get("type").and_then(Value::as_str) == Some("output_text") {
-                block.get("text")
-            } else {
-                block.get("refusal")
-            };
-            content.and_then(Value::as_str)
-        })
-        .collect::<Vec<_>>()
-        .join("")
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -4064,6 +3155,7 @@ mod tests {
     use crate::runtime::{
         AssistantStreamEvent, ModelSpeed, ProviderHttpRequest, ProviderHttpResponse,
         ProviderResponse, ProviderResponseBody, ProviderTransport,
+        model::ToolCall,
         model_catalog::{ModelCapabilities, ModelCost},
     };
 
