@@ -585,10 +585,7 @@ fn session_picker_state() -> SessionPicker {
 }
 
 fn settings_picker_state() -> SettingsPicker {
-    SettingsPicker {
-        items: Vec::new(),
-        selected: 0,
-    }
+    SettingsPicker::new(Vec::new(), 0)
 }
 
 /// The screen row the first row containing `marker` paints on.
@@ -1048,10 +1045,7 @@ fn a_short_dock_keeps_the_selected_model_and_setting_on_their_mouse_rows() {
     app.model_picker = None;
     let mut items = vec![SettingsRow::ThinkingLevel; 14];
     items.push(SettingsRow::TuiMode);
-    app.settings_picker = Some(SettingsPicker {
-        items,
-        selected: 14,
-    });
+    app.settings_picker = Some(SettingsPicker::new(items, 14));
     let (rows, drawn) = draw_rows(&app, &[], 80, 11);
     let row = usize::from(picker_item_row(&drawn, 14));
     assert!(rows[row].contains(SettingsRow::TuiMode.label()), "{rows:?}");
@@ -1225,12 +1219,16 @@ fn a_second_press_on_the_selected_row_activates_the_picker() {
     );
 
     let mut app = scrollable_app();
-    app.settings_picker = Some(SettingsPicker {
-        items: vec![SettingsRow::ThinkingLevel, SettingsRow::TuiMode],
-        selected: 0,
-    });
-    let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
-    let row = picker_item_row(&drawn, 1);
+    open_settings_picker(&mut app);
+    for ch in "image".chars() {
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            80,
+        );
+    }
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+    let row = picker_row(&rows, SettingsRow::ShowImages.label()) as u16;
     assert!(matches!(
         picker_mouse_action(&mut app, &drawn, press, row),
         Some(Action::None)
@@ -1238,9 +1236,9 @@ fn a_second_press_on_the_selected_row_activates_the_picker() {
     assert!(
         matches!(
             picker_mouse_action(&mut app, &drawn, press, row),
-            Some(Action::Settings(SettingsRow::TuiMode))
+            Some(Action::Settings(SettingsRow::ShowImages))
         ),
-        "the second press changes the selected setting"
+        "the second press changes the setting shown on the filtered row"
     );
 }
 

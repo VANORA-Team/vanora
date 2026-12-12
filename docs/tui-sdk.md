@@ -43,6 +43,13 @@ Vanora's TUI uses the SDK runtime in both screen modes, delegating custom panel
 layout through the frame callback, mounting a shared list for the theme picker,
 and rendering plugin views as SDK popups.
 
+Open `/settings` and type to filter setting names. Search ignores case and
+matches letters in order, so `img` matches **Image width**. Separate words
+with spaces or `/` to match them in any order, such as `width image`.
+Use `↑`/`↓` or `PgUp`/`PgDn` to navigate and `Enter` to change a value or
+open a submenu. `Space` also activates the selection when the search is empty.
+`Esc` returns from a submenu with the search intact or closes the settings list.
+
 **TUI margins** in `/settings` (`tuiMargins` in `settings.json`) sets the outer
 inset in terminal cells. `0` places the frame at the terminal edges. `1` leaves
 one column on each side and one row above and below. The setting ranges from

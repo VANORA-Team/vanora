@@ -105,39 +105,60 @@ fn settings_picker_survives_child_picker_cancel() {
 }
 
 #[test]
+fn settings_search_only_activates_visible_matches() {
+    init_test_theme();
+    let mut app = test_app();
+    app.settings_picker = Some(SettingsPicker::new(
+        vec![SettingsRow::AutoRetry, SettingsRow::QuietStartup],
+        0,
+    ));
+    let press = |app: &mut App, code| handle_key(app, KeyEvent::new(code, KeyModifiers::NONE), 80);
+    for ch in "ST qt!".chars() {
+        assert!(matches!(press(&mut app, KeyCode::Char(ch)), Action::None));
+    }
+    let (rows, drawn) = draw_rows(&app, &[], 80, 24);
+    assert!(rows.iter().any(|row| row.contains("ST qt!")));
+    assert!(drawn.picker.items.is_empty());
+    assert!(matches!(press(&mut app, KeyCode::Enter), Action::None));
+
+    press(&mut app, KeyCode::Backspace);
+    assert!(matches!(
+        press(&mut app, KeyCode::Enter),
+        Action::Settings(SettingsRow::QuietStartup)
+    ));
+    handle_key(
+        &mut app,
+        KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        80,
+    );
+    assert!(matches!(
+        press(&mut app, KeyCode::Char(' ')),
+        Action::Settings(SettingsRow::AutoRetry)
+    ));
+}
+
+#[test]
 fn settings_theme_submenu_receives_keys_until_it_closes() {
     init_test_theme();
     let mut app = test_app();
     open_settings_picker(&mut app);
-    let settings = app.settings_picker.as_mut().expect("settings open");
-    settings.selected = settings
-        .items
-        .iter()
-        .position(|row| *row == SettingsRow::Theme)
-        .expect("the settings list offers the theme row");
-    assert!(matches!(
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            80
-        ),
-        Action::None
-    ));
+    let press = |app: &mut App, code| handle_key(app, KeyEvent::new(code, KeyModifiers::NONE), 80);
+    for ch in "th".chars() {
+        press(&mut app, KeyCode::Char(ch));
+    }
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Left);
+    assert!(matches!(press(&mut app, KeyCode::Enter), Action::None));
     assert!(app.theme_picker.is_some(), "the theme submenu opens");
     assert!(app.settings_picker.is_some(), "settings stays underneath");
 
-    assert!(matches!(
-        handle_key(
-            &mut app,
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
-            80
-        ),
-        Action::None
-    ));
+    assert!(!route_bracketed_paste(&mut app, "ignored"));
+    assert!(matches!(press(&mut app, KeyCode::Esc), Action::None));
     assert!(app.theme_picker.is_none(), "Esc closes the theme submenu");
+    press(&mut app, KeyCode::Enter);
     assert!(
-        app.settings_picker.is_some(),
-        "Esc returns to the settings list, not out of it"
+        app.theme_picker.is_some(),
+        "the same filtered row stays selected"
     );
 }
 
@@ -239,13 +260,13 @@ fn settings_rows_show_current_values_and_hide_remote_view_only_actions() {
 fn compaction_threshold_uses_a_draft_until_confirmed() {
     let mut app = test_app();
     app.compaction_trigger_percent = Some(85);
-    app.settings_picker = Some(SettingsPicker {
-        items: vec![
+    app.settings_picker = Some(SettingsPicker::new(
+        vec![
             SettingsRow::AutoCompaction,
             SettingsRow::CompactionThreshold,
         ],
-        selected: 1,
-    });
+        1,
+    ));
     app.compaction_threshold_draft = Some(CompactionThresholdDraft { percent: Some(85) });
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
 

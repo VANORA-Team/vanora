@@ -2213,7 +2213,7 @@ fn active_picker(app: &App, hits: &PickerMouseHits) -> Option<PickerMouseTarget>
     if app.warnings_picker.is_some() {
         return Some(PickerMouseTarget::Warnings);
     }
-    if app.settings_picker.is_some() {
+    if app.settings_picker.is_some() && app.theme_picker.is_none() {
         return Some(PickerMouseTarget::Settings);
     }
     if app.trust_picker.is_some() {
@@ -2367,7 +2367,7 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
         PickerMouseTarget::Settings => app
             .settings_picker
             .as_ref()
-            .map(|picker| picker.items.len()),
+            .map(|picker| picker.filtered.len()),
         PickerMouseTarget::Trust => app
             .trust_picker
             .as_ref()
@@ -3667,11 +3667,10 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
     // The theme selector opens from this picker and leaves it underneath, so it must receive keys
     // until it closes; otherwise this branch would consume its navigation and cancel.
     if app.theme_picker.is_none()
-        && let Some(mut picker) = app.settings_picker.take()
+        && let Some(picker) = app.settings_picker.as_mut()
     {
         let key = remap_selection_key(&keymap, &key);
         if let Some(draft) = app.frame_margins_draft.as_mut() {
-            app.settings_picker = Some(picker);
             match key.code {
                 KeyCode::Left => draft.adjust_size(false),
                 KeyCode::Right => draft.adjust_size(true),
@@ -3685,7 +3684,6 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             return Action::None;
         }
         if let Some(draft) = app.compaction_threshold_draft.as_mut() {
-            app.settings_picker = Some(picker);
             match key.code {
                 KeyCode::Left => draft.adjust(-1),
                 KeyCode::Right => draft.adjust(1),
@@ -3704,61 +3702,52 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             }
             return Action::None;
         }
-        let len = picker.items.len();
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+        let len = picker.filtered.len();
+        // Space changes a setting until the user starts typing a multi-word query.
+        let code = match key.code {
+            KeyCode::Char(' ') if picker.query.is_empty() && key.modifiers.is_empty() => {
+                KeyCode::Enter
+            }
+            code => code,
+        };
+        match code {
+            KeyCode::Up if len > 0 => {
                 picker.selected = if picker.selected == 0 {
                     len - 1
                 } else {
                     picker.selected - 1
                 };
             }
-            KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+            KeyCode::Down if len > 0 => {
                 picker.selected = (picker.selected + 1) % len;
             }
             KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(10),
             KeyCode::PageDown => {
                 picker.selected = (picker.selected + 10).min(len.saturating_sub(1));
             }
-            KeyCode::Home => picker.selected = 0,
-            KeyCode::End => picker.selected = len.saturating_sub(1),
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                if let Some(row) = picker.items.get(picker.selected).copied() {
+            KeyCode::Home if picker.query.is_empty() => picker.selected = 0,
+            KeyCode::End if picker.query.is_empty() => picker.selected = len.saturating_sub(1),
+            KeyCode::Enter => {
+                if let Some(row) = picker.filtered.get(picker.selected).copied() {
                     match row {
-                        SettingsRow::Model => {
-                            app.settings_picker = Some(picker);
-                            open_model_picker(app);
-                            return Action::None;
-                        }
+                        SettingsRow::Model => open_model_picker(app),
                         SettingsRow::Theme => {
-                            app.settings_picker = Some(picker);
                             handle_tui_theme_command(app, "/theme");
-                            return Action::None;
                         }
-                        SettingsRow::ModelThinking => {
-                            app.settings_picker = Some(picker);
-                            open_model_thinking_picker(app);
-                            return Action::None;
-                        }
-                        SettingsRow::Warnings => {
-                            app.settings_picker = Some(picker);
-                            open_warnings_picker(app);
-                            return Action::None;
-                        }
-                        _ => {
-                            app.settings_picker = Some(picker);
-                            return Action::Settings(row);
-                        }
+                        SettingsRow::ModelThinking => open_model_thinking_picker(app),
+                        SettingsRow::Warnings => open_warnings_picker(app),
+                        _ => return Action::Settings(row),
                     }
                 }
             }
-            KeyCode::Esc | KeyCode::Char('q') => {
+            KeyCode::Esc => {
+                app.settings_picker = None;
                 app.status = "Settings closed".to_owned();
-                return Action::None;
             }
-            _ => {}
+            _ => picker.edit_query(|query| {
+                edit_query_line(query, &mut app.prompt_kill_ring, &keymap, &key)
+            }),
         }
-        app.settings_picker = Some(picker);
         return Action::None;
     }
 

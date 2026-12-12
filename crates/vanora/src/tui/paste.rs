@@ -11,6 +11,7 @@ pub(crate) enum BracketedPasteTarget {
     GoalEditor,
     Mcp(u64, mcp_picker::TextField),
     ModelPicker,
+    SettingsQuery,
     ScopedModels,
     SessionQuery(u64),
     SessionRename(u64, SessionId),
@@ -121,7 +122,8 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
         || app.permission_preset_picker.is_some()
         || app.thinking_picker.is_some()
         || app.model_thinking_picker.is_some()
-        || app.settings_picker.is_some()
+        || app.frame_margins_draft.is_some()
+        || app.compaction_threshold_draft.is_some()
         || app.warnings_picker.is_some()
         || app.trust_picker.is_some()
         || app.local_workspace_trust.is_some()
@@ -137,6 +139,9 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
         || app.tool_detail_focus.is_some()
     {
         return BracketedPasteTarget::Ignored;
+    }
+    if app.settings_picker.is_some() {
+        return Target::SettingsQuery;
     }
     if current_question_key(app).is_some() {
         return BracketedPasteTarget::Interaction;
@@ -207,6 +212,18 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
                         true
                     },
                 );
+            }
+            false
+        }
+        BracketedPasteTarget::SettingsQuery => {
+            let pasted = single_line_paste(text);
+            if !pasted.is_empty()
+                && let Some(picker) = app.settings_picker.as_mut()
+            {
+                picker.edit_query(|query| {
+                    query.insert(&pasted);
+                    true
+                });
             }
             false
         }
@@ -305,6 +322,7 @@ pub(crate) fn focused_clipboard_text(
             (field.label(), value)
         }
         Target::ModelPicker => ("model search", &app.model_picker.as_ref()?.query),
+        Target::SettingsQuery => ("settings search", &app.settings_picker.as_ref()?.query),
         Target::ScopedModels => ("model scope search", &app.scoped_models_query),
         Target::SessionQuery(_) | Target::SessionRename(..) => {
             let picker = app.session_picker.as_ref()?;

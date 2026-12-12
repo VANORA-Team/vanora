@@ -1570,6 +1570,7 @@ pub(crate) fn clipboard_paste_target(app: &App) -> Option<ClipboardPasteTarget> 
         )),
         Target::HistorySearch
         | Target::Search
+        | Target::SettingsQuery
         | Target::HostPath
         | Target::HostInvitation
         | Target::HostAdvanced(_) => Some(ClipboardPasteTarget::Editor(target)),
@@ -3122,8 +3123,7 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
 }
 
 pub(crate) fn open_settings_picker(app: &mut App) {
-    let items = available_settings_rows(app);
-    app.settings_picker = Some(SettingsPicker { items, selected: 0 });
+    app.settings_picker = Some(SettingsPicker::new(available_settings_rows(app), 0));
     app.frame_margins_draft = None;
     app.compaction_threshold_draft = None;
     app.cancel_prompt_autocomplete();

@@ -276,8 +276,8 @@ pub(super) fn overlay_cases() -> Vec<(String, App)> {
         push(
             format!("settings picker selected {label}"),
             app_with(|app| {
-                app.settings_picker = Some(SettingsPicker {
-                    items: vec![
+                app.settings_picker = Some(SettingsPicker::new(
+                    vec![
                         SettingsRow::Model,
                         SettingsRow::ThinkingLevel,
                         SettingsRow::Theme,
@@ -287,26 +287,21 @@ pub(super) fn overlay_cases() -> Vec<(String, App)> {
                         SettingsRow::FollowUpMode,
                     ],
                     selected,
-                });
+                ));
             }),
         );
     }
     push(
         "settings picker with no items".to_owned(),
-        app_with(|app| {
-            app.settings_picker = Some(SettingsPicker {
-                items: Vec::new(),
-                selected: 0,
-            })
-        }),
+        app_with(|app| app.settings_picker = Some(SettingsPicker::new(Vec::new(), 0))),
     );
     push(
         "settings picker hidden behind the theme picker".to_owned(),
         app_with(|app| {
-            app.settings_picker = Some(SettingsPicker {
-                items: vec![SettingsRow::Model, SettingsRow::Theme],
-                selected: 1,
-            });
+            app.settings_picker = Some(SettingsPicker::new(
+                vec![SettingsRow::Model, SettingsRow::Theme],
+                1,
+            ));
             app.theme_picker = Some(ThemePicker::new(
                 vec!["dark".to_owned(), "light".to_owned()],
                 0,
@@ -527,10 +522,10 @@ pub(super) fn overlay_cases() -> Vec<(String, App)> {
                 text: "label".to_owned(),
                 cursor: 5,
             });
-            app.settings_picker = Some(SettingsPicker {
-                items: vec![SettingsRow::Model, SettingsRow::Theme],
-                selected: 0,
-            });
+            app.settings_picker = Some(SettingsPicker::new(
+                vec![SettingsRow::Model, SettingsRow::Theme],
+                0,
+            ));
             app.current_model_value = Some("test-provider/model-1".to_owned());
             app.model_picker =
                 Some(app.model_picker_with(model_items(4), LineEditor::at_end("model"), 3));
@@ -562,14 +557,14 @@ pub(super) fn overlay_cases() -> Vec<(String, App)> {
                         owner_only: false,
                     },
                 });
-            app.settings_picker = Some(SettingsPicker {
-                items: vec![
+            app.settings_picker = Some(SettingsPicker::new(
+                vec![
                     SettingsRow::Theme,
                     SettingsRow::AutoRetry,
                     SettingsRow::FollowUpMode,
                 ],
-                selected: 2,
-            });
+                2,
+            ));
             app.session_picker = Some(session_picker_state(session_items(2), 0, None));
             login::open_test_auth_type_panel(app);
         }),

@@ -5,6 +5,7 @@ use super::picker::{
     PickerBlock, PickerHint, SELECT_CURSOR, dim_row, header_row, hint_row, primary_display_keys,
     select_row,
 };
+use super::rows::{query_row_runs, runs_row};
 use crate::tui::widgets::text;
 use crate::tui::{App, display_width, keymap, settings_row_value, theme};
 use ratatui::text::Line;
@@ -82,22 +83,15 @@ pub(super) fn settings_description_lines(description: &str, width: u16) -> Vec<S
         .collect()
 }
 
-/// The settings footer: pi names `Space` beside the confirm key because the settings list changes
-/// a value on either of them.
-fn settings_hint_content(app: &App) -> String {
+fn settings_hint_content(app: &App, query_empty: bool) -> String {
     let keymap = app.keymap.current();
+    let confirm = primary_display_keys(&keymap, keymap::SELECT_CONFIRM);
+    let cancel = primary_display_keys(&keymap, keymap::SELECT_CANCEL);
     if app.compaction_threshold_draft.is_some() {
-        return format!(
-            "  {}/Space save · {} cancel",
-            primary_display_keys(&keymap, keymap::SELECT_CONFIRM),
-            primary_display_keys(&keymap, keymap::SELECT_CANCEL),
-        );
+        return format!("  {confirm}/Space save · {cancel} cancel");
     }
-    format!(
-        "  {}/Space to change · {} to cancel",
-        primary_display_keys(&keymap, keymap::SELECT_CONFIRM),
-        primary_display_keys(&keymap, keymap::SELECT_CANCEL),
-    )
+    let space = if query_empty { "/Space" } else { "" };
+    format!("  Type to search · {confirm}{space} to change · {cancel} to cancel")
 }
 
 pub(super) fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
@@ -130,14 +124,20 @@ pub(super) fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
         return rows;
     }
     let mut rows = PickerBlock::new([header_row("Settings")]);
+    if app.compaction_threshold_draft.is_none() {
+        rows.push(runs_row(query_row_runs(&picker.query, width, true)));
+    }
+    let filtered = &picker.filtered;
+    if filtered.is_empty() {
+        rows.push(dim_row("  No matching settings"));
+    }
     let label_width = settings_label_width(picker.items.iter().map(|row| row.label()));
     const VISIBLE_PICKER_ITEMS: usize = 10;
     let start = picker
         .selected
         .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
-        .min(picker.items.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-    for (index, row) in picker
-        .items
+        .min(filtered.len().saturating_sub(VISIBLE_PICKER_ITEMS));
+    for (index, row) in filtered
         .iter()
         .enumerate()
         .skip(start)
@@ -155,14 +155,14 @@ pub(super) fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
             index == picker.selected,
         );
     }
-    if picker.items.len() > VISIBLE_PICKER_ITEMS {
+    if filtered.len() > VISIBLE_PICKER_ITEMS {
         rows.push(dim_row(format!(
             "  ({}/{})",
             picker.selected + 1,
-            picker.items.len()
+            filtered.len()
         )));
     }
-    if let Some(row) = picker.items.get(picker.selected) {
+    if let Some(row) = filtered.get(picker.selected) {
         rows.push(blank_row());
         let description = row.description_for(app);
         rows.extend(
@@ -180,7 +180,7 @@ pub(super) fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
     }
     rows.push(blank_row());
     rows.push(dim_row(text::clip_text(
-        &settings_hint_content(app),
+        &settings_hint_content(app, picker.query.is_empty()),
         usize::from(width.max(1)),
     )));
     rows

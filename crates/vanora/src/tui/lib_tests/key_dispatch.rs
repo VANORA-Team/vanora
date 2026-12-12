@@ -735,10 +735,17 @@ fn bracketed_paste_routes_to_the_model_filter_and_ignores_panels() {
     );
 
     let mut app = test_app();
-    app.settings_picker = Some(SettingsPicker {
-        items: Vec::new(),
-        selected: 0,
-    });
+    open_settings_picker(&mut app);
+    assert!(!route_bracketed_paste(&mut app, "width\r\nimg"));
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80
+        ),
+        Action::Settings(SettingsRow::ImageWidth)
+    ));
+    app.frame_margins_draft = Some(preferences::FrameMargins { size: 1 });
     assert_eq!(bracketed_paste_target(&app), BracketedPasteTarget::Ignored);
 
     let mut app = test_app();

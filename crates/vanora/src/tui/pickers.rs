@@ -305,7 +305,51 @@ pub(crate) fn model_thinking_level_choices(
 
 pub(crate) struct SettingsPicker {
     pub(crate) items: Vec<SettingsRow>,
+    pub(crate) query: LineEditor,
+    /// Settings rows are small, copyable keys. Selection and mouse hits index this list directly.
+    pub(crate) filtered: Vec<SettingsRow>,
     pub(crate) selected: usize,
+}
+
+impl SettingsPicker {
+    pub(crate) fn new(items: Vec<SettingsRow>, selected: usize) -> Self {
+        Self {
+            filtered: items.clone(),
+            items,
+            query: LineEditor::default(),
+            selected,
+        }
+    }
+
+    pub(crate) fn edit_query(&mut self, edit: impl FnOnce(&mut LineEditor) -> bool) {
+        if !edit(&mut self.query) {
+            return;
+        }
+        self.selected = 0;
+        // As in pi, each word must match the label, but the words can appear in any order.
+        let words = self
+            .query
+            .split(|ch: char| ch.is_whitespace() || ch == '/')
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>();
+        if words.is_empty() {
+            self.filtered.clone_from(&self.items);
+            return;
+        }
+        let mut matches = self
+            .items
+            .iter()
+            .filter_map(|&row| {
+                let score = words
+                    .iter()
+                    .map(|word| autocomplete_fuzzy_score(row.label(), word))
+                    .sum::<Option<usize>>()?;
+                Some((score, row))
+            })
+            .collect::<Vec<_>>();
+        matches.sort_by_key(|&(score, _)| score);
+        self.filtered = matches.into_iter().map(|(_, row)| row).collect();
+    }
 }
 
 pub(crate) struct CompactionThresholdDraft {
