@@ -30,6 +30,7 @@ use super::radius_config::RadiusGatewayConfig;
 use super::{ProviderEnv, ProviderHeaders, ProviderKind, ProviderRequestOptions};
 
 mod anthropic;
+pub(super) mod device_key;
 mod github_copilot;
 mod kimi_coding;
 mod meta;
@@ -1333,7 +1334,7 @@ fn stored_credential_type_in(
 pub(crate) async fn store_provider_credential_at(
     path: &Path,
     provider_id: &str,
-    credential: Value,
+    mut credential: Value,
 ) -> Result<()> {
     let parent = path.parent().context("auth file has no parent directory")?;
     fs::create_dir_all(parent)
@@ -1343,6 +1344,9 @@ pub(crate) async fn store_provider_credential_at(
     let credentials = data
         .as_object_mut()
         .with_context(|| format!("credentials at {} must be a JSON object", path.display()))?;
+    if provider_id == super::vanora_api::ID {
+        device_key::retain_for_same_account(credentials.get(provider_id), &mut credential);
+    }
     credentials.insert(provider_id.to_owned(), credential);
     write_auth_data_atomically(path, &data)
 }
@@ -1380,6 +1384,11 @@ async fn refresh_provider_credential(
     // waited for the lock. Prefer that token over rotating the same credential.
     let mut target_data = read_auth_data(target_path)?.unwrap_or_else(|| Value::Object(Map::new()));
     if let Some(existing) = target_data.get(provider_id).and_then(Value::as_object) {
+        if provider_id == super::vanora_api::ID
+            && existing.get("type").and_then(Value::as_str) != Some("oauth")
+        {
+            bail!("Vanora account changed during OAuth refresh");
+        }
         let existing_access = existing.get("access").and_then(Value::as_str).unwrap_or("");
         let existing_refresh = existing
             .get("refresh")
@@ -1446,10 +1455,14 @@ async fn refresh_provider_credential(
     .context("OAuth token refresh exceeded the 15-second refresh timeout")??;
     let access = refreshed.access.clone();
     apply_refreshed_token(&mut credential, refreshed);
+    let mut credential = Value::Object(credential);
+    if provider_id == super::vanora_api::ID {
+        device_key::retain_for_same_account(source_data.get(provider_id), &mut credential);
+    }
     let credentials = target_data
         .as_object_mut()
         .context("credential store must be a JSON object")?;
-    credentials.insert(provider_id.to_owned(), Value::Object(credential));
+    credentials.insert(provider_id.to_owned(), credential);
     write_auth_data_atomically(target_path, &target_data)?;
     Ok(access)
 }
