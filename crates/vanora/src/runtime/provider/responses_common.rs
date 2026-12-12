@@ -1,7 +1,4 @@
-//! Responses-API item handling shared by the OpenAI and Azure OpenAI adapters.
-//!
-//! Both adapters stream the same Responses item shapes and differ only in the
-//! label their error messages carry, which callers pass as `label`.
+//! Request options and item handling shared by Responses adapters.
 
 use std::{
     borrow::Cow,
@@ -16,12 +13,23 @@ use crate::runtime::tool_sampling::{
     GrammarToolInputBuffer, append_grammar_tool_input_json_delta, close_grammar_tool_input_json,
 };
 use crate::runtime::{
-    AssistantStreamEvent,
+    AssistantStreamEvent, ModelSpeed, ProviderRequestOptions,
     model::{
         Message, PiAssistantContent, ToolCall, normalize_tool_call_arguments,
         parse_tool_call_arguments,
     },
 };
+
+pub(super) fn request_service_tier(options: &ProviderRequestOptions) -> Option<&str> {
+    match options.model_speed {
+        Some(ModelSpeed::Standard) => Some("default"),
+        Some(ModelSpeed::Fast) => Some("priority"),
+        None => options
+            .service_tier
+            .as_deref()
+            .filter(|tier| !tier.is_empty()),
+    }
+}
 
 /// Apply Pi's Responses transcript repair rules that fit the current message
 /// contract: drop failed assistant turns and empty user block lists, and close

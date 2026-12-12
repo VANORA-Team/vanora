@@ -36,16 +36,16 @@ use tokio_tungstenite::{
 
 use super::ServerCompaction;
 use super::callbacks::{StreamEventCallback, TextCallback};
-use super::responses_common::prepare_responses_messages;
+use super::responses_common::{prepare_responses_messages, request_service_tier};
 use super::sse::{SseFramer, SseFraming, join_data_lines};
 use crate::runtime::tool_sampling::{
     GrammarToolInputBuffer, append_grammar_tool_input_json_delta, close_grammar_tool_input_json,
     resolve_grammar_constrained_sampling, resolve_grammar_tool_input_properties,
 };
 use crate::runtime::{
-    AssistantStreamEvent, CacheRetention, ClientIdentity, ModelSpeed, ProviderCallContext,
-    ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions,
-    ProviderResponse, StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
+    AssistantStreamEvent, CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod,
+    ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
+    StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
     model::{
         Completion, Message, PiAssistantContent, PiAssistantMessageDiagnostic, PiTextContent,
         PiThinkingContent, ToolCall, ToolSpec, normalize_tool_call_arguments,
@@ -508,7 +508,7 @@ impl OpenAiCodexResponsesProvider {
             "tool_choice": "auto",
             "parallel_tool_calls": true
         });
-        if let Some(service_tier) = codex_request_service_tier(options) {
+        if let Some(service_tier) = request_service_tier(options) {
             request_body["service_tier"] = json!(service_tier);
         }
         if let Some(text_verbosity) = options
@@ -725,7 +725,7 @@ impl OpenAiCodexResponsesProvider {
             "tool_choice": "auto",
             "parallel_tool_calls": true
         });
-        if let Some(service_tier) = codex_request_service_tier(options) {
+        if let Some(service_tier) = request_service_tier(options) {
             request_body["service_tier"] = json!(service_tier);
         }
         if let Some(prompt_cache_key) = prompt_cache_key.as_deref() {
@@ -1119,7 +1119,7 @@ impl OpenAiCodexResponsesProvider {
         let mut accumulator = CodexStreamAccumulator::new(
             grammar_tool_input_properties.clone(),
             &self.model,
-            codex_request_service_tier(options),
+            request_service_tier(options),
         );
         accumulator.stream_started = true;
         let mut saw_event = false;
@@ -1559,7 +1559,7 @@ impl OpenAiCodexResponsesProvider {
             let mut accumulator = CodexStreamAccumulator::new(
                 grammar_tool_input_properties.clone(),
                 &self.model,
-                codex_request_service_tier(options),
+                request_service_tier(options),
             );
             accumulator.stream_started = true;
             let mut raw_hook_error = None;
@@ -3257,17 +3257,6 @@ impl CodexStreamAccumulator {
     }
 }
 
-fn codex_request_service_tier(options: &ProviderRequestOptions) -> Option<&str> {
-    match options.model_speed {
-        Some(ModelSpeed::Standard) => Some("default"),
-        Some(ModelSpeed::Fast) => Some("priority"),
-        None => options
-            .service_tier
-            .as_deref()
-            .filter(|tier| !tier.is_empty()),
-    }
-}
-
 fn resolve_codex_service_tier<'a>(
     response_tier: Option<&'a str>,
     request_tier: Option<&'a str>,
@@ -4101,8 +4090,8 @@ mod tests {
 
     use super::*;
     use crate::runtime::{
-        AssistantStreamEvent, ProviderHttpRequest, ProviderHttpResponse, ProviderResponse,
-        ProviderResponseBody, ProviderTransport,
+        AssistantStreamEvent, ModelSpeed, ProviderHttpRequest, ProviderHttpResponse,
+        ProviderResponse, ProviderResponseBody, ProviderTransport,
         model_catalog::{ModelCapabilities, ModelCost},
     };
 

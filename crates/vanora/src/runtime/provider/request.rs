@@ -593,7 +593,7 @@ pub struct ProviderRequestOptions {
     pub interleaved_thinking: Option<bool>,
     /// OpenAI service tier, where supported by the selected API.
     pub service_tier: Option<String>,
-    /// Serving speed selected with the current model. Applies to Codex requests.
+    /// Serving speed selected with the current model. Applies to OpenAI and Codex Responses.
     pub model_speed: Option<ModelSpeed>,
     /// Provider reasoning summary mode, where supported.
     pub reasoning_summary: Option<String>,

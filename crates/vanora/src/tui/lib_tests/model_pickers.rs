@@ -3,7 +3,8 @@
 use super::*;
 
 #[test]
-fn codex_model_picker_requires_an_explicit_fast_choice() {
+fn responses_model_picker_requires_an_explicit_fast_choice() {
+    init_test_theme();
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     let mut app = test_app();
     app.model_autocomplete_items = vec![prompt_model_autocomplete_item(
@@ -25,21 +26,27 @@ fn codex_model_picker_requires_an_explicit_fast_choice() {
             if value == "openai-codex/gpt-6.2-sol"
     ));
 
+    app.model_autocomplete_items = vec![prompt_model_autocomplete_item(
+        "openai",
+        "gpt-6.2-sol",
+        None,
+    )];
     open_model_picker(&mut app);
     handle_key(&mut app, enter, 80);
     handle_key(&mut app, key(KeyCode::Down), 80);
     assert!(matches!(
         handle_key(&mut app, enter, 80),
         Action::SelectModel { value, speed: ModelSpeed::Fast }
-            if value == "openai-codex/gpt-6.2-sol"
+            if value == "openai/gpt-6.2-sol"
     ));
 }
 
 #[test]
 fn the_same_model_id_from_another_provider_has_no_speed_picker() {
+    init_test_theme();
     let mut app = test_app();
     app.model_autocomplete_items = vec![prompt_model_autocomplete_item(
-        "openai",
+        "github-copilot",
         "gpt-6.2-sol",
         None,
     )];
@@ -47,7 +54,7 @@ fn the_same_model_id_from_another_provider_has_no_speed_picker() {
     assert!(matches!(
         handle_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 80),
         Action::SelectModel { value, speed: ModelSpeed::Standard }
-            if value == "openai/gpt-6.2-sol"
+            if value == "github-copilot/gpt-6.2-sol"
     ));
 }
 

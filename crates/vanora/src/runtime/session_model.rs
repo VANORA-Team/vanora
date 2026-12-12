@@ -43,26 +43,30 @@ impl ModelSpeed {
     }
 }
 
-/// The Fast option's description from the [OpenAI Codex model catalog].
+/// The Fast option for models listed in both the [OpenAI Codex model catalog]
+/// and [OpenAI API Fast pricing]. Codex speed estimates apply only to Codex.
 ///
 /// [OpenAI Codex model catalog]: https://github.com/openai/codex/blob/6c0cee502d215e5df2dd9a303cf2e252229c9e12/codex-rs/models-manager/models.json
+/// [OpenAI API Fast pricing]: https://developers.openai.com/api/docs/pricing.md
 pub fn codex_model_fast_description(provider_id: &str, model_id: &str) -> Option<&'static str> {
-    if provider_id != "openai-codex" {
-        return None;
-    }
-    match model_id {
+    let codex_description = match model_id {
         "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.2-astra" | "gpt-6.2-sol" => {
-            Some("2x speed, increased usage")
+            "2x speed, increased usage"
         }
-        "gpt-6-luna" | "gpt-6-sol" | "gpt-6.1-terra" => Some("1.5x speed"),
+        "gpt-6-luna" | "gpt-6-sol" | "gpt-6.1-terra" => "1.5x speed",
         "gpt-5.5" | "gpt-5.6-luna" | "gpt-5.6-sol" | "gpt-5.6-terra" => {
-            Some("1.5x speed, increased usage")
+            "1.5x speed, increased usage"
         }
+        _ => return None,
+    };
+    match provider_id {
+        "openai-codex" => Some(codex_description),
+        "openai" => Some("Priority tier, higher API cost"),
         _ => None,
     }
 }
 
-/// Whether the OpenAI Codex model catalog advertises the priority tier for the model.
+/// Whether the provider offers a Fast choice for the model.
 pub fn codex_model_supports_fast(provider_id: &str, model_id: &str) -> bool {
     codex_model_fast_description(provider_id, model_id).is_some()
 }
@@ -70,7 +74,10 @@ pub fn codex_model_supports_fast(provider_id: &str, model_id: &str) -> bool {
 impl ModelRecord {
     /// Whether this model accepts the Fast serving tier on its configured API.
     pub fn supports_fast(&self) -> bool {
-        self.api == "openai-codex-responses" && codex_model_supports_fast(&self.provider, &self.id)
+        matches!(
+            (self.provider.as_str(), self.api.as_str()),
+            ("openai", "openai-responses") | ("openai-codex", "openai-codex-responses")
+        ) && codex_model_supports_fast(&self.provider, &self.id)
     }
 }
 

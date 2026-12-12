@@ -289,6 +289,10 @@ directory for configuration, credentials, and sessions.
   catalog from `/v1/config`. Bundled provider metadata is tracked in
   [`pi-catalog-manifest.json`](../crates/vanora/src/runtime/model_catalog/pi-catalog-manifest.json)
   and refreshed from `pi.dev`.
+- **Fast mode** is available for the same 11 models on OpenAI Responses and
+  Codex, including `gpt-6.2-sol`. Select **Fast** in the TUI model picker or
+  pass `fast: true` to `set_model` for a model with `supportsFast: true`.
+  On OpenAI this requests the `priority` tier and may increase API costs.
 - **Thinking level:** `defaultThinkingLevel` accepts `off`, `minimal`, `low`,
   `medium` (default), `high`, `xhigh`, or `max`. `modelThinkingLevels` sets
   per-model defaults keyed by `provider/modelId`. `--thinking` overrides for

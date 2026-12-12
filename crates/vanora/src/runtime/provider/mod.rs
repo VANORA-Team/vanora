@@ -2165,6 +2165,8 @@ mod tests {
         let options = ProviderRequestOptions {
             http_transport: Some(transport.clone()),
             reasoning: Some(ThinkingLevel::High),
+            model_speed: (api == ChatApi::OpenAiResponses)
+                .then_some(crate::runtime::ModelSpeed::Fast),
             mid_convo: Some(vec![MidConvoUpdate {
                 text: "late instruction".to_owned(),
                 ..Default::default()
@@ -2217,6 +2219,7 @@ mod tests {
     async fn configured_model_capabilities_reach_responses_request() {
         let body = captured_body(ChatApi::OpenAiResponses).await;
         assert_eq!(body["reasoning"]["effort"], "custom-high");
+        assert_eq!(body["service_tier"], "priority");
 
         let input = body["input"].as_array().expect("input");
         assert!(input.iter().any(|item| {

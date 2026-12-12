@@ -17,8 +17,8 @@ use super::ServerCompaction;
 use super::callbacks::{StreamEventCallback, TextCallback};
 use super::responses_common::{
     PartialToolCall, emit_tool_call_start, event_index, finish_partial_response_tool_calls,
-    merge_partial_tool_call, partial_tool_identity, prepare_responses_messages, response_tool_call,
-    set_final_text,
+    merge_partial_tool_call, partial_tool_identity, prepare_responses_messages,
+    request_service_tier, response_tool_call, set_final_text,
 };
 use super::retry;
 use super::sse::{SseFramer, SseFraming, data_line_values, join_data_lines};
@@ -931,7 +931,7 @@ impl OpenAiProvider {
                             response
                                 .get("service_tier")
                                 .and_then(Value::as_str)
-                                .or(options.service_tier.as_deref()),
+                                .or_else(|| request_service_tier(options)),
                         );
                         if let Some(raw_usage) = response
                             .get("usage")
@@ -2332,7 +2332,7 @@ fn apply_responses_options(params: ApplyResponsesOptionsParams<'_>) -> Result<()
         is_chatgpt_sign_in,
         configuration_update_effort,
     } = params;
-    if let Some(service_tier) = options.service_tier.as_deref() {
+    if let Some(service_tier) = request_service_tier(options) {
         request_body["service_tier"] = json!(service_tier);
     }
     let retention = resolve_responses_cache_retention(options);

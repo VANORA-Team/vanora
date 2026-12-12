@@ -2436,14 +2436,21 @@ mod session_initialization_tests {
     }
 
     #[test]
-    fn pending_fast_switch_rejects_a_provider_without_fast_support() {
-        let pending = PendingSwitchHandle::default();
-        assert!(
-            pending
-                .request_model_with_speed("openai", "gpt-4o-mini", ModelSpeed::Fast)
-                .is_err()
-        );
-        assert!(!pending.has_pending(), "a rejected switch stays unqueued");
+    fn pending_fast_switch_checks_the_provider_and_model() {
+        for (provider, model, supported) in [
+            ("openai", "gpt-6.2-sol", true),
+            ("openai", "gpt-4o-mini", false),
+            ("github-copilot", "gpt-6.2-sol", false),
+        ] {
+            let pending = PendingSwitchHandle::default();
+            let result = pending.request_model_with_speed(provider, model, ModelSpeed::Fast);
+            if supported {
+                assert_eq!(result.unwrap()["modelSpeed"], "fast");
+            } else {
+                assert!(result.is_err(), "{provider}/{model}");
+                assert!(!pending.has_pending(), "a rejected switch stays unqueued");
+            }
+        }
     }
 
     #[test]
