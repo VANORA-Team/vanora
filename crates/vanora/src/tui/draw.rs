@@ -1058,7 +1058,7 @@ fn draw_inner(
     outer_width: u16,
     pointer_offset: (u16, u16),
 ) -> DrawnRows {
-    if crate::tui::trust_prompt::draw_workspace_dialog(app, frame) {
+    if crate::tui::trust_prompt::draw_workspace_dialog(app, frame, pointer_offset) {
         return DrawnRows::default();
     }
     if let Some(browser) = history_search::visible(app) {

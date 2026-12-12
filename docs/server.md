@@ -108,8 +108,8 @@ Host URLs must use HTTPS (HTTP is allowed on loopback only).
   directory (an explicit full session ID opens its recorded directory).
 - When the TUI starts with an unreviewed remote directory, select a trust mode
   and press Enter to save it on the Core. Esc, Ctrl+C, or Enter without a
-  selection exits without saving. In a remote tab, change trust via **Host
-  menu → Workspace trust**.
+  selection exits without saving. In a remote tab, `/workspace-trust` and
+  **Host menu → Workspace trust** review that directory on the Core.
   Revoking trust closes affected workers so sessions reopen in restricted mode.
 - Trusted workspaces also surface sessions from their project `sessionDir`.
   Opening one copies it under its original ID into the Core's active store

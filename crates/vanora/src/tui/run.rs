@@ -3806,6 +3806,13 @@ async fn run_with_args(
                         );
                     }
                 }
+                Event::Mouse(mouse) if trust_dialog_open => {
+                    if let Some(trust_prompt::WorkspaceTrustPrompt::Manage(manager)) =
+                        &mut tabs[active_tab].app.local_workspace_trust
+                    {
+                        manager.handle_mouse(mouse);
+                    }
+                }
                 Event::Mouse(_)
                     if matches!(
                         tabs[active_tab].app.host_picker,

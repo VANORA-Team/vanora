@@ -77,6 +77,18 @@ impl WorkspaceTrustStore {
         })
     }
 
+    /// Use the stored key verbatim so a moved or deleted directory can still
+    /// be forgotten without following a replacement link to another entry.
+    pub(crate) fn forget(&self, workspace: &Path) -> Result<()> {
+        if let Some(connection) = state::open_existing(&state::path(&self.config_dir))? {
+            connection.execute(
+                "DELETE FROM workspace_trust WHERE workspace = ?1",
+                [workspace.to_str().context("workspace path is not UTF-8")?],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn list(&self) -> Result<Vec<WorkspaceTrust>> {
         let Some(connection) = state::open_existing(&state::path(&self.config_dir))? else {
             return Ok(Vec::new());
@@ -127,6 +139,9 @@ mod tests {
         restored.set(&workspace, false)?;
         assert_eq!(trust.status(&workspace)?.trusted, Some(false));
         assert!(!trust.status(&workspace)?.allows_project_resources());
+        fs::remove_dir_all(&workspace)?;
+        restored.forget(&workspace)?;
+        assert!(trust.list()?.is_empty());
         Ok(())
     }
 
@@ -151,6 +166,9 @@ mod tests {
         std::os::unix::fs::symlink(&other, &workspace)?;
         assert!(trust.set_reviewed(&reviewed, true).is_err());
         assert_eq!(trust.status(&other)?.trusted, None);
+        trust.set(&other, false)?;
+        trust.forget(&reviewed)?;
+        assert_eq!(trust.list()?, [trust.status(&other)?]);
         Ok(())
     }
 }

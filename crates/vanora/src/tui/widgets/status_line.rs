@@ -260,7 +260,7 @@ pub(crate) fn strip_verbatim_prefix(path: &Path) -> PathBuf {
 /// Walks grapheme clusters from the right using terminal display width so macOS NFD combining
 /// accents stay attached to their base letters and double-width CJK clusters never overflow
 /// `width`.
-fn truncate_left(text: &str, width: usize) -> String {
+pub(crate) fn truncate_left(text: &str, width: usize) -> String {
     if display_width(text) <= width {
         return text.to_owned();
     }

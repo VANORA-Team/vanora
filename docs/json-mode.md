@@ -40,8 +40,21 @@ files, prompts, skills, subagent definitions, LSP configuration, and project
 permission rules. Project plugins and MCP servers keep their separate approval
 gates.
 
-Headless commands and Core hosts follow the saved trust decision for the
-resolved directory (defaulting to restricted mode):
+Run `vanora workspace-trust` in a terminal or use `/workspace-trust` or
+**Host menu → Workspace trust** in a local tab. The manager pins the current
+directory above the saved workspaces. Type to filter paths and press Enter to
+review the selected directory. **Add workspace…** accepts an absolute path or
+a path starting with `~/`. Choose **Restricted** or **Trusted** and press Enter
+to save. Reopen an existing session to apply the change.
+
+**Forget decision** removes the saved decision even if the directory has
+moved or disappeared. Files and sessions are preserved. The next interactive
+launch asks again. Esc backs out of an edit or closes the list.
+
+Headless commands and Core hosts follow the saved decision for the resolved
+directory and default to restricted mode. The following commands write JSON
+lines. With redirected input or output, omitting the action also returns the
+current directory's status.
 
 ```sh
 vanora workspace-trust status /path/to/project
@@ -50,8 +63,8 @@ vanora workspace-trust restrict /path/to/project
 vanora workspace-trust list
 ```
 
-In a local TUI tab, change trust via **Host menu → Workspace trust** and reopen
-the session.
+The shortcuts `/workspace-trust status`, `/workspace-trust trust`, and
+`/workspace-trust restrict` apply to the current tab's directory.
 
 ## Saved sessions
 

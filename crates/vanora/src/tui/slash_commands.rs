@@ -1025,7 +1025,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .requires_host_access(),
     Command::new(
         "workspace-trust",
-        "View or change the selected working directory's trust",
+        "Manage local workspaces or review the current remote workspace",
         "[status|trust|restrict]",
         Session(|ctx, prompt, argument| {
             let tab = &mut ctx.tabs[ctx.active_tab];

@@ -2441,10 +2441,9 @@ fn modal_overlays_unfocus_composer_and_suppress_hardware_caret() {
 
     let mut trust_app = test_app();
     trust_app.set_prompt("draft".to_owned());
-    trust_app.local_workspace_trust = Some(trust_prompt::WorkspaceTrustPrompt {
+    trust_app.local_workspace_trust = Some(trust_prompt::WorkspaceTrustPrompt::Open {
         workspace: std::path::PathBuf::from("/tmp/example"),
-        answer: None,
-        mode: trust_prompt::WorkspaceTrustMode::Open,
+        answer: tokio::sync::oneshot::channel().0,
         selected: false,
     });
     assert!(widgets::composer::composer_unfocused(&trust_app));

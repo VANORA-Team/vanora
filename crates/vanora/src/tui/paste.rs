@@ -18,6 +18,8 @@ pub(crate) enum BracketedPasteTarget {
     TreeSearch,
     Search,
     HistorySearch,
+    WorkspaceFilter,
+    WorkspacePath,
     PluginPackage,
     PluginInput(vanora_tui_sdk::ComponentAddress),
     HostPath,
@@ -32,6 +34,9 @@ pub(crate) enum BracketedPasteTarget {
 pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
     use BracketedPasteTarget as Target;
 
+    if let Some(trust_prompt::WorkspaceTrustPrompt::Manage(manager)) = &app.local_workspace_trust {
+        return manager.paste_target();
+    }
     if trust_prompt::workspace_dialog_open(app) {
         return Target::Ignored;
     }
@@ -262,6 +267,14 @@ pub(crate) fn route_bracketed_paste(app: &mut App, text: &str) -> bool {
             insert_transcript_search_paste(app, text);
             false
         }
+        BracketedPasteTarget::WorkspaceFilter | BracketedPasteTarget::WorkspacePath => {
+            if let Some(trust_prompt::WorkspaceTrustPrompt::Manage(manager)) =
+                &mut app.local_workspace_trust
+            {
+                manager.paste(text);
+            }
+            false
+        }
         BracketedPasteTarget::HistorySearch => {
             if let Some(browser) = &mut app.history_search {
                 browser.paste(text);
@@ -337,6 +350,15 @@ pub(crate) fn focused_clipboard_text(
             &app.branch_picker.as_ref()?.tree.as_ref()?.search_query,
         ),
         Target::Search => ("transcript search", &app.search.as_ref()?.editor),
+        Target::WorkspaceFilter | Target::WorkspacePath => {
+            let trust_prompt::WorkspaceTrustPrompt::Manage(manager) =
+                app.local_workspace_trust.as_ref()?
+            else {
+                return None;
+            };
+            let (label, editor) = manager.field()?;
+            (label, &editor.query)
+        }
         Target::HistorySearch => ("history search", app.history_search.as_ref()?.query()),
         Target::PluginPackage => (
             "plugin package path or URL",

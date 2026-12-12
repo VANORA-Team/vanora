@@ -505,7 +505,7 @@ pub(crate) fn handle_command(
     true
 }
 
-fn drain_pending_startup_events(mut pending_input: VecDeque<u8>) -> VecDeque<Event> {
+pub(super) fn drain_pending_startup_events(mut pending_input: VecDeque<u8>) -> VecDeque<Event> {
     let mut deferred = VecDeque::new();
     let (_tx, rx) = sync_mpsc::channel();
     let mut events = VecDeque::new();

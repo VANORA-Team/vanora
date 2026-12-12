@@ -23,6 +23,8 @@ use vanora_tui_sdk::{ScreenMode, TerminalOptions, TerminalRuntime, TerminalSessi
 
 use super::{sanitize_single_line, theme, widgets::text};
 
+pub(crate) mod manager;
+
 #[derive(Clone, Copy)]
 pub(crate) enum WorkspaceTrustMode {
     Startup,
@@ -30,11 +32,13 @@ pub(crate) enum WorkspaceTrustMode {
     Review(Option<bool>),
 }
 
-pub(crate) struct WorkspaceTrustPrompt {
-    pub(crate) workspace: PathBuf,
-    pub(crate) answer: Option<tokio::sync::oneshot::Sender<bool>>,
-    pub(crate) mode: WorkspaceTrustMode,
-    pub(crate) selected: bool,
+pub(crate) enum WorkspaceTrustPrompt {
+    Open {
+        workspace: PathBuf,
+        answer: tokio::sync::oneshot::Sender<bool>,
+        selected: bool,
+    },
+    Manage(Box<manager::Manager>),
 }
 
 pub(crate) fn workspace_choice(key: KeyEvent, selected: &mut bool) -> Option<bool> {
@@ -53,34 +57,28 @@ pub(crate) fn workspace_cancel(key: KeyEvent) -> bool {
 }
 
 pub(crate) fn handle_workspace_key(app: &mut super::App, key: KeyEvent) -> bool {
-    let Some(mut prompt) = app.local_workspace_trust.take() else {
+    let Some(prompt) = &mut app.local_workspace_trust else {
         return false;
     };
-    if workspace_cancel(key) {
-        if let Some(answer) = prompt.answer {
-            let _ = answer.send(false);
+    match prompt {
+        WorkspaceTrustPrompt::Manage(manager) => {
+            if manager.handle_key(key, &app.keymap.current()) {
+                app.local_workspace_trust = None;
+            }
         }
-    } else if let Some(trusted) = workspace_choice(key, &mut prompt.selected) {
-        if let Some(answer) = prompt.answer {
-            let _ = answer.send(trusted);
-        } else if !matches!(prompt.mode, WorkspaceTrustMode::Review(Some(saved)) if saved == trusted)
-        {
-            let result = super::user_config_dir().and_then(|dir| {
-                crate::runtime::workspace_trust::WorkspaceTrustStore::new(dir)
-                    .set(&prompt.workspace, trusted)
-            });
-            let status = match result {
-                Ok(_) if trusted => {
-                    "Workspace trusted · Reopen the session to load project settings".into()
-                }
-                Ok(_) => "Workspace restricted · Reopen the session to apply the decision".into(),
-                Err(error) => format!("Could not save workspace trust · {error:#}"),
+        WorkspaceTrustPrompt::Open { selected, .. } => {
+            let decision = if workspace_cancel(key) {
+                Some(false)
+            } else {
+                workspace_choice(key, selected)
             };
-            app.status = sanitize_single_line(&status);
-            app.set_flash(app.status.clone(), std::time::Duration::from_secs(5));
+            if let Some(trusted) = decision
+                && let Some(WorkspaceTrustPrompt::Open { answer, .. }) =
+                    app.local_workspace_trust.take()
+            {
+                let _ = answer.send(trusted);
+            }
         }
-    } else {
-        app.local_workspace_trust = Some(prompt);
     }
     true
 }
@@ -90,15 +88,10 @@ pub(crate) fn review_local_workspace(tab: &mut super::Tab) -> Result<()> {
         .local_resources
         .as_ref()
         .context("the working directory is unavailable")?;
-    let status =
-        crate::runtime::workspace_trust::WorkspaceTrustStore::new(super::user_config_dir()?)
-            .status(&resources.directory)?;
-    tab.app.local_workspace_trust = Some(WorkspaceTrustPrompt {
-        workspace: status.workspace,
-        answer: None,
-        mode: WorkspaceTrustMode::Review(status.trusted),
-        selected: status.trusted == Some(true),
-    });
+    let store =
+        crate::runtime::workspace_trust::WorkspaceTrustStore::new(super::user_config_dir()?);
+    let manager = manager::Manager::new(store, &resources.directory)?;
+    tab.app.local_workspace_trust = Some(WorkspaceTrustPrompt::Manage(Box::new(manager)));
     Ok(())
 }
 
@@ -273,16 +266,29 @@ pub(crate) fn workspace_dialog_open(app: &super::App) -> bool {
         )
 }
 
-pub(crate) fn draw_workspace_dialog(app: &super::App, frame: &mut ratatui::Frame<'_>) -> bool {
+pub(crate) fn draw_workspace_dialog(
+    app: &super::App,
+    frame: &mut ratatui::Frame<'_>,
+    offset: (u16, u16),
+) -> bool {
     if let Some(prompt) = &app.local_workspace_trust {
-        paint_workspace_dialog(
-            frame,
-            "Local",
-            &prompt.workspace.to_string_lossy(),
-            prompt.mode,
-            Some(prompt.selected),
-            prompt.answer.is_some(),
-        );
+        match prompt {
+            WorkspaceTrustPrompt::Manage(manager) => manager.draw(frame, offset),
+            WorkspaceTrustPrompt::Open {
+                workspace,
+                selected,
+                ..
+            } => {
+                paint_workspace_dialog(
+                    frame,
+                    "Local",
+                    &workspace.to_string_lossy(),
+                    WorkspaceTrustMode::Open,
+                    Some(*selected),
+                    true,
+                );
+            }
+        }
     } else if let Some(super::hosts::HostPicker::WorkspaceTrust {
         host,
         path,
@@ -468,6 +474,12 @@ pub(crate) fn prompt_workspace(
 }
 
 pub(crate) fn workspace_trust_action(tab: &mut super::Tab, argument: &str) {
+    if argument.trim().is_empty() {
+        if let Err(error) = review_local_workspace(tab) {
+            tab.app.status = sanitize_single_line(&format!("Workspace trust · {error:#}"));
+        }
+        return;
+    }
     let result = (|| -> Result<_> {
         let resources = tab
             .local_resources
@@ -477,15 +489,15 @@ pub(crate) fn workspace_trust_action(tab: &mut super::Tab, argument: &str) {
             crate::runtime::workspace_trust::WorkspaceTrustStore::new(super::user_config_dir()?);
         let current = resources.workspace_trusted;
         let status = match argument.trim() {
-            "" | "status" => store.status(&resources.directory)?,
+            "status" => store.status(&resources.directory)?,
             "trust" => store.set(&resources.directory, true)?,
             "restrict" => store.set(&resources.directory, false)?,
             _ => anyhow::bail!("use /workspace-trust status, trust, or restrict"),
         };
-        let label = if status.allows_project_resources() {
-            "Trusted workspace"
-        } else {
-            "Restricted workspace"
+        let label = match status.trusted {
+            Some(true) => "Trusted workspace",
+            Some(false) => "Restricted workspace",
+            None => "Unreviewed workspace",
         };
         let workspace = super::sanitize_terminal_text(&status.workspace.to_string_lossy());
         let suffix = if current != status.allows_project_resources() {
@@ -498,10 +510,8 @@ pub(crate) fn workspace_trust_action(tab: &mut super::Tab, argument: &str) {
     let status = result.unwrap_or_else(|error| {
         super::sanitize_terminal_text(&format!("Workspace trust · {error:#}"))
     });
-    if !argument.trim().is_empty() || tab.app.status != status {
-        tab.app
-            .set_flash(status.clone(), std::time::Duration::from_secs(5));
-    }
+    tab.app
+        .set_flash(status.clone(), std::time::Duration::from_secs(5));
     tab.app.status = status;
 }
 
@@ -660,6 +670,51 @@ mod tests {
             Some(true)
         );
         assert!(workspace_cancel(key(KeyCode::Esc)));
+    }
+
+    #[test]
+    fn workspace_trust_manager_edits_the_filtered_directory_and_forgets_missing_paths() -> Result<()>
+    {
+        use crate::runtime::workspace_trust::WorkspaceTrustStore;
+        use crate::tui::{paste::route_bracketed_paste, widgets::equivalence::test_app};
+        use KeyCode::{Down, Enter, Esc, Up};
+
+        let temp = tempfile::tempdir()?;
+        let store = WorkspaceTrustStore::new(temp.path().join("config"));
+        let current = temp.path().join("current");
+        let other = temp.path().join("other-project");
+        fs::create_dir(&current)?;
+        fs::create_dir(&other)?;
+        let saved = store.set(&current, false)?;
+        let mut app = test_app();
+        let open = || -> Result<_> {
+            Ok(Some(WorkspaceTrustPrompt::Manage(Box::new(
+                manager::Manager::new(store.clone(), &current)?,
+            ))))
+        };
+        let press = |app: &mut super::super::App, keys: &[KeyCode]| {
+            for &code in keys {
+                handle_workspace_key(app, KeyEvent::new(code, KeyModifiers::NONE));
+            }
+        };
+        app.local_workspace_trust = open()?;
+        press(&mut app, &[Down, Enter]);
+        route_bracketed_paste(&mut app, &other.to_string_lossy());
+        press(&mut app, &[Enter, Down]);
+        assert_eq!(store.status(&other)?.trusted, None);
+        press(&mut app, &[Enter]);
+        assert_eq!(store.status(&other)?.trusted, Some(true));
+        route_bracketed_paste(&mut app, "other-project");
+        press(&mut app, &[Enter, Up, Esc]);
+        assert_eq!(store.status(&other)?.trusted, Some(true));
+        press(&mut app, &[Enter, Up, Enter, Esc]);
+        assert_eq!(store.status(&other)?.trusted, Some(false));
+
+        fs::remove_dir(&other)?;
+        app.local_workspace_trust = open()?;
+        press(&mut app, &[Down, Enter, Enter]);
+        assert_eq!(store.list()?, [saved]);
+        Ok(())
     }
 
     #[test]

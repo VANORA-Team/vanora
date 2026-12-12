@@ -1935,7 +1935,8 @@ pub(crate) fn remote_workspace_trust_action(
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
     let decision = match argument.trim() {
-        "" | "status" => None,
+        "" => return review_remote_workspace(tab, remote, event_tx),
+        "status" => None,
         "trust" => Some(true),
         "restrict" => Some(false),
         _ => {

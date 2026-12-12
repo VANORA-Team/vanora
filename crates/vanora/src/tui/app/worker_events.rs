@@ -93,10 +93,9 @@ impl App {
             UiEvent::PluginPanelLoaded(..) => {}
             UiEvent::LocalWorkspaceTrustRequired { workspace, answer } => {
                 self.cancel_prompt_autocomplete();
-                self.local_workspace_trust = Some(trust_prompt::WorkspaceTrustPrompt {
+                self.local_workspace_trust = Some(trust_prompt::WorkspaceTrustPrompt::Open {
                     workspace,
-                    answer: Some(answer),
-                    mode: trust_prompt::WorkspaceTrustMode::Open,
+                    answer,
                     selected: false,
                 });
             }

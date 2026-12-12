@@ -320,8 +320,9 @@ struct SearchArgs {
     about = "Manage local workspace trust"
 )]
 struct WorkspaceTrustArgs {
+    /// Omit to open the workspace manager in a terminal.
     #[arg(value_enum)]
-    action: WorkspaceTrustAction,
+    action: Option<WorkspaceTrustAction>,
     #[arg(default_value = ".")]
     workspace: PathBuf,
 }
@@ -610,7 +611,11 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
         let config_dir = user_config_dir()?;
         crate::runtime::storage::migration::migrate_if_needed(&config_dir)?;
         let store = crate::runtime::workspace_trust::WorkspaceTrustStore::new(config_dir);
-        let rows = match args.action {
+        if args.action.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal() {
+            crate::tui::run_workspace_manager(store, &args.workspace)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        let rows = match args.action.unwrap_or(WorkspaceTrustAction::Status) {
             WorkspaceTrustAction::Status => vec![store.status(&args.workspace)?],
             WorkspaceTrustAction::Trust => vec![store.set(&args.workspace, true)?],
             WorkspaceTrustAction::Restrict => vec![store.set(&args.workspace, false)?],

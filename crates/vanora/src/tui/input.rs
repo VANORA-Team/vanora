@@ -1018,7 +1018,7 @@ pub(crate) fn alt_screen_scroll(
 /// Translate configured Pi selection actions to the canonical keys handled by
 /// pickers. Canonical selection keys that were remapped away become no-ops so a
 /// user override fully replaces the old key instead of shadowing it.
-fn remap_selection_key(keymap: &keymap::Keymap, key: &KeyEvent) -> KeyEvent {
+pub(super) fn remap_selection_key(keymap: &keymap::Keymap, key: &KeyEvent) -> KeyEvent {
     let canonical = if keymap.matches(key, keymap::SELECT_UP) {
         Some(KeyCode::Up)
     } else if keymap.matches(key, keymap::SELECT_DOWN) {

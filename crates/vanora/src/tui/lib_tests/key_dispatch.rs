@@ -1479,10 +1479,9 @@ fn higher_priority_modals_and_interactions_preempt_open_transcript_search() {
 
     // Async local workspace trust prompt receives Esc instead of transcript search.
     let (answer_tx, mut answer_rx) = tokio::sync::oneshot::channel();
-    app.local_workspace_trust = Some(trust_prompt::WorkspaceTrustPrompt {
+    app.local_workspace_trust = Some(trust_prompt::WorkspaceTrustPrompt::Open {
         workspace: std::path::PathBuf::from("/tmp/example"),
-        answer: Some(answer_tx),
-        mode: trust_prompt::WorkspaceTrustMode::Open,
+        answer: answer_tx,
         selected: false,
     });
     assert!(!input::search_owns_input(&app));
