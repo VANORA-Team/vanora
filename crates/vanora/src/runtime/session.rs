@@ -201,12 +201,7 @@ impl SessionPermissionControl {
                     }
                 }
             }
-            *self
-                .sandbox_capabilities
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                permission.sandbox_capabilities(self.sandbox_review);
-            state.permission = permission.clone();
+            self.publish_permissions(&mut state, &permission);
             state.changed = true;
         }
         Ok((permission.preset, permission.effective_axes()))
@@ -241,13 +236,33 @@ impl SessionPermissionControl {
                 permission.revoke_session_grants(grants);
             }
         }
+        self.publish_permissions(&mut state, permission);
+        changed
+    }
+
+    pub(crate) fn executor_rebuilt(&self, permission: &SessionPermissions) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Executor startup runs outside the lock. A newer permission update
+        // must keep its snapshot and be applied at the next refresh.
+        if !state.changed && !state.closed {
+            self.publish_permissions(&mut state, permission);
+        }
+    }
+
+    fn publish_permissions(
+        &self,
+        state: &mut ActivePermissionState,
+        permission: &SessionPermissions,
+    ) {
         *self
             .sandbox_capabilities
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) =
             permission.sandbox_capabilities(self.sandbox_review);
         state.permission = permission.clone();
-        changed
     }
 }
 

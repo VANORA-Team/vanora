@@ -1523,6 +1523,7 @@ mod session_initialization_tests {
 
     #[tokio::test]
     async fn permission_grants_survive_no_ops_and_expire_on_effective_changes() -> Result<()> {
+        use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
         use crate::runtime::tool_command::{SandboxPermissions, ToolCommandSessionStart};
         use crate::runtime::tool_shell::{ToolShellKind, tool_shell};
         use std::time::Duration;
@@ -1530,6 +1531,14 @@ mod session_initialization_tests {
         let directory = tempfile::tempdir().unwrap();
         let mut config = run_config(directory.path());
         config.permission_preset = Some(PermissionPreset::ReadOnly);
+        config.provider = "anthropic".parse()?;
+        config.api = Some(ProviderApi::AnthropicMessages);
+        config.model = "claude-sonnet-4-5".into();
+        config.request_options.http_transport =
+            Some(MockTransport::with_responses(vec![MockResponse::new(
+                200,
+                anthropic_text_response("Done"),
+            )]));
         let mut session = AgentSession::new(config).unwrap();
         let axes = session.permission_axes();
         let outside_plan = session.permission.approval_lifetime.clone();
@@ -1624,6 +1633,29 @@ mod session_initialization_tests {
         control.update(|_| live_axes)?;
         session.finish_live_permissions();
         assert!(!session.command_executor.session_available(&process.id));
+
+        // A live reader must see the replacement executor's capabilities on
+        // the first restricted turn, even if the host refuses shell commands.
+        let reader = session.session_read_handle().unwrap();
+        let control = session.begin_live_permissions();
+        let mut running = None;
+        session
+            .prompt("Check the project.".into(), &mut |event| {
+                match event {
+                    AgentEvent::AgentStart => {
+                        control.update(|_| PermissionPreset::ReadOnly.axes())?;
+                    }
+                    AgentEvent::TurnStart { .. } => running = Some(reader.sandbox_capabilities()),
+                    _ => {}
+                }
+                Ok(())
+            })
+            .await?;
+        session.finish_live_permissions();
+        assert_eq!(
+            running.context("missing turn")?,
+            session.sandbox_capabilities()
+        );
         Ok(())
     }
 

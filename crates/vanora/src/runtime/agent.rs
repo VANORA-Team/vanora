@@ -331,6 +331,7 @@ impl SessionRunPermissions<'_> {
                     &control.command_executor_handle,
                     permissions,
                 );
+                control.executor_rebuilt(permissions);
             }
             let access = permissions.tool_file_access();
             workspace.set_file_access(access.read_outside, access.write_outside);
