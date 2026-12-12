@@ -257,6 +257,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_and_calls_share_visible_tool_names() {
+        let mut host = TestHost::new();
+        std::fs::write(host.root.join("note.txt"), "from the fixture").unwrap();
+        let mut session = TestSession {
+            disable_web_search: true,
+            ..Default::default()
+        };
+        let result = run_codemode(
+            &mut host,
+            &mut session,
+            json!({"code": r#"
+                const signatures = await api("Read", {query: "write"});
+                if (!signatures.includes("read(") || !signatures.includes("write("))
+                    throw Error(signatures);
+                if ((await api("web_search")).includes("web_search("))
+                    throw Error("disabled tool leaked");
+                return await tools.ReAd({path: "note.txt"});
+            "#}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains("from the fixture"),
+            "{}",
+            result.content
+        );
+    }
+
+    #[tokio::test]
     async fn script_goal_uses_model_action_rules() {
         set_codemode_worker_limit(16);
         let mut host = TestHost::new();

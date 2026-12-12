@@ -150,6 +150,9 @@ function __discover(operation, args) {
     if (!result.ok) throw new TypeError(result.error || "tool discovery failed");
     return result.value;
 }
+async function api(...args) {
+    return __discover("api", args);
+}
 async function searchTools(query, options = {}) {
     return __discover("searchTools", [query, options]);
 }
@@ -326,7 +329,12 @@ function __guard(target, label, names, hint) {
                 return Reflect.get(object, property, receiver);
             }
             const wanted = __comparable(property);
-            const exact = names.filter((name) => __comparable(name) === wanted);
+            const exact = names.filter((name) => wanted && __comparable(name) === wanted);
+            if (exact.length === 1) return object[exact[0]];
+            if (!exact.length && wanted) {
+                const aliases = names.filter((name) => name.startsWith("mcp__") && __comparable(name.slice(5)) === wanted);
+                if (aliases.length === 1) return object[aliases[0]];
+            }
             const close = exact.length > 0
                 ? exact
                 : names.filter((name) => wanted && (__comparable(name).includes(wanted) || wanted.includes(__comparable(name))));
@@ -346,6 +354,7 @@ Object.defineProperty(globalThis, "text", { value: text, enumerable: true });
 Object.defineProperty(globalThis, "image", { value: image, enumerable: true });
 Object.defineProperty(globalThis, "store", { value: store, enumerable: true });
 Object.defineProperty(globalThis, "load", { value: load, enumerable: true });
+Object.defineProperty(globalThis, "api", { value: api, enumerable: true });
 Object.defineProperty(globalThis, "searchTools", { value: searchTools, enumerable: true });
 Object.defineProperty(globalThis, "describeTool", { value: describeTool, enumerable: true });
 Object.defineProperty(globalThis, "describeNamespace", { value: describeNamespace, enumerable: true });

@@ -71,6 +71,7 @@ pub(super) struct ToolSearchEntry {
     name: String,
     js_name: String,
     sample: String,
+    signature: String,
     search_text: String,
     namespace: Option<String>,
     namespace_description: Option<String>,
@@ -112,6 +113,11 @@ impl From<&ToolManifestEntry> for ToolSearchEntry {
             name: tool.name.clone(),
             js_name: tool.js_name.clone(),
             sample: tool.sample.clone(),
+            signature: crate::runtime::codemode_declarations::render_tool_signature(
+                &tool.name,
+                &tool.input_schema,
+                &tool.output_schema,
+            ),
             search_text: parts
                 .into_iter()
                 .filter(|part| !part.trim().is_empty())
@@ -256,7 +262,7 @@ fn describe_codemode_globals() -> String {
         "Globals:",
         "- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.",
         "- `store(key, value)` and `load(key)` keep JSON values across codemode calls.",
-        "- `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, and `await describeNamespace(name)` cover tools callable from this script. Top-level tools such as `workflow` are exposed through the session catalog.",
+        "- Look up signatures before first use with `await api(name, {query, namespace?, limit?})`. Each argument is a separate lookup. `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, and `await describeNamespace(name)` cover tools callable from this script. Top-level tools such as `workflow` are exposed through the session catalog.",
         "- `models`: classifiers and image generation.",
     ]
     .join("\n")
@@ -456,6 +462,13 @@ fn discover(
         .ok_or_else(|| "tool discovery arguments must be an array".to_owned())?;
 
     match operation {
+        "api" => {
+            let sections = arguments
+                .iter()
+                .map(|argument| lookup_api(argument, tools))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Some(Value::String(sections.join("\n\n"))))
+        }
         "searchTools" => {
             let query = arguments
                 .first()
@@ -550,6 +563,112 @@ fn discover(
     }
 }
 
+/// Only consult the manifest built for this execution. A hidden or denied
+/// tool must never become visible through a shorthand spelling.
+fn lookup_api(argument: &Value, tools: &[ToolSearchEntry]) -> Result<String, String> {
+    let (query, namespace, limit) = match argument {
+        Value::String(text) => {
+            if let Some(group) = namespace_signatures(text, tools) {
+                return Ok(group);
+            }
+            let wanted = comparable_name(text);
+            let mut named = tools
+                .iter()
+                .filter(|tool| {
+                    let short = tool.name.strip_prefix("mcp__").unwrap_or(&tool.name);
+                    !wanted.is_empty()
+                        && (comparable_name(&tool.name) == wanted
+                            || comparable_name(short) == wanted
+                            || comparable_name(short.rsplit("__").next().unwrap_or(short))
+                                == wanted)
+                })
+                .take(5)
+                .map(|tool| tool.sample.as_str())
+                .peekable();
+            if named.peek().is_some() {
+                return Ok(named.collect::<Vec<_>>().join("\n\n"));
+            }
+            (text.as_str(), None, 6)
+        }
+        Value::Object(options) => {
+            let namespace = options
+                .get("namespace")
+                .map(|v| v.as_str().ok_or("api() expects a namespace string"))
+                .transpose()?;
+            if let Some(name) = namespace
+                && !options.contains_key("query")
+            {
+                return Ok(namespace_signatures(name, tools).unwrap_or_default());
+            }
+            let query = options
+                .get("query")
+                .and_then(Value::as_str)
+                .ok_or("api() expects a tool, namespace, or query string")?;
+            let limit = options
+                .get("limit")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|n| *n > 0)
+                        .ok_or("api() limit must be a positive integer")
+                })
+                .transpose()?
+                .unwrap_or(6);
+            (query, namespace, limit)
+        }
+        _ => return Err("api() expects names or search objects".to_owned()),
+    };
+    Ok(rank_tools(query, namespace, limit, tools)
+        .into_iter()
+        .enumerate()
+        .map(|(position, index)| {
+            let tool = &tools[index];
+            if position < 2 {
+                tool.signature.as_str()
+            } else {
+                tool.js_name.as_str()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+fn namespace_signatures(query: &str, tools: &[ToolSearchEntry]) -> Option<String> {
+    let members = tools
+        .iter()
+        .filter(|tool| {
+            tool.namespace
+                .as_deref()
+                .is_some_and(|name| namespace_matches(name, query))
+        })
+        .collect::<Vec<_>>();
+    if members.is_empty() {
+        return None;
+    }
+    let compact = members.iter().map(|t| t.signature.len()).sum::<usize>() > 6000;
+    Some(
+        members
+            .into_iter()
+            .map(|t| {
+                if compact {
+                    t.js_name.as_str()
+                } else {
+                    t.signature.as_str()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+fn comparable_name(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 fn rank_tools(
     query: &str,
     namespace: Option<&str>,
@@ -584,7 +703,13 @@ fn rank_tools(
             IndexedTool {
                 entry_index: index,
                 entry: tool,
-                name_terms: tokenize_search_text(&tool.name).into_iter().collect(),
+                name_terms: tokenize_search_text(if namespace.is_some() {
+                    local_name
+                } else {
+                    &tool.name
+                })
+                .into_iter()
+                .collect(),
                 local_name_terms: tokenize_search_text(local_name)
                     .into_iter()
                     .collect::<BTreeSet<_>>()
@@ -592,9 +717,13 @@ fn rank_tools(
                     .collect(),
                 text_length: text_counts.values().copied().sum(),
                 text_counts,
-                namespace_terms: tokenize_search_text(&tool.namespace_text)
-                    .into_iter()
-                    .collect(),
+                namespace_terms: if namespace.is_some() {
+                    HashSet::new()
+                } else {
+                    tokenize_search_text(&tool.namespace_text)
+                        .into_iter()
+                        .collect()
+                },
             }
         })
         .collect::<Vec<_>>();
@@ -697,7 +826,11 @@ fn rank_tools(
 fn namespace_matches(namespace: &str, query: &str) -> bool {
     let query_identifier = to_codemode_identifier(query);
     let namespace_identifier = to_codemode_identifier(namespace);
+    let wanted = comparable_name(query);
     namespace == query
+        || (!wanted.is_empty()
+            && (comparable_name(namespace) == wanted
+                || comparable_name(&format!("mcp__{namespace}")) == wanted))
         || namespace_identifier == query_identifier
         || format!("mcp__{namespace}") == query
         || to_codemode_identifier(&format!("mcp__{namespace}")) == query_identifier

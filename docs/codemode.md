@@ -22,8 +22,14 @@ For multi-stage subagent orchestration (`agent`, `parallel`, `pipeline`,
 - `tools`: callable built-in and MCP tools. Non-identifier names are exposed
   with underscores and via bracket notation. Rejected promises represent tool
   errors and can be handled with `try`/`catch` or `Promise.allSettled()`.
+- `await api("read", "github", { query: "release", namespace: "github" })`
+  returns TypeScript declarations for tools, namespaces and searches in one
+  string. Large namespaces return a name index. A tool can be called with
+  different capitalization or punctuation when the spelling is unambiguous.
+  The same permissions and tool visibility apply to every spelling.
 - `ALL_TOOLS`, `searchTools()`, `describeTool()`, `describeNamespace()`:
-  inspect callable tools and descriptions. `codemode.inlineBudget` (default
+  inspect callable tools and descriptions. Each `ALL_TOOLS` entry includes
+  its `outputSchema`. `codemode.inlineBudget` (default
   `3000`) caps estimated tokens of nested schemas inlined into the tool
   description. Use top-level `tool_search` for delegation tools such as `agent`
   or `workflow`.
