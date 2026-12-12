@@ -1186,7 +1186,7 @@ fn remote_advanced_opens_on_one_click_and_field_click_only_focuses() {
     let interfaces = draw(&tab.app, &[], 0, &mut frame, ImageProtocol::Off);
     let panels = frame_rows(frame.buffer_mut(), 80, 20);
     assert!(panels.iter().any(|line| line.contains("Listen interface")));
-    let automatic = interfaces
+    let all_lan = interfaces
         .picker
         .items
         .iter()
@@ -1194,13 +1194,13 @@ fn remote_advanced_opens_on_one_click_and_field_click_only_focuses() {
         .unwrap()
         .0;
     let PickerMouseEvent::Key(key) =
-        handle_picker_mouse(&mut tab.app, &interfaces.picker, click(automatic))
+        handle_picker_mouse(&mut tab.app, &interfaces.picker, click(all_lan))
     else {
         panic!("An interface choice should apply on the first click");
     };
     hosts::handle_picker_key(&mut tab.app, key);
     assert!(
-        matches!(&tab.app.host_picker, Some(hosts::HostPicker::Advanced(form)) if form.interface_picker.is_none() && form.listen_label() == "Automatic")
+        matches!(&tab.app.host_picker, Some(hosts::HostPicker::Advanced(form)) if form.interface_picker.is_none() && form.listen_label() == "All LAN interfaces")
     );
 
     hosts::handle_picker_key(
