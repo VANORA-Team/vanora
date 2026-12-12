@@ -179,6 +179,11 @@ impl OpenAiProvider {
         &self,
         options: &ProviderRequestOptions,
     ) -> Option<String> {
+        if !self.supports_reasoning
+            || (self.provider == "github-copilot" && options.reasoning.is_none())
+        {
+            return None;
+        }
         let api_key = self.request_api_key(options);
         let is_chatgpt_sign_in = is_chatgpt_sign_in(
             &self.provider,
@@ -1955,18 +1960,10 @@ fn apply_responses_options(params: ApplyResponsesOptionsParams<'_>) -> Result<()
             .reasoning_summary
             .as_deref()
             .filter(|summary| !summary.is_empty());
-        let requested_reasoning = options
-            .reasoning
-            .or_else(|| reasoning_summary.map(|_| ThinkingLevel::Medium));
         let effort = if let Some(baseline) = effort_baseline {
             Some(baseline.to_owned())
-        } else if options.reasoning.is_none() && reasoning_summary.is_some() {
-            // Pi uses the literal medium effort when a summary alone enables
-            // reasoning; it does not resolve this fallback through the model map.
-            Some("medium".to_owned())
         } else {
-            requested_reasoning
-                .and_then(|requested| clamp_responses_reasoning(requested, thinking_level_map))
+            requested_reasoning_effort(options, thinking_level_map)
         };
         if let Some(effort) = effort {
             request_body["reasoning"] = json!({
@@ -1975,15 +1972,8 @@ fn apply_responses_options(params: ApplyResponsesOptionsParams<'_>) -> Result<()
             });
             request_body["include"] = json!(["reasoning.encrypted_content"]);
         } else if provider != "github-copilot"
-            && !matches!(
-                thinking_level_map.and_then(|map| map.get("off")),
-                Some(None)
-            )
+            && let Some(off) = disabled_reasoning_effort(thinking_level_map)
         {
-            let off = thinking_level_map
-                .and_then(|map| map.get("off"))
-                .and_then(Option::as_deref)
-                .unwrap_or("none");
             request_body["reasoning"] = json!({"effort": off});
         }
         if provider == "xai" {
@@ -2017,6 +2007,30 @@ fn apply_responses_options(params: ApplyResponsesOptionsParams<'_>) -> Result<()
     Ok(())
 }
 
+fn requested_reasoning_effort(
+    options: &ProviderRequestOptions,
+    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+) -> Option<String> {
+    if let Some(level) = options.reasoning {
+        return clamp_responses_reasoning(level, thinking_level_map);
+    }
+    // A summary alone selects literal medium, bypassing the model's level map.
+    options
+        .reasoning_summary
+        .as_deref()
+        .filter(|summary| !summary.is_empty())
+        .map(|_| "medium".to_owned())
+}
+
+fn disabled_reasoning_effort(
+    thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+) -> Option<&str> {
+    match thinking_level_map.and_then(|map| map.get("off")) {
+        Some(effort) => effort.as_deref(),
+        None => Some("none"),
+    }
+}
+
 fn responses_configuration_update_effort(
     compat: Option<&Value>,
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
@@ -2031,9 +2045,10 @@ fn responses_configuration_update_effort(
     {
         return None;
     }
-    options
-        .reasoning
-        .and_then(|requested| clamp_responses_reasoning(requested, thinking_level_map))
+    // Turning reasoning off also changes effort. Preserve the original
+    // baseline and emit the model's disabled setting at this turn boundary.
+    requested_reasoning_effort(options, thinking_level_map)
+        .or_else(|| disabled_reasoning_effort(thinking_level_map).map(str::to_owned))
 }
 
 fn resolve_responses_cache_retention(options: &ProviderRequestOptions) -> CacheRetention {

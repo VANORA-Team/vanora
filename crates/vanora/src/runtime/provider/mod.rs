@@ -2539,6 +2539,20 @@ mod tests {
             json!({"supportsMidConvoEffort": true}),
         );
         assert_eq!(client.provider_thinking_level(&options), None);
+        let (client, _) = configured_client_with_compat(
+            ChatApi::OpenAiResponses,
+            json!({"supportsMidConvoEffort": true}),
+        );
+        for (summary, expected) in [(None, "none"), (Some("auto"), "medium")] {
+            let options = ProviderRequestOptions {
+                reasoning_summary: summary.map(str::to_owned),
+                ..Default::default()
+            };
+            assert_eq!(
+                client.provider_thinking_level(&options).as_deref(),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
