@@ -15,6 +15,10 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install Bubblewrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
       - name: Test Vanora and the plugin SDK
         run: cargo test --workspace --locked --no-fail-fast
       - name: Test Teahouse
@@ -48,10 +52,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         id: toolchain
       - uses: Swatinem/rust-cache@v2
+      - name: Install Bubblewrap
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
       - name: Test macOS integration
         if: runner.os == 'macOS'
         run: cargo test -p vanora --lib macos --locked
-      # Concurrent Git Bash and AppContainer launches can exhaust the credential deadline.
       - name: Test Windows integration
         if: runner.os == 'Windows'
         run: cargo test -p vanora --lib windows --locked -- --test-threads=1
