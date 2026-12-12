@@ -52,9 +52,12 @@ jobs:
           cargo clippy --manifest-path crates/tenon/Cargo.toml --all-targets --locked -- -D warnings
       - name: Check the plugin SDK package for Wasm
         run: cargo package --locked -p vanora-plugin-sdk --target wasm32-unknown-unknown
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit@0.23.0
+          fallback: none
       - name: Audit dependencies
         run: |
-          cargo install --locked cargo-audit --version 0.23.0
           cargo audit
           cargo audit --file examples/Cargo.lock
           cargo audit --file crates/tenon/Cargo.lock
