@@ -30,6 +30,7 @@ pub(super) struct StreamResult {
     pub completion: Completion,
     pub compaction_items: Vec<Value>,
     pub output_item_count: usize,
+    pub missing_output: bool,
 }
 
 #[derive(Default)]
@@ -45,6 +46,7 @@ pub(super) struct ResponseStream {
     compaction_items: Vec<Value>,
     compaction_item: Option<(usize, Value)>,
     completed_indexes: BTreeSet<usize>,
+    missing_output: bool,
     pub draining: bool,
     grammar_tool_input_properties: BTreeMap<String, String>,
     pub terminal: bool,
@@ -112,11 +114,6 @@ impl ResponseStream {
                     .retain(|index, _| self.completed_indexes.contains(index));
                 self.content_by_index
                     .retain(|index, _| self.completed_indexes.contains(index));
-                if let Some(output) = response["output"].as_array()
-                    && output.len() > self.completed_indexes.len()
-                {
-                    bail!("Responses drain is missing completed output items");
-                }
             }
             Some("response.created" | "response.failed" | "response.cancelled" | "error") => {
                 bail!("Responses drain ended without a reusable response");
@@ -450,6 +447,14 @@ impl ResponseStream {
                 let response = payload
                     .get("response")
                     .context("Responses terminal event is missing its response")?;
+                // A gateway may report additional output only in the terminal
+                // envelope. The local transcript cannot stand in for those items.
+                self.missing_output = response["output"]
+                    .as_array()
+                    .is_some_and(|output| output.len() > self.completed_indexes.len());
+                if self.draining && self.missing_output {
+                    bail!("Responses drain is missing completed output items");
+                }
                 if !self.codex
                     && let Some(output) = response.get("output").and_then(Value::as_array)
                     && let Some((index, item)) = output
@@ -514,8 +519,6 @@ impl ResponseStream {
                 }
                 let message = if self.codex {
                     super::openai_codex::codex_api_error(&payload)
-                        .map(|e| e.message)
-                        .unwrap_or_else(|| "An unknown error occurred".to_owned())
                 } else if payload["type"] == "response.failed" {
                     openai::response_error(payload.get("response").unwrap_or(&payload))
                 } else {
@@ -622,6 +625,7 @@ impl ResponseStream {
             },
             compaction_items: self.compaction_items,
             output_item_count: self.completed_indexes.len(),
+            missing_output: self.missing_output,
         }
     }
 }

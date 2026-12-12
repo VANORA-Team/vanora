@@ -599,6 +599,7 @@ impl ProviderClient {
             }
             ChatApi::OpenAiCodexResponses => {
                 ProviderAdapter::OpenAiCodexResponses(OpenAiCodexResponsesProvider {
+                    websockets: Default::default(),
                     client,
                     model: model.to_owned(),
                     base_url,
