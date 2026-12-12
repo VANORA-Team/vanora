@@ -3,25 +3,13 @@
 
 use super::*;
 use crate::runtime::{CancellationToken, permissions::SessionPermissions};
-use agent_sandbox::{NetworkTarget, ResourcePolicy};
+use agent_sandbox::{NetworkTarget, ResourcePolicy, backend_name, platform_limitations};
 use anyhow::ensure;
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub(crate) const SCOPED: &str = "with_additional_permissions";
-
-pub(crate) const fn backend_name() -> &'static str {
-    if cfg!(target_os = "linux") {
-        "bubblewrap-seccomp"
-    } else if cfg!(target_os = "macos") {
-        "seatbelt"
-    } else if cfg!(windows) {
-        "mxc-process-container"
-    } else {
-        "unavailable"
-    }
-}
 
 /// An omitted ceiling permits a human to authorize a directory. An empty
 /// ceiling forbids all additional directories of that class.
@@ -397,11 +385,7 @@ impl SandboxAuthority {
                 "Scoped proxy access is unavailable under the current backend or network policy.",
             );
         }
-        if cfg!(windows) {
-            limitations.push("MXC protects exact paths at launch. New nested directories cannot be enumerated in advance.");
-            limitations
-                .push("Windows may also expose resources granted to ALL APPLICATION PACKAGES.");
-        }
+        limitations.extend_from_slice(platform_limitations());
         json!({
             "backend": backend_name(), "policyVersion":self.version,
             "supported": {"readRoots":true, "writeRoots":true, "domains":domains, "offline":true,

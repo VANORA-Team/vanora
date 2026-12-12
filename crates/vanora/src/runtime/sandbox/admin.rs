@@ -10,11 +10,9 @@ use serde_json::Value;
 
 use super::{
     OS_SANDBOX_DISABLED, OS_SANDBOX_DISABLED_MESSAGE, SandboxExecutorConfig, SandboxPaths,
-    SandboxSettings,
-    resources::{SandboxAuthority, backend_name},
-    runtime,
+    SandboxSettings, resources::SandboxAuthority,
 };
-use crate::runtime::permissions::SandboxMode;
+use crate::runtime::{permissions::SandboxMode, tool_shell::os_display_name};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -136,13 +134,7 @@ impl SandboxStatus {
     }
 
     fn rows(&self) -> Vec<(&'static str, String)> {
-        let platform = match std::env::consts::OS {
-            "windows" => "Windows",
-            "linux" => "Linux",
-            "macos" => "macOS",
-            "android" => "Android",
-            other => other,
-        };
+        let platform = os_display_name(std::env::consts::OS);
         let mut rows = vec![
             (
                 "Platform",
@@ -151,7 +143,7 @@ impl SandboxStatus {
                     None => platform.to_owned(),
                 },
             ),
-            ("Backend", backend_name().to_owned()),
+            ("Backend", agent_sandbox::backend_name().to_owned()),
             ("Workspace", code(&self.workspace.display().to_string())),
             ("Settings", code(&self.settings_file.display().to_string())),
             (
@@ -170,21 +162,7 @@ impl SandboxStatus {
                 }
                 .to_owned(),
             ),
-            (
-                "Runtime",
-                if OS_SANDBOX_DISABLED {
-                    "unavailable"
-                } else if cfg!(target_os = "macos") {
-                    "/usr/bin/sandbox-exec"
-                } else if cfg!(windows) {
-                    "Microsoft MXC SDK"
-                } else if self.runtime_builtin {
-                    "built-in launcher with /usr/bin/bwrap"
-                } else {
-                    "external"
-                }
-                .to_owned(),
-            ),
+            ("Runtime", agent_sandbox::runtime_description().to_owned()),
         ];
         if !self.features.is_empty() {
             rows.push(("Supported", self.features.join(", ")));
@@ -312,7 +290,7 @@ impl SandboxAdmin {
     /// The sandbox's state for commands run in `workspace`.
     pub async fn status(&self, workspace: &Path) -> SandboxStatus {
         let mut status = SandboxStatus {
-            target: runtime::current_target(),
+            target: agent_sandbox::distribution_target(),
             workspace: workspace.to_path_buf(),
             settings_file: self.settings_file.clone(),
             enabled: self.settings.enabled,
@@ -439,7 +417,7 @@ mod tests {
             .report()
             .capabilities
             .context("missing probe capabilities")?;
-        assert_eq!(capabilities["backend"], "mxc-process-container");
+        assert_eq!(capabilities["backend"], agent_sandbox::backend_name());
         assert_eq!(capabilities["supported"]["domains"], false);
         Ok(())
     }

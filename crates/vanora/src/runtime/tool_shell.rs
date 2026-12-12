@@ -18,6 +18,7 @@ use std::{
     sync::OnceLock,
 };
 
+use agent_sandbox::POWERSHELL_UTF8_PREFIX;
 use portable_pty::CommandBuilder;
 use tokio::process::Command;
 
@@ -56,12 +57,6 @@ const WINDOWS_BASH_COMMAND_VARIABLE: &str = "VANORA_SHELL_COMMAND";
 /// line and keeps its line numbers.
 const WINDOWS_BASH_SCRIPT: &str = r#"eval "unset VANORA_SHELL_COMMAND; $VANORA_SHELL_COMMAND""#;
 
-/// What Windows PowerShell runs before each command. It writes text in its
-/// console's code page, such as GBK under a Chinese locale, which the
-/// executor would decode as UTF-8; this makes it UTF-8 without a byte order
-/// mark, for its own output and for text it pipes into programs. A process
-/// without a console cannot change its encoding and keeps the code page.
-const POWERSHELL_UTF8_PREFIX: &str = "$OutputEncoding=[Text.UTF8Encoding]::new($false);try{[Console]::OutputEncoding=$OutputEncoding}catch{};";
 const POWERSHELL_SYNTAX: &str = "PowerShell 5.1 separates commands with `;` and does not support `&&` or `||`. Environment assignments use `$env:NAME = \"value\"`. Cmdlets include Get-ChildItem.";
 const MXC_SHELL: &str =
     "Windows MXC sessions use Windows PowerShell 5.1, including for approved escalations.";
@@ -103,7 +98,7 @@ impl ToolShell {
             static SHELL: OnceLock<ToolShell> = OnceLock::new();
             return SHELL.get_or_init(|| Self {
                 kind: ToolShellKind::WindowsPowerShell,
-                program: agent_sandbox::contract::runtime::windows_command_shell(),
+                program: agent_sandbox::default_shell_program(),
                 os: "windows",
             });
         }
@@ -303,11 +298,12 @@ impl ToolShell {
     }
 }
 
-fn os_display_name(os: &str) -> &str {
+pub(super) fn os_display_name(os: &str) -> &str {
     match os {
         "linux" => "Linux",
         "macos" => "macOS",
         "windows" => "Windows",
+        "android" => "Android",
         "freebsd" => "FreeBSD",
         "openbsd" => "OpenBSD",
         "netbsd" => "NetBSD",
