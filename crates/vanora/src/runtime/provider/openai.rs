@@ -1911,13 +1911,6 @@ fn apply_responses_options(params: ApplyResponsesOptionsParams<'_>) -> Result<()
         is_chatgpt_sign_in,
         effort_baseline,
     } = params;
-    if let Some(verbosity) = options
-        .text_verbosity
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    {
-        request_body["text"]["verbosity"] = json!(verbosity);
-    }
     if let Some(service_tier) = request_service_tier(options) {
         request_body["service_tier"] = json!(service_tier);
     }
@@ -2004,6 +1997,21 @@ fn apply_responses_options(params: ApplyResponsesOptionsParams<'_>) -> Result<()
             .context("OpenAI Responses request payload must be a JSON object")?;
         for (name, value) in sampling_params {
             body.insert(name.clone(), value.clone());
+        }
+    }
+    // Keep an explicit sampling override while allowing a response format
+    // and the session's verbosity preference to share the same text object.
+    if let Some(verbosity) = options
+        .text_verbosity
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        match request_body.get_mut("text") {
+            Some(Value::Object(text)) => {
+                text.entry("verbosity").or_insert_with(|| json!(verbosity));
+            }
+            None => request_body["text"] = json!({"verbosity": verbosity}),
+            _ => {}
         }
     }
     Ok(())

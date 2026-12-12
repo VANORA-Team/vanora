@@ -2178,6 +2178,9 @@ mod tests {
             http_transport: Some(transport.clone()),
             reasoning: Some(ThinkingLevel::High),
             text_verbosity: responses.then(|| "low".to_owned()),
+            sampling_params: responses.then(|| {
+                BTreeMap::from([("text".into(), json!({"format":{"type":"json_object"}}))])
+            }),
             model_speed: responses.then_some(crate::runtime::ModelSpeed::Fast),
             mid_convo: Some(vec![MidConvoUpdate {
                 text: "late instruction".to_owned(),
@@ -2232,6 +2235,7 @@ mod tests {
         let body = captured_body(ChatApi::OpenAiResponses).await;
         assert_eq!(body["reasoning"]["effort"], "custom-high");
         assert_eq!(body["text"]["verbosity"], "low");
+        assert_eq!(body["text"]["format"]["type"], "json_object");
         assert_eq!(body["service_tier"], "priority");
 
         let input = body["input"].as_array().expect("input");
