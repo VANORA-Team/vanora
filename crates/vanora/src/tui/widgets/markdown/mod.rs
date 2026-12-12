@@ -534,9 +534,10 @@ pub(crate) fn warm_mermaid_renderer() {
 /// The wrapper works on graphemes rather than runs because a row break may fall inside a run; the
 /// style travels with every grapheme, so no row has to reopen anything.
 #[derive(Clone)]
-struct Glyph {
+struct Glyph<'a> {
     sequences: String,
-    text: String,
+    text: &'a str,
+    width: usize,
     style: Style,
     /// Whether the glyph's run emits its own SGR sequence, which applies while the run lasts.
     emits: bool,
@@ -544,13 +545,9 @@ struct Glyph {
     closes: bool,
 }
 
-impl Glyph {
+impl Glyph<'_> {
     fn width(&self) -> usize {
-        if self.text.is_empty() {
-            0
-        } else {
-            grapheme_width(&self.text)
-        }
+        self.width
     }
 
     fn is_whitespace(&self) -> bool {
@@ -559,7 +556,7 @@ impl Glyph {
 }
 
 /// The graphemes of a row, in paint order.
-fn glyphs(spans: &[Span<'static>]) -> Vec<Glyph> {
+fn glyphs<'a>(spans: &'a [Span<'static>]) -> Vec<Glyph<'a>> {
     let mut result: Vec<Glyph> = Vec::new();
     let mut sequences = String::new();
     for span in spans {
@@ -572,18 +569,18 @@ fn glyphs(spans: &[Span<'static>]) -> Vec<Glyph> {
                 rest = &rest[length..];
                 continue;
             }
-            let grapheme = rest
-                .graphemes(true)
-                .next()
-                .expect("a non-empty run has a grapheme");
-            rest = &rest[grapheme.len()..];
-            result.push(Glyph {
-                sequences: std::mem::take(&mut sequences),
-                text: grapheme.to_owned(),
-                style: span.style,
-                emits,
-                closes: false,
-            });
+            let (text, after) = rest.split_at(next_sequence_start(rest));
+            rest = after;
+            for grapheme in text.graphemes(true) {
+                result.push(Glyph {
+                    sequences: std::mem::take(&mut sequences),
+                    text: grapheme,
+                    width: grapheme_width(grapheme),
+                    style: span.style,
+                    emits,
+                    closes: false,
+                });
+            }
         }
         if emits && result.len() > first {
             result.last_mut().expect("the run has a last glyph").closes = true;
@@ -592,7 +589,8 @@ fn glyphs(spans: &[Span<'static>]) -> Vec<Glyph> {
     if !sequences.is_empty() {
         result.push(Glyph {
             sequences,
-            text: String::new(),
+            text: "",
+            width: 0,
             style: Style::default(),
             emits: false,
             closes: false,
@@ -623,10 +621,10 @@ fn row_spans(glyphs: Vec<Glyph>) -> Row {
             continue;
         }
         match &mut run {
-            Some((style, text)) if *style == glyph.style => text.push_str(&glyph.text),
+            Some((style, text)) if *style == glyph.style => text.push_str(glyph.text),
             _ => {
                 flush_run(&mut spans, &mut run, open_link.as_deref());
-                run = Some((glyph.style, glyph.text));
+                run = Some((glyph.style, glyph.text.to_owned()));
             }
         }
     }
@@ -681,75 +679,6 @@ fn flush_run(
     }
 }
 
-/// One wrapping token: the graphemes a row keeps together.
-struct Token {
-    glyphs: Vec<Glyph>,
-    width: usize,
-    whitespace: bool,
-}
-
-impl Token {
-    fn new(glyphs: Vec<Glyph>, whitespace: bool) -> Self {
-        let width = row_width(&glyphs);
-        Self {
-            glyphs,
-            width,
-            whitespace,
-        }
-    }
-}
-
-/// Splits graphemes into words, whitespace runs, and single CJK graphemes.
-fn split_tokens(glyphs: &[Glyph]) -> Vec<Token> {
-    let mut tokens: Vec<Token> = Vec::new();
-    let mut current: Vec<Glyph> = Vec::new();
-    let mut current_whitespace = None;
-    let mut pending: Vec<Glyph> = Vec::new();
-    for glyph in glyphs {
-        if glyph.text.is_empty() {
-            pending.push(glyph.clone());
-            continue;
-        }
-        let whitespace = glyph.is_whitespace();
-        if is_cjk_break_grapheme(&glyph.text) {
-            if !current.is_empty() {
-                tokens.push(Token::new(
-                    std::mem::take(&mut current),
-                    current_whitespace.unwrap_or(false),
-                ));
-            }
-            let mut token = std::mem::take(&mut pending);
-            token.push(glyph.clone());
-            tokens.push(Token::new(token, false));
-            current_whitespace = None;
-            continue;
-        }
-        if current_whitespace.is_some_and(|kind| kind != whitespace) && !current.is_empty() {
-            tokens.push(Token::new(
-                std::mem::take(&mut current),
-                current_whitespace.unwrap_or(false),
-            ));
-        }
-        if !pending.is_empty() {
-            current.append(&mut pending);
-        }
-        current_whitespace = Some(whitespace);
-        current.push(glyph.clone());
-    }
-    if !pending.is_empty() {
-        if current.is_empty() && !tokens.is_empty() {
-            let last = tokens.last_mut().expect("token exists");
-            last.glyphs.append(&mut pending);
-        } else {
-            current.append(&mut pending);
-        }
-    }
-    if !current.is_empty() {
-        tokens.push(Token::new(current, current_whitespace.unwrap_or(false)));
-    }
-    tokens
-}
-
 /// Splits graphemes at the newlines `wrap_text` breaks on.
 fn split_lines(glyphs: Vec<Glyph>) -> Vec<Vec<Glyph>> {
     let mut lines = vec![Vec::new()];
@@ -778,7 +707,8 @@ fn trim_row(mut row: Vec<Glyph>) -> Vec<Glyph> {
     for sequences in tail {
         row.push(Glyph {
             sequences,
-            text: String::new(),
+            text: "",
+            width: 0,
             style: Style::default(),
             emits: false,
             closes: false,
@@ -815,8 +745,10 @@ impl Carried {
 
     /// Moves the state across one glyph: a run sets its style while it lasts and resets at its end.
     fn cross(&mut self, glyph: &Glyph) {
-        for sequence in sequences_of(glyph) {
-            self.process(&sequence);
+        let mut rest = glyph.sequences.as_str();
+        while let Some(length) = terminal_escape_sequence_len(rest) {
+            self.process(&rest[..length]);
+            rest = &rest[length..];
         }
         if glyph.emits {
             self.style = glyph.style;
@@ -848,13 +780,14 @@ impl Carried {
 }
 
 /// The glyph the frozen wrapper synthesized for the carried attributes, when it carried any.
-fn carried_glyphs(carried: &Carried) -> Vec<Glyph> {
+fn carried_glyphs<'a>(carried: &Carried) -> Vec<Glyph<'a>> {
     if carried.is_empty() {
         return Vec::new();
     }
     vec![Glyph {
         sequences: carried.link.clone().unwrap_or_default(),
-        text: String::new(),
+        text: "",
+        width: 0,
         style: carried.style(),
         emits: false,
         closes: false,
@@ -866,7 +799,8 @@ fn close_link(carried: &Carried, row: &mut Vec<Glyph>) {
     if let Some(close) = carried.link_close() {
         row.push(Glyph {
             sequences: close.to_owned(),
-            text: String::new(),
+            text: "",
+            width: 0,
             style: Style::default(),
             emits: false,
             closes: false,
@@ -874,7 +808,7 @@ fn close_link(carried: &Carried, row: &mut Vec<Glyph>) {
     }
 }
 
-fn carried_sequences(glyphs: &[Glyph]) -> Vec<Glyph> {
+fn carried_sequences<'a>(glyphs: &[Glyph<'a>]) -> Vec<Glyph<'a>> {
     glyphs
         .iter()
         .filter(|glyph| glyph.text.is_empty())
@@ -883,7 +817,11 @@ fn carried_sequences(glyphs: &[Glyph]) -> Vec<Glyph> {
 }
 
 /// Breaks one over-long word at the row width.
-fn break_long(glyphs: &[Glyph], width: usize, carried: &mut Carried) -> Vec<(Style, Vec<Glyph>)> {
+fn break_long<'a>(
+    glyphs: &[Glyph<'a>],
+    width: usize,
+    carried: &mut Carried,
+) -> Vec<(Style, Vec<Glyph<'a>>)> {
     let mut rows: Vec<(Style, Vec<Glyph>)> = Vec::new();
     let mut start = carried.style();
     let mut current = carried_glyphs(carried);
@@ -916,17 +854,6 @@ fn break_long(glyphs: &[Glyph], width: usize, carried: &mut Carried) -> Vec<(Sty
     rows
 }
 
-/// The escape sequences `glyph` carries, which are the only thing that moves the SGR state.
-fn sequences_of(glyph: &Glyph) -> Vec<String> {
-    let mut sequences = Vec::new();
-    let mut rest = glyph.sequences.as_str();
-    while let Some(length) = terminal_escape_sequence_len(rest) {
-        sequences.push(rest[..length].to_owned());
-        rest = &rest[length..];
-    }
-    sequences
-}
-
 fn process_glyphs(carried: &mut Carried, glyphs: &[Glyph]) {
     for glyph in glyphs {
         carried.cross(glyph);
@@ -946,14 +873,23 @@ fn wrap_line(glyphs: Vec<Glyph>, width: usize) -> Vec<(Style, Vec<Glyph>)> {
     let mut start = Style::default();
     let mut current: Vec<Glyph> = Vec::new();
     let mut current_width = 0;
-    for token in split_tokens(&glyphs) {
-        if token.width > width && !token.whitespace {
+    // A CJK grapheme stands alone. The only empty glyph before wrapping
+    // holds trailing escape sequences, which follow the last token.
+    for token in glyphs.chunk_by(|a, b| {
+        b.text.is_empty()
+            || (!is_cjk_break_grapheme(a.text)
+                && !is_cjk_break_grapheme(b.text)
+                && a.is_whitespace() == b.is_whitespace())
+    }) {
+        let whitespace = token[0].is_whitespace() && !is_cjk_break_grapheme(token[0].text);
+        let columns = row_width(token);
+        if columns > width && !whitespace {
             if !current.is_empty() {
                 let mut row = trim_row(std::mem::take(&mut current));
                 close_link(&carried, &mut row);
                 rows.push((start, row));
             }
-            let mut broken = break_long(&token.glyphs, width, &mut carried);
+            let mut broken = break_long(token, width, &mut carried);
             let (last_start, last) = broken.pop().unwrap_or_default();
             rows.extend(broken);
             start = last_start;
@@ -961,13 +897,13 @@ fn wrap_line(glyphs: Vec<Glyph>, width: usize) -> Vec<(Style, Vec<Glyph>)> {
             current = last;
             continue;
         }
-        let total = current_width + token.width;
+        let total = current_width + columns;
         if total > width && current_width > 0 {
             let mut flushed = trim_row(std::mem::take(&mut current));
-            if token.whitespace {
+            if whitespace {
                 // The whitespace itself is dropped at the break; its sequences are not.
-                flushed.extend(carried_sequences(&token.glyphs));
-                process_glyphs(&mut carried, &token.glyphs);
+                flushed.extend(carried_sequences(token));
+                process_glyphs(&mut carried, token);
                 close_link(&carried, &mut flushed);
                 rows.push((start, flushed));
                 start = carried.style();
@@ -979,18 +915,18 @@ fn wrap_line(glyphs: Vec<Glyph>, width: usize) -> Vec<(Style, Vec<Glyph>)> {
             rows.push((start, flushed));
             start = carried.style();
             current = carried_glyphs(&carried);
-            current.extend(token.glyphs.iter().cloned());
-            current_width = token.width;
-        } else if token.whitespace
+            current.extend_from_slice(token);
+            current_width = columns;
+        } else if whitespace
             && total > width
-            && token.glyphs.iter().any(|glyph| !glyph.sequences.is_empty())
+            && token.iter().any(|glyph| !glyph.sequences.is_empty())
         {
-            current.extend(carried_sequences(&token.glyphs));
+            current.extend(carried_sequences(token));
         } else {
-            current.extend(token.glyphs.iter().cloned());
-            current_width += token.width;
+            current.extend_from_slice(token);
+            current_width += columns;
         }
-        process_glyphs(&mut carried, &token.glyphs);
+        process_glyphs(&mut carried, token);
     }
     if !current.is_empty() {
         let mut row = trim_row(current);
@@ -1012,7 +948,7 @@ fn wrap_line(glyphs: Vec<Glyph>, width: usize) -> Vec<(Style, Vec<Glyph>)> {
 /// becomes one run, empty runs go, and escape sequences stand in runs of their own, the ones that
 /// meet with no text between them in one run.
 fn fitting_row_spans(spans: &[Span<'static>], width: usize) -> Option<Row> {
-    let mut used = 0usize;
+    let mut remaining = width;
     let mut row: Row = Vec::new();
     let mut run: Option<(Style, String)> = None;
     let mut open_link: Option<String> = None;
@@ -1030,10 +966,7 @@ fn fitting_row_spans(spans: &[Span<'static>], width: usize) -> Option<Row> {
             if text.contains('\n') {
                 return None;
             }
-            used += text_width(text);
-            if used > width {
-                return None;
-            }
+            remaining = text::remaining_columns(text, remaining)?;
             if !sequences.is_empty() {
                 let pending = std::mem::take(&mut sequences);
                 step_sequences(&pending, &mut row, &mut run, &mut open_link);
@@ -1073,17 +1006,6 @@ fn next_sequence_start(text: &str) -> usize {
     text.len()
 }
 
-/// The painted width of text without escape sequences, summed over its graphemes the way
-/// [`Glyph::width`] measures them.
-fn text_width(text: &str) -> usize {
-    // Every printable ASCII character is a grapheme of its own one column wide.
-    if text.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
-        text.len()
-    } else {
-        text.graphemes(true).map(grapheme_width).sum()
-    }
-}
-
 /// One wrapped row and the style the row before it left in force.
 struct WrappedRow {
     /// The style in force where the row starts, which the row's prefix inherits.
@@ -1101,7 +1023,7 @@ fn wrap_styled(spans: Vec<Span<'static>>, width: usize) -> Vec<WrappedRow> {
         }];
     }
     // Most rows fit, and the wrapper hands those back with their runs merged; measuring first
-    // skips the string it would allocate for every grapheme of every row.
+    // skips building a glyph buffer for those rows.
     if let Some(spans) = fitting_row_spans(&spans, width) {
         return vec![WrappedRow {
             carried: Style::default(),

@@ -387,22 +387,24 @@ fn fits(line: &Line<'_>, mut remaining: usize) -> bool {
     for span in &line.spans {
         let content = span.content.as_ref();
         let text = link_cell(content).map_or(content, |(_, label, _)| label);
-        if text.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
-            if text.len() > remaining {
-                return false;
-            }
-            remaining -= text.len();
-        } else {
-            for grapheme in text.graphemes(true) {
-                let columns = grapheme_width(grapheme);
-                if columns > remaining {
-                    return false;
-                }
-                remaining -= columns;
-            }
-        }
+        let Some(left) = remaining_columns(text, remaining) else {
+            return false;
+        };
+        remaining = left;
     }
     true
+}
+
+/// The columns left after a run of text without escape sequences.
+/// An overflowing run returns `None` as soon as the first excess glyph is found.
+pub(super) fn remaining_columns(text: &str, mut remaining: usize) -> Option<usize> {
+    if text.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
+        return remaining.checked_sub(text.len());
+    }
+    for grapheme in text.graphemes(true) {
+        remaining = remaining.checked_sub(grapheme_width(grapheme))?;
+    }
+    Some(remaining)
 }
 
 /// The open sequence, label and close sequence when `content` is exactly one hyperlink cell.
