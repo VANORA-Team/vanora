@@ -22,7 +22,7 @@ use crate::runtime::{
 
 pub(crate) const ID: &str = "vanora";
 pub(super) const BASE_URL: &str = "https://vanora.dev/v1";
-const ISSUER: &str = "https://auth.vanora.dev/realms/vanora";
+pub(super) const ISSUER: &str = "https://auth.vanora.dev/realms/vanora";
 pub(super) const CLIENT_ID: &str = "vanora-agent";
 pub(super) const AUTHORIZATION_URL: &str =
     "https://auth.vanora.dev/realms/vanora/protocol/openid-connect/auth";
@@ -658,17 +658,30 @@ impl TokenResponse {
     }
 }
 
-/// Identify access tokens from the same Vanora login after a token rotation.
-pub(crate) fn oauth_session_id(token: &str) -> Option<String> {
+fn oauth_claims(token: &str) -> Option<Value> {
     let claims = token.split('.').nth(1)?;
     let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
     if claims.get("iss")?.as_str()? != ISSUER || claims.get("azp")?.as_str()? != CLIENT_ID {
         return None;
     }
-    claims
+    Some(claims)
+}
+
+/// Identify access tokens from the same Vanora login after a token rotation.
+pub(crate) fn oauth_session_id(token: &str) -> Option<String> {
+    oauth_claims(token)?
         .get("sid")?
         .as_str()
         .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+}
+
+/// The subject binds a local cache to an account across separate sign-ins.
+pub(super) fn oauth_subject(token: &str) -> Option<String> {
+    oauth_claims(token)?
+        .get("sub")?
+        .as_str()
+        .filter(|subject| !subject.trim().is_empty())
         .map(str::to_owned)
 }
 

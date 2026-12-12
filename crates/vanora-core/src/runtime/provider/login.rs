@@ -32,7 +32,11 @@ use crate::runtime::{CancellationToken, ModelConfig, ModelRecord, ProviderKind, 
 use super::credentials;
 
 // `/logout` reads and removes the same auth.json entries this module writes.
-pub use super::credentials::{authenticated_provider_ids, remove_provider_credential};
+pub use super::credentials::{
+    authenticated_provider_ids,
+    device_key::{account_device_key, ensure_account_device_key},
+    remove_provider_credential,
+};
 
 type PromptFuture = Pin<Box<dyn Future<Output = Result<String>> + Send>>;
 type PromptHandler = Arc<dyn Fn(LoginPrompt) -> PromptFuture + Send + Sync>;
@@ -338,8 +342,7 @@ fn ambient_status(provider_id: &str) -> Option<String> {
     }
 }
 
-/// Run one interactive login and persist its credential only after every
-/// network step succeeded.
+/// Persist a validated login before attempting the optional Vanora device key request.
 pub async fn perform_login(
     provider_id: &str,
     auth_type: LoginAuthType,
@@ -384,10 +387,17 @@ pub async fn perform_login(
     if interaction.cancellation().is_cancelled() {
         bail!("Login cancelled");
     }
-    credentials::store_provider_credential_at(&options.auth_path()?, provider_id, credential)
-        .await?;
+    let auth_path = options.auth_path()?;
+    credentials::store_provider_credential_at(&auth_path, provider_id, credential).await?;
     if let Some((key, models)) = catalog {
         super::vanora_api::remember_catalog(&key, models);
+        if auth_type == LoginAuthType::OAuth {
+            tokio::select! {
+                biased;
+                _ = interaction.cancellation().cancelled() => {}
+                _ = credentials::device_key::refresh_after_login(&auth_path, &key) => {}
+            }
+        }
     }
     Ok(LoginOutcome {
         provider_id: provider_id.to_owned(),
