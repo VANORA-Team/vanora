@@ -186,7 +186,7 @@ const PROVIDER_LIST: &[ProviderSpec] = &[
         base_url: Some("https://inference.baseten.co/v1"),
         chat_apis: C,
         api_key_env: &["BASETEN_API_KEY"],
-        classifier_apis: &[],
+        classifier_apis: TYPE_SAFE,
         image_apis: &[],
     },
     ProviderSpec {
@@ -384,7 +384,7 @@ const PROVIDER_LIST: &[ProviderSpec] = &[
         base_url: None,
         chat_apis: OPENCODE,
         api_key_env: &["OPENCODE_API_KEY"],
-        classifier_apis: &[],
+        classifier_apis: TYPE_SAFE,
         image_apis: &[],
     },
     ProviderSpec {
