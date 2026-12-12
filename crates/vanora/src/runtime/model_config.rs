@@ -20,9 +20,10 @@ use crate::runtime::{
     ModelInputLimits, ModelRecord, PromptCacheLifetimes, ProviderKind, fetch_radius_gateway_config,
     model_catalog::{
         RemoteCatalogRefreshOptions, RemoteModelCatalogClient, TypedProviderCatalog, chat_models,
-        merge_provider_models, parse_remote_model_catalog_cache, personalize_openrouter_catalog,
-        replace_authoritative_dynamic_provider_models, replace_dynamic_provider_classifier_models,
-        replace_dynamic_provider_image_models, replace_dynamic_provider_models,
+        configure_provider_models, merge_provider_models, parse_remote_model_catalog_cache,
+        personalize_openrouter_catalog, replace_account_catalog,
+        replace_dynamic_provider_classifier_models, replace_dynamic_provider_image_models,
+        replace_dynamic_provider_models,
     },
     provider::{ProviderApi, provider_spec},
     radius_gateway_classifier_models, radius_gateway_image_models, radius_gateway_models,
@@ -463,11 +464,7 @@ impl ModelConfig {
             bail!("custom provider {id:?} requires a provider or model api");
         }
 
-        if spec.is_some() {
-            replace_dynamic_provider_models(id, models.clone());
-        } else {
-            replace_authoritative_dynamic_provider_models(id, models.clone());
-        }
+        configure_provider_models(id, models.clone(), spec.is_some());
         let api = config.api.as_deref().map(str::parse).transpose()?;
         Ok(Some(ProviderKind::with_runtime(
             spec,
@@ -1426,9 +1423,13 @@ fn restore_model_catalogs_at(path: &Path) -> Result<()> {
         };
         if provider_id == "radius" {
             if stored.last_modified.is_none() && stored.etag.is_none() {
-                replace_authoritative_dynamic_provider_models(&provider_id, stored.models);
-                replace_dynamic_provider_image_models(&provider_id, stored.images);
-                replace_dynamic_provider_classifier_models(&provider_id, stored.classifiers);
+                replace_account_catalog(
+                    &provider_id,
+                    stored.models,
+                    stored.images,
+                    stored.classifiers,
+                    true,
+                );
             }
             continue;
         }
@@ -1573,13 +1574,7 @@ async fn refresh_radius_model_catalog_inner(
     let (models, images, classifiers) = stored
         .map(|catalog| (catalog.models, catalog.images, catalog.classifiers))
         .unwrap_or_default();
-    if authoritative {
-        replace_authoritative_dynamic_provider_models("radius", models);
-    } else {
-        replace_dynamic_provider_models("radius", models);
-    }
-    replace_dynamic_provider_image_models("radius", images);
-    replace_dynamic_provider_classifier_models("radius", classifiers);
+    replace_account_catalog("radius", models, images, classifiers, authoritative);
 
     if credential.is_none_or(str::is_empty) {
         return Ok(());
@@ -1589,9 +1584,13 @@ async fn refresh_radius_model_catalog_inner(
     let models = radius_gateway_models("radius", &config);
     let images = radius_gateway_image_models("radius", &config);
     let classifiers = radius_gateway_classifier_models("radius", &config);
-    replace_authoritative_dynamic_provider_models("radius", models.clone());
-    replace_dynamic_provider_image_models("radius", images.clone());
-    replace_dynamic_provider_classifier_models("radius", classifiers.clone());
+    replace_account_catalog(
+        "radius",
+        models.clone(),
+        images.clone(),
+        classifiers.clone(),
+        true,
+    );
     if let Some(path) = path {
         let entry = radius_typed_models_store_entry(
             &models,
@@ -1641,6 +1640,34 @@ fn radius_catalog_checked_at() -> u64 {
 #[cfg(test)]
 mod model_config_tests {
     use super::*;
+
+    // The gateway can disable a model even while the bundled catalog still
+    // lists it. Exercise startup from disk, including an ID-based lookup.
+    #[test]
+    fn restored_account_catalog_limits_images_and_classifiers() -> Result<()> {
+        use crate::runtime::{
+            classifier_models, find_classifier_model, find_image_model, image_models,
+        };
+        let directory = tempfile::tempdir()?;
+        let path = cache::path(directory.path());
+        let mut images = image_models(Some("radius"));
+        let mut classifiers = classifier_models(Some("radius"));
+        let removed_image = images.pop().unwrap();
+        let removed_classifier = classifiers.pop().unwrap();
+        let entry =
+            radius_typed_models_store_entry(&chat_models("radius"), &images, &classifiers, 42);
+        cache::put_catalog(&cache::open(&path)?, "radius", "", &entry)?;
+        restore_model_catalogs_at(&path)?;
+        let found_image = find_image_model("radius", &removed_image.id);
+        let found_classifier = find_classifier_model("radius", &removed_classifier.id);
+        let available_images = image_models(Some("radius"));
+        let available_classifiers = classifier_models(Some("radius"));
+        replace_account_catalog("radius", Vec::new(), Vec::new(), Vec::new(), false);
+        assert!(found_image.is_none() && found_classifier.is_none());
+        assert_eq!(available_images, images);
+        assert_eq!(available_classifiers, classifiers);
+        Ok(())
+    }
 
     fn write_models(contents: &str) -> tempfile::NamedTempFile {
         let mut file = tempfile::NamedTempFile::new().unwrap();

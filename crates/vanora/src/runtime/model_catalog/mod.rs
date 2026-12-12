@@ -339,20 +339,26 @@ pub fn select_initial_chat_model<'a>(
 
 /// Return classifier models currently known to the runtime, optionally for one provider.
 pub fn classifier_models(provider: Option<&str>) -> Vec<ClassifierModel> {
+    let snapshots = dynamic_provider_snapshots()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut models = static_catalog()
         .classifiers
         .iter()
         .filter(|model| provider.is_none_or(|provider| model.provider == provider))
+        .filter(|model| {
+            !snapshots
+                .get(&model.provider)
+                .is_some_and(|entry| entry.authoritative)
+        })
         .cloned()
         .collect::<Vec<_>>();
-    let snapshots = dynamic_provider_classifier_snapshots()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for (snapshot_provider, snapshot_models) in snapshots.iter() {
+
+    for (snapshot_provider, snapshot) in snapshots.iter() {
         if provider.is_some_and(|provider| snapshot_provider != provider) {
             continue;
         }
-        for model in snapshot_models {
+        for model in &snapshot.classifiers {
             if let Some(existing) = models
                 .iter_mut()
                 .find(|existing| existing.provider == model.provider && existing.id == model.id)
@@ -376,9 +382,17 @@ pub fn static_image_models() -> &'static [ImagesModel] {
 /// Dynamic entries replace bundled entries with the same provider and ID in place;
 /// new dynamic entries are appended in stable provider and model ID order.
 pub fn image_models(provider: Option<&str>) -> Vec<ImagesModel> {
+    let snapshots = dynamic_provider_snapshots()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut models = static_image_models()
         .iter()
         .filter(|model| provider.is_none_or(|provider| model.provider == provider))
+        .filter(|model| {
+            !snapshots
+                .get(&model.provider)
+                .is_some_and(|entry| entry.authoritative)
+        })
         .cloned()
         .collect::<Vec<_>>();
     let mut positions = models
@@ -386,15 +400,12 @@ pub fn image_models(provider: Option<&str>) -> Vec<ImagesModel> {
         .enumerate()
         .map(|(index, model)| ((model.provider.clone(), model.id.clone()), index))
         .collect::<BTreeMap<_, _>>();
-    let snapshots = dynamic_provider_image_snapshots()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    for (snapshot_provider, snapshot_models) in snapshots.iter() {
+    for (snapshot_provider, snapshot) in snapshots.iter() {
         if provider.is_some_and(|provider| snapshot_provider != provider) {
             continue;
         }
-        for model in snapshot_models {
+        for model in &snapshot.images {
             let key = (model.provider.clone(), model.id.clone());
             if let Some(index) = positions.get(&key) {
                 models[*index] = model.clone();
@@ -415,121 +426,127 @@ pub fn find_static_model(provider: &str, id: &str) -> Option<&'static ModelRecor
         .find(|model| model.provider == provider && model.id == id)
 }
 
-/// Publish one provider's already freshness-filtered remote catalog snapshot.
-///
-/// Replacing a provider entry is atomic: each request sees either the previous
-/// snapshot or the new one, never a partially merged list. The caller is
-/// responsible for applying the Pi `lastModified > localGeneratedAt` rule
-/// before publishing. Static entries remain the fallback whenever a remote
-/// snapshot does not contain a model.
-pub fn replace_dynamic_provider_models(provider: &str, models: Vec<ModelRecord>) {
-    replace_dynamic_provider_model_snapshot(provider, models, false);
-}
-
-/// Publish one provider's complete authoritative model list.
-///
-/// Unlike [`replace_dynamic_provider_models`], a missing ID in this snapshot
-/// does not fall back to the bundled catalog. Use this for account-specific
-/// catalogs where the provider can disable models.
-pub fn replace_authoritative_dynamic_provider_models(provider: &str, models: Vec<ModelRecord>) {
-    replace_dynamic_provider_model_snapshot(provider, models, true);
-}
-
-fn replace_dynamic_provider_model_snapshot(
+/// Keep the last entry for duplicate IDs and publish models in stable order.
+fn provider_entries<T>(
     provider: &str,
-    models: Vec<ModelRecord>,
-    authoritative: bool,
-) {
+    models: Vec<T>,
+    identity: impl Fn(&T) -> (&str, &str),
+) -> Vec<T> {
     let mut by_id = BTreeMap::new();
-    for model in models
-        .into_iter()
-        .filter(|model| model.provider == provider)
-    {
-        by_id.insert(model.id.clone(), model);
+    for model in models {
+        let (owner, id) = identity(&model);
+        if owner == provider {
+            by_id.insert(id.to_owned(), model);
+        }
     }
-    let snapshots = dynamic_provider_snapshots();
-    let mut snapshots = snapshots
+    by_id.into_values().collect()
+}
+
+/// Publish chat metadata from discovery. Missing IDs fall back to the bundled catalog.
+pub fn replace_dynamic_provider_models(provider: &str, models: Vec<ModelRecord>) {
+    replace_chat_models(provider, models, Some(false));
+}
+
+/// A local override of a built-in provider retains its account visibility rules.
+pub(super) fn configure_provider_models(provider: &str, models: Vec<ModelRecord>, builtin: bool) {
+    replace_chat_models(provider, models, (!builtin).then_some(true));
+}
+
+fn replace_chat_models(provider: &str, models: Vec<ModelRecord>, authoritative: Option<bool>) {
+    let models = provider_entries(provider, models, |m| (&m.provider, &m.id));
+    let mut snapshots = dynamic_provider_snapshots()
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    snapshots.insert(
-        provider.to_owned(),
-        DynamicProviderModelSnapshot {
-            models: by_id.into_values().collect(),
-            authoritative,
-        },
-    );
+    let snapshot = snapshots.entry(provider.to_owned()).or_default();
+    snapshot.models = models;
+    if let Some(authoritative) = authoritative {
+        snapshot.authoritative = authoritative;
+    }
+}
+
+/// Replace all three lists together so a gateway refresh cannot expose a
+/// disabled model via another model type or a fallback to bundled metadata.
+pub(super) fn replace_account_catalog(
+    provider: &str,
+    models: Vec<ModelRecord>,
+    images: Vec<ImagesModel>,
+    classifiers: Vec<ClassifierModel>,
+    authoritative: bool,
+) {
+    let snapshot = DynamicProviderModelSnapshot {
+        models: provider_entries(provider, models, |m| (&m.provider, &m.id)),
+        images: provider_entries(provider, images, |m| (&m.provider, &m.id)),
+        classifiers: provider_entries(provider, classifiers, |m| (&m.provider, &m.id)),
+        authoritative,
+    };
+    dynamic_provider_snapshots()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(provider.to_owned(), snapshot);
 }
 
 /// Publish one provider's already freshness-filtered remote image catalog.
 ///
 /// Replacing the provider entry is atomic. Entries from another provider are
-/// ignored; missing remote entries fall back to the bundled Pi catalog.
+/// ignored. Account catalogs can disable fallback to bundled entries.
 pub fn replace_dynamic_provider_image_models(provider: &str, models: Vec<ImagesModel>) {
-    let mut by_id = BTreeMap::new();
-    for model in models
-        .into_iter()
-        .filter(|model| model.provider == provider)
-    {
-        by_id.insert(model.id.clone(), model);
-    }
-    let snapshots = dynamic_provider_image_snapshots();
-    let mut snapshots = snapshots
+    let images = provider_entries(provider, models, |m| (&m.provider, &m.id));
+    dynamic_provider_snapshots()
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    snapshots.insert(provider.to_owned(), by_id.into_values().collect());
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(provider.to_owned())
+        .or_default()
+        .images = images;
 }
 
 /// Find an image model by exact provider and ID, preferring a dynamic entry.
 pub fn find_image_model(provider: &str, id: &str) -> Option<ImagesModel> {
-    let dynamic = dynamic_provider_image_snapshots()
+    let snapshots = dynamic_provider_snapshots()
         .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(provider)
-        .and_then(|models| models.iter().find(|model| model.id == id))
-        .cloned();
-    dynamic.or_else(|| {
-        static_catalog()
-            .images
-            .iter()
-            .find(|model| model.provider == provider && model.id == id)
-            .cloned()
-    })
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(snapshot) = snapshots.get(provider) {
+        let found = snapshot.images.iter().find(|model| model.id == id);
+        if found.is_some() || snapshot.authoritative {
+            return found.cloned();
+        }
+    }
+    static_catalog()
+        .images
+        .iter()
+        .find(|model| model.provider == provider && model.id == id)
+        .cloned()
 }
 
 /// Publish one provider's already freshness-filtered remote classifier catalog.
 ///
 /// Replacing the provider entry is atomic. Entries from another provider are
-/// ignored; missing remote entries fall back to the bundled Pi catalog.
+/// ignored. Account catalogs can disable fallback to bundled entries.
 pub fn replace_dynamic_provider_classifier_models(provider: &str, models: Vec<ClassifierModel>) {
-    let mut by_id = BTreeMap::new();
-    for model in models
-        .into_iter()
-        .filter(|model| model.provider == provider)
-    {
-        by_id.insert(model.id.clone(), model);
-    }
-    let snapshots = dynamic_provider_classifier_snapshots();
-    let mut snapshots = snapshots
+    let classifiers = provider_entries(provider, models, |m| (&m.provider, &m.id));
+    dynamic_provider_snapshots()
         .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    snapshots.insert(provider.to_owned(), by_id.into_values().collect());
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(provider.to_owned())
+        .or_default()
+        .classifiers = classifiers;
 }
 
 /// Find a classifier model by exact provider and ID, preferring a dynamic entry.
 pub fn find_classifier_model(provider: &str, id: &str) -> Option<ClassifierModel> {
-    let dynamic = dynamic_provider_classifier_snapshots()
+    let snapshots = dynamic_provider_snapshots()
         .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(provider)
-        .and_then(|models| models.iter().find(|model| model.id == id))
-        .cloned();
-    dynamic.or_else(|| {
-        static_catalog()
-            .classifiers
-            .iter()
-            .find(|model| model.provider == provider && model.id == id)
-            .cloned()
-    })
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(snapshot) = snapshots.get(provider) {
+        let found = snapshot.classifiers.iter().find(|model| model.id == id);
+        if found.is_some() || snapshot.authoritative {
+            return found.cloned();
+        }
+    }
+    static_catalog()
+        .classifiers
+        .iter()
+        .find(|model| model.provider == provider && model.id == id)
+        .cloned()
 }
 
 /// Find a runtime model record, preferring a published dynamic record over the
@@ -553,7 +570,10 @@ pub fn find_model(provider: &str, id: &str) -> Option<ModelRecord> {
     find_static_model(provider, id).cloned()
 }
 
+#[derive(Default)]
 struct DynamicProviderModelSnapshot {
+    images: Vec<ImagesModel>,
+    classifiers: Vec<ClassifierModel>,
     models: Vec<ModelRecord>,
     authoritative: bool,
 }
@@ -561,17 +581,6 @@ struct DynamicProviderModelSnapshot {
 fn dynamic_provider_snapshots() -> &'static RwLock<BTreeMap<String, DynamicProviderModelSnapshot>> {
     static SNAPSHOTS: OnceLock<RwLock<BTreeMap<String, DynamicProviderModelSnapshot>>> =
         OnceLock::new();
-    SNAPSHOTS.get_or_init(|| RwLock::new(BTreeMap::new()))
-}
-
-fn dynamic_provider_image_snapshots() -> &'static RwLock<BTreeMap<String, Vec<ImagesModel>>> {
-    static SNAPSHOTS: OnceLock<RwLock<BTreeMap<String, Vec<ImagesModel>>>> = OnceLock::new();
-    SNAPSHOTS.get_or_init(|| RwLock::new(BTreeMap::new()))
-}
-
-fn dynamic_provider_classifier_snapshots() -> &'static RwLock<BTreeMap<String, Vec<ClassifierModel>>>
-{
-    static SNAPSHOTS: OnceLock<RwLock<BTreeMap<String, Vec<ClassifierModel>>>> = OnceLock::new();
     SNAPSHOTS.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
 
