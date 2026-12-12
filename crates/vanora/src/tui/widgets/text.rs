@@ -255,105 +255,93 @@ pub(crate) fn framed_box(
 /// whitespace of its rows, drops the space it wraps at, breaks words and CJK the way the ANSI
 /// wrapper broke them, and keeps a hyperlink label linkable on every row it lands on.
 pub(crate) fn wrap_lines(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
-    let width = width.max(1);
-    let mut wrapped = Vec::new();
+    let mut wrapped = Vec::with_capacity(lines.len());
     for line in lines {
-        wrapped.extend(wrap_line(line, width));
+        wrap_line_into(line, width, &mut wrapped);
     }
     wrapped
 }
 
-/// One grapheme of a row, with the style it paints and the hyperlink label it belongs to.
-#[derive(Clone)]
-struct Glyph {
-    text: String,
+/// The text and hyperlink boundaries borrow the source line until a row
+/// is painted. Only the final spans need owned strings.
+struct Glyph<'a> {
+    text: &'a str,
     style: Style,
     width: usize,
     whitespace: bool,
+    cjk: bool,
     link: Option<usize>,
 }
 
-/// A run of a row that wrapping keeps or moves as a unit.
-struct Token {
-    glyphs: Vec<Glyph>,
-    whitespace: bool,
-    width: usize,
-}
+type Link<'a> = (&'a str, &'a str);
 
-fn wrap_line(source: &Line<'static>, width: usize) -> Vec<Line<'static>> {
-    // Most rows fit, and those come back unchanged, so the width is measured before any glyph is
-    // built: building them allocates one string per grapheme, which a long transcript pays for every
-    // row it lays out.
-    if glyphs_width(source) <= width {
-        return vec![source.clone()];
+/// Append the wrapped rows directly to the caller's transcript buffer.
+pub(crate) fn wrap_line_into(source: &Line<'static>, width: usize, rows: &mut Vec<Line<'static>>) {
+    let width = width.max(1);
+    if fits(source, width) {
+        rows.push(source.clone());
+        return;
     }
+
     let (glyphs, links) = glyphs_of(source);
-    // Every row with how it continues the row above: `None` for the row the line starts on,
-    // `Some(true)` after a space the wrap dropped, `Some(false)` straight on from a broken word.
-    let mut rows: Vec<(Vec<Glyph>, Option<bool>)> = Vec::new();
-    let mut current: Vec<Glyph> = Vec::new();
-    let mut current_join: Option<bool> = None;
-    let mut current_width = 0usize;
-    // Whether the row being built holds the style a wrap carried and no text yet.
+    // Keep the open row as a range in the original glyph buffer. In particular,
+    // CJK characters each break independently without allocating a vector per token.
+    let mut start = 0;
+    let mut end = 0;
+    let mut used = 0;
+    // A continuation can join the previous row with or without a dropped space.
+    let mut join = None;
     let mut styled_row = false;
-    for token in tokens_of(glyphs) {
-        if token.width > width && !token.whitespace {
-            let mut next_join = current_join;
-            if !current.is_empty() || styled_row {
-                next_join = Some(current.last().is_some_and(|glyph| glyph.whitespace));
-                rows.push((std::mem::take(&mut current), current_join));
+    for token in glyphs.chunk_by(|a, b| !a.cjk && !b.cjk && a.whitespace == b.whitespace) {
+        let offset = end;
+        end += token.len();
+        let whitespace = token[0].whitespace && !token[0].cjk;
+        let columns = token.iter().map(|g| g.width).sum::<usize>();
+        if columns > width && !whitespace {
+            if start != offset || styled_row {
+                let previous = &glyphs[start..offset];
+                rows.push(row_line(previous, &links, join));
+                join = Some(previous.last().is_some_and(|glyph| glyph.whitespace));
             }
             styled_row = false;
-            let mut broken = break_token(&token.glyphs, width);
-            let last = broken.pop().unwrap_or_default();
-            current_width = row_width(&last);
-            for piece in broken {
-                rows.push((piece, next_join));
-                next_join = Some(false);
+            start = offset;
+            used = 0;
+            // A long word breaks only between complete graphemes. Leave its
+            // final piece open so the next token can still fit on that row.
+            for (index, glyph) in token.iter().enumerate() {
+                if used + glyph.width > width {
+                    let split = offset + index;
+                    rows.push(row_line(&glyphs[start..split], &links, join));
+                    start = split;
+                    join = Some(false);
+                    used = 0;
+                }
+                used += glyph.width;
             }
-            current_join = next_join;
-            current = last;
-            continue;
-        }
-        let total = current_width + token.width;
-        if total > width && current_width > 0 {
-            let ends_in_space = current.last().is_some_and(|glyph| glyph.whitespace);
-            rows.push((std::mem::take(&mut current), current_join));
-            current_width = 0;
-            // The space a row wraps at is dropped, not carried onto the next row. The row the wrap
-            // opens still carries the style in force, as the ANSI wrapper's carry did, and a word
-            // wider than the row flushes that text-less row on its own.
-            if token.whitespace {
+        } else if used > 0 && used + columns > width {
+            let previous = &glyphs[start..offset];
+            rows.push(row_line(previous, &links, join));
+            if whitespace {
+                // A dropped space still carries the active style, which can
+                // leave an empty styled row before an oversized word.
                 styled_row = token
-                    .glyphs
                     .iter()
-                    .any(|glyph| glyph.link.is_some() || emits_style(glyph.style));
-                current_join = Some(true);
-                continue;
+                    .any(|g| g.link.is_some() || emits_style(g.style));
+                join = Some(true);
+                start = end;
+                used = 0;
+            } else {
+                join = Some(previous.last().is_some_and(|glyph| glyph.whitespace));
+                start = offset;
+                used = columns;
             }
-            current_join = Some(ends_in_space);
-            current = token.glyphs;
-            current_width = token.width;
-            continue;
+        } else {
+            used += columns;
         }
-        current_width = total;
-        current.extend(token.glyphs);
     }
-    if !current.is_empty() || styled_row {
-        rows.push((current, current_join));
+    if start != end || styled_row {
+        rows.push(row_line(&glyphs[start..end], &links, join));
     }
-    if rows.is_empty() {
-        return vec![line(Vec::new())];
-    }
-    rows.into_iter()
-        .map(|(row, join)| {
-            let mut row = row_line(trim_row(row), &links);
-            if let Some(space) = join {
-                row.spans.insert(0, wrap_marker(space));
-            }
-            row
-        })
-        .collect()
 }
 
 /// Whether `style` carries a colour or modifier a row's text would paint.
@@ -365,56 +353,56 @@ fn emits_style(style: Style) -> bool {
         || style.add_modifier != Modifier::empty()
 }
 
-/// The graphemes of `line` in order, with every hyperlink label split into its characters.
-///
-/// The row assembler merges the characters of one label back into one cell per row, which is how a
-/// link the wrapper splits stays linkable on each row.
-fn glyphs_of(line: &Line<'_>) -> (Vec<Glyph>, Vec<(String, String)>) {
+/// Split the logical line once, retaining the OSC 8 boundaries for each label.
+fn glyphs_of<'a>(line: &'a Line<'_>) -> (Vec<Glyph<'a>>, Vec<Link<'a>>) {
     let mut glyphs = Vec::new();
-    let mut links: Vec<(String, String)> = Vec::new();
+    let mut links = Vec::new();
     for span in &line.spans {
         let style = line.style.patch(span.style);
-        let content: &str = &span.content;
-        if let Some((open, label, close)) = link_cell(content) {
-            let link = links.len();
-            links.push((open.to_owned(), close.to_owned()));
-            for grapheme in label.graphemes(true) {
-                glyphs.push(glyph(grapheme, style, Some(link)));
-            }
+        let content = span.content.as_ref();
+        let (text, link) = if let Some((open, label, close)) = link_cell(content) {
+            let index = links.len();
+            links.push((open, close));
+            (label, Some(index))
         } else {
-            for grapheme in content.graphemes(true) {
-                glyphs.push(glyph(grapheme, style, None));
-            }
+            (content, None)
+        };
+        for text in text.graphemes(true) {
+            glyphs.push(Glyph {
+                text,
+                style,
+                width: grapheme_width(text),
+                whitespace: text.chars().all(char::is_whitespace),
+                cjk: crate::tui::is_cjk_break_grapheme(text),
+                link,
+            });
         }
     }
     (glyphs, links)
 }
 
-/// The columns the glyphs [`glyphs_of`] builds for `line` add up to, without building them.
-fn glyphs_width(line: &Line<'_>) -> usize {
-    line.spans
-        .iter()
-        .map(|span| {
-            let content: &str = &span.content;
-            let text = link_cell(content).map_or(content, |(_, label, _)| label);
-            // Every printable ASCII character is a grapheme of its own one column wide.
-            if text.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
-                text.len()
-            } else {
-                text.graphemes(true).map(grapheme_width).sum()
+/// Most rows fit unchanged. Stop measuring an oversized row as soon as
+/// it needs wrapping, especially when the open streaming tail is long.
+fn fits(line: &Line<'_>, mut remaining: usize) -> bool {
+    for span in &line.spans {
+        let content = span.content.as_ref();
+        let text = link_cell(content).map_or(content, |(_, label, _)| label);
+        if text.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {
+            if text.len() > remaining {
+                return false;
             }
-        })
-        .sum()
-}
-
-fn glyph(text: &str, style: Style, link: Option<usize>) -> Glyph {
-    Glyph {
-        text: text.to_owned(),
-        style,
-        width: grapheme_width(text),
-        whitespace: text.chars().all(char::is_whitespace),
-        link,
+            remaining -= text.len();
+        } else {
+            for grapheme in text.graphemes(true) {
+                let columns = grapheme_width(grapheme);
+                if columns > remaining {
+                    return false;
+                }
+                remaining -= columns;
+            }
+        }
     }
+    true
 }
 
 /// The open sequence, label and close sequence when `content` is exactly one hyperlink cell.
@@ -428,112 +416,31 @@ fn link_cell(content: &str) -> Option<(&str, &str, &str)> {
     tail.is_empty().then_some((open, label, close))
 }
 
-fn tokens_of(glyphs: Vec<Glyph>) -> Vec<Token> {
-    let mut tokens = Vec::new();
-    let mut current: Vec<Glyph> = Vec::new();
-    let mut current_whitespace: Option<bool> = None;
-    for glyph in glyphs {
-        if crate::tui::is_cjk_break_grapheme(&glyph.text) {
-            if !current.is_empty() {
-                tokens.push(token(
-                    std::mem::take(&mut current),
-                    current_whitespace.unwrap_or(false),
-                ));
-            }
-            tokens.push(token(vec![glyph], false));
-            current_whitespace = None;
-            continue;
+/// Trim trailing whitespace and paint each style or hyperlink run as one span.
+fn row_line(mut glyphs: &[Glyph<'_>], links: &[Link<'_>], join: Option<bool>) -> Line<'static> {
+    while let Some((last, rest)) = glyphs.split_last() {
+        if !last.whitespace {
+            break;
         }
-        if current_whitespace.is_some_and(|kind| kind != glyph.whitespace) && !current.is_empty() {
-            tokens.push(token(
-                std::mem::take(&mut current),
-                current_whitespace.unwrap_or(false),
-            ));
+        glyphs = rest;
+    }
+    let mut spans = Vec::new();
+    if let Some(space) = join {
+        spans.push(wrap_marker(space));
+    }
+    for run in glyphs.chunk_by(|a, b| a.link == b.link && a.style == b.style) {
+        let first = &run[0];
+        let (open, close) = first.link.map(|index| links[index]).unwrap_or_default();
+        let length = run.iter().map(|glyph| glyph.text.len()).sum::<usize>();
+        let mut text = String::with_capacity(open.len() + length + close.len());
+        text.push_str(open);
+        for glyph in run {
+            text.push_str(glyph.text);
         }
-        current_whitespace = Some(glyph.whitespace);
-        current.push(glyph);
-    }
-    if !current.is_empty() {
-        tokens.push(token(current, current_whitespace.unwrap_or(false)));
-    }
-    tokens
-}
-
-fn token(glyphs: Vec<Glyph>, whitespace: bool) -> Token {
-    Token {
-        width: row_width(&glyphs),
-        glyphs,
-        whitespace,
-    }
-}
-
-/// Splits a word wider than `width` at the column it overflows, the way the ANSI wrapper did.
-fn break_token(glyphs: &[Glyph], width: usize) -> Vec<Vec<Glyph>> {
-    let mut rows: Vec<Vec<Glyph>> = Vec::new();
-    let mut current: Vec<Glyph> = Vec::new();
-    let mut current_width = 0usize;
-    for glyph in glyphs {
-        if current_width + glyph.width > width {
-            rows.push(std::mem::take(&mut current));
-            current_width = 0;
-        }
-        current_width += glyph.width;
-        current.push(glyph.clone());
-    }
-    if !current.is_empty() {
-        rows.push(current);
-    }
-    if rows.is_empty() {
-        rows.push(Vec::new());
-    }
-    rows
-}
-
-/// Drops the row's trailing whitespace, the way the ANSI wrapper trimmed a wrapped row.
-fn trim_row(mut row: Vec<Glyph>) -> Vec<Glyph> {
-    while row.last().is_some_and(|glyph| glyph.whitespace) {
-        row.pop();
-    }
-    row
-}
-
-/// One painted row: a hyperlink run stays a single cell, and equal styles share one span.
-fn row_line(glyphs: Vec<Glyph>, links: &[(String, String)]) -> Line<'static> {
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut index = 0usize;
-    while index < glyphs.len() {
-        let style = glyphs[index].style;
-        let text = match glyphs[index].link {
-            Some(link) => {
-                let mut label = String::new();
-                while index < glyphs.len() && glyphs[index].link == Some(link) {
-                    label.push_str(&glyphs[index].text);
-                    index += 1;
-                }
-                let (open, close) = &links[link];
-                format!("{open}{label}{close}")
-            }
-            None => {
-                let mut run = String::new();
-                while index < glyphs.len()
-                    && glyphs[index].link.is_none()
-                    && glyphs[index].style == style
-                {
-                    run.push_str(&glyphs[index].text);
-                    index += 1;
-                }
-                run
-            }
-        };
-        if !text.is_empty() {
-            spans.push(span(style, text));
-        }
+        text.push_str(close);
+        spans.push(span(first.style, text));
     }
     line(spans)
-}
-
-fn row_width(glyphs: &[Glyph]) -> usize {
-    glyphs.iter().map(|glyph| glyph.width).sum()
 }
 
 /// Splits an ANSI-styled string into one `Line` per newline, mapping SGR/OSC8 to span styles.
@@ -1081,6 +988,11 @@ mod tests {
             ]),
             line(vec![span(Style::new(), long_link)]),
             line(vec![plain("日本語 abc 日本")]),
+            line(vec![
+                plain("宽字符 e\u{301} "),
+                span(crate::tui::theme::fg("accent"), "👩‍💻开发"),
+                plain("　继续"),
+            ]),
             line(Vec::new()),
         ]
     }

@@ -572,34 +572,31 @@ pub(crate) fn wrap_transcript_block_lines(
         // An empty block still occupies the row its empty text painted.
         return (vec![Line::default()], vec![false]);
     }
-    let mut lines = Vec::new();
-    let mut line_band = Vec::new();
+    let mut lines = Vec::with_capacity(content.rows.len());
+    let mut line_band = Vec::with_capacity(content.rows.len());
     for (index, row) in content.rows.iter().enumerate() {
         if !is_last && index + 1 == content.rows.len() && widgets::text::is_blank_row(row) {
             break;
         }
         let in_band = content.band.get(index).copied().unwrap_or(false);
         let before = lines.len();
-        if in_band {
-            // A user message keeps one column clear between the margin bar and its text. The
-            // column is part of the band but not of the message, so a copy leaves it out.
-            let rows =
-                widgets::text::wrap_lines(std::slice::from_ref(row), width.saturating_sub(1));
-            lines.extend(rows.into_iter().map(|mut row| {
-                row.spans.insert(
+        let room = width.saturating_sub(usize::from(in_band));
+        widgets::text::wrap_line_into(row, room, &mut lines);
+        for wrapped in &mut lines[before..] {
+            if in_band {
+                // A user message leaves a column between the bar and its text.
+                // Include it in the band but omit it from a selection.
+                wrapped.spans.insert(
                     0,
                     Span::styled(" ", widgets::text::decoration(Style::default())),
                 );
-                widgets::text::user_message_band_row(row, band_width)
-            }));
-        } else {
-            let rows = widgets::text::wrap_lines(std::slice::from_ref(row), width);
-            lines.extend(rows.into_iter().map(|mut wrapped| {
+                *wrapped =
+                    widgets::text::user_message_band_row(std::mem::take(wrapped), band_width);
+            } else {
                 wrapped.style.bg = row.style.bg;
-                wrapped
-            }));
+            }
         }
-        line_band.resize(lines.len().max(before), in_band);
+        line_band.resize(lines.len(), in_band);
     }
     (lines, line_band)
 }
