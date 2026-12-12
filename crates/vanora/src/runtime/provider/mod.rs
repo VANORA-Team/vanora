@@ -2,12 +2,6 @@
 
 mod anthropic;
 mod azure_responses;
-// Builds without a provider's cargo feature swap in a stand-in with the same
-// items, so the registry and dispatch below stay identical in every build.
-#[cfg(feature = "bedrock")]
-mod bedrock;
-#[cfg(not(feature = "bedrock"))]
-#[path = "bedrock_disabled.rs"]
 mod bedrock;
 pub(crate) mod callbacks;
 mod catalog;
@@ -16,10 +10,6 @@ mod credentials;
 mod default_model;
 pub(crate) mod estimate;
 mod google_genai;
-#[cfg(feature = "vertex")]
-mod google_vertex;
-#[cfg(not(feature = "vertex"))]
-#[path = "google_vertex_disabled.rs"]
 mod google_vertex;
 pub(crate) mod http_client;
 pub mod login;

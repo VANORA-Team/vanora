@@ -17,4 +17,4 @@ export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
 # Keep peak link memory within the limits of hosted CI runners.
 export CARGO_PROFILE_RELEASE_LTO="${CARGO_PROFILE_RELEASE_LTO:-off}"
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
-python3 scripts/build-release.py --target "$target" --no-default-features
+python3 scripts/build-release.py --target "$target"

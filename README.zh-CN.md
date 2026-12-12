@@ -50,9 +50,6 @@ vanora --mode mcp                         # 作为 stdio MCP Server 暴露给外
 vanora serve --listen 127.0.0.1:7717 --im   # 多会话服务端 + IM 桥接
 ```
 
-> [!TIP]
-> 本地开发暂不需要 AWS Bedrock 或 Google Vertex AI 时，可跳过默认特性加速编译：`cargo build -p vanora --no-default-features`。
-
 ## 用 Rust 编写，_开箱即用_。
 
 ### 01 · Agent 干活时，你不需要停下来干等

@@ -51,9 +51,6 @@ vanora --mode mcp                         # MCP server over stdio for external a
 vanora serve --listen 127.0.0.1:7717 --im   # Multi-session server + IM bridge
 ```
 
-> [!TIP]
-> Skip AWS Bedrock and Google Vertex SDKs for a faster local build: `cargo build -p vanora --no-default-features`.
-
 ## Built in Rust, _batteries included_.
 
 ### 01 · Keep working while the agent works

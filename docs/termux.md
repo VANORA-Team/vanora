@@ -28,10 +28,9 @@ vanora --version
 vanora sandbox status
 ```
 
-Run `vanora` in a project directory and use `/login` and `/model`. The CI build
-omits the optional AWS Bedrock and Google Vertex SDKs. Managed browser control
-and local Computer Use require desktop backends. Opening a sign-in link in the
-Android browser works independently of managed browser control.
+Run `vanora` in a project directory and use `/login` and `/model`. Managed browser
+control and local Computer Use require desktop backends. Opening a sign-in link
+in the Android browser works independently of managed browser control.
 
 ## Optional Android integration
 
@@ -82,7 +81,7 @@ export CC=clang CXX=clang++ AR=llvm-ar
 export LIBCLANG_PATH="$PREFIX/lib"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=clang
 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-  CARGO_BUILD_JOBS=1 python3 scripts/build-release.py --no-default-features
+  CARGO_BUILD_JOBS=1 python3 scripts/build-release.py
 install -m 755 target/release/vanora "$PREFIX/bin/vanora"
 ```
 

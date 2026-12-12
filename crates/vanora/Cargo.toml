@@ -4,22 +4,15 @@ edition.workspace = true
 license.workspace = true
 version.workspace = true
 
-[features]
-default = ["bedrock", "vertex"]
-# Optional model providers. `cargo build -p vanora --no-default-features` leaves out the AWS
-# and Google SDKs for a much faster dev build.
-bedrock = ["dep:aws-config", "dep:aws-sdk-bedrockruntime", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types"]
-vertex = ["dep:google-cloud-auth"]
-
 [dependencies]
 agent-client-protocol.workspace = true
 agent-sandbox.workspace = true
 anyhow.workspace = true
-aws-config = { workspace = true, optional = true }
-aws-sdk-bedrockruntime = { workspace = true, optional = true }
-aws-smithy-http-client = { workspace = true, optional = true }
-aws-smithy-runtime-api = { workspace = true, optional = true }
-aws-smithy-types = { workspace = true, optional = true }
+aws-config.workspace = true
+aws-sdk-bedrockruntime.workspace = true
+aws-smithy-http-client.workspace = true
+aws-smithy-runtime-api.workspace = true
+aws-smithy-types.workspace = true
 axum.workspace = true
 axum-server.workspace = true
 base64.workspace = true
@@ -31,7 +24,7 @@ fs2.workspace = true
 futures-util.workspace = true
 gethostname.workspace = true
 globset.workspace = true
-google-cloud-auth = { workspace = true, optional = true }
+google-cloud-auth.workspace = true
 if-addrs.workspace = true
 ignore.workspace = true
 image.workspace = true
