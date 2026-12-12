@@ -44,6 +44,8 @@ ln -sf "$HOME/vanora-universal/vanora" "$PREFIX/bin/vanora"
 ```
 
 Verify either installation with `vanora --version` and `vanora sandbox status`.
+Termux uses Android app permissions. Commands cannot request
+[additional sandbox permissions](sandbox.md#additional-sandbox-permissions).
 
 Run `vanora` in a project directory and use `/login` and `/model`. Managed browser
 control and local Computer Use require desktop backends. Opening a sign-in link

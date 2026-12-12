@@ -50,6 +50,8 @@ Filesystem access, networking, timers, module loading, Node APIs, QuickJS
 Nested tool calls follow the same authorization, workspace, cancellation, and
 output-limit rules as direct calls; stateless tools run concurrently. `goal`
 and `todo` mutations persist on script completion using normal session entries.
+Each `tools.bash(...)` call that requests [additional sandbox permissions](sandbox.md#additional-sandbox-permissions)
+requires separate approval.
 `models.classify()` and `models.generateImages()` require authorization before
 running (`ask` prompts and remembers an `AllowSession` decision, `read-only`
 rejects, `allow` executes).

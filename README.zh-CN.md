@@ -13,7 +13,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat&colorA=222222&logo=rust&logoColor=white" alt="Rust Edition 2024" />
   <img src="https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows%20%C2%B7%20Termux-3B82F6?style=flat&colorA=222222" alt="Linux、macOS、Windows、Termux" />
-  <img src="https://img.shields.io/badge/sandbox-Linux%20NS%20%7C%20Windows%20AppContainer-2DD4BF?style=flat&colorA=222222" alt="OS Sandbox" />
+  <img src="https://img.shields.io/badge/sandbox-Bubblewrap%20%7C%20Seatbelt%20%7C%20MXC-2DD4BF?style=flat&colorA=222222" alt="OS Sandbox" />
   <img src="https://img.shields.io/badge/codemode-rquickjs-A855F7?style=flat&colorA=222222" alt="Embedded QuickJS CodeMode" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-58A6FF?style=flat&colorA=222222" alt="GPL-3.0-or-later License" /></a>
 </p>
@@ -33,7 +33,7 @@ cd vanora
 cargo build --release --locked -p vanora --bin vanora
 ```
 
-在 Linux 与 Windows 上，`vanora` / `vanora.exe` 内置沙箱运行时。Windows 按需以当前用户启动 AppContainer。详见[沙箱构建说明](docs/sandbox.md#building-from-source)。
+Linux 需要安装系统的 `bubblewrap` 包。macOS 使用系统自带的 Seatbelt。[受支持的 Windows 11](docs/sandbox.md#windows-installation) 上，`vanora.exe` 已集成 Microsoft MXC。详见[沙箱构建说明](docs/sandbox.md#building-from-source)。
 
 Android 设备可下载 [Termux 的 ARM64、x86-64 或通用包](docs/termux.md)，也可从源码编译。
 
@@ -88,7 +88,7 @@ _[嵌入式 CodeMode](docs/codemode.md)_
 
 ### 05 · 系统级 Shell 沙箱与细粒度权限控制
 
-Linux 上，Agent 的 `bash` 和手动输入的 `!` 命令使用独立命名空间。Windows 使用 AppContainer。macOS 和 Android 没有命令级系统沙箱，新会话默认使用 `full-access`，Shell 命令以当前用户权限执行。用 `--sandbox-mode` 和 `--approval-policy` 分别设置隔离级别和确认策略，也可以用 `/permissions` 切换预设。Workspace Trust 管理仓库配置的信任。
+Agent 的 `bash` 和手动输入的 `!` 命令在 Linux 上使用 Bubblewrap 和 seccomp，在 macOS 上使用 Seatbelt，在 Windows 上使用 Microsoft MXC ProcessContainer。Android 新会话默认使用 `full-access`，Shell 命令以 Termux 应用权限执行。在受信工作区中，Agent 可以为单条命令申请[额外沙箱权限](docs/sandbox.md#additional-sandbox-permissions)。用 `--sandbox-mode` 和 `--approval-policy` 分别设置隔离级别和确认策略，也可以用 `/permissions` 切换预设。Workspace Trust 管理仓库配置的信任。
 
 ![跑 Shell 命令前先弹出权限确认，放行后在系统沙箱里安全执行。](assets/screenshots/tui-permissions.gif)
 

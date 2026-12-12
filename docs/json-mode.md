@@ -229,6 +229,10 @@ In `--mode rpc`:
   [server protocol](server.md#websocket-protocol) and
   [Asking the user](ask.md#protocol)). `interaction_response` remains accepted
   for unacknowledged replies.
+- For `bash` calls requesting [additional sandbox permissions](sandbox.md#additional-sandbox-permissions),
+  reply with `allow_scoped_once` or `deny`. An `allow_once` reply returns
+  `wrong_kind` and leaves the request pending. `get_state` reports the
+  session's [`sandboxCapabilities`](sandbox.md#sandbox-status).
 - Long-running interactive `bash` calls return a session ID for `write_stdin`
   (collect output, send input, or stop the process group). Exit status arrives
   as a `role: "custom"`, `customType: "runtime_notification"` message.

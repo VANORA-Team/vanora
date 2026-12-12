@@ -13,7 +13,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-Edition%202024-DEA584?style=flat&colorA=222222&logo=rust&logoColor=white" alt="Rust Edition 2024" />
   <img src="https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows%20%C2%B7%20Termux-3B82F6?style=flat&colorA=222222" alt="Linux, macOS, Windows, Termux" />
-  <img src="https://img.shields.io/badge/sandbox-Linux%20NS%20%7C%20Windows%20AppContainer-2DD4BF?style=flat&colorA=222222" alt="OS Sandbox" />
+  <img src="https://img.shields.io/badge/sandbox-Bubblewrap%20%7C%20Seatbelt%20%7C%20MXC-2DD4BF?style=flat&colorA=222222" alt="OS Sandbox" />
   <img src="https://img.shields.io/badge/codemode-rquickjs-A855F7?style=flat&colorA=222222" alt="Embedded QuickJS CodeMode" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-58A6FF?style=flat&colorA=222222" alt="GPL-3.0-or-later License" /></a>
 </p>
@@ -34,7 +34,7 @@ cd vanora
 cargo build --release --locked -p vanora --bin vanora
 ```
 
-On both Linux and Windows, the single `vanora` / `vanora.exe` binary includes its OS sandbox runtime in-binary (see [docs/sandbox.md](docs/sandbox.md#building-from-source)). Windows launches its AppContainer on demand under the current user.
+Linux requires the system `bubblewrap` package. The `vanora` executable uses Seatbelt on macOS and includes Microsoft MXC on [supported Windows 11 builds](docs/sandbox.md#windows-installation). See [Building from source](docs/sandbox.md#building-from-source).
 
 For Android, see the [Termux builds for ARM64, x86-64 and both architectures in one package](docs/termux.md).
 
@@ -91,7 +91,7 @@ _[Embedded CodeMode](docs/codemode.md)_
 
 ### 05 · OS-level shell sandbox & flexible permissions
 
-Linux uses fresh namespaces per command for agent `bash` calls and manual `!` commands. Windows uses a per-user AppContainer. macOS and Android default to `full-access` and run shell commands with the current user’s permissions. Configure isolation (`--sandbox-mode`) and approval rules (`--approval-policy`) independently, switch presets with `/permissions`, and guard untrusted repos with Workspace Trust.
+Agent `bash` calls and manual `!` commands use Bubblewrap and seccomp on Linux, Seatbelt on macOS, and Microsoft MXC ProcessContainer on Windows. Android defaults to `full-access` and runs shell commands with the Termux app's permissions. In a trusted workspace, the agent can request [additional sandbox permissions](docs/sandbox.md#additional-sandbox-permissions) for a single command. Configure isolation (`--sandbox-mode`) and approval rules (`--approval-policy`) independently, switch presets with `/permissions`, and guard untrusted repos with Workspace Trust.
 
 ![Inline shell permission prompt asking for confirmation before running a command inside the OS sandbox.](assets/screenshots/tui-permissions.gif)
 

@@ -139,8 +139,9 @@ or assuming matching commits have identical uncommitted files). You then review
 and approve execution at that location.
 
 - Tasks run in place under the destination Core's command, sandbox, and approval
-  policy. On Windows and hosts without a command sandbox, in-place and
-  temporary host tasks enforce a `read-only` boundary.
+  policy. On macOS, Windows, and hosts without a command sandbox, in-place
+  and temporary host tasks enforce a `read-only` boundary. Host tasks cannot
+  request [additional sandbox permissions](sandbox.md#additional-sandbox-permissions).
 - Project resources default to restricted mode (explicit task trust is separate).
 - Built-in file tools are confined to the task directory; plugins, MCP servers,
   and LSP processes are disabled. Owner-submitted tasks can access a matching
@@ -353,9 +354,10 @@ same file under an external supervisor.
 `vanora --daemon` opens a new session unless `--session <id>` is given and
 cannot be combined with `--server`, `--server-token`, local provider flags, or
 `--resume`. Disconnecting leaves active runs and automatic goal continuation
-running. Linux and Windows default to `--permission-mode ask`. Hosts without a
-command sandbox, including macOS and Android, default to `full-access`
-(see [sandbox.md](sandbox.md)). For unattended full access, start with
+running. Linux, macOS and Windows default to `--permission-mode ask`. A
+failed sandbox startup blocks restricted commands. Hosts without a command
+sandbox, including Android, default to `full-access` (see [sandbox.md](sandbox.md)).
+For unattended full access, start with
 `vanora serve --daemon-file <path> --permission-mode allow`.
 
 ## HTTP API
@@ -382,7 +384,7 @@ identity headers). Responses carry `protocolVersion: 4`.
 | `PATCH` | `/v2/sessions/{session_id}` | Owner, paired | Rename (`{"name":"…"}`). |
 | `DELETE` | `/v2/sessions/{session_id}` | Owner, paired | Delete saved session (`409 session_in_use` if clients/work remain). |
 | `GET` | `/v2/sessions/{session_id}/path-completions?prefix=…` | Owner, paired, `full` | Up to 20 workspace-relative `{ path, isDirectory }` completions. |
-| `GET` | `/v2/sessions/{session_id}/sandbox/status` | Owner, paired | Sandbox readiness (`headline` and `markdown`). |
+| `GET` | `/v2/sessions/{session_id}/sandbox/status` | Owner, paired | Execution host readiness (`headline`, `markdown` and [`capabilities`](sandbox.md#sandbox-status)). |
 | `GET` / `PUT` | `/v2/sessions/{session_id}/project-plugin-trust` | Owner, paired | Read or save SHA-256 plugin trust (`409` on hash drift, `422` if unverified). |
 | `POST` | `/v2/sessions/{session_id}/history/search` | Owner, paired | Search unarchived workspace sessions (`query`, optional `limit`). |
 | `GET` | `/v2/sessions/{session_id}/history/search/{match_id}/{entry_id}` | Owner, paired | Fetch a search hit's entry and branch. |
@@ -536,7 +538,8 @@ Invalid pagination returns `400` (`durable_entries_invalid_limit`,
 | Download HTML (`GET …/export.html`) | Yes | Yes | Yes | Yes | Yes |
 | `prompt`, `steer`, `follow_up` | Yes | Yes | No | Yes | Yes |
 | Answer `ask` (addressed to self / `"everyone"`) | Yes | Yes | No | Yes | Yes |
-| Approve `Permission` / `PlanApproval` | Yes | Yes | No | No | Yes (single-user); owner-only in multi-user |
+| Answer ordinary permission and plan requests | Yes | Single-user | No | No | Single-user |
+| Answer an owner-only request, including [additional sandbox permissions](sandbox.md#additional-sandbox-permissions) | Yes | No | No | No | No |
 | `abort`, `clear_queue`, `!bash`, model/thinking, `compact` | Yes | Yes | No | No | Yes |
 | List models (`GET /v2/models`, `get_available_*`) | Yes | Yes | No | No | Yes |
 | Change sandbox / approval policy | Yes | Yes | No | No | No |
@@ -573,7 +576,7 @@ multi-user room mode for that session:
 - **Targeted `ask`:** optional `target` (name, ID, or `"everyone"`, default
   current speaker). Only the addressed participant or Host Owner may reply;
   answers include `"<Name> (<role>) answered:\n..."`.
-- **Owner approvals & privacy:** `Permission` (`ownerOnly: true`, `requestedBy`)
+- **Owner approvals & privacy:** `Permission` (`owner_only: true`, `requested_by`)
   and `PlanApproval` require Host Owner approval. Collaborator turns clamp
   `danger-full-access` to `workspace-write` + `on-request`, and personal desktop
   `computer_use` is disabled. Sensitive paths (`.env*`, `~/.ssh`, `~/.aws`,
@@ -628,7 +631,8 @@ invalid fields return an uncorrelated `command: "parse"` failure.
   `set_image_auto_resize` (`enabled`, optional `saveDefault: true` saves
   `images.autoResize` for owner/paired; emits `image_auto_resize_changed`),
   `set_permission_preset`, `set_permissions` (accepted mid-turn for subsequent
-  tool calls).
+  tool calls). The `set_permissions` reply includes `preset`, `permission`
+  and [`sandboxCapabilities`](sandbox.md#sandbox-status).
 - **Session metadata & goals:** `set_session_name` (trimmed, non-empty; allowed
   mid-run), `set_goal` (`set`, `replace` with `expected_goal_id`, `edit`,
   `pause`, `resume`, `clear`, `read_objective`; allowed mid-run; optional
@@ -655,11 +659,16 @@ invalid fields return an uncorrelated `command: "parse"` failure.
 - **Interactions:** `reply_interaction` (`interactionId`, `response`) returns
   `data.status` of `accepted` (`success: true`), `not_pending`, or `wrong_kind`
   (keeps pending). See [Asking the user](ask.md#protocol) for `ask` payloads.
-  Example permission approval:
+  The following example approves a single tool call.
 
   ```json
   {"type":"reply_interaction","id":"approval-42","interactionId":123456789,"response":{"type":"permission","value":"allow_once"}}
   ```
+
+  A `bash` permission prompt with
+  `kind.input.sandboxPermissions: "with_additional_permissions"` requires
+  the Host Owner to reply with `allow_scoped_once` or `deny`. See
+  [Additional sandbox permissions](sandbox.md#additional-sandbox-permissions).
 
   An `interaction_request` raised by an idempotently submitted prompt carries
   `submissionRef`, the SHA-256 hex digest of the WebSocket envelope's
@@ -688,7 +697,8 @@ invalid fields return an uncorrelated `command: "parse"` failure.
 `get_state` reports `sessionId`, optional `sessionName`, `messageCount`,
 `model`, `thinkingLevel`, `autoCompactionEnabled`, `autoRetryEnabled`,
 `autoResizeImages`, `goal`, `todos`, `plan`, `permission` (`sandboxMode`,
-`approvalPolicy`, `autoReview`), `permissionPreset` (or `custom`), `isBusy`,
+`approvalPolicy`, `autoReview`), `permissionPreset` (or `custom`),
+[`sandboxCapabilities`](sandbox.md#sandbox-status), `isBusy`,
 `isBashRunning`, `isCompacting`, `pendingMessageCount`, `pendingSteeringCount`,
 `pendingFollowUpCount`, and (in multi-user sessions) `participants`.
 

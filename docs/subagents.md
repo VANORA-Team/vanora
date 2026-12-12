@@ -62,7 +62,8 @@ Children inherit the parent's permission axes (`sandbox_mode`,
 `approval_policy`, automatic review) and permission rules. A sandboxed parent
 gives each child an isolated sandbox; an unconfined parent gives unconfined
 commands. Each child's system prompt reflects what its executor actually
-enforces.
+enforces. Children do not inherit [additional sandbox permissions](sandbox.md#additional-sandbox-permissions) approved
+for a parent command.
 
 ## Roles and execution modes
 

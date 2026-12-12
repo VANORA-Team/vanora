@@ -37,23 +37,32 @@ settings.
 
 ## Sessions, files, and tools
 
-- **Workspace paths:** The editor provides the primary working directory for
-  relative paths and shell commands. Additional folders are accessible by
-  absolute path through file tools. Shell commands follow the primary
+- **[Workspace paths](https://agentclientprotocol.com/protocol/v1/session-setup):**
+  The editor provides the primary working directory for relative paths and
+  shell commands. Additional folders are accessible by absolute path through
+  file tools. Shell commands follow the primary
   workspace's [sandbox and approval settings](sandbox.md).
-- **Files and diffs:** Replies, tool output, and file locations stream live.
+- **[Additional sandbox permissions](sandbox.md#additional-sandbox-permissions):**
+  When `bash` requests extra access, `session/request_permission` includes
+  the command, reason, and requested access in `toolCall.rawInput` and
+  `toolCall.content`. The option IDs are `scoped-once` and `deny`.
+- **[Files and diffs](https://agentclientprotocol.com/protocol/v1/file-system):**
+  Replies, tool output, and file locations stream live.
   When the client supports editor-buffer reads, Vanora reads unsaved text and
   prompts you to save or resolve conflicts if buffer and disk diverge before
   editing. Applied edits can display diffs in Zed.
-- **Trust and MCP:** Workspaces follow saved trust decisions. Run
+- **[Trust and MCP](json-mode.md#workspace-trust):**
+  Workspaces follow saved trust decisions. Run
   `vanora workspace-trust trust /absolute/path/to/project` to load project
   instructions, plugins, or MCP configuration. Editors may forward stdio and
-  Streamable HTTP MCP servers for trusted sessions, subject to Vanora's MCP
-  approval policy.
-- **History:** Saved threads use Vanora session IDs and can be listed and
-  reopened for the workspace. Closing a thread detaches it; deleting a thread
-  removes its stored history. Each saved session allows one active ACP writer.
-- **Cancellation:** Stopping a turn from the Agent Panel cancels active work
+  Streamable HTTP MCP servers for trusted sessions, subject to Vanora's [MCP
+  approval policy](mcp.md#permissions).
+- **[History](json-mode.md#saved-sessions):**
+  Saved threads use Vanora session IDs and can be listed and reopened for
+  the workspace. Closing a thread detaches it. Deleting a thread removes its
+  stored history. Each saved session allows one active ACP writer.
+- **[Cancellation](https://agentclientprotocol.com/protocol/v1/prompt-turn):**
+  Stopping a turn from the Agent Panel cancels active work
   and withdraws pending approval requests.
 
 ## Troubleshooting

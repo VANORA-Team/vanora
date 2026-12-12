@@ -1,14 +1,14 @@
 # OS sandbox
 
 Vanora runs agent `bash` calls and manual `!` commands inside a host-level OS
-sandbox on Linux and Windows, backed by the pinned `crates/vanora-sandbox`
+sandbox on Linux, macOS, and Windows, backed by the pinned `crates/vanora-sandbox`
 submodule (`agent_sandbox::Sandbox`) and embedded in the `vanora` executable.
 
 | Platform | Confinement | Setup |
 | --- | --- | --- |
-| Windows | Per-user AppContainer profiles, write-restricted tokens, package-scoped file permissions, and Windows Job objects. | None. Starts with ordinary user permissions. |
-| Linux | Fresh unprivileged namespaces per command via `vanora`'s in-binary runner. | Kernel must allow unprivileged user namespaces. |
-| macOS | No command sandbox. New sessions default to `full-access`. | None. |
+| Windows | Microsoft MXC ProcessContainer. | [Supported Windows 11 build](#windows-installation) on x64 or ARM64. |
+| Linux | Fresh namespaces per command via Bubblewrap and seccomp. | System `bubblewrap` package and unprivileged user namespaces. |
+| macOS | Seatbelt profile per command. | System `/usr/bin/sandbox-exec` and process inspection. |
 | [Android (Termux)](termux.md) | Commands run as the Termux app. New sessions default to `full-access`. | None. |
 | Others | No command sandbox. New sessions default to `full-access`. | |
 
@@ -16,26 +16,41 @@ On platforms without a command sandbox, the system default is `full-access`
 and `sandbox.json` is ignored. Shell commands run with the current user's
 permissions. Select `read-only` to refuse shell commands. Explicit
 `workspace-write` settings also resolve to `read-only` and preserve the
-approval policy. A failed sandbox startup on Linux or Windows never grants
+approval policy. A failed sandbox startup on Linux, macOS, or Windows never grants
 full access.
+
+### Sandbox status
 
 When the sandbox is enabled but cannot start, restricted shell commands are
 refused. Check readiness with `vanora sandbox status` (or `/sandbox status` in
-the TUI), which runs the readiness probe without registering or opening a
-workspace. The CLI exits with status `1` when the sandbox is unavailable. A
-session whose sandbox failed to start retries before each prompt.
+the TUI). The CLI exits with status `1` when the sandbox is unavailable.
+A session whose sandbox failed to start retries before each prompt.
 
-On Linux, failed `unshare` calls report the process, the requested namespaces,
-and the OS error. The readiness check runs in a child of Vanora, and each
-command sets up its namespaces in the runner. AppArmor and container policies
-must allow the corresponding requests in both contexts. `ENOSPC` points to a
-namespace quota or nesting limit.
+`vanora sandbox status --json` reports `isReady`, `mode`, `networkRequest`, and
+`capabilities` for the current workspace (or `--workspace <path>`). A disabled
+sandbox can report `ok: true` with `isReady: false`. In the TUI, `/sandbox status`
+also shows the current session's permissions.
 
-A session reuses its sandbox across commands (including a private temp folder
-on Windows; large directory trees take longer to grant AppContainer access).
-Concurrent commands use separate sandbox sessions. Each command gets a fresh
-process tree whose background processes terminate with it. Cancelled,
-timed-out, or failed commands release their sandbox session, and idle sandboxes
+RPC `get_state` and `set_permissions` return `sandboxCapabilities` for the
+session. Both reports include `backend`, `policyVersion`, `limitations`, and
+the following fields.
+
+| Field | Meaning |
+| --- | --- |
+| `supported` | Restrictions the execution host can enforce. |
+| `requestable` | Additional permissions the agent can request in this session. |
+| `effective` | Current `mode`, `network`, and `toolRootCount`. |
+
+Unconfined sessions can omit `sandboxCapabilities` or return `null`. If
+the sandbox fails to start, the supported flags are false and
+`effective.network` is `null`.
+
+A session reuses its sandbox across commands. Concurrent commands and
+commands with [additional sandbox permissions](#additional-sandbox-permissions)
+use separate sandboxes. Commands use a private home, temporary directory,
+and cache. Linux can reuse temporary files between commands in the same
+sandbox. Background processes terminate with the command. Cancelled,
+timed-out, or failed commands release their sandbox session. Idle sandboxes
 close after 10 minutes or when the session ends.
 
 The model's `bash` tool rejects explicit delay commands such as `sleep` and
@@ -43,31 +58,33 @@ standalone `wait`. For a running command, use `write_stdin` to inspect available
 output or send input. Sessions with completion delivery enabled receive the
 exit status and retained output automatically.
 
-Only shell commands run inside the OS sandbox; language servers run as the host
-user and request approval before starting in sandboxed sessions (see
-[lsp.md](lsp.md)). Windows AppContainers have no network capabilities, so
-`proxy-only` and `unrestricted` network modes are unsupported on Windows.
+Only shell commands run inside the OS sandbox. Language servers run as the
+host user and request approval before starting in sandboxed sessions (see
+[lsp.md](lsp.md)). Shell network restrictions do not apply to `web_search`,
+`web_fetch`, MCP, or model requests.
 
 ### Protected paths
 
-In both the Linux and Windows OS sandboxes and in host-side `write`/`edit`
-tools:
+- Sandboxed commands and host-side `write` and `edit` tools cannot write to
+  `.git` or `.env`.
+- `<workspace>/.vanora` is write-protected by default so sandboxed
+  commands cannot alter project configuration.
+  Explicit `write`/`edit` calls to `.vanora` require outside-sandbox approval.
+  Vanora refuses writes through unapproved symlinks and writes to `.vanora`
+  during delegated Host tasks.
 
-- `.git` and `.env` are hard-protected against writes.
-- `<workspace>/.vanora` is write-protected by default (including a read-only
-  guard when absent) so sandboxed commands cannot alter project configuration.
-  Explicit `write`/`edit` calls to `.vanora` require outside-sandbox approval;
-  symlinks resolving into `.vanora` without approval and writes during
-  delegated Host tasks are refused.
+For a Host task or subagent checkout under `.vanora`, the sandbox exposes
+only the selected workspace. Its parent and sibling checkouts stay private.
 
-On Windows, Vanora checks the suspended process's write and append permissions
-before running the command. It refuses to start the command if those permissions
-are present on a protected entry or on the root of a read-only workspace, or
-if it cannot verify them.
+Write protection still permits reads. Use `denyRead` to hide files from
+shell commands. On Linux, newly created matches for `denyWrite` globs can
+remain visible until the command exits. On Windows, MXC protects exact
+paths in existing directories. New nested directories are checked on the
+next launch. See the [Windows backend guide](../crates/vanora-sandbox/backends/windows/README.md).
 
 ## Building from source
 
-Building the `vanora` package includes the OS sandbox runtime on Linux and Windows:
+Building the `vanora` package includes the OS sandbox runtime on Linux, macOS, and Windows:
 
 ```sh
 cargo build --release --locked -p vanora
@@ -79,9 +96,50 @@ cargo build --release --locked -p vanora
   `./target/release/vanora`), it stages a verified copy under
   `$XDG_STATE_HOME/vanora/sandbox/runtime/<sha256>/linux-sandbox-runner`
   (default `~/.local/state/vanora/sandbox`), which must lie outside the
-  workspace and policy bind roots.
-- **Windows:** run `target\release\vanora.exe` from a project folder; the
-  AppContainer is created on demand under the current user.
+  workspace and policy bind roots. Install the distribution's `bubblewrap`
+  package. `/usr/bin/bwrap` must support `--as-pid-1`, `--bind-fd`, and
+  `--ro-bind-fd`. AppArmor and container policies must allow user namespaces
+  and seccomp. Remove any obsolete `runnerPath` setting.
+- **macOS** uses the system Seatbelt launcher. macOS privacy settings still
+  apply to the workspace.
+- **Windows** builds include the Microsoft MXC Rust SDK. Install `vanora.exe`
+  outside writable workspaces.
+
+### Windows installation
+
+The x64 and ARM64 builds of `vanora.exe` link the official
+[Microsoft MXC Rust SDK](https://crates.io/crates/mxc-sdk/1.2.0).
+The usual Cargo build produces the complete executable. Install it in a
+trusted location outside writable workspaces.
+
+Run `winver` to check the build. The [Microsoft ProcessContainer support
+matrix](https://github.com/microsoft/mxc/blob/v1.2.0/docs/backends/process-container/os-version-support.md)
+lists the minimum revisions for each Windows 11 branch.
+
+| Release | Minimum build on that branch |
+| --- | --- |
+| 24H2 | 26100.9278 |
+| 25H2 | 26200.9278 |
+| 26H1 | 28000.2804 |
+| 26H2 | 26300.9550 |
+
+Windows Server and unrecognized builds fail the platform check. Vanora
+probes the requested ProcessContainer configuration and checks protected paths in a
+disposable workspace. It refuses launches that require changing host ACLs.
+
+**Diagnostic data.** On supported Windows builds with Microsoft telemetry
+routing, MXC collects required diagnostic data about lifecycle events,
+categorized failures and process exits, including random correlation IDs.
+This collection operates outside the command's network restrictions and has
+no per-request opt-out. See [MXC diagnostic data](https://github.com/microsoft/mxc/blob/v1.2.0/docs/telemetry.md)
+and the [Microsoft Privacy Statement](https://privacy.microsoft.com/privacystatement).
+
+**Upgrading or removing Vanora.** Close running sessions and stop any Vanora
+server. Replace or remove `vanora.exe`.
+This backend installs no persistent broker service, accounts or firewall
+rules. If you previously provisioned a Windows sandbox service, follow that
+release's uninstall instructions with its matching tools before deleting
+them. Installing the current package leaves those older resources in place.
 
 ## Permissions
 
@@ -158,7 +216,8 @@ and options:
 Scroll long approval details in the TUI with `PageUp`/`PageDown`. In parallel
 tool batches, already-authorized calls keep running while one approval prompt
 is open; prompts are resolved sequentially so a new session or prefix grant can
-cover later calls in the batch.
+cover later calls in the batch. A `bash` call that requests [additional sandbox
+permissions](#additional-sandbox-permissions) always requires separate approval.
 
 Session grants expire when effective permissions change, plan mode toggles, the
 workspace or executor is replaced, or a session is resumed. Background scripts
@@ -191,20 +250,140 @@ In RPC `set_permissions`, pass a granular policy as:
 
 Omitted categories default to disabled.
 
+### Additional sandbox permissions
+
+In a [trusted workspace](json-mode.md#workspace-trust), `bash` can request
+access to directories outside the workspace or to specific network
+destinations. For example, a build can read an installed SDK and write
+its output to a separate directory.
+
+```json
+{
+  "command": "./build.sh --sdk /opt/acme-sdk --output /srv/builds/project-a",
+  "sandboxPermissions": "with_additional_permissions",
+  "justification": "Read the installed SDK and write this project's build output.",
+  "additionalPermissions": {
+    "fileSystem": {
+      "readRoots": ["/opt/acme-sdk"],
+      "writeRoots": ["/srv/builds/project-a"]
+    }
+  }
+}
+```
+
+The Host Owner can **Allow once** or **Deny** the request. Approval applies
+to this command and its child processes until they exit or are stopped.
+`write_stdin` keeps the same permissions. The command stays sandboxed and
+the session defaults are unchanged. The tool result includes the approved
+paths and destinations in `details.effectiveAdditionalPermissions`.
+
+| `sandboxPermissions` value | Effect |
+| --- | --- |
+| `use_default` or omitted | Uses the session's normal access |
+| `with_additional_permissions` | Requests additional access for this command |
+| `require_escalated` | Requests execution outside the sandbox under the escalation policy |
+
+Only `with_additional_permissions` accepts `additionalPermissions`. It
+requires a nonempty `justification` and at least one resource. Omit `prefixRule` and `desktopSessionId`.
+Use absolute paths to existing directories outside the workspace. Wildcards,
+`..`, home directories, credential stores and conflicting or protected roots
+are rejected. The host resolves aliases and rechecks directory identities
+before launch. Read-only sessions cannot request write roots.
+
+An active sandbox, a trusted workspace and an interactive owner are required.
+Plan mode, delegated Host tasks, multi-user privacy mode, `never` and granular
+policies without `sandbox-approval` block these requests. If any resource is
+unsupported or outside host policy, the entire request is rejected.
+
+For a `bash` permission interaction, inspect `kind.input.sandboxPermissions`.
+When it is `with_additional_permissions`, show the complete command,
+`justification`, normalized `additionalPermissions` and `approvalScope`. The
+scope contains `workspace`, `host` (execution OS), `backend`, `policyVersion`
+and `mode`. Only the Host Owner may answer. Use the pending interaction's ID
+in [RPC or WebSocket replies](server.md#websocket-protocol).
+
+```json
+{"type":"reply_interaction","id":"review-42","interactionId":42,"response":{"type":"permission","value":"allow_scoped_once"}}
+```
+
+Use `deny` to reject the request. Ordinary `allow_once`, `allow_session`, and
+`allow_prefix` replies return `wrong_kind` and leave the request pending. A client unable to display
+the whole scope should decline it. Discard a pending prompt when it resolves
+or is cancelled.
+
 ## Settings
 
-Settings live in `~/.vanora/sandbox.json` (falling back to
-`$VANORA_AGENT_DIR/sandbox.json`, default `~/.vanora/agent/sandbox.json`, when
-only that file exists; `USERPROFILE` is used when `HOME` is unset).
+Vanora reads `~/.vanora/sandbox.json`. If it is missing, Vanora checks
+`$VANORA_AGENT_DIR/sandbox.json` (default `~/.vanora/agent/sandbox.json`).
+`USERPROFILE` supplies the home directory when `HOME` is unset. Check
+`vanora sandbox status` for the selected path. Keep the settings and host
+policy outside the workspace in regular files. On Unix they must have a
+single hard link and no group or other write permission. Reopen the session
+after changing settings or host policy.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `enabled` | `true` | `false` selects the local executor. On Linux only a trusted file outside the workspace may opt out. Cannot be combined with `network.mode` `offline` or `proxy-only`. |
-| `mode` | `workspace-write` | Default sandbox mode (`workspace-write`, `read-only`, or `danger-full-access`). |
-| `networkAccess` | `false` | Legacy flag used only when `network` is omitted; `true` requests unrestricted networking subject to backend policy. |
-| `network.mode` | unset | Overrides `networkAccess`. Must be `offline`, `proxy-only` (Linux only), or `unrestricted` inside a non-null `network` object. |
-| `runnerPath` | unset | Linux test override for the sandbox runner path (or set `VANORA_SANDBOX_RUNNER`). |
-| `toolRoots` | `[]` | Extra directories exposed to sandboxed commands (`~` expands to home). On Windows, granted read/execute access per command. |
+| `enabled` | `true` | `false` explicitly selects unconfined local execution. Linux verifies the opt-out file and its parent directories. Combining this with an explicit `offline` or `proxy-only` request is invalid. |
+| `mode` | `workspace-write` | Configured mode used for the host check. The session's permission axes select its execution mode. |
+| `networkAccess` | `false` | Legacy flag used when `network` is omitted. `true` requests direct networking. |
+| `network.mode` | unset | Explicit `offline`, `proxy-only` or `unrestricted` request. Overrides `networkAccess`. |
+| `toolRoots` | `[]` | Extra trusted read-only tool directories. A leading `~/` expands to the home directory. Grant specific directories such as `~/.cargo/bin`. |
+
+### Host policy
+
+Place `sandbox-policy.json` beside the selected `sandbox.json`. This file
+limits what the owner may authorize. For example, the following policy
+permits requests under two existing directories and blocks one project
+secret. Adapt the absolute paths to the execution host.
+
+```json
+{
+  "readRoots": ["/opt/acme-sdk"],
+  "writeRoots": ["/srv/builds"],
+  "denyRead": ["/srv/project/secrets"],
+  "denyWrite": ["/srv/project/release-config"]
+}
+```
+
+- Omit `readRoots` or `writeRoots` to allow individual requests subject to
+  the remaining checks. An empty list disables that class of request.
+  Listing a directory in this file never grants it automatically.
+- `denyRead` and `denyWrite` select exact absolute paths. Use the separate
+  Linux policy for Linux-specific glob rules.
+- `network` sets an upper bound. Offline is always permitted. Each other
+  mode requires the matching host policy. Linux uses
+  [its own policy](#linux-proxy-only-networking) for the initial limit and
+  destination rules. The shared policy can further restrict it to offline.
+- On macOS, `domains` lists exact destinations for `proxy-only`. Windows
+  rejects proxy requests. On Linux, leave `domains` empty in this file.
+
+### Networking
+
+| Goal | `sandbox.json` | Host policy |
+| --- | --- | --- |
+| Force offline operation | `{"network":{"mode":"offline"}}` | Any permitted configuration |
+| Start offline and allow requests for specific destinations | Omit `network` and `networkAccess` | `proxy-only` with permitted destinations on Linux or macOS |
+| Use the managed proxy by default | `{"network":{"mode":"proxy-only"}}` | Matching proxy policy with destinations |
+| Allow direct connections for ordinary sandboxed commands | `{"network":{"mode":"unrestricted"}}` | Explicit `"network":"unrestricted"` |
+
+An explicit offline request blocks domain grants. Direct networking and the
+managed proxy have separate permission checks. The agent cannot request
+direct networking through `additionalPermissions`.
+
+To request access to specific destinations, include `network` in
+`additionalPermissions` alongside any `fileSystem` request.
+
+```json
+{"network":{"domains":["index.crates.io","static.crates.io:443"]}}
+```
+
+Use exact ASCII DNS names with an optional nonzero TCP port (default 443).
+The request excludes IP literals and wildcards. Each host and port must pass
+the host policy. Tools must honor the supplied HTTP proxy variables. Ignoring
+them gives no direct route. The proxy accepts HTTP CONNECT and bodyless
+HTTP GET or HEAD, checks the resolved addresses and checks redirected
+destinations on each new request. A CONNECT tunnel authorizes the destination
+socket. It cannot verify the TLS name, URL or content sent through it.
 
 ### Linux proxy-only networking
 
@@ -233,23 +412,39 @@ rules). The proxy supports HTTP `CONNECT` and bodyless HTTP `GET`/`HEAD` via
 proxy environment variables (tools that ignore proxy env vars are not routed).
 See the
 [Linux backend guide](../crates/vanora-sandbox/backends/linux/README.md#proxy-only-egress)
-for rule syntax. The runner version must match Vanora. This policy applies only
-to sandboxed shell commands, not `web_search`, `web_fetch`, MCP, or model
-requests.
+for rule syntax. `readRoots` and `writeRoots` in `linux-policy.json`
+apply to every command. The same fields in `sandbox-policy.json` only limit
+what the agent can request.
+
+### macOS proxy-only networking
+
+On macOS, put the following fields in `sandbox-policy.json` and choose the
+matching request behavior in [Networking](#networking).
+
+```json
+{"network":"proxy-only","domains":["index.crates.io:443","static.crates.io:443"]}
+```
+
+The [Seatbelt backend](../crates/vanora-sandbox/backends/macos/README.md)
+checks that a command can reach its authenticated proxy endpoint and cannot
+reach another listening port. Domain requests require this probe to succeed.
+System privacy controls can limit access further. Process cleanup uses a
+separate process group and inherited sandbox identity. It lacks a PID
+namespace and recovery after a host crash.
 
 ## Windows commands, tool roots, and Git
 
-Windows AppContainer sessions use Windows PowerShell 5.1 for shell commands,
-including approved escalations. Inside the AppContainer, PowerShell runs in a
-multithreaded apartment (MTA) by default. COM components that require a
-single-threaded apartment may be incompatible. Approved escalations run
-outside the AppContainer with PowerShell's usual threading model.
+Sandboxed `bash` calls on Windows use Windows PowerShell 5.1, including
+approved escalations from such sessions. Unconfined sessions prefer native
+Git Bash and fall back to Windows PowerShell. The tool name stays `bash` in
+the protocol. Add user-installed tool directories under `toolRoots` if needed.
 
-Unconfined sessions prefer Git Bash and fall back to Windows PowerShell.
-Add specific user tool directories (such as
-`~\.cargo\bin`) to `toolRoots` when commands need binaries outside the workspace.
+MXC denies network ingress and host loopback. Outbound access defaults to
+offline. The [MXC host proxy configuration](https://github.com/microsoft/mxc/blob/v1.2.0/docs/backends/process-container/networking.md)
+would require additional private-network ingress. Vanora therefore refuses
+`proxy-only` and per-command domain grants on Windows.
 
-For Git ownership checks inside the AppContainer, Vanora injects a command-only
+For Git ownership checks inside the sandbox, Vanora injects a command-only
 `safe.directory` entry (without editing your Git config) for:
 
 - Repositories you own or already list in `~/.gitconfig` or
