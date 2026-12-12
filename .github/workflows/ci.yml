@@ -357,8 +357,10 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
+      # Concurrent Git Bash and AppContainer launches can exhaust the
+      # credential command's deadline on a fresh Windows runner.
       - name: Run Windows-specific tests
-        run: cargo test -p vanora --lib windows --locked
+        run: cargo test -p vanora --lib windows --locked -- --test-threads=1
 
       - name: Run Windows sandbox Clippy
         run: >-
@@ -369,6 +371,7 @@ jobs:
         run: >-
           cargo test --manifest-path crates/vanora-sandbox/Cargo.toml
           -p agent-sandbox -p agent-sandbox-core -p windows-agent-sandbox --locked
+          -- --test-threads=1
 
   windows-build:
     name: Windows build and release (${{ matrix.target }})
