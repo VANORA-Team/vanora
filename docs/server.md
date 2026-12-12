@@ -106,10 +106,11 @@ Host URLs must use HTTPS (HTTP is allowed on loopback only).
 - `vanora --host build [--workspace /srv/projects/engine]` connects at startup.
 - Each tab is scoped to one host and workspace; `/resume` filters to that
   directory (an explicit full session ID opens its recorded directory).
-- Opening a directory for the first time prompts for workspace trust
-  (defaulting to restricted mode, saved on the Core). Change trust via **Host
-  menu → Workspace trust**; revoking trust closes affected workers so sessions
-  reopen in restricted mode.
+- When the TUI starts with an unreviewed remote directory, select a trust mode
+  and press Enter to save it on the Core. Esc, Ctrl+C, or Enter without a
+  selection exits without saving. In a remote tab, change trust via **Host
+  menu → Workspace trust**.
+  Revoking trust closes affected workers so sessions reopen in restricted mode.
 - Trusted workspaces also surface sessions from their project `sessionDir`.
   Opening one copies it under its original ID into the Core's active store
   (existing Core sessions take precedence for the same ID).

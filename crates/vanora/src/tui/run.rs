@@ -856,7 +856,7 @@ async fn run_with_args(
                 .await
             {
                 Ok(workspace) => {
-                    remote_access::review_startup_workspace(
+                    if !remote_access::review_startup_workspace(
                         &remote.client,
                         args.host.as_deref(),
                         crate::protocol::workspace::WorkspaceTrustStatus {
@@ -865,7 +865,10 @@ async fn run_with_args(
                         },
                         keyboard_support,
                     )
-                    .await?;
+                    .await?
+                    {
+                        return Ok(());
+                    }
                     Some(workspace.path)
                 }
                 Err(error)
@@ -891,14 +894,15 @@ async fn run_with_args(
         .await?;
         if workspace.is_none()
             && let Some(workspace) = remote.workspace_for_session(&session_id).await?
-        {
-            remote_access::review_startup_workspace(
+            && !remote_access::review_startup_workspace(
                 &remote.client,
                 args.host.as_deref(),
                 workspace,
                 keyboard_support,
             )
-            .await?;
+            .await?
+        {
+            return Ok(());
         }
         let tab = remote
             .open_tab(initial_tab_id, &session_id, event_tx.clone())
@@ -946,14 +950,15 @@ async fn run_with_args(
                 && trust.trusted.is_none()
             {
                 // A previously configured project store is only visible after workspace review.
-                trust = workspace_trust.set(
-                    &trust.workspace,
-                    trust_prompt::prompt_workspace(
-                        "Local",
-                        &trust.workspace.to_string_lossy(),
-                        keyboard_support,
-                    )?,
-                )?;
+                let Some(trusted) = trust_prompt::prompt_workspace(
+                    "Local",
+                    &trust.workspace.to_string_lossy(),
+                    keyboard_support,
+                )?
+                else {
+                    return Ok(());
+                };
+                trust = workspace_trust.set_reviewed(&trust.workspace, trusted)?;
                 if trust.allows_project_resources() {
                     store = VanoraSettings::read_for_workspace(&trust.workspace, &user_config_dir)
                         .session_store()
@@ -973,14 +978,15 @@ async fn run_with_args(
             resumed_snapshot = Some((id, snapshot));
         }
         if interactive && trust.trusted.is_none() {
-            trust = workspace_trust.set(
-                &trust.workspace,
-                trust_prompt::prompt_workspace(
-                    "Local",
-                    &trust.workspace.to_string_lossy(),
-                    keyboard_support,
-                )?,
-            )?;
+            let Some(trusted) = trust_prompt::prompt_workspace(
+                "Local",
+                &trust.workspace.to_string_lossy(),
+                keyboard_support,
+            )?
+            else {
+                return Ok(());
+            };
+            trust = workspace_trust.set_reviewed(&trust.workspace, trusted)?;
         }
         let workspace_trusted = trust.allows_project_resources();
         tool_dir = trust.workspace;

@@ -31,7 +31,9 @@ disabled; resumed sessions retain their original timestamp, `cwd`, and
 
 ## Workspace trust
 
-The interactive TUI prompts whether to trust a directory on first open.
+When the TUI starts in an unreviewed directory, neither mode is selected.
+Use ↑/↓ to select a mode and Enter to confirm. Esc, Ctrl+C, or Enter with
+no selection exits Vanora without saving a decision. The next launch asks again.
 Restricted mode loads only user configuration while allowing conversation and
 workspace reads. Trusting a directory enables its project settings, context
 files, prompts, skills, subagent definitions, LSP configuration, and project

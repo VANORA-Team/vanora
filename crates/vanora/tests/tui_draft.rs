@@ -275,6 +275,30 @@ fn fixture_terminal(directory: &Path, base: &str, settings: Option<Value>) -> Te
     terminal
 }
 
+#[test]
+fn workspace_trust_cancellation_exits_before_resume_without_saving() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let workspace = temp.path().join("unreviewed-project");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(&workspace).unwrap();
+    let store = vanora::runtime::workspace_trust::WorkspaceTrustStore::new(home.join(".vanora"));
+    // A missing session would fail if startup continued after cancelling the review.
+    for keys in [b"\r".as_slice(), b"\x1b[B\x1b", b"\x03"] {
+        let mut terminal = Terminal::open(
+            &workspace,
+            &home,
+            &temp.path().join("models.json"),
+            &["--resume", "50000000-0000-4000-8000-000000000001"],
+        );
+        terminal.wait_for("Trust this workspace?");
+        terminal.writer.write_all(keys).unwrap();
+        terminal.writer.flush().unwrap();
+        assert!(terminal.child.wait().unwrap().success());
+        assert_eq!(store.status(&workspace).unwrap().trusted, None);
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_diagnostics_follow_alternate_screen_restoration() {

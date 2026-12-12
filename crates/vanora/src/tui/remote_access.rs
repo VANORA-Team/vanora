@@ -103,19 +103,23 @@ async fn create_remote_session(
     }
 }
 
+/// Returns false if the user left the prompt without choosing a mode.
 pub(crate) async fn review_startup_workspace(
     client: &RemoteServerClient,
     host: Option<&str>,
     workspace: crate::protocol::workspace::WorkspaceTrustStatus,
     keyboard_support: KeyboardSupport,
-) -> Result<()> {
+) -> Result<bool> {
     if workspace.trusted.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal() {
         let path = workspace.path;
-        let trusted =
-            trust_prompt::prompt_workspace(host.unwrap_or("Remote Core"), &path, keyboard_support)?;
+        let Some(trusted) =
+            trust_prompt::prompt_workspace(host.unwrap_or("Remote Core"), &path, keyboard_support)?
+        else {
+            return Ok(false);
+        };
         client.set_host_workspace_trust(&path, trusted).await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) async fn open_access_panel(

@@ -53,6 +53,18 @@ impl WorkspaceTrustStore {
 
     pub fn set(&self, workspace: &Path, trusted: bool) -> Result<WorkspaceTrust> {
         let workspace = resolve_workspace(workspace)?;
+        self.save(workspace, trusted)
+    }
+
+    /// A directory shown in a review may have been replaced by a symlink before
+    /// confirmation. Never apply that decision to a different workspace.
+    pub(crate) fn set_reviewed(&self, workspace: &Path, trusted: bool) -> Result<WorkspaceTrust> {
+        let resolved = resolve_workspace(workspace)?;
+        ensure!(resolved == workspace, "workspace changed since review");
+        self.save(resolved, trusted)
+    }
+
+    fn save(&self, workspace: PathBuf, trusted: bool) -> Result<WorkspaceTrust> {
         let key = workspace.to_str().context("workspace path is not UTF-8")?;
         state::open(&state::path(&self.config_dir))?.execute(
             "INSERT INTO workspace_trust (workspace, trusted) VALUES (?1, ?2)
@@ -134,6 +146,11 @@ mod tests {
         fs::remove_file(&link)?;
         std::os::unix::fs::symlink(&other, &link)?;
         assert_eq!(trust.status(&link)?.trusted, None);
+        let reviewed = trust.status(&workspace)?.workspace;
+        fs::remove_dir(&workspace)?;
+        std::os::unix::fs::symlink(&other, &workspace)?;
+        assert!(trust.set_reviewed(&reviewed, true).is_err());
+        assert_eq!(trust.status(&other)?.trusted, None);
         Ok(())
     }
 }
