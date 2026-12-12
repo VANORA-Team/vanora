@@ -50,7 +50,6 @@ pub use participants::{
 };
 pub mod provider_auth;
 pub mod session_search;
-pub mod shared_circle;
 pub mod workspace;
 
 /// Current Vanora server protocol version. The WebSocket subprotocol and HTTP
