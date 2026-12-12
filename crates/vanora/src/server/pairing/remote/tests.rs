@@ -114,6 +114,7 @@ impl Core {
         .await?;
         let discovery = Arc::new(PairingDiscovery::new(
             listener.local_addr()?,
+            [],
             &database,
             certificate,
         )?);

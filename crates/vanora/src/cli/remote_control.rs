@@ -80,7 +80,7 @@ enum Command {
 
 #[derive(Debug, Default, Args)]
 struct StartArgs {
-    /// Use managed LAN pairing with automatic TLS (the default).
+    /// Use managed pairing with automatic TLS on all active LAN interfaces by default.
     #[arg(long, conflicts_with_all = ["tls_cert", "tls_key", "url"])]
     lan: bool,
     /// Also allow access through the configured Relay.
@@ -305,8 +305,8 @@ async fn apply_switches(
     hostname: Option<String>,
     settings: Option<RelaySettings>,
 ) -> Result<()> {
-    let (url, _, client) = pairing_admin(path)?;
-    let name = pairing_name(hostname, &url)?;
+    let (endpoint, _, client) = pairing_admin(path)?;
+    let name = pairing_name(hostname, &endpoint.url)?;
     client
         .set_remote_switches(switches, name, settings)
         .await
@@ -318,23 +318,29 @@ async fn ensure_managed_core(
     mut args: StartArgs,
     options: &RemoteOptions,
 ) -> Result<()> {
+    if args.listen.is_none() {
+        args.listen = options.listen_address()?;
+    }
     if let Some(endpoint) = live_daemon_endpoint(path)? {
         if let Some(address) = args.listen {
             let actual = Url::parse(&endpoint.url)?;
             ensure!(
-                host_ip(&actual)? == address.ip()
+                endpoint.additional_lan_addresses.is_empty()
+                    && host_ip(&actual)? == address.ip()
                     && (address.port() == 0
                         || actual.port_or_known_default() == Some(address.port())),
-                "Core is already listening at {}; use `vanora daemon stop` before changing the listen address",
-                endpoint.url
+                "Core is already listening at {}{}. After active tasks finish, use `vanora daemon stop` before changing the listen address",
+                endpoint.url,
+                if endpoint.additional_lan_addresses.is_empty() {
+                    ""
+                } else {
+                    " and other LAN addresses"
+                }
             );
         }
         return Ok(());
     }
     args.lan = true;
-    if args.listen.is_none() {
-        args.listen = options.listen_address()?;
-    }
     start(path, args).await
 }
 
@@ -374,8 +380,8 @@ async fn create_invitation(
     } else if live_daemon_endpoint(path)?.is_none() {
         restore_if_enabled(tool_dir).await?;
     }
-    let (url, certificate, client) = pairing_admin(path)?;
-    let name = pairing_name(name.or(options.hostname), &url)?;
+    let (endpoint, certificate, client) = pairing_admin(path)?;
+    let name = pairing_name(name.or(options.hostname), &endpoint.url)?;
     if let Some(settings) = settings {
         let result = client
             .create_relay_invitation(&RelayInviteOptions {
@@ -399,19 +405,24 @@ async fn create_invitation(
         }
     }
     client
-        .create_lan_pairing_invitation(name, url, certificate)
+        .create_lan_pairing_invitation_on(
+            name,
+            endpoint.url,
+            certificate,
+            &endpoint.additional_lan_addresses,
+        )
         .await
         .map(PairingInvite::Lan)
 }
 
 async fn start(path: &Path, mut args: StartArgs) -> Result<()> {
-    let listen = match args.listen {
-        Some(listen) => listen,
-        None if args.relay => default_lan_ip()
-            .map(|ip| SocketAddr::new(ip, 7717))
-            .unwrap_or_else(|_| SocketAddr::from(([127, 0, 0, 1], 0))),
-        None if args.lan => SocketAddr::new(default_lan_ip()?, 7717),
-        None => "127.0.0.1:7717".parse()?,
+    let (listen, additional_ips) = match args.listen {
+        Some(listen) => (listen, Vec::new()),
+        None if args.lan => match default_lan_listeners() {
+            Err(_) if args.relay => (SocketAddr::from(([127, 0, 0, 1], 0)), Vec::new()),
+            result => result?,
+        },
+        None => (SocketAddr::from(([127, 0, 0, 1], 7717)), Vec::new()),
     };
     if args.lan {
         ensure!(
@@ -447,6 +458,9 @@ async fn start(path: &Path, mut args: StartArgs) -> Result<()> {
     let mut forwarded = vec![OsString::from("--listen"), listen.to_string().into()];
     if args.lan {
         forwarded.push("--lan-pairing".into());
+        for ip in additional_ips {
+            forwarded.extend([OsString::from("--lan-listen"), ip.to_string().into()]);
+        }
     }
     for (flag, value) in [
         ("--tls-cert", args.tls_cert.map(PathBuf::into_os_string)),
@@ -539,30 +553,41 @@ fn default_pair_name(ip: IpAddr) -> String {
     }
 }
 
-fn default_lan_ip() -> Result<IpAddr> {
+fn preferred_lan_ip() -> Option<IpAddr> {
     // A UDP connect selects the route without sending any datagram.
-    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0")
-        && socket.connect("192.0.2.1:9").is_ok()
-        && let Ok(address) = socket.local_addr()
-        && is_lan_ip(address.ip())
-    {
-        return Ok(address.ip());
-    }
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+fn default_lan_listeners() -> Result<(SocketAddr, Vec<IpAddr>)> {
     let interfaces = if_addrs::get_if_addrs().context("list host interfaces")?;
-    let mut addresses = interfaces
-        .into_iter()
-        .map(|interface| interface.ip())
-        .filter(|ip| is_lan_ip(*ip))
-        .collect::<Vec<_>>();
+    lan_listeners(
+        interfaces
+            .iter()
+            .filter(|item| item.is_oper_up())
+            .map(|item| item.ip()),
+        preferred_lan_ip(),
+    )
+}
+
+fn lan_listeners(
+    interfaces: impl Iterator<Item = IpAddr>,
+    preferred: Option<IpAddr>,
+) -> Result<(SocketAddr, Vec<IpAddr>)> {
+    let mut addresses = interfaces.filter(|ip| is_lan_ip(*ip)).collect::<Vec<_>>();
+    let primary = addresses
+        .iter()
+        .copied()
+        .min_by_key(|ip| {
+            let link_local = matches!(ip, IpAddr::V4(ip) if ip.is_link_local());
+            (Some(*ip) != preferred, link_local, ip.is_ipv6())
+        })
+        .context("no active private address was found for LAN pairing")?;
+    addresses.retain(|ip| *ip != primary);
     addresses.sort_unstable();
     addresses.dedup();
-    match addresses.as_slice() {
-        [ip] => Ok(*ip),
-        [] => anyhow::bail!("no private address was found for LAN pairing"),
-        _ => {
-            anyhow::bail!("multiple private addresses were found; choose one with --listen IP:PORT")
-        }
-    }
+    Ok((SocketAddr::new(primary, 7717), addresses))
 }
 
 fn host_ip(url: &Url) -> Result<IpAddr> {
@@ -650,14 +675,14 @@ pub(super) fn local_pairing_admin() -> Result<RemoteServerClient> {
     pairing_admin(&daemon_file_path()?).map(|(_, _, client)| client)
 }
 
-fn pairing_admin(path: &Path) -> Result<(String, String, RemoteServerClient)> {
+fn pairing_admin(path: &Path) -> Result<(DaemonEndpoint, String, RemoteServerClient)> {
     let endpoint =
         live_daemon_endpoint(path)?.context("start the host with `vanora remote-control start`")?;
     let certificate = managed_certificate(path, &endpoint)?.context(
         "The current Core does not support managed Remote. Use `vanora daemon stop` when ready to stop its tasks, then `vanora remote-control start`.",
     )?;
     let client = managed_client(&endpoint, &certificate)?;
-    Ok((endpoint.url, certificate, client))
+    Ok((endpoint, certificate, client))
 }
 
 fn managed_certificate(path: &Path, endpoint: &DaemonEndpoint) -> Result<Option<String>> {
@@ -762,6 +787,32 @@ mod tests {
             let args = RemoteControlArgs::try_parse_from(["remote-control", command]).unwrap();
             assert!(matches!(args.command, Command::Stop));
         }
+    }
+
+    #[test]
+    fn all_lan_addresses_are_used_even_when_a_tunnel_owns_the_default_route() -> Result<()> {
+        let wifi = IpAddr::from([192, 168, 1, 20]);
+        let ethernet = IpAddr::from([10, 1, 2, 3]);
+        let tunnel = IpAddr::from([198, 18, 0, 1]);
+        let local = IpAddr::from([169, 254, 1, 2]);
+        let ula = "fd00::1234".parse()?;
+        let excluded = [
+            tunnel,
+            IpAddr::from([127, 0, 0, 1]),
+            IpAddr::from([100, 64, 1, 2]),
+            "2001:db8::1".parse()?,
+        ];
+        let addresses = [local, ula, wifi, ethernet, wifi]
+            .into_iter()
+            .chain(excluded);
+        let (primary, extra) = lan_listeners(addresses.clone(), Some(tunnel))?;
+        assert_eq!(primary, SocketAddr::new(wifi, 7717));
+        assert_eq!(extra, [ethernet, local, ula]);
+        let (primary, extra) = lan_listeners(addresses, Some(ethernet))?;
+        assert_eq!(primary, SocketAddr::new(ethernet, 7717));
+        assert_eq!(extra, [local, wifi, ula]);
+        assert!(lan_listeners(excluded.into_iter(), Some(wifi)).is_err());
+        Ok(())
     }
 
     #[test]

@@ -1,19 +1,20 @@
 //! Core device pairing over direct TLS and Relay tunnels.
 
 use std::{
-    net::SocketAddr,
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
     path::Path as FsPath,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use crate::protocol::lan::{
-    INVITE_TTL_SECONDS, MAX_SEALED_INVITATION_LEN, PAIRING_SERVICE, PairedDevice,
-    PairingAdvertisement, PairingChallenge, PairingResponse,
+    INVITE_TTL_SECONDS, MAX_SEALED_INVITATION_LEN, PAIRING_SERVICE, PairedDevice, PairingChallenge,
+    PairingRegistration, PairingResponse, is_direct_ip,
 };
 use anyhow::{Result, anyhow};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     routing::{delete, get, post},
@@ -222,6 +223,7 @@ fn insert_device(
 
 pub(crate) struct PairingDiscovery {
     address: SocketAddr,
+    lan_ips: Vec<IpAddr>,
     state: Mutex<DiscoveryState>,
     relay: relay::RelayPairing,
     remote: remote::Remote,
@@ -236,7 +238,7 @@ struct DiscoveryState {
 
 struct Advertisement {
     locator: String,
-    sealed_invitation: String,
+    invitations: BTreeMap<SocketAddr, String>,
     fullname: Option<String>,
     expires: tokio::task::AbortHandle,
 }
@@ -264,11 +266,15 @@ impl Drop for DiscoveryState {
 impl PairingDiscovery {
     pub(crate) fn new(
         address: SocketAddr,
+        additional_ips: impl IntoIterator<Item = IpAddr>,
         grants_database: &FsPath,
         certificate: String,
     ) -> Result<Self> {
         Ok(Self {
             address,
+            lan_ips: std::iter::once(address.ip())
+                .chain(additional_ips)
+                .collect(),
             state: Mutex::default(),
             relay: relay::RelayPairing::default(),
             remote: remote::Remote::new(grants_database, certificate)?,
@@ -278,9 +284,12 @@ impl PairingDiscovery {
     fn advertise(
         self: &Arc<Self>,
         grants: &SessionGrantStore,
-        request: PairingAdvertisement,
+        registration: PairingRegistration,
         relay: Option<relay::ActiveInvitation>,
     ) -> Result<()> {
+        let request = registration.advertisement;
+        let mut invitations = registration.additional_invitations;
+        invitations.insert(self.address, request.sealed_invitation);
         let mut state = mutex_lock(&self.state);
         anyhow::ensure!(self.remote.enabled(), "Remote is off");
         if let Some(invite) = &relay {
@@ -297,7 +306,8 @@ impl PairingDiscovery {
 
         // If multicast is unavailable, the same invitation still works
         // through a QR link that carries the address.
-        let fullname = self.publish_address(&mut state, &request.locator);
+        let ips = invitations.keys().map(SocketAddr::ip).collect::<Vec<_>>();
+        let fullname = self.publish_address(&mut state, &request.locator, &ips);
         let discovery = Arc::downgrade(self);
         let expired_locator = request.locator.clone();
         let expires = tokio::spawn(async move {
@@ -316,20 +326,28 @@ impl PairingDiscovery {
         .abort_handle();
         state.active = Some(Advertisement {
             locator: request.locator,
-            sealed_invitation: request.sealed_invitation,
+            invitations,
             fullname,
             expires,
         });
         Ok(())
     }
 
-    fn publish_address(&self, state: &mut DiscoveryState, locator: &str) -> Option<String> {
+    fn publish_address(
+        &self,
+        state: &mut DiscoveryState,
+        locator: &str,
+        ips: &[IpAddr],
+    ) -> Option<String> {
+        if !is_direct_ip(self.address.ip()) {
+            return None;
+        }
         let host = format!("vanora-{locator}.local.");
         let mut service = ServiceInfo::new(
             PAIRING_SERVICE,
             locator,
             &host,
-            self.address.ip(),
+            ips,
             self.address.port(),
             None,
         )
@@ -377,9 +395,18 @@ async fn issue_invite(state: &ServerState) -> Result<String, StatusCode> {
 async fn advertise_invite(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Json(request): Json<PairingAdvertisement>,
+    Json(registration): Json<PairingRegistration>,
 ) -> Result<StatusCode, StatusCode> {
     authorize(&headers, &state.owner_token)?;
+    let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
+    let request = &registration.advertisement;
+    let valid_sealed = |sealed: &str| {
+        !sealed.is_empty()
+            && sealed.len() <= MAX_SEALED_INVITATION_LEN
+            && sealed
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    };
     if request.code.len() != 64
         || !request.code.bytes().all(|byte| byte.is_ascii_hexdigit())
         || request.locator.len() != 16
@@ -387,35 +414,36 @@ async fn advertise_invite(
             .locator
             .bytes()
             .all(|byte| matches!(byte, b'a'..=b'z' | b'2'..=b'7'))
-        || request.sealed_invitation.is_empty()
-        || request.sealed_invitation.len() > MAX_SEALED_INVITATION_LEN
-        || !request
-            .sealed_invitation
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        || !valid_sealed(&request.sealed_invitation)
+        || registration
+            .additional_invitations
+            .iter()
+            .any(|(address, sealed)| {
+                address.port() != discovery.address.port()
+                    || !discovery.lan_ips[1..].contains(&address.ip())
+                    || !valid_sealed(sealed)
+            })
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
-    blocking(move || discovery.advertise(&state.grants, request, None)).await?;
+    blocking(move || discovery.advertise(&state.grants, registration, None)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 async fn sealed_invitation(
     State(state): State<ServerState>,
+    Extension(local): Extension<SocketAddr>,
     Path(locator): Path<String>,
 ) -> Result<([(header::HeaderName, &'static str); 1], String), StatusCode> {
     let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
     let state = mutex_lock(&discovery.state);
-    let active = state
+    let sealed = state
         .active
         .as_ref()
         .filter(|active| active.locator == locator)
+        .and_then(|active| active.invitations.get(&local))
         .ok_or(StatusCode::NOT_FOUND)?;
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        active.sealed_invitation.clone(),
-    ))
+    Ok(([(header::CACHE_CONTROL, "no-store")], sealed.clone()))
 }
 
 #[derive(serde::Deserialize)]

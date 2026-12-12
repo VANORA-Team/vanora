@@ -5,7 +5,7 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, IsTerminal},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::Arc,
 };
@@ -72,6 +72,9 @@ struct ServeArgs {
 
     #[arg(long, requires = "tls_cert", hide = true)]
     lan_pairing: bool,
+
+    #[arg(long, requires = "lan_pairing", hide = true)]
+    lan_listen: Vec<IpAddr>,
 }
 
 pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> {
@@ -203,6 +206,21 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("bind Vanora server to {}", args.listen))?;
+    let address = listener
+        .local_addr()
+        .context("read Vanora server listener address")?;
+    let mut lan_listeners = Vec::new();
+    for ip in args.lan_listen {
+        anyhow::ensure!(
+            crate::protocol::lan::is_lan_ip(ip) && crate::protocol::lan::is_lan_ip(address.ip()),
+            "additional LAN listeners require private addresses"
+        );
+        let extra = SocketAddr::new(ip, address.port());
+        match tokio::net::TcpListener::bind(extra).await {
+            Ok(listener) => lan_listeners.push(listener),
+            Err(error) => eprintln!("vanora: skipping unavailable LAN address {extra}: {error}"),
+        }
+    }
     let templates = runtime_prompt_templates(
         &args.runtime,
         &settings,
@@ -266,11 +284,15 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
         None => startup_session_id.context("server startup has no session ID")?,
     };
 
-    let address = listener
-        .local_addr()
-        .context("read Vanora server listener address")?;
     let scheme = if tls.is_some() { "https" } else { "http" };
     eprintln!("Vanora server listening at {scheme}://{address}");
+    let additional_lan_addresses = lan_listeners
+        .iter()
+        .map(tokio::net::TcpListener::local_addr)
+        .collect::<io::Result<Vec<_>>>()?;
+    for extra in &additional_lan_addresses {
+        eprintln!("Vanora server listening at {scheme}://{extra}");
+    }
     eprintln!("session: {session_id}");
     if !generated_token {
         eprintln!("owner bearer token: read from VANORA_SERVER_TOKEN");
@@ -292,6 +314,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
                 path,
                 daemon_url.unwrap_or_else(|| format!("{scheme}://{address}")),
                 &owner_token,
+                additional_lan_addresses,
             )
         })
         .transpose()?;
@@ -325,6 +348,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
         crate::server::ServeOptions {
             tls,
             lan_pairing: args.lan_pairing,
+            lan_listeners,
         },
     )
     .await;

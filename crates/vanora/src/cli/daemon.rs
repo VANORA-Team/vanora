@@ -197,6 +197,9 @@ pub(crate) fn daemon_status(path: &Path) -> Result<ExitCode> {
     match live_daemon_endpoint(path)? {
         Some(endpoint) => {
             println!("url: {}", endpoint.url);
+            for address in endpoint.additional_lan_addresses {
+                println!("lan: https://{address}");
+            }
             println!("pid: {}", endpoint.pid);
             Ok(ExitCode::SUCCESS)
         }
@@ -262,11 +265,17 @@ pub(crate) struct DaemonEndpointFile {
 }
 
 impl DaemonEndpointFile {
-    pub(crate) fn publish(path: &Path, url: String, token: &str) -> Result<Self> {
+    pub(crate) fn publish(
+        path: &Path,
+        url: String,
+        token: &str,
+        additional_lan_addresses: Vec<std::net::SocketAddr>,
+    ) -> Result<Self> {
         crate::runtime::daemon::write_daemon_endpoint(
             path,
             &crate::runtime::daemon::DaemonEndpoint {
                 url,
+                additional_lan_addresses,
                 token: token.to_owned(),
                 pid: std::process::id(),
                 pid_start_ticks: crate::runtime::daemon::process_start_ticks(std::process::id()),
@@ -307,8 +316,9 @@ mod tests {
     fn a_guard_never_deletes_a_successors_endpoint_file() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("daemon.json");
-        let guard = DaemonEndpointFile::publish(&path, "https://127.0.0.1:1".to_owned(), "one")
-            .expect("publish our endpoint");
+        let guard =
+            DaemonEndpointFile::publish(&path, "https://127.0.0.1:1".to_owned(), "one", Vec::new())
+                .expect("publish our endpoint");
         assert!(path.exists());
 
         // A successor judged this endpoint dead and published its own.
@@ -316,6 +326,7 @@ mod tests {
             &path,
             &crate::runtime::daemon::DaemonEndpoint {
                 url: "https://127.0.0.1:2".to_owned(),
+                additional_lan_addresses: Vec::new(),
                 token: "two".to_owned(),
                 pid: std::process::id().wrapping_add(1),
                 pid_start_ticks: None,
@@ -338,8 +349,9 @@ mod tests {
     fn a_guard_removes_its_own_endpoint_file() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("daemon.json");
-        let guard = DaemonEndpointFile::publish(&path, "https://127.0.0.1:1".to_owned(), "one")
-            .expect("publish our endpoint");
+        let guard =
+            DaemonEndpointFile::publish(&path, "https://127.0.0.1:1".to_owned(), "one", Vec::new())
+                .expect("publish our endpoint");
         drop(guard);
         assert!(!path.exists(), "our own discovery file is cleaned up");
     }

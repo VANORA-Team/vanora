@@ -300,7 +300,7 @@ impl PairingDiscovery {
             "_vanora._tcp.local.",
             &instance,
             &format!("{instance}.local."),
-            self.address.ip(),
+            self.lan_ips.as_slice(),
             self.address.port(),
             &[("v", "1"), ("id", id)][..],
         ) else {
