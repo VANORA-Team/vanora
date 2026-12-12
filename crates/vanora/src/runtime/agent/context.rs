@@ -85,6 +85,7 @@ pub(super) fn is_context_overflow_error(
             r"|^4(?:00|13)\s*(?:status code)?\s*\(no body\)",
             r"|exceeds the limit of \d+",
             r"|maximum prompt length is \d+",
+            r"|decoded body exceeds [0-9]+ bytes\b",
             r"|input token count.*exceeds the maximum",
         ))
         .expect("valid overflow provider error pattern")
@@ -513,6 +514,7 @@ mod tests {
     fn context_overflow_detection_matches_pi_provider_phrases() {
         for message in [
             "prompt exceeds max length",
+            "Upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes",
             "prompt token count of 12345 exceeds the limit of 8000",
             "400 status code (no body)",
             "413 status code (no body)",
