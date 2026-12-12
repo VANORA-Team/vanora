@@ -396,7 +396,7 @@ async fn request_permission(
 /// the OS sandbox when it is running; file writes are confined to the
 /// workspace; reads follow the sandbox's read view. MCP, subagent, and CodeMode
 /// calls do not run inside the shell sandbox and have nothing to leave.
-pub(crate) fn permission_boundary(call: &ToolCall, permissions: &SessionPermissions) -> Boundary {
+fn permission_boundary(call: &ToolCall, permissions: &SessionPermissions) -> Boundary {
     if let Some(path) = call.input.get("path").and_then(Value::as_str)
         && is_protected_path(Path::new(path))
     {
