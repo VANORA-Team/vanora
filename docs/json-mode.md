@@ -299,10 +299,15 @@ directory for configuration, credentials, and sessions.
   or `null` to restore reserve-based calculation; configurable in `/settings` →
   **Auto-compact threshold**). `compaction.modelOverrides` overrides
   `reserveTokens` and/or `keepRecentTokens` per `provider/modelId` (merged per
-  field across user and project layers). For GPT models on the Vanora Responses
-  provider, inline compaction uses `context_management` and saves encrypted
-  compaction items (`compaction_trigger` for manual/overflow checks; custom
-  manual instructions produce a text summary).
+  field across user and project layers).
+- **Native compaction** saves encrypted checkpoints for GPT models on Vanora
+  Responses and, with an `sk-` API key at `https://api.openai.com/v1`, for
+  GPT-5 models starting at GPT-5.2 and the GPT-6 family. Models that accept
+  mid-conversation system messages use a separate `compaction_trigger`
+  request. Other eligible models also support inline compaction through
+  `context_management`. Manual compaction and overflow recovery use a
+  separate request. Vanora uses a text summary for custom instructions or
+  when native compaction is unavailable or fails.
 - **`sessionDir`:** directory storing session JSONL files (`~/` expanded;
   relative paths resolve from process cwd; default `~/.vanora/sessions/`).
   Project-level `sessionDir` applies after workspace trust.

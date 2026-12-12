@@ -797,4 +797,4 @@ roles (`owner`, paired, `view`, `message`, `full`) receive session events.
   - `activeRun`: `{ runId, promptId?, turn?, events, truncated? }` (up to 2,048 events / 1 MiB / 256 KiB per event).
   - `lastRun`: `{ runId, outcome }` (persisted across restart; unfinished markers report `interrupted`).
   - `activeBash` / `lastBash`: start metadata + latest 64 KiB output (8 KiB command preview, `commandTruncated`/`truncated`), terminal summary (`executionId`, `success`, `cancelled`, `exitCode`/`error`, optional `id` up to 1,024 bytes; in-memory only).
-  - `activeCompaction` / `lastCompaction`: `compactionId`, `reason` (`manual`/`threshold`/`overflow`), `commandId`/`runId`, terminal `outcome` (in-memory only; committed checkpoints persist as `compaction` entries in the session JSONL, including opaque Codex native payloads under `details`).
+  - `activeCompaction` / `lastCompaction`: `compactionId`, `reason` (`manual`/`threshold`/`overflow`), `commandId`/`runId`, terminal `outcome` (in-memory only; committed checkpoints persist as `compaction` entries in the session JSONL, including opaque Responses and Codex checkpoints under `details`).

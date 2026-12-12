@@ -856,6 +856,55 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    // A model with in-band tool declarations must see them again after the
+    // checkpoint. The inline compaction fixture above uses top-level tools.
+    #[tokio::test]
+    async fn openai_manual_compaction_redeclares_tools_after_the_checkpoint() -> Result<()> {
+        use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
+
+        let directory = tempfile::tempdir()?;
+        let checkpoint = json!({"type": "compaction", "encrypted_content": "opaque"});
+        let completed = |id: &str, output: Vec<Value>| {
+            let event = json!({"type": "response.completed", "response": {
+                "status": "completed", "id": id, "output": output
+            }});
+            MockResponse::new(200, format!("data: {event}\n\n"))
+        };
+        let transport = MockTransport::with_responses(vec![
+            completed("resp_compact", vec![checkpoint.clone()]),
+            completed("resp_next", vec![]),
+        ]);
+        let mut config = run_config(directory.path());
+        config.model = "gpt-6.2-sol".into();
+        config.base_url = Some("https://api.openai.com/v1".into());
+        config.api_key = "sk-fixture".into();
+        config.request_options.http_transport = Some(transport.clone());
+        let mut session = AgentSession::new(config)?;
+        session.messages = vec![model::Message::User("Covered by the checkpoint".to_owned())];
+        session.compact(None).await?;
+        let request = transport.request_body(0);
+        let input = request["input"].as_array().context("compaction input")?;
+        assert_eq!(input.last().unwrap()["type"], "compaction_trigger");
+
+        session.prompt("Continue".into(), &mut |_| Ok(())).await?;
+        let replay = transport.request_body(1);
+        let input = replay["input"].as_array().context("replay input")?;
+        let checkpoint_index = input
+            .iter()
+            .position(|item| item == &checkpoint)
+            .context("missing checkpoint")?;
+        let tools = input
+            .get(checkpoint_index + 1)
+            .context("missing tool declaration")?;
+        assert_eq!(tools["type"], "additional_tools");
+        assert!(
+            tools["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty())
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_run_reports_its_context_usage_before_the_response() {
         use crate::runtime::classifier::test_support::{MockResponse, MockTransport};

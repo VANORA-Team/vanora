@@ -79,16 +79,33 @@ pub(crate) struct OpenAiProvider {
 
 impl OpenAiProvider {
     pub(super) fn supports_server_compaction(&self) -> bool {
-        self.provider == super::VANORA_PROVIDER_ID
-            && self
+        if self.provider == super::VANORA_PROVIDER_ID {
+            return self
                 .model
                 .rsplit('/')
                 .next()
-                .is_some_and(|id| id.starts_with("gpt-"))
+                .is_some_and(|id| id.starts_with("gpt-"));
+        }
+        if self.provider != "openai" || self.base_url != "https://api.openai.com/v1" {
+            return false;
+        }
+        // Limit the public API rollout to GPT-5.2 and later GPT-5 variants
+        // and the GPT-6 family. A model suffix may name a variant or snapshot.
+        let Some(model) = self.model.strip_prefix("gpt-") else {
+            return false;
+        };
+        let version = model.split('-').next().unwrap_or_default();
+        version == "6"
+            || version.starts_with("6.")
+            || version
+                .strip_prefix("5.")
+                .and_then(|minor| minor.parse::<u32>().ok())
+                .is_some_and(|minor| minor >= 2)
     }
 
     pub(super) fn supports_inline_compaction(&self) -> bool {
         self.supports_server_compaction()
+            && (self.provider != "openai" || self.api_key.starts_with("sk-"))
             && !self.inline_compaction_rejected.load(Ordering::Relaxed)
             && !self
                 .compat
@@ -105,8 +122,19 @@ impl OpenAiProvider {
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
     ) -> Result<ServerCompaction> {
+        let api_key = options
+            .api_key
+            .as_ref()
+            .map(super::SecretString::expose_secret)
+            .unwrap_or(&self.api_key);
+        if self.provider == "openai" && !api_key.starts_with("sk-") {
+            bail!("OpenAI server compaction requires an API key");
+        }
+        // Compact the complete input without replacing the conversation's
+        // WebSocket continuation with a compaction-only response.
         let options = ProviderRequestOptions {
             responses_compaction: Some(ResponsesCompactionMode::Explicit),
+            transport: Some(super::PreferredTransport::Sse),
             temperature: None,
             max_tokens: None,
             sampling_params: None,
@@ -248,6 +276,7 @@ impl OpenAiProvider {
             input.push(json!({"role": instruction_role, "content": system}));
         }
         let mut message_index = 0;
+        let mut initial_tools_index = 0;
         for message in &replay_messages {
             let message: &Message = message;
             if let Some(checkpoint) = server_compaction_checkpoint(message) {
@@ -256,6 +285,11 @@ impl OpenAiProvider {
                     && checkpoint.model == self.model
                 {
                     input.push(checkpoint.compaction_item);
+                    // A public Responses checkpoint replaces earlier tool
+                    // declarations. Restore the loadout before replaying its suffix.
+                    if self.provider == "openai" {
+                        initial_tools_index = input.len();
+                    }
                 }
                 continue;
             }
@@ -392,7 +426,7 @@ impl OpenAiProvider {
         )?;
         if tool_support == ResponsesToolSupport::Changes && !initial_tools.is_empty() {
             input.insert(
-                0,
+                initial_tools_index,
                 json!({
                     "type": "additional_tools",
                     "role": "developer",
@@ -431,6 +465,7 @@ impl OpenAiProvider {
         });
         if let Some(ResponsesCompactionMode::Inline { threshold }) = options.responses_compaction
             && self.supports_inline_compaction()
+            && !is_chatgpt_sign_in
         {
             request_body["context_management"] =
                 json!([{"type": "compaction", "compact_threshold": threshold}]);
