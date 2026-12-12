@@ -116,14 +116,13 @@ fn streaming_tool_calls(app: &App, width: u16) -> Vec<Line<'static>> {
             is_error: false,
             duration_ms: None,
         };
-        rows.extend(crate::tui::widgets::tool_card::render_with_inset(
+        rows.extend(crate::tui::widgets::tool_card::render(
             &detail,
             app.show_streaming_tool_details,
             false,
             usize::from(width.max(1)),
             app.workspace_root.as_deref(),
             &details_key,
-            crate::tui::draw::output_padding(app),
         ));
     }
     block(rows)

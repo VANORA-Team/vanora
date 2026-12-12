@@ -700,14 +700,13 @@ fn legacy_render_transcript(
                             focused_detail_offset = Some(rendered.len());
                         }
                         rendered.push_str(&crate::tui::widgets::text::to_ansi(
-                            &crate::tui::widgets::tool_card::render_with_inset(
+                            &crate::tui::widgets::tool_card::render(
                                 detail,
                                 expanded_details.contains(&detail_id),
                                 focused_detail == Some(detail_id),
                                 width,
                                 workspace_root,
                                 tool_details_key,
-                                0,
                             ),
                         ));
                     } else {

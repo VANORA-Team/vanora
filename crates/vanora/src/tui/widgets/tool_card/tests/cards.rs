@@ -5,8 +5,6 @@ use crate::tui::{display_width, widgets::init_test_theme};
 use super::super::*;
 use super::{card_texts, failed, running, texts, tool_detail, with_output};
 
-/// The collapsed card title's painted parts, without the frame, the status icon and the fill.
-/// The style a title segment paints in: the card rows keep the terminal background.
 #[test]
 fn linked_path_titles_carry_a_file_url() {
     init_test_theme();
@@ -82,22 +80,20 @@ fn linked_path_titles_carry_a_file_url() {
 fn cards_are_framed_to_the_full_width() {
     init_test_theme();
     let detail = with_output(tool_detail("bash", json!({"command": "cargo test"})), "ok");
-    for inset in [0usize, CARD_INSET] {
-        for expanded in [false, true] {
-            let lines = render_with_inset(&detail, expanded, false, 40, None, "Ctrl+O", inset);
-            let rows = texts(&lines);
-            let (blank, framed) = rows.split_last().expect("a card has rows");
-            assert!(blank.is_empty(), "the card ends on a blank row: {rows:?}");
-            assert!(framed[0].starts_with("╭─ ✓ "), "{rows:?}");
-            assert!(framed[0].ends_with('╮'), "{rows:?}");
-            assert!(framed[framed.len() - 1].starts_with('╰'), "{rows:?}");
-            assert!(framed[framed.len() - 1].ends_with('╯'), "{rows:?}");
-            for row in &framed[1..framed.len() - 1] {
-                assert!(row.starts_with("│ ") && row.ends_with(" │"), "{row:?}");
-            }
-            for row in framed {
-                assert_eq!(display_width(row), 40, "{row:?} fills the width");
-            }
+    for expanded in [false, true] {
+        let lines = render(&detail, expanded, false, 40, None, "Ctrl+O");
+        let rows = texts(&lines);
+        let (blank, framed) = rows.split_last().expect("a card has rows");
+        assert!(blank.is_empty(), "the card ends on a blank row: {rows:?}");
+        assert!(framed[0].starts_with("╭─ ✓ "), "{rows:?}");
+        assert!(framed[0].ends_with('╮'), "{rows:?}");
+        assert!(framed[framed.len() - 1].starts_with('╰'), "{rows:?}");
+        assert!(framed[framed.len() - 1].ends_with('╯'), "{rows:?}");
+        for row in &framed[1..framed.len() - 1] {
+            assert!(row.starts_with("│ ") && row.ends_with(" │"), "{row:?}");
+        }
+        for row in framed {
+            assert_eq!(display_width(row), 40, "{row:?} fills the width");
         }
     }
     assert_eq!(

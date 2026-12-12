@@ -190,16 +190,9 @@ impl CardStyle {
             }
         }
     }
-
-    /// The style a card row paints `foreground` in. The frame carries the state, so the rows keep
-    /// the terminal background.
-    fn row(&self, foreground: &str) -> Style {
-        theme::fg(foreground)
-    }
 }
 
 /// The rows one tool call paints: the summary card, or the expanded detail card.
-#[cfg_attr(not(test), allow(dead_code))] // Kept for the frozen card tests the inset path reuses.
 pub(crate) fn render(
     detail: &ToolCallDetails,
     show_details: bool,
@@ -208,31 +201,6 @@ pub(crate) fn render(
     workspace_root: Option<&Path>,
     tool_details_key: &str,
 ) -> Vec<Line<'static>> {
-    render_with_inset(
-        detail,
-        show_details,
-        focused,
-        width,
-        workspace_root,
-        tool_details_key,
-        CARD_INSET,
-    )
-}
-
-/// The rows one tool call paints, framed in a rounded box `width` columns wide.
-///
-/// `inset` was the padding of pi's tinted card box; the frame keeps its own one-column padding
-/// inside the border, so the value no longer moves the rows.
-pub(crate) fn render_with_inset(
-    detail: &ToolCallDetails,
-    show_details: bool,
-    focused: bool,
-    width: usize,
-    workspace_root: Option<&Path>,
-    tool_details_key: &str,
-    inset: usize,
-) -> Vec<Line<'static>> {
-    let _ = inset.min(CARD_INSET);
     render_card(
         detail,
         CardView {
@@ -334,7 +302,7 @@ pub(crate) fn render_card(
         );
         let lines = frame_card(
             vec![text::span(
-                card.row("toolTitle"),
+                theme::fg("toolTitle"),
                 sanitize_single_line(&preview.title),
             )],
             vec![text::line(vec![label])],
@@ -354,8 +322,8 @@ pub(crate) fn render_card(
     if inline_image || view.show_details {
         let lines = if inline_image {
             frame_card(
-                collapsed_title(detail, workspace_root, &card),
-                full_body(detail, &card, width, view.image_cell_size),
+                collapsed_title(detail, workspace_root),
+                full_body(detail, width, view.image_cell_size),
                 None,
                 &card,
                 view.focused,
@@ -387,7 +355,7 @@ pub(crate) fn render_card(
             let (lines, geometry, rows) = viewport(
                 detail,
                 &card,
-                collapsed_title(detail, workspace_root, &card),
+                collapsed_title(detail, workspace_root),
                 width,
                 view,
                 collapsed_body,
@@ -421,7 +389,7 @@ fn viewport(
     collapsed_body: usize,
 ) -> (Vec<Line<'static>>, ViewportGeometry, Vec<Line<'static>>) {
     let focused = view.viewport_focused;
-    let rows = text::wrap_lines(&full_body(detail, card, inner, view.image_cell_size), inner);
+    let rows = text::wrap_lines(&full_body(detail, inner, view.image_cell_size), inner);
     let total = rows.len().max(1);
     let height = collapsed_body
         .clamp(VIEWPORT_MIN_ROWS, VIEWPORT_MAX_ROWS)
@@ -494,11 +462,7 @@ fn viewport(
 
 /// The title a collapsed card's top border carries: the call, its path or pattern, and a bash
 /// command's timeout.
-fn collapsed_title(
-    detail: &ToolCallDetails,
-    workspace_root: Option<&Path>,
-    card: &CardStyle,
-) -> Vec<Span<'static>> {
+fn collapsed_title(detail: &ToolCallDetails, workspace_root: Option<&Path>) -> Vec<Span<'static>> {
     let mut title = link_title_path(
         tool_call_title(detail, workspace_root),
         detail,
@@ -510,7 +474,7 @@ fn collapsed_title(
         && let Some(timeout) = detail.input.get("timeout").and_then(Value::as_u64)
     {
         title.push(text::span(
-            card.row("toolTitle"),
+            theme::fg("toolTitle"),
             format!(" (timeout {timeout}s)"),
         ));
     }
@@ -527,7 +491,7 @@ fn collapsed(
     tool_details_key: &str,
     card: &CardStyle,
 ) -> (Vec<Line<'static>>, bool) {
-    let output_style = card.row(if detail.is_error {
+    let output_style = theme::fg(if detail.is_error {
         "error"
     } else {
         "toolOutput"
@@ -597,9 +561,8 @@ fn collapsed(
     } else if detail.name == "write" {
         let (preview, notice) = collapsed_write_preview(detail, tool_details_key);
         (None, preview, notice)
-    } else if let Some(rows) = (detail.name == "ask")
-        .then(|| ask_rows(detail, card))
-        .flatten()
+    } else if detail.name == "ask"
+        && let Some(rows) = ask_rows(detail)
     {
         (None, rows, None)
     } else {
@@ -610,7 +573,7 @@ fn collapsed(
         )
     };
 
-    let title = collapsed_title(detail, workspace_root, card);
+    let title = collapsed_title(detail, workspace_root);
     let hides_content = !is_todo_list
         && (preview_start_notice.is_some()
             || (more_notice.is_some() && !preview_lines.is_empty())
@@ -667,21 +630,20 @@ fn expanded(
     width: usize,
 ) -> Vec<Line<'static>> {
     let mut title = if detail.name == "write_stdin" {
-        collapsed_title(detail, None, card)
+        collapsed_title(detail, None)
     } else {
         vec![text::span(
-            card.row("toolTitle")
-                .add_modifier(ratatui::style::Modifier::BOLD),
+            theme::fg("toolTitle").add_modifier(ratatui::style::Modifier::BOLD),
             sanitize_single_line(&detail.name),
         )]
     };
     // The hide button is a control, not part of the card's text: a selection skips it and a
     // copy leaves it out.
     title.push(text::span(
-        text::decoration(card.row("muted")),
+        text::decoration(theme::fg("muted")),
         " · − Hide details",
     ));
-    let body = full_body(detail, card, width, view.image_cell_size);
+    let body = full_body(detail, width, view.image_cell_size);
     frame_card(title, body, bash_timer(detail), card, view.focused, width)
 }
 
@@ -689,19 +651,18 @@ fn expanded(
 /// result renderer), its details, notices and image previews.
 fn full_body(
     detail: &ToolCallDetails,
-    card: &CardStyle,
     width: usize,
     image_cell_size: Option<ImageCellSize>,
 ) -> Vec<Line<'static>> {
     let mut rows = Rows::new();
     let result_only = shows_result_only(&detail.name);
     if result_only {
-        push_expanded_result(detail, card, &mut rows);
+        push_expanded_result(detail, &mut rows);
     } else {
         let input = serde_json::to_string_pretty(&detail.input).unwrap_or_else(|_| "{}".to_owned());
-        rows.push_styled(card.row("muted"), "Input:");
+        rows.push_styled(theme::fg("muted"), "Input:");
         rows.newline();
-        rows.push_styled(card.row("toolOutput"), &sanitize_terminal_text(&input));
+        rows.push_styled(theme::fg("toolOutput"), &sanitize_terminal_text(&input));
         rows.newline();
         let cleaned = clean_card_output(detail);
         if let Some(hits) = session_search_hits(detail) {
@@ -714,12 +675,12 @@ fn full_body(
                 ("tool result", "success")
             };
             rows.push_styled(
-                card.row(label_color),
+                theme::fg(label_color),
                 &format!("[{label}: {}]", sanitize_single_line(&detail.name)),
             );
             rows.newline();
             rows.push_styled(
-                card.row(output_color(detail)),
+                theme::fg(output_color(detail)),
                 &sanitize_terminal_text(&cleaned),
             );
             rows.newline();
@@ -820,10 +781,6 @@ impl Rows {
 fn styled_row(style: Style, text: impl Into<std::borrow::Cow<'static, str>>) -> Line<'static> {
     text::line(vec![text::span(style, text)])
 }
-
-/// The card box's padding on either side of its content when output padding is on: pi's tool
-/// `Box` uses `outputPad` (0 or 1) for the same columns.
-const CARD_INSET: usize = 1;
 
 /// The tools whose call line links its path, the way pi's `linkPath` does for read/edit/write.
 const LINKED_PATH_TOOLS: [&str; 3] = ["read", "edit", "write"];
@@ -1028,7 +985,7 @@ const RESULT_FIRST_TOOLS: [&str; 11] = [
 /// An `ask` card's rows: each question, with the answer it got under it, or a note that the call
 /// is still waiting or went on without waiting. A failed call, and one recorded before forms that
 /// returned its answer as plain text, keep the generic preview of their output.
-fn ask_rows(detail: &ToolCallDetails, card: &CardStyle) -> Option<Vec<Line<'static>>> {
+fn ask_rows(detail: &ToolCallDetails) -> Option<Vec<Line<'static>>> {
     let questions = crate::tui::ask_questions(&detail.input);
     if questions.is_empty() || detail.is_error {
         return None;
@@ -1056,12 +1013,12 @@ fn ask_rows(detail: &ToolCallDetails, card: &CardStyle) -> Option<Vec<Line<'stat
     let mut rows = Vec::new();
     for (index, question) in questions.iter().enumerate() {
         rows.push(styled_row(
-            card.row("muted"),
+            theme::fg("muted"),
             format!("? {}", sanitize_single_line(&question.question)),
         ));
         if let Some(answer) = answers.as_ref().and_then(|answers| answers.get(index)) {
             rows.push(styled_row(
-                card.row("toolOutput"),
+                theme::fg("toolOutput"),
                 format!("  → {}", sanitize_single_line(&answer.summary())),
             ));
         }
@@ -1078,7 +1035,7 @@ fn shows_result_only(name: &str) -> bool {
 /// The token an output row paints in: the error colour once the call failed.
 fn output_color(detail: &ToolCallDetails) -> &'static str {
     // Pi paints bash output in the normal tool-output colour even when the command failed; the
-    // error card background carries the failure. Other tools paint the failing text in `error`.
+    // frame carries the failure. Other tools paint the failing text in `error`.
     if detail.is_error && detail.name != "bash" && detail.name != "write_stdin" {
         "error"
     } else {
@@ -1087,8 +1044,8 @@ fn output_color(detail: &ToolCallDetails) -> &'static str {
 }
 
 /// The expanded body of a result-first tool: its result instead of the input arguments.
-fn push_expanded_result(detail: &ToolCallDetails, card: &CardStyle, rows: &mut Rows) {
-    let output_style = card.row(output_color(detail));
+fn push_expanded_result(detail: &ToolCallDetails, rows: &mut Rows) {
+    let output_style = theme::fg(output_color(detail));
     let cleaned = clean_card_output(detail);
     let push_output = |rows: &mut Rows, output: &str| {
         if output.is_empty() {
@@ -1098,7 +1055,7 @@ fn push_expanded_result(detail: &ToolCallDetails, card: &CardStyle, rows: &mut R
         rows.newline();
     };
     match detail.name.as_str() {
-        "ask" => match ask_rows(detail, card) {
+        "ask" => match ask_rows(detail) {
             Some(lines) => {
                 rows.push_lines(lines);
                 rows.newline();
