@@ -134,6 +134,7 @@ pub(crate) fn excluded_matches(
 /// Apply permission settings while an operation owns the session.
 #[derive(Clone)]
 pub struct SessionPermissionControl {
+    pub(crate) command_executor_handle: Arc<Mutex<Arc<dyn ToolCommandExecutor>>>,
     sandbox_capabilities: Arc<std::sync::RwLock<Option<serde_json::Value>>>,
     interactive: bool,
     state: Arc<Mutex<ActivePermissionState>>,
@@ -182,6 +183,23 @@ impl SessionPermissionControl {
             if permission.effective_axes() != previous {
                 self.computer_use.stop();
                 permission.approval_lifetime.cancel();
+                // A downgrade and a restore can both arrive before the next
+                // tool call. Revoke broader processes as soon as it persists.
+                let mode = permission.effective_sandbox_mode();
+                if previous.sandbox_mode.is_more_permissive_than(mode) {
+                    let executor = self
+                        .command_executor_handle
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    let running = executor
+                        .confinement()
+                        .sandbox_mode()
+                        .unwrap_or(SandboxMode::DangerFullAccess);
+                    if running.is_more_permissive_than(mode) && !executor.set_sandbox_mode(mode) {
+                        executor.reset_sessions();
+                    }
+                }
             }
             *self
                 .sandbox_capabilities
@@ -368,20 +386,30 @@ fn would_drop_sandbox_refusal(
         && !candidate.confinement().is_sandboxed()
 }
 
-/// Replace a command executor so it matches the session's effective sandbox.
-///
-/// Existing processes are terminated before the executor is swapped, and the
-/// returned mode records what the new executor was built for.
+/// A live downgrade can narrow the executor before the session refreshes its
+/// cached mode. Compare both so a subsequent restore takes effect.
+pub(crate) fn executor_needs_update(
+    executor: &dyn ToolCommandExecutor,
+    cached: SandboxMode,
+    desired: SandboxMode,
+) -> bool {
+    cached != desired
+        || executor
+            .confinement()
+            .sandbox_mode()
+            .is_some_and(|actual| actual != desired)
+}
+
+/// Update the executor and publish any replacement to live session handles.
 pub(crate) fn rebuild_command_executor_for_session(
     tool_dir: &Path,
     host_task_checkout: Option<&Path>,
     workspace_trusted: bool,
     command_executor: &mut Arc<dyn ToolCommandExecutor>,
+    command_executor_handle: &Mutex<Arc<dyn ToolCommandExecutor>>,
     permission: &mut SessionPermissions,
 ) -> SandboxMode {
     let sandbox_mode = permission.effective_sandbox_mode();
-    // A permission change updates the executor's mode in place, so commands already
-    // running keep the confinement they started with instead of being killed.
     if !command_executor.set_sandbox_mode(sandbox_mode) {
         let executor = build_command_executor(
             host_task_checkout.unwrap_or(tool_dir),
@@ -394,6 +422,9 @@ pub(crate) fn rebuild_command_executor_for_session(
         if !would_drop_sandbox_refusal(command_executor.as_ref(), executor.as_ref(), sandbox_mode) {
             command_executor.reset_sessions();
             *command_executor = executor;
+            *command_executor_handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(command_executor);
         }
     }
     update_command_confinement(permission, command_executor.as_ref());
@@ -1898,13 +1929,9 @@ impl AgentSession {
             self.host_task_checkout.as_deref(),
             self.workspace_trusted,
             &mut self.command_executor,
+            &self.command_executor_handle,
             &mut self.permission,
         );
-        *self
-            .command_executor_handle
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Arc::clone(&self.command_executor);
         self.sync_multi_user_privacy();
     }
 
@@ -1942,7 +1969,11 @@ impl AgentSession {
     /// Rebuild the executor only when the effective sandbox mode changed.
     pub(crate) fn sync_command_executor(&mut self) {
         self.sync_browser_permissions();
-        if self.command_executor_sandbox_mode != self.permission.effective_sandbox_mode() {
+        if executor_needs_update(
+            self.command_executor.as_ref(),
+            self.command_executor_sandbox_mode,
+            self.permission.effective_sandbox_mode(),
+        ) {
             self.rebuild_command_executor();
         }
         let access = self.permission.tool_file_access();
@@ -1990,6 +2021,7 @@ impl AgentSession {
     pub fn begin_live_permissions(&mut self) -> SessionPermissionControl {
         debug_assert!(self.live_permissions.is_none());
         let control = SessionPermissionControl {
+            command_executor_handle: Arc::clone(&self.command_executor_handle),
             sandbox_capabilities: Arc::clone(&self.sandbox_capabilities),
             interactive: self.interaction.is_some(),
             state: Arc::new(Mutex::new(ActivePermissionState {

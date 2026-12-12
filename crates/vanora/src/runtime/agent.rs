@@ -318,12 +318,17 @@ impl SessionRunPermissions<'_> {
         if let Some(control) = self.control
             && control.refresh(permissions, grants)
         {
-            if *self.executor_mode != permissions.effective_sandbox_mode() {
+            if crate::runtime::session::executor_needs_update(
+                executor.as_ref(),
+                *self.executor_mode,
+                permissions.effective_sandbox_mode(),
+            ) {
                 *self.executor_mode = crate::runtime::session::rebuild_command_executor_for_session(
                     tool_dir,
                     permissions.host_task_checkout.clone().as_deref(),
                     workspace.workspace_trusted,
                     executor,
+                    &control.command_executor_handle,
                     permissions,
                 );
             }

@@ -1110,6 +1110,7 @@ impl AgentSession {
                         host_task_checkout.as_deref(),
                         tool_workspace.workspace_trusted,
                         command_executor,
+                        &self.command_executor_handle,
                         active_permission,
                     );
                     command_executor.set_strip_sensitive_env(multi_user.is_privacy_enforced());

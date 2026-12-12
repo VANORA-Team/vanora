@@ -1521,8 +1521,12 @@ mod session_initialization_tests {
         );
     }
 
-    #[test]
-    fn permission_grants_survive_no_ops_and_expire_on_effective_changes() {
+    #[tokio::test]
+    async fn permission_grants_survive_no_ops_and_expire_on_effective_changes() -> Result<()> {
+        use crate::runtime::tool_command::{SandboxPermissions, ToolCommandSessionStart};
+        use crate::runtime::tool_shell::{ToolShellKind, tool_shell};
+        use std::time::Duration;
+
         let directory = tempfile::tempdir().unwrap();
         let mut config = run_config(directory.path());
         config.permission_preset = Some(PermissionPreset::ReadOnly);
@@ -1592,6 +1596,35 @@ mod session_initialization_tests {
         // The live change outlives the operation that made it.
         assert_eq!(session.permission_preset(), PermissionPreset::FullAccess);
         assert_eq!(session.permission.axes, live_axes);
+
+        // A downgrade followed by a restore between tool calls must still
+        // retire the process that started with the old permissions.
+        session.apply_plan_action(&json!({"action":"off"}))?;
+        session.set_permission_preset(PermissionPreset::FullAccess)?;
+        let executor = Arc::clone(&session.command_executor);
+        let process = executor
+            .start_session(ToolCommandSessionStart {
+                command: match tool_shell().kind() {
+                    ToolShellKind::WindowsPowerShell => "[Console]::ReadLine()",
+                    _ => "IFS= read -r line",
+                }
+                .to_owned(),
+                working_directory: executor.working_directory(directory.path()).await?,
+                initial_wait: Duration::ZERO,
+                timeout: None,
+                tty: false,
+                sandbox_permissions: SandboxPermissions::UseDefault,
+            })
+            .await?;
+        let control = session.begin_live_permissions();
+        control.update(|axes| axes)?;
+        assert!(executor.session_available(&process.id));
+        control.update(|_| PermissionPreset::ReadOnly.axes())?;
+        assert!(!executor.session_available(&process.id));
+        control.update(|_| live_axes)?;
+        session.finish_live_permissions();
+        assert!(!session.command_executor.session_available(&process.id));
+        Ok(())
     }
 
     #[tokio::test]

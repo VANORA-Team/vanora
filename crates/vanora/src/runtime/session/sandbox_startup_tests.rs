@@ -282,8 +282,16 @@ fn sandbox_retry_adopts_refusal_and_recovers_only_into_confinement() {
     }
 
     permission.set_axes(PermissionPreset::FullAccess.axes());
+    let handle = Mutex::new(Arc::clone(&blocked));
     assert_eq!(
-        rebuild_command_executor_for_session(workspace, None, false, &mut blocked, &mut permission),
+        rebuild_command_executor_for_session(
+            workspace,
+            None,
+            false,
+            &mut blocked,
+            &handle,
+            &mut permission,
+        ),
         SandboxMode::DangerFullAccess,
     );
     assert_eq!(blocked.confinement(), CommandConfinement::Unconfined);

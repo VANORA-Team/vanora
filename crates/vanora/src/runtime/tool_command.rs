@@ -472,9 +472,8 @@ pub trait ToolCommandExecutor: Send + Sync {
         })
     }
 
-    /// Switch the sandbox mode in place, keeping running command sessions alive, and
-    /// report whether the switch was possible. Executors that cannot change mode
-    /// without being rebuilt return false, and the caller replaces them instead.
+    /// Switch modes in place and retire sessions exceeding the new permissions.
+    /// Return false if the caller must reset sessions and rebuild the executor.
     fn set_sandbox_mode(&self, _mode: crate::runtime::SandboxMode) -> bool {
         false
     }
