@@ -50,8 +50,11 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 - Read the relevant implementation in full for audits and broad changes. Look
   at sibling implementations before designing a fix and explain any deviation.
 - Ask before removing existing functionality or apparently intentional code
-  unless the user has authorized it. Update the relevant guide in `docs/` when
-  a change affects the functionality or usage the guide is meant to explain.
+  unless the user has authorized it.
+- Update the relevant guide only when a change affects how users configure or
+  use a feature, or changes its documented behavior or limitations. Match the
+  existing style and level of detail. Omit implementation details, debugging
+  history, and fixes that restore documented behavior.
 - Keep Teahouse usable by independent Ratatui applications. Put reusable
   terminal I/O, rendering, and widget primitives there. Keep Vanora session
   state, slash commands, plugin host APIs and examples, and product-specific
