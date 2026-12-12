@@ -352,6 +352,7 @@ jobs:
           persist-credentials: false
           submodules: recursive
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        id: toolchain
         with:
           toolchain: ${{ env.VANORA_RUST_TOOLCHAIN }}
           components: clippy
@@ -362,15 +363,18 @@ jobs:
       - name: Run Windows-specific tests
         run: cargo test -p vanora --lib windows --locked -- --test-threads=1
 
+      # Report independent sandbox failures even when Vanora's tests fail.
       - name: Run Windows sandbox Clippy
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: >-
           cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml
-          -p agent-sandbox -p windows-agent-sandbox --all-targets --locked -- -D warnings
+          -p agent-sandbox -p windows-agent-sandbox --all-targets --locked --keep-going -- -D warnings
 
       - name: Run Windows sandbox tests
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: >-
           cargo test --manifest-path crates/vanora-sandbox/Cargo.toml
-          -p agent-sandbox -p agent-sandbox-core -p windows-agent-sandbox --locked
+          -p agent-sandbox -p agent-sandbox-core -p windows-agent-sandbox --locked --no-fail-fast
           -- --test-threads=1
 
   windows-build:
