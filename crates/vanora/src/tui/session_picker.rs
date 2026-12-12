@@ -580,6 +580,8 @@ pub(crate) struct SessionTreeNode {
     pub(crate) parent_id: Option<EntryId>,
     pub(crate) children: Vec<EntryId>,
     pub(crate) text: String,
+    /// Selecting a prompt returns its text to the editor and moves the leaf to its parent.
+    pub(crate) user_prompt: bool,
     /// An assistant message that carries only tool calls. Pi hides these rows in every filter
     /// mode unless the entry is the current leaf.
     pub(crate) tool_call_only: bool,

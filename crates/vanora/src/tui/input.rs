@@ -4402,12 +4402,12 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             picker.selected = picker.items.len().saturating_sub(1);
         } else if keymap.matches(&key, keymap::SELECT_CONFIRM) {
             if let Some(item) = picker.items.get(picker.selected) {
-                let is_current_leaf = matches!(picker.kind, BranchPickerKind::Tree)
-                    && picker
-                        .tree
-                        .as_ref()
-                        .is_some_and(|tree| tree.leaf == item.entry_id);
-                if is_current_leaf {
+                if is_tree
+                    && let Some(tree) = &picker.tree
+                    && let Some(id) = item.entry_id
+                    && tree.leaf == Some(id)
+                    && tree.nodes.get(&id).is_none_or(|node| !node.user_prompt)
+                {
                     app.status =
                         "Already at the current session leaf · choose another entry to navigate to"
                             .to_owned();

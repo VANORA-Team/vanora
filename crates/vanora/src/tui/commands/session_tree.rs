@@ -352,7 +352,7 @@ fn session_tree_node_matches_filter(node: &SessionTreeNode, filter: SessionTreeF
         SessionTreeFilter::NoTools => {
             !session_tree_text_is_bookkeeping(&node.text) && !session_tree_text_is_tool(&node.text)
         }
-        SessionTreeFilter::UserOnly => node.text.starts_with("user: "),
+        SessionTreeFilter::UserOnly => node.user_prompt,
         SessionTreeFilter::LabeledOnly => node.label.is_some(),
         SessionTreeFilter::All => true,
     }
@@ -828,6 +828,15 @@ fn session_tree_node(
         parent_id,
         children: Vec::new(),
         text: session_tree_remote_entry_text(entry, tool_calls),
+        // RPC bash output can be stored as a user-shaped message in local transcripts.
+        user_prompt: if entry["kind"] == "message" {
+            matches!(
+                entry["data"]["type"].as_str(),
+                Some("user" | "user_at" | "user_with_images")
+            ) && entry["data"]["vanoraRpcBash"] != true
+        } else {
+            entry["type"] == "message" && entry["message"]["role"] == "user"
+        },
         tool_call_only: session_tree_entry_is_tool_call_only(entry),
         label: label
             .or_else(|| entry.get("label").and_then(Value::as_str))

@@ -483,29 +483,48 @@ fn replacing_a_transcript_drops_the_old_session_id_header() {
 
 #[test]
 fn selecting_the_current_leaf_does_not_create_a_branch() {
-    let (tree, _root, assistant, _sibling) = sample_session_tree();
-    let mut app = test_app();
-    app.branch_picker = Some(BranchPicker {
-        last_selected: None,
-        session_id: SessionId::new(),
-        kind: BranchPickerKind::Tree,
-        items: flatten_session_tree(&tree),
-        selected: flatten_session_tree(&tree)
-            .iter()
-            .position(|item| item.entry_id == Some(assistant))
-            .unwrap(),
-        tree: Some(tree),
-    });
-    assert!(matches!(
-        handle_key(
+    let leaf = EntryId::new();
+    for (data, editable) in [
+        (json!({"type":"assistant","payload":{"text":"done"}}), false),
+        (json!({"type":"user_at","payload":{"text":"draft"}}), true),
+        (
+            json!({"type":"user","payload":"output","vanoraRpcBash":true}),
+            false,
+        ),
+    ] {
+        let tree = session_tree_state_from_entries(
+            &[json!({"kind":"message","id":leaf,"data":data})],
+            &HashMap::new(),
+            Some(&leaf.to_string()),
+        )
+        .unwrap();
+        let items = flatten_session_tree(&tree);
+        let mut app = test_app();
+        app.branch_summary_skip_prompt = true;
+        app.branch_picker = Some(BranchPicker {
+            last_selected: None,
+            session_id: SessionId::new(),
+            kind: BranchPickerKind::Tree,
+            selected: items
+                .iter()
+                .position(|item| item.entry_id == Some(leaf))
+                .unwrap(),
+            items,
+            tree: Some(tree),
+        });
+        let action = handle_key(
             &mut app,
             KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            80
-        ),
-        Action::None
-    ));
-    assert!(app.pending_branch.is_none());
-    assert!(app.branch_picker.is_some());
+            80,
+        );
+        assert!(app.pending_branch.is_none());
+        if editable {
+            assert!(matches!(action, Action::NavigateTree { target, .. } if target == leaf));
+        } else {
+            assert!(matches!(action, Action::None));
+            assert!(app.branch_picker.is_some());
+        }
+    }
 }
 
 #[test]
@@ -549,6 +568,7 @@ fn tree_node(parent_id: Option<EntryId>, text: &str) -> SessionTreeNode {
         parent_id,
         children: Vec::new(),
         text: text.to_owned(),
+        user_prompt: text.starts_with("user: "),
         tool_call_only: false,
         label: None,
         label_timestamp: None,
