@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::runtime::{
     classifier::ClassifierModel,
-    images::ImagesModel,
+    images::{ImageModality, ImagesModel},
     model_catalog::{ModelCapabilities, ModelCost, ModelRecord},
 };
 
@@ -235,18 +235,38 @@ pub(crate) fn parse_radius_gateway_config(value: Value) -> Result<RadiusGatewayC
                 }
             }
             "image" => {
-                if let Some(image) = parse_radius_typed_model::<ImagesModel>(entry, &base_url) {
+                if let Some(image) = parse_radius_typed_model::<ImagesModel>(entry, &base_url, None)
+                {
                     images.push(image);
                 }
             }
             "classifier" => {
                 if let Some(classifier) =
-                    parse_radius_typed_model::<ClassifierModel>(entry, &base_url)
+                    parse_radius_typed_model::<ClassifierModel>(entry, &base_url, None)
                 {
                     classifiers.push(classifier);
                 }
             }
             _ => {}
+        }
+    }
+    // Some gateways still mix all types under `models`. Native sections take
+    // precedence when a gateway returns both forms during a migration.
+    for entry in value["images"].as_array().into_iter().flatten() {
+        if let Some(image) =
+            parse_radius_typed_model::<ImagesModel>(entry, &base_url, Some("pi-image"))
+            && image.output.contains(&ImageModality::Image)
+        {
+            images.retain(|existing| existing.id != image.id);
+            images.push(image);
+        }
+    }
+    for entry in value["decision"].as_array().into_iter().flatten() {
+        if let Some(classifier) =
+            parse_radius_typed_model::<ClassifierModel>(entry, &base_url, Some("pi-decision"))
+        {
+            classifiers.retain(|existing| existing.id != classifier.id);
+            classifiers.push(classifier);
         }
     }
     Ok(RadiusGatewayConfig {
@@ -260,9 +280,20 @@ pub(crate) fn parse_radius_gateway_config(value: Value) -> Result<RadiusGatewayC
 fn parse_radius_typed_model<T: serde::de::DeserializeOwned>(
     value: &Value,
     default_base_url: &str,
+    native_api: Option<&str>,
 ) -> Option<T> {
     let mut normalized = value.clone();
     let object = normalized.as_object_mut()?;
+    if let Some(api) = native_api {
+        // A native entry inherits the gateway's endpoint and cannot redirect its credential.
+        object.insert("api".to_owned(), json!(api));
+        object.insert("baseUrl".to_owned(), json!(default_base_url));
+        for field in ["input", "output"] {
+            if let Some(values) = object.get_mut(field).and_then(Value::as_array_mut) {
+                values.retain(|value| matches!(value.as_str(), Some("text" | "image")));
+            }
+        }
+    }
     object
         .entry("provider".to_owned())
         .or_insert_with(|| json!("radius"));
@@ -387,13 +418,30 @@ mod tests {
                     "cost": {"input": 0.1, "output": 0.0, "cacheRead": 0.0, "cacheWrite": 0.0},
                     "contextWindow": 65536
                 }
+            ],
+            "images": [
+                {
+                    "id": "native-img", "name": "Draw", "baseUrl": "https://ignored.test",
+                    "input": ["text", "video"], "output": ["image", "video"],
+                    "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0}
+                },
+                {
+                    "id": "text-only", "name": "Invalid", "input": ["text"], "output": ["text"],
+                    "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0}
+                }
+            ],
+            "decision": [
+                {
+                    "id": "native-cls", "name": "Filter", "input": ["text"], "contextWindow": 32768,
+                    "cost": {"input": 0.2, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+                }
             ]
         }))
         .expect("typed radius config");
 
         assert_eq!(config.models.len(), 1);
-        assert_eq!(config.images.len(), 1);
-        assert_eq!(config.classifiers.len(), 1);
+        assert_eq!(config.images.len(), 2);
+        assert_eq!(config.classifiers.len(), 2);
         let images = radius_gateway_image_models("radius", &config);
         assert_eq!(images[0].provider, "radius");
         assert_eq!(images[0].base_url, "https://radius.example.test/v1");
@@ -407,7 +455,16 @@ mod tests {
             crate::runtime::model_catalog::parse_remote_model_catalog_cache("radius", entry)
                 .expect("cache");
         assert_eq!(cache.models.len(), 1);
-        assert_eq!(cache.images.len(), 1);
-        assert_eq!(cache.classifiers.len(), 1);
+        assert_eq!(cache.images.len(), 2);
+        assert_eq!(cache.classifiers.len(), 2);
+        let image = cache.images.iter().find(|m| m.id == "native-img").unwrap();
+        assert_eq!(image.api, "pi-image");
+        assert_eq!(image.base_url, "https://radius.example.test/v1");
+        let classifier = cache
+            .classifiers
+            .iter()
+            .find(|m| m.id == "native-cls")
+            .unwrap();
+        assert_eq!(classifier.api.as_str(), "pi-decision");
     }
 }

@@ -1,4 +1,4 @@
-//! Non-streaming image generation over the OpenRouter chat and image endpoints.
+//! Non-streaming image generation for OpenRouter and Radius.
 
 use std::{
     collections::BTreeMap,
@@ -71,7 +71,7 @@ pub struct ImagesCostTier {
     pub cache_write: f64,
 }
 
-/// Model metadata required by the OpenRouter Images API.
+/// Model metadata for the selected image generation API.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImagesModel {
@@ -127,7 +127,7 @@ pub struct ImagesOptions {
     /// Additional headers override model-level headers; `None` removes a model header.
     pub headers: BTreeMap<String, Option<String>>,
     pub timeout: Option<Duration>,
-    /// Number of retries for retryable transport and HTTP errors. Defaults to zero.
+    /// Retry count for transport and HTTP errors. OpenRouter defaults to zero and Radius to two.
     pub max_retries: Option<u32>,
     /// Maximum provider-requested retry delay. Defaults to 60 seconds; zero disables the limit.
     pub max_retry_delay: Option<Duration>,
@@ -135,6 +135,10 @@ pub struct ImagesOptions {
     pub aspect_ratio: Option<String>,
     /// Optional target resolution, such as `2K`.
     pub size: Option<String>,
+    /// Optional session identifier for Radius requests.
+    pub session_id: Option<String>,
+    /// Additional request metadata accepted by the Radius gateway.
+    pub metadata: Option<BTreeMap<String, Value>>,
     /// Cancels an active request or retry delay.
     pub cancellation: Option<CancellationToken>,
     /// Request payload hook, called after the default body is built.
@@ -315,6 +319,7 @@ pub async fn generate_images(
     }
 
     let api = match model.api.as_str() {
+        "pi-image" => ImageApi::Radius,
         OPENROUTER_CHAT_IMAGES_API => ImageApi::Chat,
         // Older Radius gateways may still publish chat image models under the original API name.
         OPENROUTER_IMAGES_API if model.provider == "radius" => ImageApi::Chat,
@@ -349,7 +354,7 @@ pub async fn generate_images(
                 fail_or_abort(
                     &mut result,
                     options,
-                    format!("create OpenRouter HTTP client: {error}"),
+                    format!("create image generation HTTP client: {error}"),
                 );
                 return result;
             }
@@ -384,7 +389,7 @@ pub async fn generate_images(
     };
     let endpoint = format!("{}/{path}", model.base_url.trim_end_matches('/'));
     let response =
-        match send_with_retry(&client, &endpoint, api_key, &headers, &body, options).await {
+        match send_with_retry(&client, &endpoint, api_key, &headers, &body, api, options).await {
             Ok(response) => response,
             Err(ImageRequestError::Aborted) => {
                 result.abort();
@@ -394,7 +399,7 @@ pub async fn generate_images(
                 fail_or_abort(
                     &mut result,
                     options,
-                    format!("send OpenRouter Images request: {error}"),
+                    format!("send {} image request: {error}", model.provider),
                 );
                 return result;
             }
@@ -435,7 +440,7 @@ pub async fn generate_images(
             fail_or_abort(
                 &mut result,
                 options,
-                format!("parse OpenRouter Images response: {error}"),
+                format!("parse {} image response: {error}", model.provider),
             );
             return result;
         }
@@ -458,6 +463,7 @@ pub async fn generate_images(
 enum ImageApi {
     Chat,
     Direct,
+    Radius,
 }
 
 impl ImageApi {
@@ -524,6 +530,33 @@ impl ImageApi {
                 }
                 Ok(("images", body))
             }
+            Self::Radius => {
+                if !model.input.contains(&ImagesInputModality::Image)
+                    && context
+                        .input
+                        .iter()
+                        .any(|item| matches!(item, ImagesInputContent::Image { .. }))
+                {
+                    return Err(format!(
+                        "Model {}/{} does not accept image input",
+                        model.provider, model.id
+                    ));
+                }
+                let mut body = json!({"model":model.id, "context":context});
+                if let Some(ratio) = &options.aspect_ratio {
+                    body["options"]["aspectRatio"] = json!(ratio);
+                }
+                if let Some(size) = &options.size {
+                    body["options"]["size"] = json!(size);
+                }
+                if let Some(session_id) = &options.session_id {
+                    body["options"]["sessionId"] = json!(session_id);
+                }
+                if let Some(metadata) = &options.metadata {
+                    body["options"]["metadata"] = json!(metadata);
+                }
+                Ok(("image", body))
+            }
         }
     }
 
@@ -534,10 +567,14 @@ impl ImageApi {
         model: &ImagesModel,
     ) -> Result<Vec<ImagesOutputContent>, String> {
         // Even a malformed or filtered response can be billed. Do not expose partial output.
-        result.usage = response
-            .get("usage")
-            .filter(|u| u.is_object())
-            .map(|usage| parse_usage(usage, &model.cost, self));
+        result.usage =
+            response
+                .get("usage")
+                .filter(|u| u.is_object())
+                .and_then(|usage| match self {
+                    Self::Radius => parse_radius_usage(usage, &model.cost),
+                    Self::Chat | Self::Direct => Some(parse_usage(usage, &model.cost, self)),
+                });
         match self {
             Self::Chat => {
                 result.response_id = response["id"]
@@ -547,6 +584,29 @@ impl ImageApi {
                 parse_chat_images(response)
             }
             Self::Direct => parse_direct_images(response),
+            Self::Radius => {
+                result.response_id = response["responseId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
+                let blocks = response["output"]
+                    .as_array()
+                    .ok_or_else(|| "Radius returned no output blocks".to_owned())?;
+                blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(index, block)| {
+                        let block = <ImagesOutputContent as Deserialize>::deserialize(block)
+                            .map_err(|err| format!("Invalid Radius output block {index}: {err}"))?;
+                        if let ImagesOutputContent::Image { mime_type, data } = &block
+                            && (data.is_empty() || mime_type.is_empty())
+                        {
+                            return Err(format!("Invalid Radius image block {index}"));
+                        }
+                        Ok(block)
+                    })
+                    .collect()
+            }
         }
     }
 }
@@ -849,9 +909,13 @@ async fn send_with_retry(
     api_key: &str,
     headers: &HeaderMap,
     body: &Value,
+    api: ImageApi,
     options: &ImagesOptions,
 ) -> Result<ImageHttpResponse, ImageRequestError> {
-    let max_retries = options.max_retries.unwrap_or(0);
+    let max_retries = options.max_retries.unwrap_or(match api {
+        ImageApi::Radius => 2,
+        ImageApi::Chat | ImageApi::Direct => 0,
+    });
     let mut retry_index = 0;
 
     loop {
@@ -1400,6 +1464,43 @@ fn parse_usage(raw: &Value, cost: &ImageModelCost, api: ImageApi) -> ImagesUsage
         usage.cost.total_from_provider = true;
     }
     usage
+}
+
+fn parse_radius_usage(raw: &Value, cost: &ImageModelCost) -> Option<ImagesUsage> {
+    let billed = raw.get("cost").filter(|value| value["total"].is_number());
+    if billed.is_none() && !raw["input"].is_number() && !raw["output"].is_number() {
+        return None;
+    }
+    let mut usage = ImagesUsage {
+        input: raw["input"].as_u64().unwrap_or_default(),
+        output: raw["output"].as_u64().unwrap_or_default(),
+        cache_read: raw["cacheRead"].as_u64().unwrap_or_default(),
+        cache_write: raw["cacheWrite"].as_u64().unwrap_or_default(),
+        image_output: raw["imageOutput"].as_u64(),
+        reasoning: raw["reasoning"].as_u64(),
+        ..Default::default()
+    };
+    usage.total_tokens = raw["totalTokens"].as_u64().unwrap_or_else(|| {
+        usage
+            .input
+            .saturating_add(usage.output)
+            .saturating_add(usage.cache_read)
+            .saturating_add(usage.cache_write)
+    });
+    usage.cost = if let Some(billed) = billed {
+        let amount = |key: &str| billed[key].as_f64().unwrap_or_default().max(0.0);
+        ImagesCost {
+            input: amount("input"),
+            output: amount("output"),
+            cache_read: amount("cacheRead"),
+            cache_write: amount("cacheWrite"),
+            total: amount("total"),
+            total_from_provider: billed["totalFromProvider"].as_bool().unwrap_or(true),
+        }
+    } else {
+        estimated_cost(&usage, cost)
+    };
+    Some(usage)
 }
 
 fn estimated_cost(usage: &ImagesUsage, cost: &ImageModelCost) -> ImagesCost {
@@ -2047,6 +2148,41 @@ mod tests {
         assert_eq!(failed.stop_reason, ImagesStopReason::Error);
         assert!(failed.output.is_empty());
         assert_eq!(failed.usage.unwrap().cost.total, 0.55);
+        server._task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn radius_images_preserve_output_blocks_and_usage() {
+        let server = TestHttpServer::start(vec![TestResponse::json(&json!({
+            "responseId":"abc",
+            "output":[{"type":"text","text":"caption"},{"type":"image","data":"QUJD","mimeType":"image/jpeg"}],
+            "usage":{"input":12,"output":40,"cacheRead":6,"cost":{"total":0.39}}
+        }))]).await;
+        let mut model = model(&server.url);
+        model.provider = "radius".into();
+        model.api = "pi-image".into();
+        let options = ImagesOptions {
+            size: Some("1K".into()),
+            session_id: Some("local-test".into()),
+            ..options()
+        };
+        let result = generate_images_with_pi_credentials(&model, &context(), &options).await;
+        assert_eq!(result.stop_reason, ImagesStopReason::Stop);
+        let request = server.request(0);
+        assert_eq!(request.path, "/v1/image");
+        assert_eq!(
+            request.body_json(),
+            json!({
+                "model":"image-test","context":{"input":[{"type":"text","text":"draw a cat"}]},"options":{"size":"1K","sessionId":"local-test"}
+            })
+        );
+        assert_eq!(result.response_id.as_deref(), Some("abc"));
+        assert!(
+            matches!(&result.output[..],[ImagesOutputContent::Text{text},ImagesOutputContent::Image{data,..}] if text=="caption" && data=="QUJD")
+        );
+        let usage = result.usage.unwrap();
+        assert_eq!(usage.total_tokens, 58);
+        assert_eq!(usage.cost.total, 0.39);
         server._task.await.unwrap();
     }
 }

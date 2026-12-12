@@ -448,7 +448,7 @@ const PROVIDER_LIST: &[ProviderSpec] = &[
         chat_apis: P,
         api_key_env: &["RADIUS_API_KEY"],
         classifier_apis: &["pi-decision", "typesafe-system-one", "openai-decisions"],
-        image_apis: &["openrouter-images"],
+        image_apis: &["pi-image", "openrouter-chat-images", "openrouter-images"],
     },
     ProviderSpec {
         id: "together",
