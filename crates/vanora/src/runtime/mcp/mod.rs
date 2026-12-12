@@ -605,6 +605,7 @@ pub(crate) struct McpClientManager {
     server_capabilities: Vec<McpServerCapabilities>,
     definitions: Vec<ToolSpec>,
     exposures: HashMap<String, McpToolExposure>,
+    script_only: HashSet<String>,
     routes: HashMap<String, (usize, String)>,
     resource_servers: Vec<usize>,
     namespace_descriptions: HashMap<String, String>,
@@ -626,6 +627,7 @@ impl McpClientManager {
             server_capabilities: Vec::new(),
             definitions: Vec::new(),
             exposures: HashMap::new(),
+            script_only: HashSet::new(),
             routes: HashMap::new(),
             resource_servers: Vec::new(),
             namespace_descriptions: HashMap::new(),
@@ -673,6 +675,7 @@ impl McpClientManager {
         self.server_capabilities.clear();
         self.definitions.clear();
         self.exposures.clear();
+        self.script_only.clear();
         self.routes.clear();
         self.resource_servers.clear();
     }
@@ -864,6 +867,7 @@ impl McpClientManager {
     fn rebuild_definitions(&mut self) {
         let mut definitions = Vec::new();
         let mut exposures = HashMap::new();
+        let mut script_only = HashSet::new();
         let mut routes = HashMap::new();
         let mut resource_servers = Vec::new();
         let mut used_names = HashSet::new();
@@ -913,6 +917,19 @@ impl McpClientManager {
                         .to_owned();
                     let input_schema =
                         normalize_mcp_input_schema(tool.get("inputSchema").unwrap_or(&Value::Null));
+                    let exposure = if tools::declarable_schema(&input_schema) {
+                        exposure
+                    } else {
+                        if exposure != McpToolExposure::Codemode
+                            && !self.script_only.contains(&exposed_name)
+                        {
+                            self.diagnostics.push(format!(
+                                "MCP tool {exposed_name:?} is available only in CodeMode because its parameter names are not supported by all providers"
+                            ));
+                        }
+                        script_only.insert(exposed_name.clone());
+                        McpToolExposure::Codemode
+                    };
                     definitions.push(ToolSpec {
                         name: exposed_name.clone(),
                         description,
@@ -931,6 +948,7 @@ impl McpClientManager {
 
         self.definitions = definitions;
         self.exposures = exposures;
+        self.script_only = script_only;
         self.routes = routes;
         self.resource_servers = resource_servers;
         let resource_exposure = self
@@ -1674,15 +1692,6 @@ impl McpClientManager {
             .map(String::as_str)
     }
 
-    /// MCP tools that only scripts reach, listed by the CodeMode description.
-    pub(crate) fn codemode_definitions(&self) -> Vec<ToolSpec> {
-        self.definitions
-            .iter()
-            .filter(|tool| self.exposures.get(&tool.name) == Some(&McpToolExposure::Codemode))
-            .cloned()
-            .collect()
-    }
-
     /// MCP tools declared immediately to the model.
     pub(crate) fn direct_definitions(&self) -> Vec<ToolSpec> {
         self.definitions
@@ -1692,11 +1701,12 @@ impl McpClientManager {
             .collect()
     }
 
-    /// Tools that an enabled `tool_search` may load. Pi permits both CodeMode
-    /// and deferred tools to be loaded directly after discovery.
+    /// Loading a search result declares it to the model. Keep tools whose
+    /// schemas cannot be declared out of both new and restored search results.
     pub(crate) fn searchable_definitions(&self) -> Vec<ToolSpec> {
         self.definitions
             .iter()
+            .filter(|tool| !self.script_only.contains(&tool.name))
             .filter(|tool| {
                 matches!(
                     self.exposures.get(&tool.name),

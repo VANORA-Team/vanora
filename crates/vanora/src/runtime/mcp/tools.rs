@@ -144,6 +144,30 @@ pub(super) fn normalize_mcp_input_schema(schema: &Value) -> Value {
     Value::Object(object)
 }
 
+/// Some providers reject an entire model request if a nested parameter has
+/// an unsupported name. Examples and literal values contain data, not schemas.
+pub(super) fn declarable_schema(schema: &Value) -> bool {
+    match schema {
+        Value::Array(items) => items.iter().all(declarable_schema),
+        Value::Object(object) => object
+            .iter()
+            .all(|(key, value)| match (key.as_str(), value) {
+                ("const" | "enum" | "default" | "examples", _) => true,
+                ("properties", Value::Object(properties)) => {
+                    properties.iter().all(|(name, property)| {
+                        (1..=64).contains(&name.len())
+                            && name.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                            })
+                            && declarable_schema(property)
+                    })
+                }
+                _ => declarable_schema(value),
+            }),
+        _ => true,
+    }
+}
+
 pub(super) fn mcp_resource_tool_definitions() -> Vec<ToolSpec> {
     vec![
         ToolSpec {

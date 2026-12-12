@@ -204,6 +204,12 @@ matching `*` wildcard in declaration order:
 | `direct` | Declared in every model request. |
 | `hidden` | Excluded from model requests, discovery, CodeMode, and call routing. |
 
+Model providers can reject a whole request over an unsupported parameter
+name. If any input property name, including a nested one, falls outside
+`[A-Za-z0-9_.-]{1,64}`, Vanora keeps that tool available only in CodeMode.
+For example, a script can still pass `{ "$vectorSearch": "needle" }` using
+the original key. Hidden tools stay hidden.
+
 Start a new session after editing exposure settings.
 
 ### Calling a server while it connects

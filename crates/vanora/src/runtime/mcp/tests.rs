@@ -1634,6 +1634,66 @@ fn sse_stream_parser_resets_size_limit_per_event_and_rejects_oversized_event() {
         .expect_err("single oversized event must fail");
 }
 
+// A tool may be callable over MCP even when its schema would invalidate the
+// entire model request. Check both initial declarations and deferred loading.
+#[tokio::test]
+async fn provider_incompatible_parameter_names_keep_the_tool_in_codemode() {
+    let server = MockHttpServer::start().await;
+    let mut invalid = mock_tool("query");
+    invalid["inputSchema"]["properties"] = json!({
+        "filters": {"type": "array", "items": {"anyOf": [
+            {"type": "object", "properties": {"$vectorSearch": {"type": "string"}}}
+        ]}}
+    });
+    let mut valid = mock_tool("read");
+    valid["inputSchema"]["properties"] = json!({
+        "valid.key-1": {"type": "object", "examples": [{"properties": {"$value": 1}}]}
+    });
+    server.set_tools(vec![invalid, valid]);
+    let mut config = McpConfig::default();
+    let mut remote = http_server_config(&server.url);
+    remote.exposure = Some(McpToolExposure::Direct);
+    config.servers.insert("records".to_owned(), remote);
+    let mut manager = McpClientManager::new(config, PathBuf::from("."));
+    let permissions = SessionPermissions::new(
+        crate::runtime::permissions::PermissionPreset::FullAccess,
+        PermissionRules::empty(),
+        true,
+    );
+    manager.connect(&permissions, None).await;
+    let direct = manager.direct_definitions();
+    assert_eq!(direct.len(), 1);
+    assert_eq!(direct[0].name, "mcp__records__read");
+    assert!(manager.searchable_definitions().is_empty());
+    let script_tool = manager
+        .definitions()
+        .iter()
+        .find(|tool| tool.name == "mcp__records__query")
+        .expect("the script catalog must keep the original tool");
+    let result = manager
+        .call_tool(
+            &script_tool.name,
+            &json!({
+                "filters": [{"$vectorSearch": "needle"}]
+            }),
+            &CancellationToken::new(),
+        )
+        .await;
+    assert!(!result.is_error, "{}", result.content);
+    let sent = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "POST")
+        .map(|request| request.json())
+        .find(|request| request["method"] == "tools/call")
+        .unwrap();
+    assert_eq!(
+        sent["params"]["arguments"]["filters"][0]["$vectorSearch"],
+        "needle"
+    );
+    manager.close_all().await;
+}
+
 #[tokio::test]
 async fn http_tools_list_changed_removes_all_tools_when_server_returns_empty_list() {
     for protocol in ["auto", "2026-07-28"] {
