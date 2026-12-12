@@ -36,7 +36,7 @@ cargo build --release --locked -p vanora --bin vanora
 
 On both Linux and Windows, the single `vanora` / `vanora.exe` binary includes its OS sandbox runtime in-binary (see [docs/sandbox.md](docs/sandbox.md#building-from-source)). Windows launches its AppContainer on demand under the current user.
 
-For Android ARM64, use the [Termux build and installation guide](docs/termux.md).
+For Android, see the [Termux builds for ARM64, x86-64 and both architectures in one package](docs/termux.md).
 
 Run `vanora` in any project directory, then use `/login` (API key or built-in OAuth), `/model`, and `/thinking`.
 Use `/exit` or `/quit` to close the TUI.

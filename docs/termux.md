@@ -1,8 +1,7 @@
 # Termux on Android
 
-Vanora's CLI and TUI target 64-bit ARM Android devices running [Termux](https://termux.dev/).
-Use the `aarch64-linux-android` build. The Linux ARM64 release expects glibc,
-while Android uses Bionic.
+Use a [Termux](https://termux.dev/) build on Android. The Linux releases
+expect glibc, while Android uses Bionic.
 
 **New sessions default to `full-access`.** Shell commands run with Termux's
 permissions, including any shared storage you grant it. Android isolates apps
@@ -13,20 +12,38 @@ See [OS sandbox and default permissions](sandbox.md#default-permissions).
 
 ## Install the CI build
 
-Download the `vanora-aarch64-linux-android` artifact from a successful
-**Rust CI** run for a revision you trust. Unzip it and copy the enclosed
-`vanora-aarch64-linux-android.tar.gz` to your Termux home directory.
-In Termux, run
+Run `uname -m` in Termux and choose an artifact from a successful **Rust CI**
+run for a revision you trust.
+
+| Device | Artifact |
+| --- | --- |
+| `aarch64` | `vanora-aarch64-linux-android` |
+| `x86_64` | `vanora-x86_64-linux-android` |
+| Both architectures | `vanora-universal-linux-android` |
+
+Unzip the artifact and copy the enclosed `.tar.gz` into your Termux home
+directory. For a single architecture, run
 
 ```sh
 cd "$HOME"
 pkg install bash ca-certificates
 mkdir -p "$HOME/vanora-release"
-tar -xzf vanora-aarch64-linux-android.tar.gz -C "$HOME/vanora-release"
+tar -xzf "vanora-$(uname -m)-linux-android.tar.gz" -C "$HOME/vanora-release"
 install -m 755 "$HOME/vanora-release/vanora" "$PREFIX/bin/vanora"
-vanora --version
-vanora sandbox status
 ```
+
+The universal package includes both binaries and a launcher that selects the
+matching one. Keep the extracted directory intact and link the launcher.
+
+```sh
+cd "$HOME"
+pkg install bash ca-certificates
+mkdir -p "$HOME/vanora-universal"
+tar -xzf vanora-universal-linux-android.tar.gz -C "$HOME/vanora-universal"
+ln -sf "$HOME/vanora-universal/vanora" "$PREFIX/bin/vanora"
+```
+
+Verify either installation with `vanora --version` and `vanora sandbox status`.
 
 Run `vanora` in a project directory and use `/login` and `/model`. Managed browser
 control and local Computer Use require desktop backends. Opening a sign-in link
@@ -62,13 +79,16 @@ Android NDK. The same script runs in CI. It selects the NDK's API 24 compiler
 and passes the Android headers to QuickJS bindgen.
 
 ```sh
-rustup target add aarch64-linux-android
+target=aarch64-linux-android  # Or x86_64-linux-android
+rustup target add "$target"
 export ANDROID_NDK_HOME=/path/to/android-ndk
-bash scripts/build-termux.sh
+bash scripts/build-termux.sh "$target"
+bash scripts/package-termux.sh "$target"
 ```
 
-Copy `target/aarch64-linux-android/release/vanora` into Termux's home
-directory and install it with `install -m 755 vanora "$PREFIX/bin/vanora"`.
+Copy `target/vanora-$target.tar.gz` to Termux and follow the steps above.
+To assemble a universal archive, build and package each target, then run
+`bash scripts/package-termux.sh universal`.
 
 ### Build inside Termux
 
@@ -79,7 +99,7 @@ the native tools and use a single build job on memory-constrained devices.
 pkg install rust clang make pkg-config git python ca-certificates
 export CC=clang CXX=clang++ AR=llvm-ar
 export LIBCLANG_PATH="$PREFIX/lib"
-export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=clang
+export "CARGO_TARGET_$(uname -m | tr '[:lower:]' '[:upper:]')_LINUX_ANDROID_LINKER=clang"
 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
   CARGO_BUILD_JOBS=1 python3 scripts/build-release.py
 install -m 755 target/release/vanora "$PREFIX/bin/vanora"

@@ -27,7 +27,7 @@ def revision(ref):
     ).strip()
 
 
-def stage(destination, *, termux=False):
+def stage(destination, *, termux=None):
     licenses = destination / "third-party-licenses"
     licenses.mkdir(parents=True, exist_ok=True)
     for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
@@ -44,9 +44,15 @@ def stage(destination, *, termux=False):
     commit = revision("HEAD")
     build = "python3 scripts/build-release.py"
     if termux:
-        build = """# See docs/termux.md for NDK and libclang prerequisites.
-rustup target add aarch64-linux-android
-bash scripts/build-termux.sh"""
+        targets = ("aarch64-linux-android", "x86_64-linux-android") if termux == "universal" else (termux,)
+        commands = ["# See docs/termux.md for NDK and libclang prerequisites.",
+                    "rustup target add " + " ".join(targets)]
+        for target in targets:
+            commands.extend([f"bash scripts/build-termux.sh {target}",
+                             f"bash scripts/package-termux.sh {target}"])
+        if termux == "universal":
+            commands.append("bash scripts/package-termux.sh universal")
+        build = "\n".join(commands)
     source = f"""Vanora source
 
 {UPSTREAM}/vanora/tree/{commit}
@@ -70,6 +76,10 @@ Pinned submodule source
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--termux", action="store_true", help="Record the Android NDK build instructions")
+    parser.add_argument(
+        "--termux", nargs="?", const="aarch64-linux-android",
+        choices=("aarch64-linux-android", "x86_64-linux-android", "universal"),
+        help="Record the Android NDK build instructions",
+    )
     args = parser.parse_args()
     stage(args.destination, termux=args.termux)

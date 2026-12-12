@@ -15,37 +15,60 @@ concurrency:
   group: rust-ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-
 jobs:
+  # Always check the workspace. Add native sandbox and OS checks on the default branch.
   source-checks:
-    name: Public source checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
+    name: Source checks (${{ matrix.suite }})
+    strategy: &check-strategy
+      fail-fast: false
+      matrix:
+        suite: >-
+          ${{ fromJSON(github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+              && '["workspace","linux","macos","windows"]' || '["workspace"]') }}
+    runs-on: &check-runner ${{ matrix.suite == 'macos' && 'macos-latest' || matrix.suite == 'windows' && 'windows-latest' || 'ubuntu-latest' }}
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           submodules: recursive
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.suite == 'workspace' && '0' || '1' }}
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: ${{ env.VANORA_RUST_TOOLCHAIN }}
-          components: rustfmt
-          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+          targets: ${{ matrix.suite == 'workspace' && 'wasm32-unknown-unknown' || '' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           save-if: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Check formatting in the example workspace
-        run: cargo fmt --manifest-path examples/Cargo.toml --all -- --check
-      - name: Check TUI SDK formatting
-        run: cargo fmt --manifest-path crates/teahouse/Cargo.toml --all -- --check
-      - name: Check Tenon formatting
-        run: cargo fmt --manifest-path crates/tenon/Cargo.toml --all -- --check
+        if: matrix.suite == 'workspace'
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path examples/Cargo.toml --all -- --check
+          cargo fmt --manifest-path crates/teahouse/Cargo.toml --all -- --check
+          cargo fmt --manifest-path crates/tenon/Cargo.toml --all -- --check
+          cargo fmt --manifest-path crates/vanora-sandbox/Cargo.toml --all -- --check
+      - name: Run workspace Clippy
+        if: matrix.suite == 'workspace'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Run Teahouse and Tenon Clippy
+        if: matrix.suite == 'workspace'
+        run: |
+          cargo clippy --manifest-path crates/teahouse/Cargo.toml --all-targets --locked -- -D warnings
+          cargo clippy --manifest-path crates/tenon/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Run native sandbox Clippy
+        if: matrix.suite != 'workspace'
+        run: >-
+          cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml
+          -p agent-sandbox -p ${{ matrix.suite }}-agent-sandbox
+          ${{ matrix.suite == 'linux' && '-p agent-sandbox-core' || '' }}
+          --all-targets --locked --keep-going -- -D warnings
       - name: Verify the packaged plugin SDK builds for Wasm
+        if: matrix.suite == 'workspace'
         run: cargo package --locked -p vanora-plugin-sdk --target wasm32-unknown-unknown
       - name: Scan source and new commits for credentials
+        if: matrix.suite == 'workspace'
         env:
           SCAN_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
@@ -67,6 +90,7 @@ jobs:
           fi
           "$scanner_dir/gitleaks" git --config .gitleaks.toml --redact=100 --log-opts="$range"
       - name: Check locked dependencies for vulnerabilities
+        if: matrix.suite == 'workspace'
         run: |
           cargo install --locked cargo-audit --version 0.23.0
           cargo audit
@@ -75,48 +99,11 @@ jobs:
           cargo audit --file crates/teahouse/Cargo.lock
           cargo audit --file crates/vanora-sandbox/Cargo.lock
 
-  # Release builds depend only on source-checks. Clippy with --all-targets
-  # also compiles tests, so keep it alongside the test jobs.
-  workspace-checks:
-    name: Workspace Clippy and tests
+  checks:
+    name: Checks (${{ matrix.suite }})
     needs: source-checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-          submodules: recursive
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: ${{ env.VANORA_RUST_TOOLCHAIN }}
-          components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-      - name: Run Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Run workspace tests
-        run: cargo test --workspace --locked --no-fail-fast
-      - name: Run TUI SDK Clippy
-        run: >-
-          cargo clippy --manifest-path crates/teahouse/Cargo.toml
-          --all-targets --locked -- -D warnings
-      - name: Run TUI SDK tests
-        run: cargo test --manifest-path crates/teahouse/Cargo.toml --locked
-      - name: Run Tenon Clippy
-        run: >-
-          cargo clippy --manifest-path crates/tenon/Cargo.toml
-          --all-targets --locked -- -D warnings
-      - name: Run Tenon tests
-        run: cargo test --manifest-path crates/tenon/Cargo.toml --locked
-
-  # macOS
-  macos-checks:
-    if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    needs: source-checks
-    name: macOS check
-    runs-on: macos-latest
+    strategy: *check-strategy
+    runs-on: *check-runner
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -124,24 +111,37 @@ jobs:
           persist-credentials: false
           submodules: recursive
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        id: toolchain
         with:
           toolchain: ${{ env.VANORA_RUST_TOOLCHAIN }}
-          components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - name: Run workspace tests
+        if: matrix.suite == 'workspace'
+        run: cargo test --workspace --locked --no-fail-fast
+      - name: Run Teahouse and Tenon tests
+        if: matrix.suite == 'workspace'
+        run: |
+          cargo test --manifest-path crates/teahouse/Cargo.toml --locked
+          cargo test --manifest-path crates/tenon/Cargo.toml --locked
       - name: Run macOS-specific tests
+        if: matrix.suite == 'macos'
         run: cargo test -p vanora --lib macos --locked
-
-      - name: Run macOS sandbox Clippy
-        run: >-
-          cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml
-          -p agent-sandbox -p macos-agent-sandbox --all-targets --locked -- -D warnings
-
-      - name: Run macOS sandbox tests
+      # Concurrent Git Bash and AppContainer launches can exhaust the credential deadline.
+      - name: Run Windows-specific tests
+        if: matrix.suite == 'windows'
+        run: cargo test -p vanora --lib windows --locked -- --test-threads=1
+      - name: Run native sandbox tests
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' && matrix.suite != 'workspace' }}
         run: >-
           cargo test --manifest-path crates/vanora-sandbox/Cargo.toml
-          -p agent-sandbox -p macos-agent-sandbox --locked
+          -p agent-sandbox -p ${{ matrix.suite }}-agent-sandbox
+          ${{ matrix.suite != 'macos' && '-p agent-sandbox-core' || '' }}
+          --locked --no-fail-fast
+          ${{ matrix.suite == 'windows' && '-- --test-threads=1' || '' }}
 
+  # macOS
   macos-build:
     name: macOS build and release (${{ matrix.target }})
     if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -233,41 +233,6 @@ jobs:
           retention-days: 14
 
   # Linux
-  linux-checks:
-    if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    needs: source-checks
-    name: Linux check (x64)
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          persist-credentials: false
-          submodules: recursive
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: ${{ env.VANORA_RUST_TOOLCHAIN }}
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-
-      # The sandbox submodule is its own Cargo workspace, excluded from this
-      # one, and its repository's CI only builds releases, so its tests run
-      # here against the revision Vanora pins. Tests that need an installed
-      # broker or administrator rights are ignored by default.
-      - name: Check sandbox formatting
-        run: cargo fmt --manifest-path crates/vanora-sandbox/Cargo.toml --all -- --check
-
-      - name: Run Linux sandbox Clippy
-        run: >-
-          cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml
-          -p agent-sandbox -p agent-sandbox-core -p linux-agent-sandbox
-          --all-targets --locked -- -D warnings
-
-      - name: Run Linux sandbox tests
-        run: >-
-          cargo test --manifest-path crates/vanora-sandbox/Cargo.toml
-          -p agent-sandbox -p agent-sandbox-core -p linux-agent-sandbox --locked
-
   linux-build:
     name: Linux build and release (${{ matrix.target }})
     if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -361,14 +326,17 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # Android uses Bionic and the NDK, so the Linux ARM64 binary cannot run in Termux.
   termux-build:
-    name: Termux build (aarch64-linux-android)
+    name: Termux build (${{ matrix.target }})
     needs: source-checks
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-linux-android, x86_64-linux-android]
     env:
-      TARGET: aarch64-linux-android
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -386,20 +354,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends libclang-dev
       - name: Build Termux release with the runner's Android NDK
-        run: bash scripts/build-termux.sh
+        run: bash scripts/build-termux.sh "$TARGET"
       - name: Verify Android binary and package Termux archive
-        shell: bash
-        run: |
-          set -euo pipefail
-          binary="target/$TARGET/release/vanora"
-          readelf -h "$binary" | grep -E 'Machine: +AArch64'
-          readelf -l "$binary" | grep -F 'Requesting program interpreter: /system/bin/linker64'
-          staging=$(mktemp -d)
-          trap 'rm -rf "$staging"' EXIT
-          install -m 755 "$binary" "$staging/vanora"
-          python3 scripts/release-metadata.py "$staging" --termux
-          tar -czf "target/vanora-$TARGET.tar.gz" -C "$staging" \
-            vanora LICENSE THIRD_PARTY_NOTICES.md SOURCE.txt third-party-licenses
+        run: bash scripts/package-termux.sh "$TARGET"
       - name: Upload Termux archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -409,44 +366,38 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # Windows
-  windows-checks:
-    if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    needs: source-checks
-    name: Windows check (x64)
-    runs-on: windows-latest
-    timeout-minutes: 120
+  termux-universal:
+    name: Termux Universal
+    needs: termux-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           submodules: recursive
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        id: toolchain
+      - name: Download Termux ARM64 archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          toolchain: ${{ env.VANORA_RUST_TOOLCHAIN }}
-          components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+          name: vanora-aarch64-linux-android
+          path: target
+      - name: Download Termux x86-64 archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: vanora-x86_64-linux-android
+          path: target
+      - name: Package both Termux binaries
+        run: bash scripts/package-termux.sh universal
+      - name: Upload universal Termux archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vanora-universal-linux-android
+          path: target/vanora-universal-linux-android.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
 
-      # Concurrent Git Bash and AppContainer launches can exhaust the
-      # credential command's deadline on a fresh Windows runner.
-      - name: Run Windows-specific tests
-        run: cargo test -p vanora --lib windows --locked -- --test-threads=1
-
-      # Report independent sandbox failures even when Vanora's tests fail.
-      - name: Run Windows sandbox Clippy
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        run: >-
-          cargo clippy --manifest-path crates/vanora-sandbox/Cargo.toml
-          -p agent-sandbox -p windows-agent-sandbox --all-targets --locked --keep-going -- -D warnings
-
-      - name: Run Windows sandbox tests
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        run: >-
-          cargo test --manifest-path crates/vanora-sandbox/Cargo.toml
-          -p agent-sandbox -p agent-sandbox-core -p windows-agent-sandbox --locked --no-fail-fast
-          -- --test-threads=1
-
+  # Windows
   windows-build:
     name: Windows build and release (${{ matrix.target }})
     if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)

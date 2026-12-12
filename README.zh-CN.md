@@ -35,7 +35,7 @@ cargo build --release --locked -p vanora --bin vanora
 
 在 Linux 与 Windows 上，`vanora` / `vanora.exe` 内置沙箱运行时。Windows 按需以当前用户启动 AppContainer。详见[沙箱构建说明](docs/sandbox.md#building-from-source)。
 
-Android ARM64 设备请使用 [Termux 专用构建](docs/termux.md)，可下载 CI 产物或从源码编译。
+Android 设备可下载 [Termux 的 ARM64、x86-64 或通用包](docs/termux.md)，也可从源码编译。
 
 在项目目录运行 `vanora`，进入后使用 `/login`（API Key 或内置 OAuth）、`/model` 和 `/thinking`。
 输入 `/exit` 或 `/quit` 即可退出 TUI。
