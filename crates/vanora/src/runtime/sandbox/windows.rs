@@ -41,7 +41,7 @@ pub(crate) fn expand_home(root: &str, home: &Path) -> PathBuf {
 ///
 /// rustup proxies such as `~\.cargo\bin\cargo.exe` find toolchains through
 /// `RUSTUP_HOME`, which the sandbox otherwise points at an empty workspace
-/// folder. The sandbox account can read the host's rustup home only when it
+/// folder. ProcessContainer receives access to the host rustup home only when it
 /// was granted as a tool root, so it is passed on only then.
 pub(crate) fn rustup_home_for(
     rustup_home: Option<&OsStr>,
@@ -140,13 +140,14 @@ fn git_config_safe_directories(text: &str) -> Vec<String> {
 }
 
 /// Whether Git's `safe.directory` `values` trust the repository at `root`:
-/// a value `*`, the root itself, or a value ending in `/*` above it. Paths
-/// compare without regard to case or separators, as Git for Windows does.
+/// the root itself or a parent ending in `/*`. Never import the global
+/// ownership-check opt-out into the sandbox. Only the resolved repository
+/// name may be passed to Git for a single command.
 pub(crate) fn git_safe_directory_trusts(values: &[String], root: &Path) -> bool {
     let root = comparable(root);
     values.iter().any(|value| {
         if value == "*" {
-            return true;
+            return false;
         }
         let value = expand_home(value, &home_for_git())
             .to_string_lossy()
@@ -289,7 +290,7 @@ fn find_on_path(name: &str, path: &OsStr, extensions: &[String]) -> Option<PathB
 
 /// A note for a sandboxed command whose shell could not find a program that
 /// the user's own `PATH` (`path`) has in a folder under `home` that no tool
-/// root covers. The sandbox account cannot read such folders, so the program
+/// root covers. ProcessContainer cannot read such folders, so the program
 /// is missing inside the sandbox only, and granting its folder fixes that.
 pub(crate) fn missing_tool_hint(
     output: &str,
@@ -335,14 +336,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn safe_directory_values_trust_the_root_by_name_wildcard_or_parent() {
+    fn git_trust_is_scoped_to_the_named_root_or_parent() {
         let root = if cfg!(windows) {
             PathBuf::from(r"C:\Work\Repo")
         } else {
             PathBuf::from("/work/repo")
         };
         let trusts = |value: &str| git_safe_directory_trusts(&[value.to_owned()], &root);
-        assert!(trusts("*"));
+        assert!(!trusts("*"));
         if cfg!(windows) {
             assert!(trusts("C:/work/repo"));
             assert!(trusts("c:/WORK/repo/"));
