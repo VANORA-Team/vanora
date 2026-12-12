@@ -1280,7 +1280,7 @@ mod tests {
         );
         write_plugins_lock(user.path(), &lock).unwrap();
 
-        let (manager, errors) = PluginManager::load_user_plugin_services(
+        let (manager, _) = PluginManager::load_user_plugin_services(
             user.path(),
             &VanoraSettings::default(),
             &["im.bridge"],
@@ -1290,7 +1290,6 @@ mod tests {
         // The disabled provider stays out of the manager, so its dependent never
         // activates and the unrelated plugin is never considered at all.
         assert_eq!(manager.len(), 0);
-        let _ = errors;
 
         manager.shutdown_all().await;
     }

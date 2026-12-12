@@ -450,20 +450,16 @@ impl WasmRuntimeHost {
             bound_services: Arc::clone(&bound_services),
         });
 
-        #[allow(unused_mut)]
-        let mut host_cfg = WasmPluginHostConfig::new(manifest.id.clone())
-            .with_config_json(config_str.clone())
+        let host_cfg = WasmPluginHostConfig::new(manifest.id.clone())
+            .with_config_json(config_str)
             .with_bridge(default_bridge)
             .with_kv_store(Arc::clone(&kv_store));
         #[cfg(test)]
-        {
-            let timeouts = crate::wasm_host::WasmCallTimeouts {
-                hook: std::time::Duration::from_millis(500),
-                execution: std::time::Duration::from_millis(1500),
-                ..Default::default()
-            };
-            host_cfg = host_cfg.with_timeouts(timeouts);
-        }
+        let host_cfg = host_cfg.with_timeouts(crate::wasm_host::WasmCallTimeouts {
+            hook: std::time::Duration::from_millis(500),
+            execution: std::time::Duration::from_millis(1500),
+            ..Default::default()
+        });
 
         let wasm_host = WasmPluginHost::load(&wasm_bytes, host_ctx.cache_dir.as_deref(), host_cfg)
             .map_err(|err| wasm_err_to_plugin(manifest.id.clone(), err))?;
