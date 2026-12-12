@@ -6,8 +6,7 @@ use std::{
 };
 
 use crate::protocol::lan::{
-    PairedDevice, PairingAdvertisement, PairingChallenge, PairingRequest, PairingResponse,
-    is_direct_ip,
+    PairedDevice, PairingChallenge, PairingRequest, PairingResponse, is_direct_ip,
 };
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -24,7 +23,7 @@ use crate::client::{
 
 const INVITE_PREFIX: &str = "vanora-lan:";
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct LanInvitation {
     pub name: String,
     pub url: String,
@@ -233,6 +232,17 @@ impl RemoteServerClient {
         url: String,
         certificate: String,
     ) -> Result<LanPairingInvitation> {
+        self.create_lan_pairing_invitation_on(name, url, certificate, &[])
+            .await
+    }
+
+    pub async fn create_lan_pairing_invitation_on(
+        &self,
+        name: String,
+        url: String,
+        certificate: String,
+        additional_addresses: &[SocketAddr],
+    ) -> Result<LanPairingInvitation> {
         let mut secret = [0; 32];
         fill_random(&mut secret)?;
         let invitation = LanInvitation {
@@ -243,13 +253,10 @@ impl RemoteServerClient {
         };
         invitation.validate()?;
         let pairing_code = LanPairingCode::generate()?;
-        let advertisement = PairingAdvertisement {
-            code: invitation.code.clone(),
-            locator: pairing_code.locator(),
-            sealed_invitation: pairing_code.seal(&invitation)?,
-        };
+        let registration =
+            pairing_code.registration(&invitation, additional_addresses.iter().copied())?;
         let path = self.endpoint(&["v2", "lan", "advertised-invitations"])?;
-        self.send_request(self.http.post(path).json(&advertisement))
+        self.send_request(self.http.post(path).json(&registration))
             .await
             .map_err(|error| {
                 if error.downcast_ref::<RemoteServerHttpError>().is_some_and(|error| error.status() == 404) {
