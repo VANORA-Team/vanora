@@ -1540,7 +1540,7 @@ async fn rpc_goal_continuation_steers_a_prompt_typed_during_the_run() {
 }
 
 #[tokio::test]
-async fn json_retries_a_disconnected_stream_without_replaying_partial_answers() -> anyhow::Result<()>
+async fn json_retries_interrupted_streams_without_replaying_partial_answers() -> anyhow::Result<()>
 {
     let project = TestProject::new();
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -1548,7 +1548,7 @@ async fn json_retries_a_disconnected_stream_without_replaying_partial_answers() 
     fs::create_dir_all(project.1.join(".vanora"))?;
     fs::write(
         project.1.join(".vanora/settings.json"),
-        r#"{"retry":{"baseDelayMs":0,"maxRetries":2,"provider":{"maxRetries":0}}}"#,
+        r#"{"retry":{"baseDelayMs":0,"maxRetries":3,"provider":{"maxRetries":0}}}"#,
     )?;
     let mut command = tokio::process::Command::from(project.command());
     command
@@ -1570,10 +1570,14 @@ async fn json_retries_a_disconnected_stream_without_replaying_partial_answers() 
     // reach the session through different errors after the first text delta.
     let partial = "data: {\"choices\":[{\"delta\":{\"content\":\"discard-this\"}}]}\n\n";
     let truncated = format!("{partial}data: {{\"choices\":[");
+    let gateway = format!(
+        "{partial}data: {{\"error\":{{\"message\":\"upstream_error: upstream SSE stream failed\"}}}}\n\n"
+    );
     let complete = "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     for (body, length) in [
         (partial, partial.len() + 1),
         (truncated.as_str(), truncated.len()),
+        (gateway.as_str(), gateway.len()),
         (complete, complete.len()),
     ] {
         let (mut socket, _) = tokio::select! {
@@ -1595,7 +1599,7 @@ async fn json_retries_a_disconnected_stream_without_replaying_partial_answers() 
         .collect::<Result<Vec<_>, _>>()?;
     assert!(records.iter().any(|event| event["type"] == "auto_retry_end"
         && event["success"] == true
-        && event["attempt"] == 2));
+        && event["attempt"] == 3));
     let last_turn = records
         .iter()
         .rfind(|event| event["type"] == "turn_end")

@@ -204,7 +204,7 @@ pub(crate) fn is_permanent_provider_limit_error(error_text: &str) -> bool {
 }
 
 fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 429 | 500 | 502 | 503 | 504 | 520 | 524)
+    matches!(status, 429 | 500 | 502 | 503 | 504 | 520 | 524 | 525)
 }
 
 fn is_transport_failure(cause: &(dyn std::error::Error + 'static)) -> bool {
@@ -244,13 +244,21 @@ fn is_retryable_error_text(error_text: &str) -> bool {
         Regex::new(concat!(
             r"overloaded|server_busy|servers are currently busy",
             r"|currently experiencing high demand|model is at capacity",
+            r"|admission ceiling|^throttling error:|rate increased too quickly",
             r"|rate.?limit|too many requests",
             r"|service.?(?:is.?)?(?:temporarily.?)?unavailable",
+            r"|provider.?(?:is.?)?temporarily.?unavailable",
+            r#"|"type"\s*:\s*"api_error""#,
             r"|server.?error|internal.?error",
             r"|provider.?returned.?(?:an.?)?error",
             r"|exceeded request buffer limit while retrying upstream",
             r"|unable to forward upstream|upstream.?request.?failed",
             r"|upstream_stream_read_error|stream was interrupted|http/?2 stream failed",
+            r"|upstream.?sse.?stream.?failed|connection to the provider was reset",
+            r"|ended the response before it was complete",
+            r"|reported a failure while generating the response",
+            r"|provider finish_reason: error|provider stopped with: (?:error|malformed_response)\b",
+            r"|returned an empty response|stopped before completing the response",
             r"|error reading a body from connection|unexpected eof|broken pipe",
             r"|(?:stream (?:event|chunk)|sse event [^:]+|pi messages event): eof while parsing",
             r"|incomplete json segment at the end",
@@ -268,13 +276,13 @@ fn is_retryable_error_text(error_text: &str) -> bool {
             r"|stream disconnected before completion",
             r"|cut short after the reply had begun|pending stream has been canceled",
             r"|retry delay|you can retry your request|try your request again",
-            r"|please retry your request|resourceexhausted",
+            r"|please retry your request|repeat the request later|resourceexhausted",
             r"|subscription_sharing_usage_unavailable|subscription_sharing_user_unavailable",
         ))
         .expect("valid retryable provider error pattern")
     });
     pattern.is_match(error_text)
-        || [429, 500, 502, 503, 504, 520, 524]
+        || [429, 500, 502, 503, 504, 520, 524, 525]
             .into_iter()
             .any(|status| contains_bounded_status(error_text, status))
         || [
