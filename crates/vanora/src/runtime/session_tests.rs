@@ -1390,37 +1390,55 @@ mod session_initialization_tests {
     }
 
     #[test]
-    fn legacy_plan_state_resumes_without_a_permission_state() {
+    fn restored_plans_cannot_grant_broader_permissions() {
+        use PermissionPreset::{AskForApproval, FullAccess, ReadOnly};
+
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::project(directory.path());
         let mut config = run_config(directory.path());
-        config.permission_preset = Some(PermissionPreset::AskForApproval);
-        let session =
-            AgentSession::create_with_id(config.clone(), store.clone(), SessionId::new()).unwrap();
-        session.persist_pending_for_test().unwrap();
-        let id = session.session_id().unwrap();
-        drop(session);
-        // Sessions written before the previous sandbox mode was recorded keep
-        // only the preset the plan narrowed.
-        store
-            .append(
-                id,
-                "plan_state",
+        config.permission_preset = Some(AskForApproval);
+        for (plan, recorded, expected) in [
+            (
                 json!({"active": true, "previousPreset": "ask-for-approval"}),
-            )
-            .unwrap();
+                None,
+                AskForApproval,
+            ),
+            // Old macOS plans could carry the platform default without user approval.
+            (
+                json!({"active": true, "previousSandboxMode": "danger-full-access"}),
+                None,
+                AskForApproval,
+            ),
+            (
+                json!({"active": true, "previousSandboxMode": "danger-full-access"}),
+                Some(FullAccess),
+                FullAccess,
+            ),
+            (
+                json!({"active": true, "previousSandboxMode": "read-only"}),
+                None,
+                ReadOnly,
+            ),
+        ] {
+            let mut session =
+                AgentSession::create_with_id(config.clone(), store.clone(), SessionId::new())
+                    .unwrap();
+            session.persist_pending_for_test().unwrap();
+            if let Some(preset) = recorded {
+                session.set_permission_preset(preset).unwrap();
+            }
+            let id = session.session_id().unwrap();
+            drop(session);
+            store.append(id, "plan_state", plan).unwrap();
 
-        let mut resumed = AgentSession::resume(config, store, id).unwrap();
-        assert!(resumed.plan_state().is_active());
-        assert_eq!(resumed.sandbox_mode(), SandboxMode::ReadOnly);
-
-        resumed
-            .apply_plan_action(&json!({"action": "off"}))
-            .unwrap();
-        assert_eq!(
-            resumed.permission_axes(),
-            PermissionPreset::AskForApproval.axes().for_host()
-        );
+            let mut resumed = AgentSession::resume(config.clone(), store.clone(), id).unwrap();
+            assert!(resumed.plan_state().is_active());
+            assert_eq!(resumed.sandbox_mode(), SandboxMode::ReadOnly);
+            resumed
+                .apply_plan_action(&json!({"action": "off"}))
+                .unwrap();
+            assert_eq!(resumed.permission_axes(), expected.axes().for_host());
+        }
     }
 
     #[test]

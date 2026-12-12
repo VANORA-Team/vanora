@@ -1246,14 +1246,14 @@ impl PlanState {
         self.previous_sandbox_mode
     }
 
-    /// Record the sandbox mode to restore for an active plan that has none.
-    ///
-    /// Sessions saved before plan mode kept the sandbox mode carry the preset
-    /// label instead, so a restored plan deserializes active with no mode to
-    /// restore. Resume re-applies the plan over the stored axes; adopting that
-    /// mode keeps `leave_plan` from dropping the session back to read-only.
+    /// A saved plan can narrow the session's authority, but cannot grant it.
+    /// Older plans may lack a mode or carry a former platform default.
     pub fn adopt(&mut self, sandbox_mode: SandboxMode) {
-        if self.active && self.previous_sandbox_mode.is_none() {
+        if self.active
+            && self
+                .previous_sandbox_mode
+                .is_none_or(|saved| saved.is_more_permissive_than(sandbox_mode))
+        {
             self.previous_sandbox_mode = Some(sandbox_mode);
         }
     }

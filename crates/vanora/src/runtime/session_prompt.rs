@@ -814,6 +814,7 @@ impl AgentSession {
                 retry_excluded_messages,
                 persistence,
                 session_search_enabled,
+                pending_permission_review,
                 permission,
                 tool_execution_mode,
                 interaction,
@@ -849,6 +850,11 @@ impl AgentSession {
                 live_permissions.as_ref()
             };
             tracked_sink(AgentEvent::AgentStart)?;
+            if std::mem::take(pending_permission_review) {
+                tracked_sink(AgentEvent::Warning {
+                    message: "The saved plan had broader sandbox access than this session. Vanora kept the session’s limits. Review them with `/permissions` after leaving plan mode.".to_owned(),
+                })?;
+            }
             // MCP startup can spend up to the configured timeout per server.
             // Keep abort responsive during that setup, then let the normal
             // cancelled prompt path persist the user input and close events.

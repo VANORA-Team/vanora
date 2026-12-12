@@ -500,24 +500,7 @@ impl AgentSession {
         session.retry_excluded_messages = retry_excluded_messages;
         session.goal = goal;
         session.todos = todos;
-        session.permission.plan = plan;
-        // A session that recorded its axes keeps them; older sessions fall back
-        // to the preset the caller passed. An active plan stays in force on top
-        // of the restored axes, so leaving it returns to the saved mode.
-        if let Some(axes) = persisted_axes {
-            session.permission.set_axes(axes.for_host());
-        }
-        // Re-applying the plan narrows the stored axes to read-only while the
-        // plan keeps the saved previous mode for `leave_plan`. A plan saved
-        // before that field existed adopts the restored mode instead.
-        if session.permission.plan.is_active() {
-            session
-                .permission
-                .plan
-                .adopt(session.permission.axes.sandbox_mode);
-            session.permission.enter_plan();
-        }
-        session.permission_mode = crate::runtime::tools::permission_mode_for(&session.permission);
+        session.restore_permissions(plan, persisted_axes);
         session.sync_command_executor();
         session.codemode_store = codemode_store;
         *session
@@ -583,6 +566,7 @@ impl AgentSession {
         self.todos = TodoState::default();
         self.permission.leave_plan_on_host();
         self.permission.plan = PlanState::default();
+        self.pending_permission_review = false;
         self.initial_permission_axes = self.permission.axes;
         self.permission_mode = crate::runtime::tools::permission_mode_for(&self.permission);
         self.computer_use.stop();
@@ -797,6 +781,26 @@ impl AgentSession {
         Ok(())
     }
 
+    fn restore_permissions(
+        &mut self,
+        mut plan: PlanState,
+        persisted_axes: Option<crate::runtime::permissions::PermissionAxes>,
+    ) {
+        let axes = persisted_axes
+            .map(crate::runtime::permissions::PermissionAxes::for_host)
+            .unwrap_or(self.initial_permission_axes);
+        self.permission.set_axes(axes);
+        let previous = plan.previous_sandbox_mode();
+        plan.adopt(axes.sandbox_mode);
+        self.pending_permission_review =
+            previous.is_some() && previous != plan.previous_sandbox_mode();
+        self.permission.plan = plan;
+        if self.permission.plan.is_active() {
+            self.permission.enter_plan();
+        }
+        self.permission_mode = crate::runtime::tools::permission_mode_for(&self.permission);
+    }
+
     fn apply_decoded_branch_runtime(
         &mut self,
         plan: PlanState,
@@ -805,18 +809,7 @@ impl AgentSession {
     ) {
         let previous_axes = self.permission.effective_axes();
         let previous_plan = self.permission.plan.is_active();
-        let base_axes = persisted_axes
-            .map(crate::runtime::permissions::PermissionAxes::for_host)
-            .unwrap_or(self.initial_permission_axes);
-        self.permission.plan = plan;
-        self.permission.set_axes(base_axes);
-        if self.permission.plan.is_active() {
-            self.permission
-                .plan
-                .adopt(self.permission.axes.sandbox_mode);
-            self.permission.enter_plan();
-        }
-        self.permission_mode = crate::runtime::tools::permission_mode_for(&self.permission);
+        self.restore_permissions(plan, persisted_axes);
         if self.permission.effective_axes() != previous_axes
             || self.permission.plan.is_active() != previous_plan
         {
