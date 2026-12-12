@@ -108,12 +108,8 @@ impl OpenAiCompletionsProvider {
                 .any(|modality| modality == "image")
         });
         let instruction_role = if supports_reasoning
-            && supports_developer_role(
-                &self.provider,
-                &self.model,
-                &request_base_url,
-                self.compat.as_ref(),
-            ) {
+            && supports_developer_role(&self.provider, &request_base_url, self.compat.as_ref())
+        {
             "developer"
         } else {
             "system"
@@ -671,7 +667,6 @@ impl OpenAiCompletionsProvider {
             completions_uses_anthropic_cache_control(
                 &self.provider,
                 &self.model,
-                &request_base_url,
                 self.compat.as_ref(),
             ),
         );
@@ -2402,12 +2397,7 @@ fn supports_store(provider: &str, base_url: &str, compat: Option<&Value>) -> boo
     !is_nonstandard_completions_provider(provider, base_url)
 }
 
-fn supports_developer_role(
-    provider: &str,
-    _model: &str,
-    base_url: &str,
-    compat: Option<&Value>,
-) -> bool {
+fn supports_developer_role(provider: &str, base_url: &str, compat: Option<&Value>) -> bool {
     if let Some(value) = compat
         .and_then(|compat| compat.get("supportsDeveloperRole"))
         .and_then(Value::as_bool)
@@ -2455,7 +2445,6 @@ fn is_nonstandard_completions_provider(provider: &str, base_url: &str) -> bool {
 fn completions_uses_anthropic_cache_control(
     provider: &str,
     model: &str,
-    _base_url: &str,
     compat: Option<&Value>,
 ) -> bool {
     if let Some(format) = compat
@@ -3515,31 +3504,26 @@ mod tests {
     fn developer_role_defaults_to_openai_endpoints_only() {
         assert!(supports_developer_role(
             "openai",
-            "gpt-6.2-sol",
             "https://api.openai.com/v1",
             None
         ));
         assert!(supports_developer_role(
             "custom",
-            "gpt-6.2-sol",
             "https://api.openai.com/v1",
             None
         ));
         assert!(!supports_developer_role(
             "openrouter",
-            "openai/gpt-6.2-sol",
             "https://openrouter.ai/api/v1",
             None
         ));
         assert!(!supports_developer_role(
             "custom",
-            "gpt-6.2-sol",
             "https://example.test/v1",
             None
         ));
         assert!(supports_developer_role(
             "custom",
-            "gpt-6.2-sol",
             "https://example.test/v1",
             Some(&serde_json::json!({"supportsDeveloperRole": true}))
         ));
