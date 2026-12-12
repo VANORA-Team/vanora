@@ -685,6 +685,27 @@ async fn handle_mock_http(mut stream: TcpStream, state: Arc<MockHttpState>) {
         return;
     }
     match method_name {
+        Some("initialize") if request.path == "/stateless" => {
+            write_mock_json(
+                &mut stream,
+                400,
+                &json!({"jsonrpc":"2.0","id":message["id"],"error":{"code":-32022,"message":"unsupported version"}}),
+                None,
+            )
+            .await;
+        }
+        Some("server/discover") if request.path == "/stateless" => {
+            write_mock_json(
+                &mut stream,
+                200,
+                &json!({"jsonrpc":"2.0","id":message["id"],"result":{
+                    "supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},
+                    "instructions":"Use lookup for details"
+                }}),
+                Some(("mcp-session-id", "must-not-be-used")),
+            )
+            .await;
+        }
         Some("initialize") => {
             if state.unauthorized_initialize.load(Ordering::Acquire) {
                 write_mock_unauthorized(
@@ -749,6 +770,20 @@ async fn handle_mock_http(mut stream: TcpStream, state: Arc<MockHttpState>) {
                 &mut stream,
                 200,
                 &json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools}}),
+                None,
+            )
+            .await;
+        }
+        Some("tools/call")
+            if request.path == "/stateless" && message["params"]["requestState"].is_null() =>
+        {
+            write_mock_json(
+                &mut stream,
+                200,
+                &json!({"jsonrpc":"2.0","id":message["id"],"result":{
+                    "resultType":"input_required","requestState":"round-two",
+                    "inputRequests":{"workspace":{"method":"roots/list"}}
+                }}),
                 None,
             )
             .await;
@@ -979,6 +1014,106 @@ fn mock_tool(name: &str) -> Value {
         "description": format!("{name} tool"),
         "inputSchema": {"type": "object", "properties": {}}
     })
+}
+
+// The legacy HTTP fixture cannot catch a second initialize, accidental session
+// reuse, or a missing input response on the stateless wire protocol.
+#[tokio::test]
+async fn stateless_http_negotiates_and_mirrors_tool_requests_across_input_rounds() {
+    for protocol in ["auto", "2026-07-28"] {
+        let server = MockHttpServer::start().await;
+        let mut tool = mock_tool("lookup");
+        tool["inputSchema"]["properties"] = json!({
+            "filter":{"type":"object","properties":{"city":{"type":"string","x-mcp-header":"city"}}}
+        });
+        let mut invalid = mock_tool("ambiguous");
+        invalid["inputSchema"]["properties"] = json!({
+            "first":{"type":"integer","x-mcp-header":"key"},
+            "second":{"type":"boolean","x-mcp-header":"KEY"}
+        });
+        server.set_tools(vec![tool, invalid]);
+        let config = serde_json::from_value(json!({
+            "url":server.url.replace("/mcp", "/stateless"), "protocol":protocol
+        }))
+        .unwrap();
+        let (mut client, _, instructions) = McpClient::connect("test", &config, Path::new("."))
+            .await
+            .unwrap();
+        assert_eq!(instructions.as_deref(), Some("Use lookup for details"));
+        let tools = client.list_tools().await.unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "lookup");
+        let args = json!({"filter":{"city":"上海"}});
+        let result = client
+            .call_tool("lookup", args.clone(), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(result["content"][0]["text"], "called:lookup");
+        client.close().await;
+        let requests = server.requests();
+        assert_eq!(
+            requests[0].json()["method"],
+            if protocol == "auto" {
+                "initialize"
+            } else {
+                "server/discover"
+            }
+        );
+        for request in requests.iter().skip(usize::from(protocol == "auto")) {
+            assert_eq!(request.method, "POST");
+            let message = request.json();
+            let meta = &message["params"]["_meta"];
+            assert_eq!(
+                meta["io.modelcontextprotocol/protocolVersion"],
+                "2026-07-28"
+            );
+            assert_eq!(meta["io.modelcontextprotocol/clientInfo"]["name"], "vanora");
+            assert_eq!(
+                meta["io.modelcontextprotocol/clientCapabilities"]["roots"],
+                json!({})
+            );
+            assert_eq!(request.header("mcp-session-id"), None);
+            assert_eq!(request.header("mcp-protocol-version"), Some("2026-07-28"));
+            assert_eq!(request.header("mcp-method"), message["method"].as_str());
+            if message["method"] == "tools/call" {
+                assert_eq!(request.header("mcp-name"), Some("lookup"));
+                assert_eq!(
+                    request.header("mcp-param-city"),
+                    Some("=?base64?5LiK5rW3?=")
+                );
+                assert_eq!(message["params"]["arguments"], args);
+                assert_eq!(meta["progressToken"], message["id"]);
+            }
+        }
+        let params = &requests.last().unwrap().json()["params"];
+        assert_eq!(params["requestState"], "round-two");
+        assert_eq!(params["inputResponses"], json!({"workspace":{"roots":[]}}));
+    }
+}
+
+// Some stdio implementations exit on initialize before a discovery request can arrive.
+#[cfg(unix)]
+#[tokio::test]
+async fn stateless_stdio_restarts_after_an_initialize_rejection_and_exit() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = serde_json::from_value(json!({
+        "command":"/bin/sh", "args":["-c",r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"no initialize"}}'; exit ;;
+    *'"method":"server/discover"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}}' ;;
+    *'"method":"tools/list"'*'io.modelcontextprotocol/protocolVersion'*)
+      echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}' ;;
+    *) exit 1 ;;
+  esac
+done
+"#]
+    })).unwrap();
+    let (mut client, _, _) = McpClient::connect("test", &config, directory.path())
+        .await
+        .unwrap();
+    assert_eq!(client.list_tools().await.unwrap()[0]["name"], "echo");
+    client.close().await;
 }
 
 #[tokio::test]
@@ -1630,8 +1765,8 @@ async fn concurrent_http_404_recovery_reinitializes_session_only_once() {
     server.expire_session("mock-session");
     let cancel = crate::runtime::CancellationToken::new();
     let (a, b) = tokio::join!(
-        client.call_tool("alpha", json!({}), &cancel),
-        client.call_tool("alpha", json!({}), &cancel)
+        client.call_tool(json!({"name":"alpha","arguments":{}}), &cancel),
+        client.call_tool(json!({"name":"alpha","arguments":{}}), &cancel)
     );
     assert!(a.is_ok(), "{a:?}");
     assert!(b.is_ok(), "{b:?}");

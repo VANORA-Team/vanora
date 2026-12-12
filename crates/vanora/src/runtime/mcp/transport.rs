@@ -1,7 +1,7 @@
 //! Transport implementations for MCP clients.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt,
     future::Future,
     path::Path,
@@ -35,7 +35,7 @@ use super::{
         cancelled_notification, dispatch_jsonrpc_message, initialize_params, jsonrpc_id_matches,
         parse_jsonrpc_response, server_request_reply, tool_page_cursor, validate_initialize_result,
     },
-    referenced_env_vars,
+    referenced_env_vars, stateless,
 };
 use crate::runtime::CancellationToken;
 
@@ -60,11 +60,63 @@ impl McpClient {
             Self::Stdio(McpStdioClient::connect(server_name, config, working_directory).await?)
         };
 
-        let result = client
-            .request("initialize", initialize_params())
-            .await
-            .context("initialize MCP connection")?;
-        let selected_version = validate_initialize_result(&result)?;
+        let result = if config.protocol.as_deref() == Some(stateless::VERSION) {
+            client.discover().await?
+        } else {
+            let initial = client.request("initialize", initialize_params()).await;
+            match initial {
+                Ok(result) if result["protocolVersion"] != stateless::VERSION => {
+                    let selected_version = validate_initialize_result(&result)?;
+                    if let Self::Http(http) = &client {
+                        http.set_protocol_version(selected_version);
+                    }
+                    client.notify("notifications/initialized").await?;
+                    result
+                }
+                Err(error) if !initialize_rejected(&error) => {
+                    return Err(error).context("initialize MCP connection");
+                }
+                rejected => {
+                    // Only an explicit rejection warrants a second handshake.
+                    // An unrecognized method may go unanswered on older servers.
+                    let confirmed = rejected.as_ref().err().is_none_or(|e| {
+                        e.downcast_ref::<McpRemoteError>()
+                            .is_some_and(|e| matches!(e.code, -32022..=-32020))
+                    });
+                    let deadline = if confirmed {
+                        configured_timeout(config)?
+                    } else {
+                        Duration::from_secs(10)
+                    };
+                    let discovered = timeout(deadline, client.discover())
+                        .await
+                        .context("MCP server/discover timed out")?;
+                    match discovered {
+                        Ok(result) => result,
+                        Err(error)
+                            if matches!(client, Self::Stdio(_))
+                                && (error.is::<std::io::Error>()
+                                    || error.is::<McpRemoteError>()) =>
+                        {
+                            // A stateless stdio server may exit as soon as it
+                            // rejects initialize. Retry once with a fresh child.
+                            client.close().await;
+                            client = Self::Stdio(
+                                McpStdioClient::connect(server_name, config, working_directory)
+                                    .await?,
+                            );
+                            timeout(Duration::from_secs(10), client.discover())
+                                .await
+                                .context("MCP server/discover timed out on restart")??
+                        }
+                        Err(error) => {
+                            return Err(error)
+                                .context("discover MCP server after rejected initialize");
+                        }
+                    }
+                }
+            }
+        };
         let instructions = result
             .get("instructions")
             .and_then(Value::as_str)
@@ -77,22 +129,59 @@ impl McpClient {
                 .pointer("/capabilities/resources")
                 .is_some_and(Value::is_object),
         };
-        client.set_protocol_version(selected_version);
-        client.notify("notifications/initialized").await?;
         Ok((client, capabilities, instructions))
     }
 
-    fn set_protocol_version(&mut self, version: &str) {
-        if let Self::Http(client) = self {
-            client.set_protocol_version(version);
+    async fn discover(&mut self) -> Result<Value> {
+        match self {
+            Self::Stdio(client) => client.stateless = true,
+            Self::Http(client) => client.set_protocol_version(stateless::VERSION),
+        }
+        let result = self.request("server/discover", json!({})).await?;
+        stateless::validate_discovery(&result)?;
+        Ok(result)
+    }
+
+    fn stateless(&self) -> bool {
+        match self {
+            Self::Stdio(client) => client.stateless,
+            Self::Http(client) => client.stateless(),
         }
     }
 
     pub(super) async fn request(&mut self, method: &str, params: Value) -> Result<Value> {
-        match self {
-            Self::Stdio(client) => client.request(method, params).await,
-            Self::Http(client) => client.request(method, params).await,
+        self.exchange(method, params, None).await
+    }
+
+    async fn exchange(
+        &mut self,
+        method: &str,
+        mut params: Value,
+        call: Option<&CancellationToken>,
+    ) -> Result<Value> {
+        let stateless = self.stateless();
+        if stateless {
+            stateless::add_metadata(&mut params);
         }
+        // Each continuation has its own request id and progress token. Bound
+        // the number of rounds independently from the per-request deadline.
+        for _ in 0..16 {
+            let body = if stateless {
+                params.clone()
+            } else {
+                params.take()
+            };
+            let result = match (&mut *self, call) {
+                (Self::Stdio(client), Some(cancel)) => client.call_tool(body, cancel).await,
+                (Self::Http(client), Some(cancel)) => client.call_tool(body, cancel).await,
+                (Self::Stdio(client), None) => client.request(method, body).await,
+                (Self::Http(client), None) => client.request(method, body).await,
+            }?;
+            if !stateless || !stateless::needs_input(method, &result, &mut params)? {
+                return Ok(result);
+            }
+        }
+        bail!("MCP {method} still requires input after 16 rounds")
     }
 
     pub(super) fn is_poisoned(&self) -> bool {
@@ -171,6 +260,11 @@ impl McpClient {
             tools.extend(page_tools.iter().cloned());
             cursor = tool_page_cursor(&page, page_number, &mut cursors)?;
             if cursor.is_none() {
+                if let Self::Http(http) = self
+                    && http.stateless()
+                {
+                    http.register_bindings(&mut tools)?;
+                }
                 return Ok(tools);
             }
         }
@@ -183,11 +277,51 @@ impl McpClient {
         arguments: Value,
         cancellation: &CancellationToken,
     ) -> Result<Value> {
-        match self {
-            Self::Stdio(client) => client.call_tool(name, arguments, cancellation).await,
-            Self::Http(client) => client.call_tool(name, arguments, cancellation).await,
+        let params = json!({"name":name,"arguments":arguments});
+        let http = match self {
+            Self::Http(client) if client.stateless() => client,
+            _ => {
+                return self
+                    .exchange("tools/call", params, Some(cancellation))
+                    .await;
+            }
+        };
+        if !http.have_bindings()? {
+            // A replacement connection may be asked to call a tool before
+            // the next prompt rebuilds the manager's tool list.
+            http.reload_bindings(cancellation).await?;
         }
+        let response = self
+            .exchange("tools/call", params.clone(), Some(cancellation))
+            .await;
+        if let Err(error) = &response
+            && error
+                .downcast_ref::<McpRemoteError>()
+                .is_some_and(|e| e.code == stateless::HEADER_MISMATCH)
+        {
+            // This code explicitly rejects the headers before executing the
+            // tool. Never retry a tool on an ambiguous transport failure.
+            if let Self::Http(http) = self {
+                http.reload_bindings(cancellation).await?;
+            }
+            return self
+                .exchange("tools/call", params, Some(cancellation))
+                .await;
+        }
+        response
     }
+}
+
+fn initialize_rejected(error: &anyhow::Error) -> bool {
+    error.is::<McpRemoteError>()
+        || error
+            .downcast_ref::<McpHttpStatusError>()
+            .is_some_and(|e| e.status == reqwest::StatusCode::BAD_REQUEST)
+}
+
+fn tool_request(id: u64, params: &mut Value) -> Value {
+    params["_meta"]["progressToken"] = id.into();
+    json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":params})
 }
 
 enum CancellableWait<T> {
@@ -246,6 +380,7 @@ pub(super) struct McpStdioClient {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     next_request_id: u64,
+    stateless: bool,
     timeout: Duration,
     poisoned: Arc<AtomicBool>,
     server_name: Arc<str>,
@@ -333,6 +468,7 @@ impl McpStdioClient {
             stdin,
             stdout: BufReader::new(stdout),
             next_request_id: 1,
+            stateless: false,
             timeout: request_timeout,
             poisoned: Arc::new(AtomicBool::new(false)),
             server_name: Arc::from(server_name),
@@ -394,8 +530,7 @@ impl McpStdioClient {
 
     pub(super) async fn call_tool(
         &mut self,
-        name: &str,
-        arguments: Value,
+        mut params: Value,
         cancellation: &CancellationToken,
     ) -> Result<Value> {
         if cancellation.is_cancelled() {
@@ -409,16 +544,7 @@ impl McpStdioClient {
         }
         let id = self.next_request_id;
         self.next_request_id = self.next_request_id.saturating_add(1);
-        let request = json!({
-            "jsonrpc":"2.0",
-            "id":id,
-            "method":"tools/call",
-            "params":{
-                "name":name,
-                "arguments":arguments,
-                "_meta":{"progressToken": id}
-            }
-        });
+        let request = tool_request(id, &mut params);
         let progress = Arc::new(ProgressState::for_token(id));
         let request_timeout = self.timeout;
         let mut cancellation_guard = PoisonOnDrop::new(self.poisoned.clone());
@@ -553,7 +679,11 @@ impl McpStdioClient {
                 if available.is_empty() {
                     self.poisoned.store(true, Ordering::Release);
                     if line.is_empty() {
-                        bail!("MCP server closed stdout before replying");
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::UnexpectedEof,
+                            "MCP server closed stdout before replying",
+                        )
+                        .into());
                     }
                     bail!("MCP server closed stdout in the middle of a JSON-RPC line");
                 }
@@ -726,6 +856,8 @@ async fn wait_with_progress<T>(
     }
 }
 
+type ToolHeaders = HashMap<String, Vec<stateless::Binding>>;
+
 /// One Streamable HTTP endpoint. The session and pending-request id live in
 /// shared state so independent JSON-RPC requests can be in flight at the same
 /// time; a background GET stream receives server notifications.
@@ -744,6 +876,7 @@ pub(super) struct McpHttpClient {
     pub(super) auth_provider: Option<McpProviderAuth>,
     pub(super) state: Arc<HttpTransportState>,
     tools: Arc<std::sync::Mutex<Option<Vec<Value>>>>,
+    headers: Arc<std::sync::Mutex<Option<ToolHeaders>>>,
     stream_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     closed: Arc<AtomicBool>,
     owner: Arc<()>,
@@ -794,6 +927,7 @@ impl McpHttpClient {
             auth_provider,
             state: Arc::new(HttpTransportState::default()),
             tools: Arc::new(std::sync::Mutex::new(None)),
+            headers: Arc::new(std::sync::Mutex::new(None)),
             stream_task: Arc::new(std::sync::Mutex::new(None)),
             closed: Arc::new(AtomicBool::new(false)),
             owner: Arc::new(()),
@@ -803,7 +937,16 @@ impl McpHttpClient {
     fn set_protocol_version(&self, version: &str) {
         if let Ok(mut session) = self.session.lock() {
             session.protocol_version = Some(version.to_owned());
+            if version == stateless::VERSION {
+                session.session_id = None;
+            }
         }
+    }
+
+    fn stateless(&self) -> bool {
+        self.session
+            .lock()
+            .is_ok_and(|s| s.protocol_version.as_deref() == Some(stateless::VERSION))
     }
 
     fn needs_initialize(&self) -> bool {
@@ -853,29 +996,50 @@ impl McpHttpClient {
     }
 
     pub(super) async fn list_tools(&self) -> Result<Vec<Value>> {
-        let mut tools = Vec::new();
-        let mut cursor: Option<String> = None;
-        let mut cursors = HashSet::new();
-        for page_number in 0..MAX_TOOL_LIST_PAGES {
-            let mut params = serde_json::Map::new();
-            if let Some(cursor_value) = &cursor {
-                params.insert("cursor".to_owned(), Value::String(cursor_value.clone()));
-            }
-            let page = self
-                .request("tools/list", Value::Object(params))
-                .await
-                .context("list MCP tools")?;
-            let page_tools = page
-                .get("tools")
-                .and_then(Value::as_array)
-                .context("MCP tools/list result has no tools array")?;
-            tools.extend(page_tools.iter().cloned());
-            cursor = tool_page_cursor(&page, page_number, &mut cursors)?;
-            if cursor.is_none() {
-                return Ok(tools);
-            }
+        McpClient::Http(self.clone()).list_tools().await
+    }
+
+    fn have_bindings(&self) -> Result<bool> {
+        Ok(self
+            .headers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("MCP header lock poisoned"))?
+            .is_some())
+    }
+
+    async fn reload_bindings(&self, cancellation: &CancellationToken) -> Result<()> {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(McpCallCancelled{notification_error: None}.into()),
+            result = self.refresh_tools() => result,
         }
-        bail!("MCP tools/list exceeded {MAX_TOOL_LIST_PAGES} pages")
+    }
+
+    fn register_bindings(&self, tools: &mut Vec<Value>) -> Result<()> {
+        let mut map = HashMap::new();
+        tools.retain(|tool| {
+            let Some(name) = tool["name"].as_str() else {
+                return true;
+            };
+            match stateless::bindings(&tool["inputSchema"]) {
+                Ok(bindings) => {
+                    map.insert(name.to_owned(), bindings);
+                    true
+                }
+                Err(error) => {
+                    self.push_log(format!(
+                        "Excluded MCP tool {name:?} from {:?}: {error:#}",
+                        self.server_name
+                    ));
+                    false
+                }
+            }
+        });
+        *self
+            .headers
+            .lock()
+            .map_err(|_| anyhow::anyhow!("MCP header lock poisoned"))? = Some(map);
+        Ok(())
     }
 
     async fn refresh_tools(&self) -> Result<()> {
@@ -910,8 +1074,7 @@ impl McpHttpClient {
 
     pub(super) async fn call_tool(
         &self,
-        name: &str,
-        arguments: Value,
+        mut params: Value,
         cancellation: &CancellationToken,
     ) -> Result<Value> {
         if cancellation.is_cancelled() {
@@ -940,16 +1103,7 @@ impl McpHttpClient {
         }
 
         let id = self.next_id();
-        let message = json!({
-            "jsonrpc":"2.0",
-            "id":id,
-            "method":"tools/call",
-            "params":{
-                "name":name,
-                "arguments":arguments,
-                "_meta":{"progressToken": id}
-            }
-        });
+        let message = tool_request(id, &mut params);
         let progress = Arc::new(ProgressState::for_token(id));
         let outcome = {
             let mut request =
@@ -1073,6 +1227,10 @@ impl McpHttpClient {
     }
 
     async fn try_send_cancelled_notification(&self, request_id: u64, reason: &str) -> Result<()> {
+        if self.stateless() {
+            // Dropping the HTTP response stream already cancels this request.
+            return Ok(());
+        }
         let notification = cancelled_notification(request_id, reason);
         match timeout(
             CANCELLATION_NOTIFICATION_TIMEOUT,
@@ -1171,6 +1329,9 @@ impl McpHttpClient {
     }
 
     fn capture_session(&self, response: &Response) -> Result<()> {
+        if self.stateless() {
+            return Ok(());
+        }
         let Some(session_id) = response.headers().get("mcp-session-id") else {
             return Ok(());
         };
@@ -1214,6 +1375,26 @@ impl McpHttpClient {
             header::CONTENT_TYPE,
             header::HeaderValue::from_static("application/json"),
         );
+        let stateless = self.stateless() && expected_id.is_some();
+        if stateless {
+            let headers = self
+                .headers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("MCP header lock poisoned"))?;
+            let bindings = if message["method"] == "tools/call" {
+                let name = message["params"]["name"]
+                    .as_str()
+                    .context("missing MCP tool name")?;
+                headers
+                    .as_ref()
+                    .and_then(|h| h.get(name))
+                    .context("MCP tool no longer listed")?
+                    .as_slice()
+            } else {
+                &[]
+            };
+            stateless::mirror_request(&mut extra, message, bindings)?;
+        }
         let headers = self.request_headers(Some(&extra));
         let mut response = self
             .client
@@ -1255,6 +1436,19 @@ impl McpHttpClient {
                     detail,
                     www_authenticate: challenge,
                     refresh_error: None,
+                }
+                .into());
+            }
+            if (stateless && status.is_client_error()
+                || status == reqwest::StatusCode::BAD_REQUEST && message["method"] == "initialize")
+                && let Ok(value) = serde_json::from_str::<Value>(&body)
+                && value["jsonrpc"] == "2.0"
+                && let Some(code) = value["error"]["code"].as_i64()
+                && let Some(message) = value["error"]["message"].as_str()
+            {
+                return Err(McpRemoteError {
+                    code,
+                    message: message.to_owned(),
                 }
                 .into());
             }

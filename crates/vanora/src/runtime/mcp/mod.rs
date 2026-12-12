@@ -6,6 +6,7 @@
 mod auth;
 mod config_file;
 mod protocol;
+mod stateless;
 mod tools;
 mod transport;
 
@@ -296,6 +297,9 @@ pub struct McpServerConfig {
     pub tool_exposure: IndexMap<String, McpToolExposure>,
     #[serde(rename = "type", default)]
     pub transport_type: Option<String>,
+    /// Use "auto" to negotiate, or "2026-07-28" to skip initialize.
+    #[serde(default)]
+    pub protocol: Option<String>,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
@@ -1844,6 +1848,11 @@ fn validate_server_name(name: &str) -> Result<()> {
 fn validate_server(name: &str, server: &McpServerConfig) -> Result<()> {
     validate_server_name(name)?;
     configured_timeout(server)?;
+    if let Some(version) = server.protocol.as_deref()
+        && !matches!(version, "auto" | stateless::VERSION)
+    {
+        bail!("unsupported MCP protocol {version:?}");
+    }
     let transport_type = server.transport_type.as_deref();
     let is_http =
         server.url.is_some() || matches!(transport_type, Some("http" | "streamable-http"));

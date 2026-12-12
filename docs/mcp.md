@@ -73,6 +73,27 @@ warning so other servers continue loading. Transient startup failures (network,
 retried automatically. MCP servers are not inherited by subagents, and remote
 TUI tabs use the Core host's configuration.
 
+### Protocol versions
+
+Both transports accept `"protocol": "auto"` (the default) or
+`"protocol": "2026-07-28"` on a server entry. Automatic negotiation starts
+with `initialize` for compatibility with stateful servers. If the server
+rejects that method or selects the stateless revision, Vanora sends
+`server/discover`. A stdio server that exits or rejects discovery after that
+initial rejection gets one fresh start. A timeout or authentication failure
+during initialization does not trigger a protocol change.
+
+Set `"protocol": "2026-07-28"` to go straight to discovery. Each request then
+carries the protocol version, client identity and capabilities. A tool call
+or resource read may ask for more input, including the empty root list.
+Vanora allows at most 16 rounds and rejects unsupported input methods.
+
+Stateless HTTP requests carry `Mcp-Method`, `Mcp-Name` where applicable, and
+`Mcp-Param-*` headers for arguments annotated with `x-mcp-header`. A tool with
+invalid annotations is excluded. A header mismatch error (`-32020`) causes
+one refresh of the tool schemas and a retry with the new headers. Stateless
+servers use no session ID, GET stream or DELETE request.
+
 ### Transports and authentication
 
 **Stdio** launches commands directly without a shell. Relative `cwd` resolves
@@ -84,7 +105,7 @@ reconnects if needed. Child processes exit when the session ends.
 **Streamable HTTP** accepts `http` or `https` URLs, rejects redirects (so
 credentials stay on the configured origin), and expands `${NAME}` in `headers`
 (omitted from diagnostics). Responses may be `application/json` or
-`text/event-stream`, capped at 16 MiB per body or SSE event. On first use,
+`text/event-stream`, capped at 16 MiB per body or SSE event. For stateful servers,
 Vanora runs `initialize`, adopts the server's protocol version and optional
 `Mcp-Session-Id`, sends `notifications/initialized`, follows `tools/list`
 cursors, and registers tools as `mcp__<server>__<tool>`.
@@ -105,7 +126,7 @@ cursors, and registers tools as `mcp__<server>__<tool>`.
 
 ### Server-initiated messages and reconnects
 
-After initialization, Vanora opens a `GET` `text/event-stream` for HTTP servers
+After initialization, Vanora opens a `GET` `text/event-stream` for stateful HTTP servers
 and reconnects on drop with `Last-Event-ID` and exponential backoff (preserving
 the `POST` session). `405` disables the stream without retry; `401`/`403` uses
 the same `auth.provider` refresh path. A best-effort `DELETE` is sent on close.
@@ -192,7 +213,7 @@ These tools adopt the widest server-level exposure among visible resource
 servers (`direct` > `codemode` > `deferred`). CodeMode scripts receive raw
 structured results. Resource icons and MCP App resources (`ui://`,
 `text/html;profile=mcp-app`) are omitted. Resource reads/lists retry once on
-HTTP `408`, `429`, or `5xx`; MCP tool calls are not retried.
+HTTP `408`, `429`, or `5xx`. These statuses do not trigger retries of tool calls.
 
 ## Expose Vanora as an MCP server
 
