@@ -1981,7 +1981,7 @@ async fn resolve_command_config_value(config: &str) -> Option<String> {
     }
 
     let command = config.strip_prefix('!')?;
-    let value = execute_default_shell_command(command).await;
+    let value = execute_default_shell_command(command).await.ok().flatten();
     cache.insert(config.to_owned(), value.clone());
     value
 }
@@ -2000,30 +2000,24 @@ enum CommandInput {
     Prepared,
 }
 
-async fn execute_default_shell_command(command: &str) -> Option<String> {
+async fn execute_default_shell_command(command: &str) -> std::io::Result<Option<String>> {
     #[cfg(windows)]
     {
         if let Some((mut shell, input)) = configured_windows_bash(command) {
             match execute_shell_command(&mut shell, command, input).await {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                result => return result.ok().flatten(),
+                result => return result,
             }
         }
 
         let mut shell = default_windows_shell(command);
-        return execute_shell_command(&mut shell, command, CommandInput::Prepared)
-            .await
-            .ok()
-            .flatten();
+        execute_shell_command(&mut shell, command, CommandInput::Prepared).await
     }
     #[cfg(not(windows))]
     {
         let mut shell = Command::new("/bin/sh");
         shell.arg("-c");
-        execute_shell_command(&mut shell, command, CommandInput::Argument)
-            .await
-            .ok()
-            .flatten()
+        execute_shell_command(&mut shell, command, CommandInput::Argument).await
     }
 }
 
@@ -2148,6 +2142,7 @@ mod tests {
         assert_eq!(
             execute_default_shell_command(r#"printf '%s' 'a\\b' "x\"y""#)
                 .await
+                .expect("run the Git Bash credential command")
                 .as_deref(),
             Some(r#"a\\bx"y"#)
         );
