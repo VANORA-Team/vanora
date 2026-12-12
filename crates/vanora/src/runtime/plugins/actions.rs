@@ -34,6 +34,7 @@ pub(crate) type NotificationCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
 pub(crate) struct PluginActions {
     pub session_info: Value,
     pub session_messages: Arc<Mutex<Vec<Value>>>,
+    pub persistence: Option<crate::runtime::Persistence>,
     pub session_entries: Arc<Mutex<crate::runtime::storage::transcript::SessionSnapshot>>,
     pub model_info: Value,
     pub settings: Option<Arc<VanoraSettings>>,
@@ -90,6 +91,37 @@ impl PluginActions {
             "session.entries" => {
                 self.require_session_read(permissions)?;
                 self.session_entries()
+            }
+            "session.appendUsage" => {
+                if !permissions.append_usage {
+                    return Err(PluginError::new(
+                        PluginErrorCode::PermissionDenied,
+                        "plugin did not request appendUsage permission",
+                    ));
+                }
+                let data = usage_entry(params)?;
+                let session_id = self
+                    .session_entries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .id
+                    .to_string();
+                if self.session_info["id"] != session_id {
+                    return Err(PluginError::new(
+                        PluginErrorCode::InvalidState,
+                        "plugin session changed",
+                    ));
+                }
+                crate::runtime::append_session_entry(
+                    self.persistence.as_ref(),
+                    &self.session_entries,
+                    crate::runtime::session_read::MODEL_USAGE_ENTRY_KIND,
+                    data,
+                )
+                .map_err(|err| {
+                    PluginError::new(PluginErrorCode::Io, format!("record plugin usage: {err:#}"))
+                })?;
+                Ok(Value::Null)
             }
             "model.info" => Ok(self.model_info.clone()),
             "settings.get" => {
@@ -463,6 +495,72 @@ fn shell_quote_for(value: &str, kind: crate::runtime::tool_shell::ToolShellKind)
     }
 }
 
+fn usage_entry(params: Value) -> PluginResult<Value> {
+    #[derive(serde::Deserialize)]
+    struct Record {
+        kind: String,
+        provider: String,
+        model: String,
+        note: Option<String>,
+        usage: Value,
+    }
+
+    let record: Record = serde_json::from_value(params)
+        .map_err(|err| invalid(&format!("invalid usage record: {err}")))?;
+    if [&record.kind, &record.provider, &record.model]
+        .iter()
+        .any(|s| s.trim().is_empty())
+    {
+        return Err(invalid("usage requires a kind, provider and model"));
+    }
+    // Keep only billing fields and normalize native provider counts to the session format.
+    let mut usage = json!({});
+    for (field, native) in [
+        ("input", "input_tokens"),
+        ("output", "output_tokens"),
+        ("cacheRead", "cache_read_tokens"),
+        ("cacheWrite", "cache_write_tokens"),
+        ("cacheWrite1h", "cache_write_1h_tokens"),
+        ("reasoning", "reasoning_tokens"),
+        ("imageOutput", "image_output_tokens"),
+        ("totalTokens", "total_tokens"),
+    ] {
+        if let Some(count) = record.usage.get(field).or_else(|| record.usage.get(native)) {
+            usage[field] = json!(
+                count
+                    .as_u64()
+                    .ok_or_else(|| invalid("usage counts must be nonnegative integers"))?
+            );
+        }
+    }
+    if usage.get("input").is_none() || usage.get("output").is_none() {
+        return Err(invalid("usage requires input and output token counts"));
+    }
+    if let Some(cost) = record.usage.get("cost").filter(|value| !value.is_null()) {
+        if cost.get("total").is_none() {
+            return Err(invalid("usage cost requires a total"));
+        }
+        for key in ["input", "output", "cacheRead", "cacheWrite", "total"] {
+            if let Some(amount) = cost.get(key) {
+                if amount
+                    .as_f64()
+                    .is_none_or(|value| !value.is_finite() || value < 0.0)
+                {
+                    return Err(invalid("usage costs must be finite and nonnegative"));
+                }
+                usage["cost"][key] = amount.clone();
+            }
+        }
+        if let Some(flag) = cost["totalFromProvider"].as_bool() {
+            usage["cost"]["totalFromProvider"] = json!(flag);
+        }
+    }
+    Ok(json!({
+        "reason": "plugin", "kind": record.kind, "note": record.note,
+        "provider": record.provider, "modelId": record.model, "usage": usage,
+    }))
+}
+
 fn invalid(message: &str) -> PluginError {
     PluginError::new(PluginErrorCode::InvalidParams, message)
 }
@@ -478,6 +576,7 @@ mod tests {
         PluginActions {
             session_info: json!({ "id": "s1" }),
             session_messages: Arc::new(Mutex::new(Vec::new())),
+            persistence: None,
             session_entries: Arc::new(Mutex::new(
                 crate::runtime::storage::transcript::SessionSnapshot {
                     id: crate::runtime::storage::transcript::SessionId::new(),

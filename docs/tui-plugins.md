@@ -163,6 +163,29 @@ declarations and session state:
 | `recentMessages` | `"permissions": { "session": "read" }` and `"session.recentMessages"` in `ui.tui.capabilities` (or `permissions.tui`) | Reads up to `limit` (max `50`, `<= 64 KiB` UTF-8) recent visible `user`/`assistant` messages (`[{ "role": "user" \| "assistant", "text": "..." }]`), excluding thinking blocks and synthetic shell metadata. |
 | `draftInsert` / `{ "kind": "draft.insert", "text": "..." }` | `"draft.insert"` in `ui.tui.capabilities` (or `permissions.tui`) | Allowed only during direct user interaction (`tui-init` or user-driven `tui-update`) in writable sessions; rejected on async result delivery. Strips terminal escape/control sequences, inserts at the cursor (undoable), and does not auto-submit. |
 
+### Reporting model usage from a backend plugin
+
+For model calls billed outside Vanora, declare `"permissions": { "appendUsage": true }`
+in the manifest. A WebAssembly backend can then call
+`host::session::append_usage(&record)`. A process backend sends the record as
+the parameters of `session.appendUsage`. Both use the same format.
+
+```json
+{
+  "kind": "subagent",
+  "provider": "example",
+  "model": "small",
+  "note": "repository search",
+  "usage": { "input": 21, "output": 7, "cacheRead": 12, "cost": { "total": 0.25 } }
+}
+```
+
+Report input and output token counts separately from optional `cacheRead` and
+`cacheWrite` counts. The optional `cost.total` is in US dollars. Each report
+adds to the model’s session totals and stays out of conversation history.
+Avoid reporting calls Vanora already counted. Read-only views and TUI panel
+callbacks cannot submit usage. Session read permission alone grants no write access.
+
 ## Reloading and `/trust`
 
 `/reload` unloads current TUI plugin registrations, closes open plugin panels,

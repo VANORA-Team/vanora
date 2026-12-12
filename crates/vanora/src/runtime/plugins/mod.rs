@@ -618,6 +618,9 @@ pub struct PluginPermissions {
     pub exec: bool,
     #[serde(default)]
     pub session: SessionAccess,
+    /// Allows a plugin to report independently billed model calls.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub append_usage: bool,
     #[serde(default)]
     pub tools: Vec<String>,
     #[serde(default)]

@@ -756,6 +756,7 @@ while True:
                 "mode": "headless"
             }),
             session_messages: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            persistence: None,
             session_entries: std::sync::Arc::new(std::sync::Mutex::new(
                 crate::runtime::storage::transcript::SessionSnapshot {
                     id: crate::runtime::storage::transcript::SessionId::new(),

@@ -324,6 +324,15 @@ impl HostBridge for WasmHostBridge {
                 "info" | "session.info" => "session.info",
                 "messages" | "session.messages" => "session.messages",
                 "entries" | "session.entries" => "session.entries",
+                // Reuse the existing operation transport so older components remain compatible.
+                "appendUsage" | "session.appendUsage" => {
+                    if self.view_only {
+                        return Err(WasmError::permission_denied(
+                            "cannot report usage in a read-only session",
+                        ));
+                    }
+                    "session.appendUsage"
+                }
                 other => {
                     return Err(WasmError::unsupported(format!(
                         "unsupported session-read op '{other}'"
@@ -1387,4 +1396,97 @@ fn write_plugin_leaf(
     }
     fs::write(target, bytes)
         .map_err(|err| WasmError::io_error(format!("cannot write {}: {err}", target.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{
+        AgentSession, CancellationToken, SessionStore,
+        session_tree::branch_navigation_tests::run_config,
+    };
+
+    // Only an invocation bound to a real session exercises both the bridge permissions
+    // and the accounting seen by a reader after the process exits.
+    #[tokio::test]
+    async fn plugin_usage_requires_write_access_and_stays_out_of_conversation_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let store = SessionStore::from_data_dir(root);
+        let session = AgentSession::create(run_config(root), store.clone()).unwrap();
+        session.persist_pending_for_test().unwrap();
+        let id = session.session_id().unwrap();
+        let mut bridge = WasmHostBridge {
+            plugin_id: PluginId("usage-fixture".into()),
+            permissions: serde_json::from_value(json!({"session":"read"})).unwrap(),
+            requires: Vec::new(),
+            config_json: Arc::default(),
+            cwd: root.to_owned(),
+            session_id: id.to_string(),
+            view_only: false,
+            actions: Some(session.plugin_actions(&CancellationToken::new())),
+            kv_store: None,
+            fallback_kv_dir: root.to_owned(),
+            dynamic_workspace_kv: Mutex::new(None),
+            snapshot_rx: None,
+            bound_services: Arc::default(),
+        };
+        let record = json!({
+            "kind":"subagent", "note":"explorer", "provider":"fixture", "model":"child",
+            "usage":{"input":21, "output":7, "cacheRead":12, "cost":{"total":0.25}}
+        });
+        let encoded = record.to_string();
+        assert_eq!(
+            bridge
+                .session_read("appendUsage", &encoded)
+                .await
+                .unwrap_err()
+                .code,
+            WasmErrorCode::PermissionDenied
+        );
+        bridge.permissions = serde_json::from_value(json!({"appendUsage":true})).unwrap();
+        bridge.view_only = true;
+        assert_eq!(
+            bridge
+                .session_read("appendUsage", &encoded)
+                .await
+                .unwrap_err()
+                .code,
+            WasmErrorCode::PermissionDenied
+        );
+        bridge.view_only = false;
+        let mut invalid = record.clone();
+        invalid["usage"]["cost"]["total"] = json!(-1);
+        assert_eq!(
+            bridge
+                .session_read("appendUsage", &invalid.to_string())
+                .await
+                .unwrap_err()
+                .code,
+            WasmErrorCode::InvalidParams
+        );
+        bridge.session_read("appendUsage", &encoded).await.unwrap();
+        let resumed = AgentSession::resume(run_config(root), store, id).unwrap();
+        let stats = resumed.session_stats();
+        assert_eq!(stats.tokens.total, 40);
+        assert_eq!(stats.cost_by_model["fixture/child"], 0.25);
+        assert_eq!(stats.total_messages, 0);
+        assert!(
+            resumed
+                .session_read_handle()
+                .unwrap()
+                .load_flat()
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+
+        let memory = AgentSession::new(run_config(root)).unwrap();
+        let actions = memory.plugin_actions(&CancellationToken::new());
+        actions
+            .call("session.appendUsage", record, &bridge.permissions)
+            .await
+            .unwrap();
+        assert_eq!(memory.session_stats().cost, 0.25);
+    }
 }

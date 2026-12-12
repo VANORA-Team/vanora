@@ -1078,6 +1078,7 @@ impl AgentSession {
                 "mode": "tui",
             }),
             session_messages: Arc::new(Mutex::new(messages)),
+            persistence: self.persistence.clone(),
             session_entries: Arc::clone(&self.read_snapshot),
             model_info: model,
             settings: self.settings.clone(),

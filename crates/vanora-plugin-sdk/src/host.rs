@@ -181,7 +181,7 @@ pub mod tools {
     }
 }
 
-/// Read-only inspection of the active Vanora session.
+/// Inspect the active session and report usage from plugin model calls.
 pub mod session {
     use serde_json::{Value, json};
 
@@ -196,6 +196,12 @@ pub mod session {
         serde_json::from_str(&raw).map_err(|error| {
             PluginError::runtime_error(format!("decode session-read response: {error}"))
         })
+    }
+
+    /// Record an independently billed model call in session statistics.
+    /// The manifest must grant `permissions.appendUsage` to a writable session.
+    pub fn append_usage(record: &Value) -> PluginResult<()> {
+        read("appendUsage", record).map(|_| ())
     }
 
     /// Fetch high-level metadata for the active session.
