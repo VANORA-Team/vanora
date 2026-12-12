@@ -649,8 +649,8 @@ impl SettingsRow {
             Self::CompactionThreshold => "Auto-compact threshold",
             Self::AutoRetry => "Auto-retry",
             Self::TaskCompletionNotifications => "Task completion notifications",
-            Self::SteeringMode => "Steering mode",
-            Self::FollowUpMode => "Follow-up mode",
+            Self::SteeringMode => "Steering batch size",
+            Self::FollowUpMode => "Follow-up batch size",
             Self::Transport => "Transport",
             Self::HttpIdleTimeout => "HTTP idle timeout",
             Self::EditorPadding => "Editor padding",
@@ -709,11 +709,9 @@ impl SettingsRow {
                 "Notify when a task settles: always, in the background, or never"
             }
             Self::SteeringMode => {
-                "Queued steering: one-at-a-time delivers one message, all delivers the whole queue"
+                "Apply one steering message at a time or all pending steering messages together"
             }
-            Self::FollowUpMode => {
-                "Queued follow-ups: one-at-a-time delivers one message, all delivers the whole queue"
-            }
+            Self::FollowUpMode => "Send one follow-up at a time or all pending follow-ups together",
             Self::Transport => "Preferred transport for providers that support multiple transports",
             Self::HttpIdleTimeout => {
                 "Maximum idle gap while waiting for HTTP headers or body chunks. Disable for local models that pause longer than five minutes."

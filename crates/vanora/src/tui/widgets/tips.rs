@@ -212,9 +212,11 @@ static TIPS: &[TipSpec] = &[
         pool: Running,
         filter: TipFilter::WRITE,
         segments: &[
-            Text("Send a message while running (or "),
+            Text("Press "),
+            Key(keymap::INPUT_SUBMIT),
+            Text(" or "),
             Code("/steer"),
-            Text(") to redirect the next turn."),
+            Text(" to interrupt a reply and redirect the task."),
         ],
     },
     TipSpec {
@@ -223,9 +225,9 @@ static TIPS: &[TipSpec] = &[
         segments: &[
             Text("Press "),
             Key(keymap::MESSAGE_FOLLOW_UP),
-            Text(" (or "),
+            Text(" or "),
             Code("/follow-up"),
-            Text(") to queue work after this turn."),
+            Text(" to queue work for later."),
         ],
     },
     TipSpec {
@@ -252,7 +254,7 @@ static TIPS: &[TipSpec] = &[
         pool: Running,
         filter: TipFilter::WRITE,
         segments: &[
-            Text("Set Steering and Follow-up delivery modes anytime in "),
+            Text("Set steering and follow-up batch sizes in "),
             Code("/settings"),
             Text("."),
         ],

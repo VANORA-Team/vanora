@@ -3171,10 +3171,11 @@ fn two_steering_submissions_are_accepted_before_the_first_is_acknowledged() {
     assert!(queue_steer_prompt(&mut app, &queue_tx, false));
 
     assert_eq!(app.pending_queue_inputs.len(), 2);
-    assert_eq!(app.status, "Queueing Steering input…");
     assert!(app.prompt.is_empty(), "both submissions leave the editor");
     let first = queue_rx.try_recv().expect("the first request is sent");
     let second = queue_rx.try_recv().expect("the second request is sent");
+    assert!(matches!(first.mode, QueueInputMode::Steer));
+    assert!(matches!(second.mode, QueueInputMode::Steer));
     assert_eq!(first.message, "first");
     assert_eq!(second.message, "second");
 }

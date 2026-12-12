@@ -55,7 +55,9 @@ vanora serve --listen 127.0.0.1:7717 --im   # Multi-session server + IM bridge
 
 ### 01 · Keep working while the agent works
 
-You never have to freeze and wait for a turn to finish. Keep drafting your next message, send **Steer** or **Follow-up** turns, `/fork` into a new tab, or queue `/model` and `/thinking` changes for the next pass. Need a quick answer without cluttering the conversation? `/btw` opens a side card that reuses the session's prompt cache without writing to history.
+While Vanora is working, press **Enter** or use `/steer` to redirect the current task. Vanora cuts short a streaming reply and sends your update in a new model request. Active tools finish first. To queue a message for after the current task, use `/follow-up` or press **Alt+Enter** (**Ctrl+Q** on Windows and WSL).
+
+You can also `/fork` into a new tab or queue `/model` and `/thinking` changes for the next pass. Need a quick answer without cluttering the conversation? `/btw` opens a side card that reuses the session's prompt cache without writing to history.
 
 ![Answering a quick side question with /btw while the agent keeps working in the background, without interrupting the main task.](assets/screenshots/tui-workspace-btw.gif)
 

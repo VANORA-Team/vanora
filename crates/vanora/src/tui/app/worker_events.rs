@@ -204,12 +204,12 @@ impl App {
                 }
                 if let Some(error) = error {
                     self.status = format!(
-                        "Queue mode change failed: {}",
+                        "Could not change batch size · {}",
                         sanitize_terminal_text(&error)
                     );
                 } else if announce && self.queue_modes_initialized {
                     self.status = format!(
-                        "Queue modes · steering {} · follow-up {}",
+                        "Batch sizes · steering {} · follow-up {}",
                         queue_mode_label(self.steering_mode),
                         queue_mode_label(self.follow_up_mode)
                     );
@@ -1290,11 +1290,20 @@ impl App {
                     self.status = self.with_uncertain_session_status(self.status.clone());
                 } else {
                     let status = match request.mode {
+                        QueueInputMode::Steer
+                            if self
+                                .transcript
+                                .tool_details
+                                .values()
+                                .any(|tool| !tool.finished) =>
+                        {
+                            "Steering received · waiting for active tools".to_owned()
+                        }
                         QueueInputMode::Steer => {
-                            "Steering queued · delivered before the next model request".to_owned()
+                            "Steering received · updating current task".to_owned()
                         }
                         QueueInputMode::FollowUp => {
-                            "Follow-up queued · runs after current work and steering".to_owned()
+                            "Follow-up queued · runs after the current task".to_owned()
                         }
                     };
                     self.status = self.with_uncertain_session_status(status);

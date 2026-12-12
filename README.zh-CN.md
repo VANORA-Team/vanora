@@ -54,7 +54,9 @@ vanora serve --listen 127.0.0.1:7717 --im   # 多会话服务端 + IM 桥接
 
 ### 01 · Agent 干活时，你不需要停下来干等
 
-不用盯着进度条发呆。Agent 运行期间照常写下一条草稿、发 **Steer（立即转向）** 或 **Follow-up（排队续接）**、用 `/fork` 开新标签页，或把 `/model` 和 `/thinking` 切换排到下一轮生效。临时想顺手问一句、又不想打乱主对话？敲 `/btw` 就能在浮窗里直接问，复用当前上下文缓存，也不写入对话历史。
+Agent 工作时，按 **Enter** 或用 `/steer` 调整当前任务。Vanora 会中断正在生成的回复，带上补充消息重新请求模型。如果工具正在执行，会先等它完成。要等当前任务完成后再处理新消息，用 `/follow-up` 或按 **Alt+Enter**（Windows 和 WSL 下为 **Ctrl+Q**）。
+
+也可以用 `/fork` 开新标签页，或把 `/model` 和 `/thinking` 切换排到下一轮生效。临时想顺手问一句、又不想打乱主对话？敲 `/btw` 就能在浮窗里直接问，复用当前上下文缓存，也不写入对话历史。
 
 ![Agent 干活时用 /btw 浮窗顺手提问，不打断当前任务也不写入主对话。](assets/screenshots/tui-workspace-btw.gif)
 

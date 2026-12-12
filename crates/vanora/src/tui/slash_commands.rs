@@ -602,7 +602,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .message_only(),
     Command::new(
         "follow-up",
-        "Queue a follow-up message while the agent is running",
+        "Queue a message for after the current task",
         "<message>",
         Session(|ctx, prompt, args| queue_input(ctx, prompt, args, QueueInputMode::FollowUp)),
     )
@@ -897,7 +897,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .arguments(Values(&["close"])),
     Command::new(
         "steer",
-        "Steer the current turn",
+        "Redirect the current task and interrupt a streaming reply",
         "<message>",
         Session(|ctx, prompt, args| queue_input(ctx, prompt, args, QueueInputMode::Steer)),
     )

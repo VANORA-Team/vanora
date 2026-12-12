@@ -3872,7 +3872,7 @@ pub(crate) fn handle_tui_queue_mode_command(
 ) -> bool {
     if app.is_view_only() {
         app.status = format!(
-            "View-only guest · {} mode changes are disabled",
+            "View-only guest · {} batch size changes are disabled",
             mode.label()
         );
         return true;
@@ -3886,20 +3886,16 @@ pub(crate) fn handle_tui_queue_mode_command(
         app.steering_mode = status.steering_mode;
         app.follow_up_mode = status.follow_up_mode;
         app.queue_modes_initialized = true;
-        app.status = format!(
-            "{} mode: {} · queued messages use the updated boundary",
-            mode.label(),
-            queue_mode_label(value)
-        );
+        app.status = format!("{} batch size · {}", mode.label(), queue_mode_label(value));
         return true;
     }
     match setting_tx.send(SessionSettingRequest::QueueMode { mode, value }) {
         Ok(()) => {
-            app.status = format!("{} mode: {}…", mode.label(), queue_mode_label(value));
+            app.status = format!("{} batch size · {}…", mode.label(), queue_mode_label(value));
         }
         Err(_) => {
             app.status = format!(
-                "Session unavailable · {} mode change was not sent",
+                "Session unavailable · {} batch size change was not sent",
                 mode.label()
             );
         }
@@ -5399,7 +5395,11 @@ pub(crate) fn send_tui_queued_input(
             app.pending_image_source_bytes = 0;
             app.exit_prompt_history_browsing();
             app.reset_prompt_undo_after_submit();
-            app.status = format!("Queueing {} input…", mode.label());
+            app.status = match mode {
+                QueueInputMode::Steer => "Sending steering message…",
+                QueueInputMode::FollowUp => "Queuing follow-up…",
+            }
+            .to_owned();
         }
         Err(_) => {
             app.status = "Session unavailable · queued input was not sent".to_owned();
@@ -5431,8 +5431,7 @@ pub(crate) fn queue_follow_up_prompt(
     )
 }
 
-/// Queue a steering message for the current turn. Pi's Enter while streaming
-/// uses the steer queue; Alt+Enter remains the follow-up queue.
+/// Send a message to redirect the current task.
 pub(crate) fn queue_steer_prompt(
     app: &mut App,
     queue_tx: &mpsc::UnboundedSender<QueuedInputRequest>,
@@ -5443,7 +5442,7 @@ pub(crate) fn queue_steer_prompt(
     }
     let message = app.expanded_prompt().trim().to_owned();
     if message.is_empty() && app.pending_images.is_empty() {
-        app.status = "Type a steering message or attach an image before queueing".to_owned();
+        app.status = "Type a steering message or attach an image before sending".to_owned();
         return true;
     }
     send_tui_queued_input(

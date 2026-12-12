@@ -375,7 +375,7 @@ impl App {
                                     .join("\n")
                             })
                             .unwrap_or_default();
-                        if !text.trim().is_empty() {
+                        if message["stopReason"] != "steered" && !text.trim().is_empty() {
                             self.last_assistant_text = Some(text);
                             self.notification_assistant_text = self.last_assistant_text.clone();
                         }
@@ -661,7 +661,9 @@ impl App {
                         self.last_turn_cache_read_tokens = Some(usage.cache_read_tokens);
                     }
                 }
-                if let Some(message) = error_message {
+                if stop_reason.as_deref() == Some("steered") {
+                    self.status = "Updating current task…".to_owned();
+                } else if let Some(message) = error_message {
                     if stop_reason.as_deref() == Some("aborted") {
                         crate::tui::append_interrupted_notice(&mut self.transcript, Some(&message));
                         self.status = "Interrupted · enter another prompt".to_owned();
