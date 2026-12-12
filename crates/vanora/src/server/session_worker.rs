@@ -878,6 +878,7 @@ fn handle_live_permissions(
     request: WorkerRpcRequest,
     control: &crate::runtime::SessionPermissionControl,
     events: &SessionEventHub,
+    reader: Option<&SessionReadHandle>,
 ) -> Option<WorkerRpcRequest> {
     let (id, name, result) = match &request.record {
         RpcInputRecord::Command(RpcCommand::SetPermissionPreset { id, preset }) => (
@@ -917,6 +918,7 @@ fn handle_live_permissions(
                     json!({
                         "preset": rpc_preset,
                         "permission": rpc_settings,
+                        "sandboxCapabilities": reader.and_then(SessionReadHandle::sandbox_capabilities),
                     })
                 }),
         ),
@@ -1321,6 +1323,7 @@ async fn handle_idle_command(
                 Some(json!({
                     "preset": rpc_permission_preset(agent.permission_preset()),
                     "permission": rpc_permission_settings(agent.permission_axes()),
+                    "sandboxCapabilities": agent.sandbox_capabilities(),
                 })),
             ))),
             Err(error) => Ok(Some(failure(id, "set_permissions", format!("{error:#}")))),
@@ -1386,6 +1389,7 @@ async fn handle_idle_command(
                     .map_err(|error| format!("serialize plan state: {error}"))?,
                 permission_preset: Some(rpc_permission_preset(agent.permission_preset())),
                 permission: Some(rpc_permission_settings(agent.permission_axes())),
+                sandbox_capabilities: agent.sandbox_capabilities(),
                 participants: {
                     let participants = events.participants();
                     (!participants.is_empty()).then_some(participants)
@@ -1632,7 +1636,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
                     let Some(request) = request.handle_snapshot(session_reader, queue, events)
                         .and_then(|request| handle_host_coordination_reply(request, pending, events))
                         .and_then(|request| answer_subagent_control(request, &subagent_control))
-                        .and_then(|request| handle_live_permissions(request, &permission_control, events))
+                        .and_then(|request| handle_live_permissions(request, &permission_control, events, session_reader))
                         .and_then(|request| defer_runtime_request(request, deferred_runtime)) else {
                             continue;
                         };

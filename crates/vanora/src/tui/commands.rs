@@ -2672,6 +2672,7 @@ pub(crate) fn handle_tui_sandbox_command(
     app: &mut App,
     tab_id: usize,
     remote: Option<(&RemoteServerClient, &str)>,
+    reader: Option<&SessionReadHandle>,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     prompt: &str,
 ) -> bool {
@@ -2735,17 +2736,26 @@ pub(crate) fn handle_tui_sandbox_command(
     app.status = "Checking the sandbox…".to_owned();
     clear_submitted_command(app, prompt);
     let event_tx = event_tx.clone();
+    let reader = reader.cloned();
     tokio::spawn(async move {
-        let (markdown, status) = local_sandbox_status(&workspace).await;
+        let (markdown, status) = local_sandbox_status(&workspace, reader.as_ref()).await;
         let _ = event_tx.send((tab_id, UiEvent::SandboxCommandFinished { markdown, status }));
     });
     true
 }
 
-async fn local_sandbox_status(workspace: &Path) -> (Option<String>, String) {
+async fn local_sandbox_status(
+    workspace: &Path,
+    reader: Option<&SessionReadHandle>,
+) -> (Option<String>, String) {
     match crate::runtime::sandbox_admin::SandboxAdmin::from_environment() {
         Ok(admin) => {
-            let report = admin.status(workspace).await.report();
+            let status = admin.status(workspace).await;
+            let report = status.session_report(
+                reader
+                    .and_then(SessionReadHandle::sandbox_capabilities)
+                    .as_ref(),
+            );
             (Some(report.markdown), report.headline)
         }
         Err(error) => (

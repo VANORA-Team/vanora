@@ -358,11 +358,15 @@ async fn export_html_rpc_requires_owner_writable_permissions_and_html_extension(
         }))
         .await
         .expect("set custom read-only sandbox");
-    assert!(
-        next_response_with_id(&mut owner_reader, "set-custom-ro")
-            .await
-            .success
-    );
+    let reply = next_response_with_id(&mut owner_reader, "set-custom-ro").await;
+    assert!(reply.success);
+    if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+        let data = reply.data.expect("applied permission settings");
+        assert_eq!(
+            data["sandboxCapabilities"]["effective"]["mode"],
+            "read-only"
+        );
+    }
     owner_writer
         .send_record(RpcInputRecord::Command(RpcCommand::ExportHtml {
             id: Some("custom-ro-export".to_owned()),

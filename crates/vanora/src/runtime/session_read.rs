@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -36,6 +36,7 @@ pub struct SessionReadHandle {
     pub(crate) working_directory: PathBuf,
     pub(crate) compaction_active: Arc<AtomicBool>,
     pub(crate) image_auto_resize: ImageAutoResizeHandle,
+    pub(crate) sandbox_capabilities: Arc<RwLock<Option<Value>>>,
 }
 
 /// Shared control of image resizing for one session's provider requests.
@@ -745,7 +746,17 @@ impl SessionReadHandle {
     /// Inspect the Core host's sandbox readiness for this session's workspace.
     pub async fn sandbox_host_status(&self) -> Result<crate::protocol::SandboxHostStatus> {
         let admin = crate::runtime::sandbox_admin::SandboxAdmin::from_environment()?;
-        Ok(admin.status(self.working_directory()).await.report())
+        let status = admin.status(self.working_directory()).await;
+        Ok(status.session_report(self.sandbox_capabilities().as_ref()))
+    }
+
+    /// A saved transcript cannot establish what the live executor permits.
+    /// Read the shared snapshot even while the session worker owns the agent.
+    pub fn sandbox_capabilities(&self) -> Option<Value> {
+        self.sandbox_capabilities
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Return shared access to the resizing option, including during a model turn.
@@ -1485,6 +1496,7 @@ mod tests {
                 working_directory: directory.path().to_path_buf(),
                 compaction_active: Arc::new(AtomicBool::new(false)),
                 image_auto_resize: crate::runtime::ImageAutoResizeHandle::new(true, None),
+                sandbox_capabilities: Default::default(),
             };
             for path in [&session_path, &session_path.with_extension("lock")] {
                 let error = reader.export_html(path.to_str()).unwrap_err();
@@ -1525,6 +1537,7 @@ mod tests {
             working_directory: directory.path().to_path_buf(),
             compaction_active: Arc::new(AtomicBool::new(false)),
             image_auto_resize: crate::runtime::ImageAutoResizeHandle::new(true, None),
+            sandbox_capabilities: Default::default(),
         };
 
         let path = reader.export_jsonl(Some("export.jsonl")).unwrap();
@@ -1569,6 +1582,7 @@ mod tests {
             working_directory: PathBuf::from("."),
             compaction_active: Arc::new(AtomicBool::new(false)),
             image_auto_resize: crate::runtime::ImageAutoResizeHandle::new(true, None),
+            sandbox_capabilities: Default::default(),
         };
 
         let error = reader.export_jsonl(Some("export.jsonl")).unwrap_err();
@@ -1639,6 +1653,7 @@ mod tests {
             working_directory: PathBuf::from("."),
             compaction_active: Arc::new(AtomicBool::new(false)),
             image_auto_resize: crate::runtime::ImageAutoResizeHandle::new(true, None),
+            sandbox_capabilities: Default::default(),
         };
 
         let full = reader.load_flat().unwrap();

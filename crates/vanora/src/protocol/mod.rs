@@ -1028,6 +1028,10 @@ pub struct RpcSessionState {
     /// The axes in force; present when the runtime reports them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission: Option<PermissionSettings>,
+    /// Effective session capabilities reported by the command execution host.
+    /// Missing on older servers and when no live report is available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_capabilities: Option<Value>,
     /// Currently connected participants in a shared server session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub participants: Option<Vec<SessionParticipant>>,

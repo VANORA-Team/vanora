@@ -705,7 +705,7 @@ async fn sandbox_status_is_the_only_subcommand_and_requires_a_connected_remote_s
         "/sandbox status extra",
     ] {
         assert!(handle_tui_sandbox_command(
-            &mut app, 1, None, &event_tx, prompt
+            &mut app, 1, None, None, &event_tx, prompt
         ));
         assert!(!app.sandbox_command_pending);
         assert!(event_rx.try_recv().is_err());
@@ -715,6 +715,7 @@ async fn sandbox_status_is_the_only_subcommand_and_requires_a_connected_remote_s
     assert!(handle_tui_sandbox_command(
         &mut app,
         1,
+        None,
         None,
         &event_tx,
         "/sandbox status"
@@ -727,6 +728,7 @@ async fn sandbox_status_is_the_only_subcommand_and_requires_a_connected_remote_s
         &mut app,
         1,
         Some((&client, "remote-session")),
+        None,
         &event_tx,
         "/sandbox status"
     ));

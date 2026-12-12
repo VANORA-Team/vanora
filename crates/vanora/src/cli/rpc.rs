@@ -89,6 +89,8 @@ struct JsonlRpcSessionState {
     permission_preset: Option<RpcPermissionPreset>,
     #[serde(skip_serializing_if = "Option::is_none")]
     permission: Option<PermissionSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sandbox_capabilities: Option<serde_json::Value>,
 }
 
 struct PendingNewSession {
@@ -1299,6 +1301,7 @@ async fn handle_idle_command(
                     Some(json!({
                         "preset": rpc_permission_preset(agent.permission_preset()),
                         "permission": rpc_permission_settings(agent.permission_axes()),
+                        "sandboxCapabilities": agent.sandbox_capabilities(),
                     })),
                 ),
             ),
@@ -2304,6 +2307,7 @@ fn session_read_response(
                         todos: snapshot.todos,
                         permission_preset,
                         permission,
+                        sandbox_capabilities: reader.sandbox_capabilities(),
                     })?)
                 }),
             )

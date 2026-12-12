@@ -9,6 +9,7 @@ pub use live_goal::{GoalActionResult, SessionGoalControl, goal_action_starts_run
 /// A headless conversation runtime. Frontends own presentation and send prompts
 /// through this object; conversation state remains in the shared core.
 pub struct AgentSession {
+    sandbox_capabilities: Arc<std::sync::RwLock<Option<serde_json::Value>>>,
     pub(crate) provider: provider::ProviderClient,
     /// Credential kind resolved for the session's provider, such as `oauth` or
     /// `api_key`. `None` when nothing records it, such as an explicit API key.
@@ -132,6 +133,8 @@ pub(crate) fn excluded_matches(
 /// Apply permission settings while an operation owns the session.
 #[derive(Clone)]
 pub struct SessionPermissionControl {
+    sandbox_capabilities: Arc<std::sync::RwLock<Option<serde_json::Value>>>,
+    interactive: bool,
     state: Arc<Mutex<ActivePermissionState>>,
     persistence: Option<Persistence>,
     read_snapshot: Arc<Mutex<crate::runtime::storage::transcript::SessionSnapshot>>,
@@ -179,6 +182,11 @@ impl SessionPermissionControl {
                 self.computer_use.stop();
                 permission.approval_lifetime.cancel();
             }
+            *self
+                .sandbox_capabilities
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                permission.sandbox_capabilities(self.interactive);
             state.permission = permission.clone();
             state.changed = true;
         }
@@ -214,6 +222,11 @@ impl SessionPermissionControl {
                 permission.revoke_session_grants(grants);
             }
         }
+        *self
+            .sandbox_capabilities
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            permission.sandbox_capabilities(self.interactive);
         state.permission = permission.clone();
         changed
     }
@@ -595,6 +608,9 @@ impl AgentSession {
             session_search_enabled: false,
             permission_mode: legacy_permission_mode,
             initial_permission_axes: permission.axes,
+            sandbox_capabilities: Arc::new(std::sync::RwLock::new(
+                permission.sandbox_capabilities(false),
+            )),
             live_permissions: None,
             permission,
             tool_execution_mode: config.tool_execution_mode,
@@ -1622,6 +1638,7 @@ impl AgentSession {
                     .map(|persistence| persistence.store.clone()),
             });
         Some(SessionReadHandle {
+            sandbox_capabilities: Arc::clone(&self.sandbox_capabilities),
             source,
             working_directory: self.tool_dir.clone(),
             compaction_active: Arc::clone(&self.compaction_active),
@@ -1651,6 +1668,24 @@ impl AgentSession {
         self.redactor.register_secret(secret.as_ref());
     }
 
+    /// Read the execution host's current sandbox report, including any
+    /// permission update made while a turn owns the session.
+    pub fn sandbox_capabilities(&self) -> Option<serde_json::Value> {
+        self.sandbox_capabilities
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn publish_sandbox_capabilities(&self) {
+        *self
+            .sandbox_capabilities
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self
+            .permission
+            .sandbox_capabilities(self.interaction.is_some());
+    }
+
     /// Propagate the current multi-user privacy enforcement flag to permissions,
     /// tool filesystem, and command executor.
     pub(crate) fn sync_multi_user_privacy(&mut self) {
@@ -1658,6 +1693,7 @@ impl AgentSession {
         self.permission.multi_user_privacy = enforced;
         self.tool_workspace.set_privacy_filter(enforced);
         self.command_executor.set_strip_sensitive_env(enforced);
+        self.publish_sandbox_capabilities();
     }
 
     /// Attach a frontend that can answer `ask` and permission requests.
@@ -1669,12 +1705,14 @@ impl AgentSession {
                 .attach_queue(self.queue.clone())
                 .with_multi_user(Arc::clone(&self.multi_user), Arc::clone(&self.redactor)),
         );
+        self.publish_sandbox_capabilities();
     }
 
     /// Detach the interaction frontend. Any subsequent user or permission
     /// request fails closed.
     pub fn clear_interaction_client(&mut self) {
         self.interaction = None;
+        self.publish_sandbox_capabilities();
     }
 
     /// Replace the filesystem used by the built-in read, write, and edit tools.
@@ -1848,6 +1886,7 @@ impl AgentSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = executor;
         self.command_executor_sandbox_mode = self.permission.effective_sandbox_mode();
         update_command_confinement(&mut self.permission, self.command_executor.as_ref());
+        self.publish_sandbox_capabilities();
     }
 
     /// Rebuild the command executor for the session's effective sandbox mode.
@@ -1949,6 +1988,8 @@ impl AgentSession {
     pub fn begin_live_permissions(&mut self) -> SessionPermissionControl {
         debug_assert!(self.live_permissions.is_none());
         let control = SessionPermissionControl {
+            sandbox_capabilities: Arc::clone(&self.sandbox_capabilities),
+            interactive: self.interaction.is_some(),
             state: Arc::new(Mutex::new(ActivePermissionState {
                 permission: self.permission.clone(),
                 changed: false,

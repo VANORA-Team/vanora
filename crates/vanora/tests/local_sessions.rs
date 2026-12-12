@@ -894,7 +894,21 @@ async fn rpc_get_state_reports_session_file_and_in_memory_identity() {
     );
     assert_eq!(state["thinkingLevel"], "off");
 
-    let memory = project.rpc_state(&["--no-session"]).await;
+    // An in-memory session must report live permissions without a saved transcript.
+    let records = project
+        .rpc_records(
+            &["--no-session"],
+            br#"{"type":"set_permissions","id":"restrict","sandboxMode":"read-only"}
+{"type":"get_state","id":"memory"}
+"#,
+        )
+        .await;
+    let applied = rpc_response_with_id(&records, "restrict");
+    assert_eq!(applied["success"], true, "{applied}");
+    let capabilities = &applied["data"]["sandboxCapabilities"];
+    assert_eq!(capabilities["effective"]["mode"], "read-only");
+    let memory = &rpc_response_with_id(&records, "memory")["data"];
+    assert_eq!(&memory["sandboxCapabilities"], capabilities);
     assert_eq!(memory["sessionId"], Value::Null);
     assert!(
         memory.get("sessionFile").is_none(),

@@ -1994,18 +1994,19 @@ async fn http_snapshot_and_get_state_report_permissions_and_initial_model_speed(
         .session_snapshot(&session)
         .await
         .expect("read initial HTTP snapshot");
-    let (expected_preset, expected_mode) = if cfg!(any(target_os = "linux", windows)) {
-        (
-            vanora::protocol::PermissionPreset::ApproveForMe,
-            vanora::protocol::SandboxMode::WorkspaceWrite,
-        )
-    } else {
-        // An explicit approve-for-me request keeps auto-review under the read-only fallback.
-        (
-            vanora::protocol::PermissionPreset::Custom,
-            vanora::protocol::SandboxMode::ReadOnly,
-        )
-    };
+    let (expected_preset, expected_mode) =
+        if cfg!(any(target_os = "linux", target_os = "macos", windows)) {
+            (
+                vanora::protocol::PermissionPreset::ApproveForMe,
+                vanora::protocol::SandboxMode::WorkspaceWrite,
+            )
+        } else {
+            // An explicit approve-for-me request keeps auto-review under the read-only fallback.
+            (
+                vanora::protocol::PermissionPreset::Custom,
+                vanora::protocol::SandboxMode::ReadOnly,
+            )
+        };
     assert_eq!(snapshot.state.permission_preset, Some(expected_preset));
     let permission = snapshot
         .state
@@ -2013,6 +2014,13 @@ async fn http_snapshot_and_get_state_report_permissions_and_initial_model_speed(
         .expect("initial snapshot must populate permission axes");
     assert_eq!(permission.sandbox_mode, expected_mode);
     assert!(permission.auto_review);
+    if expected_mode == vanora::protocol::SandboxMode::WorkspaceWrite {
+        let capabilities = snapshot
+            .state
+            .sandbox_capabilities
+            .expect("restricted session capabilities");
+        assert_eq!(capabilities["effective"]["mode"], "workspace-write");
+    }
     assert_eq!(
         snapshot
             .state
@@ -2056,6 +2064,21 @@ async fn http_snapshot_and_get_state_report_permissions_and_initial_model_speed(
             .sandbox_mode,
         vanora::protocol::SandboxMode::ReadOnly
     );
+    if expected_mode == vanora::protocol::SandboxMode::WorkspaceWrite {
+        let capabilities = updated
+            .state
+            .sandbox_capabilities
+            .expect("updated capabilities");
+        assert_eq!(capabilities["effective"]["mode"], "read-only");
+        writer
+            .send_record(RpcInputRecord::Command(RpcCommand::GetState {
+                id: Some("state-after-permission-change".to_owned()),
+            }))
+            .await
+            .expect("read live state");
+        let state = next_success(&mut reader).await.data.expect("session state");
+        assert_eq!(state["sandboxCapabilities"], capabilities);
+    }
 
     writer.close().await.expect("close owner");
     server_task.abort();

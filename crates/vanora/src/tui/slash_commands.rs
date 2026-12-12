@@ -828,7 +828,14 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
                     .map(|session_id| (&remote.client, session_id)),
                 SessionMode::Local(_) => None,
             };
-            handle_tui_sandbox_command(&mut tab.app, tab.id, remote, ctx.event_tx, prompt)
+            handle_tui_sandbox_command(
+                &mut tab.app,
+                tab.id,
+                remote,
+                tab.session_reader.as_ref(),
+                ctx.event_tx,
+                prompt,
+            )
         }),
     )
     .arguments(Values(&["status"]))

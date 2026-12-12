@@ -247,6 +247,25 @@ impl SandboxStatus {
         }
     }
 
+    /// An attached session can use a different policy from the host defaults.
+    pub(crate) fn session_report(
+        &self,
+        session: Option<&Value>,
+    ) -> crate::protocol::SandboxHostStatus {
+        let mut report = self.report();
+        if let Some(capabilities) = session {
+            report
+                .markdown
+                .push_str("\n### Active session\n\n| | |\n| --- | --- |\n");
+            for (name, value) in capability_rows(capabilities) {
+                report
+                    .markdown
+                    .push_str(&format!("| {name} | {} |\n", markdown_cell(&value)));
+            }
+        }
+        report
+    }
+
     /// The status as plain lines for a terminal.
     pub fn to_text(&self) -> String {
         let mut text = String::new();

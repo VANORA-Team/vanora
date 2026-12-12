@@ -51,7 +51,7 @@ pub(crate) fn capture_session_snapshot(
         activity.active_bash.is_some(),
         activity.active_compaction.is_some(),
         activity.model_speed,
-        reader.image_auto_resize().enabled(),
+        reader,
         (activity.permission_preset, activity.permission),
         events.participants(),
     );
@@ -96,7 +96,7 @@ fn session_state_from_snapshot(
     bash_running: bool,
     compacting: bool,
     model_speed: crate::runtime::ModelSpeed,
-    auto_resize_images: bool,
+    reader: &SessionReadHandle,
     permissions: (
         Option<crate::protocol::PermissionPreset>,
         Option<crate::protocol::PermissionSettings>,
@@ -130,12 +130,13 @@ fn session_state_from_snapshot(
         thinking_level: rpc_thinking_level(snapshot.thinking_selection),
         auto_compaction_enabled: snapshot.auto_compaction_enabled,
         auto_retry_enabled: snapshot.auto_retry_enabled,
-        auto_resize_images: Some(auto_resize_images),
+        auto_resize_images: Some(reader.image_auto_resize().enabled()),
         goal: snapshot.goal.clone(),
         todos: snapshot.todos.clone(),
         plan: snapshot.plan.clone(),
         permission_preset,
         permission,
+        sandbox_capabilities: reader.sandbox_capabilities(),
         participants: (!participants.is_empty()).then_some(participants),
     }
 }
@@ -179,7 +180,7 @@ pub(super) fn session_read_response(
                     events.is_bash_running(),
                     events.is_compacting(),
                     events.model_speed(),
-                    reader.image_auto_resize().enabled(),
+                    reader,
                     permissions,
                     events.participants(),
                 ))?)
