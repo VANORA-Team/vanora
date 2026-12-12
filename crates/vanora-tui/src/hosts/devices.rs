@@ -102,7 +102,7 @@ impl DeviceList {
             outgoing: outgoing(profiles),
             discovering: true,
             incoming: Vec::new(),
-            incoming_status: "Incoming · Loading…".into(),
+            incoming_status: "Loading paired devices…".into(),
             admin: None,
             mode: Mode::Browse,
             error: None,
@@ -232,10 +232,10 @@ impl DeviceList {
             DeviceUpdate::Loaded(Ok((admin, devices))) => {
                 self.admin = Some(admin);
                 self.incoming = devices;
-                self.incoming_status = "Incoming · No authorized devices".into();
+                self.incoming_status = "No devices paired yet".into();
             }
             DeviceUpdate::Loaded(Err(error)) => {
-                self.incoming_status = format!("Incoming · Unavailable · {error}");
+                self.incoming_status = error;
             }
             DeviceUpdate::Revoked { id, result } => {
                 self.mode = Mode::Browse;
@@ -258,15 +258,26 @@ impl DeviceList {
                 text::clip_text(&sanitize_single_line(value), width),
             ))
         };
-        let mut lines = vec![Line::default(), row("accent", "── My devices ──")];
+        let mut lines = vec![Line::default()];
         let mut mouse_rows = Vec::new();
-        let visible = max_rows
-            .saturating_sub(4 + usize::from(self.error.is_some()))
-            .clamp(1, self.len());
+        let available = max_rows.saturating_sub(2 + usize::from(self.error.is_some()));
+        if available >= 3 {
+            lines.push(row("accent", "── My devices ──"));
+        }
+        let split = self.outgoing.len().max(1);
+        let visible = available.saturating_sub(3).clamp(1, self.len());
         let first = self.selected.saturating_sub(visible - 1);
         for index in first..first + visible {
+            if index == first || index == split {
+                let heading = if index < split {
+                    "Computers you can access"
+                } else {
+                    "Devices allowed to access this computer"
+                };
+                lines.push(row("dim", heading));
+            }
             let label = if let Some(target) = self.outgoing.get(index) {
-                format!("Outgoing · {}", target.label)
+                target.label.clone()
             } else if index == 0 {
                 if self.discovering {
                     "Looking for devices…".into()
@@ -280,9 +291,9 @@ impl DeviceList {
                     .any(|other| other.id != device.id && other.name == device.name)
                 {
                     let short_id: String = device.id.chars().take(6).collect();
-                    format!("Incoming · {} [{short_id}]", device.name)
+                    format!("{} [{short_id}]", device.name)
                 } else {
-                    format!("Incoming · {}", device.name)
+                    device.name.clone()
                 }
             } else {
                 self.incoming_status.clone()
@@ -330,7 +341,9 @@ impl DeviceList {
             Mode::Applying(Change::Forget) => "Forgetting device…",
         };
         lines.push(row("dim", hint));
-        lines.push(Line::default());
+        if lines.len() < max_rows {
+            lines.push(Line::default());
+        }
         HostPickerRows {
             lines,
             mouse_rows,
@@ -346,6 +359,10 @@ impl Hosts {
         tab: &mut Tab,
         events: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {
+        let remote_off = matches!(
+            &tab.app.host_picker,
+            Some(HostPicker::RemoteMenu { switches, .. }) if !switches.enabled
+        );
         let list = DeviceList::new(&self.profiles);
         let request = list.request;
         tab.app.host_picker = Some(HostPicker::PairedDevices(Box::new(list)));
@@ -353,13 +370,18 @@ impl Hosts {
         let events = events.clone();
         let tab_id = tab.id;
         tokio::spawn(async move {
-            let result: Result<_> = async {
-                let admin = local_pairing_admin()?;
-                let devices = admin.list_lan_devices().await?;
-                Ok((admin, devices))
-            }
-            .await;
-            let update = DeviceUpdate::Loaded(result.map_err(|error| format!("{error:#}")));
+            let result = match local_pairing_admin() {
+                Ok(admin) => admin
+                    .list_lan_devices()
+                    .await
+                    .map(|devices| (admin, devices))
+                    .map_err(|error| format!("Could not load paired devices · {error:#}")),
+                Err(_) if remote_off => {
+                    Err("Remote is off · Turn it on to view paired devices".into())
+                }
+                Err(error) => Err(format!("Could not load paired devices · {error:#}")),
+            };
+            let update = DeviceUpdate::Loaded(result);
             let _ = events.send((tab_id, UiEvent::PairedDevices(request, Box::new(update))));
         });
     }

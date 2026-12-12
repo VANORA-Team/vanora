@@ -41,13 +41,16 @@ Relay off, discovery stays on the local network. A phone acts as a controller.
    first, then an enabled Relay for that same computer. Session reconnects
    retain the session ID and avoid resending writes.
 
-Open `/remote` → **My devices…** to see saved computers, including offline
-ones. Select a computer to turn off its Remote access or forget it locally.
+Open `/remote` → **My devices…**. Under **Computers you can access**, select
+a computer to turn off its Remote access or forget it locally.
 A signed-in controller can also request shutdown of an offline computer
 through the official Relay. An offline LAN-only computer can only be
 forgotten locally. Turning off Remote disconnects controllers and keeps
-running tasks and pairings. Use `vanora remote-control devices` and
-`vanora remote-control revoke <id>` to review and revoke incoming pairings.
+running tasks and pairings.
+
+**Devices allowed to access this computer** lists devices paired with this
+computer. Select a device and press `D` to revoke its access, or use
+`vanora remote-control devices` and `vanora remote-control revoke <id>`.
 
 ### Relay and network settings
 

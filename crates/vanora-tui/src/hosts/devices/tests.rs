@@ -51,6 +51,42 @@ fn panel(app: &App) -> String {
 }
 
 #[test]
+fn device_groups_identify_who_can_access_which_computer() {
+    let mut app = test_app();
+    app.host_picker = Some(loaded_devices("http://127.0.0.1:7717"));
+    let rows = panel(&app);
+    assert!(rows.contains("Computers you can access\n› laptop · Paired"));
+    assert!(
+        rows.contains(
+            "Devices allowed to access this computer\n  laptop [111111]\n  laptop [222222]"
+        )
+    );
+    let layout = render_picker(&app, 100, 12);
+    let items = layout
+        .mouse_rows
+        .iter()
+        .map(|(row, item)| (*row, item.item))
+        .collect::<Vec<_>>();
+    assert_eq!(items, [(3, 0), (5, 1), (6, 2)]);
+
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Down);
+    for height in 4..=9 {
+        let layout = render_picker(&app, 100, height);
+        assert!(layout.lines.len() <= height);
+        assert!(
+            layout
+                .lines
+                .iter()
+                .any(|line| line.to_string() == "Devices allowed to access this computer")
+        );
+        let (row, item) = layout.mouse_rows.last().unwrap();
+        assert_eq!(item.item, 2);
+        assert_eq!(layout.lines[*row].to_string(), "› laptop [222222]");
+    }
+}
+
+#[test]
 fn offline_lan_devices_can_only_be_forgotten_and_need_confirmation() {
     let mut app = test_app();
     init_test_theme();
@@ -109,7 +145,7 @@ fn online_devices_offer_disable_and_local_forget_separately() {
 fn n_and_escape_cancel_revoke_without_leaving_the_selected_device() {
     let mut app = test_app();
     app.host_picker = Some(loaded_devices("http://127.0.0.1:7717"));
-    assert!(panel(&app).contains("› Outgoing · laptop"));
+    assert!(panel(&app).contains("› laptop · Paired"));
     press(&mut app, KeyCode::Char('D'));
     assert!(matches!(press(&mut app, KeyCode::Char('Y')), Action::None));
     press(&mut app, KeyCode::Down);
@@ -118,7 +154,7 @@ fn n_and_escape_cancel_revoke_without_leaving_the_selected_device() {
         press(&mut app, KeyCode::Char('D'));
         assert!(panel(&app).contains("Y confirm"));
         assert!(matches!(press(&mut app, cancel), Action::None));
-        assert!(panel(&app).contains("› Incoming · laptop [111111]"));
+        assert!(panel(&app).contains("› laptop [111111]"));
         assert!(matches!(press(&mut app, KeyCode::Char('Y')), Action::None));
     }
 
@@ -173,14 +209,14 @@ async fn revoke_uses_the_selected_device_id_and_only_removes_it_on_success() {
     revoke_selected(&mut tab).await;
     let rows = panel(&tab.app);
     assert!(rows.contains("HTTP 403"));
-    assert!(rows.contains("› Incoming · laptop [111111]"));
-    assert!(rows.contains("Incoming · laptop [222222]"));
+    assert!(rows.contains("› laptop [111111]"));
+    assert!(rows.contains("  laptop [222222]"));
 
     press(&mut tab.app, KeyCode::Down);
     revoke_selected(&mut tab).await;
     let rows = panel(&tab.app);
-    assert!(rows.contains("Outgoing · laptop"));
-    assert!(rows.contains("› Incoming · laptop"));
+    assert!(rows.contains("  laptop · Paired"));
+    assert!(rows.contains("Devices allowed to access this computer\n› laptop"));
     assert!(!rows.contains("laptop ["));
     assert!(!rows.contains("HTTP 403"));
     server.abort();
@@ -193,12 +229,12 @@ fn offline_core_keeps_saved_outgoing_hosts_browsable() {
 
     press(&mut app, KeyCode::Down);
     let rows = panel(&app);
-    assert!(rows.contains("Outgoing · laptop"));
-    assert!(rows.contains("› Incoming · Unavailable · Core offline"));
+    assert!(rows.contains("  laptop · Paired"));
+    assert!(rows.contains("Devices allowed to access this computer\n› Core offline"));
     press(&mut app, KeyCode::Char('D'));
     assert!(matches!(press(&mut app, KeyCode::Char('Y')), Action::None));
     press(&mut app, KeyCode::Up);
-    assert!(panel(&app).contains("› Outgoing · laptop"));
+    assert!(panel(&app).contains("› laptop · Paired"));
 }
 
 #[tokio::test]
@@ -219,6 +255,6 @@ async fn revoking_an_already_removed_device_drops_the_stale_row() {
     let rows = panel(&tab.app);
     assert!(!rows.contains("laptop ["));
     assert!(!rows.contains("Could not revoke"));
-    assert!(rows.contains("› Incoming · laptop"));
+    assert!(rows.contains("Devices allowed to access this computer\n› laptop"));
     server.abort();
 }
