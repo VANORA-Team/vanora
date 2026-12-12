@@ -2,7 +2,8 @@
 
 use std::sync::OnceLock;
 
-use crate::runtime::{model::ToolSpec, permissions::SessionPermissions, provider::ProviderClient};
+use super::RequestTools;
+use crate::runtime::{permissions::SessionPermissions, provider::ProviderClient};
 
 /// The default system prompt before its sentence about the shell.
 const SYSTEM_PROMPT_BEFORE_SHELL: &str = concat!(
@@ -39,10 +40,10 @@ pub(crate) fn append_model_identity(prompt: &mut String, provider: &ProviderClie
 
 pub(crate) fn model_system_prompt(
     base: &str,
-    visible_tools: &[ToolSpec],
+    visible_tools: &RequestTools,
     provider: &ProviderClient,
 ) -> String {
-    let has = |name| visible_tools.iter().any(|tool| tool.name == name);
+    let has = |name| visible_tools.specs.iter().any(|tool| tool.name == name);
     let delegation = has("agent") || has("workflow") || has("list_agents");
     let mut prompt = if delegation {
         base.to_owned()
@@ -51,6 +52,11 @@ pub(crate) fn model_system_prompt(
     };
     if base.starts_with(default_system_prompt()) && has("tool_search") {
         prompt.push_str("\n\nThe session catalog describes additional capabilities, including different ways to carry out parts of a request. Matching deferred tools become callable on the next model request.");
+    }
+    if has("codemode") && !visible_tools.codemode_prompt.is_empty() {
+        prompt.push_str("\n\n<codemode>\n");
+        prompt.push_str(&visible_tools.codemode_prompt);
+        prompt.push_str("\n</codemode>");
     }
     if has(crate::runtime::html_preview::TOOL_NAME) {
         prompt.push_str("\n\n");

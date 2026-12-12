@@ -15,7 +15,6 @@ use crate::runtime::{
 
 pub(crate) const DEFAULT_MAX_OUTPUT_TOKENS: usize = 10_000;
 pub(crate) const CHARS_PER_TOKEN: usize = 4;
-pub(crate) const DEFAULT_INLINE_BUDGET: usize = 3_000;
 
 #[derive(Serialize)]
 pub(crate) struct BridgeReply {

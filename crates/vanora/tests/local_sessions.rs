@@ -1820,7 +1820,7 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
         .set(&workspace, true)?;
     fs::write(
         home.join(".vanora/settings.json"),
-        r#"{"toolExposure":"full"}"#,
+        r#"{"toolExposure":"full","codemode":{"mode":"on","inlineBudget":32768}}"#,
     )?;
     let source = home.join("input");
     let output = home.join("output");
@@ -1912,18 +1912,23 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
                     assert_eq!(roots[field]["anyOf"][0]["type"], "array");
                 }
                 assert!(extra.get("network").is_none());
-                let snapshot = request["messages"]
+                let (prompt, snapshot) = request["messages"]
                     .as_array()
                     .unwrap()
                     .iter()
                     .filter(|message| message["role"] == "system")
                     .filter_map(|message| message["content"].as_str())
                     .find_map(|prompt| prompt.split_once("<sandbox_capabilities>"))
-                    .expect("system prompt with sandbox capabilities")
-                    .1
-                    .split_once("</sandbox_capabilities>")
-                    .unwrap()
-                    .0;
+                    .expect("system prompt with sandbox capabilities");
+                // The inline signature is built independently of the direct tool
+                // and the declaration returned by describeTool inside a script.
+                let (_, catalog) = prompt.split_once("<codemode>").expect("inline catalog");
+                let (catalog, _) = catalog.split_once("</codemode>").unwrap();
+                assert!(
+                    catalog.contains("additionalPermissions"),
+                    "missing inline resource schema"
+                );
+                let (snapshot, _) = snapshot.split_once("</sandbox_capabilities>").unwrap();
                 let capabilities: Value = serde_json::from_str(snapshot)?;
                 assert_eq!(
                     capabilities["requestable"],

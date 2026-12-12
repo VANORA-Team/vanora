@@ -11,7 +11,7 @@ use crate::runtime::{
     codemode_declarations::{
         describe_output, render_tool_sample, render_tool_section, to_codemode_identifier,
     },
-    js_sandbox::output::{CHARS_PER_TOKEN, DEFAULT_INLINE_BUDGET},
+    js_sandbox::output::CHARS_PER_TOKEN,
     mcp::McpClientManager,
     model::ToolSpec,
 };
@@ -251,138 +251,95 @@ pub(super) fn tool_output_schema(name: &str) -> Value {
     }
 }
 
-const CODEMODE_DESCRIPTION_INTRO: &str = concat!(
-    "Run JavaScript in a sandbox to combine tool calls, filter or aggregate their output, or use one result to decide the next call. The input is a JSON object whose `code` field contains JavaScript source as a string. The source runs as an async function body in a QuickJS sandbox: top-level `await` and `return` work. No Node, file system, network, or timers; scripts reach the outside world only through tools and `models`.\n",
-    "- `await tools.<name>({ ...args })` resolves to a string, or an object if the tool's declaration says so, and rejects with an Error on failure. A tool whose declaration returns an object resolves on failure too when it returned that object, whose fields describe the outcome. Calls still running when the script ends are cancelled.\n",
-    "- Optional first line of `code`: `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`",
+pub(crate) const CODEMODE_DESCRIPTION: &str = concat!(
+    "Run JavaScript in a QuickJS sandbox. Use top-level await and return. No Node, timers or direct network or filesystem access.\n",
+    "Look up signatures before first use with `await api(\"read\", \"github\", {query: \"release\"})`. ",
+    "Use `await tools.name(args)` for a tool's text or declared result. Await all calls. Catch errors that a script can handle.\n",
+    "Emit output with text(value), image(dataUrlOrBlock), console.log or return. Use store(key, value) and load(key) for JSON across calls, and models for classification and image generation. ",
+    "Optional first line: // @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}",
 );
 
-fn describe_codemode_globals() -> String {
-    [
-        "Globals:",
-        "- `text(value)`, `image(dataUrlOrImageBlock)`, `console.log(...)`, and top-level `return` add output; `exit()` ends the script. With several text items, each starts with a `==> text N/M <==` line, and `console` lines follow the other output in one `<console_output>` block. `image()` also saves the image to a temp file and the result names its path.",
-        "- `store(key, value)` and `load(key)` keep JSON values across codemode calls.",
-        "- Look up signatures before first use with `await api(name, {query, namespace?, limit?})`. Each argument is a separate lookup. `ALL_TOOLS`, `await searchTools(query, { limit?, namespace? })`, `await describeTool(name)`, and `await describeNamespace(name)` cover tools callable from this script. Top-level tools such as `workflow` are exposed through the session catalog.",
-        "- `models`: classifiers and image generation.",
-    ]
-    .join("\n")
-}
-
-pub(crate) fn create_description(
-    listed: &[ToolSpec],
-    mcp: Option<&McpClientManager>,
-    inline_budget: Option<usize>,
-) -> String {
-    description_with_pending(listed, &[], mcp, inline_budget)
-}
-
-fn description_with_pending(
+fn catalog_prompt(
     listed: &[ToolSpec],
     pending: &[String],
-    mcp: Option<&McpClientManager>,
-    inline_budget: Option<usize>,
+    mcp: &McpClientManager,
+    inline_budget: usize,
+    hidden: &HashSet<&str>,
 ) -> String {
-    let mut sections = vec![
-        CODEMODE_DESCRIPTION_INTRO.to_owned(),
-        describe_codemode_globals(),
-    ];
-    if listed.is_empty() && pending.is_empty() {
-        return sections.join("\n\n");
-    }
-
-    let mut groups: BTreeMap<Option<String>, CatalogGroup> = BTreeMap::new();
+    let mut names = Vec::new();
+    let mut namespaces = BTreeMap::new();
+    let mut groups: BTreeMap<Option<&str>, Vec<CatalogEntry>> = BTreeMap::new();
+    let mut sections = Vec::new();
     for tool in listed {
-        let namespace = mcp_namespace(&tool.name).map(str::to_owned);
-        let description = namespace
-            .as_deref()
-            .and_then(|namespace| mcp.and_then(|mcp| mcp.namespace_description(namespace)))
-            .map(str::to_owned);
-        let output_schema =
-            call_output_schema(&tool.name, mcp.and_then(|m| m.output_schema(&tool.name)));
+        let namespace = mcp_namespace(&tool.name);
+        if let Some(namespace) = namespace {
+            namespaces
+                .entry(namespace)
+                .or_insert_with(|| mcp.namespace_description(namespace));
+        } else {
+            names.push(to_codemode_identifier(&tool.name));
+        }
+        let required = hidden.contains(tool.name.as_str());
+        // Most sessions use lookup only. Avoid rendering every MCP schema just
+        // to discard it when no declarations fit the configured budget.
+        if inline_budget == 0 && !required {
+            continue;
+        }
+        let output_schema = call_output_schema(&tool.name, mcp.output_schema(&tool.name));
         let section = render_tool_section(
             &tool.name,
             &tool.description,
             &tool.input_schema,
             &output_schema,
         );
-        let cost = section.chars().count().div_ceil(CHARS_PER_TOKEN);
-        let group = groups
-            .entry(namespace.clone())
-            .or_insert_with(|| CatalogGroup {
-                namespace,
-                description: None,
-                entries: Vec::new(),
-            });
-        if group.description.is_none() {
-            group.description = description;
+        if required {
+            sections.push(section);
+        } else {
+            let cost = section.chars().count().div_ceil(CHARS_PER_TOKEN);
+            groups
+                .entry(namespace)
+                .or_default()
+                .push(CatalogEntry { section, cost });
         }
-        group.entries.push(CatalogEntry {
-            name: tool.name.clone(),
-            section,
-            cost,
-        });
     }
-    let groups = groups.into_values().collect::<Vec<_>>();
-    let shown = select_catalog(&groups, inline_budget.unwrap_or(DEFAULT_INLINE_BUDGET));
-    let mut tool_sections = vec!["Nested tools:".to_owned()];
-    if !pending.is_empty() {
-        tool_sections.push(format!(
-            "MCP namespaces still connecting (use `await api(name)` to wait for one): {}",
-            pending.join(", ")
+    let mut index = Vec::new();
+    if !names.is_empty() {
+        index.push(format!("Script tools: {}", names.join(", ")));
+    }
+    for (namespace, description) in namespaces {
+        let suffix = description
+            .map(|value| format!(" — {value}"))
+            .unwrap_or_default();
+        index.push(format!("MCP `{namespace}`{suffix}"));
+    }
+    for name in pending {
+        index.push(format!(
+            "MCP `{name}` connecting. `await api(\"{name}\")` waits for it."
         ));
     }
-    for group in &groups {
-        let visible = group
-            .entries
-            .iter()
-            .filter(|entry| shown.contains(&entry.name))
-            .collect::<Vec<_>>();
-        if let Some(namespace) = &group.namespace {
-            let listing = if visible.len() == group.entries.len() {
-                ""
-            } else if visible.is_empty() {
-                " (tools not listed)"
-            } else {
-                " (some tools not listed)"
-            };
-            let description = group
-                .description
-                .as_deref()
-                .map(|description| format!("\n{description}"))
-                .unwrap_or_default();
-            tool_sections.push(format!("## {namespace}{listing}{description}"));
-        }
-        for entry in visible {
-            tool_sections.push(entry.section.clone());
-        }
+    if !groups.is_empty() {
+        sections.extend(select_catalog(groups.into_values(), inline_budget));
     }
-    sections.push(tool_sections.join("\n\n"));
-    sections.join("\n\n")
+    if !sections.is_empty() {
+        index.push(sections.join("\n\n"));
+    }
+    index.join("\n")
 }
 
-#[derive(Clone)]
 struct CatalogEntry {
-    name: String,
     section: String,
     cost: usize,
 }
 
-struct CatalogGroup {
-    namespace: Option<String>,
-    description: Option<String>,
-    entries: Vec<CatalogEntry>,
-}
-
-fn select_catalog(groups: &[CatalogGroup], budget: usize) -> HashSet<String> {
+// Share the budget across namespaces so one large server cannot crowd out all others.
+fn select_catalog(groups: impl Iterator<Item = Vec<CatalogEntry>>, budget: usize) -> Vec<String> {
     let mut queues = groups
-        .iter()
-        .map(|group| {
-            let mut entries = group.entries.clone();
+        .map(|mut entries| {
             entries.sort_by_key(|entry| entry.cost);
             entries.into_iter().collect::<VecDeque<_>>()
         })
         .collect::<Vec<_>>();
-    let mut shown = HashSet::new();
+    let mut shown = Vec::new();
     let mut remaining = budget;
     loop {
         let mut placed = false;
@@ -396,7 +353,7 @@ fn select_catalog(groups: &[CatalogGroup], budget: usize) -> HashSet<String> {
             }
             remaining -= next.cost;
             if let Some(entry) = queue.pop_front() {
-                shown.insert(entry.name);
+                shown.push(entry.section);
                 placed = true;
             }
         }
@@ -407,48 +364,59 @@ fn select_catalog(groups: &[CatalogGroup], budget: usize) -> HashSet<String> {
     shown
 }
 
-/// Add the model-facing CodeMode description and the `Codemode:` call hints to
-/// declared tools. `listed` is the set of tools the CodeMode description lists:
-/// tools with `codemode` exposure, which are not declared directly.
-pub(crate) fn apply_model_tool_descriptions(
+/// Keep the provider's tool definition stable when the active MCP catalog changes.
+/// The caller adds the returned index to the prompt if CodeMode survives the turn mask.
+pub(crate) fn prepare_model_tools(
     tool_specs: &mut Vec<ToolSpec>,
     listed: &[ToolSpec],
     pending: &[String],
     mcp: &McpClientManager,
     mode: crate::runtime::CodeModeMode,
     inline_budget: Option<usize>,
-) {
+) -> String {
     if !tool_specs.iter().any(|tool| tool.name == "codemode") {
-        return;
-    }
-    let description = description_with_pending(listed, pending, Some(mcp), inline_budget);
-    for tool in tool_specs.iter_mut() {
-        if tool.name == "codemode" {
-            tool.description = description.clone();
-        }
+        return String::new();
     }
     let script_callable = |name: &str| {
         crate::runtime::tools::is_codemode_tool(name)
             && (!name.starts_with("mcp__")
                 || mcp.definitions().iter().any(|tool| tool.name == name))
     };
+    let mut hidden = HashSet::new();
+    if mode == crate::runtime::CodeModeMode::Only {
+        hidden.extend(
+            tool_specs
+                .iter()
+                .filter(|tool| script_callable(&tool.name))
+                .map(|tool| tool.name.as_str()),
+        );
+    }
+    let prompt = catalog_prompt(
+        listed,
+        pending,
+        mcp,
+        inline_budget.unwrap_or_default(),
+        &hidden,
+    );
     if mode == crate::runtime::CodeModeMode::Only {
         tool_specs.retain(|tool| !script_callable(&tool.name));
-        return;
+        return prompt;
     }
     for tool in tool_specs.iter_mut() {
         if !script_callable(&tool.name) || tool.description.contains("Codemode: `tools.") {
             continue;
         }
-        let output = describe_output(
-            &tool.name,
-            &call_output_schema(&tool.name, mcp.output_schema(&tool.name)),
-        );
+        let schema = call_output_schema(&tool.name, mcp.output_schema(&tool.name));
+        if schema["type"] == "string" {
+            continue;
+        }
+        let output = describe_output(&tool.name, &schema);
         tool.description.push_str(&format!(
             "\n\nCodemode: `tools.{}(args)` resolves to {output}.",
             to_codemode_identifier(&tool.name)
         ));
     }
+    prompt
 }
 
 pub(super) fn encode_discovery_response(

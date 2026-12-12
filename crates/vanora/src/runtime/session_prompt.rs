@@ -1525,7 +1525,7 @@ impl AgentSession {
             let compacted = agent::compact_manually(
                 &self.provider,
                 &mut self.messages,
-                &tool_specs,
+                &tool_specs.specs,
                 &system_prompt,
                 &cancellation,
                 &self.request_options,

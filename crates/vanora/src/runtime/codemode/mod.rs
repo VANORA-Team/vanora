@@ -18,7 +18,7 @@ use serde_json::Value;
 use crate::runtime::tools::ToolResult;
 
 pub(crate) use self::{
-    declarations::{apply_model_tool_descriptions, create_description, search_tool_specs},
+    declarations::{CODEMODE_DESCRIPTION, prepare_model_tools, search_tool_specs},
     runtime::{execute, set_codemode_worker_limit},
 };
 

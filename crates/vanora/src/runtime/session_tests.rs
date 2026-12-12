@@ -147,6 +147,45 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    // A script-only session must expose the allowed signatures to the model
+    // even at zero inline budget, without changing the cached tool definition.
+    #[tokio::test]
+    async fn script_only_requests_keep_session_tools_in_the_prompt() -> Result<()> {
+        use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
+
+        let directory = tempfile::tempdir()?;
+        let transport = MockTransport::with_handler(|_| {
+            MockResponse::new(200, anthropic_text_response("Done"))
+        });
+        let mut config = run_config(directory.path());
+        config.provider = "anthropic".parse()?;
+        config.api = Some(ProviderApi::AnthropicMessages);
+        config.model = "claude-sonnet-4-6".into();
+        config.request_options.http_transport = Some(transport.clone());
+        for (index, name, excluded) in [(0, "read", "write"), (1, "write", "read")] {
+            let mut session =
+                AgentSession::new(config.clone().with_session_defaults(SessionDefaults {
+                    codemode_mode: CodeModeMode::Only,
+                    codemode_inline_budget: Some(0),
+                    ..Default::default()
+                }))?;
+            session.set_tool_allowlist(["codemode".to_owned(), name.to_owned()].into());
+            session.prompt("Hello".into(), &mut |_| Ok(())).await?;
+            let request = transport.request_body(index);
+            let prompt = request["system"].to_string();
+            assert!(prompt.contains(&format!("{name}(args")));
+            assert!(!prompt.contains(&format!("{excluded}(args")));
+            let tools = request["tools"].as_array().unwrap();
+            assert!(tools.iter().any(|tool| tool["name"] == "codemode"));
+            assert!(!tools.iter().any(|tool| tool["name"] == name));
+        }
+        assert_eq!(
+            transport.request_body(0)["tools"],
+            transport.request_body(1)["tools"]
+        );
+        Ok(())
+    }
+
     #[test]
     fn saving_a_host_task_origin_preserves_concurrent_draft_writes() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -248,6 +287,7 @@ mod session_initialization_tests {
         // The host-task allowlist reaches the model through the next request's tools.
         let offered: std::collections::BTreeSet<_> = session
             .model_tool_specs()?
+            .specs
             .into_iter()
             .map(|tool| tool.name)
             .collect();

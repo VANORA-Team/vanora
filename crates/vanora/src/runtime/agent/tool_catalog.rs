@@ -32,11 +32,17 @@ pub(crate) fn current_model_tool_specs(
         session_search_enabled,
         false,
     )?;
-    Ok(
-        catalog.visible(messages, mcp, codemode_inline_budget, false, false, |_| {
+    Ok(catalog
+        .visible(messages, mcp, codemode_inline_budget, false, false, |_| {
             false
-        }),
-    )
+        })
+        .specs)
+}
+
+/// The two parts of a request's tool catalog are built from the same visibility rules.
+pub(crate) struct RequestTools {
+    pub(crate) specs: Vec<ToolSpec>,
+    pub(super) codemode_prompt: String,
 }
 
 /// Exposure changes the request only. Dispatch still enforces the advertised set and permissions.
@@ -65,21 +71,18 @@ impl ModelToolCatalog {
         let scripts_only = codemode_mode == CodeModeMode::Only
             && definitions.iter().any(|tool| tool.name == "codemode");
         let compact = compact && allowed_tools.is_none() && !scripts_only;
-        let codemode_tools = if scripts_only {
-            let mut listed = tools::definitions_for(allowed_tools)?;
-            listed.extend(
-                mcp.definitions()
-                    .iter()
-                    .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
-                    .cloned(),
-            );
-            listed.retain(|tool| tools::is_codemode_tool(&tool.name));
-            listed
-        } else {
-            mcp.codemode_definitions()
-                .into_iter()
-                .filter(|tool| allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name)))
+        let codemode_tools = if definitions.iter().any(|tool| tool.name == "codemode") {
+            definitions
+                .iter()
+                .chain(mcp.definitions())
+                .filter(|tool| {
+                    tools::is_codemode_tool(&tool.name)
+                        && allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name))
+                })
+                .cloned()
                 .collect()
+        } else {
+            Vec::new()
         };
         let mut catalog = Self {
             direct: Vec::new(),
@@ -148,11 +151,8 @@ impl ModelToolCatalog {
         interactive: bool,
     ) {
         permissions.apply_sandbox_tools(&mut self.direct, interactive);
-        // In scripts-only mode the model learns the shell signature from
-        // CodeMode's nested tool declarations instead of a top-level tool.
-        if self.codemode_mode == CodeModeMode::Only {
-            permissions.apply_sandbox_tools(&mut self.codemode_tools, interactive);
-        }
+        // CodeMode can inline the shell declaration even when bash is also a direct tool.
+        permissions.apply_sandbox_tools(&mut self.codemode_tools, interactive);
     }
 
     pub(super) fn exposes_shell(&self, visible: &[ToolSpec]) -> bool {
@@ -251,7 +251,7 @@ impl ModelToolCatalog {
         plan_active: bool,
         goal_active: bool,
         shell_session_available: impl Fn(&str) -> bool,
-    ) -> Vec<crate::runtime::model::ToolSpec> {
+    ) -> RequestTools {
         let mut visible = self.direct.clone();
         if let Some(search) = visible.iter_mut().find(|tool| tool.name == "tool_search") {
             self.describe_search(search);
@@ -279,17 +279,18 @@ impl ModelToolCatalog {
         {
             visible.push(tool.clone());
         }
-        if visible.iter().any(|tool| tool.name == "codemode") {
-            crate::runtime::codemode::apply_model_tool_descriptions(
-                &mut visible,
-                &self.codemode_tools,
-                &self.pending_namespaces,
-                mcp,
-                self.codemode_mode,
-                codemode_inline_budget,
-            );
+        let codemode_prompt = crate::runtime::codemode::prepare_model_tools(
+            &mut visible,
+            &self.codemode_tools,
+            &self.pending_namespaces,
+            mcp,
+            self.codemode_mode,
+            codemode_inline_budget,
+        );
+        RequestTools {
+            specs: visible,
+            codemode_prompt,
         }
-        visible
     }
 }
 
@@ -462,11 +463,11 @@ mod tests {
         let mut messages = vec![result("bash", "running")];
         let active = catalog.visible(&messages, &mcp, None, true, true, |id| id == "cmd-1");
         for name in ["write_stdin", "exit_plan_mode", "goal"] {
-            assert!(active.iter().any(|tool| tool.name == name), "{name}");
+            assert!(active.specs.iter().any(|tool| tool.name == name), "{name}");
         }
         messages.push(result("write_stdin", "exited"));
         let finished = catalog.visible(&messages, &mcp, None, false, false, |_| true);
-        assert!(!finished.iter().any(|tool| tool.name == "write_stdin"));
+        assert!(!finished.specs.iter().any(|tool| tool.name == "write_stdin"));
         Ok(())
     }
 
@@ -480,7 +481,9 @@ mod tests {
             ("阶段依赖", "workflow"),
             ("会话间通信", "team_session_list"),
         ] {
-            let mut active = catalog.visible(&[], &mcp, None, false, false, |_| false);
+            let mut active = catalog
+                .visible(&[], &mcp, None, false, false, |_| false)
+                .specs;
             let names: HashSet<_> = active.iter().map(|tool| tool.name.clone()).collect();
             assert!(!names.contains(expected));
             let (_, loaded) = search_and_load_tools(

@@ -828,7 +828,7 @@ impl AgentSession {
             .is_none_or(|settings| !settings.full_tool_catalog)
     }
 
-    pub(super) fn model_tool_specs(&self) -> Result<Vec<model::ToolSpec>> {
+    pub(super) fn model_tool_specs(&self) -> Result<agent::RequestTools> {
         let catalog_allowlist = crate::runtime::browser_use::catalog_allowlist(
             self.tool_allowlist.as_ref(),
             self.browser.is_some(),
@@ -1340,8 +1340,11 @@ impl AgentSession {
             &tool_specs,
             &self.provider,
         );
-        let tokens =
-            provider::estimate::estimate_context_tokens(&context, &system_prompt, &tool_specs);
+        let tokens = provider::estimate::estimate_context_tokens(
+            &context,
+            &system_prompt,
+            &tool_specs.specs,
+        );
         let percent = tokens as f64 / context_window as f64 * 100.0;
         let value = serde_json::json!({
             "tokens": tokens,
@@ -1458,7 +1461,7 @@ impl AgentSession {
         Ok(SideQuestionSource {
             provider: self.provider.clone(),
             system_prompt,
-            tools,
+            tools: tools.specs,
             request_options: self.request_options.clone(),
             reader,
         })

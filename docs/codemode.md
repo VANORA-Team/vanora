@@ -29,10 +29,12 @@ For multi-stage subagent orchestration (`agent`, `parallel`, `pipeline`,
   The same permissions and tool visibility apply to every spelling.
 - `ALL_TOOLS`, `searchTools()`, `describeTool()`, `describeNamespace()`:
   inspect callable tools and descriptions. Each `ALL_TOOLS` entry includes
-  its `outputSchema`. `codemode.inlineBudget` (default
-  `3000`) caps estimated tokens of nested schemas inlined into the tool
-  description. Use top-level `tool_search` for delegation tools such as `agent`
-  or `workflow`.
+  its `outputSchema`. The `codemode` section of the system prompt lists
+  callable tools and MCP namespaces. The tool description stays stable when
+  the catalog changes. `codemode.inlineBudget` caps the estimated tokens for
+  optional declarations and defaults to zero. In `only` mode, declarations
+  hidden from the top-level tool list are included even at zero budget.
+  Use top-level `tool_search` for delegation tools such as `agent` or `workflow`.
 - `text(value)` / `image(dataUrlOrImageBlock)`: emit text or an image (saved to
   a temporary copy whose path is reported).
 - `console.log()` through `console.debug()`: collected after text/return output

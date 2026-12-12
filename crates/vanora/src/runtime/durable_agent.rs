@@ -368,7 +368,7 @@ impl Runtime {
         state
             .tool_runtime
             .permissions
-            .apply_sandbox_tools(&mut tool_specs, false);
+            .apply_sandbox_tools(&mut tool_specs.specs, false);
         let base = agent::model_system_prompt(&self.system_prompt, &tool_specs, &state.provider);
         let mut system_prompt = active_system_prompt(&base, &state.tool_runtime.permissions);
         agent::append_sandbox_capabilities(
@@ -388,7 +388,7 @@ impl Runtime {
             let completion = state.provider.complete(
                 &messages,
                 &system_prompt,
-                &tool_specs,
+                &tool_specs.specs,
                 &self.request_options,
                 &mut on_text,
             );
@@ -646,7 +646,7 @@ fn model_tool_specs(
     mcp: &mcp::McpClientManager,
     web_search_enabled: bool,
     action_review_enabled: bool,
-) -> Result<Vec<model::ToolSpec>> {
+) -> Result<agent::RequestTools> {
     let mut catalog = agent::ModelToolCatalog::new(
         mcp,
         None,
@@ -766,14 +766,14 @@ mod tests {
             false,
         )?;
         assert_eq!(
-            defaults.iter().any(|tool| tool.name == "web_search"),
+            defaults.specs.iter().any(|tool| tool.name == "web_search"),
             !tools::search_disabled_by_env()
         );
 
         let disabled = model_tool_specs(&[], &mcp, false, false)?;
-        assert!(disabled.iter().any(|tool| tool.name == "web_fetch"));
-        assert!(disabled.iter().any(|tool| tool.name == "codemode"));
-        assert!(disabled.iter().all(|tool| tool.name != "web_search"));
+        assert!(disabled.specs.iter().any(|tool| tool.name == "web_fetch"));
+        assert!(disabled.specs.iter().any(|tool| tool.name == "codemode"));
+        assert!(disabled.specs.iter().all(|tool| tool.name != "web_search"));
         Ok(())
     }
 }

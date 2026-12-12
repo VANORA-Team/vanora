@@ -22,9 +22,9 @@ pub(crate) use system_prompt::{
     append_model_identity, append_sandbox_capabilities, build_system_prompt, default_system_prompt,
     model_system_prompt,
 };
-pub(crate) use tool_catalog::ModelToolCatalog;
 #[cfg(test)]
 pub(crate) use tool_catalog::current_model_tool_specs;
+pub(crate) use tool_catalog::{ModelToolCatalog, RequestTools};
 
 use context::{
     CompactionGoalEvents, LiveContextUsage, OverflowRecoveryOutcome, compact_and_retry_overflow,
@@ -950,18 +950,21 @@ async fn run_prompt_body(
         if let Some(plugins) = plugins
             && plugins.subscribes(crate::runtime::plugins::PluginEventName::BeforeTurn)
         {
-            let available_names: Vec<String> =
-                tool_specs.iter().map(|spec| spec.name.clone()).collect();
+            let available_names: Vec<String> = tool_specs
+                .specs
+                .iter()
+                .map(|spec| spec.name.clone())
+                .collect();
             let mask = plugins
                 .bus_with_actions(plugin_actions.cloned())
                 .before_turn(turn, &available_names, tool_dir, session_id)
                 .await;
             if !mask.is_noop() {
-                mask.apply(&mut tool_specs);
+                mask.apply(&mut tool_specs.specs);
                 turn_tool_mask = Some(mask);
             }
         }
-        let make_system_prompt = |tools: &[ToolSpec], goal: &GoalState| {
+        let make_system_prompt = |tools: &RequestTools, goal: &GoalState| {
             let mut prompt = model_system_prompt(base_system_prompt, tools, provider);
             if session_permissions.is_some() {
                 prompt = crate::runtime::session::active_system_prompt(&prompt, permissions);
@@ -970,7 +973,7 @@ async fn run_prompt_body(
                     prompt.push_str(&goal_context);
                 }
             }
-            if catalog.exposes_shell(tools) {
+            if catalog.exposes_shell(&tools.specs) {
                 append_sandbox_capabilities(&mut prompt, permissions, sandbox_review);
             }
             if multi_user_mode != crate::runtime::multi_user::SuperAgentTurnMode::SingleUser {
@@ -985,7 +988,7 @@ async fn run_prompt_body(
                     multi_user_mode,
                     &participants,
                     &active_runs,
-                    tools.iter().any(|tool| tool.name == "agent"),
+                    tools.specs.iter().any(|tool| tool.name == "agent"),
                 ));
             }
             prompt
@@ -1016,7 +1019,7 @@ async fn run_prompt_body(
             provider,
             messages,
             system_prompt,
-            &tool_specs,
+            &tool_specs.specs,
             cancellation,
             request_options,
             auto_retry_enabled,
@@ -1080,11 +1083,12 @@ async fn run_prompt_body(
                 |id| command_executor.session_available(id),
             );
             if let Some(mask) = &turn_tool_mask {
-                mask.apply(&mut tool_specs);
+                mask.apply(&mut tool_specs.specs);
             }
             system_prompt_buf = make_system_prompt(&tool_specs, goal);
             control.begin_request(goal);
         }
+        let mut tool_specs = tool_specs.specs;
         let system_prompt = system_prompt_buf.as_str();
         let request_goal_id = goal.active().map(|goal| goal.id);
         let request_goal_changed = || live_goals.is_some_and(|control| !control.current_request());

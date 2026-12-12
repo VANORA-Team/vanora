@@ -525,7 +525,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "codemode".to_owned(),
-            description: crate::runtime::codemode::create_description(&[], None, None),
+            description: crate::runtime::codemode::CODEMODE_DESCRIPTION.to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
