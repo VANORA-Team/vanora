@@ -8,8 +8,8 @@
 //! creator was in whatever happens to its parent, so ending the job ends
 //! every process the command started.
 //!
-//! A job is never set to kill on close: a command that completes leaves the
-//! background processes it started running, as a Unix process group does.
+//! Only managed servers use kill on close. A shell command that completes
+//! leaves the background processes it started running.
 //! Its handle also stays valid after the command exits, unlike a process ID,
 //! which Windows hands to the next process soon after.
 
@@ -26,7 +26,11 @@ use windows_sys::Win32::{
         Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
         },
-        JobObjects::{AssignProcessToJobObject, CreateJobObjectW, TerminateJobObject},
+        JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject, TerminateJobObject,
+        },
         Threading::{
             CREATE_SUSPENDED, OpenProcess, OpenThread, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
             ResumeThread, THREAD_SUSPEND_RESUME,
@@ -56,6 +60,25 @@ impl CommandJob {
         Ok(Self { handle })
     }
 
+    fn kill_on_close(&self) -> io::Result<()> {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: the job handle and the correctly sized limits structure
+        // remain valid throughout the call.
+        let set = unsafe {
+            SetInformationJobObject(
+                self.handle.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if set == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     fn assign(&self, process: RawHandle) -> io::Result<()> {
         // SAFETY: both handles are open for the duration of the call.
         if unsafe { AssignProcessToJobObject(self.handle.as_raw_handle(), process) } == 0 {
@@ -81,11 +104,15 @@ impl CommandJob {
 pub(super) fn spawn_in_job(
     command: &mut Command,
     creation_flags: u32,
+    kill_on_close: bool,
 ) -> io::Result<(Child, Option<CommandJob>)> {
     command.creation_flags(creation_flags | CREATE_SUSPENDED);
     let mut child = command.spawn()?;
     let job = child.raw_handle().and_then(|process| {
         let job = CommandJob::new().ok()?;
+        if kill_on_close {
+            job.kill_on_close().ok()?;
+        }
         job.assign(process).ok()?;
         Some(job)
     });

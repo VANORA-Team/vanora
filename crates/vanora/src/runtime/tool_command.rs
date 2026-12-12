@@ -2130,10 +2130,8 @@ async fn wait_for_output_idle(deadline: Option<Instant>) {
     }
 }
 
-/// Ends a one-shot command's processes when it times out or is cancelled.
-/// It drops before the `Child`, so the shell is still running and its process
-/// ID still names it.
-struct ChildTerminationGuard {
+/// Ends a command's processes unless disarmed on normal completion.
+pub(super) struct ChildTerminationGuard {
     process_id: Option<u32>,
     job: Option<CommandJob>,
     armed: bool,
@@ -2150,6 +2148,29 @@ impl ChildTerminationGuard {
 
     fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    /// Even when the launcher exits on its own a helper may still hold the
+    /// server's stdout open. Stop the entire group as soon as either side exits.
+    pub(super) async fn supervise_server(
+        mut self,
+        mut child: Child,
+        shutdown: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        tokio::select! {
+            _ = child.wait() => {
+                // A Windows PID may be reused after wait. Only the job handle
+                // (or the surviving process group on Unix) is still safe.
+                if cfg!(windows) {
+                    self.process_id = None;
+                }
+            }
+            _ = shutdown => {
+                drop(self);
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
+        }
     }
 }
 
@@ -2501,13 +2522,27 @@ fn spawn_shell(
 ) -> std::io::Result<(Child, Option<CommandJob>)> {
     #[cfg(windows)]
     {
-        windows_job::spawn_in_job(command, shell.creation_flags())
+        windows_job::spawn_in_job(command, shell.creation_flags(), false)
     }
     #[cfg(not(windows))]
     {
         let _ = shell;
         command.spawn().map(|child| (child, None))
     }
+}
+
+/// Server helpers belong to the lifetime of the connection, unlike shell
+/// commands which may deliberately leave background processes running.
+pub(super) fn spawn_managed_server(
+    command: &mut Command,
+) -> std::io::Result<(Child, ChildTerminationGuard)> {
+    configure_process_group(command);
+    #[cfg(windows)]
+    let (child, job) = windows_job::spawn_in_job(command, 0, true)?;
+    #[cfg(not(windows))]
+    let (child, job) = (command.spawn()?, None);
+    let guard = ChildTerminationGuard::new(child.id(), job);
+    Ok((child, guard))
 }
 
 /// A job for a command a pseudoterminal started, on Windows.

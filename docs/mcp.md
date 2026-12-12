@@ -100,7 +100,9 @@ servers use no session ID, GET stream or DELETE request.
 against the session working directory, and `env` expands `${NAME}` from the
 Vanora environment. Child stdout carries JSON-RPC; stderr is discarded. A
 timed-out or cancelled stdio call resets its connection, and a later call
-reconnects if needed. Child processes exit when the session ends.
+reconnects if needed. Closing a stdio connection or losing its launcher ends
+the server's process group on Unix and its job on Windows. Helpers that leave
+the Unix process group are outside that cleanup boundary.
 
 **Streamable HTTP** accepts `http` or `https` URLs, rejects redirects (so
 credentials stay on the configured origin), and expands `${NAME}` in `headers`

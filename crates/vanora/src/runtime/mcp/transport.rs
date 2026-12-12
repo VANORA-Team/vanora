@@ -21,8 +21,8 @@ use reqwest::{Client as HttpClient, Response, header};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    process::{Child, ChildStdin, ChildStdout, Command},
-    sync::Mutex,
+    process::{ChildStdin, ChildStdout, Command},
+    sync::{Mutex, oneshot},
     time::{Instant, timeout},
 };
 
@@ -242,7 +242,15 @@ impl McpClient {
             Self::Stdio(client) => {
                 client.poisoned.store(true, Ordering::Release);
                 client.subscription.take();
-                let _ = client._child.start_kill();
+                if let Some(shutdown) = client.shutdown.take() {
+                    let _ = shutdown.send(());
+                    if timeout(Duration::from_secs(2), &mut client.supervisor)
+                        .await
+                        .is_err()
+                    {
+                        client.supervisor.abort();
+                    }
+                }
             }
         }
     }
@@ -387,7 +395,8 @@ impl Drop for PoisonOnDrop {
 }
 
 pub(super) struct McpStdioClient {
-    pub(super) _child: Child,
+    shutdown: Option<oneshot::Sender<()>>,
+    supervisor: tokio::task::JoinHandle<()>,
     stdin: Arc<Mutex<ChildStdin>>,
     stdout: Option<BufReader<ChildStdout>>,
     subscription: Option<subscription::StdioSubscription>,
@@ -464,9 +473,9 @@ impl McpStdioClient {
                 })?,
             );
         }
-        let mut child = process
-            .spawn()
-            .with_context(|| format!("spawn command {command:?} in {}", cwd.display()))?;
+        let (mut child, guard) =
+            crate::runtime::tool_command::spawn_managed_server(&mut process)
+                .with_context(|| format!("spawn command {command:?} in {}", cwd.display()))?;
         let stdin = child
             .stdin
             .take()
@@ -475,8 +484,13 @@ impl McpStdioClient {
             .stdout
             .take()
             .context("MCP server stdout was not piped")?;
+        // Dropping the sender also shuts down a partially connected server
+        // when its initialization future is cancelled.
+        let (shutdown, closed) = oneshot::channel();
+        let supervisor = tokio::spawn(guard.supervise_server(child, closed));
         let client = Self {
-            _child: child,
+            shutdown: Some(shutdown),
+            supervisor,
             stdin: Arc::new(Mutex::new(stdin)),
             stdout: Some(BufReader::new(stdout)),
             subscription: None,

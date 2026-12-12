@@ -1836,9 +1836,18 @@ async fn concurrent_http_404_recovery_reinitializes_session_only_once() {
 #[tokio::test]
 async fn close_kills_stdio_child_even_while_client_arc_is_held() {
     let directory = tempfile::tempdir().unwrap();
+    // A socket per process lets the test observe a surviving helper without
+    // racing a PID lookup against zombie reaping by the host.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config: McpServerConfig = serde_json::from_value(json!({
-        "command": "/bin/sh",
-        "args": ["-c", "sleep 60"],
+        "command": "python3",
+        "args": ["-c", r#"
+import os, socket, sys
+os.fork()
+with socket.create_connection(("127.0.0.1", int(sys.argv[1]))) as stream:
+    stream.recv(1)
+    stream.sendall(b"survived")
+"#, listener.local_addr().unwrap().port().to_string()],
         "timeout": 5.0
     }))
     .unwrap();
@@ -1846,22 +1855,21 @@ async fn close_kills_stdio_child_even_while_client_arc_is_held() {
         .await
         .unwrap();
     let shared = Arc::new(tokio::sync::Mutex::new(McpClient::Stdio(stdio)));
+    let sockets = [
+        listener.accept().await.unwrap().0,
+        listener.accept().await.unwrap().0,
+    ];
     let held_clone = Arc::clone(&shared);
     {
         let mut guard = shared.lock().await;
         guard.close().await;
         assert!(guard.is_poisoned());
     }
-    // Even though `held_clone` keeps the client alive, the child must exit promptly.
-    let status = {
-        let mut guard = held_clone.lock().await;
-        let McpClient::Stdio(ref mut client) = *guard else {
-            unreachable!()
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(2), client._child.wait())
-            .await
-            .expect("close must kill stdio child")
-            .unwrap()
-    };
-    assert!(!status.success());
+    for mut socket in sockets {
+        let _ = socket.shutdown().await;
+        let mut reply = Vec::new();
+        socket.read_to_end(&mut reply).await.unwrap();
+        assert!(reply.is_empty(), "a server process survived close");
+    }
+    drop(held_clone);
 }
