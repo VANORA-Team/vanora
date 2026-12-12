@@ -1274,7 +1274,6 @@ mod tests {
 
     async fn connect(
         root: &Path,
-        _capabilities: Value,
         behavior: impl FnOnce(
             tokio::io::ReadHalf<DuplexStream>,
             tokio::io::WriteHalf<DuplexStream>,
@@ -1313,12 +1312,23 @@ mod tests {
         }
     }
 
+    async fn connect_mock(
+        root: &Path,
+        capabilities: Value,
+    ) -> (Arc<ServerHandle>, mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let handle = connect(root, move |reader, writer| {
+            initialize_loop(reader, writer, capabilities, tx)
+        })
+        .await;
+        (handle, rx)
+    }
+
     fn initialize_loop(
         mut reader: tokio::io::ReadHalf<DuplexStream>,
         mut writer: tokio::io::WriteHalf<DuplexStream>,
         capabilities: Value,
         events: mpsc::UnboundedSender<String>,
-        mut on_notification: impl FnMut(&str, &Value) + Send + 'static,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut reader = BufReader::new(&mut reader);
@@ -1340,9 +1350,8 @@ mod tests {
                                 .unwrap();
                             }
                             "textDocument/hover" => {
-                                if events.send("hover".to_owned()).is_ok() {
-                                    // Do not answer so timeout/cancel tests can act.
-                                }
+                                // Leave the request unanswered for the timeout and cancellation tests.
+                                let _ = events.send("hover".to_owned());
                             }
                             "textDocument/diagnostic" => {
                                 let previous = message
@@ -1389,7 +1398,6 @@ mod tests {
                             }
                         }
                     } else {
-                        on_notification(method, &message);
                         if method == "$/cancelRequest" {
                             let _ = events.send("cancel".to_owned());
                         }
@@ -1430,23 +1438,7 @@ mod tests {
     #[tokio::test]
     async fn negotiates_position_encoding() {
         let root = tempfile::tempdir().unwrap();
-        let handle = connect(
-            root.path(),
-            json!({"positionEncoding": "utf-8"}),
-            |reader, writer| {
-                initialize_loop(
-                    reader,
-                    writer,
-                    json!({"positionEncoding": "utf-8"}),
-                    {
-                        let (tx, _rx) = mpsc::unbounded_channel();
-                        tx
-                    },
-                    |_, _| {},
-                )
-            },
-        )
-        .await;
+        let (handle, _) = connect_mock(root.path(), json!({"positionEncoding": "utf-8"})).await;
         assert_eq!(handle.encoding(), PositionEncoding::Utf8);
         assert!(handle.is_alive());
     }
@@ -1454,14 +1446,7 @@ mod tests {
     #[tokio::test]
     async fn sends_full_document_sync_with_versions() {
         let root = tempfile::tempdir().unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = connect(root.path(), json!({}), move |reader, writer| {
-            initialize_loop(reader, writer, json!({}), tx, |method, message| {
-                // Reuse the notification channel indirectly by forwarding in the helper.
-                let _ = (method, message);
-            })
-        })
-        .await;
+        let (handle, mut rx) = connect_mock(root.path(), json!({})).await;
         let path = root.path().join("a.rs");
         let cancellation = CancellationToken::new();
         let timeout = Duration::from_secs(2);
@@ -1488,21 +1473,7 @@ mod tests {
     #[tokio::test]
     async fn pulls_full_and_reuses_unchanged_reports() {
         let root = tempfile::tempdir().unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = connect(
-            root.path(),
-            json!({"diagnosticProvider": {}}),
-            move |reader, writer| {
-                initialize_loop(
-                    reader,
-                    writer,
-                    json!({"diagnosticProvider": {}}),
-                    tx,
-                    |_, _| {},
-                )
-            },
-        )
-        .await;
+        let (handle, mut rx) = connect_mock(root.path(), json!({"diagnosticProvider": {}})).await;
         let path = root.path().join("a.rs");
         let diagnostics = handle
             .diagnostics(
@@ -1534,19 +1505,7 @@ mod tests {
     #[tokio::test]
     async fn waits_for_published_diagnostics() {
         let root = tempfile::tempdir().unwrap();
-        let handle = connect(root.path(), json!({}), |reader, writer| {
-            initialize_loop(
-                reader,
-                writer,
-                json!({}),
-                {
-                    let (tx, _rx) = mpsc::unbounded_channel();
-                    tx
-                },
-                |_, _| {},
-            )
-        })
-        .await;
+        let (handle, _) = connect_mock(root.path(), json!({})).await;
         let path = root.path().join("a.rs");
         let diagnostics = handle
             .diagnostics(
@@ -1564,19 +1523,7 @@ mod tests {
     #[tokio::test]
     async fn reports_timeouts() {
         let root = tempfile::tempdir().unwrap();
-        let handle = connect(root.path(), json!({}), |reader, writer| {
-            initialize_loop(
-                reader,
-                writer,
-                json!({}),
-                {
-                    let (tx, _rx) = mpsc::unbounded_channel();
-                    tx
-                },
-                |_, _| {},
-            )
-        })
-        .await;
+        let (handle, _) = connect_mock(root.path(), json!({})).await;
         let error = handle
             .request(
                 "textDocument/hover",
@@ -1617,11 +1564,7 @@ mod tests {
     #[tokio::test]
     async fn cancellation_cancels_the_request() {
         let root = tempfile::tempdir().unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let handle = connect(root.path(), json!({}), move |reader, writer| {
-            initialize_loop(reader, writer, json!({}), tx, |_, _| {})
-        })
-        .await;
+        let (handle, mut rx) = connect_mock(root.path(), json!({})).await;
         // The shared loop records hover; cancellation must send $/cancelRequest
         // and return without waiting for a response.
         let cancellation = CancellationToken::new();
@@ -1657,7 +1600,7 @@ mod tests {
     async fn retries_content_modified_only_on_read_queries_and_within_the_deadline() {
         let root = tempfile::tempdir().unwrap();
         let (events, mut requests) = mpsc::unbounded_channel();
-        let handle = connect(root.path(), json!({}), move |reader, mut writer| {
+        let handle = connect(root.path(), move |reader, mut writer| {
             tokio::spawn(async move {
                 let mut reader = BufReader::new(reader);
                 let mut definition_count = 0;
