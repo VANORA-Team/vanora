@@ -135,3 +135,15 @@ Relay close 1008 `Remote disabled` or a handshake 403 with
 After disabling, the host acknowledges `POST /peers/{hostId}/disabled`
 using Host Proof with signed connection ID `remote-disabled-v1`. A connected
 OAuth host also sends this best-effort notification when leaving discovery.
+
+On a later explicit reactivation, an OAuth control handshake can receive
+HTTP 409 with `X-Vanora-Device-Resume` containing exactly 32 lowercase hex
+characters. Retry once with that response value in the same request header.
+Sign `device-v1-{metadataHash}-{resume}` with a fresh timestamp and nonce.
+Keep the original metadata and omit the connection ID from the query.
+Never retry a pending 403 as a resume. Static-token clients ignore this flow.
+
+The local launcher uses `PUT /v2/remote/settings` with its local owner token.
+The body contains `switches` (`enabled` and `relay`), `name`, and `settings`
+(`null` when Relay is off, otherwise `{url,token?}`). Only this computer
+can enable access. Do not persist a static Relay token in the switch file.
