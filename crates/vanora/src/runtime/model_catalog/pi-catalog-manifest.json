@@ -1,101 +1,105 @@
 {
-  "source": "https://pi.dev/api/models/revisions/sha256-b27007f772d032ab6dc867b607eee490099302fc7a78cf8d96db86c5d8227f31?types=chat%2Cimage%2Cclassifier",
-  "revision": "sha256-b27007f772d032ab6dc867b607eee490099302fc7a78cf8d96db86c5d8227f31",
-  "sha256": "b27007f772d032ab6dc867b607eee490099302fc7a78cf8d96db86c5d8227f31",
-  "lastModified": "Fri, 20 Nov 2026 10:06:28 GMT",
-  "retrievedOn": "2026-11-20",
-  "payloadBytes": 1007092,
+  "source": "https://registry.npmjs.org/@earendil-works/pi-ai/-/pi-ai-1.10.0.tgz",
+  "revision": "sha256-fa5495f05a4abc458f026bebf6c5065fa0de154791fa845701073c39d181e513",
+  "sha256": "fa5495f05a4abc458f026bebf6c5065fa0de154791fa845701073c39d181e513",
+  "lastModified": "Fri, 11 Dec 2026 22:05:30 GMT",
+  "retrievedOn": "2026-12-12",
+  "payloadBytes": 1045488,
   "providerCount": 43,
-  "totalModelCount": 1848,
+  "totalModelCount": 1881,
   "modelCounts": {
-    "chat": 1692,
-    "classifier": 82,
-    "image": 74
+    "chat": 1689,
+    "classifier": 104,
+    "image": 88
   },
   "apiCounts": {
     "chat": {
-      "anthropic-messages": 417,
-      "azure-openai-responses": 46,
-      "bedrock-converse-stream": 208,
-      "google-generative-ai": 36,
-      "google-vertex": 17,
-      "mistral-conversations": 33,
-      "openai-codex-responses": 10,
-      "openai-completions": 745,
+      "anthropic-messages": 436,
+      "azure-openai-responses": 42,
+      "bedrock-converse-stream": 211,
+      "google-generative-ai": 34,
+      "google-vertex": 14,
+      "mistral-conversations": 22,
+      "openai-codex-responses": 11,
+      "openai-completions": 742,
       "openai-responses": 141,
-      "pi-messages": 39
+      "pi-messages": 36
     },
     "classifier": {
       "cloudflare-workers-ai-system-one": 5,
       "openai-decisions": 2,
-      "typesafe-system-one": 75
+      "pi-decision": 7,
+      "typesafe-system-one": 90
     },
     "image": {
-      "openrouter-images": 74
+      "openrouter-chat-images": 19,
+      "openrouter-images": 58,
+      "pi-image": 11
     }
   },
   "providerModelCounts": {
     "amazon-bedrock": {
-      "chat": 208
+      "chat": 211
     },
     "ant-ling": {
-      "chat": 3
+      "chat": 5
     },
     "anthropic": {
-      "chat": 18
+      "chat": 16
     },
     "azure": {
-      "chat": 47
+      "chat": 43
     },
     "baseten": {
-      "chat": 15
+      "chat": 14,
+      "classifier": 5
     },
     "cerebras": {
       "chat": 2
     },
     "cloudflare-ai-gateway": {
-      "chat": 63
+      "chat": 56
     },
     "cloudflare-workers-ai": {
-      "chat": 20,
+      "chat": 13,
       "classifier": 5
     },
     "deepseek": {
       "chat": 2
     },
     "fireworks": {
-      "chat": 27
+      "chat": 62
     },
     "github-copilot": {
-      "chat": 35,
+      "chat": 28,
       "classifier": 2
     },
     "google": {
-      "chat": 26
+      "chat": 24
     },
     "google-vertex": {
-      "chat": 17
+      "chat": 14
     },
     "groq": {
       "chat": 4
     },
     "huggingface": {
-      "chat": 87
+      "chat": 88
     },
     "kimi-coding": {
       "chat": 6
     },
     "meta": {
-      "chat": 7
+      "chat": 8
     },
     "minimax": {
-      "chat": 4
+      "chat": 5
     },
     "minimax-cn": {
-      "chat": 4
+      "chat": 5
     },
     "mistral": {
-      "chat": 33
+      "chat": 22
     },
     "moonshotai": {
       "chat": 6
@@ -104,32 +108,33 @@
       "chat": 6
     },
     "nvidia": {
-      "chat": 12
+      "chat": 13
     },
     "openai": {
-      "chat": 46,
+      "chat": 42,
       "classifier": 1
     },
     "openai-codex": {
-      "chat": 10
+      "chat": 11
     },
     "opencode": {
-      "chat": 84,
-      "classifier": 2
+      "chat": 86,
+      "classifier": 5
     },
     "opencode-go": {
-      "chat": 33
+      "chat": 31,
+      "classifier": 3
     },
     "openrouter": {
-      "chat": 417,
-      "classifier": 44,
-      "image": 74
+      "chat": 412,
+      "classifier": 48,
+      "image": 77
     },
     "qwen-token-plan": {
-      "chat": 20
+      "chat": 19
     },
     "qwen-token-plan-cn": {
-      "chat": 20
+      "chat": 19
     },
     "qwen-token-plan-individual": {
       "chat": 13
@@ -138,16 +143,18 @@
       "chat": 13
     },
     "radius": {
-      "chat": 39
+      "chat": 36,
+      "classifier": 7,
+      "image": 11
     },
     "together": {
-      "chat": 16
+      "chat": 24
     },
     "typesafe": {
       "classifier": 1
     },
     "vercel-ai-gateway": {
-      "chat": 305,
+      "chat": 303,
       "classifier": 27
     },
     "xai": {
@@ -157,19 +164,19 @@
       "chat": 3
     },
     "xiaomi-token-plan-ams": {
-      "chat": 2
+      "chat": 3
     },
     "xiaomi-token-plan-cn": {
-      "chat": 2
+      "chat": 3
     },
     "xiaomi-token-plan-sgp": {
-      "chat": 2
+      "chat": 3
     },
     "zai": {
-      "chat": 7
+      "chat": 8
     },
     "zai-coding-cn": {
-      "chat": 4
+      "chat": 3
     }
   },
   "fieldMapping": {
@@ -202,28 +209,43 @@
       "provider/id/name/api/baseUrl/input/output/cost": "mapped to ImagesModel",
       "type": "discarded by normalized Rust model; retained in original Pi entry",
       "sourceOnlyFieldsPreservedByOriginalPiEntry": [
-        "inputLimits"
+        "enabled",
+        "inputLimits",
+        "lab",
+        "providers"
       ]
     },
     "classifier": {
       "provider/id/name/api/baseUrl/input/contextWindow/cost/headers/compat": "mapped to ClassifierModel",
-      "type": "discarded by normalized Rust model; retained in original Pi entry"
+      "type": "discarded by normalized Rust model; retained in original Pi entry",
+      "sourceOnlyFieldsPreservedByOriginalPiEntry": [
+        "enabled",
+        "lab",
+        "providers"
+      ]
     }
   },
   "sourceOnlyFieldOccurrences": {
     "chat": {
-      "enabled": 39,
+      "enabled": 36,
       "free": 1,
-      "lab": 39,
-      "providers": 39,
-      "type": 1698
+      "lab": 36,
+      "providers": 36,
+      "type": 1689
     },
     "image": {
-      "inputLimits": 70,
-      "type": 74
+      "enabled": 11,
+      "inputLimits": 84,
+      "lab": 11,
+      "providers": 11,
+      "type": 88
     },
     "classifier": {
-      "type": 81
+      "enabled": 7,
+      "lab": 7,
+      "providers": 7,
+      "type": 104
     }
-  }
+  },
+  "transformation": "Flatten dist/providers/data by provider, retaining chat, image and classifier entries for supported providers. Exclude google-ai-ultra."
 }

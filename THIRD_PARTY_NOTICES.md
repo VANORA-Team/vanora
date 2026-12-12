@@ -82,10 +82,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## Pi v1.7.0
+## Pi v1.10.0
 
-Vanora's default model preferences are based on the
-[Pi v1.7.0 model resolver](https://github.com/earendil-works/pi/blob/v1.7.0/packages/coding-agent/src/core/model-resolver.ts).
+Vanora bundles model metadata from [pi-ai](https://www.npmjs.com/package/@earendil-works/pi-ai/v/1.10.0)
+and uses the default model preferences from the
+[Pi v1.10.0 model resolver](https://github.com/earendil-works/pi/blob/v1.10.0/packages/coding-agent/src/core/model-resolver.ts).
 
 ```text
 MIT License

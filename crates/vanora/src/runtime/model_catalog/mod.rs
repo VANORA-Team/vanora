@@ -1,6 +1,6 @@
 //! Static and dynamically discovered model metadata following Pi's pinned catalog.
 //!
-//! The bundled catalog is the exact revision pinned by Pi's Nix build. Runtime
+//! The bundled catalog is derived from the released pi-ai provider data. Runtime
 //! discovery lives in [`discovery`] and overlays newer entries from pi.dev.
 
 use std::collections::BTreeMap;
@@ -11,7 +11,7 @@ use crate::runtime::images::ImagesModel;
 use serde_json::Value;
 
 const STATIC_CATALOG_JSON: &str = include_str!(
-    "pi-catalog-sha256-b27007f772d032ab6dc867b607eee490099302fc7a78cf8d96db86c5d8227f31.json"
+    "pi-catalog-sha256-fa5495f05a4abc458f026bebf6c5065fa0de154791fa845701073c39d181e513.json"
 );
 
 /// Pi coding-agent's default chat model for providers that define one.
@@ -26,7 +26,7 @@ pub const DEFAULT_CHAT_MODELS: &[(&str, &str)] = &[
     ("openai", "gpt-6.2-sol"),
     ("azure", "gpt-6.2-sol"),
     ("openai-codex", "gpt-6.2-sol"),
-    ("radius", "balanced"),
+    ("radius", "deepseek-v4.1-flash"),
     ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
     ("deepseek", "deepseek-v4-pro"),
     ("google", "gemini-4-argon"),
@@ -39,7 +39,7 @@ pub const DEFAULT_CHAT_MODELS: &[(&str, &str)] = &[
     ("cerebras", "gpt-oss-120b"),
     ("zai", "glm-5.3"),
     ("zai-coding-cn", "glm-5.3"),
-    ("mistral", "devstral-medium-latest"),
+    ("mistral", "mistral-medium-latest"),
     ("minimax", "MiniMax-M3"),
     ("minimax-cn", "MiniMax-M3"),
     ("moonshotai", "kimi-k2.7-code"),
@@ -48,7 +48,7 @@ pub const DEFAULT_CHAT_MODELS: &[(&str, &str)] = &[
     ("fireworks", "accounts/fireworks/models/kimi-k3"),
     ("together", "moonshotai/Kimi-K3"),
     ("baseten", "zai-org/GLM-5.3"),
-    ("opencode", "kimi-k2.7-code"),
+    ("opencode", "kimi-k3.1-pro"),
     ("opencode-go", "kimi-k3.1-pro"),
     ("kimi-coding", "kimi-for-coding"),
     ("meta", "muse-spark-1.3"),
@@ -68,7 +68,7 @@ pub const DEFAULT_CHAT_MODELS: &[(&str, &str)] = &[
 ///
 /// pi.dev selects a catalog revision from the Pi version in the request's
 /// `User-Agent` header.
-pub const PI_CATALOG_COMPAT_VERSION: &str = "1.7.0";
+pub const PI_CATALOG_COMPAT_VERSION: &str = "1.10.0";
 
 mod discovery;
 mod openrouter;
@@ -269,7 +269,7 @@ impl ClassifierModel {
     }
 }
 
-/// All chat models in the Pi catalog revision pinned by its Nix build.
+/// All chat models in the bundled provider catalog.
 ///
 /// Provider and model identifiers are unique as a pair. Entries returned here are
 /// independent of live model-listing services. Use
@@ -366,7 +366,7 @@ pub fn classifier_models(provider: Option<&str>) -> Vec<ClassifierModel> {
     models
 }
 
-/// All image models in the Pi catalog revision pinned by its Nix build.
+/// All image models in the bundled provider catalog.
 pub fn static_image_models() -> &'static [ImagesModel] {
     &static_catalog().images
 }
@@ -638,18 +638,9 @@ fn static_catalog() -> &'static StaticModelCatalog {
 }
 
 fn build_static_catalog() -> StaticModelCatalog {
-    let mut providers =
+    let providers =
         serde_json::from_str::<BTreeMap<String, Vec<serde_json::Value>>>(STATIC_CATALOG_JSON)
             .expect("bundled Pi model catalog JSON must be valid");
-    // The bundled OpenRouter snapshot predates the separate images endpoint.
-    if let Some(entries) = providers.get_mut("openrouter") {
-        for entry in entries
-            .iter_mut()
-            .filter(|entry| entry["api"] == "openrouter-images")
-        {
-            entry["api"] = Value::from("openrouter-chat-images");
-        }
-    }
     let mut catalog = StaticModelCatalog {
         models: Vec::new(),
         images: Vec::new(),

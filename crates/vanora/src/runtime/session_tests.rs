@@ -946,7 +946,9 @@ mod session_initialization_tests {
         let mut config = run_config(directory.path());
         config.provider = "anthropic".parse().unwrap();
         config.api = None;
-        config.model = "claude-sonnet-4-5".into();
+        config.model = crate::runtime::model_catalog::default_chat_model_id(config.provider.id())
+            .expect("Anthropic has a bundled default")
+            .to_owned();
         config.request_options = ProviderRequestOptions {
             http_transport: Some(transport),
             ..Default::default()
