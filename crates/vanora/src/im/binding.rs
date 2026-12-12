@@ -7,10 +7,6 @@ use std::{
     time::Duration,
 };
 
-use crate::client::{
-    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
-    RemoteSessionCoordinator, RemoteSessionUpdate, RemoteSessionWriter,
-};
 use crate::im::channel::{
     ActionEvent, ActionOptions, ActionReply, AnswerAction, Attachment, AttachmentKind,
     BridgeRecord, Capabilities, ChatKind, ChatRef, DeleteAction, Document, EditAction,
@@ -21,6 +17,10 @@ use crate::protocol::{
     MessageIntent, ReplyInteractionResult, RpcCommand, RpcOutputRecord, RpcRequestEnvelope,
     RpcResponse, SessionActiveRun, SessionListItem, commands::RPC_ISOLATED_PROMPT_RECORD_TYPE,
     serialized_json_size,
+};
+use crate::remote::{
+    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
+    RemoteSessionCoordinator, RemoteSessionUpdate, RemoteSessionWriter,
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
@@ -1194,7 +1194,7 @@ impl BindingActor {
     async fn apply_update(&mut self, update: RemoteSessionUpdate) {
         match update {
             RemoteSessionUpdate::Connection(status) => match status {
-                crate::client::RemoteSessionConnectionStatus::Ready { .. } => {
+                crate::remote::RemoteSessionConnectionStatus::Ready { .. } => {
                     self.session_ready = true;
                     self.last_rejection = None;
                     if let Some(replayed) = self.reconciling_interactions.take() {
@@ -1214,16 +1214,16 @@ impl BindingActor {
                         self.pending.retain_ids(|id| replayed.contains(&id));
                     }
                 }
-                crate::client::RemoteSessionConnectionStatus::Rejected { error } => {
+                crate::remote::RemoteSessionConnectionStatus::Rejected { error } => {
                     self.session_ready = false;
                     self.last_rejection = Some((error.status(), error.to_string()));
                     eprintln!("vanora im: session access rejected: {error}");
                     self.post_text(&format!("Session access rejected: {error}"));
                 }
-                crate::client::RemoteSessionConnectionStatus::Connected { .. }
-                | crate::client::RemoteSessionConnectionStatus::Connecting { .. }
-                | crate::client::RemoteSessionConnectionStatus::Resyncing { .. }
-                | crate::client::RemoteSessionConnectionStatus::Disconnected { .. } => {
+                crate::remote::RemoteSessionConnectionStatus::Connected { .. }
+                | crate::remote::RemoteSessionConnectionStatus::Connecting { .. }
+                | crate::remote::RemoteSessionConnectionStatus::Resyncing { .. }
+                | crate::remote::RemoteSessionConnectionStatus::Disconnected { .. } => {
                     self.session_ready = false;
                 }
             },
@@ -4116,9 +4116,9 @@ mod tests {
         );
         actor
             .apply_update(RemoteSessionUpdate::Connection(
-                crate::client::RemoteSessionConnectionStatus::Ready {
+                crate::remote::RemoteSessionConnectionStatus::Ready {
                     cursor: Some(1),
-                    continuity: crate::client::RemoteSessionContinuity::Recovered,
+                    continuity: crate::remote::RemoteSessionContinuity::Recovered,
                 },
             ))
             .await;

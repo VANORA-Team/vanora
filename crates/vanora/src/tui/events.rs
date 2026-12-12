@@ -77,7 +77,7 @@ pub(crate) enum UiEvent {
     ),
     RelayPairingPending {
         invitation_id: String,
-        device: Option<crate::client::relay::RelayPendingDevice>,
+        device: Option<crate::remote::relay::RelayPendingDevice>,
     },
     RelayPairingDecided {
         invitation_id: String,

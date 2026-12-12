@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
-use crate::client::RemoteServerClient;
+use crate::remote::RemoteServerClient;
 use transport::{Route, Task, client_listener};
 
 pub use pairing::{

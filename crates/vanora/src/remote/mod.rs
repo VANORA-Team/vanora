@@ -1,7 +1,8 @@
-//! Authenticated client for Vanora's HTTP and WebSocket session APIs.
+//! Host discovery, pairing, and remote sessions over HTTP and WebSocket.
 //!
-//! The transport carries the shared [`crate::protocol`] records without coupling
-//! this client to the TUI's local session worker or presentation state.
+//! Sessions exchange [`crate::protocol`] records in both directions. A peer
+//! can send commands and respond to interaction requests such as permission
+//! checks and host task delegation, independently of the TUI.
 
 use std::{error::Error, fmt, sync::Arc, time::Duration};
 

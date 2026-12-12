@@ -13,14 +13,14 @@ use axum::{
 };
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, time::timeout};
-use vanora::client::{
-    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteSessionReader,
-    RemoteSessionWriter,
-};
 use vanora::protocol::{
     EVENT_SESSION_PARTICIPANTS_CHANGED, InteractionKind, InteractionReplyStatus,
     InteractionResponse, MessageIntent, PermissionDecision, ReplyInteractionResult, RpcCommand,
     RpcInputRecord, RpcOutputRecord, RpcResponse,
+};
+use vanora::remote::{
+    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteSessionReader,
+    RemoteSessionWriter,
 };
 use vanora::runtime::{PermissionMode, ProviderApi, SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};

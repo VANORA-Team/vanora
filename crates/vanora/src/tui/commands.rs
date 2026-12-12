@@ -2643,9 +2643,9 @@ pub(crate) fn request_remote_project_plugin_trust(
                 .await
                 .map_err(|error| {
                     if error
-                        .downcast_ref::<crate::client::RemoteServerHttpError>()
+                        .downcast_ref::<crate::remote::RemoteServerHttpError>()
                         .and_then(|error| error.code())
-                        == Some(crate::client::RemoteServerHttpErrorCode::ProjectPluginTrustChanged)
+                        == Some(crate::remote::RemoteServerHttpErrorCode::ProjectPluginTrustChanged)
                     {
                         "Core project plugins changed. Open /trust to review them again".to_owned()
                     } else {

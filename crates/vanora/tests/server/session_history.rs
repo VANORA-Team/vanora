@@ -5,13 +5,13 @@ use std::{net::Ipv4Addr, path::Path, time::Duration};
 use common::test_config;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
-use vanora::client::{
+use vanora::protocol::{
+    MAX_SESSION_HISTORY_PAGE_ENTRIES, RpcCommand, RpcInputRecord, RpcOutputRecord,
+};
+use vanora::remote::{
     RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
     RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
     RemoteSessionUpdate,
-};
-use vanora::protocol::{
-    MAX_SESSION_HISTORY_PAGE_ENTRIES, RpcCommand, RpcInputRecord, RpcOutputRecord,
 };
 use vanora::runtime::{EntryId, SessionId, SessionMetadata, SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};

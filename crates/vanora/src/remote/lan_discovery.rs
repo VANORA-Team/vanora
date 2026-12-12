@@ -16,7 +16,7 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 
-use crate::client::{LanInvitation, http_client_builder, lan::endpoint_address};
+use crate::remote::{LanInvitation, http_client_builder, lan::endpoint_address};
 
 const INVITATION_CONTEXT: &[u8] = b"vanora encrypted LAN invitation v1";
 const LINK_PREFIX: &str = "VANORA-LAN:";

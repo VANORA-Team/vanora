@@ -21,8 +21,8 @@ use tokio::{
     task::JoinHandle,
     time::{Instant, sleep},
 };
-use vanora::client::RemoteServerClient;
 use vanora::im::{Bridge, ImConfig, forward_inbound, spawn_channels};
+use vanora::remote::RemoteServerClient;
 use vanora::runtime::{
     PermissionMode, ProviderApi, ProviderKind, RunConfig, SessionStore, ThinkingSelection,
     plugins::{PluginManager, PluginManifest},
@@ -561,10 +561,10 @@ async fn two_instances_resume_one_session_without_copying_or_reusing_approval_ca
 
 #[tokio::test]
 async fn overlapping_prompts_from_two_instances_get_separate_runs_and_replies() {
-    use vanora::client::RemoteSessionReader;
     use vanora::protocol::{
         RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, StreamingBehavior,
     };
+    use vanora::remote::RemoteSessionReader;
 
     async fn read_reply(reader: &mut RemoteSessionReader, id: &str) -> RpcResponse {
         tokio::time::timeout(WAIT, async {
@@ -1799,7 +1799,7 @@ async fn multi_user_group_chitchat_is_silent_and_owner_controls_are_blocked() {
         .expect("grants");
     assert!(
         grants.iter().any(|grant| {
-            grant.permission == vanora::client::RemoteGrantPermission::Message
+            grant.permission == vanora::remote::RemoteGrantPermission::Message
                 && grant.participant_name.as_deref() == Some("Alice")
         }),
         "Alice must authenticate via a server-minted `message` grant: {grants:?}"

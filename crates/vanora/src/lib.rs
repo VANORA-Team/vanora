@@ -6,10 +6,10 @@
 
 pub mod browser_use;
 pub mod cli;
-pub mod client;
 pub mod computer_use;
 pub mod im;
 pub mod protocol;
+pub mod remote;
 pub mod runtime;
 pub mod server;
 pub mod tui;
@@ -21,3 +21,7 @@ pub use browser_use as browser;
 /// Native Computer Use backend under its historical module name.
 #[doc(hidden)]
 pub use computer_use as desktop;
+
+/// Remote session transport under its historical module name.
+#[doc(hidden)]
+pub use remote as client;

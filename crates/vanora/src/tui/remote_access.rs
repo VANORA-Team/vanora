@@ -1,7 +1,7 @@
 //! Remote server sessions and the access panel actions.
 
 use super::*;
-use crate::client::{RemoteServerHttpError, RemoteServerHttpErrorCode};
+use crate::remote::{RemoteServerHttpError, RemoteServerHttpErrorCode};
 use vanora_tui_sdk::terminal_io::KeyboardSupport;
 
 pub(crate) async fn choose_remote_session(

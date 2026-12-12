@@ -874,7 +874,7 @@ async fn run_with_args(
                 Err(error)
                     if args.remote_workspace.is_none()
                         && error
-                            .downcast_ref::<crate::client::RemoteServerHttpError>()
+                            .downcast_ref::<crate::remote::RemoteServerHttpError>()
                             .is_some_and(|error| error.status() == 404) =>
                 {
                     None

@@ -15,7 +15,7 @@ use rustls::{
     server::ParsedCertificate,
 };
 
-use crate::client::parse_ca_certificates;
+use crate::remote::parse_ca_certificates;
 
 pub(super) fn pinned_loopback_tls(pem: &str) -> Result<Arc<ClientConfig>> {
     let mut certificates = parse_ca_certificates(pem.as_bytes())?;

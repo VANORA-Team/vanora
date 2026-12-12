@@ -1655,7 +1655,7 @@ mod tests {
 
         let session_text = session_id.to_string();
         let paired_client =
-            crate::client::RemoteServerClient::new(&url, &paired.bearer_token).unwrap();
+            crate::remote::RemoteServerClient::new(&url, &paired.bearer_token).unwrap();
         let (mut paired_writer, mut paired_reader) = paired_client
             .connect_session(&session_text)
             .await
@@ -1688,7 +1688,7 @@ mod tests {
         assert!(!paired_out.exists());
         paired_writer.close().await.unwrap();
 
-        let owner_client = crate::client::RemoteServerClient::new(&url, &owner_token).unwrap();
+        let owner_client = crate::remote::RemoteServerClient::new(&url, &owner_token).unwrap();
         let (mut owner_writer, mut owner_reader) = owner_client
             .connect_session(&session_text)
             .await

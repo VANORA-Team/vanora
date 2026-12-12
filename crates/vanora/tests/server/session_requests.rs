@@ -13,13 +13,13 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use vanora::client::{
-    RemoteForkPosition, RemoteForkedSession, RemoteGrantPermission, RemoteServerClient,
-    RemoteServerHttpError, RemoteServerHttpErrorCode,
-};
 use vanora::protocol::{
     GetForkMessagesResult, MAX_SESSION_IMPORT_BYTES, RpcCommand, RpcInputRecord, RpcOutputRecord,
     RpcThinkingLevel,
+};
+use vanora::remote::{
+    RemoteForkPosition, RemoteForkedSession, RemoteGrantPermission, RemoteServerClient,
+    RemoteServerHttpError, RemoteServerHttpErrorCode,
 };
 use vanora::runtime::{
     RunConfig, SessionId, SessionMetadata, SessionStore, ThinkingLevel, ThinkingSelection,

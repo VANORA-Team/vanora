@@ -159,7 +159,7 @@ _[TUI 插件](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [示例](exa
 | **核心运行时与 CLI** | [`vanora`](crates/vanora)（`src/cli`：无头 CLI、JSON 模式、RPC 模式；`src/main.rs` 为入口） · [共享运行时](crates/vanora/src/runtime)，包含[会话记录与持久任务存储](crates/vanora/src/runtime/storage) · [`protocol`](crates/vanora/src/protocol) |
 | **终端界面** | [`vanora`](crates/vanora/src/tui)（`src/tui`） · [Teahouse](crates/teahouse) *（子模块）* |
 | **沙箱与界面控制** | `vanora-sandbox` *（子模块）* · [`browser`](crates/vanora/src/browser) · [`computer_use`](crates/vanora/src/computer_use) |
-| **服务端、客户端与 IM** | [`src/server`](crates/vanora/src/server) · [`client`](crates/vanora/src/client) · [`im`](crates/vanora/src/im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
+| **服务端、远程会话与 IM** | [`src/server`](crates/vanora/src/server) · [`remote`](crates/vanora/src/remote) · [`im`](crates/vanora/src/im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
 | **插件** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`wasm_host`](crates/vanora/src/wasm_host) · `tenon` *（子模块）* |
 
 ## 文档与开源协议

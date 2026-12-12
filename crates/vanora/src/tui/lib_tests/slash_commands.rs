@@ -1862,7 +1862,7 @@ async fn search_opens_the_history_page_with_its_query() {
     tabs[0].app.remote_access = Some(RemoteAccess::Grant {
         grant_id: "grant".to_owned(),
         session_id: SessionId::new().to_string(),
-        permission: crate::client::RemoteGrantPermission::Full,
+        permission: crate::remote::RemoteGrantPermission::Full,
         expires_at_ms: None,
         participant_name: None,
     });

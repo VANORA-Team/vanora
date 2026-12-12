@@ -4,7 +4,6 @@ mod picker;
 
 use std::{future::Future, io::Write as _, time::SystemTime};
 
-use crate::client::RemoteServerHttpError;
 use crate::protocol::{
     InteractionRequestMessage,
     host_capacity::HostCapacity,
@@ -14,6 +13,7 @@ use crate::protocol::{
         HostTaskVersionSource,
     },
 };
+use crate::remote::RemoteServerHttpError;
 use crate::runtime::{host_capacity, host_task_files};
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};

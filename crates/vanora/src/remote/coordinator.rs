@@ -36,7 +36,7 @@ use tokio::{
     time::{Instant, sleep_until, timeout_at},
 };
 
-use crate::client::{
+use crate::remote::{
     ProtocolVersionMismatchError, RemoteServerClient, RemoteServerHttpError,
     RemoteServerHttpErrorCode, RemoteSessionConnection, RemoteSessionFrame, RemoteSessionReader,
     RemoteSessionWriter, history::validate_history_page_limit, serialized_record_size,

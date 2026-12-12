@@ -255,13 +255,17 @@ Devices with legacy scoped credentials need to pair again. To migrate an
 offline data directory explicitly, use `vanora migrate --agent-dir DIR` and
 add `--sessions-dir DIR` for a separate session directory.
 
-### Rust client (`vanora::client`)
+### Remote sessions in Rust (`vanora::remote`)
+
+A session carries requests in both directions. For example, a peer can send a
+prompt, then receive an `interaction_request` for permission to run a tool and
+return the decision with `reply_interaction`.
 
 Add custom private CA roots (in addition to WebPKI/OS roots, preserving full
 hostname and chain verification) with `RemoteServerClient::with_additional_ca_pem`:
 
 ```rust,no_run
-use vanora::client::RemoteServerClient;
+use vanora::remote::RemoteServerClient;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ca_bundle = std::fs::read("/path/to/private-ca.pem")?;
@@ -281,7 +285,7 @@ entries populate `snapshot.flat_entries` with an empty `snapshot.tree.tree`), or
 load older pages with `RemoteServerClient::session_history_before`.
 
 ```rust,no_run
-use vanora::client::{
+use vanora::remote::{
     RemoteServerClient, RemoteSessionConnectionStatus, RemoteSessionCoordinator,
     RemoteSessionUpdate,
 };

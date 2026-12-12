@@ -19,10 +19,10 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::timeout,
 };
-use vanora::client::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
 use vanora::protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, SessionRunOutcome, StreamingBehavior,
 };
+use vanora::remote::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
 use vanora::runtime::{ProviderApi, SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};
 

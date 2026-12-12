@@ -3,7 +3,7 @@
 use crate::protocol::host_capacity::HostCapacity;
 use anyhow::{Context, Result};
 
-use crate::client::RemoteServerClient;
+use crate::remote::RemoteServerClient;
 
 impl RemoteServerClient {
     pub async fn host_capacity(&self, workspace: Option<&str>) -> Result<HostCapacity> {

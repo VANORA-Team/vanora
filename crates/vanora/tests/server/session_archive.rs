@@ -16,13 +16,13 @@ use common::test_config;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
-use vanora::client::{
-    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
-    RemoteSessionReader, RemoteSessionWriter,
-};
 use vanora::protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, SessionRunOutcome, SessionRunSummary,
     SessionSnapshotResponse,
+};
+use vanora::remote::{
+    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
+    RemoteSessionReader, RemoteSessionWriter,
 };
 use vanora::runtime::{RunConfig, SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};

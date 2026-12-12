@@ -80,7 +80,7 @@ fn decode_remote_model_scope(
     let available = result
         .available
         .into_iter()
-        .map(serde_json::from_value::<crate::client::RemoteModel>)
+        .map(serde_json::from_value::<crate::remote::RemoteModel>)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
     Ok((
@@ -1352,7 +1352,7 @@ pub(crate) async fn run_remote_session_connection(
                         SessionSettingRequest::Goal(input) => {
                             let correlation = json!({ "action": input["action"], "expected_goal_id": input["expected_goal_id"] });
                             let record = RpcInputRecord::Command(RpcCommand::SetGoal { id: Some(id.clone()), input });
-                            if crate::client::serialized_record_size(&record)? > crate::protocol::MAX_WEBSOCKET_MESSAGE_BYTES {
+                            if crate::remote::serialized_record_size(&record)? > crate::protocol::MAX_WEBSOCKET_MESSAGE_BYTES {
                                 let event = GoalReplyKind::from_input(&correlation).event(Err("Goal and attachments exceed the WebSocket message limit".to_owned()));
                                 event_tx.send((tab_id, event)).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                                 continue;

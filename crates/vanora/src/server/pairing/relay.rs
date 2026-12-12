@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use crate::client::relay::{
+use crate::remote::relay::{
     RelayHost, RelayHostIdentity, RelayInvitation, RelayInviteOptions, RelayPairingDecision,
     RelayPairingGrant, RelayPairingRequest, RelayPendingDevice,
 };

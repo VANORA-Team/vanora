@@ -17,12 +17,12 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use vanora::client::{
-    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
-    RemoteSessionReader,
-};
 use vanora::protocol::{
     PermissionPreset, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, SandboxMode,
+};
+use vanora::remote::{
+    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
+    RemoteSessionReader,
 };
 use vanora::runtime::{SessionId, SessionMetadata, SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};

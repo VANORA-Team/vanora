@@ -16,7 +16,6 @@ use tokio::{
     net::TcpListener,
     time::{sleep, timeout},
 };
-use vanora::client::{RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError};
 use vanora::protocol::{
     AskQuestion, GranularApprovalPolicy, InteractionKind, InteractionRequestMessage,
     InteractionResponse, PermissionDecision, PermissionSettings, RpcCommand, RpcInputRecord,
@@ -25,6 +24,7 @@ use vanora::protocol::{
         HostTaskCodePresence, HostTaskExecution, HostTaskRecord, HostTaskRequest, HostTaskStatus,
     },
 };
+use vanora::remote::{RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError};
 use vanora::runtime::{
     ProviderApi, SessionId, SessionStore, ThinkingSelection, host_task_files,
     permissions::{ApprovalPolicy, PermissionAxes, SandboxMode},

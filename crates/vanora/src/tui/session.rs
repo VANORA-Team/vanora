@@ -317,7 +317,7 @@ impl RemoteSessionMode {
             // An older Core can still open sessions through its original routes.
             Err(error)
                 if error
-                    .downcast_ref::<crate::client::RemoteServerHttpError>()
+                    .downcast_ref::<crate::remote::RemoteServerHttpError>()
                     .is_some_and(|error| error.status() == 404) =>
             {
                 Ok(None)

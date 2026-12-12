@@ -12,7 +12,7 @@ use reqwest::Url;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::client::{RemoteServerClient, check_protocol_version};
+use crate::remote::{RemoteServerClient, check_protocol_version};
 
 impl RemoteServerClient {
     /// Read session state and the complete persisted tree at one event cursor.
@@ -57,7 +57,7 @@ impl RemoteServerClient {
             .entries
             .entries
             .iter()
-            .filter(|entry| crate::client::coordinator::is_conversation_entry(entry))
+            .filter(|entry| crate::remote::coordinator::is_conversation_entry(entry))
             .count();
         if messages > snapshot.state.message_count
             || (history.older_before.is_none() && messages != snapshot.state.message_count)

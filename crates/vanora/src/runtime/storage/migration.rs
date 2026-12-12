@@ -295,7 +295,7 @@ fn import_state(directory: &Path, retiring: &mut Vec<PathBuf>) -> Result<()> {
         retiring.extend([hosts, directory.join("paired-hosts.lock")]);
     }
     let relay = directory.join("grants.relay-identity.json");
-    if let Some(identity) = contents::<crate::client::relay::RelayHostIdentity>(&relay)? {
+    if let Some(identity) = contents::<crate::remote::relay::RelayHostIdentity>(&relay)? {
         let payload = serde_json::to_string(&identity)?;
         transaction.execute(
             "INSERT INTO relay_identity VALUES (1, ?1) ON CONFLICT(id) DO NOTHING",

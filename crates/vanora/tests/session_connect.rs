@@ -13,14 +13,14 @@ use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{Message, handshake::derive_accept_key, protocol::Role},
 };
-use vanora::client::{
-    RemoteForkPosition, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
-    RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
-    RemoteSessionUpdate,
-};
 use vanora::protocol::{
     MAX_RPC_REQUEST_ID_BYTES, MAX_SESSION_HISTORY_PAGE_ENTRIES, PROTOCOL_VERSION, RpcCommand,
     RpcInputRecord, RpcOutputRecord, SessionRunOutcome, SessionRunSummary,
+};
+use vanora::remote::{
+    RemoteForkPosition, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
+    RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
+    RemoteSessionUpdate,
 };
 
 const SESSION_ID: &str = "session-id";

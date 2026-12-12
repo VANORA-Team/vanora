@@ -2,8 +2,8 @@ use std::{fs, net::Ipv4Addr, path::Path, time::Duration};
 
 use serde_json::json;
 use tokio::{net::TcpListener, time::timeout};
-use vanora::client::{RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError};
 use vanora::protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
+use vanora::remote::{RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError};
 use vanora::runtime::{SessionMetadata, SessionStore, ThinkingSelection};
 use vanora::server::{SessionManager, serve_without_durable};
 

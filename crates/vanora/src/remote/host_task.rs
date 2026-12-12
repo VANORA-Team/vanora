@@ -11,7 +11,7 @@ use crate::protocol::{
 };
 use anyhow::{Context, Result, ensure};
 
-use crate::client::{RemoteServerClient, RemoteServerHttpError};
+use crate::remote::{RemoteServerClient, RemoteServerHttpError};
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PROBE_RESPONSE_BYTES: usize = 32 * 1024;
@@ -201,7 +201,7 @@ impl RemoteServerClient {
         request: reqwest::RequestBuilder,
     ) -> Result<T> {
         let response = self.send_host_task_request(request).await?;
-        crate::client::read_json_with_limit(response, crate::client::MAX_JSON_RESPONSE_BYTES)
+        crate::remote::read_json_with_limit(response, crate::remote::MAX_JSON_RESPONSE_BYTES)
             .await
             .context("decode Host task response")
     }

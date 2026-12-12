@@ -4,10 +4,10 @@ use std::{fs, net::Ipv4Addr, path::Path, time::Duration};
 
 use common::test_config;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
-use vanora::client::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
 use vanora::protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, RpcSessionState,
 };
+use vanora::remote::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
 use vanora::runtime::{CodeModeMode, QueueMode, SessionDefaults, SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};
 

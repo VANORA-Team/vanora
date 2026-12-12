@@ -9,11 +9,11 @@ use std::{
     process::ExitCode,
 };
 
-use crate::client::{
+use crate::protocol::lan::{INVITE_TTL_SECONDS, is_direct_ip, is_lan_ip};
+use crate::remote::{
     LanPairingInvitation, RemoteServerClient,
     relay::{RelayInvitation, RelayInviteOptions, RelayPairingDecision, RelaySettings},
 };
-use crate::protocol::lan::{INVITE_TTL_SECONDS, is_direct_ip, is_lan_ip};
 use crate::tui::{HostTransport, RemoteOptions};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};

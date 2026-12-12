@@ -11,7 +11,7 @@ use ring::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::client::{
+use crate::remote::{
     LanPairingCode, RemoteServerClient, RemoteServerHttpError, http_client_builder,
     lan::validate_pairing_name, read_json_with_limit,
 };

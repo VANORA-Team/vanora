@@ -18,10 +18,10 @@ use axum::{
 use common::test_config;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
-use vanora::client::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
 use vanora::protocol::{
     RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord, RpcResponse,
 };
+use vanora::remote::{RemoteServerClient, RemoteSessionReader, RemoteSessionWriter};
 use vanora::runtime::{
     ProviderApi, RunConfig, ScopedModel, SessionStore, ThinkingLevel, ThinkingSelection,
 };

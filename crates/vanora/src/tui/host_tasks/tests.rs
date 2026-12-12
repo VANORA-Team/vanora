@@ -297,7 +297,7 @@ async fn cancelling_a_managed_tab_preserves_the_prompt_until_core_withdraws_it()
     let mode = SessionMode::Remote(Box::new(RemoteSessionMode {
         host: Some(row.host.clone().into()),
         client,
-        access: crate::client::RemoteAccess::Owner,
+        access: crate::remote::RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: tab.app.keymap.clone(),
     }));
@@ -772,7 +772,7 @@ impl DispatchFixture {
         let mode = SessionMode::Remote(Box::new(RemoteSessionMode {
             host: Some("worker".into()),
             client: RemoteServerClient::new(&url, "fixture-token")?,
-            access: crate::client::RemoteAccess::Owner,
+            access: crate::remote::RemoteAccess::Owner,
             model_catalog: Default::default(),
             keymap: source.app.keymap.clone(),
         }));

@@ -21,12 +21,12 @@ use tokio::{
     task::JoinHandle,
     time::timeout,
 };
-use vanora::client::{
-    RemoteGrantPermission, RemoteServerClient, RemoteSessionReader, RemoteSessionWriter,
-};
 use vanora::protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcResponse, SessionEventEnvelope,
     SessionRunOutcome, SessionRunSummary, SessionSnapshotResponse, StreamingBehavior,
+};
+use vanora::remote::{
+    RemoteGrantPermission, RemoteServerClient, RemoteSessionReader, RemoteSessionWriter,
 };
 use vanora::runtime::{ProviderApi, RunConfig, SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};
@@ -356,7 +356,7 @@ async fn published_html_preview_updates_and_survives_restart() {
         .unwrap_err();
     assert_eq!(
         error
-            .downcast_ref::<vanora::client::RemoteServerHttpError>()
+            .downcast_ref::<vanora::remote::RemoteServerHttpError>()
             .unwrap()
             .status(),
         403
@@ -367,7 +367,7 @@ async fn published_html_preview_updates_and_survives_restart() {
         .unwrap_err();
     assert_eq!(
         error
-            .downcast_ref::<vanora::client::RemoteServerHttpError>()
+            .downcast_ref::<vanora::remote::RemoteServerHttpError>()
             .unwrap()
             .status(),
         404

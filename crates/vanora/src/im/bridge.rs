@@ -6,8 +6,8 @@ use std::{
     time::Duration,
 };
 
-use crate::client::RemoteServerClient;
 use crate::im::channel::{AdapterRecord, BridgeRecord};
+use crate::remote::RemoteServerClient;
 use crate::runtime::plugins::PluginManager;
 use anyhow::{Context, Result, bail};
 use tokio::{

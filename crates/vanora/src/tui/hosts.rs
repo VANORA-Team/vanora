@@ -2,15 +2,15 @@
 
 use std::{collections::BTreeMap, future::Future, pin::Pin, time::Duration};
 
-use crate::client::{
+use crate::protocol::lan::INVITE_TTL_SECONDS;
+use crate::protocol::workspace::{HostWorkspace, WorkspaceTrustStatus};
+use crate::remote::{
     LanHostCredentials, LanInvitation, LanPairingInvitation, RemoteServerHttpError,
     relay::{
         RelayHostCredentials, RelayInvitation, RelayPairingCode, RelayPairingDecision,
         RelayPendingDevice, RelaySettings,
     },
 };
-use crate::protocol::lan::INVITE_TTL_SECONDS;
-use crate::protocol::workspace::{HostWorkspace, WorkspaceTrustStatus};
 use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
@@ -2052,7 +2052,7 @@ mod tests {
                     certificate: "fixture".into(),
                     code: "0".repeat(64),
                 },
-                pairing_code: crate::client::LanPairingCode::parse(code).unwrap(),
+                pairing_code: crate::remote::LanPairingCode::parse(code).unwrap(),
             })),
             None,
         );

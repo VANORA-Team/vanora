@@ -12,15 +12,15 @@ use axum::{Json, Router, extract::State, http::header, response::IntoResponse, r
 use common::test_config;
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, time::timeout};
-use vanora::client::{
-    RemoteGrantPermission, RemoteServerClient, RemoteSessionReader, RemoteSessionWriter,
-};
 use vanora::protocol::{
     AskQuestion, COMMAND_REPLY_INTERACTION, InteractionKind, InteractionReplyStatus,
     InteractionRequestMessage, InteractionResponse, InteractionResponseMessage,
     InteractionResponseType, PermissionDecision, ReplyInteractionResult, RpcCommand,
     RpcInputRecord, RpcOutputRecord, RpcResponse,
     host_task::{HostCoordinationRequest, HostCoordinationResponse},
+};
+use vanora::remote::{
+    RemoteGrantPermission, RemoteServerClient, RemoteSessionReader, RemoteSessionWriter,
 };
 use vanora::runtime::{PermissionMode, ProviderApi, SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};

@@ -11,7 +11,7 @@ use tokio::{
     net::TcpListener,
     time::{sleep, timeout},
 };
-use vanora::client::{RemoteDurableTaskSubmission, RemoteServerClient, RemoteServerHttpError};
+use vanora::remote::{RemoteDurableTaskSubmission, RemoteServerClient, RemoteServerHttpError};
 use vanora::runtime::storage::durable::{
     DurableToolCall, DurableToolContext, DurableToolExecutor, DurableToolFuture, DurableToolResult,
     EntryDraft, EntryHead, GenerationEngine, GenerationFuture, GenerationRequest, GenerationStep,

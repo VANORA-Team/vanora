@@ -6,7 +6,7 @@ use crate::protocol::{
 };
 use anyhow::{Context, Result};
 
-use crate::client::{
+use crate::remote::{
     CreatedSessionResponse, RemoteServerClient, SessionListResponse, check_protocol_version,
 };
 

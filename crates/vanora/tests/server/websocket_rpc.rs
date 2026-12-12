@@ -13,14 +13,14 @@ use axum::{Router, routing::post};
 use common::test_config;
 use serde_json::json;
 use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
-use vanora::client::{
-    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
-    RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
-    RemoteSessionReader, RemoteSessionUpdate,
-};
 use vanora::protocol::{
     EVENT_SUBAGENT_RUNS, RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse,
     SessionEventEnvelope,
+};
+use vanora::remote::{
+    RemoteGrantPermission, RemoteServerClient, RemoteServerHttpError, RemoteServerHttpErrorCode,
+    RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
+    RemoteSessionReader, RemoteSessionUpdate,
 };
 use vanora::runtime::{
     EntryId, ProviderApi, RunConfig, SessionId, SessionMetadata, SessionStore, ThinkingSelection,
@@ -183,7 +183,7 @@ async fn remote_scoped_models_preserve_order_and_scope_default_writes() {
         .available
         .into_iter()
         .map(|model| {
-            serde_json::from_value::<vanora::client::RemoteModel>(model).expect("public model info")
+            serde_json::from_value::<vanora::remote::RemoteModel>(model).expect("public model info")
         })
         .filter(|model| model.provider == "openai");
     let first = choices.next().expect("first configured model");
@@ -298,7 +298,7 @@ async fn remote_scoped_models_preserve_order_and_scope_default_writes() {
 }
 
 async fn read_remote_scoped_models(
-    writer: &mut vanora::client::RemoteSessionWriter,
+    writer: &mut vanora::remote::RemoteSessionWriter,
     reader: &mut RemoteSessionReader,
 ) -> vanora::protocol::RpcModelScope {
     writer

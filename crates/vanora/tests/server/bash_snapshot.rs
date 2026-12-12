@@ -11,8 +11,8 @@ use tokio::{
     net::TcpListener,
     time::{sleep, timeout},
 };
-use vanora::client::{RemoteGrantPermission, RemoteServerClient, RemoteSessionReader};
 use vanora::protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
+use vanora::remote::{RemoteGrantPermission, RemoteServerClient, RemoteSessionReader};
 use vanora::runtime::{SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};
 

@@ -16,7 +16,7 @@ use reqwest::Url;
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
 
-use crate::client::{
+use crate::remote::{
     LanPairingCode, RemoteServerClient, RemoteServerHttpError, build_tls_config,
     http_client_builder,
     lan_discovery::{LanPairingLink, fill_random},

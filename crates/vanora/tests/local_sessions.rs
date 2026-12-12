@@ -16,8 +16,8 @@ const MODEL: &str = "fixture-model";
 
 #[tokio::test]
 async fn remote_control_starts_signed_out_and_new_sessions_use_current_host_credentials() {
-    use vanora::client::RemoteServerClient;
     use vanora::protocol::provider_auth::{LoginAuthType, LoginPrompt, ProviderAuthEvent};
+    use vanora::remote::RemoteServerClient;
 
     struct Daemon<'a>(&'a TestProject);
     impl Daemon<'_> {
@@ -162,7 +162,7 @@ fn official_relay_requests_vanora_login_without_relay_environment() -> anyhow::R
     Ok(())
 }
 
-async fn newly_created_remote_model(owner: &vanora::client::RemoteServerClient) -> Value {
+async fn newly_created_remote_model(owner: &vanora::remote::RemoteServerClient) -> Value {
     use vanora::protocol::{RpcCommand, RpcInputRecord, RpcOutputRecord};
 
     let id = owner

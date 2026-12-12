@@ -6,8 +6,8 @@ use std::{
     path::Path,
 };
 
-use crate::client::{relay::service_url, validate_pairing_name};
 use crate::protocol::lan::is_direct_ip;
+use crate::remote::{relay::service_url, validate_pairing_name};
 use anyhow::{Context, Result};
 use crossterm::event::KeyCode;
 use serde::{Deserialize, Serialize};

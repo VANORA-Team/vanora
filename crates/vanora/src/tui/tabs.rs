@@ -272,7 +272,7 @@ impl Tab {
         app.scoped_model_options = model_catalog.scoped_options.clone();
         if matches!(
             remote.access,
-            crate::client::RemoteAccess::Owner | crate::client::RemoteAccess::Paired { .. }
+            crate::remote::RemoteAccess::Owner | crate::remote::RemoteAccess::Paired { .. }
         ) {
             app.remote_provider_auth = Some(login::RemoteProviderAuth::new(
                 remote.client.clone(),
@@ -864,9 +864,9 @@ pub(crate) fn request_remote_saved_session_mutation(
         }
         .map_err(|error| {
             if error
-                .downcast_ref::<crate::client::RemoteServerHttpError>()
+                .downcast_ref::<crate::remote::RemoteServerHttpError>()
                 .and_then(|error| error.code())
-                == Some(crate::client::RemoteServerHttpErrorCode::SessionInUse)
+                == Some(crate::remote::RemoteServerHttpErrorCode::SessionInUse)
             {
                 "Close all tabs for this session and wait for its work to finish".to_owned()
             } else {

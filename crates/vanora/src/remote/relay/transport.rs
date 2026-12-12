@@ -39,7 +39,7 @@ use tokio_tungstenite::{
 };
 
 use super::{OFFICIAL_RELAY_URL, RelayAccountToken, RelaySettings};
-use crate::client::{build_websocket_tls_config, lan_discovery::fill_random};
+use crate::remote::{build_websocket_tls_config, lan_discovery::fill_random};
 
 const SUBPROTOCOL: &str = "vanora.relay.v1";
 const TLS_CHUNK: usize = 16 * 1024;

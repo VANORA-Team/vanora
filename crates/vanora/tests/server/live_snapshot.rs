@@ -14,10 +14,10 @@ use common::test_config;
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::oneshot, time::timeout};
-use vanora::client::{RemoteGrantPermission, RemoteServerClient, RemoteSessionReader};
 use vanora::protocol::{
     InteractionKind, InteractionResponse, RpcCommand, RpcInputRecord, RpcOutputRecord,
 };
+use vanora::remote::{RemoteGrantPermission, RemoteServerClient, RemoteSessionReader};
 use vanora::runtime::{ProviderApi, SessionStore, ThinkingSelection};
 use vanora::server::{DurableManager, SessionManager, serve};
 
