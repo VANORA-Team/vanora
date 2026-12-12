@@ -313,6 +313,11 @@ directory for configuration, credentials, and sessions.
   The default `auto` and `websocket-cached` allow incremental continuation
   when the previous response has ended and its history matches. `websocket`
   sends the full input even when reusing the connection. `sse` forces HTTP.
+- **Responses Lite** is selected automatically for WebSocket requests to
+  the official ChatGPT Codex endpoint when the model is marked for Lite in
+  the [Codex 0.177.3 model catalog](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json).
+  Custom endpoints and HTTP requests keep their existing format. The
+  provider must still confirm each interruption before Vanora resumes it.
 - **Automatic retries** are enabled by default. If the model stream disconnects
   mid-reply, Vanora sends the request again without the partial answer. Clients
   can discard the interrupted reply when `agent_end.willRetry` is true. The default

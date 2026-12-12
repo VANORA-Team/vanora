@@ -58,6 +58,7 @@ use super::responses_websocket::{self, Continuation, ResponseInterrupt};
 const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 const JWT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
 const CODEX_WEBSOCKET_BETA: &str = "responses_websockets=2026-02-06";
+const CODEX_LITE_METADATA: &str = "ws_request_header_x_openai_internal_codex_responses_lite";
 const CODEX_REQUEST_COMPRESSION_ZSTD_LEVEL: i32 = 3;
 const CODEX_PREVIOUS_RESPONSE_NOT_FOUND: &str = "previous_response_not_found";
 const CODEX_WEBSOCKET_CONNECTION_LIMIT: &str = "websocket_connection_limit_reached";
@@ -1057,6 +1058,23 @@ impl OpenAiCodexResponsesProvider {
         let incremental = request_body.get("previous_response_id").is_some();
         let mut frame = request_body;
         frame["type"] = json!("response.create");
+        // Negotiate Lite on every create, including continuations. The HTTP
+        // fallback must keep the original request without WebSocket metadata.
+        if endpoint.as_str() == "https://chatgpt.com/backend-api/codex/responses"
+            && frame["model"]
+                .as_str()
+                .is_some_and(codex_model_uses_responses_lite)
+            && frame.get("tools").is_none()
+            && ["client_metadata", "reasoning"].iter().all(|key| {
+                frame
+                    .get(*key)
+                    .is_none_or(|value| value.is_object() || value.is_null())
+            })
+        {
+            frame["client_metadata"][CODEX_LITE_METADATA] = json!("true");
+            frame["reasoning"]["context"] = json!("all_turns");
+            frame["parallel_tool_calls"] = json!(false);
+        }
         let Some(socket) = state.socket.as_mut() else {
             return Err(WebSocketFailure {
                 error: anyhow::anyhow!("Codex WebSocket connection disappeared"),
@@ -2411,6 +2429,30 @@ impl Drop for OpenAiCodexResponsesProvider {
                 .retain(|key, _| key.provider_id != provider_id);
         }
     }
+}
+
+/// Pi's model records omit `use_responses_lite`. Follow the [Codex catalog]
+/// for known models and keep the standard protocol for unknown models.
+///
+/// [Codex catalog]: https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json
+fn codex_model_uses_responses_lite(model: &str) -> bool {
+    matches!(
+        model,
+        "gpt-6.3-astra"
+            | "gpt-6.2-sol"
+            | "gpt-6.2-astra"
+            | "gpt-6.1-sol"
+            | "gpt-6.1-terra"
+            | "gpt-6-astra"
+            | "gpt-6-sol"
+            | "gpt-6-luna"
+            | "gpt-5.6-sol"
+            | "gpt-5.6-terra"
+            | "gpt-5.6-luna"
+            | "gpt-daybreak-blue-latest"
+            | "gpt-daybreak-red-latest"
+            | "codex-auto-review"
+    )
 }
 
 fn codex_prompt_cache_key(options: &ProviderRequestOptions) -> Option<String> {
@@ -4175,6 +4217,82 @@ mod tests {
             assert_eq!(input[1]["output"], "workflow completed");
             assert_eq!(input[2]["content"][0]["text"], "Continue");
         }
+    }
+
+    // A local gateway URL cannot exercise the official endpoint's request format.
+    // Supply a connected loopback socket and inspect the actual response.create frame.
+    #[tokio::test]
+    async fn codex_websocket_requests_lite_only_for_supported_official_models() -> Result<()> {
+        for (base_url, model, lite) in [
+            (DEFAULT_CODEX_BASE_URL, "gpt-6.2-sol", true),
+            (DEFAULT_CODEX_BASE_URL, "gpt-5.5", false),
+            ("https://example.test/backend-api", "gpt-6.2-sol", false),
+        ] {
+            let provider = OpenAiCodexResponsesProvider {
+                client: Client::new(),
+                model: model.into(),
+                base_url: Some(base_url.into()),
+                api_key: account_token(),
+                model_headers: HeaderMap::new(),
+                supports_reasoning: true,
+                thinking_level_map: None,
+                model_record: crate::runtime::model_catalog::find_model("openai-codex", model),
+            };
+            let options = ProviderRequestOptions {
+                session_id: Some("codex-lite".into()),
+                reasoning: Some(ThinkingLevel::Medium),
+                ..Default::default()
+            };
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let address = listener.local_addr()?;
+            let ((socket, _), mut server) =
+                tokio::try_join!(connect_async(format!("ws://{address}")), async {
+                    tokio_tungstenite::accept_async(listener.accept().await?.0).await
+                })?;
+            let state = provider.shared_websocket_state(
+                &provider.api_key,
+                "account-1",
+                options.session_id.as_deref(),
+            );
+            state.lock().await.socket = Some(socket);
+            let capture = async {
+                let frame = server.next().await.context("missing response.create")??;
+                let request: Value = serde_json::from_str(frame.to_text()?)?;
+                let done = json!({
+                    "type": "response.completed", "response": {"id":"done","status":"completed"}
+                });
+                server
+                    .send(WebSocketMessage::text(done.to_string()))
+                    .await?;
+                Ok::<_, anyhow::Error>(request)
+            };
+            let generate = async {
+                provider
+                    .complete_with_stream_events(
+                        &[Message::User("go".to_owned())],
+                        "system",
+                        &[],
+                        &options,
+                        &ResponseInterrupt::default(),
+                        &mut |_| Ok(()),
+                        &mut |_| Ok(()),
+                    )
+                    .await
+            };
+            let (_, request) = tokio::try_join!(generate, capture)?;
+            let metadata = &request["client_metadata"];
+            assert_eq!(
+                metadata["ws_request_header_x_openai_internal_codex_responses_lite"].as_str(),
+                lite.then_some("true")
+            );
+            assert_eq!(
+                request["reasoning"]["context"].as_str(),
+                lite.then_some("all_turns")
+            );
+            assert_eq!(request["reasoning"]["effort"], "medium");
+            assert_eq!(request["parallel_tool_calls"], !lite);
+        }
+        Ok(())
     }
 
     #[tokio::test]
