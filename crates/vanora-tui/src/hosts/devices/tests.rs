@@ -9,7 +9,7 @@ const SECOND_ID: &str = "22222222-1234-4000-8000-000000000002";
 
 fn picker(update: DeviceUpdate) -> HostPicker {
     init_test_theme();
-    let hosts = serde_json::from_value(serde_json::json!({
+    let hosts: BTreeMap<String, PairedHost> = serde_json::from_value(serde_json::json!({
         "laptop": {
             "url": "https://192.168.0.10:7717",
             "certificate": "fixture",
@@ -17,7 +17,11 @@ fn picker(update: DeviceUpdate) -> HostPicker {
         }
     }))
     .unwrap();
-    let mut list = DeviceList::new(Ok(hosts));
+    let profiles = hosts
+        .into_iter()
+        .map(|(name, credentials)| (name, HostProfile::Paired(credentials)))
+        .collect();
+    let mut list = DeviceList::new(&profiles);
     list.update(update);
     HostPicker::PairedDevices(Box::new(list))
 }
@@ -47,6 +51,61 @@ fn panel(app: &App) -> String {
 }
 
 #[test]
+fn offline_lan_devices_can_only_be_forgotten_and_need_confirmation() {
+    let mut app = test_app();
+    init_test_theme();
+    let device: Device = serde_json::from_value(json!({
+        "host_id": "ab".repeat(32),
+        "name": "workstation",
+        "certificate": "test-lan",
+    }))
+    .unwrap();
+    let mut profiles = HostProfiles::new();
+    let alias = directory::insert_device(&mut profiles, device);
+    let mut list = DeviceList::new(&profiles);
+    list.discovered(&profiles, None);
+    app.host_picker = Some(HostPicker::PairedDevices(Box::new(list)));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Left);
+    assert!(panel(&app).contains("Offline · Enter forget"));
+    assert!(!panel(&app).contains("Turn off Remote"));
+    press(&mut app, KeyCode::Enter);
+    assert!(panel(&app).contains("Forget on this computer only?"));
+    assert!(matches!(
+        press(&mut app, KeyCode::Char('y')),
+        Action::ManageHost
+    ));
+    let Some(HostPicker::PairedDevices(list)) = &mut app.host_picker else {
+        panic!("device list closed");
+    };
+    list.mode = Mode::Applying(Change::Forget);
+    list.managed(&mut profiles, Err("save failed".into()));
+    assert!(profiles.contains_key(&alias));
+    list.mode = Mode::Applying(Change::Forget);
+    list.managed(&mut profiles, Ok(()));
+    assert!(profiles.is_empty());
+}
+
+#[test]
+fn online_devices_offer_disable_and_local_forget_separately() {
+    let mut app = test_app();
+    init_test_theme();
+    app.host_picker = Some(loaded_devices("http://127.0.0.1:7717"));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Enter);
+    assert!(panel(&app).contains("Turn off Remote on this device?"));
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Enter);
+    assert!(panel(&app).contains("Forget on this computer only?"));
+    assert!(matches!(
+        press(&mut app, KeyCode::Char('Y')),
+        Action::ManageHost
+    ));
+}
+
+#[test]
 fn n_and_escape_cancel_revoke_without_leaving_the_selected_device() {
     let mut app = test_app();
     app.host_picker = Some(loaded_devices("http://127.0.0.1:7717"));
@@ -59,7 +118,7 @@ fn n_and_escape_cancel_revoke_without_leaving_the_selected_device() {
         press(&mut app, KeyCode::Char('D'));
         assert!(panel(&app).contains("Y confirm"));
         assert!(matches!(press(&mut app, cancel), Action::None));
-        assert!(panel(&app).contains("› Incoming · laptop [11111111]"));
+        assert!(panel(&app).contains("› Incoming · laptop [111111]"));
         assert!(matches!(press(&mut app, KeyCode::Char('Y')), Action::None));
     }
 
@@ -67,7 +126,8 @@ fn n_and_escape_cancel_revoke_without_leaving_the_selected_device() {
     assert!(matches!(
         app.host_picker,
         Some(HostPicker::RemoteMenu {
-            selected: REMOTE_DEVICES
+            selected: REMOTE_DEVICES,
+            ..
         })
     ));
 }
@@ -113,15 +173,15 @@ async fn revoke_uses_the_selected_device_id_and_only_removes_it_on_success() {
     revoke_selected(&mut tab).await;
     let rows = panel(&tab.app);
     assert!(rows.contains("HTTP 403"));
-    assert!(rows.contains("› Incoming · laptop [11111111]"));
-    assert!(rows.contains("Incoming · laptop [22222222]"));
+    assert!(rows.contains("› Incoming · laptop [111111]"));
+    assert!(rows.contains("Incoming · laptop [222222]"));
 
     press(&mut tab.app, KeyCode::Down);
     revoke_selected(&mut tab).await;
     let rows = panel(&tab.app);
     assert!(rows.contains("Outgoing · laptop"));
-    assert!(rows.contains("› Incoming · laptop [11111111]"));
-    assert!(!rows.contains("22222222"));
+    assert!(rows.contains("› Incoming · laptop"));
+    assert!(!rows.contains("laptop ["));
     assert!(!rows.contains("HTTP 403"));
     server.abort();
 }
@@ -157,8 +217,8 @@ async fn revoking_an_already_removed_device_drops_the_stale_row() {
     press(&mut tab.app, KeyCode::Down);
     revoke_selected(&mut tab).await;
     let rows = panel(&tab.app);
-    assert!(!rows.contains("11111111"));
+    assert!(!rows.contains("laptop ["));
     assert!(!rows.contains("Could not revoke"));
-    assert!(rows.contains("› Incoming · laptop [22222222]"));
+    assert!(rows.contains("› Incoming · laptop"));
     server.abort();
 }

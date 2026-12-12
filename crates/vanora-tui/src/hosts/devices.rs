@@ -1,4 +1,4 @@
-//! Paired hosts saved by this controller and devices authorized by the local Core.
+//! Manage saved and discovered hosts and devices authorized by the local Core.
 
 use uuid::Uuid;
 use vanora_core::protocol::lan::PairedDevice;
@@ -16,17 +16,77 @@ pub(crate) enum DeviceUpdate {
     },
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
+enum Change {
+    Disable,
+    Forget,
+    Revoke,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Browse,
-    Confirm,
-    Revoking,
+    Choose(Change),
+    Confirm(Change),
+    Applying(Change),
+}
+
+#[derive(Clone)]
+struct Outgoing {
+    alias: String,
+    label: String,
+    profile: HostProfile,
+    can_disable: bool,
+}
+
+impl Outgoing {
+    async fn disable(&self) -> Result<()> {
+        match &self.profile {
+            HostProfile::Device(device) if device.can_disable() => device.disable().await,
+            HostProfile::Paired(credentials) => credentials.client()?.disable_remote().await,
+            _ => bail!("Offline devices without Relay can only be forgotten locally"),
+        }
+    }
+
+    fn forget(&self) -> Result<()> {
+        match &self.profile {
+            HostProfile::Device(device) => {
+                forget_paired_host(device.certificate())?;
+                device.forget()
+            }
+            HostProfile::Paired(credentials) => forget_paired_host(credentials.certificate()),
+            HostProfile::Configured(_) => bail!("Edit the named host in hosts.json"),
+        }
+    }
+}
+
+fn outgoing(profiles: &HostProfiles) -> Vec<Outgoing> {
+    profiles
+        .iter()
+        .filter_map(|(alias, profile)| {
+            let can_disable = match profile {
+                HostProfile::Device(device) => device.can_disable(),
+                HostProfile::Paired(PairedHost::Lan(_)) => true,
+                HostProfile::Paired(PairedHost::Relay(_)) => {
+                    RemoteSwitches::load().is_ok_and(|switches| switches.enabled && switches.relay)
+                }
+                HostProfile::Configured(_) => return None,
+            };
+            Some(Outgoing {
+                alias: alias.clone(),
+                label: directory::label(alias, profiles),
+                profile: profile.clone(),
+                can_disable,
+            })
+        })
+        .collect()
 }
 
 pub(crate) struct DeviceList {
     pub(crate) request: Uuid,
     pub(crate) selected: usize,
-    outgoing: Vec<String>,
+    outgoing: Vec<Outgoing>,
+    discovering: bool,
     incoming: Vec<PairedDevice>,
     incoming_status: String,
     admin: Option<RemotePeer>,
@@ -35,19 +95,12 @@ pub(crate) struct DeviceList {
 }
 
 impl DeviceList {
-    fn new(hosts: Result<BTreeMap<String, PairedHost>>) -> Self {
-        let outgoing = match hosts {
-            Ok(hosts) if hosts.is_empty() => vec!["Outgoing · No paired hosts".into()],
-            Ok(hosts) => hosts
-                .into_keys()
-                .map(|name| format!("Outgoing · {name}"))
-                .collect(),
-            Err(error) => vec![format!("Outgoing · Unavailable · {error:#}")],
-        };
+    fn new(profiles: &HostProfiles) -> Self {
         Self {
             request: Uuid::new_v4(),
             selected: 0,
-            outgoing,
+            outgoing: outgoing(profiles),
+            discovering: true,
             incoming: Vec::new(),
             incoming_status: "Incoming · Loading…".into(),
             admin: None,
@@ -57,15 +110,75 @@ impl DeviceList {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.outgoing.len() + self.incoming.len().max(1)
+        self.outgoing.len().max(1) + self.incoming.len().max(1)
     }
 
     pub(crate) fn can_select(&self) -> bool {
         self.mode == Mode::Browse
     }
 
+    pub(super) fn awaiting_discovery(&self, request: Uuid) -> bool {
+        self.discovering && self.request == request
+    }
+
     fn incoming_at(&self, index: usize) -> Option<&PairedDevice> {
-        self.incoming.get(index.checked_sub(self.outgoing.len())?)
+        self.incoming
+            .get(index.checked_sub(self.outgoing.len().max(1))?)
+    }
+
+    pub(super) fn discovered(&mut self, profiles: &HostProfiles, error: Option<String>) {
+        self.discovering = false;
+        if matches!(self.mode, Mode::Applying(Change::Disable | Change::Forget)) {
+            return;
+        }
+        let next = outgoing(profiles);
+        if let Some(index) = self.selected.checked_sub(self.outgoing.len().max(1)) {
+            self.selected = next.len().max(1) + index;
+        } else if let Some(selected) = self.outgoing.get(self.selected) {
+            if let Some(index) = next.iter().position(|row| row.alias == selected.alias) {
+                self.selected = index;
+                if !next[index].can_disable
+                    && matches!(
+                        self.mode,
+                        Mode::Choose(Change::Disable) | Mode::Confirm(Change::Disable)
+                    )
+                {
+                    self.mode = Mode::Browse;
+                }
+            } else {
+                self.selected = 0;
+                self.mode = Mode::Browse;
+            }
+        }
+        self.outgoing = next;
+        self.error = error;
+    }
+
+    pub(super) fn managed(&mut self, profiles: &mut HostProfiles, result: Result<(), String>) {
+        let Mode::Applying(change) = self.mode else {
+            return;
+        };
+        self.mode = Mode::Browse;
+        if let Err(error) = result {
+            self.error = Some(error);
+            return;
+        }
+        let Some(target) = self.outgoing.get(self.selected) else {
+            return;
+        };
+        match change {
+            Change::Disable => {
+                if let Some(HostProfile::Device(device)) = profiles.get_mut(&target.alias) {
+                    device.online = false;
+                    device.relay_url = None;
+                }
+            }
+            Change::Forget => {
+                profiles.remove(&target.alias);
+            }
+            Change::Revoke => return,
+        }
+        self.discovered(profiles, None);
     }
 
     pub(super) fn handle_key(&mut self, code: KeyCode) -> Action {
@@ -73,20 +186,43 @@ impl DeviceList {
             Mode::Browse => match code {
                 KeyCode::Up => self.selected = self.selected.saturating_sub(1),
                 KeyCode::Down => self.selected = (self.selected + 1).min(self.len() - 1),
+                KeyCode::Enter if let Some(target) = self.outgoing.get(self.selected) => {
+                    self.mode = Mode::Choose(if target.can_disable {
+                        Change::Disable
+                    } else {
+                        Change::Forget
+                    });
+                    self.error = None;
+                }
                 KeyCode::Char('d' | 'D') | KeyCode::Enter
                     if self.incoming_at(self.selected).is_some() =>
                 {
-                    self.mode = Mode::Confirm;
+                    self.mode = Mode::Confirm(Change::Revoke);
                     self.error = None;
                 }
                 _ => {}
             },
-            Mode::Confirm => match code {
-                KeyCode::Char('y' | 'Y') => return Action::RevokePairedDevice,
+            Mode::Choose(change) => match code {
+                KeyCode::Left | KeyCode::Up if self.outgoing[self.selected].can_disable => {
+                    self.mode = Mode::Choose(Change::Disable)
+                }
+                KeyCode::Right | KeyCode::Down => self.mode = Mode::Choose(Change::Forget),
+                KeyCode::Enter => self.mode = Mode::Confirm(change),
+                KeyCode::Esc => self.mode = Mode::Browse,
+                _ => {}
+            },
+            Mode::Confirm(change) => match code {
+                KeyCode::Char('y' | 'Y') => {
+                    return if change == Change::Revoke {
+                        Action::RevokePairedDevice
+                    } else {
+                        Action::ManageHost
+                    };
+                }
                 KeyCode::Esc | KeyCode::Char('n' | 'N') => self.mode = Mode::Browse,
                 _ => {}
             },
-            Mode::Revoking => {}
+            Mode::Applying(_) => {}
         }
         Action::None
     }
@@ -122,18 +258,32 @@ impl DeviceList {
                 text::clip_text(&sanitize_single_line(value), width),
             ))
         };
-        let mut lines = vec![Line::default(), row("accent", "── Paired devices ──")];
+        let mut lines = vec![Line::default(), row("accent", "── My devices ──")];
         let mut mouse_rows = Vec::new();
         let visible = max_rows
             .saturating_sub(4 + usize::from(self.error.is_some()))
             .clamp(1, self.len());
         let first = self.selected.saturating_sub(visible - 1);
         for index in first..first + visible {
-            let label = if let Some(name) = self.outgoing.get(index) {
-                name.clone()
+            let label = if let Some(target) = self.outgoing.get(index) {
+                format!("Outgoing · {}", target.label)
+            } else if index == 0 {
+                if self.discovering {
+                    "Looking for devices…".into()
+                } else {
+                    directory::EMPTY_HINT.into()
+                }
             } else if let Some(device) = self.incoming_at(index) {
-                let short_id: String = device.id.chars().take(8).collect();
-                format!("Incoming · {} [{short_id}]", device.name)
+                if self
+                    .incoming
+                    .iter()
+                    .any(|other| other.id != device.id && other.name == device.name)
+                {
+                    let short_id: String = device.id.chars().take(6).collect();
+                    format!("Incoming · {} [{short_id}]", device.name)
+                } else {
+                    format!("Incoming · {}", device.name)
+                }
             } else {
                 self.incoming_status.clone()
             };
@@ -159,9 +309,25 @@ impl DeviceList {
             Mode::Browse if self.incoming_at(self.selected).is_some() => {
                 "↑/↓ select · D revoke access · Esc back"
             }
+            Mode::Browse if self.outgoing.get(self.selected).is_some() => {
+                "↑/↓ select · Enter manage · /host to connect · Esc back"
+            }
             Mode::Browse => "↑/↓ select · Esc back",
-            Mode::Confirm => "Revoke access? Y confirm · N cancel",
-            Mode::Revoking => "Revoking device access…",
+            Mode::Choose(Change::Disable) => {
+                "› Turn off Remote   ·   Forget locally    ←/→ choose · Enter continue"
+            }
+            Mode::Choose(_) if self.outgoing[self.selected].can_disable => {
+                "  Turn off Remote   · › Forget locally    ←/→ choose · Enter continue"
+            }
+            Mode::Choose(_) => "Offline · Enter forget on this computer · Esc back",
+            Mode::Confirm(Change::Revoke) => "Revoke access? Y confirm · N cancel",
+            Mode::Confirm(Change::Disable) => {
+                "Turn off Remote on this device? Y confirm · N cancel"
+            }
+            Mode::Confirm(Change::Forget) => "Forget on this computer only? Y confirm · N cancel",
+            Mode::Applying(Change::Revoke) => "Revoking device access…",
+            Mode::Applying(Change::Disable) => "Turning off Remote…",
+            Mode::Applying(Change::Forget) => "Forgetting device…",
         };
         lines.push(row("dim", hint));
         lines.push(Line::default());
@@ -173,25 +339,59 @@ impl DeviceList {
     }
 }
 
-pub(crate) fn open(
-    local_pairing_admin: fn() -> Result<RemotePeer>,
-    tab: &mut Tab,
-    events: &mpsc::UnboundedSender<(usize, UiEvent)>,
-) {
-    let list = DeviceList::new(read_paired_hosts());
+impl Hosts {
+    pub(crate) fn open_devices(
+        &self,
+        local_pairing_admin: fn() -> Result<RemoteServerClient>,
+        tab: &mut Tab,
+        events: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) {
+        let list = DeviceList::new(&self.profiles);
+        let request = list.request;
+        tab.app.host_picker = Some(HostPicker::PairedDevices(Box::new(list)));
+        directory::discover(request, tab.id, events);
+        let events = events.clone();
+        let tab_id = tab.id;
+        tokio::spawn(async move {
+            let result: Result<_> = async {
+                let admin = local_pairing_admin()?;
+                let devices = admin.list_lan_devices().await?;
+                Ok((admin, devices))
+            }
+            .await;
+            let update = DeviceUpdate::Loaded(result.map_err(|error| format!("{error:#}")));
+            let _ = events.send((tab_id, UiEvent::PairedDevices(request, Box::new(update))));
+        });
+    }
+}
+
+pub(crate) fn manage(tab: &mut Tab, events: &mpsc::UnboundedSender<(usize, UiEvent)>) {
+    let Some(HostPicker::PairedDevices(list)) = &mut tab.app.host_picker else {
+        return;
+    };
+    let Mode::Confirm(change @ (Change::Disable | Change::Forget)) = list.mode else {
+        return;
+    };
+    let Some(target) = list.outgoing.get(list.selected) else {
+        return;
+    };
+    let target = target.clone();
     let request = list.request;
-    tab.app.host_picker = Some(HostPicker::PairedDevices(Box::new(list)));
+    list.mode = Mode::Applying(change);
     let events = events.clone();
     let tab_id = tab.id;
     tokio::spawn(async move {
-        let result: Result<_> = async {
-            let admin = local_pairing_admin()?;
-            let devices = admin.list_lan_devices().await?;
-            Ok((admin, devices))
+        let result = async {
+            if change == Change::Disable {
+                target.disable().await
+            } else {
+                tokio::task::spawn_blocking(move || target.forget()).await?
+            }
         }
         .await;
-        let update = DeviceUpdate::Loaded(result.map_err(|error| format!("{error:#}")));
-        let _ = events.send((tab_id, UiEvent::PairedDevices(request, Box::new(update))));
+        let update =
+            directory::Update::Managed(request, result.map_err(|error| format!("{error:#}")));
+        let _ = events.send((tab_id, UiEvent::HostDirectory(Box::new(update))));
     });
 }
 
@@ -199,7 +399,7 @@ pub(crate) fn revoke(tab: &mut Tab, events: &mpsc::UnboundedSender<(usize, UiEve
     let Some(HostPicker::PairedDevices(list)) = &mut tab.app.host_picker else {
         return;
     };
-    if list.mode != Mode::Confirm {
+    if list.mode != Mode::Confirm(Change::Revoke) {
         return;
     }
     let (Some(device), Some(admin)) = (list.incoming_at(list.selected), list.admin.clone()) else {
@@ -207,7 +407,7 @@ pub(crate) fn revoke(tab: &mut Tab, events: &mpsc::UnboundedSender<(usize, UiEve
     };
     let id = device.id.clone();
     let request = list.request;
-    list.mode = Mode::Revoking;
+    list.mode = Mode::Applying(Change::Revoke);
     let events = events.clone();
     let tab_id = tab.id;
     tokio::spawn(async move {
