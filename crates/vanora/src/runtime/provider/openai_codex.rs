@@ -3351,14 +3351,15 @@ async fn connect_codex_websocket(
         .as_str()
         .into_client_request()
         .context("build OpenAI Codex WebSocket handshake")?;
-    *request.headers_mut() = codex_request_headers(
+    // Keep the upgrade headers and fresh WebSocket key from IntoClientRequest.
+    request.headers_mut().extend(codex_request_headers(
         model_headers,
         options,
         api_key,
         account_id,
         Some(session_id),
         true,
-    )?;
+    )?);
 
     let connect = async move {
         let connected = if connect_timeout.is_zero() {
@@ -4152,6 +4153,65 @@ mod tests {
             assert_eq!(input[1]["output"], "workflow completed");
             assert_eq!(input[2]["content"][0]["text"], "Continue");
         }
+    }
+
+    #[tokio::test]
+    async fn codex_reconnects_after_a_websocket_reset_mid_response() -> Result<()> {
+        use crate::runtime::{
+            AgentEvent, AgentSession, ProviderApi, SessionDefaults,
+            session_tree::branch_navigation_tests::run_config,
+        };
+
+        let directory = tempfile::tempdir()?;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let mut config = run_config(directory.path());
+        config.provider = "openai-codex".parse()?;
+        config.api = Some(ProviderApi::OpenAiCodexResponses);
+        config.model = "gpt-5-codex".into();
+        config.api_key = account_token();
+        config.api_key_override = Some(config.api_key.clone());
+        config.base_url = Some(format!("http://{}", listener.local_addr()?));
+        config.request_options.max_retries = Some(0);
+        let mut session = AgentSession::new(config.with_session_defaults(SessionDefaults {
+            retry_base_delay_ms: 0,
+            retry_max_retries: 1,
+            ..Default::default()
+        }))?;
+
+        let server = async {
+            for event in [
+                json!({"type":"response.created","response":{"id":"interrupted"}}),
+                json!({"type":"response.completed","response":{"id":"finished","status":"completed"}}),
+            ] {
+                let (socket, _) = listener.accept().await?;
+                let mut ws = tokio_tungstenite::accept_async(socket).await?;
+                let frame = ws.next().await.context("missing Codex request")??;
+                let request: Value = serde_json::from_str(frame.to_text()?)?;
+                assert_eq!(request["type"], "response.create");
+                assert!(request["previous_response_id"].is_null());
+                ws.send(WebSocketMessage::text(event.to_string())).await?;
+                // Drop the first socket without a close frame after the response starts.
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let mut recovered = false;
+        let mut sink = |event| {
+            recovered |= matches!(event, AgentEvent::AutoRetryEnd { success: true, .. });
+            Ok(())
+        };
+        {
+            let prompt = session.prompt("hello".into(), &mut sink);
+            tokio::pin!(prompt);
+            tokio::select! {
+                result = &mut prompt => result?,
+                result = server => {
+                    result?;
+                    prompt.await?;
+                }
+            }
+        }
+        assert!(recovered);
+        Ok(())
     }
 
     #[tokio::test]
