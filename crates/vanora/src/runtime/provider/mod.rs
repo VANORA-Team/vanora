@@ -2797,7 +2797,7 @@ mod tests {
                 Ok::<_, anyhow::Error>(())
             };
             let prompt = session.prompt("original".into(), &mut sink);
-            tokio::try_join!(server, prompt)?;
+            tokio::try_join!(server, Box::pin(prompt))?;
             assert_eq!(interrupted_tokens, (outcome != WrongId).then_some(2));
             assert_eq!(text, "draftrevised");
         }
@@ -2904,7 +2904,7 @@ mod tests {
                 .await?;
             Ok::<_, anyhow::Error>(())
         };
-        tokio::try_join!(server, conversation)?;
+        tokio::try_join!(server, Box::pin(conversation))?;
         Ok(())
     }
 
@@ -2952,7 +2952,7 @@ mod tests {
             session.prompt("next".into(), &mut |_| Ok(())).await?;
             Ok::<_, anyhow::Error>(())
         };
-        tokio::try_join!(server, conversation)?;
+        tokio::try_join!(server, Box::pin(conversation))?;
         Ok(())
     }
 
