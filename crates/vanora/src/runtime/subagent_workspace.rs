@@ -2683,19 +2683,20 @@ mod tests {
     fn managed_root_in_the_temporary_directory_is_refused() {
         let repository_root = canonical_path(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
         let name = format!("vanora-subagent-test-{}", next_workspace_id());
-        #[cfg_attr(not(windows), allow(unused_mut))]
-        let mut spellings = vec![std::env::temp_dir().join(&name)];
-        #[cfg(windows)]
-        spellings.push(PathBuf::from(format!(
-            r"\\?\{}",
-            canonical_path(&std::env::temp_dir())
-                .unwrap()
-                .join(&name)
-                .display()
-        )));
+        let spellings = [
+            std::env::temp_dir().join(&name),
+            #[cfg(windows)]
+            PathBuf::from(format!(
+                r"\\?\{}",
+                canonical_path(&std::env::temp_dir())
+                    .unwrap()
+                    .join(&name)
+                    .display()
+            )),
+        ];
 
         for managed_root in spellings {
-            let _error = prepare_managed_root(&managed_root, &repository_root).unwrap_err();
+            prepare_managed_root(&managed_root, &repository_root).unwrap_err();
             assert!(!managed_root.exists());
         }
     }
