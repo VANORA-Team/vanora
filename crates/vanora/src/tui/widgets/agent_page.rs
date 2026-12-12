@@ -178,7 +178,7 @@ pub(crate) fn agent_page(app: &App, key: &AgentKey, width: usize, now_ms: u64) -
             None => page.note("This background process is no longer listed.", "muted"),
         },
         AgentKey::Team(id) => match app.team_session(id) {
-            Some(session) => team_page(&mut page, app, session, now_ms),
+            Some(session) => team_page(&mut page, app, session),
             None => page.note("This team session is no longer registered.", "muted"),
         },
         AgentKey::Run(task_id) | AgentKey::Step { task_id, .. } => {
@@ -998,7 +998,7 @@ fn process_page(page: &mut Page, process: &crate::tui::BackgroundProcessSnapshot
 
 /// A team session: the shared tasks it owns, then what it did, read from the conversation it
 /// saved, the way an agent's history reads.
-fn team_page(page: &mut Page, app: &App, session: &TeamSession, _now_ms: u64) {
+fn team_page(page: &mut Page, app: &App, session: &TeamSession) {
     let working = session.status == crate::runtime::TeamSessionStatus::Working;
     page.line(title_line(
         if working { "●" } else { "○" },

@@ -2283,14 +2283,14 @@ impl SystemPalette<'_> {
             return oklab::okhsl_to_rgb(family.hue, saturation, lightness);
         };
         let source = palette[spec.palette_slot.unwrap_or(family.slot)];
-        self.anchored(source, family, lightness)
+        Self::anchored(source, family, lightness)
     }
 
     /// A source color's hue at another OKHSL lightness. Its saturation applies at
     /// its own lightness and falls off toward black and white along the family's
     /// saturation curve, never rising above it. Chroma is also capped at the
     /// source's, so pastel palettes stay pastel.
-    fn anchored(&self, source: (u8, u8, u8), family: Family, lightness: f64) -> (u8, u8, u8) {
+    fn anchored(source: (u8, u8, u8), family: Family, lightness: f64) -> (u8, u8, u8) {
         let (red, green, blue) = source;
         let channels = oklab::rgb_to_okhsl((red, green, blue));
         let source_chroma = oklab::rgb_to_oklch_lightness_and_chroma((red, green, blue)).1;

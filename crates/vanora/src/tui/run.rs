@@ -4286,11 +4286,7 @@ async fn run_with_args(
             // A drag held still past an edge sends no events, so the tick has to keep scrolling
             // it; sleeping the idle wait would stall the scroll until the pointer moves again.
             Instant::now() + TICK
-        } else if widgets::tab_strip::frame_is_animated(
-            &tabs,
-            active_tab,
-            usize::from(width.max(1)),
-        ) {
+        } else if widgets::tab_strip::frame_is_animated(&tabs, active_tab) {
             Instant::now() + TICK
         } else if sidebar_timers_active {
             Instant::now() + Duration::from_secs(1)
@@ -4329,7 +4325,7 @@ async fn run_with_args(
                     dirty = true;
                 }
                 if now.saturating_duration_since(last_animation) >= TICK
-                    && widgets::tab_strip::frame_is_animated(&tabs, active_tab, usize::from(width.max(1)))
+                    && widgets::tab_strip::frame_is_animated(&tabs, active_tab)
                 {
                     last_animation = now;
                     tabs[active_tab].app.spinner_frame =
