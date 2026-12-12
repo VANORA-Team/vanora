@@ -1027,13 +1027,13 @@ fn remote_advanced_field_click_focuses_and_interface_click_applies() {
         .unwrap()
         .0;
     let PickerMouseEvent::Key(key) =
-        handle_picker_mouse(&mut tab.app, &interfaces.picker, click(automatic))
+        handle_picker_mouse(&mut tab.app, &interfaces.picker, click(all_lan))
     else {
         panic!("An interface choice should apply on the first click");
     };
     hosts::handle_picker_key(&mut tab.app, key);
     assert!(
-        matches!(&tab.app.host_picker, Some(hosts::HostPicker::Advanced(form)) if form.interface_picker.is_none() && form.listen_label() == "Automatic")
+        matches!(&tab.app.host_picker, Some(hosts::HostPicker::Advanced(form)) if form.interface_picker.is_none() && form.listen_label() == "All LAN interfaces")
     );
 
     hosts::handle_picker_key(

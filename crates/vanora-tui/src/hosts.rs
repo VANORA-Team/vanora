@@ -633,7 +633,7 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
                 .selected
                 .saturating_sub(visible - 1)
                 .min(total - visible);
-            let labels = std::iter::once("Automatic".to_owned()).chain(
+            let labels = std::iter::once(advanced::ALL_LAN.to_owned()).chain(
                 picker.interfaces.iter().map(|item| {
                     let address = item.address.map_or_else(
                         || "No active private IP".to_owned(),
@@ -656,9 +656,15 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
                 } else {
                     ("text", "  ")
                 };
-                rows.push(row(token, &format!("{prefix}{label}")));
+                let check = if picker.checked(index) { "[x]" } else { "[ ]" };
+                rows.push(row(token, &format!("{prefix}{check} {label}")));
             }
-            rows.push(row("dim", "↑/↓ select · Enter apply · Esc back"));
+            let hint = if picker.selected == 0 {
+                "↑/↓ select · Enter use all LAN interfaces · Esc back"
+            } else {
+                "↑/↓ select · Enter use only this interface · Esc back"
+            };
+            rows.push(row("dim", hint));
         }
         HostPicker::Advanced(form) => {
             rows[1] = row("accent", "── Advanced ──");

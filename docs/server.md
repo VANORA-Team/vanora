@@ -59,7 +59,20 @@ For a [self-hosted Relay](https://github.com/VANORA-Team/vanora-relay),
 set the same HTTPS/WSS root URL in **Advanced…** or `VANORA_RELAY_URL` and
 set `VANORA_RELAY_ACCESS_TOKEN` on both computers. A static token grants
 transport access only. Pair each device manually. **Advanced…** also sets
-the hostname and listen interface. Automatic selection uses port `7717`.
+the hostname and listen interface.
+
+**Listen interface** defaults to **All LAN interfaces**. At startup Core
+listens on port `7717` on each active private IPv4, IPv4 link-local and
+unique-local IPv6 address, including those on virtual adapters. It skips
+public addresses. The same one-time pairing code works on any of these
+networks. The daemon URL and the CLI's direct QR link prefer the default
+route's LAN address. If a tunnel owns that route and its address is ineligible,
+Core prefers the first active private IPv4 address in system interface order.
+Run `vanora remote-control status` to see the primary URL and any additional
+LAN addresses Core successfully bound.
+
+To limit access to one network, select its interface and choose **Save**.
+This also lets you select a mesh VPN in `100.64.0.0/10` explicitly.
 Changing the bound address requires restarting Core with `vanora daemon stop`
 after any active tasks finish.
 

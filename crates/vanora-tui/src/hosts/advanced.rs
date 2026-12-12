@@ -13,6 +13,7 @@ use vanora_core::remote::{
 const LABELS: [&str; 2] = ["Relay URL", "Hostname"];
 const DEFAULTS: [&str; 2] = ["Default Relay", "System hostname"];
 const DEFAULT_PORT: u16 = 7717;
+pub(super) const ALL_LAN: &str = "All LAN interfaces";
 
 pub(crate) struct Advanced {
     fields: [LineEditor; LABELS.len()],
@@ -76,26 +77,28 @@ impl Advanced {
                 interface, label, ..
             }) => label.as_ref().unwrap_or(interface).clone(),
             Some(Listen::Address(address)) => address.to_string(),
-            None => "Automatic".to_owned(),
+            None => ALL_LAN.to_owned(),
         }
     }
 
     pub(crate) fn open_interfaces(&mut self) {
         match listening_interfaces() {
             Ok(interfaces) => {
-                let selected = match &self.listen {
-                    Some(Listen::Interface { interface, .. }) => {
-                        interfaces.iter().position(|item| item.id == *interface)
-                    }
+                let current = match &self.listen {
+                    Some(Listen::Interface { interface, .. }) => interfaces
+                        .iter()
+                        .position(|item| item.id == *interface)
+                        .map(|index| index + 1),
                     Some(Listen::Address(address)) => interfaces
                         .iter()
-                        .position(|item| item.address == Some(address.ip())),
-                    None => None,
-                }
-                .map_or(0, |index| index + 1);
+                        .position(|item| item.address == Some(address.ip()))
+                        .map(|index| index + 1),
+                    None => Some(0),
+                };
                 self.interface_picker = Some(InterfacePicker {
                     interfaces,
-                    selected,
+                    selected: current.unwrap_or(0),
+                    current,
                 });
                 self.error = None;
             }
@@ -158,11 +161,49 @@ impl Advanced {
 pub(crate) struct InterfacePicker {
     pub(crate) interfaces: Vec<NetworkInterface>,
     pub(crate) selected: usize,
+    current: Option<usize>,
+}
+
+impl InterfacePicker {
+    pub(super) fn checked(&self, index: usize) -> bool {
+        self.current == Some(index)
+            || (self.current == Some(0)
+                && index != 0
+                && self.interfaces[index - 1].address.is_some_and(is_lan_ip))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_checks_all_lan_interfaces_and_manual_selection_limits_them() {
+        let mut form = Advanced::form(RemoteOptions::default(), None);
+        let interfaces = [
+            ("Wi-Fi", Some(IpAddr::from([192, 168, 1, 2]))),
+            ("Ethernet", Some(IpAddr::from([10, 0, 0, 2]))),
+            ("Mesh VPN", Some(IpAddr::from([100, 64, 1, 2]))),
+            ("Disconnected", None),
+        ]
+        .into_iter()
+        .map(|(name, address)| NetworkInterface {
+            id: name.into(),
+            name: name.into(),
+            address,
+        })
+        .collect();
+        let picker = InterfacePicker {
+            interfaces,
+            selected: 1,
+            current: Some(0),
+        };
+        assert!(picker.checked(0) && picker.checked(1) && picker.checked(2));
+        assert!(!picker.checked(3) && !picker.checked(4));
+        form.interface_picker = Some(picker);
+        form.apply_interface();
+        assert_eq!(form.listen_label(), "Wi-Fi");
+    }
 
     #[test]
     fn existing_listen_address_survives_editing_other_remote_options() -> Result<()> {
