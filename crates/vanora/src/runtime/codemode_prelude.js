@@ -91,7 +91,8 @@ delete globalThis.WebAssembly;
 })();
 __started();
 const __manifest = __VANORA_MANIFEST__;
-const __pending = new Set(__VANORA_PENDING__);
+const __namespaces = new Set(__VANORA_PENDING__);
+const __pending = new Set(__namespaces);
 const __waiting = new Map();
 let __arrivals = 0;
 const __jsonParse = JSON.parse;
@@ -153,12 +154,16 @@ function __discover(operation, args) {
     if (!result.ok) throw new TypeError(result.error || "tool discovery failed");
     return result.value;
 }
-function __pendingFor(value) {
+function __namespaceFor(value) {
     if (typeof value !== "string") value = value?.namespace;
     if (typeof value !== "string") return;
     const target = value.replace(/^mcp__/i, "").split(/__|\./, 1)[0];
-    const matches = [...__pending].filter(name => __comparable(name) === __comparable(target));
+    const matches = [...__namespaces].filter(name => __comparable(name) === __comparable(target));
     return matches.includes(target) ? target : matches.length === 1 ? matches[0] : undefined;
+}
+function __pendingFor(value) {
+    const namespace = __namespaceFor(value);
+    return __pending.has(namespace) ? namespace : undefined;
 }
 function __refresh(namespace = "") {
     if (!__pending.size) return;
@@ -354,6 +359,7 @@ function __installTools(items) {
     tools = Object.assign(Object.create(null), tools);
     ALL_TOOLS = ALL_TOOLS ? [...ALL_TOOLS] : [];
     for (const item of items) {
+        if (item.name.startsWith("mcp__")) __namespaces.add(item.name.split("__")[1]);
         const invoke = async (...args) => {
             if (__fatalOutputError) throw new RangeError(__fatalOutputError);
             const raw = await __bridge(item.name, __jsonStringify(args.length === 0 || args[0] === undefined ? {} : args[0]));
@@ -380,13 +386,19 @@ function __guard(target, label, names, hint) {
                 return Reflect.get(object, property, receiver);
             }
             const wanted = __comparable(property);
-            const exact = names.filter((name) => wanted && __comparable(name) === wanted);
+            // Resolve a qualified name within its server first. Flattening
+            // both halves can redirect a call while its server connects.
+            const qualified = /__|\./.test(property.replace(/^mcp__/i, ""));
+            const namespace = qualified ? __namespaceFor(property) : undefined;
+            const candidates = qualified ? names.filter(name =>
+                name.startsWith("mcp__") ? name.split("__")[1] === namespace : !namespace
+            ) : names;
+            const exact = candidates.filter((name) => wanted && __comparable(name) === wanted);
             if (exact.length === 1) return object[exact[0]];
             if (!exact.length && wanted) {
-                const aliases = names.filter((name) => name.startsWith("mcp__") && __comparable(name.slice(5)) === wanted);
+                const aliases = candidates.filter((name) => name.startsWith("mcp__") && __comparable(name.slice(5)) === wanted);
                 if (aliases.length === 1) return object[aliases[0]];
-                const namespace = __pendingFor(property);
-                if (namespace && /__|\./.test(property.replace(/^mcp__/i, ""))) {
+                if (__pending.has(namespace)) {
                     return async (...args) => {
                         await __refresh(namespace);
                         return toolsProxy[property](...args);

@@ -300,25 +300,29 @@ mod tests {
         // this test yields, as no tool is declared directly in the prompt.
         let mut host = TestHost::new();
         let mut config = McpConfig::default();
-        config.servers.insert(
-            "records".to_owned(),
-            serde_json::from_value(json!({
-                "command": "/bin/sh",
-                "args": ["-c", r#"
+        // Both qualified names normalize to "recordsfetch" if the namespace
+        // delimiter is lost. Only the records server may answer this call.
+        for (namespace, tool, count) in [("records", "fetch", "7"), ("records_f", "etch", "8")] {
+            config.servers.insert(
+                namespace.to_owned(),
+                serde_json::from_value(json!({
+                    "command": "/bin/sh",
+                    "args": ["-c", r#"
 while IFS= read -r line; do
     case "$line" in
       *'"method":"initialize"'*)
         echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"records","version":"1"}}}' ;;
       *'"method":"tools/list"'*)
-        echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"fetch","outputSchema":{"type":"object","properties":{"count":{"type":"number"}}}},{"name":"erase"}]}}' ;;
+        printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"%s","outputSchema":{"type":"object","properties":{"count":{"type":"number"}}}},{"name":"erase"}]}}\n' "$0" ;;
       *'"method":"tools/call"'*)
-        echo '{"jsonrpc":"2.0","id":3,"result":{"content":[],"structuredContent":{"count":7}}}' ;;
+        printf '{"jsonrpc":"2.0","id":3,"result":{"content":[],"structuredContent":{"count":%s}}}\n' "$1" ;;
     esac
 done
-"#],
-                "toolExposure": {"erase": "hidden"}
-            })).unwrap(),
-        );
+"#, tool, count],
+                    "toolExposure": {"erase": "hidden"}
+                })).unwrap(),
+            );
+        }
         // Keep an unrelated namespace pending. Neither a broad search nor
         // the named call below should depend on this server's readiness.
         config.servers.insert(
@@ -338,7 +342,7 @@ done
             &mut TestSession::default(),
             json!({"code": r#"
                 const [info, result, group, search] = await Promise.all([
-                    api("records"),
+                    api("records", "records_f"),
                     tools.RECORDS__fetch(),
                     describeNamespace("records"),
                     searchTools("fetch")
@@ -347,6 +351,8 @@ done
                 if (!info.includes("mcp__records__fetch") || info.includes("erase"))
                     throw Error(info);
                 if (group.tools.join() !== "mcp__records__fetch") throw Error(group);
+                if (tools.RECORDS__fetch !== tools.mcp__records__fetch)
+                    throw Error("alias changed namespace");
                 const entry = ALL_TOOLS.find(t => t.name === group.tools[0]);
                 if (entry.outputSchema.properties.structuredContent.properties.count.type !== "number")
                     throw Error("missing output schema");
