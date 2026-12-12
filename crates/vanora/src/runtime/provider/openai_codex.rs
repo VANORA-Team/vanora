@@ -2448,6 +2448,67 @@ mod tests {
         Ok(())
     }
 
+    // Steering keeps its budget fixed. Normal turns can shrink it or omit it
+    // entirely as the context fills, without invalidating the server prefix.
+    #[tokio::test]
+    async fn codex_continues_across_output_budget_changes_only() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let provider = OpenAiCodexResponsesProvider {
+            websockets: WebSocketPool::default(),
+            client: Client::new(),
+            model: "gpt-fixture".into(),
+            base_url: Some(format!("http://{}", listener.local_addr()?)),
+            api_key: account_token(),
+            model_headers: HeaderMap::new(),
+            supports_reasoning: false,
+            thinking_level_map: None,
+            model_record: None,
+        };
+        let generate = async {
+            let mut history = Vec::new();
+            for (budget, system) in [(Some(512), "a"), (Some(256), "a"), (None, "a"), (None, "b")] {
+                history.push(Message::User("next".into()));
+                let options = ProviderRequestOptions {
+                    session_id: Some("changing-output-budget".into()),
+                    max_tokens: budget,
+                    ..Default::default()
+                };
+                provider
+                    .complete_with_stream_events(
+                        &history,
+                        system,
+                        &[],
+                        &options,
+                        &ResponseInterrupt::default(),
+                        &mut |_| Ok(()),
+                        &mut |_| Ok(()),
+                    )
+                    .await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let server = async {
+            let mut ws = tokio_tungstenite::accept_async(listener.accept().await?.0).await?;
+            for (index, previous) in [None, Some("r0"), Some("r1"), None].into_iter().enumerate() {
+                let frame = ws.next().await.context("missing Codex request")??;
+                let body: Value = serde_json::from_str(frame.to_text()?)?;
+                assert_eq!(body["previous_response_id"].as_str(), previous);
+                if previous.is_some() {
+                    assert_eq!(body["input"].as_array().unwrap().len(), 1);
+                    assert_eq!(
+                        body["max_output_tokens"].as_u64(),
+                        (index == 1).then_some(256)
+                    );
+                }
+                let done = json!({"type":"response.completed","response":{"id":format!("r{index}"),"status":"completed"}});
+                ws.send(WebSocketMessage::text(done.to_string())).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(generate, server)?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn codex_reconnects_after_a_websocket_reset_mid_response() -> Result<()> {
         use crate::runtime::{

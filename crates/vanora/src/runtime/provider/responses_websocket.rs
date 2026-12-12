@@ -88,11 +88,13 @@ pub(super) struct Continuation {
 impl Continuation {
     fn incremental_body(&self, full: &Value) -> Option<Value> {
         let prior = self.request_body.as_object()?;
-        if full.as_object()?.len() != prior.len()
-            || prior
-                .iter()
-                .any(|(key, value)| key != "input" && full.get(key) != Some(value))
-        {
+        let current = full.as_object()?;
+        // The output budget applies only to the next generation. It may shrink
+        // or disappear as context grows without changing the stored prefix.
+        if prior.keys().chain(current.keys()).any(|key| {
+            !matches!(key.as_str(), "input" | "max_output_tokens")
+                && prior.get(key) != current.get(key)
+        }) {
             return None;
         }
         let input = full["input"].as_array()?;
@@ -102,7 +104,7 @@ impl Continuation {
             .strip_prefix(self.response_items.as_slice())?;
         // Avoid cloning the entire transcript just to replace it with the suffix.
         let mut body = Value::Object(
-            prior
+            current
                 .iter()
                 .filter(|(key, _)| *key != "input")
                 .map(|(key, value)| (key.clone(), value.clone()))
