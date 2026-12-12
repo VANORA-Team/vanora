@@ -573,7 +573,7 @@ impl ProviderClient {
                     model: model.to_owned(),
                     base_url,
                     api_key,
-                    model_headers: model_headers.clone(),
+                    model_headers,
                     compat: model_record
                         .as_ref()
                         .and_then(|record| record.compat.clone()),
@@ -610,7 +610,7 @@ impl ProviderClient {
                     model: model.to_owned(),
                     base_url,
                     api_key,
-                    model_headers: model_headers.clone(),
+                    model_headers,
                     supports_reasoning: model_record
                         .as_ref()
                         .is_some_and(|record| record.capabilities.reasoning),
@@ -623,7 +623,7 @@ impl ProviderClient {
             ChatApi::AzureOpenAiResponses => {
                 ProviderAdapter::AzureResponses(AzureOpenAiResponsesProvider {
                     client,
-                    model_headers: model_headers.clone(),
+                    model_headers,
                     model: model.to_owned(),
                     deployment_name: azure_deployment_name(model),
                     base_url: base_url.expect("Azure Responses requires an endpoint"),
@@ -685,13 +685,13 @@ impl ProviderClient {
                     model: model.to_owned(),
                     base_url: base_url.expect("Google Generative AI has a default endpoint"),
                     api_key,
-                    model_headers: model_headers.clone(),
+                    model_headers,
                 })
             }
             ChatApi::GoogleVertex => ProviderAdapter::GoogleVertex(GoogleVertexProvider::new(
                 GoogleVertexProviderParams {
                     client,
-                    model_headers: model_headers.clone(),
+                    model_headers,
                     provider: kind.id().to_owned(),
                     model: model.to_owned(),
                     api_key,
@@ -713,18 +713,13 @@ impl ProviderClient {
                         .and_then(|record| record.compat.clone()),
                 })
             }
-            ChatApi::PiMessages => {
-                // Pi Messages merges caller header removals after model defaults, so
-                // keep model headers out of reqwest's immutable client defaults.
-                ProviderAdapter::PiMessages(PiMessagesProvider {
-                    client,
-                    provider: kind.id().to_owned(),
-                    model: model.to_owned(),
-                    base_url: base_url.expect("Pi Messages has a registered endpoint"),
-                    api_key,
-                    model_headers: model_headers.clone(),
-                })
-            }
+            ChatApi::PiMessages => ProviderAdapter::PiMessages(PiMessagesProvider {
+                client,
+                provider: kind.id().to_owned(),
+                model: model.to_owned(),
+                base_url: base_url.expect("Pi Messages has a registered endpoint"),
+                api_key,
+            }),
             ChatApi::PluginSeam => {
                 let cwd = std::env::current_dir().unwrap_or_default();
                 let adapter = crate::runtime::plugins::global_plugins()

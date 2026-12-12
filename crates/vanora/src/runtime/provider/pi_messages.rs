@@ -33,7 +33,6 @@ pub(crate) struct PiMessagesProvider {
     pub model: String,
     pub base_url: String,
     pub api_key: String,
-    pub model_headers: HeaderMap,
 }
 
 impl PiMessagesProvider {
@@ -153,7 +152,6 @@ impl PiMessagesProvider {
         let headers = pi_messages_headers(
             &self.provider,
             &self.base_url,
-            &self.model_headers,
             request_options.identity.as_ref(),
             request_options.headers.as_ref(),
             api_key,
@@ -1339,7 +1337,6 @@ fn pi_cost_value(cost: Option<&ProviderUsageCost>) -> Value {
 fn pi_messages_headers(
     provider: &str,
     base_url: &str,
-    _model_headers: &HeaderMap,
     identity: Option<&ClientIdentity>,
     overrides: Option<&BTreeMap<String, Option<String>>>,
     api_key: &str,
@@ -1632,7 +1629,6 @@ mod tests {
             model: "pi-test".to_owned(),
             base_url: "https://radius.pi.dev".to_owned(),
             api_key: "test-key".to_owned(),
-            model_headers: HeaderMap::new(),
         }
     }
 
