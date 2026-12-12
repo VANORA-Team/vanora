@@ -131,6 +131,12 @@ and reconnects on drop with `Last-Event-ID` and exponential backoff (preserving
 the `POST` session). `405` disables the stream without retry; `401`/`403` uses
 the same `auth.provider` refresh path. A best-effort `DELETE` is sent on close.
 
+For stateless servers that advertise `tools.listChanged`, Vanora requests
+`subscriptions/listen` on the stdio connection or a separate HTTP POST event
+stream. The client tracks tool changes after acknowledgment and refreshes
+the available tools at the next prompt. If the subscription ends unexpectedly,
+Vanora tries to reopen it and refreshes the list to catch missed changes.
+
 Server-initiated requests on both transports:
 
 - `ping` → `{}`

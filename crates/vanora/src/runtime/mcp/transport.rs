@@ -1,5 +1,7 @@
 //! Transport implementations for MCP clients.
 
+mod subscription;
+
 use std::{
     collections::{HashMap, HashSet},
     fmt,
@@ -129,6 +131,14 @@ impl McpClient {
                 .pointer("/capabilities/resources")
                 .is_some_and(Value::is_object),
         };
+        if client.stateless()
+            && result.pointer("/capabilities/tools/listChanged") == Some(&Value::Bool(true))
+        {
+            match &mut client {
+                Self::Http(http) => http.start_event_stream(),
+                Self::Stdio(stdio) => stdio.follow_tools().await?,
+            }
+        }
         Ok((client, capabilities, instructions))
     }
 
@@ -231,6 +241,7 @@ impl McpClient {
             Self::Http(client) => client.close().await,
             Self::Stdio(client) => {
                 client.poisoned.store(true, Ordering::Release);
+                client.subscription.take();
                 let _ = client._child.start_kill();
             }
         }
@@ -377,9 +388,10 @@ impl Drop for PoisonOnDrop {
 
 pub(super) struct McpStdioClient {
     pub(super) _child: Child,
-    stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
-    next_request_id: u64,
+    stdin: Arc<Mutex<ChildStdin>>,
+    stdout: Option<BufReader<ChildStdout>>,
+    subscription: Option<subscription::StdioSubscription>,
+    next_request_id: Arc<AtomicU64>,
     stateless: bool,
     timeout: Duration,
     poisoned: Arc<AtomicBool>,
@@ -465,9 +477,10 @@ impl McpStdioClient {
             .context("MCP server stdout was not piped")?;
         let client = Self {
             _child: child,
-            stdin,
-            stdout: BufReader::new(stdout),
-            next_request_id: 1,
+            stdin: Arc::new(Mutex::new(stdin)),
+            stdout: Some(BufReader::new(stdout)),
+            subscription: None,
+            next_request_id: Arc::new(AtomicU64::new(1)),
             stateless: false,
             timeout: request_timeout,
             poisoned: Arc::new(AtomicBool::new(false)),
@@ -499,8 +512,7 @@ impl McpStdioClient {
         if self.poisoned.load(Ordering::Acquire) {
             bail!("MCP connection is unusable after a previous incomplete request");
         }
-        let id = self.next_request_id;
-        self.next_request_id = self.next_request_id.saturating_add(1);
+        let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
         let mut cancellation_guard = PoisonOnDrop::new(self.poisoned.clone());
         let result = timeout(self.timeout, async {
@@ -542,8 +554,7 @@ impl McpStdioClient {
         if self.poisoned.load(Ordering::Acquire) {
             bail!("MCP connection is unusable after a previous incomplete request");
         }
-        let id = self.next_request_id;
-        self.next_request_id = self.next_request_id.saturating_add(1);
+        let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let request = tool_request(id, &mut params);
         let progress = Arc::new(ProgressState::for_token(id));
         let request_timeout = self.timeout;
@@ -648,19 +659,49 @@ impl McpStdioClient {
     }
 
     async fn write_message(&mut self, value: &Value) -> Result<()> {
+        Self::write_frame(&self.stdin, value).await
+    }
+
+    async fn write_frame(stdin: &Mutex<ChildStdin>, value: &Value) -> Result<()> {
         let mut message = serde_json::to_vec(value).context("encode MCP JSON-RPC message")?;
         if message.len() > MAX_MESSAGE_BYTES {
             bail!("MCP JSON-RPC message exceeds {} bytes", MAX_MESSAGE_BYTES);
         }
         message.push(b'\n');
-        self.stdin
+        let mut stdin = stdin.lock().await;
+        stdin
             .write_all(&message)
             .await
             .context("write MCP JSON-RPC message")?;
-        self.stdin
-            .flush()
-            .await
-            .context("flush MCP JSON-RPC message")
+        stdin.flush().await.context("flush MCP JSON-RPC message")
+    }
+
+    async fn read_frame(stdout: &mut BufReader<ChildStdout>) -> Result<Value> {
+        let mut line = Vec::new();
+        loop {
+            let available = stdout.fill_buf().await.context("read MCP stdio response")?;
+            if available.is_empty() {
+                if line.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "MCP server closed stdout before replying",
+                    )
+                    .into());
+                }
+                bail!("MCP server closed stdout in the middle of a JSON-RPC line");
+            }
+            let newline = available.iter().position(|byte| *byte == b'\n');
+            let chunk_length = newline.map_or(available.len(), |index| index + 1);
+            if line.len().saturating_add(chunk_length) > MAX_MESSAGE_BYTES {
+                bail!("MCP response exceeds {} bytes", MAX_MESSAGE_BYTES);
+            }
+            line.extend_from_slice(&available[..chunk_length]);
+            stdout.consume(chunk_length);
+            if newline.is_some() {
+                break;
+            }
+        }
+        serde_json::from_slice(&line).context("parse MCP JSON-RPC line")
     }
 
     async fn read_response(
@@ -669,38 +710,12 @@ impl McpStdioClient {
         progress: Option<&ProgressState>,
     ) -> Result<Value> {
         loop {
-            let mut line = Vec::new();
-            loop {
-                let available = self
-                    .stdout
-                    .fill_buf()
-                    .await
-                    .context("read MCP stdio response")?;
-                if available.is_empty() {
-                    self.poisoned.store(true, Ordering::Release);
-                    if line.is_empty() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "MCP server closed stdout before replying",
-                        )
-                        .into());
-                    }
-                    bail!("MCP server closed stdout in the middle of a JSON-RPC line");
+            let message = match &mut self.subscription {
+                Some(subscription) => subscription.next().await?,
+                None => {
+                    Self::read_frame(self.stdout.as_mut().context("missing MCP stdout")?).await?
                 }
-                let newline = available.iter().position(|byte| *byte == b'\n');
-                let chunk_length = newline.map_or(available.len(), |index| index + 1);
-                if line.len().saturating_add(chunk_length) > MAX_MESSAGE_BYTES {
-                    self.poisoned.store(true, Ordering::Release);
-                    bail!("MCP response exceeds {} bytes", MAX_MESSAGE_BYTES);
-                }
-                line.extend_from_slice(&available[..chunk_length]);
-                self.stdout.consume(chunk_length);
-                if newline.is_some() {
-                    break;
-                }
-            }
-            let message: Value =
-                serde_json::from_slice(&line).context("parse MCP JSON-RPC line")?;
+            };
             if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
                 bail!("MCP server sent a message without jsonrpc=\"2.0\"");
             }
@@ -879,7 +894,7 @@ pub(super) struct McpHttpClient {
     headers: Arc<std::sync::Mutex<Option<ToolHeaders>>>,
     stream_task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     closed: Arc<AtomicBool>,
-    owner: Arc<()>,
+    owner: Option<Arc<()>>,
 }
 
 impl McpHttpClient {
@@ -930,7 +945,7 @@ impl McpHttpClient {
             headers: Arc::new(std::sync::Mutex::new(None)),
             stream_task: Arc::new(std::sync::Mutex::new(None)),
             closed: Arc::new(AtomicBool::new(false)),
-            owner: Arc::new(()),
+            owner: Some(Arc::new(())),
         })
     }
 
@@ -1357,6 +1372,14 @@ impl McpHttpClient {
         expected_id: Option<u64>,
         progress: Option<Arc<ProgressState>>,
     ) -> Result<Option<Value>> {
+        let mut response = self.send_post(message, expected_id).await?;
+        let Some(expected_id) = expected_id else {
+            return Ok(None);
+        };
+        self.read_post(&mut response, expected_id, progress).await
+    }
+
+    async fn send_post(&self, message: &Value, expected_id: Option<u64>) -> Result<Response> {
         let body = serde_json::to_vec(message).context("encode MCP HTTP JSON-RPC message")?;
         if body.len() > MAX_MESSAGE_BYTES {
             bail!("MCP HTTP request exceeds {MAX_MESSAGE_BYTES} bytes");
@@ -1404,7 +1427,9 @@ impl McpHttpClient {
             .send()
             .await
             .map_err(|error| {
-                self.state.transport_failed.store(true, Ordering::Release);
+                if message["method"] != "subscriptions/listen" {
+                    self.state.transport_failed.store(true, Ordering::Release);
+                }
                 anyhow::anyhow!(
                     "send MCP Streamable HTTP request failed: {}",
                     error.without_url()
@@ -1454,10 +1479,15 @@ impl McpHttpClient {
             }
             return Err(McpHttpStatusError { status, detail }.into());
         }
-        let Some(expected_id) = expected_id else {
-            // Notifications such as notifications/initialized have no JSON-RPC response.
-            return Ok(None);
-        };
+        Ok(response)
+    }
+
+    async fn read_post(
+        &self,
+        response: &mut Response,
+        expected_id: u64,
+        progress: Option<Arc<ProgressState>>,
+    ) -> Result<Option<Value>> {
         let status = response.status();
         if status == reqwest::StatusCode::ACCEPTED || status == reqwest::StatusCode::NO_CONTENT {
             bail!("MCP server accepted request without returning its JSON-RPC response");
@@ -1471,9 +1501,9 @@ impl McpHttpClient {
             .unwrap_or_default()
             .to_ascii_lowercase();
         match content_type.as_str() {
-            "application/json" => read_json_response(&mut response, expected_id).await,
+            "application/json" => read_json_response(response, expected_id).await,
             "text/event-stream" => {
-                read_sse_response(&mut response, expected_id, &self.state, progress, self).await
+                read_sse_response(response, expected_id, &self.state, progress, self).await
             }
             _ => bail!(
                 "unsupported MCP HTTP response content type {:?}",
@@ -1554,9 +1584,16 @@ impl McpHttpClient {
         {
             return;
         }
-        let client = self.clone();
+        // A background reader must not keep its own owner alive after the
+        // last session drops its client.
+        let mut client = self.clone();
+        client.owner = None;
         let task = tokio::spawn(async move {
-            client.run_event_stream().await;
+            if client.stateless() {
+                client.follow_tools().await;
+            } else {
+                client.run_event_stream().await;
+            }
         });
         if let Ok(mut slot) = self.stream_task.lock() {
             *slot = Some(task);
@@ -1814,7 +1851,12 @@ impl McpHttpClient {
 
 impl Drop for McpHttpClient {
     fn drop(&mut self) {
-        if self.closed.load(Ordering::Acquire) || Arc::strong_count(&self.owner) > 1 {
+        if self.closed.load(Ordering::Acquire)
+            || self
+                .owner
+                .as_ref()
+                .is_none_or(|owner| Arc::strong_count(owner) > 1)
+        {
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {

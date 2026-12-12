@@ -647,7 +647,7 @@ async fn handle_mock_http(mut stream: TcpStream, state: Arc<MockHttpState>) {
     let Some(request) = read_mock_request(&mut stream).await else {
         return;
     };
-    if request.method == "GET" {
+    if request.method == "GET" || request.header("mcp-method") == Some("subscriptions/listen") {
         let receiver = state.stream_tx.subscribe();
         state.requests.lock().expect("requests lock").push(request);
         state.requests_notify.notify_waiters();
@@ -694,12 +694,12 @@ async fn handle_mock_http(mut stream: TcpStream, state: Arc<MockHttpState>) {
             )
             .await;
         }
-        Some("server/discover") if request.path == "/stateless" => {
+        Some("server/discover") if matches!(request.path.as_str(), "/stateless" | "/watch") => {
             write_mock_json(
                 &mut stream,
                 200,
                 &json!({"jsonrpc":"2.0","id":message["id"],"result":{
-                    "supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},
+                    "supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":request.path == "/watch"}},
                     "instructions":"Use lookup for details"
                 }}),
                 Some(("mcp-session-id", "must-not-be-used")),
@@ -1636,10 +1636,20 @@ fn sse_stream_parser_resets_size_limit_per_event_and_rejects_oversized_event() {
 
 #[tokio::test]
 async fn http_tools_list_changed_removes_all_tools_when_server_returns_empty_list() {
+    for protocol in ["auto", "2026-07-28"] {
+        check_http_withdrawal(protocol).await;
+    }
+}
+
+async fn check_http_withdrawal(protocol: &str) {
     let server = MockHttpServer::start().await;
     server.set_tools(vec![mock_tool("alpha")]);
     let mut config = McpConfig::default();
     let mut server_config = http_server_config(&server.url);
+    if protocol == "2026-07-28" {
+        server_config.url = Some(server.url.replace("/mcp", "/watch"));
+        server_config.protocol = Some(protocol.to_string());
+    }
     server_config.exposure = Some(McpToolExposure::Direct);
     config.servers.insert("remote".to_owned(), server_config);
     let mut manager = McpClientManager::new(config, PathBuf::from("."));
@@ -1651,10 +1661,31 @@ async fn http_tools_list_changed_removes_all_tools_when_server_returns_empty_lis
     manager.connect(&permissions, None).await;
     assert_eq!(manager.definitions().len(), 1);
 
+    let subscription = if protocol == "2026-07-28" {
+        let listen = server
+            .wait_for_request(|request| {
+                request.header("mcp-method") == Some("subscriptions/listen")
+            })
+            .await
+            .json();
+        assert_eq!(listen["params"]["notifications"]["toolsListChanged"], true);
+        let meta = json!({"io.modelcontextprotocol/subscriptionId":listen["id"]});
+        server.send_stream_event(MockStreamEvent::new(
+            Some("ack"),
+            json!({"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged",
+                "params":{"notifications":{"toolsListChanged":true},"_meta":meta}}),
+        ));
+        meta
+    } else {
+        server
+            .wait_for_request(|request| request.method == "GET")
+            .await;
+        json!({})
+    };
     server.set_tools(Vec::new());
     server.send_stream_event(MockStreamEvent::new(
         Some("empty-tools"),
-        json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}),
+        json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":subscription}}),
     ));
     for _ in 0..1_000 {
         manager.connect(&permissions, None).await;
@@ -1669,6 +1700,13 @@ async fn http_tools_list_changed_removes_all_tools_when_server_returns_empty_lis
 #[cfg(unix)]
 #[tokio::test]
 async fn stdio_tools_list_changed_refreshes_definitions_on_connect() {
+    for protocol in ["auto", "2026-07-28"] {
+        check_stdio_refresh(protocol).await;
+    }
+}
+
+#[cfg(unix)]
+async fn check_stdio_refresh(protocol: &str) {
     use std::os::unix::fs::PermissionsExt;
 
     let directory = tempfile::tempdir().unwrap();
@@ -1694,10 +1732,22 @@ while IFS= read -r line; do
         printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"second\",\"description\":\"second\",\"inputSchema\":{\"type\":\"object\"}}]}}"
       fi
       ;;
+    *'"method":"server/discover"'*)
+      echo '{"jsonrpc":"2.0","id":1,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true}}}}'
+      stateless=1
+      ;;
+    *'"method":"subscriptions/listen"'*)
+      subscription=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"notifications":{"toolsListChanged":true},"_meta":{"io.modelcontextprotocol/subscriptionId":%s}}}\n' "$subscription"
+      ;;
     *'"method":"tools/call"'*)
       id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
       printf '2' > "$STATE_FILE"
-      printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}'
+      if [ -z "$stateless" ]; then
+        printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}'
+      elif [ -n "$subscription" ]; then
+        printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":%s}}}\n' "$subscription"
+      fi
       printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}"
       ;;
   esac
@@ -1713,6 +1763,7 @@ done
         "command": "/bin/sh",
         "args": [script.to_str().unwrap()],
         "env": {"STATE_FILE": state_file.to_str().unwrap()},
+        "protocol": protocol,
         "exposure": "direct",
         "timeout": 5.0
     }))
