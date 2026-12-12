@@ -455,20 +455,21 @@ fn delegated_sandbox_escalation_waits_for_requester_decisions() {
             ..Default::default()
         }),
     );
-    let sandbox_ready = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let Ok(admin) = vanora_core::runtime::sandbox_admin::SandboxAdmin::from_environment()
-            else {
-                return false;
-            };
-            admin.status(&target).await.is_ready()
-        });
+    let expects_decisions = cfg!(windows)
+        || tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let Ok(admin) = vanora_core::runtime::sandbox_admin::SandboxAdmin::from_environment()
+                else {
+                    return false;
+                };
+                admin.status(&target).await.is_ready()
+            });
     let model = Router::new()
         .route("/v1/chat/completions", post(escalation_model_reply))
-        .with_state(sandbox_ready);
+        .with_state(expects_decisions);
 
     run_on_core(
         &target,
@@ -480,7 +481,7 @@ fn delegated_sandbox_escalation_waits_for_requester_decisions() {
             peer.host_task_submit(&id, &request).await.unwrap();
             let running = wait_started(&peer, &id).await;
             let working_directory = Path::new(&running.checkout).join(WORKING_DIRECTORY);
-            if !cfg!(target_os = "linux") {
+            if cfg!(target_os = "macos") {
                 let finished = wait_terminal(&peer, &id).await;
                 assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
                 assert_eq!(finished.result.as_deref(), Some(RESULT));
@@ -491,7 +492,7 @@ fn delegated_sandbox_escalation_waits_for_requester_decisions() {
                 }
                 return;
             }
-            if !sandbox_ready {
+            if !expects_decisions {
                 let finished = wait_terminal(&peer, &id).await;
                 assert_eq!(finished.status, HostTaskStatus::Completed, "{finished:?}");
                 assert_eq!(finished.result.as_deref(), Some(RESULT));
@@ -1398,7 +1399,7 @@ fn escalation_input(path: &str) -> Value {
 }
 
 async fn escalation_model_reply(
-    State(sandbox_ready): State<bool>,
+    State(expects_decisions): State<bool>,
     Json(request): Json<Value>,
 ) -> impl IntoResponse {
     let messages = request["messages"].as_array().unwrap();
@@ -1413,9 +1414,9 @@ async fn escalation_model_reply(
         .collect::<Vec<_>>();
     if let Some(first) = results.first() {
         let content = first["content"].to_string();
-        if !cfg!(target_os = "linux") {
+        if cfg!(target_os = "macos") {
             assert!(content.contains(ESCALATION_OUTPUT), "{content}");
-        } else if !sandbox_ready {
+        } else if !expects_decisions {
             assert!(
                 content.contains("refusing unconfined commands"),
                 "{content}"
