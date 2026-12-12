@@ -22,67 +22,62 @@ Authorized HTTP clients can fetch previews via
 
 ## Remote hosts and pairing
 
-Use `/remote` to host or pair a Core over a Relay or on the local network (one
-active invitation per transport), and `/host` to reopen paired hosts.
+On the computer you want to control, open `/remote` and turn on **Remote**.
+This starts Core with HTTPS and LAN discovery. **Relay** is optional. Both
+switches start off and are saved on this computer across sign-ins. With
+Relay off, discovery stays on the local network. A phone acts as a controller.
 
-In `/remote` → **Advanced…**, configure the Relay URL, invitation hostname, or
-**Listen interface** (**Automatic** or a specific Wi-Fi/Ethernet/VPN interface,
-re-resolved at startup; default port `7717`, CLI equivalent
-`remote-control start --lan --listen IP:PORT`). Stop an already running Core
-with `vanora remote-control stop` before changing its interface.
+1. Sign in with `/login vanora` on both devices for automatic owner access.
+   Once both have obtained their account keys, this works on an offline LAN.
+   Signing out removes automatic trust and leaves manual pairings intact.
+2. For manual pairing, choose **Pair a device…**. Leave the input empty and
+   press Enter to display this computer's code and QR. Enter the code on the
+   controller or scan the QR. The same code works once, expires after five
+   minutes and is replaced when you press **R**. Approve a pending Relay
+   request with Enter or decline it with Backspace. The controller saves
+   this pairing locally. Other devices must pair separately.
+3. Open `/host` and select the computer and workspace. Pairing or discovering
+   another computer leaves the selected target unchanged. Vanora tries LAN
+   first, then an enabled Relay for that same computer. Session reconnects
+   retain the session ID and avoid resending writes.
 
-### Public or self-hosted Relay
+Open `/remote` → **My devices…** to see saved computers, including offline
+ones. Select a computer to turn off its Remote access or forget it locally.
+A signed-in controller can also request shutdown of an offline computer
+through the official Relay. An offline LAN-only computer can only be
+forgotten locally. Turning off Remote disconnects controllers and keeps
+running tasks and pairings. Use `vanora remote-control devices` and
+`vanora remote-control revoke <id>` to review and revoke incoming pairings.
 
-Vanora defaults to `wss://relay.vanora.dev` (sign in with `/login` to the same
-Vanora account on both machines). For a self-hosted
-[Vanora Relay](https://github.com/VANORA-Team/vanora-relay) implementing
-`vanora.relay.v1` with short-code support, set the same HTTPS/WSS root URL
-in **Advanced…** or `VANORA_RELAY_URL` on both machines. Set
-`VANORA_RELAY_ACCESS_TOKEN` on each machine too.
+### Relay and network settings
 
-- **Host** — choose **Host this computer over Relay**. Press **C** to copy the
-  20-character code, shown as `XXXX-XXXX-XXXX-XXXX-XXXX`. It works once,
-  expires after five minutes, and **R** replaces it. When a device appears on
-  the same screen, press **Enter** to approve or **Backspace** to decline.
-  Core keeps the encrypted Relay tunnel open in the background until stopped.
-- **Joining device** — choose **Pair with a Relay host**, enter the code, and press
-  **Enter**. Vanora checks the code on the configured Relay using the
-  joining device's credentials.
-- **Headless host** — `vanora remote-control pair --relay` prints the code.
-  `vanora remote-control pending` shows the incoming request ID. Use
-  `vanora remote-control approve <id>` or `vanora remote-control decline <id>`.
+The official Relay at `wss://relay.vanora.dev` uses your Vanora OAuth login.
+For a [self-hosted Relay](https://github.com/VANORA-Team/vanora-relay),
+set the same HTTPS/WSS root URL in **Advanced…** or `VANORA_RELAY_URL` and
+set `VANORA_RELAY_ACCESS_TOKEN` on both computers. A static token grants
+transport access only. Pair each device manually. **Advanced…** also sets
+the hostname and listen interface. Automatic selection uses port `7717`.
+Changing the bound address requires restarting Core with `vanora daemon stop`
+after any active tasks finish.
 
-On the official Relay, setting `"relay_auto_approve_same_account": true` in
-the `remote` section of the host's `~/.vanora/settings.json` approves requests from the
-same Vanora account. Self-hosted nodes using a static token always require
-manual approval.
+### Headless pairing
 
-### Local network (LAN)
+```sh
+vanora remote-control start
+vanora remote-control pair
+```
 
-- **Host:** open `/remote` → **Host this computer on LAN**, or run:
+Add `--relay` to `start` to enable Relay, or use `pair --relay` to explicitly
+enable Relay and request a code. `--listen 192.168.1.20:7717` selects a LAN
+address. The terminal displays a code and QR. Redirected stdout emits the
+full direct invitation or Relay code. On the controller run
+`vanora remote-control pair-with` and enter the invitation. Use the returned
+name with `vanora --host <name>`. Check `vanora remote-control pending` on
+the host and respond with `vanora remote-control approve <id>` or
+`vanora remote-control decline <id>`.
 
-  ```sh
-  vanora remote-control start --lan
-  vanora remote-control pair [--name <label>]
-  ```
-
-  Vanora picks an interface (override with `--listen 192.168.1.20:7717`) and
-  generates its TLS certificate automatically. The host stays running after the
-  TUI/terminal closes. Pairing displays a single-use 20-character code and QR
-  code containing the address and code (5-minute TTL; press **C** to copy, **R**
-  to rotate; redirecting CLI stdout emits the full invitation text).
-- **Joining device** — open `/remote` → **Pair with a LAN host**, enter the code (uses
-  mDNS discovery) or paste the QR invitation link (connects directly — use this
-  when mDNS/multicast is blocked, such as over VPN). The device saves its
-  device credential and pins the host certificate. Reconnect via `/host` or
-  `vanora --host <host-name>`.
-
-Open `/remote` → **Paired devices…** to see the hosts this computer has paired
-with and the devices allowed to access this computer. To revoke incoming
-access, select that device, press **D**, then confirm with **Y**. The local
-Core must be running to list or revoke incoming devices. The same operations
-are available on the host with `vanora remote-control devices` and
-`vanora remote-control revoke <id>`.
+See [Remote devices v1](remote-devices.md) for discovery, signed identities,
+account verification, pairing and shutdown endpoints.
 
 ### Server profiles (`hosts.json`)
 
@@ -173,49 +168,6 @@ Host-task HTTP API (owner or paired device):
 - `GET /v2/host-tasks/{id}` (record + pending interactions) and
   `DELETE /v2/host-tasks/{id}` (request cancellation)
 
-### Shared circle host API
-
-Core can publish individual workspaces to multiple shared circles. The trusted
-host controller supplies each circle's verified Vanora account IDs and the
-workspaces the device owner chose to share. Core scopes task access to the
-circle and account. The same account can use a fresh credential on another
-device to continue observing its tasks.
-
-The host controller calls these routes using the Core owner token:
-
-| Method and path | Body |
-| --- | --- |
-| `PUT /v2/shared-circles/{circle}/publication` | `revision`, `memberAccountIds`, `workspaces` containing `id`, `name`, and a canonical local `path` for each published workspace. |
-| `POST /v2/shared-circles/{circle}/credentials` | `accountId` of the verified member. Returns a five-minute `bearerToken` and `expiresAtMs`. |
-
-Use UUIDs for circle, account, workspace, and task IDs. Increment the revision
-by one for each change after the initial publication. Send updates in order so
-Core can apply every revocation even if a member later rejoins. Retrying the
-current revision with the same content is safe. Publish an empty workspace list
-to withdraw the whole device from that circle.
-
-The member calls these routes using the issued circle bearer token:
-
-| Method and path | Operation |
-| --- | --- |
-| `GET /v2/shared-circles/{circle}/workspaces` | List published workspace IDs and display names. |
-| `PUT /v2/shared-circles/{circle}/workspaces/{workspace}/tasks/{task}` | Start a task with `{"prompt":"..."}`. Retry the same ID and prompt if the response is lost. |
-| `GET /v2/shared-circles/{circle}/tasks` | List the member's recent tasks in currently published workspaces. |
-| `GET /v2/shared-circles/{circle}/tasks/{task}` | Observe one of the member's tasks. |
-| `DELETE /v2/shared-circles/{circle}/tasks/{task}` | Cancel one of the member's tasks. |
-
-Tasks use Core's built-in workspace tools and the host's configured model.
-Shell commands and process-based tools are disabled for this API. A workspace
-publication pins the directory identity so a replaced path cannot silently
-become a shared workspace.
-
-Removing a member, withdrawing a workspace, or replacing its path stops
-affected tasks when Core receives the updated publication.
-A member's lost connection or expired credential leaves already-running tasks active.
-Desktop uses the configured Relay and OAuth deployment for invitations and ordered publication updates.
-The local owner-only `/v2/shared-circle-relay/{circle}` API publishes a selection, `/refresh` applies pending updates, and `/request` makes an encrypted request to a published device.
-The device's tunnel exposes the scoped workspace and task routes through a certificate-pinned TLS connection.
-
 ### Remote provider credentials
 
 On a host tab, `/login [provider]` and `/logout [provider]` manage stored
@@ -229,9 +181,10 @@ without authenticated providers so you can pair and sign in afterward.
 
 ### Background host daemon (`remote-control`)
 
-`vanora remote-control start` (or `enable`) launches the user-level Core daemon
-(`status` prints URL and PID; `stop` shuts it down). Defaults to
-`127.0.0.1:7717`. For a remote listener, provide `VANORA_SERVER_TOKEN` and TLS:
+`vanora remote-control start` (or `enable`) launches the user-level Core
+daemon and enables LAN access. `status` prints the switches, URL and PID.
+`stop` (or `disable`) turns off managed Remote access. `vanora daemon stop`
+ends Core itself. For a custom listener, provide `VANORA_SERVER_TOKEN` and TLS.
 
 ```sh
 vanora remote-control start --tool-dir /srv/vanora \
