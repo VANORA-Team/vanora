@@ -1,7 +1,5 @@
 //! Host task admission and lifecycle records.
 
-pub(super) mod shared_circle;
-
 use std::{
     collections::HashSet,
     path::Path,
@@ -20,6 +18,13 @@ use crate::runtime::storage::state;
 use crate::server::sync::{CoreDatabase, mutex_lock};
 
 use super::DirectoryIdentity;
+
+
+const TASK_RECORDS: &str = "
+CREATE TEMP VIEW task_records AS
+SELECT *, (submitted_by = 'owner' OR submitted_by GLOB 'device:?*') AS supported
+FROM main.host_tasks;
+";
 
 pub(in crate::server) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS host_tasks (
@@ -50,6 +55,12 @@ pub(super) enum Reservation {
     Conflict,
 }
 
+pub(super) enum SessionLink {
+    Ordinary,
+    Task(Box<HostTaskRecord>),
+    Unavailable,
+}
+
 pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -60,7 +71,7 @@ impl Store {
     pub(super) fn open(core: CoreDatabase) -> Result<Self> {
         let connection = state::open(core.path())?;
         connection.execute_batch("PRAGMA foreign_keys=ON;")?;
-        connection.execute_batch(shared_circle::SCHEMA)?;
+        connection.execute_batch(TASK_RECORDS)?;
         let store = Self {
             connection: Mutex::new(connection),
             _core: core,
@@ -72,7 +83,8 @@ impl Store {
     fn recover(&self) -> Result<()> {
         let connection = mutex_lock(&self.connection);
         let mut statement = connection.prepare(
-            "SELECT record FROM host_tasks WHERE status IN ('awaiting_input', 'queued', 'preparing', 'running', 'cancelling')",
+            "SELECT record FROM task_records WHERE supported
+             AND status IN ('awaiting_input', 'queued', 'preparing', 'running', 'cancelling')",
         )?;
         let records = decode_records(statement.query_map([], |row| row.get(0))?)?;
         for mut record in records {
@@ -167,25 +179,32 @@ impl Store {
         Ok(result)
     }
 
-    pub(super) fn for_session(&self, session_id: &str) -> Result<Option<HostTaskRecord>> {
-        mutex_lock(&self.connection)
+    pub(super) fn for_session(&self, session_id: &str) -> Result<SessionLink> {
+        let link = mutex_lock(&self.connection)
             .query_row(
-                "SELECT record FROM host_tasks WHERE session_id=?1",
+                "SELECT supported, record FROM task_records WHERE session_id=?1",
                 [session_id],
-                |row| row.get::<_, String>(0),
+                |row| Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?)),
             )
-            .optional()?
-            .map(|json| Ok(serde_json::from_str(&json)?))
-            .transpose()
+            .optional()?;
+        Ok(match link {
+            None => SessionLink::Ordinary,
+            Some((true, record)) => SessionLink::Task(serde_json::from_str(&record)?),
+            Some((false, _)) => SessionLink::Unavailable,
+        })
     }
 
-    pub(super) fn hidden_session_ids(&self, submitted_by: Option<&str>) -> Result<HashSet<String>> {
+    pub(super) fn hidden_session_ids(
+        &self,
+        owner: bool,
+        submitted_by: Option<&str>,
+    ) -> Result<HashSet<String>> {
         let connection = mutex_lock(&self.connection);
         let mut statement = connection.prepare(
-            "SELECT session_id FROM host_tasks
-             WHERE session_id IS NOT NULL AND (?1 IS NULL OR submitted_by <> ?1)",
+            "SELECT session_id FROM task_records
+             WHERE session_id IS NOT NULL AND (NOT supported OR (NOT ?1 AND submitted_by IS NOT ?2))",
         )?;
-        let rows = statement.query_map([submitted_by], |row| row.get(0))?;
+        let rows = statement.query_map(params![owner, submitted_by], |row| row.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -205,7 +224,9 @@ impl Store {
         let connection = mutex_lock(&self.connection);
         let count = |filter| {
             connection.query_row(
-                &format!("SELECT COUNT(*) FROM host_tasks WHERE status IN ({filter})"),
+                &format!(
+                    "SELECT COUNT(*) FROM task_records WHERE supported AND status IN ({filter})"
+                ),
                 [],
                 |row| row.get(0),
             )
@@ -223,8 +244,8 @@ impl Store {
     ) -> Result<Vec<HostTaskTiming>> {
         let connection = mutex_lock(&self.connection);
         let mut statement = connection.prepare(
-            "SELECT record FROM host_tasks
-             WHERE workspace=?1 AND status='completed' AND (?2 IS NULL OR submitted_by=?2)
+            "SELECT record FROM task_records
+             WHERE supported AND workspace=?1 AND status='completed' AND (?2 IS NULL OR submitted_by=?2)
              ORDER BY updated_at_ms DESC LIMIT 10",
         )?;
         let records = decode_records(
@@ -353,9 +374,11 @@ fn save(connection: &Connection, record: &HostTaskRecord) -> Result<()> {
 
 fn read(connection: &Connection, id: &str) -> Result<Option<HostTaskRecord>> {
     connection
-        .query_row("SELECT record FROM host_tasks WHERE id=?1", [id], |row| {
-            row.get::<_, String>(0)
-        })
+        .query_row(
+            "SELECT record FROM task_records WHERE supported AND id=?1",
+            [id],
+            |row| row.get::<_, String>(0),
+        )
         .optional()?
         .map(|json| Ok(serde_json::from_str(&json)?))
         .transpose()
@@ -367,8 +390,8 @@ fn list(
     source_session_id: Option<&str>,
 ) -> Result<Vec<HostTaskRecord>> {
     let mut statement = connection.prepare(
-        "SELECT record FROM host_tasks
-         WHERE (?1 IS NULL OR submitted_by=?1)
+        "SELECT record FROM task_records
+         WHERE supported AND (?1 IS NULL OR submitted_by=?1)
            AND (?2 IS NULL OR json_extract(record, '$.request.sourceSessionId')=?2)
          ORDER BY updated_at_ms DESC, id DESC LIMIT 200",
     )?;
@@ -388,8 +411,49 @@ pub(super) fn read_local(path: &Path, id: Option<&str>) -> Result<Vec<HostTaskRe
     }
     let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     connection.busy_timeout(Duration::from_secs(5))?;
+    connection.execute_batch(TASK_RECORDS)?;
     match id {
         Some(id) => Ok(read(&connection, id)?.into_iter().collect()),
         None => list(&connection, None, None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_submitters_cannot_be_recovered_or_reopened_as_ordinary_sessions() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(DATABASE_NAME);
+        {
+            let connection = Connection::open(&path)?;
+            connection.execute_batch(SCHEMA)?;
+            for status in ["running", "queued", "completed"] {
+                connection.execute(
+                    "INSERT INTO host_tasks
+                     (id, fingerprint, submitted_by, status, workspace, session_id, updated_at_ms, record)
+                     VALUES (?1, X'00', 'retired:member', ?1, 'project', ?1, 1, '{}')",
+                    [status],
+                )?;
+            }
+        }
+
+        assert!(read_local(&path, None)?.is_empty());
+        assert!(read_local(&path, Some("completed"))?.is_empty());
+        let store = Store::open(&path)?;
+        let load = store.load()?;
+        assert_eq!((load.running, load.queued), (0, 0));
+        assert!(store.recent_timings("project", None)?.is_empty());
+        assert!(store.list(None, None)?.is_empty());
+        assert!(store.get("running")?.is_none());
+        assert!(matches!(store.for_session("other")?, SessionLink::Ordinary));
+        assert!(matches!(
+            store.for_session("completed")?,
+            SessionLink::Unavailable
+        ));
+        assert_eq!(store.hidden_session_ids(true, None)?.len(), 3);
+        assert_eq!(store.hidden_session_ids(false, Some("device:a"))?.len(), 3);
+        Ok(())
     }
 }

@@ -2,7 +2,6 @@
 
 #[cfg(test)]
 mod paired_tests;
-mod shared_circle;
 mod store;
 
 use std::{
@@ -45,7 +44,7 @@ use crate::server::{
     sync::mutex_lock,
 };
 pub(super) use store::SCHEMA;
-use store::{Reservation, Store, now_ms};
+use store::{Reservation, SessionLink, Store, now_ms};
 
 const MAX_CONCURRENT_TASKS: usize = 2;
 const MAX_PARALLEL_INSPECTIONS: usize = 2;
@@ -53,7 +52,6 @@ const MAX_RESULT_CHARS: usize = 16_384;
 const MAX_DIRECTORY_PATH_BYTES: usize = 4096;
 const CHANGES_FILE: &str = "changes.json";
 pub(crate) const OWNER_TASK_SUBMITTER: &str = "owner";
-pub(super) const SHARED_CIRCLE_TASK_SUBMITTER_PREFIX: &str = "shared-circle:";
 
 #[derive(Clone)]
 pub(crate) struct HostTasks {
@@ -62,7 +60,6 @@ pub(crate) struct HostTasks {
     execution: Arc<Semaphore>,
     inspections: Arc<Semaphore>,
     preparations: Arc<Mutex<HashMap<String, CancellationToken>>>,
-    circle_hosts: Arc<shared_circle::relay::CircleHosts>,
 }
 
 impl HostTasks {
@@ -81,24 +78,31 @@ impl HostTasks {
             execution: Arc::new(Semaphore::new(MAX_CONCURRENT_TASKS)),
             inspections: Arc::new(Semaphore::new(MAX_PARALLEL_INSPECTIONS)),
             preparations: Arc::default(),
-            circle_hosts: Arc::default(),
         })
     }
 
-    pub(crate) async fn for_session(&self, id: SessionId) -> Result<Option<HostTaskRecord>> {
-        self.db(move |store| store.for_session(&id.to_string()))
+    pub(crate) async fn for_session(
+        &self,
+        id: SessionId,
+    ) -> Result<Option<HostTaskRecord>, StatusCode> {
+        match self
+            .db(move |store| store.for_session(&id.to_string()))
             .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            SessionLink::Ordinary => Ok(None),
+            SessionLink::Task(record) => Ok(Some(*record)),
+            SessionLink::Unavailable => Err(StatusCode::NOT_FOUND),
+        }
     }
 
     pub(crate) async fn hidden_session_ids(
         &self,
         principal: &AuthenticatedPrincipal,
     ) -> Result<HashSet<String>, StatusCode> {
-        if matches!(principal, AuthenticatedPrincipal::Owner) {
-            return Ok(HashSet::new());
-        }
+        let owner = matches!(principal, AuthenticatedPrincipal::Owner);
         let submitted_by = submitter(principal);
-        self.db(move |store| store.hidden_session_ids(submitted_by.as_deref()))
+        self.db(move |store| store.hidden_session_ids(owner, submitted_by.as_deref()))
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
     }
@@ -185,10 +189,7 @@ impl HostTasks {
                         return false;
                     }
                     record.status = if record.status == HostTaskStatus::Cancelling
-                        && (record.started_at_ms.is_none()
-                            || record
-                                .submitted_by
-                                .starts_with(SHARED_CIRCLE_TASK_SUBMITTER_PREFIX))
+                        && record.started_at_ms.is_none()
                     {
                         HostTaskStatus::Cancelled
                     } else {
@@ -305,14 +306,6 @@ impl HostTasks {
             Ok((false, 0))
         };
         self.update(id, move |record| {
-            if record.status == HostTaskStatus::Cancelling
-                && record
-                    .submitted_by
-                    .starts_with(SHARED_CIRCLE_TASK_SUBMITTER_PREFIX)
-            {
-                record.status = HostTaskStatus::Cancelled;
-                return true;
-            }
             record.status = match outcome {
                 SessionRunOutcome::Completed => HostTaskStatus::Completed,
                 SessionRunOutcome::Aborted => HostTaskStatus::Cancelled,
@@ -354,15 +347,6 @@ impl HostTasks {
         })
         .await?;
         Ok(())
-    }
-
-    fn stop_circle_task(&self, sessions: &SessionManager, record: &HostTaskRecord) {
-        if let Some(cancellation) = mutex_lock(&self.preparations).get(&record.id) {
-            cancellation.cancel();
-        }
-        if let Some(session) = record.session_id.as_deref().and_then(|id| id.parse().ok()) {
-            sessions.supervisor.request_task_shutdown(session);
-        }
     }
 
     async fn run_prompt(
@@ -445,7 +429,7 @@ pub(crate) fn submitter(principal: &AuthenticatedPrincipal) -> Option<String> {
 }
 
 pub(crate) fn routes(router: Router<ServerState>) -> Router<ServerState> {
-    shared_circle::routes(router)
+    router
         .route("/v2/host-task-directories/roots", get(directory_roots))
         .route(
             "/v2/host-task-directories",
