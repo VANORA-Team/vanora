@@ -336,7 +336,9 @@ directory for configuration, credentials, and sessions.
   when native compaction is unavailable or fails.
 - **`sessionDir`:** directory storing session JSONL files (`~/` expanded;
   relative paths resolve from process cwd; default `~/.vanora/sessions/`).
-  Project-level `sessionDir` applies after workspace trust.
+  Project-level `sessionDir` applies after workspace trust. When RPC opens a
+  session by path, edits stay in that file. New sessions, forks and clones
+  use the configured store for the current workspace.
 - **Queues and switches:** `steeringMode` / `followUpMode` (`all` or
   `one-at-a-time`), `compaction.enabled`, and `retry.enabled` are captured per
   session at creation and restored on resume/fork (changes to auto-compaction

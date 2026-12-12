@@ -6,6 +6,9 @@ use super::*;
 #[derive(Clone)]
 pub(crate) struct Persistence {
     pub(crate) store: SessionStore,
+    /// A file opened by path can live outside the configured session directory.
+    /// In that case only this session continues writing to `store`.
+    pub(crate) opened_by_path: bool,
     pub(crate) id: SessionId,
     /// Whether the session file exists. New sessions keep their header and
     /// setup entries in `read_snapshot` until the first user or assistant
@@ -37,6 +40,7 @@ impl Persistence {
     pub(crate) fn pending(store: SessionStore, id: SessionId) -> Self {
         Self {
             store,
+            opened_by_path: false,
             id,
             persisted: Arc::new(AtomicBool::new(false)),
             appended: Arc::new(Mutex::new(None)),
@@ -49,6 +53,7 @@ impl Persistence {
     pub(crate) fn existing(store: SessionStore, id: SessionId) -> Self {
         Self {
             store,
+            opened_by_path: false,
             id,
             persisted: Arc::new(AtomicBool::new(true)),
             appended: Arc::new(Mutex::new(None)),

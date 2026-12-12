@@ -522,9 +522,27 @@ impl AgentSession {
         Ok(session)
     }
 
+    /// Keep the current transcript in place when a frontend opened a file directly.
+    pub(crate) fn mark_opened_by_path(&mut self) {
+        if let Some(persistence) = &mut self.persistence {
+            persistence.opened_by_path = true;
+        }
+    }
+
+    fn creation_store(&self, persistence: &Persistence) -> Result<SessionStore> {
+        // Resolve the directory only at creation time, after the frontend has
+        // installed settings for the resumed workspace and checked its trust.
+        if persistence.opened_by_path
+            && let Some(settings) = &self.settings
+        {
+            return settings.session_store();
+        }
+        Ok(persistence.store.clone())
+    }
+
     /// Replace this conversation with a new empty session while preserving its
-    /// provider, tool, and permission configuration. Persisted sessions are
-    /// created in the same store and retain an optional parent reference.
+    /// provider, tool, and permission configuration. Persisted sessions retain
+    /// an optional parent reference.
     pub fn new_session(&mut self, parent_session: Option<&str>) -> Result<Option<SessionId>> {
         let queue = self.queue.snapshot();
         if queue.running {
@@ -536,6 +554,11 @@ impl AgentSession {
                 "cannot create a new session while {active_background_tasks} background subagent task(s) are active; cancel them and wait for a terminal status first"
             );
         }
+        let store = self
+            .persistence
+            .as_ref()
+            .map(|persistence| self.creation_store(persistence))
+            .transpose()?;
         // The team was the old conversation's; the new one joins its own when asked.
         self.subagent_config.team.leave();
 
@@ -554,10 +577,7 @@ impl AgentSession {
         };
         let metadata = session_metadata(&self.provider, defaults, parent_session, &self.tool_dir);
         let snapshot = empty_session_snapshot(metadata);
-        let new_persistence = self
-            .persistence
-            .as_ref()
-            .map(|persistence| Persistence::pending(persistence.store.clone(), snapshot.id));
+        let new_persistence = store.map(|store| Persistence::pending(store, snapshot.id));
 
         self.background_subagents.cancel_all();
         self.command_executor.reset_sessions();
@@ -601,27 +621,24 @@ impl AgentSession {
         if self.queue.snapshot().running {
             anyhow::bail!("cannot fork a session while its agent is running");
         }
-        let (store, source_id, persisted) = self
+        let persistence = self
             .persistence
             .as_ref()
-            .map(|persistence| {
-                (
-                    persistence.store.clone(),
-                    persistence.id,
-                    persistence.is_persisted(),
-                )
-            })
-            .ok_or_else(|| anyhow::anyhow!("fork requires a persistent session"))?;
-        if !persisted {
+            .context("fork requires a persistent session")?;
+        if !persistence.is_persisted() {
             anyhow::bail!("fork requires a session with a saved message");
         }
-        let source = store.load(source_id)?;
+        let source = persistence.store.load(persistence.id)?;
         let SessionForkTarget {
             entry: fork_at,
             selected_text,
             selected_images,
         } = select_session_fork_target(&source, entry_id, position)?;
-        let branch = store.prepare_branch(source_id, fork_at, SessionId::new(), None)?;
+        let branch =
+            persistence
+                .store
+                .prepare_branch(persistence.id, fork_at, SessionId::new(), None)?;
+        let store = self.creation_store(persistence)?;
         let save_now = branch.last_message_at_ms().is_some();
         let branch_name = branch.display_name().map(str::to_owned);
         let branch_model = persisted_model_selection(&branch)?;

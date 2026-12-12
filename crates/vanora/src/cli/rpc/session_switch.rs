@@ -103,6 +103,7 @@ async fn prepare_switched_agent(
     config.tool_dir.clone_from(&trust.workspace);
     config.agent_project_dir = config.tool_dir.join(".vanora/agents");
     let mut agent = AgentSession::resume_with_tool_dir(config, target.store.clone(), target.id)?;
+    agent.mark_opened_by_path();
     agent.enable_session_search();
     agent.enable_browser_control();
     if let Some(resources) = resources {
@@ -206,28 +207,26 @@ mod tests {
 
     use super::super::lock;
 
-    #[tokio::test]
-    async fn same_workspace_switch_preserves_web_search_settings_in_catalog() -> Result<()> {
+    fn switch_fixture(
+        directory: &Path,
+        captured: Arc<Mutex<Option<serde_json::Value>>>,
+    ) -> Result<(SessionSwitchContext, SwitchTarget)> {
         use crate::runtime::{
             ProviderApi, ProviderRequestOptions, SessionMetadata,
-            workspace_resources::WorkspaceResourceOptions, workspace_trust::WorkspaceTrustStore,
+            workspace_resources::WorkspaceResourceOptions,
         };
 
-        let directory = tempfile::tempdir()?;
-        let workspace = directory.path().join("workspace");
+        let workspace = directory.join("workspace");
         let project = workspace.join(".vanora");
-        let user = directory.path().join("user");
+        let user = directory.join("user");
         std::fs::create_dir_all(&project)?;
-        let trust = WorkspaceTrustStore::new(&user);
-        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let store = SessionStore::from_data_dir(directory.join("data"));
         let snapshot = store.create(SessionMetadata::new(json!({ "cwd": workspace })))?;
         let target = SwitchTarget {
             store,
             id: snapshot.id,
         };
-        let payload = Arc::new(Mutex::new(None));
-        let captured = Arc::clone(&payload);
-        let mut context = SessionSwitchContext {
+        let context = SessionSwitchContext {
             action_review_mode: None,
             config: RunConfig {
                 provider: "anthropic".parse()?,
@@ -268,8 +267,19 @@ mod tests {
             skill_catalog: Arc::default(),
             plugins: Arc::new(crate::runtime::plugins::PluginManager::empty()),
             task_completion_notification_mode: Default::default(),
-            workspace_resources: WorkspaceResourceOptions::new(user.clone()),
+            workspace_resources: WorkspaceResourceOptions::new(user),
         };
+        Ok((context, target))
+    }
+
+    #[tokio::test]
+    async fn same_workspace_switch_preserves_web_search_settings_in_catalog() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let payload = Arc::new(Mutex::new(None));
+        let (mut context, target) = switch_fixture(directory.path(), Arc::clone(&payload))?;
+        let user = &context.workspace_resources.user_config_dir;
+        let project = context.config.tool_dir.join(".vanora");
+        let trust = crate::runtime::workspace_trust::WorkspaceTrustStore::new(user);
         let off = r#"{"webSearch":{"enabled":false}}"#;
         let on = r#"{"webSearch":{"enabled":true}}"#;
         let env_disabled = std::env::var("VANORA_SEARCH_PROVIDER")
@@ -311,6 +321,62 @@ mod tests {
                 description.contains("web_search"),
                 enabled && !env_disabled,
                 "trusted={trusted}, user settings={user_settings}, project settings={project_settings}"
+            );
+        }
+        Ok(())
+    }
+
+    // A file outside sessionDir still receives edits, but it must not move
+    // subsequent conversations out of the configured workspace store.
+    #[tokio::test]
+    async fn external_session_switch_preserves_the_store_for_new_sessions_and_forks() -> Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let (mut context, target) = switch_fixture(directory.path(), Arc::default())?;
+        target.store.append(
+            target.id,
+            "message",
+            json!({"type":"user","payload":"original"}),
+        )?;
+        let user = &context.workspace_resources.user_config_dir;
+        let project = context.config.tool_dir.join(".vanora");
+        let trust = crate::runtime::workspace_trust::WorkspaceTrustStore::new(user);
+        for trusted in [false, true] {
+            trust.set(&context.config.tool_dir, trusted)?;
+            context.config.workspace_trusted = trusted;
+            for directory in [user, &project] {
+                std::fs::write(
+                    directory.join("settings.json"),
+                    serde_json::to_vec(&json!({
+                        "sessionDir": directory.join("sessions")
+                    }))?,
+                )?;
+            }
+            let destination = SessionStore::from_data_dir(if trusted { &project } else { user });
+            let mut switched = prepare_switched_agent(&context, &target, Vec::new()).await?;
+            switched.set_session_name("updated")?;
+            assert_eq!(
+                target.store.load(target.id)?.display_name(),
+                Some("updated")
+            );
+            let child = if trusted {
+                switched
+                    .fork_session(None, crate::runtime::SessionForkPosition::At)
+                    .await?
+                    .session_id
+            } else {
+                let id = switched.new_session(None)?.context("new session")?;
+                switched
+                    .apply_goal_action(&json!({"action":"set","objective":"create session"}))?;
+                id
+            };
+            assert_eq!(destination.load(child)?.id, child);
+            assert!(
+                !target
+                    .store
+                    .sessions_dir()
+                    .join(format!("{child}.jsonl"))
+                    .exists()
             );
         }
         Ok(())

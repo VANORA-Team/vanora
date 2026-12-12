@@ -960,6 +960,9 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
             session_store.clone(),
         )?
     };
+    if selection.is_some_and(|selection| selection.opened_by_path) {
+        agent.mark_opened_by_path();
+    }
     agent.enable_session_search();
     agent.set_plugins(plugin_manager);
     agent.set_settings(Arc::new(settings.clone()));
@@ -2206,6 +2209,7 @@ fn prepare_prompt_input(
 struct SessionSelection {
     store: SessionStore,
     id: SessionId,
+    opened_by_path: bool,
 }
 
 fn resolve_session_selection(store: &SessionStore, selection: &str) -> Result<SessionSelection> {
@@ -2250,13 +2254,18 @@ fn resolve_session_selection(store: &SessionStore, selection: &str) -> Result<Se
             .parent()
             .context("session file path has no parent directory")?;
         let store = SessionStore::from_sessions_dir(sessions_dir);
-        return Ok(SessionSelection { store, id });
+        return Ok(SessionSelection {
+            store,
+            id,
+            opened_by_path: true,
+        });
     }
 
     if let Ok(id) = selection.parse::<SessionId>() {
         return Ok(SessionSelection {
             store: store.clone(),
             id,
+            opened_by_path: false,
         });
     }
 
@@ -2271,6 +2280,7 @@ fn resolve_session_selection(store: &SessionStore, selection: &str) -> Result<Se
         [id] => Ok(SessionSelection {
             store: store.clone(),
             id: *id,
+            opened_by_path: false,
         }),
         [] => bail!("no session matches {selection:?}"),
         _ => bail!(
