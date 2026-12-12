@@ -560,25 +560,17 @@ fn fuzzy_matches(
         .collect()
 }
 
-/// Prefer aliases (`claude-sonnet-4-5`) over dated versions
-/// (`claude-sonnet-4-5-20250929`), then the latest id.
+/// Rank precedes the alias and recency tie-breakers so that a cached draft
+/// cannot shadow the provider's preferred preset on a partial match.
 fn best_fuzzy_match(matches: &[usize], models: &[ModelRecord]) -> Option<usize> {
-    if matches.is_empty() {
-        return None;
-    }
-    let aliases: Vec<usize> = matches
-        .iter()
-        .copied()
-        .filter(|index| is_alias(&models[*index].id))
-        .collect();
-    let pool = if aliases.is_empty() {
-        matches
-    } else {
-        aliases.as_slice()
-    };
-    pool.iter()
-        .copied()
-        .max_by(|left, right| models[*left].id.cmp(&models[*right].id))
+    matches.iter().copied().max_by_key(|&index| {
+        let model = &models[index];
+        (
+            std::cmp::Reverse(model.rank()),
+            is_alias(&model.id),
+            &model.id,
+        )
+    })
 }
 
 fn is_alias(id: &str) -> bool {

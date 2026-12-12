@@ -368,6 +368,11 @@ directory for configuration, credentials, and sessions.
   order against authenticated models (first duplicate wins; unmatched patterns
   warn on stderr). `--models <patterns>` (comma-separated, repeatable) and
   `/scoped-models` update the same scope.
+- In `~/.vanora/models.json`, a model definition or `modelOverrides` entry can
+  include an integer `rank` and a short `label`. For example, give a draft model
+  `"rank": 3, "label": "draft"` so that a partial scope pattern prefers the
+  main model. Lower ranks take priority and the default is zero. An exact ID
+  still selects that model.
 
 ## Prompt templates
 

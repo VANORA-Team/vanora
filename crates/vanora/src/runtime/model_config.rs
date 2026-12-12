@@ -75,6 +75,10 @@ struct ModelDefinition {
     #[serde(default, deserialize_with = "deserialize_non_null_option")]
     name: Option<String>,
     #[serde(default, deserialize_with = "deserialize_non_null_option")]
+    rank: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
+    label: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
     api: Option<String>,
     #[serde(default, deserialize_with = "deserialize_non_null_option")]
     base_url: Option<String>,
@@ -109,6 +113,10 @@ struct ModelDefinition {
 struct ModelOverride {
     #[serde(default, deserialize_with = "deserialize_non_null_option")]
     name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
+    rank: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_non_null_option")]
+    label: Option<String>,
     #[serde(default, deserialize_with = "deserialize_non_null_option")]
     reasoning: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_non_null_option")]
@@ -622,6 +630,40 @@ impl ModelConfig {
     }
 }
 
+impl ModelRecord {
+    /// The provider's preference among similar models. Lower ranks come first.
+    pub fn rank(&self) -> i64 {
+        self.extra
+            .get("rank")
+            .and_then(Value::as_i64)
+            .unwrap_or_default()
+    }
+
+    /// A brief hint that distinguishes models with similar names in the picker.
+    pub fn label(&self) -> Option<&str> {
+        self.extra
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+// Keep these in the same flattened fields used for remote model metadata,
+// including across RPC serialization and catalog cache round trips.
+fn set_model_presentation(
+    extra: &mut BTreeMap<String, Value>,
+    rank: Option<i64>,
+    label: Option<&str>,
+) {
+    if let Some(rank) = rank {
+        extra.insert("rank".into(), rank.into());
+    }
+    if let Some(label) = label {
+        extra.insert("label".into(), label.into());
+    }
+}
+
 fn apply_provider_config(
     provider_id: &str,
     mut models: Vec<ModelRecord>,
@@ -708,6 +750,7 @@ fn model_from_config(
     }
     validate_modalities(provider_id, &definition.id, definition.input.as_deref())?;
     let mut extra = BTreeMap::new();
+    set_model_presentation(&mut extra, definition.rank, definition.label.as_deref());
     if let Some(params) = &definition.sampling_params {
         extra.insert(
             "samplingParams".to_owned(),
@@ -760,6 +803,11 @@ fn apply_model_override(
     model: &mut ModelRecord,
     override_config: &ModelOverride,
 ) -> Result<()> {
+    set_model_presentation(
+        &mut model.extra,
+        override_config.rank,
+        override_config.label.as_deref(),
+    );
     if let Some(name) = &override_config.name {
         model.name = name.clone();
     }
@@ -1598,6 +1646,44 @@ mod model_config_tests {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         std::io::Write::write_all(&mut file, contents.as_bytes()).unwrap();
         file
+    }
+
+    // Loading and resolving together catches a dropped rank in either model definitions
+    // or overrides. A plain alias-only fixture would select the draft model here.
+    #[test]
+    fn ranked_models_prefer_the_preset_during_scope_resolution() -> Result<()> {
+        let file = write_models(
+            r#"{
+                "providers": {
+                    "local": {
+                        "api": "openai-completions",
+                        "apiKey": "fixture-key",
+                        "baseUrl": "http://127.0.0.1:9/v1",
+                        "models": [
+                            {"id": "qwen-draft", "rank": 1, "label": "draft"},
+                            {"id": "qwen-20260930", "rank": 2}
+                        ],
+                        "modelOverrides": {
+                            "qwen-20260930": {"rank": 0, "label": "preset"}
+                        }
+                    }
+                }
+            }"#,
+        );
+        let config = ModelConfig::load(Some(file.path().to_path_buf()))?;
+        let models = config.chat_models("local")?;
+        assert!(config.warnings().is_empty(), "{:?}", config.warnings());
+        let scope = crate::runtime::resolve_model_scope(
+            &["local/qwen".to_owned(), "qwen-draft".to_owned()],
+            &models,
+        );
+        let ids: Vec<_> = scope.models.iter().map(|m| m.model_id.as_str()).collect();
+        assert_eq!(ids, ["qwen-20260930", "qwen-draft"]);
+        for (id, label) in [("qwen-draft", "draft"), ("qwen-20260930", "preset")] {
+            let model = models.iter().find(|m| m.id == id).unwrap();
+            assert_eq!(model.to_pi_model_value()?["label"], label);
+        }
+        Ok(())
     }
 
     #[test]
