@@ -97,8 +97,7 @@ async fn refresh_model_catalog_items(
     Ok(records
         .into_iter()
         .filter_map(|record| {
-            let item =
-                prompt_model_autocomplete_item(&record.provider, &record.id, Some(&record.name));
+            let item = PromptAutocompleteItem::from(&record);
             seen.insert(item.value.clone()).then_some(item)
         })
         .collect())

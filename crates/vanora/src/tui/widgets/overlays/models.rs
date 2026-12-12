@@ -63,6 +63,9 @@ fn model_picker_row_content(
     if let Some(name) = distinct_model_name(&item.value, &name) {
         content.push_str(&format!(" · {name}"));
     }
+    if let Some(label) = &item.model_label {
+        content.push_str(&format!(" · {}", sanitize_single_line(label)));
+    }
     if app.default_model_value.as_deref() == Some(item.value.as_str()) {
         content.push_str(" · default");
     }

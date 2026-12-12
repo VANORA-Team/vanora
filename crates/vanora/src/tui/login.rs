@@ -30,8 +30,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::{
     App, PickerMouseHits, PickerMouseTarget, PromptAutocompleteItem, RemoteModelCatalog,
     ScopedModelOption, clear_submitted_command, input::LineEditor, input::autocomplete_fuzzy_score,
-    keymap, normalize_bracketed_paste, prompt_model_autocomplete_item, remote_model_catalog,
-    sanitize_single_line, sanitize_terminal_text, widgets::text,
+    keymap, normalize_bracketed_paste, remote_model_catalog, sanitize_single_line,
+    sanitize_terminal_text, widgets::text,
 };
 
 const MAX_NOTICE_LINES: usize = 12;
@@ -910,7 +910,7 @@ fn login_model_after_auth<'a>(
 /// Add the just-refreshed provider models to the pickers that list them.
 fn merge_login_models(app: &mut App, provider_id: &str, models: &[ModelRecord]) {
     for model in models.iter().filter(|model| model.provider == provider_id) {
-        let item = prompt_model_autocomplete_item(&model.provider, &model.id, Some(&model.name));
+        let item = PromptAutocompleteItem::from(model);
         if !app
             .model_autocomplete_items
             .iter()
@@ -923,11 +923,8 @@ fn merge_login_models(app: &mut App, provider_id: &str, models: &[ModelRecord]) 
             .iter()
             .any(|option| option.provider == model.provider && option.model_id == model.id)
         {
-            app.scoped_model_options.push(ScopedModelOption {
-                provider: model.provider.clone(),
-                model_id: model.id.clone(),
-                name: model.name.clone(),
-            });
+            app.scoped_model_options
+                .push(ScopedModelOption::from(model));
         }
     }
 }
@@ -2180,7 +2177,7 @@ pub(super) fn provider_argument_suggestions(
                 value: provider.id.to_owned(),
                 label: provider.id.to_owned(),
                 description: provider.name.to_owned(),
-                is_directory: false,
+                ..Default::default()
             });
         return super::rank_prompt_autocomplete_items(prefix, items);
     }
@@ -2193,7 +2190,7 @@ pub(super) fn provider_argument_suggestions(
             value: provider.id.clone(),
             label: provider.id.clone(),
             description: format!("{} · {}", provider.name, status_label(&provider)),
-            is_directory: false,
+            ..Default::default()
         });
     super::rank_prompt_autocomplete_items(prefix, items)
 }

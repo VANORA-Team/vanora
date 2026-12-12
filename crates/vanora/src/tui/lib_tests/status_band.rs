@@ -11,7 +11,7 @@ fn model_item(value: &str) -> PromptAutocompleteItem {
         value: value.to_owned(),
         label: value.to_owned(),
         description: String::new(),
-        is_directory: false,
+        ..Default::default()
     }
 }
 

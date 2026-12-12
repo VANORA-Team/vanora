@@ -565,7 +565,7 @@ pub(super) fn model_picker_state(count: usize) -> ModelPicker {
             value: format!("test-provider/model-{index}"),
             label: format!("model {index}"),
             description: format!("Model {index}"),
-            is_directory: false,
+            ..Default::default()
         })
         .collect::<Vec<_>>();
     // An empty query orders every model by the provider and the lowercased value.
@@ -1434,7 +1434,7 @@ fn the_autocomplete_menu_paints_below_the_editor_box() {
                 value: format!("value-{index}"),
                 label: format!("label-{index}"),
                 description: format!("description {index}"),
-                is_directory: false,
+                ..Default::default()
             })
             .collect(),
         selected: 0,

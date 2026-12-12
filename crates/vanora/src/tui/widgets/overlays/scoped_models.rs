@@ -63,6 +63,12 @@ fn scoped_models_row_runs(
             format!(" · {}", sanitize_single_line(name)),
         ));
     }
+    if let Some(label) = &item.label {
+        runs.push(row_run(
+            Some("muted"),
+            format!(" · {}", sanitize_single_line(label)),
+        ));
+    }
     clip_runs(runs, usize::from(width.max(1)))
 }
 

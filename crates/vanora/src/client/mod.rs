@@ -1421,6 +1421,9 @@ struct ModelListResponse {
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteModel {
+    #[serde(default)]
+    pub rank: i64,
+    pub label: Option<String>,
     pub provider: String,
     pub id: String,
     pub name: String,

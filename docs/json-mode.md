@@ -372,7 +372,9 @@ directory for configuration, credentials, and sessions.
   include an integer `rank` and a short `label`. For example, give a draft model
   `"rank": 3, "label": "draft"` so that a partial scope pattern prefers the
   main model. Lower ranks take priority and the default is zero. An exact ID
-  still selects that model.
+  still selects that model. Both `/model` and `/scoped-models` display
+  labels and include them in search. Filtering a manually ordered scope keeps
+  its saved order.
 
 ## Prompt templates
 

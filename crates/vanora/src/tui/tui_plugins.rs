@@ -226,7 +226,7 @@ pub(crate) fn complete(
                     .description
                     .map_or_else(String::new, |text| sanitize_single_line(&text)),
                 value: item.value,
-                is_directory: false,
+                ..Default::default()
             }),
         ),
         Err(error) => {

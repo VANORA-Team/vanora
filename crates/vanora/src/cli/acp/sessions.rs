@@ -423,6 +423,13 @@ fn model_value(model: &Value) -> Option<String> {
 fn model_choice(model: &Value) -> Option<Value> {
     let value = model_value(model)?;
     let name = model["name"].as_str().unwrap_or(&value);
+    let name = match model["label"]
+        .as_str()
+        .filter(|label| !label.trim().is_empty())
+    {
+        Some(label) => format!("{name} · {label}"),
+        None => name.to_owned(),
+    };
     Some(json!({"value": value, "name": name}))
 }
 

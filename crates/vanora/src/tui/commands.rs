@@ -3482,6 +3482,7 @@ pub(crate) fn open_scoped_models_editor(app: &mut App) {
             model_id: option.model_id.clone(),
             key: option.key(),
             name: option.name.clone(),
+            label: option.label.clone(),
             current: current_model.as_deref() == Some(option.key().as_str()),
         })
         .collect::<Vec<_>>();
@@ -4419,7 +4420,7 @@ pub(crate) fn distinct_model_name<'a>(value: &str, name: &'a str) -> Option<&'a 
 
 /// The positions in the scoped-models editor's rows the query keeps, in row order.
 ///
-/// A row matches on its id, provider and name, the text pi's scope selector searches. An empty
+/// A row matches on its id, provider, name and optional label. An empty
 /// query keeps every row, and the rows stay in scope order, so a filter never reorders the scope.
 pub(crate) fn filtered_scoped_models_indices(
     items: &[ScopedModelsEditorItem],
@@ -4439,23 +4440,27 @@ pub(crate) fn filtered_scoped_models_indices(
         .collect()
 }
 
-/// pi's search text for one scoped model: the id, the provider, the joined key and the name.
+/// Include the provider and model ID in the forms users type in a scope.
 fn scoped_models_search_text(item: &ScopedModelsEditorItem) -> String {
-    let name = item.name.trim();
-    let name = if name.is_empty() {
-        String::new()
-    } else {
-        format!(" {name}")
-    };
     format!(
-        "{} {} {} {} {}{}",
-        item.model_id, item.provider, item.key, item.provider, item.model_id, name
+        "{} {} {} {} {} {} {}",
+        item.model_id,
+        item.provider,
+        item.key,
+        item.provider,
+        item.model_id,
+        item.name.trim(),
+        item.label.as_deref().unwrap_or_default(),
     )
 }
 
-/// pi's search text for one model: the provider and the id separately and joined, the name, and
-/// the `default` word a default model answers to.
-fn model_picker_search_text(item: &PromptAutocompleteItem, default_model: Option<&str>) -> String {
+/// A rank step costs five points, enough to break close matches while allowing
+/// a more specific query to select a cached model ahead of its preset.
+fn model_picker_score(
+    item: &PromptAutocompleteItem,
+    default_model: Option<&str>,
+    query: &str,
+) -> Option<i64> {
     let (provider, model_id) = model_picker_identity(&item.value);
     let mut text = format!("{provider} {} {provider} {model_id}", item.value);
     let name = item.description.trim();
@@ -4466,7 +4471,13 @@ fn model_picker_search_text(item: &PromptAutocompleteItem, default_model: Option
     if Some(item.value.as_str()) == default_model {
         text.push_str(" default");
     }
-    text
+    // The generic matcher uses candidate length in its score. Only search the
+    // label as a fallback so that a long label never penalizes an ID match.
+    let score = autocomplete_fuzzy_score(&text, query).or_else(|| {
+        let label = item.model_label.as_deref()?;
+        autocomplete_fuzzy_score(&format!("{text} {label}"), query)
+    })?;
+    Some((score as i64).saturating_add(item.model_rank.saturating_mul(5)))
 }
 
 /// Whether `query` is a prefix of `default`, the queries pi answers with the default model ahead
@@ -4477,18 +4488,19 @@ fn is_default_model_query(query: &str) -> bool {
 }
 
 /// The empty-query order of one model: the current model first, the default model second, then the
-/// provider and the value.
+/// provider, its rank and the value.
 fn model_picker_priority(
     item: &PromptAutocompleteItem,
     current_model: Option<&str>,
     default_model: Option<&str>,
-) -> (bool, bool, String, String) {
+) -> (bool, bool, String, i64, String) {
     let value = item.value.as_str();
     let (provider, _) = model_picker_identity(value);
     (
         Some(value) != current_model,
         Some(value) != default_model,
         provider.to_lowercase(),
+        item.model_rank,
         value.to_lowercase(),
     )
 }
@@ -4533,7 +4545,7 @@ pub(crate) fn filtered_model_picker_indices(
     let mut matches = active
         .iter()
         .filter_map(|(index, item)| {
-            autocomplete_fuzzy_score(&model_picker_search_text(item, default_model), query)
+            model_picker_score(item, default_model, query)
                 .map(|score| (score, item.value.to_lowercase(), *index))
         })
         .collect::<Vec<_>>();

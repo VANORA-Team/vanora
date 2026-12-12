@@ -1162,7 +1162,7 @@ pub(super) fn argument_suggestions(prefix: &str) -> Vec<PromptAutocompleteItem> 
         value: platform.key.to_owned(),
         label: platform.key.to_owned(),
         description: platform.name.to_owned(),
-        is_directory: false,
+        ..Default::default()
     });
     super::rank_prompt_autocomplete_items(prefix, items)
 }

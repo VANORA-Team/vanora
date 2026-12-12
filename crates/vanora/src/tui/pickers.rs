@@ -8,6 +8,18 @@ pub(crate) struct ScopedModelOption {
     pub(crate) provider: String,
     pub(crate) model_id: String,
     pub(crate) name: String,
+    pub(crate) label: Option<String>,
+}
+
+impl From<&crate::runtime::ModelRecord> for ScopedModelOption {
+    fn from(model: &crate::runtime::ModelRecord) -> Self {
+        Self {
+            provider: model.provider.clone(),
+            model_id: model.id.clone(),
+            name: model.name.clone(),
+            label: model.label().map(str::to_owned),
+        }
+    }
 }
 
 impl ScopedModelOption {
@@ -32,6 +44,7 @@ pub(crate) struct ScopedModelsEditorItem {
     pub(crate) model_id: String,
     pub(crate) key: String,
     pub(crate) name: String,
+    pub(crate) label: Option<String>,
     pub(crate) current: bool,
 }
 

@@ -33,7 +33,7 @@ pub(super) fn model_item(value: &str, description: &str) -> PromptAutocompleteIt
         value: value.to_owned(),
         label: value.to_owned(),
         description: description.to_owned(),
-        is_directory: false,
+        ..Default::default()
     }
 }
 
@@ -137,6 +137,7 @@ pub(super) fn scoped_items(count: usize) -> Vec<ScopedModelsEditorItem> {
             let provider = "test-provider".to_owned();
             let model_id = format!("model-{index}");
             ScopedModelsEditorItem {
+                label: None,
                 key: scoped_model_key(&provider, &model_id),
                 provider,
                 model_id,

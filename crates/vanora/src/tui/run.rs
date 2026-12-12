@@ -1254,14 +1254,11 @@ async fn run_with_args(
         );
         let mut model_autocomplete_items = autocomplete_models
             .iter()
-            .map(|record| {
-                prompt_model_autocomplete_item(&record.provider, &record.id, Some(&record.name))
-            })
+            .map(PromptAutocompleteItem::from)
             .collect::<Vec<_>>();
-        let current_model_item = prompt_model_autocomplete_item(
-            provider.id(),
-            &model,
-            model_record.as_ref().map(|record| record.name.as_str()),
+        let current_model_item = model_record.as_ref().map_or_else(
+            || prompt_model_autocomplete_item(provider.id(), &model, None),
+            PromptAutocompleteItem::from,
         );
         if !signed_out
             && !model_autocomplete_items
@@ -1272,15 +1269,14 @@ async fn run_with_args(
         }
         let mut scoped_model_options = autocomplete_models
             .iter()
-            .map(|record| ScopedModelOption {
-                provider: record.provider.clone(),
-                model_id: record.id.clone(),
-                name: record.name.clone(),
-            })
+            .map(ScopedModelOption::from)
             .collect::<Vec<_>>();
         let current_scope_option = ScopedModelOption {
             provider: provider.id().to_owned(),
             model_id: model.clone(),
+            label: model_record
+                .as_ref()
+                .and_then(|model| model.label().map(str::to_owned)),
             name: model_record
                 .as_ref()
                 .map_or_else(|| model.clone(), |record| record.name.clone()),

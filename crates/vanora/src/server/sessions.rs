@@ -2104,6 +2104,10 @@ fn session_list_item(
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ServerModelInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rank: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
     provider: String,
     id: String,
     name: String,
@@ -2120,6 +2124,8 @@ impl From<ModelRecord> for ServerModelInfo {
     fn from(model: ModelRecord) -> Self {
         Self {
             supports_fast: model.supports_fast(),
+            rank: (model.rank() != 0).then(|| model.rank()),
+            label: model.label().map(str::to_owned),
             provider: model.provider,
             id: model.id,
             name: model.name,

@@ -746,16 +746,10 @@ impl SessionMode {
                 for record in providers.into_iter().flat_map(|provider| provider.models) {
                     params
                         .model_autocomplete_items
-                        .push(prompt_model_autocomplete_item(
-                            &record.provider,
-                            &record.id,
-                            Some(&record.name),
-                        ));
-                    params.scoped_model_options.push(ScopedModelOption {
-                        provider: record.provider,
-                        model_id: record.id,
-                        name: record.name,
-                    });
+                        .push(PromptAutocompleteItem::from(&record));
+                    params
+                        .scoped_model_options
+                        .push(ScopedModelOption::from(&record));
                 }
                 let mut tab = Tab::new(params);
                 tab.app.enter_signed_out(selected);

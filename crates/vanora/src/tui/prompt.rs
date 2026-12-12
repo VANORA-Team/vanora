@@ -99,12 +99,14 @@ pub(crate) enum PromptAutocompleteContext {
     CommandArgument { command: String, preceding: String },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PromptAutocompleteItem {
     pub(crate) value: String,
     pub(crate) label: String,
     pub(crate) description: String,
     pub(crate) is_directory: bool,
+    pub(crate) model_rank: i64,
+    pub(crate) model_label: Option<String>,
 }
 
 pub(crate) struct PromptAutocompleteMenu {

@@ -67,7 +67,7 @@ impl RoleModelPicker {
             value: INHERIT.to_owned(),
             label: "Inherit".to_owned(),
             description: "Use the inherited model".to_owned(),
-            is_directory: false,
+            ..Default::default()
         }];
         items.extend_from_slice(catalog);
         if saved != INHERIT && !catalog.iter().any(|item| item.value == saved) {
@@ -75,7 +75,7 @@ impl RoleModelPicker {
                 value: saved.to_owned(),
                 label: sanitize_single_line(saved),
                 description: "Saved model · unavailable in the current catalog".to_owned(),
-                is_directory: false,
+                ..Default::default()
             });
         }
         let mut models = ModelPicker::new(
@@ -148,7 +148,7 @@ fn open_picker(app: &mut App, resources: &LocalTabResources, role: Option<&str>)
             value: definition.id.clone(),
             label: definition.name.clone(),
             description: String::new(),
-            is_directory: false,
+            ..Default::default()
         })
         .collect();
     let roles = ModelPicker::new(

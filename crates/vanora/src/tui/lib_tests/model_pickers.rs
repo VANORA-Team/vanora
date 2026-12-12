@@ -188,6 +188,44 @@ fn model_picker_query_keeps_the_fuzzy_order() {
     );
 }
 
+// Exercise the remote catalog boundary since it intentionally filters out private
+// fields, and dropping either piece of presentation metadata changes selection.
+#[test]
+fn ranked_models_are_searchable_by_label_in_both_pickers() {
+    let models = [("qwen-a", 2, "draft"), ("qwen-z", 0, "preset")].map(|(id, rank, label)| {
+        serde_json::from_value(serde_json::json!({
+            "provider": "local", "api": "openai-completions", "id": id, "name": id,
+            "input": ["text"], "reasoning": false, "contextWindow": 8192, "maxTokens": 8192,
+            "rank": rank, "label": label
+        }))
+        .unwrap()
+    });
+    let catalog = remote_model_catalog(models);
+    for (query, expected) in [
+        ("", "local/qwen-z"),
+        ("qwen", "local/qwen-z"),
+        ("draft", "local/qwen-a"),
+    ] {
+        let filtered =
+            filtered_model_picker_items(&catalog.items, query, ModelScope::All, &[], None, None);
+        assert_eq!(
+            filtered.first().map(|item| item.value.as_str()),
+            Some(expected),
+            "{query}"
+        );
+    }
+    let mut app = test_app();
+    app.scoped_model_options = catalog.scoped_options;
+    app.scoped_models = vec![
+        scoped_model("local", "qwen-a"),
+        scoped_model("local", "qwen-z"),
+    ];
+    open_scoped_models_editor(&mut app);
+    let editor = app.scoped_models_editor.as_ref().unwrap();
+    let visible = filtered_scoped_models_indices(&editor.items, "preset");
+    assert_eq!(visible, [1]);
+}
+
 #[test]
 fn model_picker_default_query_promotes_the_default_model() {
     let items = vec![
@@ -274,6 +312,7 @@ fn scoped_option(provider: &str, model_id: &str, name: &str) -> ScopedModelOptio
         provider: provider.to_owned(),
         model_id: model_id.to_owned(),
         name: name.to_owned(),
+        label: None,
     }
 }
 
@@ -413,6 +452,7 @@ fn scoped_editor_app(models: &[(&str, &str)], enabled_ids: Option<Vec<String>>) 
             model_id: option.model_id.clone(),
             key: option.key(),
             name: option.name.clone(),
+            label: option.label.clone(),
             current: false,
         })
         .collect();

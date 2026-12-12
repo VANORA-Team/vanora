@@ -1419,7 +1419,7 @@ fn alt_enter_follow_up_is_ignored_while_prompt_autocomplete_is_open() {
             label: "/help".to_owned(),
             description: "Show help".to_owned(),
             value: "/help".to_owned(),
-            is_directory: false,
+            ..Default::default()
         }],
         selected: 0,
     });
@@ -1463,7 +1463,7 @@ fn prompt_autocomplete_preserves_following_folded_paste_marker() {
         label: "/model".to_owned(),
         description: "Select model".to_owned(),
         value: "/model".to_owned(),
-        is_directory: false,
+        ..Default::default()
     };
     apply_prompt_autocomplete(&mut app, &key, &item);
     assert_eq!(app.prompt, "/model [paste #1 +12 lines]");

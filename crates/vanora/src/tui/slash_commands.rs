@@ -736,7 +736,17 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         Settings(handle_tui_model_command),
     )
     .arguments(Dynamic(|prefix, items| {
-        rank_prompt_autocomplete_items(prefix, items.models.iter().cloned())
+        filtered_model_picker_indices(items.models, prefix, ModelScope::All, &[], None, None)
+            .into_iter()
+            .map(|index| {
+                let mut item = items.models[index].clone();
+                if let Some(label) = &item.model_label {
+                    item.label
+                        .push_str(&format!(" · {}", sanitize_single_line(label)));
+                }
+                item
+            })
+            .collect()
     }))
     // While the agent works, the choice waits for the run to end: the run keeps its model.
     .view_only()

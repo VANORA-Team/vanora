@@ -1237,7 +1237,17 @@ pub(crate) fn prompt_model_autocomplete_item(
         label: model_with_provider(provider, model),
         value,
         description,
-        is_directory: false,
+        ..Default::default()
+    }
+}
+
+impl From<&crate::runtime::ModelRecord> for PromptAutocompleteItem {
+    fn from(model: &crate::runtime::ModelRecord) -> Self {
+        Self {
+            model_rank: model.rank(),
+            model_label: model.label().map(str::to_owned),
+            ..prompt_model_autocomplete_item(&model.provider, &model.id, Some(&model.name))
+        }
     }
 }
 
@@ -1247,7 +1257,11 @@ pub(crate) fn remote_model_catalog(
     let mut catalog = RemoteModelCatalog::default();
     let mut seen = HashSet::new();
     for model in models {
-        let item = prompt_model_autocomplete_item(&model.provider, &model.id, Some(&model.name));
+        let item = PromptAutocompleteItem {
+            model_rank: model.rank,
+            model_label: model.label.clone(),
+            ..prompt_model_autocomplete_item(&model.provider, &model.id, Some(&model.name))
+        };
         if seen.insert(item.value.clone()) {
             if model.supports_fast {
                 catalog.fast_models.insert(item.value.clone());
@@ -1257,6 +1271,7 @@ pub(crate) fn remote_model_catalog(
                 provider: model.provider,
                 model_id: model.id,
                 name: model.name,
+                label: model.label,
             });
         }
     }
@@ -1281,7 +1296,7 @@ pub(crate) fn prompt_resource_autocomplete_items<'a>(
             value: command.name.clone(),
             label: format!("/{}", command.name),
             description,
-            is_directory: false,
+            ..Default::default()
         }
     });
     let skills = skills
@@ -1294,7 +1309,7 @@ pub(crate) fn prompt_resource_autocomplete_items<'a>(
             } else {
                 skill.description.clone()
             },
-            is_directory: false,
+            ..Default::default()
         });
     templates.chain(skills).collect()
 }
@@ -1316,7 +1331,7 @@ pub(crate) fn plugin_prompt_autocomplete_items<'a>(
                 value: command.name.clone(),
                 label: format!("/{}", command.name),
                 description,
-                is_directory: false,
+                ..Default::default()
             }
         })
         .collect()
@@ -1355,7 +1370,7 @@ pub(crate) fn prompt_resource_commands_from_rpc_metadata(
                         } else {
                             description.to_owned()
                         },
-                        is_directory: false,
+                        ..Default::default()
                     })
                 })
                 .collect()
@@ -1373,7 +1388,7 @@ pub(crate) fn prompt_model_thinking_items(
             value: "off".to_owned(),
             label: "off".to_owned(),
             description: String::new(),
-            is_directory: false,
+            ..Default::default()
         }];
     }
 
@@ -1391,7 +1406,7 @@ pub(crate) fn prompt_model_thinking_items(
                 value: (*level).to_owned(),
                 label: (*level).to_owned(),
                 description: String::new(),
-                is_directory: false,
+                ..Default::default()
             })
         })
         .collect()
@@ -1597,7 +1612,7 @@ fn prompt_command_suggestions_with_plugins(
                     value: name.to_owned(),
                     label: format!("/{name}"),
                     description,
-                    is_directory: false,
+                    ..Default::default()
                 }
             })
         })
@@ -1635,7 +1650,7 @@ fn prompt_command_argument_suggestions(
                 value: (*value).to_owned(),
                 label: (*value).to_owned(),
                 description: String::new(),
-                is_directory: false,
+                ..Default::default()
             }),
         ),
         None => tui_plugins::complete(app, command, preceding, prefix),
@@ -1700,7 +1715,7 @@ pub(crate) fn schedule_prompt_autocomplete(
                     value: command.name.clone(),
                     label: format!("/{}", command.name),
                     description: tui_plugins::description(command),
-                    is_directory: false,
+                    ..Default::default()
                 });
             prompt_command_suggestions_with_plugins(
                 &key.prefix,
@@ -1823,6 +1838,7 @@ async fn prompt_path_suggestions(
                     },
                     description: display_path,
                     is_directory,
+                    ..Default::default()
                 }
             },
         )

@@ -1776,7 +1776,7 @@ pub(crate) fn autocomplete_items(
             value: name.to_owned(),
             label: name.to_owned(),
             description: String::new(),
-            is_directory: false,
+            ..Default::default()
         })
         .collect::<Vec<_>>()
         .into()
