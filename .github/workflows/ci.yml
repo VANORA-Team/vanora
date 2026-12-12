@@ -30,7 +30,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: ${{ env.VANORA_RUST_TOOLCHAIN }}
-          components: rustfmt, clippy
+          components: rustfmt
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -39,6 +39,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Check formatting in the example workspace
         run: cargo fmt --manifest-path examples/Cargo.toml --all -- --check
+      - name: Check TUI SDK formatting
+        run: cargo fmt --manifest-path crates/teahouse/Cargo.toml --all -- --check
+      - name: Check Tenon formatting
+        run: cargo fmt --manifest-path crates/tenon/Cargo.toml --all -- --check
       - name: Verify the packaged plugin SDK builds for Wasm
         run: cargo package --locked -p vanora-plugin-sdk --target wasm32-unknown-unknown
       - name: Scan source and new commits for credentials
@@ -70,20 +74,36 @@ jobs:
           cargo audit --file crates/tenon/Cargo.lock
           cargo audit --file crates/teahouse/Cargo.lock
           cargo audit --file crates/vanora-sandbox/Cargo.lock
+
+  # Release builds depend only on source-checks. Clippy with --all-targets
+  # also compiles tests, so keep it alongside the test jobs.
+  workspace-checks:
+    name: Workspace Clippy and tests
+    needs: source-checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: ${{ env.VANORA_RUST_TOOLCHAIN }}
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run workspace tests
         run: cargo test --workspace --locked --no-fail-fast
-      - name: Check TUI SDK formatting
-        run: cargo fmt --manifest-path crates/teahouse/Cargo.toml --all -- --check
       - name: Run TUI SDK Clippy
         run: >-
           cargo clippy --manifest-path crates/teahouse/Cargo.toml
           --all-targets --locked -- -D warnings
       - name: Run TUI SDK tests
         run: cargo test --manifest-path crates/teahouse/Cargo.toml --locked
-      - name: Check Tenon formatting
-        run: cargo fmt --manifest-path crates/tenon/Cargo.toml --all -- --check
       - name: Run Tenon Clippy
         run: >-
           cargo clippy --manifest-path crates/tenon/Cargo.toml
@@ -124,7 +144,8 @@ jobs:
 
   macos-build:
     name: macOS build and release (${{ matrix.target }})
-    needs: macos-checks
+    if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs: source-checks
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -249,7 +270,8 @@ jobs:
 
   linux-build:
     name: Linux build and release (${{ matrix.target }})
-    needs: linux-checks
+    if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs: source-checks
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -379,7 +401,8 @@ jobs:
 
   windows-build:
     name: Windows build and release (${{ matrix.target }})
-    needs: windows-checks
+    if: github.event_name != 'pull_request' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs: source-checks
     runs-on: windows-latest
     strategy:
       fail-fast: false
