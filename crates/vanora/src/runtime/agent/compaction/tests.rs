@@ -15,13 +15,15 @@ fn legacy_local_checkpoint_counts_visible_retained_messages() {
         tool_call,
         tool_result,
         assistant_response("Interrupted follow-up", "aborted", None),
+        // A fork can include the partial reply without its separate context edit.
+        assistant_response("Superseded draft", "steered", None),
         local_checkpoint(2, None),
         Message::User("Continue".to_owned()),
     ];
 
     let projected = project_context_excluding(&messages, LOCAL_IDENTITY, &HashSet::from([3]));
 
-    assert_local_projection(&projected, &[&messages[1], &messages[2], &messages[5]]);
+    assert_local_projection(&projected, &[&messages[1], &messages[2], &messages[6]]);
 }
 
 #[test]

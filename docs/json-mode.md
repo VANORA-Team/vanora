@@ -207,6 +207,16 @@ In `--mode rpc`:
   completion. `abort` cancels the active prompt (including during image
   attachment preparation) and responds once settled. Queued steering/follow-up
   items remain until drained or cleared with `clear_queue`.
+- During generation, `steer` and `prompt` with `streamingBehavior: "steer"`
+  interrupt the current model request or skip its retry delay. The same run
+  continues with the new input. An interrupted reply ends with
+  `stopReason: "steered"`. Its partial text stays visible in history and
+  is excluded from future model requests, including after resume. Incomplete
+  tool calls are discarded. Tools already executing and context compaction
+  finish before steering takes effect.
+- `follow_up` and `prompt` with `streamingBehavior: "followUp"` wait for
+  the current work and steering to finish. A `queued` disposition confirms
+  receipt. The user message events indicate when the run consumes the input.
 - Queued attachments are validated on enqueue and normalized for the active
   model at delivery (unusable images are omitted with a text note). While
   preparing attachments, `get_state` reports `isBusy: true` and

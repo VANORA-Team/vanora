@@ -729,10 +729,16 @@ Runtime events share the lifecycle record names from
 
 Every runtime event in a prompt run carries the top-level `promptId` and a
 server-generated `runId` (shared by queued `steer`, `follow_up`, and
-`streamingBehavior` prompt items drained during that run). `compaction_start` /
-`end` add `compactionId`, `outcome` (`completed`, `skipped`, `aborted`,
-`failed`), and `commandId` (for manual compaction). Cancellation is signaled by
-`agent_settled.aborted` and `session_settled.outcome`.
+`streamingBehavior` prompt items drained during that run). During generation,
+`steer` cuts short the current reply and starts another model request under
+the same `runId`. A `turn_end` with `message.stopReason` set to `steered`
+leaves the run active. Active tools and compaction finish before the next
+request. Use `follow_up` to wait until the current work finishes.
+
+`compaction_start` and `compaction_end` add `compactionId`, `outcome`
+(`completed`, `skipped`, `aborted`, `failed`), and `commandId` (for manual
+compaction). Cancellation is signaled by `agent_settled.aborted` and
+`session_settled.outcome`.
 
 In Rust, `SessionEventEnvelope::state_change()` and
 `SessionStateChange::apply_to` apply state-change envelopes to a snapshot in

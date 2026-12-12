@@ -3,8 +3,7 @@
 
 use super::*;
 
-/// Whether a prompt submitted during an active run should interrupt at the
-/// next steering boundary or wait until the current work is complete.
+/// Whether a prompt should redirect generation or wait for current work to finish.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptBehavior {

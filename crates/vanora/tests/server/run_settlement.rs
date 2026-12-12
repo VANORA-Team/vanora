@@ -706,11 +706,12 @@ async fn shared_controls_replay_settings_and_restore_saved_switches() {
 #[tokio::test]
 async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
-    let (release, pause) = oneshot::channel();
+    let (hold_first, pause) = oneshot::channel();
+    let (release, pause_steered) = oneshot::channel();
     let (release_aborted, pause_aborted) = oneshot::channel();
     let replies = Arc::new(Mutex::new(VecDeque::from([
         completion(PARTIAL_TEXT, Some(pause)),
-        completion("Steered answer.", None),
+        completion("Steered answer.", Some(pause_steered)),
         completion(FINAL_TEXT, None),
         completion(PARTIAL_TEXT, Some(pause_aborted)),
     ])));
@@ -718,14 +719,10 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
         .await
         .expect("bind model stub");
     let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
-    // Consume the request body before streaming so consecutive turns can
-    // safely reuse the model connection.
+    let (requests, mut model_requests) = mpsc::unbounded_channel();
     let routes = Router::new()
-        .route(
-            "/v1/chat/completions",
-            post(|state: State<ModelReplies>, _: Json<Value>| model_reply(state)),
-        )
-        .with_state(Arc::clone(&replies));
+        .route("/v1/chat/completions", post(capture_model_reply))
+        .with_state((Arc::clone(&replies), requests));
     let model_task = tokio::spawn(async move { axum::serve(listener, routes).await });
     let mut config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
     config.provider = "deepseek".parse().expect("DeepSeek provider");
@@ -753,23 +750,12 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
         .into_parts();
     let run_id = prompt(&mut writer, &mut reader, "drain-queue").await;
     next_text_delta(&mut view_reader).await;
+    model_requests.recv().await.expect("initial request");
     let before_queue = snapshot(&viewer, &session_id).await;
     view_writer.close().await.expect("disconnect viewer");
 
     let steering = "Apply this steering input.";
     let follow_up = "Then apply this follow-up.";
-    let steered = request_success(
-        &mut writer,
-        &mut reader,
-        RpcCommand::Steer {
-            id: Some("steer".into()),
-            message: steering.into(),
-            images: Vec::new(),
-        },
-    )
-    .await;
-    assert_eq!(steered["disposition"], "queued");
-    assert_eq!(steered["runId"], run_id);
     let queued_follow_up = request_success(
         &mut writer,
         &mut reader,
@@ -783,27 +769,50 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
     )
     .await;
     assert_eq!(queued_follow_up["runId"], run_id);
-    let queued = snapshot(&viewer, &session_id).await;
-    assert_queue_snapshot(&queued, 1, 1, true);
-    assert_eq!(
-        queued.state.pending_steering,
-        Some(vec![steering.to_owned()])
-    );
-    assert_eq!(
-        queued.state.pending_follow_up,
-        Some(vec![follow_up.to_owned()])
-    );
+    let steered = request_success(
+        &mut writer,
+        &mut reader,
+        RpcCommand::Steer {
+            id: Some("steer".into()),
+            message: steering.into(),
+            images: Vec::new(),
+        },
+    )
+    .await;
+    assert_eq!(steered["disposition"], "queued");
+    assert_eq!(steered["runId"], run_id);
+    // The first stream never finishes. Steering must start a new request in this
+    // run, while the follow-up remains queued until the revised answer completes.
     let (mut view_writer, mut view_reader) = viewer
         .connect_session_after(&session_id, Some(before_queue.cursor))
         .await
         .expect("resume queue updates")
         .into_parts();
-    let steer = assert_queue_event(&mut view_reader, 1, 0, true).await;
-    let follow = assert_queue_event(&mut view_reader, 1, 1, true).await;
-    assert!(steer.replayed && follow.replayed);
-    assert!(before_queue.cursor < steer.cursor && steer.cursor < follow.cursor);
-    assert_eq!(follow.cursor, queued.cursor);
-    next_event(&mut view_reader, "server_event_stream_ready").await;
+    let follow = assert_queue_event(&mut view_reader, 0, 1, true).await;
+    let steer = assert_queue_event(&mut view_reader, 1, 1, true).await;
+    assert!(follow.replayed && steer.replayed);
+    assert!(before_queue.cursor < follow.cursor && follow.cursor < steer.cursor);
+    let interrupted = next_event(&mut view_reader, "turn_end").await;
+    assert_eq!(interrupted.event["message"]["stopReason"], "steered");
+    assert_queue_event(&mut view_reader, 0, 1, true).await;
+    let revised = next_text_delta(&mut view_reader).await;
+    assert_eq!(revised.event["runId"], run_id);
+    let request = model_requests.recv().await.expect("steered request");
+    let messages = request["messages"].to_string();
+    assert!(messages.contains("Exercise the drain-queue scenario."));
+    assert!(messages.contains(steering));
+    assert!(!messages.contains(PARTIAL_TEXT));
+    assert!(!messages.contains(follow_up));
+    drop(hold_first);
+
+    let queued = snapshot(&viewer, &session_id).await;
+    assert_eq!(last_assistant(&queued)["text"], PARTIAL_TEXT);
+    assert_queue_snapshot(&queued, 0, 1, true);
+    assert_eq!(queued.state.pending_steering, Some(Vec::new()));
+    assert_eq!(
+        queued.state.pending_follow_up,
+        Some(vec![follow_up.to_owned()])
+    );
     let queried = request_success(
         &mut view_writer,
         &mut view_reader,
@@ -812,10 +821,10 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
         },
     )
     .await;
-    assert_eq!(queried["pendingSteeringCount"], 1);
+    assert_eq!(queried["pendingSteeringCount"], 0);
     assert_eq!(queried["pendingFollowUpCount"], 1);
-    assert_eq!(queried["pendingMessageCount"], 2);
-    assert_eq!(queried["pendingSteering"], json!([steering]));
+    assert_eq!(queried["pendingMessageCount"], 1);
+    assert_eq!(queried["pendingSteering"], json!([]));
     assert_eq!(queried["pendingFollowUp"], json!([follow_up]));
 
     request_success(
@@ -832,12 +841,7 @@ async fn shared_controls_report_queue_admission_delivery_and_idle_clear() {
     assert_eq!(mode.event["setting"], "followUpMode");
     assert_eq!(mode.event["value"], "all");
 
-    release.send(()).expect("finish first model response");
-    assert!(
-        !assert_queue_event(&mut view_reader, 0, 1, true)
-            .await
-            .replayed
-    );
+    release.send(()).expect("finish steered model response");
     assert!(
         !assert_queue_event(&mut view_reader, 0, 0, true)
             .await

@@ -43,7 +43,10 @@ async fn project_templates_expand_direct_and_queued_websocket_input() {
     fs::write(prompts.join("nested/hidden.md"), "Not a direct template.")
         .expect("write nested fixture");
 
-    let (resume, pause) = oneshot::channel();
+    // Keep both superseded requests open so a fast provider cannot settle
+    // the run before the next command arrives.
+    let (hold_initial, initial) = oneshot::channel();
+    let (hold_steer, steered) = oneshot::channel();
     let (capture, mut requests) = mpsc::unbounded_channel();
     let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
@@ -53,7 +56,7 @@ async fn project_templates_expand_direct_and_queued_websocket_input() {
         .route("/v1/chat/completions", post(model_reply))
         .with_state(ModelState {
             capture,
-            first_response: Arc::new(Mutex::new(Some(pause))),
+            pauses: Arc::new(Mutex::new(vec![steered, initial])),
         });
     let model_task = tokio::spawn(async move { axum::serve(model_listener, routes).await });
 
@@ -145,17 +148,7 @@ async fn project_templates_expand_direct_and_queued_websocket_input() {
         command(&mut writer, &mut reader, steering).await,
         json!({ "disposition": "queued", "runId": initial["runId"] })
     );
-    let queued_prompt = RpcCommand::Prompt {
-        id: Some("streaming-prompt".into()),
-        message: "/review integration precise".into(),
-        images: Vec::new(),
-        streaming_behavior: Some(StreamingBehavior::Steer),
-        intent: None,
-    };
-    assert_eq!(
-        command(&mut writer, &mut reader, queued_prompt).await,
-        json!({ "disposition": "queued", "runId": initial["runId"] })
-    );
+    let second_request = requests.recv().await.expect("first expanded steer");
     for (id, message) in [
         ("follow-up", "/review durable thorough"),
         ("unrecognized", r#"/unrecognized "untouched text""#),
@@ -172,7 +165,17 @@ async fn project_templates_expand_direct_and_queued_websocket_input() {
         );
     }
 
-    resume.send(()).expect("finish first provider response");
+    let queued_prompt = RpcCommand::Prompt {
+        id: Some("streaming-prompt".into()),
+        message: "/review integration precise".into(),
+        images: Vec::new(),
+        streaming_behavior: Some(StreamingBehavior::Steer),
+        intent: None,
+    };
+    assert_eq!(
+        command(&mut writer, &mut reader, queued_prompt).await,
+        json!({ "disposition": "queued", "runId": initial["runId"] })
+    );
     let settled = event(&mut reader, "session_settled").await;
     assert_eq!(settled["runId"], initial["runId"]);
     assert_eq!(settled["outcome"], json!(SessionRunOutcome::Completed));
@@ -184,7 +187,9 @@ async fn project_templates_expand_direct_and_queued_websocket_input() {
         "Review durable in thorough mode.\nArguments: durable thorough.\nTail: thorough.",
         r#"/unrecognized "untouched text""#,
     ];
-    let requests = std::iter::once(first_request)
+    drop((hold_initial, hold_steer));
+    let requests = [first_request, second_request]
+        .into_iter()
         .chain(std::iter::from_fn(|| requests.try_recv().ok()))
         .collect::<Vec<_>>();
     let sent = requests
@@ -225,18 +230,14 @@ async fn project_templates_expand_direct_and_queued_websocket_input() {
 #[derive(Clone)]
 struct ModelState {
     capture: mpsc::UnboundedSender<Value>,
-    first_response: Arc<Mutex<Option<oneshot::Receiver<()>>>>,
+    pauses: Arc<Mutex<Vec<oneshot::Receiver<()>>>>,
 }
 
 async fn model_reply(
     State(state): State<ModelState>,
     Json(request): Json<Value>,
 ) -> impl IntoResponse {
-    let pause = state
-        .first_response
-        .lock()
-        .expect("first response gate")
-        .take();
+    let pause = state.pauses.lock().expect("provider response gates").pop();
     state
         .capture
         .send(request)

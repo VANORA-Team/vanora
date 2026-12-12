@@ -1330,6 +1330,34 @@ async fn rpc_goal_continuation_steers_a_prompt_typed_during_the_run() {
         .expect("accept the held provider request")
         .0;
 
+    read_fixture_request(&mut held_request).await;
+    // Apply the objective edit before the steer so the replacement request
+    // must see the edit even when the old provider never sends headers.
+    stdin.write_all(format!("{}\n",
+        json!({"type":"set_goal","id":"edit","input":{"action":"edit","objective":"Review the final patch"}}),
+    ).as_bytes()).await.unwrap();
+    let edited = tokio::time::timeout(
+        Duration::from_secs(5),
+        read_scoped_rpc_response(&mut stdout, "edit"),
+    )
+    .await
+    .expect("the goal edit must settle while the provider still holds the request");
+    assert_eq!(edited["success"], true, "{edited}");
+    assert_eq!(
+        edited["data"]["goal"]["goal"]["title"],
+        "Review the final patch"
+    );
+    stdin
+        .write_all(b"{\"type\":\"get_state\",\"id\":\"edit-state\"}\n")
+        .await
+        .unwrap();
+    let busy = read_scoped_rpc_response(&mut stdout, "edit-state").await;
+    assert_eq!(
+        busy["data"]["goal"]["goal"]["title"],
+        "Review the final patch"
+    );
+    assert_eq!(busy["data"]["isBusy"], true);
+
     stdin
         .write_all(
             format!(
@@ -1396,45 +1424,12 @@ async fn rpc_goal_continuation_steers_a_prompt_typed_during_the_run() {
         "the goal continuation should still be running"
     );
 
-    // The first response belongs to the old objective. The next provider
-    // request must use the edit even though the original run was still busy.
-    stdin.write_all(format!("{}\n",
-        json!({"type":"set_goal","id":"edit","input":{"action":"edit","objective":"Review the final patch"}}),
-    ).as_bytes()).await.unwrap();
-    let edited = tokio::time::timeout(
-        Duration::from_secs(5),
-        read_scoped_rpc_response(&mut stdout, "edit"),
-    )
-    .await
-    .expect("the goal edit must settle while the provider still holds the request");
-    assert_eq!(edited["success"], true, "{edited}");
-    assert_eq!(
-        edited["data"]["goal"]["goal"]["title"],
-        "Review the final patch"
-    );
-    stdin
-        .write_all(b"{\"type\":\"get_state\",\"id\":\"edit-state\"}\n")
-        .await
-        .unwrap();
-    let busy = read_scoped_rpc_response(&mut stdout, "edit-state").await;
-    assert_eq!(
-        busy["data"]["goal"]["goal"]["title"],
-        "Review the final patch"
-    );
-    assert_eq!(busy["data"]["isBusy"], true);
-    read_fixture_request(&mut held_request).await;
-    let chunk = json!({"id":"fixture","object":"chat.completion.chunk","model":MODEL,
-        "choices":[{"index":0,"delta":{"content":"Checking."},"finish_reason":"stop"}]});
-    let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-    held_request.write_all(format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    ).as_bytes()).await.unwrap();
     let (mut next_request, _) =
         tokio::time::timeout(Duration::from_secs(10), model_listener.accept())
             .await
             .unwrap()
             .unwrap();
+    drop(held_request);
     let request = read_fixture_request(&mut next_request).await;
     assert!(
         request["messages"]
@@ -1459,6 +1454,13 @@ async fn rpc_goal_continuation_steers_a_prompt_typed_during_the_run() {
                     .contains("The user updated the current goal objective")
             }),
         "the revised objective is steered into the ongoing conversation: {request}"
+    );
+
+    assert!(
+        request["messages"]
+            .to_string()
+            .contains("review the failing test first"),
+        "the replacement request must contain the steer"
     );
 
     // A user can replace the goal while a tool is waiting for an answer.
@@ -1524,7 +1526,6 @@ async fn rpc_goal_continuation_steers_a_prompt_typed_during_the_run() {
     );
 
     child.kill().await.expect("stop the held RPC child");
-    drop(held_request);
 }
 
 #[tokio::test]

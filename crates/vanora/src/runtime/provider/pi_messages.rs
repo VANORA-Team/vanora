@@ -1227,6 +1227,7 @@ fn stop_reason_value(reason: PiStopReason) -> String {
         PiStopReason::ToolUse => "toolUse",
         PiStopReason::Error => "error",
         PiStopReason::Aborted => "aborted",
+        PiStopReason::Steered => "steered",
         PiStopReason::Deferred => "deferred",
     }
     .to_owned()

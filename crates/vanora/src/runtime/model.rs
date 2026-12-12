@@ -859,6 +859,7 @@ pub(crate) enum PiStopReason {
     ToolUse,
     Error,
     Aborted,
+    Steered,
     Deferred,
 }
 
@@ -1724,6 +1725,7 @@ impl Completion {
                 Some("toolUse") => PiStopReason::ToolUse,
                 Some("error") => PiStopReason::Error,
                 Some("aborted") => PiStopReason::Aborted,
+                Some("steered") => PiStopReason::Steered,
                 Some("deferred") => PiStopReason::Deferred,
                 _ => PiStopReason::Pending,
             },

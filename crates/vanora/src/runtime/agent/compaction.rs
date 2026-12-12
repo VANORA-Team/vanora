@@ -536,7 +536,7 @@ where
                 .iter()
                 .any(|message| matches!(message, Message::Assistant { .. }))
                 && suffix.iter().enumerate().all(|(offset, message)| {
-                    excluded_messages.contains(&(last_visible + 1 + offset))
+                    excluded_from_context(message, last_visible + 1 + offset, excluded_messages)
                         && !is_any_checkpoint_message(message)
                 })
         });
@@ -1099,7 +1099,7 @@ impl ContextView {
                     usage: Some(usage),
                     stop_reason,
                     ..
-                } if !excluded_messages.contains(&index)
+                } if !excluded_from_context(message, index, excluded_messages)
                     && self
                         .compacted_assistant
                         .is_none_or(|(source, _)| source != index)
@@ -1123,7 +1123,9 @@ impl ContextView {
             let trailing_tokens = messages[index + 1..]
                 .iter()
                 .enumerate()
-                .filter(|(offset, _)| !excluded_messages.contains(&(index + 1 + offset)))
+                .filter(|(offset, message)| {
+                    !excluded_from_context(message, index + 1 + offset, excluded_messages)
+                })
                 .map(|(_, message)| estimate_message_tokens(message))
                 .fold(0u64, u64::saturating_add);
             usage_tokens.saturating_add(trailing_tokens)
@@ -1230,6 +1232,17 @@ fn replace_projected_message_text(message: &Message, replacement: &str) -> Messa
     }
 }
 
+// A branch can end at the interrupted reply, before its context edit. A
+// forked agent can also inherit messages without the parent's edit records.
+fn excluded_from_context(
+    message: &Message,
+    index: usize,
+    excluded_messages: &HashSet<usize>,
+) -> bool {
+    excluded_messages.contains(&index)
+        || matches!(message, Message::Assistant { stop_reason: Some(reason), .. } if reason == "steered")
+}
+
 fn push_visible_sources(
     sources: &mut Vec<usize>,
     messages: &[Message],
@@ -1239,7 +1252,9 @@ fn push_visible_sources(
 ) {
     for (offset, message) in messages[start..end].iter().enumerate() {
         let index = start + offset;
-        if !excluded_messages.contains(&index) && !is_any_checkpoint_message(message) {
+        if !excluded_from_context(message, index, excluded_messages)
+            && !is_any_checkpoint_message(message)
+        {
             sources.push(index);
         }
     }
@@ -1260,7 +1275,11 @@ fn validated_retained_start(
     for (offset, message) in messages[source_start..checkpoint_index].iter().enumerate() {
         if !is_any_checkpoint_message(message) {
             raw_count += 1;
-            visible_count += usize::from(!excluded_messages.contains(&(source_start + offset)));
+            visible_count += usize::from(!excluded_from_context(
+                message,
+                source_start + offset,
+                excluded_messages,
+            ));
         }
     }
     // Omissions can reduce the visible suffix after writing a checkpoint.
@@ -1326,7 +1345,9 @@ fn legacy_retained_start(
     let mut retained_start = checkpoint_index;
     let mut retained_count = 0usize;
     for (candidate, message) in messages[..checkpoint_index].iter().enumerate().rev() {
-        if excluded_messages.contains(&candidate) || is_any_checkpoint_message(message) {
+        if excluded_from_context(message, candidate, excluded_messages)
+            || is_any_checkpoint_message(message)
+        {
             continue;
         }
         retained_start = candidate;

@@ -296,6 +296,15 @@ enum QueuedInput {
 }
 
 impl QueuedInput {
+    fn redirects_request(&self) -> bool {
+        // Room chatter and plugin commands may produce no model input at all.
+        match self {
+            Self::Prepared(input) => input.intent != crate::protocol::MessageIntent::ChatOnly,
+            Self::Raw { intent, .. } => *intent != crate::protocol::MessageIntent::ChatOnly,
+            Self::PluginCommand(_) => false,
+        }
+    }
+
     fn raw_authored(
         text: String,
         images: Vec<RawImageContent>,
@@ -778,8 +787,7 @@ impl AgentQueueHandle {
         )
     }
 
-    /// Queue steering input, delivered after the current assistant/tool turn
-    /// and before the next model request.
+    /// Redirect an active session's model request. Running tools finish first.
     pub fn steer(&self, message: impl Into<String>) -> QueuedInputDisposition {
         self.steer_with_images(message, Vec::new())
     }
@@ -961,6 +969,39 @@ impl AgentQueueHandle {
     /// Subscribe to changes in queue contents, modes, or running state.
     pub fn subscribe(&self) -> watch::Receiver<AgentQueueSnapshot> {
         self.0.updates.subscribe()
+    }
+
+    /// Capture the boundary before draining input. A one-at-a-time batch may
+    /// leave older steers queued, which must not preempt the new request.
+    pub(crate) fn watch_steering(queue: Option<&Self>) -> impl Future<Output = ()> + '_ {
+        let watch = queue.and_then(|queue| {
+            let state = queue_lock(&queue.0.state);
+            // Detached child inboxes and isolated runs drain only at their own boundaries.
+            (state.run == QueueRunState::Prompt && !state.drain_suspended)
+                .then_some((queue, state.enqueue_order))
+        });
+        async move {
+            let Some((queue, boundary)) = watch else {
+                return std::future::pending().await;
+            };
+            // Subscribe before inspecting the queue so a steer arriving during
+            // request preparation cannot be missed. Withdrawn inputs do not count.
+            let mut updates = queue.subscribe();
+            loop {
+                if queue_lock(&queue.0.state)
+                    .steering
+                    .iter()
+                    .rev()
+                    .take_while(|entry| entry.order > boundary)
+                    .any(|entry| entry.redirects_request())
+                {
+                    return;
+                }
+                if updates.changed().await.is_err() {
+                    return std::future::pending().await;
+                }
+            }
+        }
     }
 
     /// Wait until the active run and its final event delivery have settled.

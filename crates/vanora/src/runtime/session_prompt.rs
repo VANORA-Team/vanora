@@ -693,7 +693,7 @@ impl AgentSession {
                     tool_calls: 0,
                     stop_reason,
                     ..
-                } if !matches!(stop_reason.as_deref(), Some("error" | "aborted"))
+                } if !matches!(stop_reason.as_deref(), Some("error" | "aborted" | "steered"))
             );
             if !synced_in_agent_loop
                 && let Some((name, payload)) =
@@ -754,7 +754,8 @@ impl AgentSession {
                     );
                     // The provider retry loop owns failed requests. Only completed
                     // turns can count toward the goal's progress or turn limits.
-                    if !interrupted && current_request {
+                    if !interrupted && stop_reason.as_deref() != Some("steered") && current_request
+                    {
                         pass_turns.fetch_add(1, Ordering::Relaxed);
                         if goal_turn_has_activity(message.as_ref(), *tool_calls) {
                             pass_trailing_empty.store(0, Ordering::Relaxed);

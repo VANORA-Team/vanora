@@ -168,6 +168,13 @@ pub(crate) enum RunPromptOutcome {
     },
 }
 
+/// Steering ends just the provider request. Cancellation ends the whole run.
+enum RequestOutcome<T> {
+    Completed(T),
+    Steered,
+    Cancelled,
+}
+
 fn is_private_tool(name: &str) -> bool {
     name == crate::runtime::computer_use::TOOL_NAME
         || crate::protocol::browser_use::canonical_tool_name(name)
@@ -860,9 +867,8 @@ async fn run_prompt_body(
             });
         }
         pending_mid_convo = None;
-        // Pi drains steering at the initial request boundary and after every
-        // completed assistant/tool turn, but never aborts the in-flight model
-        // request merely because new steering arrived.
+        let steering = AgentQueueHandle::watch_steering(queue);
+        tokio::pin!(steering);
         if let Some(queue) = queue {
             if queued_for_turn.is_empty() {
                 let allow_follow_up = (turn == 1 && continuing_assistant_tail)
@@ -1528,8 +1534,9 @@ async fn run_prompt_body(
                         tokio::select! {
                             biased;
                             () = observation_revoked => None,
-                            result = completion_future => Some(Some((result, request_started.elapsed()))),
-                            _ = cancellation.cancelled() => Some(None),
+                            () = &mut steering, if !cancellation.is_cancelled() => Some(RequestOutcome::Steered),
+                            result = completion_future => Some(RequestOutcome::Completed(result)),
+                            _ = cancellation.cancelled() => Some(RequestOutcome::Cancelled),
                         }
                     }), |control| {
                         let mut emit = sink_ref.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1572,27 +1579,60 @@ async fn run_prompt_body(
         {
             return Err(anyhow::anyhow!("agent event sink failed: {error}"));
         }
-        let Some((completion, duration)) = completion else {
-            if stream_started.load(Ordering::Relaxed) && !stream_terminal.load(Ordering::Relaxed) {
-                sink(AgentEvent::AssistantStream {
-                    event: AssistantStreamEvent::Error {
-                        reason: "aborted".to_owned(),
-                        message: "Request was aborted".to_owned(),
-                    },
-                })?;
+        let duration = request_started.elapsed();
+        let steered = matches!(completion, RequestOutcome::Steered);
+        let completion = match completion {
+            RequestOutcome::Completed(result) => result,
+            RequestOutcome::Steered => {
+                // Keep only visible text, never unfinished tool arguments or reasoning.
+                if sentinel_buffer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                    .is_some()
+                {
+                    streamed_text.clear();
+                }
+                let stop_reason = Some("steered".to_owned());
+                if stream_started.load(Ordering::Relaxed)
+                    && !stream_terminal.load(Ordering::Relaxed)
+                {
+                    sink(AgentEvent::AssistantStream {
+                        event: AssistantStreamEvent::Done {
+                            stop_reason: stop_reason.clone(),
+                            usage: None,
+                        },
+                    })?;
+                }
+                Ok(Completion {
+                    stop_reason,
+                    ..Completion::default()
+                })
             }
-            return finish_cancelled(
-                messages,
-                streamed_text,
-                turn,
-                stream_started.load(Ordering::Relaxed),
-                Some(assistant_timestamp),
-                provider,
-                Vec::new(),
-                persist,
-                sink,
-            )
-            .map(|()| RunPromptOutcome::Cancelled);
+            RequestOutcome::Cancelled => {
+                if stream_started.load(Ordering::Relaxed)
+                    && !stream_terminal.load(Ordering::Relaxed)
+                {
+                    sink(AgentEvent::AssistantStream {
+                        event: AssistantStreamEvent::Error {
+                            reason: "aborted".to_owned(),
+                            message: "Request was aborted".to_owned(),
+                        },
+                    })?;
+                }
+                return finish_cancelled(
+                    messages,
+                    streamed_text,
+                    turn,
+                    stream_started.load(Ordering::Relaxed),
+                    Some(assistant_timestamp),
+                    provider,
+                    Vec::new(),
+                    persist,
+                    sink,
+                )
+                .map(|()| RunPromptOutcome::Cancelled);
+            }
         };
         let (retry_error_message, source_error) = match &completion {
             Err(error) => (Some(format!("{error:#}")), Some(error)),
@@ -1775,7 +1815,9 @@ async fn run_prompt_body(
                 .unwrap_or(buffered);
             sink(AgentEvent::TextDelta { text: emitted })?;
         }
-        if let Err(error) = append_message(messages, assistant_message, persist) {
+        if (!steered || !streamed_text.is_empty())
+            && let Err(error) = append_message(messages, assistant_message, persist)
+        {
             // The streamed response is complete, but it is not part of the
             // durable transcript. Keep it out of the active context so the next
             // run cannot send content whose session entry ID has no record.
@@ -1794,9 +1836,29 @@ async fn run_prompt_body(
             })?;
             return Err(error);
         }
+        // A partial reply stays visible in the transcript. Exclude it from the
+        // replacement request and future requests, even after a session resume.
+        if steered && !streamed_text.is_empty() {
+            retry_excluded_messages.insert(assistant_message_index);
+            persist_retry_exclusion(assistant_message_index, "steered")?;
+        }
         sink(AgentEvent::MessageEnd {
             message: assistant_event_value.clone(),
         })?;
+        if steered {
+            sink(AgentEvent::TurnEnd {
+                turn,
+                tool_calls: 0,
+                usage,
+                stop_reason,
+                response_id: None,
+                error_message: None,
+                message: Some(assistant_event_value),
+                tool_results: Vec::new(),
+            })?;
+            turn = turn.saturating_add(1);
+            continue;
+        }
         // What the account's plan has left: the headers this response came with, or what the
         // provider last read from its own endpoint.
         if let Some(quota) = retry_observation
@@ -1911,6 +1973,7 @@ async fn run_prompt_body(
                         biased;
                         _ = cancellation.cancelled() => 0,
                         _ = retry_cancellation.cancelled() => 1,
+                        () = &mut steering => 2,
                         _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => 2,
                     }
                 };
