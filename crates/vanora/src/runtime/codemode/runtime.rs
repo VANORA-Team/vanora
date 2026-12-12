@@ -324,7 +324,12 @@ pub(crate) async fn execute(
             let instructions = namespace
                 .and_then(|namespace| mcp.namespace_instructions(namespace))
                 .map(str::to_owned);
-            ToolManifestEntry::from_spec_with_namespace(&tool, description, instructions)
+            ToolManifestEntry::from_spec_with_namespace(
+                &tool,
+                description,
+                instructions,
+                mcp.output_schema(&tool.name),
+            )
         })
         .collect::<Vec<_>>();
     let available = manifest

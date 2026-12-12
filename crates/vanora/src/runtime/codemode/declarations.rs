@@ -23,6 +23,8 @@ pub(super) struct ToolManifestEntry {
     #[serde(skip_serializing)]
     description: String,
     sample: String,
+    #[serde(rename = "outputSchema")]
+    output_schema: Value,
     #[serde(skip_serializing)]
     input_schema: Value,
     #[serde(skip_serializing)]
@@ -35,15 +37,16 @@ pub(super) struct ToolManifestEntry {
 
 impl ToolManifestEntry {
     fn from_spec(tool: &ToolSpec) -> Self {
-        Self::from_spec_with_namespace(tool, None, None)
+        Self::from_spec_with_namespace(tool, None, None, None)
     }
 
     pub(super) fn from_spec_with_namespace(
         tool: &ToolSpec,
         namespace_description: Option<String>,
         namespace_instructions: Option<String>,
+        structured_output: Option<&Value>,
     ) -> Self {
-        let output_schema = tool_output_schema(&tool.name);
+        let output_schema = call_output_schema(&tool.name, structured_output);
         let sample = render_tool_sample(
             &tool.name,
             &tool.description,
@@ -55,6 +58,7 @@ impl ToolManifestEntry {
             js_name: to_codemode_identifier(&tool.name),
             description: tool.description.clone(),
             sample,
+            output_schema,
             input_schema: tool.input_schema.clone(),
             namespace: mcp_namespace(&tool.name).map(str::to_owned),
             namespace_description,
@@ -147,6 +151,18 @@ struct ScoredTool {
     exact: bool,
     covered: usize,
     score: f64,
+}
+
+fn call_output_schema(name: &str, structured_output: Option<&Value>) -> Value {
+    let mut schema = tool_output_schema(name);
+    // MCP calls return the complete result envelope. Only structuredContent
+    // has the shape advertised by the server's outputSchema.
+    if let Some(output) = structured_output
+        && let Some(content) = schema.pointer_mut("/properties/structuredContent")
+    {
+        *content = output.clone();
+    }
+    schema
 }
 
 pub(super) fn tool_output_schema(name: &str) -> Value {
@@ -266,7 +282,8 @@ pub(crate) fn create_description(
             .as_deref()
             .and_then(|namespace| mcp.and_then(|mcp| mcp.namespace_description(namespace)))
             .map(str::to_owned);
-        let output_schema = tool_output_schema(&tool.name);
+        let output_schema =
+            call_output_schema(&tool.name, mcp.and_then(|m| m.output_schema(&tool.name)));
         let section = render_tool_section(
             &tool.name,
             &tool.description,
@@ -401,7 +418,10 @@ pub(crate) fn apply_model_tool_descriptions(
         if !script_callable(&tool.name) || tool.description.contains("Codemode: `tools.") {
             continue;
         }
-        let output = describe_output(&tool.name, &tool_output_schema(&tool.name));
+        let output = describe_output(
+            &tool.name,
+            &call_output_schema(&tool.name, mcp.output_schema(&tool.name)),
+        );
         tool.description.push_str(&format!(
             "\n\nCodemode: `tools.{}(args)` resolves to {output}.",
             to_codemode_identifier(&tool.name)

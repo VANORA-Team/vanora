@@ -1592,6 +1592,17 @@ impl McpClientManager {
         unreachable!("resource retry loop always returns or retries once")
     }
 
+    /// Resolve the advertised result schema using the same exposed name as
+    /// execution, including any suffix added to disambiguate a collision.
+    pub(crate) fn output_schema(&self, name: &str) -> Option<&Value> {
+        let (index, original_name) = self.routes.get(name)?;
+        self.server_tools[*index]
+            .iter()
+            .find(|tool| tool["name"] == original_name.as_str())?
+            .get("outputSchema")
+            .filter(|schema| schema.is_object())
+    }
+
     /// Human-readable description of one MCP server namespace.
     pub(crate) fn namespace_description(&self, namespace: &str) -> Option<&str> {
         self.namespace_descriptions

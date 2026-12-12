@@ -312,7 +312,7 @@ for (const item of __manifest) {
     };
     if (!(item.js_name in tools)) {
         tools[item.js_name] = invoke;
-        ALL_TOOLS.push(Object.freeze({ name: item.js_name, description: item.sample || item.description }));
+        ALL_TOOLS.push(Object.freeze({ name: item.js_name, description: item.sample || item.description, outputSchema: item.outputSchema }));
     }
     if (!(item.name in tools)) tools[item.name] = invoke;
 }
