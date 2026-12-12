@@ -6,6 +6,50 @@ use super::super::*;
 use super::{card_texts, failed, running, texts, tool_detail, with_output};
 
 #[test]
+fn session_search_card_shows_the_query_and_keeps_source_ids_in_details() {
+    init_test_theme();
+    let search = |output: &str| {
+        with_output(
+            tool_detail("session_search", json!({"query": "编译错误", "limit": 4})),
+            output,
+        )
+    };
+    let empty = render_card(&search("[]"), CardView::default(), 80, None, "F3");
+    let rows = card_texts(&empty.lines);
+    assert!(
+        rows[0].contains("编译错误") && rows[0].contains('4'),
+        "{rows:?}"
+    );
+    assert!(rows[1].chars().any(char::is_alphabetic), "{rows:?}");
+    assert!(!empty.scrollable);
+
+    let session = crate::runtime::SessionId::new();
+    let entries = (1..=4)
+        .map(|index| {
+            json!({
+                "sessionId": session, "entryId": crate::runtime::EntryId::new(),
+                "sessionName": "Build fixes", "createdAtMs": 123456, "role": "user",
+                "snippet": format!("排查编译错误 {index}")
+            })
+        })
+        .collect::<Vec<_>>();
+    let search_result = search(&serde_json::to_string(&entries).unwrap());
+    let preview = render_card(&search_result, CardView::default(), 80, None, "F3");
+    let rows = card_texts(&preview.lines);
+    assert!(
+        rows[1].contains("Build fixes") && rows[1].contains("排查编译错误 1"),
+        "{rows:?}"
+    );
+    assert!(!rows.iter().any(|row| row.contains("排查编译错误 4")));
+    assert!(!rows.iter().any(|row| row.contains(&session.to_string())));
+    assert!(preview.scrollable);
+    let expanded = card_texts(&render(&search_result, true, false, 100, None, "F3")).join("\n");
+    assert!(expanded.contains("排查编译错误 4"));
+    assert!(expanded.contains(&session.to_string()));
+    assert!(expanded.contains(entries[3]["entryId"].as_str().unwrap()));
+}
+
+#[test]
 fn collapsed_read_card_summarises_success_and_opens_a_highlighted_viewport() {
     init_test_theme();
     let read = with_output(

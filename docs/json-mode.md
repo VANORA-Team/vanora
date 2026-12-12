@@ -97,8 +97,11 @@ offline without provider credentials.
   through matches; `Esc` closes.
 - **`session_search` tool**: read-only tool available to local CLI/TUI agents
   with persistence enabled (`query`, optional `limit` `1–10`, default `5`),
-  scoped to saved sessions for the current working directory. Remote TUIs offer
-  interactive history search to owners and paired devices only.
+  scoped to other saved sessions for the current working directory. The TUI
+  card shows the query and previews up to three matches, or reports that none
+  matched. Expand the card to see all returned snippets and their session and
+  entry IDs. Remote TUIs offer interactive history search to owners and paired
+  devices only.
 
 ## Undo and redo
 

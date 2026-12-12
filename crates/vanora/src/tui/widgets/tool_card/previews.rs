@@ -5,9 +5,11 @@ use std::path::Path;
 use ratatui::{style::Style, text::Line};
 use serde_json::Value;
 
+use crate::runtime::{SessionSearchHit, SessionSearchRole};
 use crate::tui::{
-    TodoStatus, ToolCallDetails, sanitize_single_line, sanitize_terminal_text, theme,
-    widgets::{markdown, plan, text},
+    TodoStatus, ToolCallDetails, format_unix_ms, history_search, sanitize_single_line,
+    sanitize_terminal_text, theme,
+    widgets::{markdown, plan, status_line::truncate_right, text},
 };
 
 use super::{details::format_size, muted_row, styled_row};
@@ -474,6 +476,57 @@ fn bash_visual_row_count(row: &str, width: usize) -> usize {
 /// pi's preview hint: only the rows the collapsed card hides produce one.
 pub(super) fn more_lines_hint(hidden_lines: usize, tool_details_key: &str) -> String {
     format!("... ({hidden_lines} more lines, {tool_details_key} to expand)")
+}
+
+/// Only a complete, successful search can establish that there were no matches.
+pub(super) fn session_search_hits(detail: &ToolCallDetails) -> Option<Vec<SessionSearchHit>> {
+    if detail.name != "session_search" || !detail.finished || detail.is_error {
+        return None;
+    }
+    serde_json::from_str(detail.output.as_deref()?).ok()
+}
+
+/// The preview gives each match one row. The full card keeps the source IDs for each snippet.
+pub(super) fn session_search_rows(
+    hits: &[SessionSearchHit],
+    preview_width: Option<usize>,
+) -> Vec<Line<'static>> {
+    if hits.is_empty() {
+        return vec![muted_row("No matches in previous sessions")];
+    }
+    let mut rows = Vec::new();
+    let visible = preview_width.map_or(hits.len(), |_| 3);
+    for hit in hits.iter().take(visible) {
+        let role = history_search::role_label(hit.role);
+        // For a title hit the snippet already shows the matching part of the name.
+        let name = hit
+            .session_name
+            .as_deref()
+            .filter(|name| hit.role != SessionSearchRole::Title && !name.trim().is_empty())
+            .map(sanitize_single_line);
+        let snippet = sanitize_single_line(&hit.snippet);
+        if let Some(width) = preview_width {
+            let source = name.as_deref().unwrap_or(role);
+            let label = format!("{} · ", truncate_right(source, width / 3));
+            let remaining = width.saturating_sub(crate::tui::display_width(&label));
+            rows.push(text::line(vec![
+                text::span(theme::fg("muted"), label),
+                text::span(theme::fg("toolOutput"), truncate_right(&snippet, remaining)),
+            ]));
+        } else {
+            let source = name.map_or_else(|| role.to_owned(), |name| format!("{name} · {role}"));
+            rows.push(muted_row(format!(
+                "{source} · {}",
+                format_unix_ms(hit.created_at_ms)
+            )));
+            rows.push(styled_row(theme::fg("toolOutput"), snippet));
+            rows.push(muted_row(format!(
+                "Session {} · Entry {}",
+                hit.session_id, hit.entry_id
+            )));
+        }
+    }
+    rows
 }
 
 pub(super) fn collapsed_search_preview(

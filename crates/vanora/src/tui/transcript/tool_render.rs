@@ -377,6 +377,24 @@ fn tool_title_segments_with(
             segments
         }
         "edit" | "write" => vec![name(&detail.name), path()],
+        "session_search" => {
+            let mut segments = vec![name(&detail.name)];
+            if let Some(query) = detail
+                .input
+                .get("query")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|query| !query.is_empty())
+            {
+                segments.push(ToolTitleSegment {
+                    token: "accent",
+                    bold: false,
+                    text: format!(" “{}”", render_value(query)),
+                });
+            }
+            segments.extend(limit(" (limit ", ")"));
+            segments
+        }
         "find" => {
             let mut segments = vec![
                 name("find"),

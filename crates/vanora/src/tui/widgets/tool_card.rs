@@ -30,7 +30,8 @@ use details::{output_shown_lines, render_tool_result_details, tool_result_detail
 use previews::{
     collapsed_bash_preview, collapsed_edit_preview, collapsed_read_preview_state,
     collapsed_search_preview, collapsed_todo_list_preview, collapsed_write_preview,
-    expanded_read_lines, has_edit_diff, more_lines_hint, write_content_lines,
+    expanded_read_lines, has_edit_diff, more_lines_hint, session_search_hits, session_search_rows,
+    write_content_lines,
 };
 
 /// How one call state dresses its card: the frame color and the status icon in the title.
@@ -583,6 +584,16 @@ fn collapsed(
         let (preview, notice) =
             collapsed_search_preview(output_preview, 20, tool_details_key, output_style);
         (None, preview, notice)
+    } else if let Some(hits) = session_search_hits(detail) {
+        let notice = (!hits.is_empty()).then(|| {
+            let count = hits.len();
+            let noun = if count == 1 { "match" } else { "matches" };
+            format!(
+                "{count} {noun} · {} to view",
+                tool_details_key.to_lowercase()
+            )
+        });
+        (None, session_search_rows(&hits, Some(width)), notice)
     } else if detail.name == "write" {
         let (preview, notice) = collapsed_write_preview(detail, tool_details_key);
         (None, preview, notice)
@@ -693,7 +704,10 @@ fn full_body(
         rows.push_styled(card.row("toolOutput"), &sanitize_terminal_text(&input));
         rows.newline();
         let cleaned = clean_card_output(detail);
-        if detail.output.is_some() {
+        if let Some(hits) = session_search_hits(detail) {
+            rows.push_lines(session_search_rows(&hits, None));
+            rows.newline();
+        } else if detail.output.is_some() {
             let (label, label_color) = if detail.is_error {
                 ("tool error", "error")
             } else {

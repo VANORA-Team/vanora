@@ -591,7 +591,7 @@ const RESULTS_TOP: usize = 7;
 const ROLE_WIDTH: usize = 9;
 
 /// A result's role, short enough for its column.
-fn role_label(role: SessionSearchRole) -> &'static str {
+pub(super) fn role_label(role: SessionSearchRole) -> &'static str {
     match role {
         SessionSearchRole::User => "you",
         SessionSearchRole::Assistant => "agent",
