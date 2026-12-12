@@ -933,7 +933,10 @@ fn resolve_google_thinking_level(
         .and_then(Option::as_deref)
         .unwrap_or(thinking_level_name(level));
     let normalized = mapped.to_ascii_lowercase();
-    if matches!(normalized.as_str(), "minimal" | "low" | "medium" | "high") {
+    if matches!(
+        normalized.as_str(),
+        "minimal" | "low" | "medium" | "high" | "xhigh"
+    ) {
         return Ok(normalized);
     }
     bail!(
@@ -953,7 +956,7 @@ fn google_thinking_budget(
             "minimal" => budgets.minimal,
             "low" => budgets.low,
             "medium" => budgets.medium,
-            "high" => budgets.high,
+            "high" | "xhigh" => budgets.high,
             _ => None,
         });
     if let Some(budget) = custom {
@@ -1514,6 +1517,47 @@ mod tests {
             )
             .await;
         (result, events)
+    }
+
+    // The two native endpoints have independent thinking-level validation paths.
+    // Confirm that the highest advertised level reaches both on the wire.
+    #[tokio::test]
+    async fn gemini_xhigh_reaches_both_native_endpoints() -> Result<()> {
+        for provider in ["google", "google-vertex"] {
+            let transport = Arc::new(ScriptedTransport::with_responses(vec![(
+                200,
+                stream_body("STOP"),
+            )]));
+            let client = crate::runtime::provider::ProviderClient::new(
+                provider.parse()?,
+                None,
+                "gemini-4-hydrogen",
+                "test-key".to_owned(),
+                Some("https://example.test".to_owned()),
+                None,
+                None,
+            )?;
+            client
+                .complete(
+                    &[Message::User("go".to_owned())],
+                    "",
+                    &[],
+                    &ProviderRequestOptions {
+                        reasoning: Some(ThinkingLevel::Xhigh),
+                        http_transport: Some(transport.clone()),
+                        ..Default::default()
+                    },
+                    &mut |_| Ok(()),
+                )
+                .await?;
+            let requests = transport.requests.lock().unwrap();
+            let body: Value = serde_json::from_slice(requests[0].body.as_deref().unwrap())?;
+            assert_eq!(
+                body["generationConfig"]["thinkingConfig"]["thinkingLevel"], "XHIGH",
+                "{provider}"
+            );
+        }
+        Ok(())
     }
 
     #[tokio::test]

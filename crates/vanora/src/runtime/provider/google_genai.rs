@@ -1658,6 +1658,7 @@ pub(super) fn google_explicit_thinking_level(level: GoogleThinkingLevel) -> &'st
         GoogleThinkingLevel::Low => "LOW",
         GoogleThinkingLevel::Medium => "MEDIUM",
         GoogleThinkingLevel::High => "HIGH",
+        GoogleThinkingLevel::Xhigh => "XHIGH",
     }
 }
 
@@ -1725,6 +1726,7 @@ fn resolve_google_thinking_level(
         "low" => Ok("low"),
         "medium" => Ok("medium"),
         "high" => Ok("high"),
+        "xhigh" => Ok("xhigh"),
         _ => bail!("unsupported Google thinking level mapping {level:?} -> {mapped:?}"),
     }
 }
@@ -1735,6 +1737,7 @@ fn google_api_thinking_level(level: &str) -> &'static str {
         "low" => "LOW",
         "medium" => "MEDIUM",
         "high" => "HIGH",
+        "xhigh" => "XHIGH",
         _ => unreachable!("resolved Google thinking level is validated"),
     }
 }
@@ -1749,7 +1752,7 @@ fn google_thinking_budget(
         "minimal" => budgets.minimal,
         "low" => budgets.low,
         "medium" => budgets.medium,
-        "high" => budgets.high,
+        "high" | "xhigh" => budgets.high,
         _ => None,
     });
     if let Some(budget) = custom {
@@ -1770,7 +1773,7 @@ fn google_thinking_budget(
         (Some(budgets), "minimal") => budgets[0],
         (Some(budgets), "low") => budgets[1],
         (Some(budgets), "medium") => budgets[2],
-        (Some(budgets), "high") => budgets[3],
+        (Some(budgets), "high" | "xhigh") => budgets[3],
         _ => -1,
     }
 }

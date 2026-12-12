@@ -271,6 +271,8 @@ pub enum GoogleThinkingLevel {
     Medium,
     /// High Gemini 3 thinking effort.
     High,
+    /// Extra-high effort for Gemini models that support it.
+    Xhigh,
 }
 
 /// Google-specific thinking controls corresponding to Pi's Google adapter options.
