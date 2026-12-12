@@ -75,6 +75,14 @@ pub(crate) struct OpenAiProvider {
 }
 
 impl OpenAiProvider {
+    fn request_api_key<'a>(&'a self, options: &'a ProviderRequestOptions) -> &'a str {
+        options
+            .api_key
+            .as_ref()
+            .map(super::SecretString::expose_secret)
+            .unwrap_or(&self.api_key)
+    }
+
     pub(super) fn supports_server_compaction(&self) -> bool {
         if self.provider == super::VANORA_PROVIDER_ID {
             return self
@@ -100,9 +108,9 @@ impl OpenAiProvider {
                 .is_some_and(|minor| minor >= 2)
     }
 
-    pub(super) fn supports_inline_compaction(&self) -> bool {
+    pub(super) fn supports_inline_compaction(&self, options: &ProviderRequestOptions) -> bool {
         self.supports_server_compaction()
-            && (self.provider != "openai" || self.api_key.starts_with("sk-"))
+            && (self.provider != "openai" || self.request_api_key(options).starts_with("sk-"))
             && !self.inline_compaction_rejected.load(Ordering::Relaxed)
             && !self
                 .compat
@@ -119,12 +127,7 @@ impl OpenAiProvider {
         tools: &[ToolSpec],
         options: &ProviderRequestOptions,
     ) -> Result<ServerCompaction> {
-        let api_key = options
-            .api_key
-            .as_ref()
-            .map(super::SecretString::expose_secret)
-            .unwrap_or(&self.api_key);
-        if self.provider == "openai" && !api_key.starts_with("sk-") {
+        if self.provider == "openai" && !self.request_api_key(options).starts_with("sk-") {
             bail!("OpenAI server compaction requires an API key");
         }
         // Compact the complete input without replacing the conversation's
@@ -176,11 +179,7 @@ impl OpenAiProvider {
         &self,
         options: &ProviderRequestOptions,
     ) -> Option<String> {
-        let api_key = options
-            .api_key
-            .as_ref()
-            .map(crate::runtime::provider::SecretString::expose_secret)
-            .unwrap_or(&self.api_key);
+        let api_key = self.request_api_key(options);
         let is_chatgpt_sign_in = is_chatgpt_sign_in(
             &self.provider,
             &self.base_url,
@@ -230,11 +229,7 @@ impl OpenAiProvider {
         on_text: &mut TextCallback<'_>,
         on_stream_event: &mut StreamEventCallback<'_>,
     ) -> Result<Completion> {
-        let api_key = options
-            .api_key
-            .as_ref()
-            .map(crate::runtime::provider::SecretString::expose_secret)
-            .unwrap_or(&self.api_key);
+        let api_key = self.request_api_key(options);
         // Pi resolves the client key before it builds the payload or invokes
         // onPayload. Keep the same ordering so a missing credential cannot
         // run a request hook before the call fails.
@@ -470,7 +465,7 @@ impl OpenAiProvider {
             "store": false
         });
         if let Some(ResponsesCompactionMode::Inline { threshold }) = options.responses_compaction
-            && self.supports_inline_compaction()
+            && self.supports_inline_compaction(options)
             && !is_chatgpt_sign_in
         {
             request_body["context_management"] =

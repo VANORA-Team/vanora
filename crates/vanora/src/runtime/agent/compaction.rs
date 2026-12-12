@@ -129,7 +129,8 @@ pub(super) async fn compact_if_needed<P>(
 where
     P: FnMut(&Message) -> Result<()> + ?Sized,
 {
-    if !enabled || inline_threshold(provider, settings, trigger_percent).is_some() {
+    if !enabled || inline_threshold(provider, request_options, settings, trigger_percent).is_some()
+    {
         return Ok(CompactionOutcome::Unchanged);
     }
     let threshold = compaction_threshold(provider.context_window(), settings, trigger_percent);
@@ -286,6 +287,7 @@ fn compaction_threshold(
 
 pub(super) fn inline_threshold(
     provider: &ProviderClient,
+    options: &ProviderRequestOptions,
     settings: super::CompactionSettings,
     trigger_percent: Option<u8>,
 ) -> Option<u64> {
@@ -293,7 +295,7 @@ pub(super) fn inline_threshold(
     // existing threshold check for a smaller configured value.
     const MIN_INLINE_THRESHOLD: u64 = 1_000;
     let threshold = compaction_threshold(provider.context_window(), settings, trigger_percent);
-    (threshold >= MIN_INLINE_THRESHOLD && provider.supports_inline_compaction())
+    (threshold >= MIN_INLINE_THRESHOLD && provider.supports_inline_compaction(options))
         .then_some(threshold)
 }
 

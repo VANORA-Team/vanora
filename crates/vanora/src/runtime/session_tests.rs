@@ -856,6 +856,34 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    // Only the effective credential can enable inline compaction. Configured
+    // gateways and the manual checkpoint case do not exercise key overrides.
+    #[tokio::test]
+    async fn openai_inline_compaction_follows_the_request_key() -> Result<()> {
+        use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
+
+        let directory = tempfile::tempdir()?;
+        let mut config = run_config(directory.path());
+        config.model = "gpt-5.2".into();
+        config.base_url = Some("https://api.openai.com/v1".into());
+        config.request_options.api_key = Some("sk-fixture".to_owned().into());
+        let event =
+            json!({"type":"response.completed","response":{"id":"resp_ok","status":"completed"}});
+        let transport = MockTransport::with_responses(vec![MockResponse::new(
+            200,
+            format!("data: {event}\n\n"),
+        )]);
+        config.request_options.http_transport = Some(transport.clone());
+        let mut session = AgentSession::new(config)?;
+        session.set_auto_compaction_enabled(true)?;
+        session.prompt("first".into(), &mut |_| Ok(())).await?;
+        assert_eq!(
+            transport.request_body(0)["context_management"][0]["type"],
+            "compaction"
+        );
+        Ok(())
+    }
+
     // A model with in-band tool declarations must see them again after the
     // checkpoint. The inline compaction fixture above uses top-level tools.
     #[tokio::test]

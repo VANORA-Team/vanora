@@ -1270,9 +1270,9 @@ impl ProviderClient {
         }
     }
 
-    pub(crate) fn supports_inline_compaction(&self) -> bool {
+    pub(crate) fn supports_inline_compaction(&self, options: &ProviderRequestOptions) -> bool {
         matches!(self.adapter.as_ref(), ProviderAdapter::OpenAiResponses(provider)
-            if provider.supports_inline_compaction())
+            if provider.supports_inline_compaction(options))
     }
 
     /// Run the provider's native server-side context compaction, if it has one.

@@ -1220,6 +1220,7 @@ async fn run_prompt_body(
             .then(|| {
                 compaction::inline_threshold(
                     provider,
+                    request_options,
                     compaction_settings,
                     compaction_trigger_percent,
                 )
