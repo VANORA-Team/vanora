@@ -17,6 +17,30 @@ pub(crate) fn coerce_tool_arguments(schema: &Value, input: &Value) -> Value {
     coerce_value(schema, input)
 }
 
+/// Strict providers require every optional field and use null for omissions.
+/// The static shell definition lacks the session's resource fields. Remove
+/// only their placeholders so unknown names and malformed values still reach
+/// the authorization gate unchanged.
+pub(super) fn omit_null_sandbox_options(input: &mut Value) {
+    fn omit(object: &mut Value, names: &[&str]) {
+        if let Some(fields) = object.as_object_mut() {
+            fields.retain(|key, value| !value.is_null() || !names.contains(&key.as_str()));
+        }
+    }
+
+    omit(input, &["additionalPermissions"]);
+    let Some(extra) = input.get_mut("additionalPermissions") else {
+        return;
+    };
+    omit(extra, &["fileSystem", "network"]);
+    if let Some(files) = extra.get_mut("fileSystem") {
+        omit(files, &["readRoots", "writeRoots"]);
+    }
+    if let Some(network) = extra.get_mut("network") {
+        omit(network, &["domains"]);
+    }
+}
+
 fn schema_types(schema: &Value) -> Vec<&str> {
     match schema.get("type") {
         Some(Value::String(kind)) => vec![kind.as_str()],

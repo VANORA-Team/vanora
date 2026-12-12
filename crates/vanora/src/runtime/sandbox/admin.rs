@@ -6,11 +6,13 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
+use serde_json::Value;
 
 use super::{
     OS_SANDBOX_DISABLED, OS_SANDBOX_DISABLED_MESSAGE, SandboxExecutorConfig, SandboxPaths,
-    SandboxSettings, linux_runtime,
-    runtime::{self, Overrides},
+    SandboxSettings,
+    resources::{SandboxAuthority, backend_name},
+    runtime,
 };
 use crate::runtime::permissions::SandboxMode;
 
@@ -44,6 +46,8 @@ pub struct SandboxStatus {
     pub runtime_builtin: bool,
     /// Features reported by the local sandbox backend.
     pub features: Vec<String>,
+    /// Present only after a successful probe of the configured sandbox.
+    pub capabilities: Option<Value>,
     pub tool_roots: Vec<String>,
     pub problem: Option<Problem>,
 }
@@ -54,6 +58,55 @@ fn markdown_cell(text: &str) -> String {
 
 fn code(text: &str) -> String {
     format!("`{}`", text.replace('`', "'"))
+}
+
+fn enabled_features(flags: &Value) -> Vec<String> {
+    flags
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, value)| value.as_bool() == Some(true))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn capability_rows(capabilities: &Value) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    if let Some(version) = capabilities["policyVersion"].as_str() {
+        rows.push(("Policy version", version.to_owned()));
+    }
+    let effective = &capabilities["effective"];
+    if let Some(mode) = effective["mode"].as_str() {
+        rows.push(("Effective mode", mode.to_owned()));
+    }
+    if let Some(network) = effective["network"].as_str() {
+        rows.push(("Effective network", network.to_owned()));
+    }
+    if let Some(count) = effective["toolRootCount"].as_u64() {
+        rows.push(("Active tool roots", count.to_string()));
+    }
+    if capabilities["requestable"].is_object() {
+        let requested = enabled_features(&capabilities["requestable"]);
+        rows.push((
+            "Requestable",
+            if requested.is_empty() {
+                "none".to_owned()
+            } else {
+                requested.join(", ")
+            },
+        ));
+    }
+    if let Some(limitations) = capabilities["limitations"].as_array() {
+        let text = limitations
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !text.is_empty() {
+            rows.push(("Limitations", text));
+        }
+    }
+    rows
 }
 
 impl SandboxStatus {
@@ -73,9 +126,6 @@ impl SandboxStatus {
         if !self.enabled {
             if cfg!(target_os = "android") {
                 return "Sandbox off on Android (app isolation only)".to_owned();
-            }
-            if cfg!(target_os = "macos") {
-                return "Sandbox off on macOS (temporarily disabled)".to_owned();
             }
             return "Sandbox off (unconfined)".to_owned();
         }
@@ -101,6 +151,7 @@ impl SandboxStatus {
                     None => platform.to_owned(),
                 },
             ),
+            ("Backend", backend_name().to_owned()),
             ("Workspace", code(&self.workspace.display().to_string())),
             ("Settings", code(&self.settings_file.display().to_string())),
             (
@@ -123,8 +174,12 @@ impl SandboxStatus {
                 "Runtime",
                 if OS_SANDBOX_DISABLED {
                     "unavailable"
+                } else if cfg!(target_os = "macos") {
+                    "/usr/bin/sandbox-exec"
+                } else if cfg!(windows) {
+                    "Microsoft MXC SDK"
                 } else if self.runtime_builtin {
-                    "built-in"
+                    "built-in launcher with /usr/bin/bwrap"
                 } else {
                     "external"
                 }
@@ -132,7 +187,10 @@ impl SandboxStatus {
             ),
         ];
         if !self.features.is_empty() {
-            rows.push(("Features", self.features.join(", ")));
+            rows.push(("Supported", self.features.join(", ")));
+        }
+        if let Some(capabilities) = &self.capabilities {
+            rows.extend(capability_rows(capabilities));
         }
         rows.push((
             "Tool roots",
@@ -185,6 +243,7 @@ impl SandboxStatus {
         crate::protocol::SandboxHostStatus {
             markdown: self.to_markdown(),
             headline: self.headline(),
+            capabilities: self.capabilities.clone(),
         }
     }
 
@@ -205,7 +264,6 @@ impl SandboxStatus {
 pub struct SandboxAdmin {
     settings: SandboxSettings,
     settings_file: PathBuf,
-    overrides: Overrides,
 }
 
 impl SandboxAdmin {
@@ -219,14 +277,12 @@ impl SandboxAdmin {
                     ..SandboxSettings::default()
                 },
                 settings_file: paths.config_file.clone(),
-                overrides: Overrides::default(),
             });
         }
         let (settings, settings_file) = SandboxSettings::load_from_paths(&paths)?;
         Ok(Self {
             settings,
             settings_file,
-            overrides: Overrides::from_environment(),
         })
     }
 
@@ -243,8 +299,9 @@ impl SandboxAdmin {
             enabled: self.settings.enabled,
             mode: self.settings.mode,
             network_request: self.settings.requested_network(),
-            runtime_builtin: cfg!(windows) || linux_runtime::has_builtin_linux_runner(),
+            runtime_builtin: agent_sandbox::runtime_builtin(),
             features: Vec::new(),
+            capabilities: None,
             tool_roots: self.settings.tool_roots.clone(),
             problem: None,
         };
@@ -263,35 +320,32 @@ impl SandboxAdmin {
             status.problem = None;
         } else if status.problem.is_none() {
             match self.probe(workspace).await {
-                Ok(true) => {
-                    status.features.push("read-only".to_owned());
-                    if cfg!(windows) {
-                        status.features.push("AppContainer".to_owned());
-                    }
+                Ok(authority) => {
+                    let capabilities = authority.host_capabilities();
+                    status.features = enabled_features(&capabilities["supported"]);
+                    status.capabilities = Some(capabilities);
                 }
-                Ok(false) if status.mode == SandboxMode::ReadOnly => {
-                    status.problem =
-                        Some(Problem::new("the sandbox does not support read-only mode"));
-                }
-                Ok(false) => {}
                 Err(error) => status.problem = Some(Problem::new(format!("{error:#}"))),
             }
         }
         status
     }
 
-    async fn probe(&self, workspace: &Path) -> Result<bool> {
+    async fn probe(&self, workspace: &Path) -> Result<SandboxAuthority> {
         let config = SandboxExecutorConfig::from_settings(
             std::path::absolute(workspace).context("resolve sandbox workspace")?,
             self.settings.clone(),
             self.settings_file.clone(),
-            &self.overrides,
             false,
         );
         let mode = self.settings.mode;
         tokio::time::timeout(
             PROBE_TIMEOUT,
-            tokio::task::spawn_blocking(move || config.probe_sandbox(mode)),
+            tokio::task::spawn_blocking(move || {
+                let authority = SandboxAuthority::resolve(config)?;
+                authority.probe(mode)?;
+                Ok(authority)
+            }),
         )
         .await
         .context("sandbox readiness check timed out")?
@@ -299,71 +353,75 @@ impl SandboxAdmin {
     }
 }
 
-#[cfg(all(test, any(windows, target_os = "linux")))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn admin_in(dir: &Path, settings: &str) -> SandboxAdmin {
-        let paths = SandboxPaths {
-            config_file: dir.join("sandbox.json"),
-            legacy_config_file: dir.join("agent").join("sandbox.json"),
-        };
-        std::fs::write(&paths.config_file, settings).unwrap();
-        let (settings, settings_file) = SandboxSettings::load_from_paths(&paths).unwrap();
-        SandboxAdmin {
-            settings,
-            settings_file,
-            overrides: Overrides::default(),
-        }
-    }
-
-    #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn linux_status_and_executor_reject_a_missing_or_non_executable_runner() -> Result<()> {
-        if linux_runtime::has_builtin_linux_runner() {
+    async fn status_and_executor_reject_invalid_tool_roots() -> Result<()> {
+        if OS_SANDBOX_DISABLED {
             return Ok(());
         }
         let directory = tempfile::tempdir()?;
-        let mut admin = admin_in(directory.path(), "{}");
-        let runner = directory.path().join("linux-sandbox-runner");
-        admin.settings.runner_path = Some(runner.clone());
-
-        for message in ["not usable", "not executable"] {
-            let status = admin.status(directory.path()).await;
-            assert!(!status.is_ready());
-            let problem = status.problem.expect("the runner failed preflight");
-            assert!(problem.reason.contains(message), "{problem:?}");
-
-            let config = SandboxExecutorConfig::from_settings(
-                directory.path().to_owned(),
-                admin.settings.clone(),
-                admin.settings_file.clone(),
-                &admin.overrides,
-                false,
-            );
-            let error = super::super::SandboxCommandExecutor::with_config(config)
-                .expect_err("the same runner must fail executor construction");
-            assert!(format!("{error:#}").ends_with(&problem.reason), "{error:#}");
-            std::fs::write(&runner, b"runner")?;
-        }
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace)?;
+        let admin = SandboxAdmin {
+            settings_file: directory.path().join("sandbox.json"),
+            settings: SandboxSettings {
+                tool_roots: vec!["relative".into()],
+                ..Default::default()
+            },
+        };
+        let status = admin.status(&workspace).await;
+        assert!(!status.is_ready());
+        assert!(status.report().capabilities.is_none());
+        let config = SandboxExecutorConfig::from_settings(
+            workspace,
+            admin.settings,
+            admin.settings_file,
+            false,
+        );
+        let error = super::super::SandboxCommandExecutor::with_config(config).unwrap_err();
+        assert_eq!(format!("{error:#}"), status.problem.unwrap().reason);
         Ok(())
     }
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn windows_status_probes_app_container_without_a_service() -> Result<()> {
-        let home = std::env::var_os("USERPROFILE").context("missing USERPROFILE")?;
-        let dir = tempfile::tempdir_in(home)?;
-        let admin = admin_in(dir.path(), "{}");
-        let status = admin.status(dir.path()).await;
+    async fn windows_mxc_status_probes_process_container() -> Result<()> {
+        let dir =
+            tempfile::tempdir_in(std::env::var_os("USERPROFILE").context("missing USERPROFILE")?)?;
+        let admin = SandboxAdmin {
+            settings: SandboxSettings::default(),
+            settings_file: dir.path().join("sandbox.json"),
+        };
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace)?;
+        let support = agent_sandbox::Sandbox::probe(&agent_sandbox::SandboxConfig::new(&workspace));
+        let status = admin.status(&workspace).await;
+        if let Err(error) = support {
+            assert_eq!(
+                error.stage,
+                agent_sandbox::HostErrorStage::BackendUnavailable
+            );
+            assert!(
+                error
+                    .message
+                    .contains("MXC v1.2.0 requires a supported Windows 11 client"),
+                "{error}"
+            );
+            assert!(!status.is_ready());
+            let problem = status.problem.context("expected Windows platform error")?;
+            assert!(problem.reason.contains(&error.message), "{problem:?}");
+            return Ok(());
+        }
         assert!(status.is_ready(), "{:?}", status.problem);
-        assert!(
-            status
-                .features
-                .iter()
-                .any(|feature| feature == "AppContainer")
-        );
-        assert!(status.runtime_builtin);
+        let capabilities = status
+            .report()
+            .capabilities
+            .context("missing probe capabilities")?;
+        assert_eq!(capabilities["backend"], "mxc-process-container");
+        assert_eq!(capabilities["supported"]["domains"], false);
         Ok(())
     }
 }

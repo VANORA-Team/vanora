@@ -367,7 +367,8 @@ struct ChannelArgs {
     version,
     about = "Inspect the OS sandbox that confines shell commands",
     long_about = "Inspect the OS sandbox that confines shell commands. \
-                  Windows runs commands in a user AppContainer. Linux uses the built-in namespace runner. \
+                  Linux uses Bubblewrap and seccomp. macOS uses Seatbelt. \
+                  Supported Windows 11 hosts use Microsoft MXC ProcessContainer. \
                   Settings live in ~/.vanora/sandbox.json."
 )]
 struct SandboxArgs {
@@ -431,6 +432,8 @@ async fn run_sandbox_command_inner(args: SandboxArgs) -> Result<ExitCode> {
                         "enabled": status.enabled,
                         "isReady": status.is_ready(),
                         "mode": status.mode.to_string(),
+                        "networkRequest": status.network_request,
+                        "capabilities": status.capabilities,
                         "summary": status.headline(),
                         "details": status.to_text(),
                         "markdown": status.to_markdown(),
@@ -472,15 +475,7 @@ fn install_tls_crypto_provider() {
 
 /// Runs the `vanora` binary and returns the process exit code.
 pub fn main() -> ExitCode {
-    // The Linux runner dispatches before any threads are spawned so
-    // `unshare(CLONE_NEWUSER)` and `fork()` stay single-threaded.
-    #[cfg(target_os = "linux")]
-    {
-        if crate::runtime::is_linux_sandbox_runner_invocation() {
-            std::process::exit(agent_sandbox::programs::runner::main());
-        }
-        crate::runtime::register_builtin_linux_runner();
-    }
+    agent_sandbox::init();
     diagnostics::install();
     install_tls_crypto_provider();
     let cli = thread::Builder::new()

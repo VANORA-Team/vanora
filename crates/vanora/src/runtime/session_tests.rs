@@ -258,7 +258,7 @@ mod session_initialization_tests {
     }
 
     // This test requires a writable workspace sandbox.
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[tokio::test]
     async fn task_file_tools_use_the_private_checkout_from_a_nested_directory() -> Result<()> {
         use crate::runtime::{model::ToolCall, tools};
@@ -987,9 +987,49 @@ mod session_initialization_tests {
         assert!(*tokens > 0, "the prompt and the instructions count");
     }
 
-    #[cfg(not(any(target_os = "linux", windows)))]
+    // Native backend tests do not exercise the session's initial executor
+    // or the way a permission change affects the next manual command.
+    #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn macos_and_android_start_with_local_shell_and_honor_restrictions() -> Result<()> {
+    async fn macos_manual_commands_follow_the_session_sandbox() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let workspace = directory.path().join("project");
+        std::fs::create_dir(&workspace)?;
+        let mut config = run_config(&workspace);
+        config.permission_mode = PermissionMode::startup_default();
+        let mut session = AgentSession::new(config)?;
+        let first = session
+            .rpc_bash_execution_handle()
+            .start(
+                "if printf leak > ../outside; then exit 1; fi; printf original > result",
+                false,
+            )
+            .execute_and_record(&mut |_| Ok(()))
+            .await?;
+        assert_eq!(first.exit_code, Some(0), "{}", first.output);
+        assert!(!directory.path().join("outside").exists());
+
+        session.set_permission_preset(PermissionPreset::ReadOnly)?;
+        let next = session
+            .rpc_bash_execution_handle()
+            .start(
+                "if printf changed > result; then exit 1; fi; cat result",
+                false,
+            )
+            .execute_and_record(&mut |_| Ok(()))
+            .await?;
+        assert_eq!(next.exit_code, Some(0), "{}", next.output);
+        assert!(next.output.contains("original"), "{}", next.output);
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("result"))?,
+            "original"
+        );
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    #[tokio::test]
+    async fn hosts_without_a_sandbox_start_with_local_shell_and_honor_restrictions() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let mut config = run_config(directory.path());
         config.permission_mode = PermissionMode::startup_default();

@@ -470,7 +470,7 @@ impl AgentSession {
         snapshot: SessionSnapshot,
         persistence: Persistence,
         explicit_tool_dir: bool,
-        host_task_checkout: Option<PathBuf>,
+        host_task_checkout: Option<super::session_config::HostTaskCheckout>,
     ) -> Result<Self> {
         apply_session_working_directory(&mut config, &snapshot, persistence.id, explicit_tool_dir);
         let session_name = snapshot.display_name().map(str::to_owned);
@@ -492,9 +492,7 @@ impl AgentSession {
         ) = decode_persisted_session(&snapshot)?;
 
         let mut start = config.with_session_defaults(settings);
-        if let Some(checkout) = host_task_checkout {
-            start = start.with_host_task_checkout(checkout);
-        }
+        start.host_task_checkout = host_task_checkout;
         let mut session = Self::new(start)?;
         let selection_changed = requested_selection != ThinkingSelection::Unspecified
             && session.thinking_selection() != persisted_selection;

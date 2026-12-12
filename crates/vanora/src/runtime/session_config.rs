@@ -294,13 +294,32 @@ pub struct RunConfig {
 pub struct SessionStartConfig {
     pub(crate) runtime: RunConfig,
     pub(crate) defaults: SessionDefaults,
-    pub(crate) host_task_checkout: Option<PathBuf>,
+    pub(crate) host_task_checkout: Option<HostTaskCheckout>,
+}
+
+/// Only the host task manager can designate a private snapshot. An
+/// approved existing directory keeps the ordinary workspace protections.
+#[derive(Clone)]
+pub(crate) struct HostTaskCheckout {
+    pub(crate) path: PathBuf,
+    pub(crate) managed: bool,
 }
 
 impl SessionStartConfig {
     /// Bound project context discovery to the delegated task's checkout.
     pub fn with_host_task_checkout(mut self, checkout: impl Into<PathBuf>) -> Self {
-        self.host_task_checkout = Some(checkout.into());
+        self.host_task_checkout = Some(HostTaskCheckout {
+            path: checkout.into(),
+            managed: false,
+        });
+        self
+    }
+
+    pub(crate) fn with_managed_host_checkout(mut self, checkout: &std::path::Path) -> Self {
+        self.host_task_checkout = Some(HostTaskCheckout {
+            path: checkout.to_owned(),
+            managed: true,
+        });
         self
     }
 }

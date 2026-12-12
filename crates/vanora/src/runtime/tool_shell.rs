@@ -2,7 +2,7 @@
 //!
 //! Unix runs `bash -lc`. Local Windows sessions prefer Git Bash or another
 //! native Windows bash and fall back to Windows PowerShell. Windows
-//! AppContainer sessions use Windows PowerShell, including for escalations
+//! MXC sessions use Windows PowerShell, including for escalations
 //! approved by the user, so a retried command keeps its syntax.
 //!
 //! A Windows bash is an MSYS2 program, which reads its command line with
@@ -32,7 +32,7 @@ pub(crate) enum ToolShellKind {
     /// A Windows `bash.exe`, such as Git Bash, run with `-c`.
     #[cfg_attr(not(windows), allow(dead_code))]
     WindowsBash,
-    /// Windows PowerShell (`powershell.exe`) for AppContainer and local fallback.
+    /// Windows PowerShell (`powershell.exe`) for MXC and local fallback.
     #[cfg_attr(not(windows), allow(dead_code))]
     WindowsPowerShell,
 }
@@ -63,8 +63,8 @@ const WINDOWS_BASH_SCRIPT: &str = r#"eval "unset VANORA_SHELL_COMMAND; $VANORA_S
 /// without a console cannot change its encoding and keeps the code page.
 const POWERSHELL_UTF8_PREFIX: &str = "$OutputEncoding=[Text.UTF8Encoding]::new($false);try{[Console]::OutputEncoding=$OutputEncoding}catch{};";
 const POWERSHELL_SYNTAX: &str = "PowerShell 5.1 separates commands with `;` and does not support `&&` or `||`. Environment assignments use `$env:NAME = \"value\"`. Cmdlets include Get-ChildItem.";
-const APPCONTAINER_SHELL: &str =
-    "Windows AppContainer sessions use Windows PowerShell 5.1, including for approved escalations.";
+const MXC_SHELL: &str =
+    "Windows MXC sessions use Windows PowerShell 5.1, including for approved escalations.";
 
 /// `CREATE_NO_WINDOW`: the process gets a console of its own, without a
 /// window, instead of sharing Vanora's.
@@ -99,7 +99,7 @@ impl ToolShell {
     pub(crate) fn for_confinement(confinement: CommandConfinement) -> &'static Self {
         #[cfg(windows)]
         if confinement.is_sandboxed() {
-            // MSYS initializes shared objects outside the AppContainer namespace.
+            // Use the same native shell as the MXC capability probe.
             static SHELL: OnceLock<ToolShell> = OnceLock::new();
             return SHELL.get_or_init(|| Self {
                 kind: ToolShellKind::WindowsPowerShell,
@@ -260,7 +260,7 @@ impl ToolShell {
     pub(crate) fn bash_tool_summary(&self) -> String {
         let mut summary = match self.kind {
             ToolShellKind::WindowsBash => format!(
-                "Run a shell command in the working directory. {APPCONTAINER_SHELL} {POWERSHELL_SYNTAX} An unconfined session uses {}.",
+                "Run a shell command in the working directory. {MXC_SHELL} {POWERSHELL_SYNTAX} An unconfined session uses {}.",
                 self.shell_on_platform()
             ),
             ToolShellKind::WindowsPowerShell => format!(
@@ -283,7 +283,7 @@ impl ToolShell {
     pub(crate) fn system_prompt_sentence(&self) -> String {
         let mut sentence = match self.kind {
             ToolShellKind::WindowsBash => format!(
-                "Shell commands run with that directory as their current directory. {APPCONTAINER_SHELL} {POWERSHELL_SYNTAX} An unconfined session uses {}.",
+                "Shell commands run with that directory as their current directory. {MXC_SHELL} {POWERSHELL_SYNTAX} An unconfined session uses {}.",
                 self.shell_on_platform()
             ),
             ToolShellKind::WindowsPowerShell => format!(

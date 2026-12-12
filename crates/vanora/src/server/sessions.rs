@@ -752,9 +752,11 @@ fn user_data_directory() -> PathBuf {
 }
 
 fn host_task_sandbox_ceiling(mode: SandboxMode) -> SandboxMode {
-    // The Windows broker can reuse a parent's writable grant. Hosts without
-    // a command sandbox cannot confine workspace-write shell commands at all.
-    if cfg!(windows) || crate::runtime::OS_SANDBOX_DISABLED || mode == SandboxMode::ReadOnly {
+    // Preserve the existing read-only ceiling for delegated Windows and macOS tasks.
+    if cfg!(any(windows, target_os = "macos"))
+        || crate::runtime::OS_SANDBOX_DISABLED
+        || mode == SandboxMode::ReadOnly
+    {
         SandboxMode::ReadOnly
     } else {
         SandboxMode::WorkspaceWrite
@@ -1303,10 +1305,12 @@ impl SessionManager {
             .workspace_resource_options
             .load_for_host_task(workspace, task.request.trust_workspace)
             .await?;
-        let config = self
-            .start_config(runtime, Some(&resources))
-            .await?
-            .with_host_task_checkout(Path::new(&task.checkout));
+        let config = self.start_config(runtime, Some(&resources)).await?;
+        let config = if task.request.execution.is_none() {
+            config.with_managed_host_checkout(Path::new(&task.checkout))
+        } else {
+            config.with_host_task_checkout(Path::new(&task.checkout))
+        };
         // Resource and provider setup may wait; do not launch using a directory
         // that disappeared or was redirected while those operations ran.
         revalidate_task_directory(task, identity)?;

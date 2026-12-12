@@ -983,7 +983,7 @@ mod tests {
     }
 
     // External-directory approval requires a working workspace-write sandbox.
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[tokio::test]
     async fn workflow_edits_an_external_directory_and_reports_each_denial() {
         use crate::runtime::interaction::{

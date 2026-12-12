@@ -273,6 +273,7 @@ pub(crate) fn build_command_executor(
     tool_dir: &Path,
     sandbox_mode: SandboxMode,
     workspace_trusted: bool,
+    managed_host_checkout: bool,
 ) -> Arc<dyn ToolCommandExecutor> {
     match sandbox_mode {
         SandboxMode::DangerFullAccess => Arc::new(LocalToolCommandExecutor::default()),
@@ -282,7 +283,14 @@ pub(crate) fn build_command_executor(
             crate::runtime::sandbox::refuse_restricted_shell_without_sandbox()
         }
         _ => command_executor_from_config(
-            SandboxExecutorConfig::from_environment(tool_dir, workspace_trusted),
+            SandboxExecutorConfig::from_environment(tool_dir, workspace_trusted).map(
+                |mut config| {
+                    if managed_host_checkout {
+                        config.managed_checkout = Some(tool_dir.to_owned());
+                    }
+                    config
+                },
+            ),
             sandbox_mode,
         ),
     }
@@ -321,6 +329,7 @@ fn update_command_confinement(
     executor: &dyn ToolCommandExecutor,
 ) {
     permission.sandbox_active = executor.confinement().is_sandboxed();
+    permission.sandbox_authority = executor.sandbox_authority();
     permission.sandbox_refusal = executor.sandbox_refusal().map(str::to_owned);
 }
 
@@ -364,6 +373,7 @@ pub(crate) fn rebuild_command_executor_for_session(
             host_task_checkout.unwrap_or(tool_dir),
             sandbox_mode,
             workspace_trusted,
+            permission.managed_host_checkout,
         );
         // A plan-mode transition or a change between restricted modes must not
         // silently turn a refusal into unconfined execution.
@@ -385,10 +395,12 @@ pub(crate) struct SessionToolRuntime {
 impl SessionToolRuntime {
     pub(crate) fn new(
         tool_dir: &Path,
-        host_task_checkout: Option<&Path>,
+        checkout: Option<&super::session_config::HostTaskCheckout>,
         axes: crate::runtime::permissions::PermissionAxes,
         workspace_trusted: bool,
     ) -> Result<Self> {
+        let host_task_checkout = checkout.map(|checkout| checkout.path.as_path());
+        let managed_host_checkout = checkout.is_some_and(|checkout| checkout.managed);
         let workspace =
             ToolWorkspace::local_for_session(tool_dir, workspace_trusted, host_task_checkout)?;
         let rules = if workspace_trusted {
@@ -400,10 +412,12 @@ impl SessionToolRuntime {
             host_task_checkout.unwrap_or(tool_dir),
             axes.sandbox_mode,
             workspace_trusted,
+            managed_host_checkout,
         );
         let mut permissions = SessionPermissions::from_axes(axes, rules, false);
         update_command_confinement(&mut permissions, command_executor.as_ref());
         permissions.host_task_checkout = host_task_checkout.map(Path::to_path_buf);
+        permissions.managed_host_checkout = managed_host_checkout;
         let access = permissions.tool_file_access();
         workspace.set_file_access(access.read_outside, access.write_outside);
         Ok(Self {
@@ -438,16 +452,14 @@ impl AgentSession {
                 config.tool_dir.display()
             )
         })?;
-        let host_task_checkout = host_task_checkout
-            .map(|checkout| {
-                checkout
-                    .canonicalize()
-                    .context("resolve Host task checkout")
-            })
-            .transpose()?;
-        if let Some(checkout) = &host_task_checkout {
+        let mut host_task_checkout = host_task_checkout;
+        if let Some(checkout) = &mut host_task_checkout {
+            checkout.path = checkout
+                .path
+                .canonicalize()
+                .context("resolve Host task checkout")?;
             anyhow::ensure!(
-                tool_dir.starts_with(checkout),
+                tool_dir.starts_with(&checkout.path),
                 "working directory must be within the Host task checkout"
             );
         }
@@ -457,10 +469,11 @@ impl AgentSession {
             permissions: permission,
         } = SessionToolRuntime::new(
             &tool_dir,
-            host_task_checkout.as_deref(),
+            host_task_checkout.as_ref(),
             permission_axes_for_config(&config),
             config.workspace_trusted,
         )?;
+        let host_task_checkout = host_task_checkout.map(|checkout| checkout.path);
         let legacy_permission_mode = crate::runtime::tools::permission_mode_for(&permission);
         config.permission_mode = legacy_permission_mode;
         let context_files_enabled = !config.no_context_files;
@@ -1859,15 +1872,15 @@ impl AgentSession {
         if mode == SandboxMode::DangerFullAccess {
             return;
         }
-        // Opening the sandbox talks to the broker synchronously, and a broker
-        // that is starting or stuck must not hold a runtime worker thread.
+        // A platform sandbox probe can block while it starts a restricted process.
         let directory = self
             .host_task_checkout
             .clone()
             .unwrap_or_else(|| self.tool_dir.clone());
         let workspace_trusted = self.workspace_trusted;
+        let managed = self.permission.managed_host_checkout;
         let Ok(executor) = tokio::task::spawn_blocking(move || {
-            build_command_executor(&directory, mode, workspace_trusted)
+            build_command_executor(&directory, mode, workspace_trusted, managed)
         })
         .await
         else {

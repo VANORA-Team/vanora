@@ -81,14 +81,39 @@ pub type ToolCommandFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Sen
 /// Synchronous callback for output observed from a running command.
 pub type ToolCommandOutputCallback<'a> = dyn FnMut(&[u8]) -> Result<()> + Send + 'a;
 
-/// Codex-compatible request to leave the sandbox for one command.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// A sandbox decision attached to a single command by the tool gate.
+#[derive(Clone, Debug, Default)]
 pub enum SandboxPermissions {
     /// Use the session sandbox.
     #[default]
     UseDefault,
+    /// An immutable grant that remains inside the sandbox.
+    WithAdditionalPermissions(Arc<super::sandbox::resources::ScopedGrant>),
     /// Run outside the sandbox after an approval.
     RequireEscalated,
+}
+
+impl SandboxPermissions {
+    pub(crate) fn is_escalated(&self) -> bool {
+        match self {
+            Self::UseDefault | Self::WithAdditionalPermissions(_) => false,
+            Self::RequireEscalated => true,
+        }
+    }
+
+    pub(crate) fn grant(&self) -> Option<Arc<super::sandbox::resources::ScopedGrant>> {
+        match self {
+            Self::WithAdditionalPermissions(grant) => Some(Arc::clone(grant)),
+            Self::RequireEscalated | Self::UseDefault => None,
+        }
+    }
+
+    pub(crate) fn require_unscoped(&self) -> Result<()> {
+        if self.grant().is_some() {
+            bail!("capability_unavailable: scoped permissions require the issuing sandbox");
+        }
+        Ok(())
+    }
 }
 
 /// One shell command and the executor-local working directory it should use.
@@ -245,6 +270,11 @@ impl CommandConfinement {
 
 /// Runs shell commands and controls their sessions.
 pub trait ToolCommandExecutor: Send + Sync {
+    /// Only the native executor can bind approvals to an effective host policy.
+    fn sandbox_authority(&self) -> Option<Arc<super::sandbox::resources::SandboxAuthority>> {
+        None
+    }
+
     /// What this executor actually enforces for the commands it runs.
     ///
     /// The session trusts this report instead of a hand-written flag, so an
@@ -881,6 +911,7 @@ impl ToolCommandExecutor for LocalToolCommandExecutor {
         desktop: Option<(&'a DesktopLaunch, &'a CancellationToken)>,
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
         Box::pin(async move {
+            request.sandbox_permissions.require_unscoped()?;
             if request.tty {
                 return self.start_pty_session(request, desktop).await;
             }
@@ -1940,6 +1971,7 @@ async fn execute_local_command_stream<'a>(
     on_output: Option<&'a mut ToolCommandOutputCallback<'a>>,
     strip_sensitive_env: bool,
 ) -> Result<CollectedChildOutput> {
+    request.sandbox_permissions.require_unscoped()?;
     let mut command = shell_command(shell, &request.command);
     if strip_sensitive_env {
         crate::runtime::privacy::strip_sensitive_env(&mut command);

@@ -62,8 +62,7 @@ pub(super) fn resolve_interaction(
     match entry.get().request.kind() {
         kind @ InteractionKind::Permission { .. } if kind.is_owner_only() && !auth.is_owner => {
             return Err(
-                "permission denied: only the Host Owner may approve high-risk actions in a multi-user session"
-                    .to_owned(),
+                "permission denied: only the Host Owner may approve this request".to_owned(),
             );
         }
         InteractionKind::PlanApproval { .. } if multi_user_privacy && !auth.is_owner => {

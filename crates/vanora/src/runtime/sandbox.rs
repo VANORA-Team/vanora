@@ -10,13 +10,11 @@
 //! silently running them without confinement.
 
 pub mod admin;
-mod linux_runtime;
 mod pool;
+pub(crate) mod resources;
+use resources::{SandboxAuthority, ScopedGrant};
 mod runtime;
 mod windows;
-
-#[cfg(target_os = "linux")]
-pub use linux_runtime::{is_linux_sandbox_runner_invocation, register_builtin_linux_runner};
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -27,7 +25,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use agent_sandbox::{
@@ -40,10 +38,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::runtime::{
     tool_command::{
-        CommandConfinement, DesktopLaunch, LocalToolCommandExecutor, SandboxPermissions,
-        ToolCommandCompletion, ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput,
-        ToolCommandOutputCallback, ToolCommandRequest, ToolCommandSessionSnapshot,
-        ToolCommandSessionStart, ToolCommandSessionStatus,
+        CommandConfinement, DesktopLaunch, LocalToolCommandExecutor, ToolCommandCompletion,
+        ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput, ToolCommandOutputCallback,
+        ToolCommandRequest, ToolCommandSessionSnapshot, ToolCommandSessionStart,
+        ToolCommandSessionStatus,
     },
     tool_fs::ToolPath,
     tool_shell::ToolShell,
@@ -59,35 +57,27 @@ const SESSION_WRITE_WAIT: Duration = Duration::from_secs(1);
 
 use crate::runtime::permissions::SandboxMode;
 use pool::SandboxPool;
-use runtime::Overrides;
 
 // Only hosts with a command sandbox can enforce workspace-write. A failed
 // sandbox probe on a supported host must never change its startup permissions.
-pub(crate) const OS_SANDBOX_DISABLED: bool = !cfg!(any(target_os = "linux", windows));
+pub(crate) const OS_SANDBOX_DISABLED: bool =
+    !cfg!(any(target_os = "linux", target_os = "macos", windows));
 pub(crate) const OS_SANDBOX_DISABLED_MESSAGE: &str = if cfg!(target_os = "android") {
     "Android provides app isolation only. Vanora cannot sandbox individual commands"
-} else if cfg!(target_os = "macos") {
-    "OS sandbox is temporarily disabled on macOS"
 } else {
     "No OS sandbox is available on this platform"
 };
 
 /// `~/.vanora/sandbox.json` as read by this executor.
-///
-/// The sandbox runner reads the same file for `toolRoots`; the other fields
-/// choose the mode and network policy of the sessions this executor starts.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct SandboxSettings {
     pub enabled: bool,
     pub mode: SandboxMode,
     pub network_access: bool,
     #[serde(default, deserialize_with = "deserialize_network_settings")]
     pub network: Option<SandboxNetworkSettings>,
-    pub runner_path: Option<PathBuf>,
-    /// Folders whose tools sandboxed commands may run. On Linux the runner
-    /// mounts them read-only. On Windows the AppContainer gets read/execute
-    /// access for the lifetime of the command.
+    /// Read-only tool directories selected by the trusted host.
     pub tool_roots: Vec<String>,
 }
 
@@ -115,7 +105,6 @@ impl Default for SandboxSettings {
             mode: SandboxMode::WorkspaceWrite,
             network_access: false,
             network: None,
-            runner_path: None,
             tool_roots: Vec::new(),
         }
     }
@@ -327,14 +316,15 @@ fn validate_linux_opt_out(settings_file: &Path, workspace: &Path) -> Result<()> 
 /// Everything the executor needs to build a sandbox host for one workspace.
 ///
 /// The executor keeps this value immutable; `isolated_for` clones it with a
-/// child workspace root and shares the same settings and runner.
+/// child workspace root and shares the same settings.
 #[derive(Clone, Debug)]
 pub struct SandboxExecutorConfig {
     pub workspace_root: PathBuf,
+    pub(crate) managed_checkout: Option<PathBuf>,
     pub settings: SandboxSettings,
     /// The global settings file selected by Vanora, or its primary path when absent.
     pub settings_file: PathBuf,
-    pub runner: Option<PathBuf>,
+    pub workspace_trusted: bool,
     /// Repositories sandboxed Git may use although it does not run as their
     /// owner (git's `safe.directory`), as the sandbox expects them: absolute,
     /// with `/` separators.
@@ -348,7 +338,6 @@ impl SandboxExecutorConfig {
             workspace_root.to_path_buf(),
             settings,
             settings_file,
-            &Overrides::from_environment(),
             workspace_trusted,
         ))
     }
@@ -357,17 +346,8 @@ impl SandboxExecutorConfig {
         workspace_root: PathBuf,
         settings: SandboxSettings,
         settings_file: PathBuf,
-        overrides: &Overrides,
         workspace_trusted: bool,
     ) -> Self {
-        // On Linux, the `vanora` executable dispatches the sandbox runner
-        // directly from `main()`. Test binaries that do not register the
-        // built-in runner may select an explicit runner override.
-        let runner = if linux_runtime::has_builtin_linux_runner() {
-            None
-        } else {
-            overrides.runner_override(&settings)
-        };
         let git_safe_directories = if cfg!(windows) {
             trusted_git_safe_directories(&workspace_root, workspace_trusted)
         } else {
@@ -375,83 +355,12 @@ impl SandboxExecutorConfig {
         };
         Self {
             workspace_root,
+            managed_checkout: None,
             settings,
             settings_file,
-            runner,
+            workspace_trusted,
             git_safe_directories,
         }
-    }
-
-    fn sdk_config(&self, mode: SandboxMode) -> Result<SandboxConfig> {
-        self.sdk_config_with_runner(mode, self.runner.as_deref())
-    }
-
-    fn sdk_config_with_runner(
-        &self,
-        mode: SandboxMode,
-        runner: Option<&Path>,
-    ) -> Result<SandboxConfig> {
-        if !self.workspace_root.is_absolute() {
-            bail!(
-                "sandbox workspace must be an absolute path: {}",
-                self.workspace_root.display()
-            );
-        }
-        self.ensure_enabled()?;
-        if self.settings.requested_network() == NetworkMode::ProxyOnly && !cfg!(target_os = "linux")
-        {
-            bail!("proxy-only sandbox networking is supported only on Linux");
-        }
-        if mode == SandboxMode::DangerFullAccess {
-            bail!(
-                "sandbox mode `danger-full-access` does not isolate commands; use the local command executor instead"
-            );
-        }
-        let config = SandboxConfig::new(sandbox_path(&self.workspace_root))
-            .read_only(mode == SandboxMode::ReadOnly);
-        let config = match runner {
-            Some(runner) => config.runner(runner),
-            None => config,
-        };
-        #[cfg(windows)]
-        let config = {
-            if self.settings.requested_network() != NetworkMode::Offline {
-                bail!("Windows AppContainer supports offline sandbox sessions");
-            }
-            let home = home_dir().context("HOME or USERPROFILE must be an absolute path")?;
-            let mut tool_roots: Vec<PathBuf> = self
-                .settings
-                .tool_roots
-                .iter()
-                .map(|root| windows::expand_home(root, &home))
-                .collect();
-            // Git for Windows installed for the current user needs an explicit
-            // package grant for its private runtime directory.
-            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-                let git = PathBuf::from(local).join(r"Programs\Git");
-                if crate::runtime::tool_shell::tool_shell().program() == git.join(r"bin\bash.exe")
-                    && !tool_roots
-                        .iter()
-                        .any(|root| windows::path_is_within(&git, root))
-                {
-                    tool_roots.push(git);
-                }
-            }
-            config.windows_user_app_container(tool_roots, None)
-        };
-        Ok(config)
-    }
-
-    fn probe_sandbox(&self, mode: SandboxMode) -> Result<bool> {
-        let config = self.sdk_config(mode)?;
-        #[cfg(target_os = "linux")]
-        if self.runner.is_none() && linux_runtime::has_builtin_linux_runner() {
-            linux_runtime::probe_builtin(&self.workspace_root, mode == SandboxMode::ReadOnly)
-                .map_err(anyhow::Error::new)?;
-            return Ok(true);
-        }
-        let probe = Sandbox::probe(&config).map_err(anyhow::Error::new)?;
-        Ok(probe.supports_read_only())
     }
 
     fn ensure_enabled(&self) -> Result<()> {
@@ -538,7 +447,7 @@ impl ToolCommandExecutor for RefusedCommandExecutor {
 
 /// Command executor backed by the OS sandbox.
 pub struct SandboxCommandExecutor {
-    config: Arc<SandboxExecutorConfig>,
+    config: Arc<SandboxAuthority>,
     /// The mode new commands run under. Switching it leaves running sessions alone: a
     /// process that already started keeps the confinement it was given.
     mode: Arc<StdMutex<SandboxMode>>,
@@ -566,6 +475,7 @@ impl SandboxCommandExecutor {
     /// waits in the pool and the first command builds the session.
     fn build(config: SandboxExecutorConfig, prepare: bool) -> Result<Self> {
         let mode = config.settings.mode;
+        let config = SandboxAuthority::resolve(config)?;
         let sandbox = build_sandbox(&config, mode)?;
         let config = Arc::new(config);
         let pool = SandboxPool::new();
@@ -647,6 +557,10 @@ impl Drop for SandboxCommandExecutor {
 }
 
 impl ToolCommandExecutor for SandboxCommandExecutor {
+    fn sandbox_authority(&self) -> Option<Arc<SandboxAuthority>> {
+        Some(Arc::clone(&self.config))
+    }
+
     fn set_strip_sensitive_env(&self, strip: bool) {
         self.strip_sensitive_env.store(strip, Ordering::Release);
         self.local.set_strip_sensitive_env(strip);
@@ -657,8 +571,11 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         root: &Path,
         mode: SandboxMode,
     ) -> Result<Arc<dyn ToolCommandExecutor>> {
-        let mut config = (*self.config).clone();
+        let mut config = self.config.config.clone();
         config.workspace_root = root.to_path_buf();
+        config.managed_checkout = config
+            .managed_checkout
+            .filter(|checkout| root.starts_with(checkout));
         config.settings.mode = if self.current_mode() == SandboxMode::ReadOnly {
             SandboxMode::ReadOnly
         } else {
@@ -681,8 +598,9 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         local_root: &Path,
         git_checkout: &Path,
     ) -> Result<Arc<dyn ToolCommandExecutor>> {
-        let mut config = (*self.config).clone();
+        let mut config = self.config.config.clone();
         config.workspace_root = local_root.to_path_buf();
+        config.managed_checkout = Some(git_checkout.to_owned());
         config.settings.mode = self.current_mode();
         // Vanora cloned this repository for the subagent, and the sandbox
         // keeps its Git directory read-only or out of view, so its
@@ -698,7 +616,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         &'a self,
         request: ToolCommandRequest,
     ) -> ToolCommandFuture<'a, ToolCommandOutput> {
-        if request.sandbox_permissions != SandboxPermissions::UseDefault {
+        if request.sandbox_permissions.is_escalated() {
             return self.local.execute(request);
         }
         let config = Arc::clone(&self.config);
@@ -731,7 +649,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         &'a self,
         request: ToolCommandRequest,
     ) -> ToolCommandFuture<'a, (Vec<u8>, Option<i32>)> {
-        if request.sandbox_permissions != SandboxPermissions::UseDefault {
+        if request.sandbox_permissions.is_escalated() {
             return self.local.execute_combined(request);
         }
         let config = Arc::clone(&self.config);
@@ -761,7 +679,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         request: ToolCommandRequest,
         on_output: &'a mut ToolCommandOutputCallback<'a>,
     ) -> ToolCommandFuture<'a, Option<i32>> {
-        if request.sandbox_permissions != SandboxPermissions::UseDefault {
+        if request.sandbox_permissions.is_escalated() {
             return self.local.execute_combined_stream(request, on_output);
         }
         let config = Arc::clone(&self.config);
@@ -802,7 +720,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         &'a self,
         request: ToolCommandSessionStart,
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
-        if request.sandbox_permissions != SandboxPermissions::UseDefault {
+        if request.sandbox_permissions.is_escalated() {
             return self.local.start_session(request);
         }
         Box::pin(async move {
@@ -823,29 +741,37 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             let tty = request.tty;
             let timeout = request.timeout;
             let mode = self.current_mode();
+            let stop = StopOnDrop::new();
+            let aborted = stop.flag();
             let session = tokio::task::spawn_blocking(move || -> Result<SandboxSession> {
-                let sandbox = pool
-                    .acquire(mode, || false, || build_sandbox(&config, mode))?
-                    .context("no sandbox is available for the command session")?;
-                let command = sandbox_command(&config, &command, &working_directory, tty, timeout);
-                let handle = match sandbox.run(&command) {
+                let grant = request.sandbox_permissions.grant();
+                if let Some(grant) = &grant {
+                    grant.consume(&config, mode, &command, &working_directory)?;
+                } else {
+                    config.verify()?;
+                }
+                let cancelled = || {
+                    aborted.load(Ordering::Acquire)
+                        || grant.as_ref().is_some_and(|g| g.lifetime.is_cancelled())
+                };
+                let sandbox =
+                    CommandSandbox::acquire(&config, &pool, mode, grant.clone(), cancelled)?
+                        .context("no sandbox is available for the command session")?;
+                let command = sandbox_command(&config, &command, &working_directory, tty, timeout)
+                    .network(effective_network(&config, grant.as_deref()));
+                if let Some(grant) = &grant {
+                    grant.verify()?;
+                }
+                let handle = match sandbox.instance.run_unless(&command, cancelled) {
                     Ok(handle) => handle,
                     Err(error) => {
-                        return_after_start_error(&pool, mode, sandbox, &error);
+                        sandbox.release(start_error_keeps_the_session(&error));
                         return Err(start_error(error));
                     }
                 };
-                let worker = spawn_session_worker(
-                    handle,
-                    PooledSandbox {
-                        pool,
-                        mode,
-                        sandbox,
-                    },
-                    worker_shared,
-                    input_rx,
-                )?;
+                let worker = spawn_session_worker(handle, sandbox, worker_shared, input_rx)?;
                 Ok(SandboxSession {
+                    grant,
                     mode,
                     shared,
                     input,
@@ -883,7 +809,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         if desktop.is_none() {
             return self.start_session(request);
         }
-        if request.sandbox_permissions == SandboxPermissions::RequireEscalated {
+        if request.sandbox_permissions.is_escalated() {
             return self.local.start_session_with_desktop(request, desktop);
         }
         Box::pin(async {
@@ -926,6 +852,14 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         Box::pin(async move {
             let session = self.session(id)?;
             let current_mode = self.current_mode();
+            if session
+                .grant
+                .as_ref()
+                .is_some_and(|grant| grant.lifetime.is_cancelled())
+            {
+                session.cancel();
+                bail!("grant_expired: this command's scoped approval was revoked");
+            }
             if session.mode.is_more_permissive_than(current_mode) {
                 bail!(
                     "command session {id:?} was started under a more permissive sandbox mode ({}) than the current mode ({current_mode})",
@@ -1113,27 +1047,25 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
     }
 }
 
-fn build_sandbox(config: &SandboxExecutorConfig, mode: SandboxMode) -> Result<Sandbox> {
-    let sdk_config = {
-        #[cfg(target_os = "linux")]
-        if config.runner.is_none() && linux_runtime::has_builtin_linux_runner() {
-            // Validate executor settings before preparing any runner state.
-            let _ = config.sdk_config(mode)?;
-            let runner = linux_runtime::prepare_builtin(
-                &config.workspace_root,
-                mode == SandboxMode::ReadOnly,
-            )
-            .map_err(|error| anyhow::Error::new(SandboxOpenError(error)))?;
-            config.sdk_config_with_runner(mode, Some(&runner))?
-        } else {
-            config.sdk_config(mode)?
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            config.sdk_config(mode)?
-        }
-    };
-    anyhow::ensure!(!OS_SANDBOX_DISABLED, "{OS_SANDBOX_DISABLED_MESSAGE}");
+fn build_sandbox(config: &SandboxAuthority, mode: SandboxMode) -> Result<Sandbox> {
+    open_sandbox(config, mode, None)
+}
+
+fn effective_network(config: &SandboxAuthority, grant: Option<&ScopedGrant>) -> NetworkMode {
+    if grant.is_some_and(|grant| !grant.resources.domains.is_empty()) {
+        NetworkMode::ProxyOnly
+    } else {
+        config.settings.requested_network()
+    }
+}
+
+fn open_sandbox(
+    config: &SandboxAuthority,
+    mode: SandboxMode,
+    grant: Option<&ScopedGrant>,
+) -> Result<Sandbox> {
+    let resources = grant.map_or(&config.resources, |grant| &grant.resources);
+    let sdk_config = config.sdk_config(mode, resources)?;
     Sandbox::open(sdk_config).map_err(|error| anyhow::Error::new(SandboxOpenError(error)))
 }
 
@@ -1154,7 +1086,7 @@ impl std::error::Error for SandboxOpenError {}
 /// session on a background thread, so the next command finds it ready.
 fn prepare_pool(
     pool: &Arc<SandboxPool>,
-    config: &Arc<SandboxExecutorConfig>,
+    config: &Arc<SandboxAuthority>,
     mode: SandboxMode,
     opened: Option<Sandbox>,
 ) {
@@ -1166,7 +1098,7 @@ fn prepare_pool(
             None => build_sandbox(&config, mode).ok()?,
         };
         // The executor may be gone by now; a session for nobody would only
-        // hold a logon and a runner until it closes.
+        // hold resources until it closes.
         if watched.is_closed() {
             return None;
         }
@@ -1205,40 +1137,71 @@ fn start_error_keeps_the_session(error: &HostError) -> bool {
     )
 }
 
-/// Returns `sandbox` to the pool after its command failed to start with
-/// `error`, or closes it when its session may be in an unknown state.
-fn return_after_start_error(
-    pool: &SandboxPool,
+/// A scoped command owns its instance outright. Only an ordinary command
+/// can take an instance from the pool or return one after a clean exit.
+struct CommandSandbox {
+    grant: Option<Arc<ScopedGrant>>,
+    pool: Option<Arc<SandboxPool>>,
     mode: SandboxMode,
-    sandbox: Sandbox,
-    error: &HostError,
-) {
-    if start_error_keeps_the_session(error) {
-        pool.put(mode, sandbox);
-    } else {
-        pool::discard(sandbox);
+    instance: Sandbox,
+    checked_at: Instant,
+}
+
+impl CommandSandbox {
+    fn acquire(
+        config: &SandboxAuthority,
+        pool: &Arc<SandboxPool>,
+        mode: SandboxMode,
+        grant: Option<Arc<ScopedGrant>>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<Self>> {
+        let (instance, pool) = if let Some(grant) = &grant {
+            (open_sandbox(config, mode, Some(grant))?, None)
+        } else {
+            let Some(instance) = pool.acquire(mode, cancelled, || build_sandbox(config, mode))?
+            else {
+                return Ok(None);
+            };
+            (instance, Some(Arc::clone(pool)))
+        };
+        Ok(Some(Self {
+            grant,
+            pool,
+            mode,
+            instance,
+            checked_at: Instant::now(),
+        }))
     }
-}
 
-/// A sandbox taken from the pool, with what it takes to return it.
-struct PooledSandbox {
-    pool: Arc<SandboxPool>,
-    mode: SandboxMode,
-    sandbox: Sandbox,
-}
+    /// Shell output can arrive in very small chunks. Check the cancellation
+    /// token for every event and bound filesystem checks during long runs.
+    fn verify(&mut self, before_input: bool) -> Result<()> {
+        if let Some(grant) = &self.grant
+            && (before_input
+                || grant.lifetime.is_cancelled()
+                || self.checked_at.elapsed() >= Duration::from_secs(1))
+        {
+            grant.verify()?;
+            self.checked_at = Instant::now();
+        }
+        Ok(())
+    }
 
-impl PooledSandbox {
-    /// Ends `workload`'s use of the sandbox: a command that ended cleanly
-    /// leaves its session idle for the next command; any other is released
-    /// with its session.
+    fn release(self, clean: bool) {
+        if clean && let Some(pool) = self.pool {
+            pool.put(self.mode, self.instance);
+        } else {
+            pool::discard(self.instance);
+        }
+    }
+
     fn finish(self, workload: WorkloadHandle, clean: bool) {
         if clean {
             drop(workload);
-            self.pool.put(self.mode, self.sandbox);
         } else {
             let _ = workload.release();
-            pool::discard(self.sandbox);
         }
+        self.release(clean);
     }
 }
 
@@ -1254,8 +1217,7 @@ fn sandbox_command(
         .tty(tty)
         .network(config.settings.requested_network())
         .git_safe_directories(config.git_safe_directories.iter().cloned());
-    // The Windows policy does not let callers set `TERM`, so asking for it
-    // refused every terminal command; Git Bash sets the same value itself.
+    // The Windows terminal uses ConPTY and has no TERM override.
     if tty && !cfg!(windows) {
         command = command.env("TERM", "xterm-256color");
     }
@@ -1368,10 +1330,7 @@ fn exit_code_from_u32(code: Option<u32>) -> Option<i32> {
 const SLOW_START: Duration = Duration::from_secs(5);
 
 /// Writes one line to a streamed command's output when its sandbox is not
-/// ready after [`SLOW_START`], unless dropped first. The first command in a
-/// folder new to the Windows sandbox waits while the broker grants the
-/// sandbox access to every file below it, which takes minutes in a large
-/// tree; without a word, that looks like a hung command.
+/// ready after [`SLOW_START`], unless dropped first.
 struct SlowStartNotice {
     ready: Arc<(StdMutex<bool>, std::sync::Condvar)>,
 }
@@ -1390,8 +1349,7 @@ impl SlowStartNotice {
                     .unwrap_or_else(PoisonError::into_inner);
                 if !*guard {
                     let _ = sender.send(
-                        b"vanora-sandbox: the sandbox is still preparing this folder. The first command in a folder new to the sandbox waits while it is granted access to every file there, which can take minutes in a large one; later commands start at once.\n"
-                            .to_vec(),
+                        b"vanora-sandbox: still preparing the sandbox for this command.\n".to_vec(),
                     );
                 }
             });
@@ -1548,13 +1506,12 @@ impl OneShotSink {
 }
 
 /// Runs one command in the sandbox until it exits, or until `stop` is set.
-/// The loop sees `stop` between events; the Windows broker reports at least
-/// one every half second, even when the command prints nothing.
+/// Each backend polls for cancellation between output events and during idle waits.
 ///
 /// The command runs in a sandbox from `pool`, which keeps its session for
 /// the next command when this one ends cleanly.
 fn run_one_shot(
-    config: &SandboxExecutorConfig,
+    config: &SandboxAuthority,
     pool: &Arc<SandboxPool>,
     mode: SandboxMode,
     request: &ToolCommandRequest,
@@ -1565,8 +1522,17 @@ fn run_one_shot(
         OneShotCapture::Stream { sender } => Some(SlowStartNotice::start(sender.clone())),
         _ => None,
     };
-    let cancelled = || stop.load(Ordering::Relaxed);
-    let Some(sandbox) = pool.acquire(mode, cancelled, || build_sandbox(config, mode))? else {
+    let grant = request.sandbox_permissions.grant();
+    if let Some(grant) = &grant {
+        grant.consume(config, mode, &request.command, &request.working_directory)?;
+    } else {
+        config.verify()?;
+    }
+    let cancelled = || {
+        stop.load(Ordering::Relaxed) || grant.as_ref().is_some_and(|g| g.lifetime.is_cancelled())
+    };
+    let Some(mut sandbox) = CommandSandbox::acquire(config, pool, mode, grant.clone(), cancelled)?
+    else {
         return Ok(OneShotOutput::cancelled(&capture));
     };
     // Empty input, closed at once, as the local executor's null stdin: a
@@ -1580,33 +1546,37 @@ fn run_one_shot(
         false,
         request.timeout,
     )
+    .network(effective_network(config, grant.as_deref()))
     .stdin(Vec::new());
+    if let Some(grant) = &grant {
+        grant.verify()?;
+    }
     // A command cancelled while its session was being built starts nothing.
-    let started = sandbox.run_unless(&command, cancelled);
+    let started = sandbox.instance.run_unless(&command, cancelled);
     drop(preparing);
     let mut workload = match started {
         Ok(workload) => workload,
         Err(error) if error.stage == HostErrorStage::Terminated => {
-            pool.put(mode, sandbox);
+            sandbox.release(true);
             return Ok(OneShotOutput::cancelled(&capture));
         }
         Err(error) => {
-            return_after_start_error(pool, mode, sandbox, &error);
+            sandbox.release(start_error_keeps_the_session(&error));
             return Err(start_error(error));
         }
-    };
-    let pooled = PooledSandbox {
-        pool: Arc::clone(pool),
-        mode,
-        sandbox,
     };
     let mut sink = OneShotSink::new(&capture);
     let mut exit_code = None;
     let mut clean = false;
     let mut failure = None;
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if cancelled() {
             let _ = workload.cancel("the command was cancelled");
+            break;
+        }
+        if let Err(error) = sandbox.verify(false) {
+            let _ = workload.cancel("sandbox command authority revoked");
+            failure = Some(error);
             break;
         }
         match workload.next_event() {
@@ -1658,7 +1628,7 @@ fn run_one_shot(
             }
         }
     }
-    pooled.finish(workload, clean);
+    sandbox.finish(workload, clean);
     if let Some(error) = failure {
         return Err(error);
     }
@@ -1900,6 +1870,7 @@ enum SessionInput {
 /// workload handle, which keep the sandbox host (and with it the engine and
 /// the PTY master) alive until the command ends.
 struct SandboxSession {
+    grant: Option<Arc<ScopedGrant>>,
     mode: SandboxMode,
     shared: Arc<SandboxSessionShared>,
     input: mpsc::UnboundedSender<SessionInput>,
@@ -1985,7 +1956,7 @@ impl Drop for StartedSandboxSessionGuard {
 
 fn spawn_session_worker(
     mut handle: WorkloadHandle,
-    sandbox: PooledSandbox,
+    mut sandbox: CommandSandbox,
     shared: Arc<SandboxSessionShared>,
     mut input: mpsc::UnboundedReceiver<SessionInput>,
 ) -> Result<JoinHandle<()>> {
@@ -1997,9 +1968,22 @@ fn spawn_session_worker(
             // as a one-shot command does, although its end arrives as an exit.
             let mut ended_early = false;
             loop {
+                if !ended_early && (input.is_closed() || sandbox.verify(false).is_err()) {
+                    ended_early = true;
+                    let _ = handle.cancel("sandbox command authority revoked");
+                }
                 while let Ok(request) = input.try_recv() {
                     match request {
                         SessionInput::Write { bytes, reply } => {
+                            if !ended_early && sandbox.verify(true).is_err() {
+                                ended_early = true;
+                                let _ = handle.cancel("scoped grant expired");
+                            }
+                            if ended_early {
+                                let _ =
+                                    reply.send(Err("grant_expired: command cancelled".to_owned()));
+                                continue;
+                            }
                             let result = handle
                                 .write_stdin(&bytes)
                                 .map_err(|error| error.to_string());
@@ -2226,17 +2210,33 @@ mod tests {
 
     #[cfg(windows)]
     #[tokio::test]
-    async fn windows_executor_runs_in_app_container_from_its_normal_entry_point() -> Result<()> {
+    async fn windows_mxc_executor_runs_from_its_normal_entry_point() -> Result<()> {
+        use crate::runtime::tool_command::SandboxPermissions;
         let home = std::env::var_os("USERPROFILE").context("missing USERPROFILE")?;
         let workspace = tempfile::tempdir_in(home)?;
         let path = workspace.path();
-        let executor = SandboxCommandExecutor::with_config(SandboxExecutorConfig {
+        let config = SandboxExecutorConfig {
+            managed_checkout: None,
             workspace_root: path.to_path_buf(),
             settings: SandboxSettings::default(),
             settings_file: path.join(SETTINGS_FILE_NAME),
-            runner: None,
+            workspace_trusted: true,
             git_safe_directories: Vec::new(),
-        })?;
+        };
+        if let Err(reason) = Sandbox::probe(&SandboxConfig::new(path)) {
+            assert_eq!(reason.stage, HostErrorStage::BackendUnavailable);
+            assert!(
+                reason
+                    .message
+                    .contains("requires a supported Windows 11 client"),
+                "{reason}"
+            );
+            let error = SandboxCommandExecutor::with_config(config)
+                .expect_err("unsupported Windows release must refuse restricted execution");
+            assert_eq!(error.downcast_ref::<SandboxOpenError>().unwrap().0, reason);
+            return Ok(());
+        }
+        let executor = SandboxCommandExecutor::with_config(config)?;
         for sandbox_permissions in [
             SandboxPermissions::UseDefault,
             SandboxPermissions::RequireEscalated,
@@ -2247,7 +2247,7 @@ mod tests {
                     working_directory: ToolPath::new(path.to_string_lossy().into_owned()),
                     // Allow the same cold start as the local Windows shell tests.
                     timeout: Some(Duration::from_secs(60)),
-                    sandbox_permissions,
+                    sandbox_permissions: sandbox_permissions.clone(),
                 })
                 .await
                 .with_context(|| format!("run Windows PowerShell with {sandbox_permissions:?}"))?;
@@ -2274,6 +2274,7 @@ mod tests {
         let (ro_tx, mut ro_rx) = mpsc::unbounded_channel();
         let tracker = crate::runtime::tool_command::BackgroundProcessTracker::default();
         let write_session = Arc::new(SandboxSession {
+            grant: None,
             mode: SandboxMode::WorkspaceWrite,
             shared: Arc::new(SandboxSessionShared::new(
                 "sbx-write".to_owned(),
@@ -2283,6 +2284,7 @@ mod tests {
             worker: StdMutex::new(None),
         });
         let ro_session = Arc::new(SandboxSession {
+            grant: None,
             mode: SandboxMode::ReadOnly,
             shared: Arc::new(SandboxSessionShared::new(
                 "sbx-ro".to_owned(),
@@ -2292,13 +2294,17 @@ mod tests {
             worker: StdMutex::new(None),
         });
         let executor = SandboxCommandExecutor {
-            config: Arc::new(SandboxExecutorConfig {
-                workspace_root: dir.path().to_path_buf(),
-                settings: SandboxSettings::default(),
-                settings_file: dir.path().join(SETTINGS_FILE_NAME),
-                runner: None,
-                git_safe_directories: Vec::new(),
-            }),
+            config: Arc::new(
+                SandboxAuthority::resolve(SandboxExecutorConfig {
+                    managed_checkout: None,
+                    workspace_root: dir.path().to_path_buf(),
+                    settings: SandboxSettings::default(),
+                    settings_file: dir.path().join(SETTINGS_FILE_NAME),
+                    workspace_trusted: true,
+                    git_safe_directories: Vec::new(),
+                })
+                .unwrap(),
+            ),
             mode: Arc::new(StdMutex::new(SandboxMode::WorkspaceWrite)),
             sessions: Arc::new(StdMutex::new(HashMap::from([
                 ("sbx-write".to_owned(), write_session),

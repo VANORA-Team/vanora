@@ -189,6 +189,30 @@ pub(super) async fn run_shell(
     call_id: &str,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<ToolResult> {
+    run_authorized_shell(
+        input,
+        None,
+        root,
+        executor,
+        desktop_launch,
+        cancellation,
+        call_id,
+        emit_event,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_authorized_shell(
+    input: &Value,
+    scoped_grant: Option<std::sync::Arc<crate::runtime::sandbox::resources::ScopedGrant>>,
+    root: &Path,
+    executor: &dyn ToolCommandExecutor,
+    desktop_launch: Option<DesktopProcessGrant<'_>>,
+    cancellation: &CancellationToken,
+    call_id: &str,
+    emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
+) -> Result<ToolResult> {
     let desktop = if let Some(desktop_session) = bash_desktop_session_id(input)? {
         let grant = desktop_launch
             .as_ref()
@@ -226,8 +250,11 @@ pub(super) async fn run_shell(
         );
     }
     let timeout = bash_timeout(input)?;
-    let sandbox_permissions = sandbox_permissions_arg(input)?;
-    validate_escalation(input, sandbox_permissions)?;
+    let sandbox_permissions = match scoped_grant {
+        Some(grant) => SandboxPermissions::WithAdditionalPermissions(grant),
+        None => sandbox_permissions_arg(input)?,
+    };
+    validate_escalation(input, &sandbox_permissions)?;
     let started_at = Instant::now();
     let working_directory = tokio::select! {
         biased;

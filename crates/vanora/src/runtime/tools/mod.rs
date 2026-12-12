@@ -88,6 +88,9 @@ pub(crate) fn coerce_call_for_known_tool(
     if call.arguments_error.is_some() {
         return;
     }
+    if call.name == "bash" {
+        schema_coerce::omit_null_sandbox_options(&mut call.input);
+    }
     let schema = if call.name == SESSION_SEARCH_TOOL_NAME {
         Some(session_search::definition().input_schema)
     } else if call.name == html_preview::TOOL_NAME {
@@ -1282,8 +1285,9 @@ async fn dispatch_stateless(
         }
         "bash" => {
             return Some(
-                match run_shell(
+                match bash::run_authorized_shell(
                     &call.input,
+                    authorized.scoped_grant.clone(),
                     root,
                     command_executor.as_ref(),
                     None,
@@ -1294,6 +1298,11 @@ async fn dispatch_stateless(
                 .await
                 {
                     Ok(mut result) => {
+                        if let Some(grant) = &authorized.scoped_grant {
+                            let details = result.details.get_or_insert_with(|| json!({}));
+                            details["effectiveAdditionalPermissions"] =
+                                grant.additional_permissions();
+                        }
                         authorized.record_bash_session(&result);
                         register_process_completion(&mut result, command_executor.as_ref(), queue)
                             .await;
@@ -1389,6 +1398,7 @@ pub(crate) struct AuthorizedCall {
     shell_sessions: crate::runtime::permissions::ShellSessionTracker,
     bash_sandbox_mode: crate::runtime::permissions::SandboxMode,
     bash_escalated: bool,
+    scoped_grant: Option<Arc<crate::runtime::sandbox::resources::ScopedGrant>>,
     /// The permissions an `lsp` call was authorized under. The call itself
     /// only reads, but a language server it starts runs outside the shell
     /// sandbox, so starting one is decided where the server is chosen.
@@ -1411,6 +1421,7 @@ impl AuthorizedCall {
             shell_sessions: permissions.shell_sessions.clone(),
             bash_sandbox_mode: permissions.effective_sandbox_mode(),
             bash_escalated,
+            scoped_grant: None,
             language_server_permissions: matches!(call.name.as_str(), "lsp" | "lsp_diagnostics")
                 .then(|| Box::new(permissions.clone())),
             web_search: (call.name == "web_search").then(|| permissions.web_search.clone()),
@@ -1858,6 +1869,7 @@ pub(crate) type SubagentStartObserver = Arc<dyn Fn(&str) + Send + Sync>;
 pub(crate) struct ChildPermission {
     axes: crate::runtime::permissions::PermissionAxes,
     rules: PermissionRules,
+    requestable_sandbox: Option<Arc<crate::runtime::sandbox::resources::SandboxAuthority>>,
     approval_lifetime: CancellationToken,
     web_search: SearchSession,
     action_review: ActionReview,
@@ -1879,9 +1891,14 @@ impl ChildPermission {
         permissions: &SessionPermissions,
         mode: crate::runtime::multi_user::SuperAgentTurnMode,
     ) -> Self {
+        let requests = permissions.requestable();
         Self {
             axes: permissions.effective_axes(),
             rules: permissions.rules.clone(),
+            requestable_sandbox: permissions
+                .sandbox_authority
+                .clone()
+                .filter(|_| requests.read_roots || requests.write_roots || requests.domains),
             approval_lifetime: permissions.approval_lifetime.clone(),
             web_search: permissions.web_search.clone(),
             action_review: permissions.action_review.with_origin(Origin::Subagent),
@@ -3831,6 +3848,19 @@ async fn run_child_agent(
     // decides whether commands are really confined: a sandboxed parent hands
     // the child an isolated sandbox, while an unconfined parent does not.
     let mut child_permissions = child_session_permissions(permission, command_executor.as_ref());
+    // A workflow may run a step in another checkout or without an owner.
+    // Only a trusted step in this same workspace can ask for a fresh grant,
+    // bound to the executor that will actually run the child command.
+    if interaction.is_some()
+        && child_workspace.workspace_trusted
+        && let Some(parent) = &permission.requestable_sandbox
+        && let Some(child) = command_executor.sandbox_authority()
+        && child.workspace_root == parent.workspace_root
+        && child.version == parent.version
+        && dunce::canonicalize(child_root).is_ok_and(|path| path == child.workspace_root)
+    {
+        child_permissions.sandbox_authority = Some(child);
+    }
     // A `read-only` definition and the read-only lane, which runs in the parent
     // working tree instead of an isolated copy, narrow the sandbox instead of
     // granting the parent's writes.
@@ -4181,20 +4211,21 @@ fn string_arg<'a>(input: &'a Value, name: &str) -> Result<&'a str> {
 }
 
 fn sandbox_permissions_arg(input: &Value) -> Result<SandboxPermissions> {
-    match input.get("sandboxPermissions").and_then(Value::as_str) {
-        None | Some("use_default") => Ok(SandboxPermissions::UseDefault),
-        Some("require_escalated") => Ok(SandboxPermissions::RequireEscalated),
-        Some("with_additional_permissions") => bail!(
-            "sandboxPermissions \"with_additional_permissions\" is not supported by this sandbox"
-        ),
+    if input.get("additionalPermissions").is_some() {
+        bail!("invalid_request: additionalPermissions requires an approved scoped call");
+    }
+    match input.get("sandboxPermissions") {
+        None | Some(Value::Null) => Ok(SandboxPermissions::UseDefault),
+        Some(value) if value == "use_default" => Ok(SandboxPermissions::UseDefault),
+        Some(value) if value == "require_escalated" => Ok(SandboxPermissions::RequireEscalated),
         Some(other) => {
-            bail!("sandboxPermissions must be use_default or require_escalated; got {other:?}")
+            bail!("invalid_request: unsupported or unapproved sandboxPermissions {other}")
         }
     }
 }
 
-fn validate_escalation(input: &Value, permissions: SandboxPermissions) -> Result<()> {
-    if permissions == SandboxPermissions::UseDefault {
+fn validate_escalation(input: &Value, permissions: &SandboxPermissions) -> Result<()> {
+    if matches!(permissions, SandboxPermissions::UseDefault) {
         return Ok(());
     }
     let justification = input

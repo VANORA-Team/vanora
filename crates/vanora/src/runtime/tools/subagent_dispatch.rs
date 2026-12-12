@@ -336,9 +336,8 @@ async fn execute_scoped_task(
                     )
                 }
                 None => {
-                    // A sandboxed executor opens the step's folder with the
-                    // broker, synchronously; keep that off the runtime's
-                    // worker threads.
+                    // Building a sandbox for this step probes the native
+                    // backend synchronously. Keep that off runtime workers.
                     let parent = Arc::clone(command_executor);
                     let path = scope.path.clone();
                     let mode = scope.sandbox_mode;

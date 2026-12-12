@@ -119,6 +119,7 @@ where
                     }
                     if let Some(input) = decision.input {
                         effective_call.input = input;
+                        tools::coerce_call_for_known_tool(&mut effective_call, mcp, Some(plugins));
                     }
                 }
                 Err(error) => {

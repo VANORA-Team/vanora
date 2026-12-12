@@ -1064,7 +1064,7 @@ fn compact_interaction_banner(app: &App, kind: &InteractionKind) -> Vec<Line<'st
         }
         InteractionKind::Permission { .. } if kind.is_scoped_permission() => (
             "!",
-            "Review one-command sandbox access above".to_owned(),
+            "Allow the additional sandbox permissions shown above?".to_owned(),
             vec![("a", "Allow once"), ("d", "Deny"), ("Esc", "cancel")],
         ),
         InteractionKind::Permission {

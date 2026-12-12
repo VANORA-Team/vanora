@@ -78,7 +78,6 @@ arboard.workspace = true
 rquickjs = { workspace = true, features = ["bindgen"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-agent-sandbox = { workspace = true, features = ["linux-programs"] }
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 x11rb = { workspace = true, features = ["composite", "res", "xtest"] }

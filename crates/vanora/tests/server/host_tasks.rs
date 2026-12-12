@@ -129,8 +129,8 @@ fn delegated_execution_replays_approval_and_recovers_without_rerunning() {
     );
     // The lifecycle can finish through built-in file tools on any test host.
     // Opt into the operating-system boundary check with a Linux runner.
-    let exercise_sandbox =
-        cfg!(target_os = "linux") && std::env::var_os("VANORA_SANDBOX_RUNNER").is_some();
+    let exercise_sandbox = cfg!(target_os = "linux")
+        && std::env::var("VANORA_SANDBOX_REQUIRE_E2E").as_deref() == Ok("1");
     let completion_calls = if exercise_sandbox { 3 } else { 2 };
     let model = Router::new()
         .route("/v1/chat/completions", post(model_reply))

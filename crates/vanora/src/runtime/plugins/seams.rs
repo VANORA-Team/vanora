@@ -28,8 +28,8 @@ use crate::runtime::{
     permissions::{AutoReviewer, Boundary, ReviewDecision, ReviewFuture, ReviewRequest},
     provider::callbacks::{StreamEventCallback, TextCallback},
     tool_command::{
-        CommandConfinement, SandboxPermissions, ToolCommandExecutor, ToolCommandFuture,
-        ToolCommandOutput, ToolCommandRequest,
+        CommandConfinement, ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput,
+        ToolCommandRequest,
     },
     tool_fs::{
         ToolDirectoryEntry, ToolFileSystem, ToolFileSystemFuture, ToolPath, ToolReadFile,
@@ -519,11 +519,12 @@ impl ToolCommandExecutor for PluginCommandExecutor {
         request: ToolCommandRequest,
     ) -> ToolCommandFuture<'a, ToolCommandOutput> {
         Box::pin(async move {
+            request.sandbox_permissions.require_unscoped()?;
             let payload = json!({
                 "command": request.command,
                 "workingDirectory": request.working_directory.as_str(),
                 "timeoutMs": request.timeout.map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64),
-                "escalated": request.sandbox_permissions == SandboxPermissions::RequireEscalated,
+                "escalated": request.sandbox_permissions.is_escalated(),
             });
             let raw = self
                 .manager

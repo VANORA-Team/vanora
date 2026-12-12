@@ -1,6 +1,11 @@
 //! Tool authorization, approval routing, and protected paths.
 
 use super::*;
+use crate::runtime::sandbox::resources::{SCOPED, ScopedGrant};
+
+fn requests_resources(call: &ToolCall) -> bool {
+    call.name == "bash" && sandbox_permissions(&call.input) == Some(SCOPED)
+}
 
 pub(super) fn valid_action_review_target(name: &str) -> bool {
     !name.is_empty()
@@ -36,7 +41,7 @@ pub(crate) async fn authorize(
     cancellation: &CancellationToken,
     reviewer: Option<&dyn AutoReviewer>,
 ) -> Result<AuthorizedCall> {
-    let boundary = tokio::select! {
+    let (boundary, grant) = tokio::select! {
         biased;
         _ = permissions.approval_lifetime.cancelled() => bail!("the session's permission settings changed"),
         result = authorize_current(
@@ -49,7 +54,9 @@ pub(crate) async fn authorize(
             reviewer,
         ) => result?,
     };
-    Ok(AuthorizedCall::new(call, permissions, boundary))
+    let mut authorized = AuthorizedCall::new(call, permissions, boundary);
+    authorized.scoped_grant = grant;
+    Ok(authorized)
 }
 
 async fn authorize_current(
@@ -60,11 +67,44 @@ async fn authorize_current(
     session_allowed_tools: &mut HashSet<String>,
     cancellation: &CancellationToken,
     reviewer: Option<&dyn AutoReviewer>,
-) -> Result<Boundary> {
+) -> Result<(Boundary, Option<Arc<ScopedGrant>>)> {
     let (boundary, pending) = check_authorization(call, root, permissions, session_allowed_tools)?;
     let Some(pending) = pending else {
-        return Ok(boundary);
+        return Ok((boundary, None));
     };
+
+    if requests_resources(call) {
+        let interaction = interaction
+            .context("approval_denied: scoped permissions require an interactive owner")?;
+        let input = call.input.clone();
+        let cwd = root.to_path_buf();
+        let snapshot = permissions.clone();
+        let grant =
+            tokio::task::spawn_blocking(move || ScopedGrant::prepare(&input, &cwd, &snapshot))
+                .await
+                .context("sandbox resource preflight failed")??;
+        let request = InteractionKind::Permission {
+            tool_name: call.name.clone(),
+            input: grant.approval_input(&call.input),
+            reason: Some(pending.reason),
+            prefix_rule: None,
+            requested_by: None,
+            owner_only: true,
+        };
+        let client = interaction.for_tool_call(&call.id);
+        let response = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => bail!("Operation aborted"),
+            response = client.request(request) => response.context("approval_denied: scoped approval failed")?,
+        };
+        if !matches!(
+            response,
+            InteractionResponse::Permission(PermissionDecision::AllowScopedOnce)
+        ) {
+            bail!("approval_denied: sandbox resources were not approved for this command");
+        }
+        return Ok((boundary, Some(Arc::new(grant))));
+    }
 
     if let (Some(review_boundary), Some(reviewer)) = (pending.review_boundary, reviewer) {
         let permission_call = PermissionCall::new(&call.name, &call.input);
@@ -74,7 +114,7 @@ async fn authorize_current(
             permissions.effective_axes(),
         );
         match reviewer.review(&request).await {
-            ReviewDecision::Allow => return Ok(boundary),
+            ReviewDecision::Allow => return Ok((boundary, None)),
             ReviewDecision::Ask => {}
             ReviewDecision::Deny => bail!("automatic review denied the tool call"),
         }
@@ -90,7 +130,7 @@ async fn authorize_current(
         pending.prefix,
     )
     .await?;
-    Ok(boundary)
+    Ok((boundary, None))
 }
 
 struct PendingAuthorization {
@@ -109,14 +149,19 @@ fn check_authorization(
     if call.name == "web_search" && !permissions.web_search.enabled() {
         bail!("web_search is disabled");
     }
-    if call.name == "write_stdin" && call.input.get("sandboxPermissions").is_some() {
+    if call.name == "write_stdin"
+        && (call.input.get("sandboxPermissions").is_some()
+            || call.input.get("additionalPermissions").is_some())
+    {
         bail!(
             "write_stdin does not accept sandboxPermissions and uses the existing session permissions"
         );
     }
     if call.name == "bash" {
         bash_desktop_session_id(&call.input)?;
-        sandbox_permissions_arg(&call.input)?;
+        if !requests_resources(call) {
+            sandbox_permissions_arg(&call.input)?;
+        }
     }
     if call.name == "exit_plan_mode" {
         let permission_call = PermissionCall::new(&call.name, &call.input);
@@ -223,6 +268,31 @@ fn check_authorization(
         boundary = Boundary::InsideSandbox;
     }
     let decision = decide(&permission_call, &permissions.context(boundary));
+    if requests_resources(call) {
+        if decision.action == DecisionAction::Deny {
+            bail!("policy_denied: {}", decision.reason);
+        }
+        if boundary != Boundary::InsideSandbox
+            || !permissions.effective_axes().approval.asks_for_approval()
+        {
+            bail!(
+                "policy_denied: scoped permissions require an active sandbox and sandbox approvals"
+            );
+        }
+        // Neither an exact session allow nor a trusted command prefix can
+        // grant additional resources, even if the command itself is allowed.
+        return Ok((
+            boundary,
+            Some(PendingAuthorization {
+                permission_key: String::new(),
+                reason:
+                    "Grant the listed resources to this sandboxed command and its children once"
+                        .to_owned(),
+                prefix: None,
+                review_boundary: None,
+            }),
+        ));
+    }
     match decision.action {
         DecisionAction::Allow => return Ok((boundary, None)),
         DecisionAction::Deny => bail!("{}", decision.reason),
@@ -437,9 +507,7 @@ fn permission_boundary(call: &ToolCall, permissions: &SessionPermissions) -> Bou
                     {
                         return Boundary::OutsideSandbox;
                     }
-                } else if !session_id.is_some_and(|id| id.starts_with("sbx-"))
-                    || current_mode == crate::runtime::permissions::SandboxMode::ReadOnly
-                {
+                } else {
                     return Boundary::OutsideSandbox;
                 }
             }

@@ -1350,8 +1350,11 @@ pub struct SessionPermissions {
     pub sandbox_active: bool,
     /// Why shell execution is blocked rather than falling back to local execution.
     pub(crate) sandbox_refusal: Option<String>,
+    pub(crate) sandbox_authority:
+        Option<std::sync::Arc<super::sandbox::resources::SandboxAuthority>>,
     /// Delegated tasks confine file tools to this checkout and require a shell sandbox.
     pub(crate) host_task_checkout: Option<PathBuf>,
+    pub(crate) managed_host_checkout: bool,
     pub(crate) additional_workspace_roots: std::sync::Arc<[PathBuf]>,
     /// Permission snapshots captured by background work share this signal.
     pub(crate) approval_lifetime: CancellationToken,
@@ -1388,7 +1391,9 @@ impl SessionPermissions {
             rules,
             sandbox_active,
             sandbox_refusal: None,
+            sandbox_authority: None,
             host_task_checkout: None,
+            managed_host_checkout: false,
             additional_workspace_roots: std::sync::Arc::default(),
             approval_lifetime: CancellationToken::new(),
             web_search: crate::runtime::tools::SearchSession::default(),
@@ -1408,7 +1413,9 @@ impl SessionPermissions {
             rules,
             sandbox_active,
             sandbox_refusal: None,
+            sandbox_authority: None,
             host_task_checkout: None,
+            managed_host_checkout: false,
             additional_workspace_roots: std::sync::Arc::default(),
             approval_lifetime: CancellationToken::new(),
             web_search: crate::runtime::tools::SearchSession::default(),

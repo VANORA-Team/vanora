@@ -1256,8 +1256,7 @@ fn create_temporary_directory(
     };
     #[cfg(windows)]
     let scratch = {
-        // The Windows broker rejects workspaces in protected AppData, where
-        // the usual process temp directory lives.
+        // Keep delegated checkouts outside the profile’s private AppData tree.
         let profile = std::env::var_os("USERPROFILE")
             .filter(|profile| !profile.is_empty())
             .context("Host temporary storage needs a local Windows user profile")?;

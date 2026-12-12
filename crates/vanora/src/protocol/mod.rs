@@ -1101,6 +1101,9 @@ pub struct SessionListItem {
 pub struct SandboxHostStatus {
     pub markdown: String,
     pub headline: String,
+    /// The host's configured sandbox, independent of a session's approvals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Value>,
 }
 
 /// Result of archiving or restoring a server-owned session.

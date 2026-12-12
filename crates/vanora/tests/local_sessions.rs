@@ -1998,6 +1998,13 @@ async fn json_admin_subcommands_cover_auth_plugin_trust_sandbox_and_im_setup() {
     let sb_stdout = String::from_utf8_lossy(&sb_out.stdout);
     let sb_json: Value = serde_json::from_str(sb_stdout.trim()).expect("sandbox status JSON");
     assert!(sb_json["ok"].is_boolean(), "{sb_json}");
+    assert!(sb_json["networkRequest"].is_string(), "{sb_json}");
+    assert_eq!(sb_json["isReady"], sb_json["capabilities"].is_object());
+    if sb_json["isReady"] == true {
+        let effective = &sb_json["capabilities"]["effective"];
+        assert_eq!(effective["mode"], sb_json["mode"]);
+        assert_eq!(effective["network"], sb_json["networkRequest"]);
+    }
     assert!(sb_json["summary"].as_str().is_some_and(|s| !s.is_empty()));
 
     // 5. `vanora im-setup platforms | verify | save | inspect`

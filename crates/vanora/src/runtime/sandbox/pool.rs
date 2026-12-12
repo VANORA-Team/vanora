@@ -1,7 +1,6 @@
 //! Opened sandboxes kept between commands.
 //!
-//! The first command builds a session. On Windows that includes an
-//! AppContainer profile and a private temporary directory. A sandbox keeps
+//! The first command builds a session. A sandbox keeps
 //! its session between commands, so the executor keeps a few idle
 //! sandboxes per mode and hands one to each command; parallel commands each
 //! take their own, because a sandbox runs one command at a time.
@@ -240,8 +239,7 @@ pub(super) fn discard(sandbox: Sandbox) {
     close_in_background(vec![sandbox]);
 }
 
-/// Closes `sandboxes` off the caller's thread: closing releases each
-/// session, which waits for the broker to clean it up.
+/// Close sessions off the caller’s thread while their process trees exit.
 fn close_in_background(sandboxes: Vec<Sandbox>) {
     if sandboxes.is_empty() {
         return;

@@ -12,10 +12,11 @@ use crate::runtime::tool_fs::ToolPath;
 
 fn config_from_json(json: &str, workspace: &Path) -> anyhow::Result<SandboxExecutorConfig> {
     Ok(SandboxExecutorConfig {
+        managed_checkout: None,
         workspace_root: workspace.to_path_buf(),
         settings: serde_json::from_str(json).context("invalid sandbox settings")?,
         settings_file: workspace.join("sandbox.json"),
-        runner: None,
+        workspace_trusted: true,
         git_safe_directories: Vec::new(),
     })
 }
@@ -32,11 +33,6 @@ async fn invalid_settings_or_failed_sandbox_startup_refuse_commands() {
     // Force startup failures without depending on the installed runtime.
     let invalid_root = Path::new("relative");
     let invalid_root_error = "sandbox workspace must be an absolute path";
-    #[cfg(target_os = "linux")]
-    let missing_runner = config_from_json("{}", workspace.path()).map(|mut config| {
-        config.runner = Some(workspace.path().join("missing-sandbox-runner"));
-        config
-    });
     for (config, cause) in [
         (
             config_from_json(r#"{"network":null}"#, workspace.path()),
@@ -58,8 +54,10 @@ async fn invalid_settings_or_failed_sandbox_startup_refuse_commands() {
             config_from_json(r#"{"network":{"mode":"unrestricted"}}"#, invalid_root),
             invalid_root_error,
         ),
-        #[cfg(target_os = "linux")]
-        (missing_runner, "sandbox runner"),
+        (
+            config_from_json(r#"{"toolRoots":["relative"]}"#, workspace.path()),
+            "invalid_request",
+        ),
     ] {
         let executor = command_executor_from_config(config, SandboxMode::WorkspaceWrite);
         assert!(executor.awaits_sandbox());
@@ -77,7 +75,7 @@ async fn invalid_settings_or_failed_sandbox_startup_refuse_commands() {
                     command: command.into(),
                     working_directory: working_directory.clone(),
                     timeout: None,
-                    sandbox_permissions,
+                    sandbox_permissions: sandbox_permissions.clone(),
                 })
                 .await
                 .expect_err("a failed sandbox must not run commands");
