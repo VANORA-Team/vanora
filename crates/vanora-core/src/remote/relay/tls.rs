@@ -1,6 +1,9 @@
 //! Validate the exact Core certificate delivered by pairing on a loopback tunnel.
 
-use std::{net::Ipv4Addr, sync::Arc};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    sync::Arc,
+};
 
 use anyhow::{Result, ensure};
 use rustls::{
@@ -18,13 +21,18 @@ use rustls::{
 use crate::remote::parse_ca_certificates;
 
 pub(super) fn pinned_loopback_tls(pem: &str) -> Result<Arc<ClientConfig>> {
+    pinned_ip_tls(pem, Ipv4Addr::LOCALHOST.into())
+}
+
+pub(crate) fn pinned_ip_tls(pem: &str, ip: IpAddr) -> Result<Arc<ClientConfig>> {
     let mut certificates = parse_ca_certificates(pem.as_bytes())?;
     ensure!(
         certificates.len() == 1,
-        "Relay pairing requires one Core certificate"
+        "Pairing requires one Core certificate"
     );
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = CoreCertificate {
+        ip,
         certificate: certificates.remove(0),
         algorithms: provider.signature_verification_algorithms,
     };
@@ -38,6 +46,7 @@ pub(super) fn pinned_loopback_tls(pem: &str) -> Result<Arc<ClientConfig>> {
 
 #[derive(Debug)]
 struct CoreCertificate {
+    ip: IpAddr,
     certificate: CertificateDer<'static>,
     algorithms: WebPkiSupportedAlgorithms,
 }
@@ -53,8 +62,7 @@ impl ServerCertVerifier for CoreCertificate {
     ) -> Result<ServerCertVerified, TlsError> {
         // The URL names the local end of the tunnel. The pinned certificate
         // identifies the Core on the other end even when it names a LAN IP.
-        if *server_name != ServerName::from(Ipv4Addr::LOCALHOST) || certificate != &self.certificate
-        {
+        if *server_name != ServerName::from(self.ip) || certificate != &self.certificate {
             return Err(CertificateError::ApplicationVerificationFailure.into());
         }
         let mut roots = RootCertStore::empty();
