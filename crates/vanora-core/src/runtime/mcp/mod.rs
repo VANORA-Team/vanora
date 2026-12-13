@@ -1098,18 +1098,9 @@ impl McpClientManager {
             }
             if list_changes.tools {
                 let refreshed = if let Some(mut http) = http {
-                    let result = http.list_tools().await;
-                    if result.is_ok() {
-                        http.take_list_changes();
-                    }
-                    result
+                    http.refresh_tools().await
                 } else {
-                    let mut client = self.clients[index].lock().await;
-                    let result = client.list_tools().await;
-                    if result.is_ok() {
-                        client.take_list_changes();
-                    }
-                    result
+                    self.clients[index].lock().await.refresh_tools().await
                 };
                 match refreshed {
                     Ok(tools) => {
@@ -1118,10 +1109,15 @@ impl McpClientManager {
                             changed = true;
                         }
                     }
-                    Err(error) => self.diagnostics.push(format!(
-                        "MCP tools from server {:?} could not be refreshed: {error:#}",
-                        self.client_configs[index].0
-                    )),
+                    Err(error) => {
+                        // The server may have withdrawn a tool. Remove its route until a fresh list arrives.
+                        changed |= !self.server_tools[index].is_empty();
+                        self.server_tools[index].clear();
+                        self.diagnostics.push(format!(
+                            "MCP tools from server {:?} could not be refreshed: {error:#}",
+                            self.client_configs[index].0
+                        ));
+                    }
                 }
             }
         }

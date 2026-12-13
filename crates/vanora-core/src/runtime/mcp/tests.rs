@@ -1788,6 +1788,9 @@ while IFS= read -r line; do
       phase=$(cat "$STATE_FILE")
       if [ "$phase" = "1" ]; then
         printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"first\",\"description\":\"first\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      elif [ "$phase" = "2" ]; then
+        printf '3' > "$STATE_FILE"
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"unavailable"}}\n' "$id"
       else
         printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"second\",\"description\":\"second\",\"inputSchema\":{\"type\":\"object\"}}]}}"
       fi
@@ -1845,6 +1848,12 @@ done
         .call_tool(&manager.definitions()[0].name.clone(), &json!({}), &cancel)
         .await;
     assert!(!call_result.is_error, "{}", call_result.content);
+    manager.connect(&session_permissions, None).await;
+    assert!(
+        manager.definitions().is_empty(),
+        "the previous tool was withdrawn"
+    );
+    // No second notification is sent when the server recovers.
     manager.connect(&session_permissions, None).await;
     assert_eq!(manager.definitions().len(), 1);
     assert!(

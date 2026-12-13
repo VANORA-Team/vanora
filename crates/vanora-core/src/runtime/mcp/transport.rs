@@ -229,6 +229,19 @@ impl McpClient {
         }
     }
 
+    pub(super) async fn refresh_tools(&mut self) -> Result<Vec<Value>> {
+        if let Self::Http(http) = self {
+            return http.refresh_tools().await;
+        }
+        let result = self.list_tools().await;
+        if result.is_err()
+            && let Self::Stdio(client) = self
+        {
+            client.tools_changed.store(true, Ordering::Release);
+        }
+        result
+    }
+
     pub(super) fn cached_http_tools(&self) -> Option<Vec<Value>> {
         match self {
             Self::Http(client) => client.cached_tools(),
@@ -827,6 +840,7 @@ pub(super) struct HttpTransportState {
     pub(super) transport_failed: AtomicBool,
     pub(super) needs_auth: AtomicBool,
     pub(super) tools_changed: AtomicBool,
+    tools_refresh: Mutex<()>,
     pub(super) resources_changed: AtomicBool,
     pub(super) prompts_changed: AtomicBool,
     pub(super) logs: std::sync::Mutex<Vec<String>>,
@@ -1040,7 +1054,7 @@ impl McpHttpClient {
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(McpCallCancelled{notification_error: None}.into()),
-            result = self.refresh_tools() => result,
+            result = self.refresh_tools() => result.map(|_| ()),
         }
     }
 
@@ -1071,13 +1085,19 @@ impl McpHttpClient {
         Ok(())
     }
 
-    async fn refresh_tools(&self) -> Result<()> {
-        let tools = self.list_tools().await?;
-        if let Ok(mut cached) = self.tools.lock() {
-            *cached = Some(tools);
-        }
+    async fn refresh_tools(&self) -> Result<Vec<Value>> {
+        // Serialize background notifications with prompt-boundary refreshes. A notification
+        // arriving during the request must survive until the next refresh.
+        let _guard = self.state.tools_refresh.lock().await;
         self.state.tools_changed.store(false, Ordering::Release);
-        Ok(())
+        let result = self.list_tools().await;
+        if let Ok(mut cached) = self.tools.lock() {
+            *cached = Some(result.as_ref().cloned().unwrap_or_default());
+        }
+        if result.is_err() {
+            self.state.tools_changed.store(true, Ordering::Release);
+        }
+        result
     }
 
     pub(super) async fn request(&self, method: &str, params: Value) -> Result<Value> {
