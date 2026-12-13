@@ -1245,6 +1245,7 @@ impl From<&vanora_core::runtime::ModelRecord> for PromptAutocompleteItem {
         Self {
             model_rank: model.rank(),
             model_label: model.label().map(str::to_owned),
+            fast_description: model.fast_description().map(str::to_owned),
             ..prompt_model_autocomplete_item(&model.provider, &model.id, Some(&model.name))
         }
     }
@@ -1256,14 +1257,18 @@ pub(crate) fn remote_model_catalog(
     let mut catalog = RemoteModelCatalog::default();
     let mut seen = HashSet::new();
     for model in models {
-        let item = PromptAutocompleteItem {
+        let mut item = PromptAutocompleteItem {
             model_rank: model.rank,
             model_label: model.label.clone(),
             ..prompt_model_autocomplete_item(&model.provider, &model.id, Some(&model.name))
         };
         if seen.insert(item.value.clone()) {
             if model.supports_fast {
-                catalog.fast_models.insert(item.value.clone());
+                item.fast_description = Some(
+                    model
+                        .fast_description
+                        .unwrap_or_else(|| "increased usage".into()),
+                );
             }
             catalog.items.push(item);
             catalog.scoped_options.push(ScopedModelOption {
@@ -3456,13 +3461,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 if let Some(item) = picker.filtered_item(picker.selected) {
                     let value = item.value.clone();
                     app.cancel_model_catalog_refresh();
-                    let (provider, model_id) = model_picker_identity(&value);
-                    let supports_fast = if app.remote_access.is_some() {
-                        app.remote_fast_models.contains(&value)
-                    } else {
-                        vanora_core::runtime::codex_model_supports_fast(provider, model_id)
-                    };
-                    if supports_fast {
+                    if item.fast_description.is_some() {
                         picker.speed = Some(ModelSpeedPicker {
                             value,
                             selected: 0,

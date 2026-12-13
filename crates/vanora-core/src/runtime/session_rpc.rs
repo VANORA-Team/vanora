@@ -61,6 +61,7 @@ pub fn public_model_info(mut model: Value) -> Value {
         "api",
         "modelSpeed",
         "supportsFast",
+        "fastDescription",
         "reasoning",
         "thinkingLevelMap",
         "input",

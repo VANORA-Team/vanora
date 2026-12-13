@@ -187,6 +187,25 @@ impl App {
             UiEvent::ModelCatalogWarning(message) => {
                 self.append_transcript_notice("warning", message);
             }
+            UiEvent::ModelSpeedsRefreshed { provider, items } => {
+                // Startup may finish after a login or an interactive refresh took over.
+                if self.remote_access.is_none()
+                    && self.model_catalog_refresh.is_none()
+                    && self
+                        .current_model_value
+                        .as_deref()
+                        .and_then(|v| v.split_once('/'))
+                        .is_some_and(|(id, _)| id == provider)
+                {
+                    for item in &mut self.model_autocomplete_items {
+                        if let Some(updated) =
+                            items.iter().find(|updated| updated.value == item.value)
+                        {
+                            item.fast_description.clone_from(&updated.fast_description);
+                        }
+                    }
+                }
+            }
             UiEvent::ModelCatalogRefreshed {
                 request_id,
                 provider,
@@ -1117,7 +1136,6 @@ impl App {
                     self.scoped_models = models;
                     self.scoped_model_options = catalog.scoped_options;
                     self.model_autocomplete_items = catalog.items;
-                    self.remote_fast_models = catalog.fast_models;
                     if open_editor {
                         open_scoped_models_editor(self);
                     }

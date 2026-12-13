@@ -877,6 +877,7 @@ mod tests {
             "models": [
                 {
                     "id": "z-ai/glm-5.3-flash",
+                    "supportsFast": true,
                     "type": "chat",
                     "api": "openai-completions",
                     "enabled": true,
@@ -885,6 +886,8 @@ mod tests {
                     "input": ["text", "image"],
                     "maxTokens": 131072
                 },
+                { "id": "gpt-new", "api": "openai-responses", "supportsFast": true },
+                { "id": "gpt-standard", "api": "openai-responses" },
                 { "id": "disabled", "type": "chat", "api": "openai-completions", "enabled": false },
                 { "id": "image", "type": "image", "api": "openai-completions" },
                 { "id": "gemini", "api": "google-generative-ai", "cost": null }
@@ -893,9 +896,12 @@ mod tests {
         }))
         .unwrap();
 
-        let [gemini, glm] = models.as_slice() else {
-            panic!("expected two chat models");
+        let [gemini, fast, standard, glm] = models.as_slice() else {
+            panic!("expected four chat models");
         };
+        assert!(fast.supports_fast());
+        assert!(!standard.supports_fast());
+        assert!(!glm.supports_fast());
         assert_eq!(gemini.id, "gemini");
         assert_eq!(gemini.api, "google-generative-ai");
         assert_eq!(

@@ -283,10 +283,11 @@ directory for configuration, credentials, and sessions.
   history locally. The default Google API remains `google-generative-ai` (GenerateContent).
   [Google Interactions](https://aistudio.google.com/docs/interactions-overview)
   requests use your Gemini API key's quota.
-- **Fast mode** is available on supported OpenAI Responses and Codex models,
-  including `gpt-6.2-sol`. Select **Fast** in the TUI model picker or
+- **Fast mode** is available on supported Vanora API, Codex and OpenAI Responses
+  models. For Vanora API and Codex, availability depends on your account’s
+  model catalog. Select **Fast** in the TUI model picker or
   pass `fast: true` to `set_model` for a model with `supportsFast: true`.
-  On OpenAI this requests the `priority` tier and may increase API costs.
+  Fast requests the `priority` tier and may increase usage or API costs.
 - **Thinking level:** `defaultThinkingLevel` accepts `off`, `minimal`, `low`,
   `medium` (default), `high`, `xhigh`, or `max`. `modelThinkingLevels` sets
   per-model defaults keyed by `provider/modelId`. `--thinking` overrides for

@@ -107,6 +107,9 @@ pub(crate) struct PromptAutocompleteItem {
     pub(crate) is_directory: bool,
     pub(crate) model_rank: i64,
     pub(crate) model_label: Option<String>,
+    /// What Fast buys on this model, for model items whose model offers Fast.
+    /// Cached with the item so rendering a picker never loads model config.
+    pub(crate) fast_description: Option<String>,
 }
 
 pub(crate) struct PromptAutocompleteMenu {

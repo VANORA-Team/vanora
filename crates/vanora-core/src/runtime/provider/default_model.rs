@@ -250,6 +250,9 @@ pub fn configured_chat_models_for_provider(
             .map(|runtime| runtime.models.clone())
             .unwrap_or_else(|| chat_models(provider.id()))
     };
+    if provider.id() == "openai-codex" {
+        super::codex_tiers::apply(&mut models, Some(&auth.api_key), auth.base_url.as_deref());
+    }
     if provider.id() == super::llama_cpp::ID && provider.configured_runtime().is_none() {
         models.retain(|model| model.base_url == auth.base_url);
         models.sort_by_key(ModelRecord::rank);

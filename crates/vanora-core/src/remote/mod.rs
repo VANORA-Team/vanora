@@ -1494,6 +1494,10 @@ pub struct RemoteModel {
     /// Whether the server accepts the Fast serving tier for this model.
     #[serde(default)]
     pub supports_fast: bool,
+    /// What Fast buys on this model, as the server describes it. The server
+    /// owns the wording because only it knows which provider served the model.
+    #[serde(default)]
+    pub fast_description: Option<String>,
 }
 
 /// Health status returned by a compatible Vanora host.

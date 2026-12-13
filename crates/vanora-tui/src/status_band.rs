@@ -54,13 +54,12 @@ pub(crate) fn open_compact_confirm(app: &mut App) {
 /// The current model's `provider/model` value when it offers speeds to pick from.
 pub(crate) fn current_model_with_speeds(app: &App) -> Option<String> {
     let value = app.current_model_value.clone()?;
-    let supported = if app.remote_access.is_some() {
-        app.remote_fast_models.contains(&value)
-    } else {
-        let (provider, model) = model_picker_identity(&value);
-        vanora_core::runtime::codex_model_supports_fast(provider, model)
-    };
-    supported.then_some(value)
+    app.model_autocomplete_items
+        .iter()
+        .find(|item| item.value == value)?
+        .fast_description
+        .as_ref()?;
+    Some(value)
 }
 
 /// Opens the model picker straight on the current model's speeds, the step `/model` reaches after

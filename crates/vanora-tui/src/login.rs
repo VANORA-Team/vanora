@@ -833,7 +833,6 @@ fn apply_remote_model_catalog(app: &mut App) {
     let catalog = auth.catalog.lock().unwrap_or_else(PoisonError::into_inner);
     if !Arc::ptr_eq(&auth.applied_catalog, &catalog) {
         app.model_autocomplete_items = catalog.items.clone();
-        app.remote_fast_models = catalog.fast_models.clone();
         app.scoped_model_options = catalog.scoped_options.clone();
         auth.applied_catalog = Arc::clone(&catalog);
     }
@@ -911,11 +910,13 @@ fn login_model_after_auth<'a>(
 fn merge_login_models(app: &mut App, provider_id: &str, models: &[ModelRecord]) {
     for model in models.iter().filter(|model| model.provider == provider_id) {
         let item = PromptAutocompleteItem::from(model);
-        if !app
+        if let Some(existing) = app
             .model_autocomplete_items
-            .iter()
-            .any(|candidate| candidate.value == item.value)
+            .iter_mut()
+            .find(|candidate| candidate.value == item.value)
         {
+            *existing = item;
+        } else {
             app.model_autocomplete_items.push(item);
         }
         if !app

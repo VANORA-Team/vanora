@@ -61,13 +61,17 @@ pub fn load_terminal_palette(directory: &Path) -> Result<Option<String>> {
 }
 
 pub(crate) fn catalog(path: &Path, provider: &str) -> Result<Option<Value>> {
+    scoped_catalog(path, provider, "")
+}
+
+pub(crate) fn scoped_catalog(path: &Path, provider: &str, scope: &str) -> Result<Option<Value>> {
     let Some(connection) = open_existing(path)? else {
         return Ok(None);
     };
     let payload: Option<String> = connection
         .query_row(
-            "SELECT payload FROM model_catalogs WHERE provider = ?1 AND credential_scope = ''",
-            [provider],
+            "SELECT payload FROM model_catalogs WHERE provider = ?1 AND credential_scope = ?2",
+            [provider, scope],
             |row| row.get(0),
         )
         .optional()?;

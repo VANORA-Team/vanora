@@ -49,7 +49,7 @@ fn merge_model_autocomplete_items(
         && autocomplete_value_provider(current_model) == Some(provider)
         && !refreshed.iter().any(|item| item.value == current_model)
     {
-        let current_item = old_items
+        let mut current_item = old_items
             .iter()
             .find(|item| item.value == current_model)
             .cloned()
@@ -59,6 +59,7 @@ fn merge_model_autocomplete_items(
                     .unwrap_or(current_model);
                 prompt_model_autocomplete_item(provider, model, None)
             });
+        current_item.fast_description = None;
         refreshed.push(current_item);
     }
     let insert_at = old_items
@@ -89,6 +90,10 @@ async fn refresh_model_catalog_items(
     )
     .await
     .map_err(|error| format!("{error:#}"))?;
+    cached_model_items(provider)
+}
+
+pub(crate) fn cached_model_items(provider: &str) -> ModelCatalogRefreshResult {
     let (config, _) = ModelConfig::load_default_lenient();
     let records = config
         .chat_models(provider)

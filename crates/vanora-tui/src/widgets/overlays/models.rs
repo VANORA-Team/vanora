@@ -122,13 +122,17 @@ pub(super) fn model_picker_block(app: &App, width: u16) -> PickerBlock {
             header_row("Select speed"),
             muted_row(format!("  {}", sanitize_single_line(&speed.value))),
         ]);
-        let (provider, model_id) = model_picker_identity(&speed.value);
-        let fast_description =
-            vanora_core::runtime::codex_model_fast_description(provider, model_id)
-                .unwrap_or("increased usage");
-        for (index, (label, description)) in [("Standard", "default"), ("Fast", fast_description)]
-            .into_iter()
-            .enumerate()
+        let description = picker
+            .items
+            .iter()
+            .find(|item| item.value == speed.value)
+            .and_then(|item| item.fast_description.as_deref())
+            .unwrap_or("increased usage");
+        let fast_description = sanitize_single_line(description);
+        for (index, (label, description)) in
+            [("Standard", "default"), ("Fast", fast_description.as_str())]
+                .into_iter()
+                .enumerate()
         {
             rows.push_item(
                 [select_row(

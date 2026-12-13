@@ -268,7 +268,6 @@ impl Tab {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         app.model_autocomplete_items = model_catalog.items.clone();
-        app.remote_fast_models = model_catalog.fast_models.clone();
         app.scoped_model_options = model_catalog.scoped_options.clone();
         if matches!(
             remote.access,

@@ -111,7 +111,8 @@ fn the_compaction_icon_asks_before_it_compacts() {
 #[test]
 fn the_token_speed_opens_the_speed_picker_when_the_model_has_speeds() {
     let mut app = test_app();
-    app.model_autocomplete_items = vec![model_item("openai-codex/gpt-5.5")];
+    let model = vanora_core::runtime::model_catalog::find_model("openai", "gpt-5.5").unwrap();
+    app.model_autocomplete_items = vec![PromptAutocompleteItem::from(&model)];
     app.current_model_value = Some("openai/gpt-5".to_owned());
     assert!(
         !open_speed_picker(&mut app),
@@ -119,7 +120,7 @@ fn the_token_speed_opens_the_speed_picker_when_the_model_has_speeds() {
     );
     assert!(app.model_picker.is_none());
 
-    app.current_model_value = Some("openai-codex/gpt-5.5".to_owned());
+    app.current_model_value = Some("openai/gpt-5.5".to_owned());
     app.model_speed = Some(ModelSpeed::Fast);
     assert!(open_speed_picker(&mut app));
     let speed = app
@@ -127,7 +128,7 @@ fn the_token_speed_opens_the_speed_picker_when_the_model_has_speeds() {
         .as_ref()
         .and_then(|picker| picker.speed.as_ref())
         .expect("the picker opens on the speeds");
-    assert_eq!(speed.value, "openai-codex/gpt-5.5");
+    assert_eq!(speed.value, "openai/gpt-5.5");
     assert_eq!(speed.selected, 1, "the current speed is selected");
 
     let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);

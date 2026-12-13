@@ -106,6 +106,10 @@ pub(crate) enum UiEvent {
     },
     CommandRefreshFailed(String),
     ModelCatalogWarning(String),
+    ModelSpeedsRefreshed {
+        provider: String,
+        items: Vec<PromptAutocompleteItem>,
+    },
     ModelCatalogRefreshed {
         request_id: u64,
         provider: String,

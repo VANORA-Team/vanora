@@ -483,13 +483,17 @@ impl ModelConfig {
 
     /// Return configured or bundled chat models for a provider.
     pub fn chat_models(&self, id: &str) -> Result<Vec<ModelRecord>> {
-        match self.provider_kind(id)? {
-            Some(provider) => Ok(provider
+        let mut models = match self.provider_kind(id)? {
+            Some(provider) => provider
                 .configured_runtime()
                 .map(|runtime| runtime.models.clone())
-                .unwrap_or_else(|| chat_models(id))),
-            None => Ok(Vec::new()),
+                .unwrap_or_else(|| chat_models(id)),
+            None => Vec::new(),
+        };
+        if id == "openai-codex" {
+            crate::runtime::provider::codex_tiers::apply(&mut models, None, None);
         }
+        Ok(models)
     }
 
     fn validate_provider(provider_id: &str, config: &ModelProviderConfig) -> Result<()> {
@@ -1339,16 +1343,27 @@ pub async fn refresh_provider_model_catalog_with_diagnostics(
     timeout: std::time::Duration,
     mut report_warning: impl FnMut(String),
 ) -> Result<(), ModelCatalogRefreshError> {
-    await_bounded(
-        refresh_provider_model_catalog_inner(
-            provider_id,
-            credential,
-            base_url,
-            &mut report_warning,
+    let metadata = refresh_provider_model_catalog_inner(
+        provider_id,
+        credential,
+        base_url,
+        &mut report_warning,
+    );
+    if provider_id != "openai-codex" {
+        return await_bounded(metadata, timeout).await;
+    }
+    // The account-specific tier lookup shares the refresh deadline with the public catalog.
+    let (result, speeds) = tokio::join!(
+        await_bounded(metadata, timeout),
+        await_bounded(
+            crate::runtime::provider::codex_tiers::refresh(credential, base_url),
+            timeout
         ),
-        timeout,
-    )
-    .await
+    );
+    if let Err(error) = speeds {
+        report_warning(format!("Cannot refresh Codex speeds: {error:#}"));
+    }
+    result
 }
 
 async fn await_bounded<F>(

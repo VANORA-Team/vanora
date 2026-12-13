@@ -42,7 +42,7 @@ use crate::runtime::{
 
 use super::responses_websocket::{ResponseInterrupt, WebSocketPool, WebSocketRequest};
 
-const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
+pub(super) const DEFAULT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api";
 const JWT_AUTH_CLAIM: &str = "https://api.openai.com/auth";
 const CODEX_WEBSOCKET_BETA: &str = "responses_websockets=2026-02-06";
 const CODEX_LITE_METADATA: &str = "ws_request_header_x_openai_internal_codex_responses_lite";
@@ -1290,7 +1290,7 @@ fn header_map_to_wire(headers: &HeaderMap) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn codex_user_agent(identity: Option<&ClientIdentity>) -> String {
+pub(super) fn codex_user_agent(identity: Option<&ClientIdentity>) -> String {
     match identity.and_then(|identity| identity.user_agent.as_ref()) {
         Some(UserAgentMode::Custom { custom }) => custom.clone(),
         Some(UserAgentMode::Standard(StandardUserAgent::Short)) => "vanora".to_owned(),

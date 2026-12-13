@@ -5,6 +5,7 @@ mod azure_responses;
 mod bedrock;
 pub(crate) mod callbacks;
 mod catalog;
+pub(crate) mod codex_tiers;
 mod completions;
 mod credentials;
 mod default_model;
@@ -1691,8 +1692,15 @@ impl ProviderClient {
                 .as_ref()
                 .filter(|cost| cost.total_from_provider == Some(true))
                 .map(|cost| cost.total);
-            let mut calculated =
-                calculate_usage_cost(cost, usage, completion.cost_multiplier.unwrap_or(1.0));
+            // Vanora publishes its own rates. Priority transport alone does not
+            // establish that the gateway charges OpenAI's priority multiplier.
+            let multiplier =
+                if self.provider_id == vanora_api::ID && self.api == ChatApi::OpenAiResponses {
+                    1.0
+                } else {
+                    completion.cost_multiplier.unwrap_or(1.0)
+                };
+            let mut calculated = calculate_usage_cost(cost, usage, multiplier);
             if let Some(total) = reported_total {
                 calculated.total = total;
                 calculated.total_from_provider = Some(true);
@@ -2607,6 +2615,45 @@ mod tests {
                 Some(expected)
             );
         }
+    }
+
+    // Only a full Responses completion exposes the interaction between the API's
+    // priority tier and the gateway's own model prices.
+    #[tokio::test]
+    async fn vanora_fast_uses_gateway_rates_for_priority_requests() -> Result<()> {
+        use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
+        let mut model = configured_model(ChatApi::OpenAiResponses);
+        model.provider = "vanora".into();
+        model.extra.insert("supportsFast".into(), json!(true));
+        model.cost.output = Some(3.0);
+        let speed = crate::runtime::selected_model_speed(&model, crate::runtime::ModelSpeed::Fast)?;
+        let client = ProviderClient::new_with_model_record(
+            "vanora".parse()?,
+            None,
+            ("custom-model", Some(model)),
+            "fixture".into(),
+            Some("https://example.test/v1".into()),
+            None,
+            None,
+        )?;
+        let transport = MockTransport::with_handler(|_| {
+            let event = json!({"type":"response.completed", "response":{
+                "status":"completed", "service_tier":"priority", "usage":{"input_tokens":0,"output_tokens":1000,"total_tokens":1000}
+            }});
+            MockResponse::new(200, format!("data: {event}\n\n"))
+        });
+        let options = ProviderRequestOptions {
+            http_transport: Some(transport.clone()),
+            model_speed: speed,
+            ..Default::default()
+        };
+        let completion = client
+            .complete(&[], "system", &[], &options, &mut |_| Ok(()))
+            .await?;
+        let body: Value = serde_json::from_slice(transport.request(0).body.as_deref().unwrap())?;
+        assert_eq!(body["service_tier"], "priority");
+        assert_eq!(completion.usage.unwrap().cost.unwrap().total, 0.003);
+        Ok(())
     }
 
     #[test]

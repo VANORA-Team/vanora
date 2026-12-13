@@ -627,9 +627,9 @@ invalid fields return an uncorrelated `command: "parse"` failure.
   `get_scoped_models`, `set_scoped_models` (ordered `{ provider, modelId, thinkingLevel? }`;
   empty restores all; `saveDefault: true` updates Core `enabledModels` for
   owner/paired).
-  - For OpenAI Responses and Codex models with `supportsFast: true` in
+  - For Vanora API, Codex and OpenAI Responses models with `supportsFast: true` in
     `get_available_models`, send `fast: true` with `set_model` to request the
-    priority tier. This may increase OpenAI API costs. Omit `fast` or set it
+    priority tier. This may increase usage or API costs. Omit `fast` or set it
     to `false` to select standard speed.
   - Idle `set_model` / `set_thinking_level` apply immediately and emit
     `session_model_changed` / `session_thinking_level_changed`. Reselecting the
@@ -639,7 +639,7 @@ invalid fields return an uncorrelated `command: "parse"` failure.
     the applied event carrying `promptId` and `runId` is published (a running
     `set_thinking_level` also emits an acceptance event without `promptId`/`runId`).
     Model projections include only credential-free fields (`provider`, `id`,
-    `name`, `api`, `modelSpeed`, `supportsFast`, `reasoning`, `thinkingLevelMap`,
+    `name`, `api`, `modelSpeed`, `supportsFast`, `fastDescription`, `reasoning`, `thinkingLevelMap`,
     `input`, `contextWindow`, `maxTokens`, `cost`, `promptCache`, `inputLimits`).
 - **Settings & permissions:** `set_steering_mode`, `set_follow_up_mode` (apply
   immediately; worker-lifetime only), `set_auto_compaction`, `set_auto_retry`

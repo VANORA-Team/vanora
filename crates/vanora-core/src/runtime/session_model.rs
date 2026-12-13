@@ -43,25 +43,25 @@ impl ModelSpeed {
     }
 }
 
-/// The Fast option for models listed in both the [OpenAI Codex model catalog]
-/// and [OpenAI API Fast pricing]. Codex speed estimates apply only to Codex.
-///
-/// [OpenAI Codex model catalog]: https://github.com/openai/codex/blob/6c0cee502d215e5df2dd9a303cf2e252229c9e12/codex-rs/models-manager/models.json
-/// [OpenAI API Fast pricing]: https://developers.openai.com/api/docs/pricing.md
-pub fn codex_model_fast_description(provider_id: &str, model_id: &str) -> Option<&'static str> {
-    let codex_description = match model_id {
-        "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.2-astra" | "gpt-6.2-sol" => {
-            "2x speed, increased usage"
-        }
-        "gpt-6-luna" | "gpt-6-sol" | "gpt-6.1-terra" => "1.5x speed",
-        "gpt-5.5" | "gpt-5.6-luna" | "gpt-5.6-sol" | "gpt-5.6-terra" => {
-            "1.5x speed, increased usage"
-        }
-        _ => return None,
-    };
+/// The public OpenAI API has no tier metadata in its model list. Keep its
+/// existing [Priority pricing](https://developers.openai.com/api/docs/pricing.md) list separate.
+fn openai_fast_description(model_id: &str) -> Option<&'static str> {
+    match model_id {
+        "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.2-astra" | "gpt-6.2-sol" | "gpt-6-luna"
+        | "gpt-6-sol" | "gpt-6.1-terra" | "gpt-5.5" | "gpt-5.6-luna" | "gpt-5.6-sol"
+        | "gpt-5.6-terra" => Some("Priority tier, higher API cost"),
+        _ => None,
+    }
+}
+
+/// Resolve a speed choice by identity for callers without a model snapshot.
+pub fn codex_model_fast_description(provider_id: &str, model_id: &str) -> Option<String> {
     match provider_id {
-        "openai-codex" => Some(codex_description),
-        "openai" => Some("Priority tier, higher API cost"),
+        "openai" => openai_fast_description(model_id).map(str::to_owned),
+        "vanora" | "openai-codex" => model_record_for_identity(provider_id, model_id)
+            .ok()??
+            .fast_description()
+            .map(str::to_owned),
         _ => None,
     }
 }
@@ -72,12 +72,25 @@ pub fn codex_model_supports_fast(provider_id: &str, model_id: &str) -> bool {
 }
 
 impl ModelRecord {
+    /// The Fast choice advertised for this model on its configured API.
+    pub fn fast_description(&self) -> Option<&str> {
+        match (self.provider.as_str(), self.api.as_str()) {
+            ("openai", "openai-responses") => openai_fast_description(&self.id),
+            ("vanora", "openai-responses")
+                if self.extra.get("supportsFast").and_then(Value::as_bool) == Some(true) =>
+            {
+                Some("Faster responses, increased usage")
+            }
+            ("openai-codex", "openai-codex-responses") => {
+                self.extra.get("fastDescription").and_then(Value::as_str)
+            }
+            _ => None,
+        }
+    }
+
     /// Whether this model accepts the Fast serving tier on its configured API.
     pub fn supports_fast(&self) -> bool {
-        matches!(
-            (self.provider.as_str(), self.api.as_str()),
-            ("openai", "openai-responses") | ("openai-codex", "openai-codex-responses")
-        ) && codex_model_supports_fast(&self.provider, &self.id)
+        self.fast_description().is_some()
     }
 }
 
@@ -268,6 +281,9 @@ impl AgentSession {
             .map(|model| {
                 let mut value = model.to_pi_model_value()?;
                 value["supportsFast"] = Value::Bool(model.supports_fast());
+                if let Some(description) = model.fast_description() {
+                    value["fastDescription"] = Value::String(description.to_owned());
+                }
                 Ok(value)
             })
             .collect()

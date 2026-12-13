@@ -7,11 +7,13 @@ fn responses_model_picker_requires_an_explicit_fast_choice() {
     init_test_theme();
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     let mut app = test_app();
-    app.model_autocomplete_items = vec![prompt_model_autocomplete_item(
-        "openai-codex",
-        "gpt-6.2-sol",
-        None,
-    )];
+    let host = remote_model_catalog([serde_json::from_value(json!({
+        "provider": "openai-codex", "id": "gpt-new", "name": "GPT", "api": "openai-codex-responses",
+        "reasoning": true, "input": ["text"], "contextWindow": 8192, "maxTokens": 4096,
+        "supportsFast": true
+    }))
+    .unwrap()]);
+    app.model_autocomplete_items = host.items;
     open_model_picker(&mut app);
     let enter = key(KeyCode::Enter);
     assert!(matches!(handle_key(&mut app, enter, 80), Action::None));
@@ -23,21 +25,24 @@ fn responses_model_picker_requires_an_explicit_fast_choice() {
     assert!(matches!(
         handle_key(&mut app, enter, 80),
         Action::SelectModel { value, speed: ModelSpeed::Standard }
-            if value == "openai-codex/gpt-6.2-sol"
+            if value == "openai-codex/gpt-new"
     ));
 
-    app.model_autocomplete_items = vec![prompt_model_autocomplete_item(
-        "openai",
-        "gpt-6.2-sol",
-        None,
-    )];
+    let models = vanora_core::runtime::model_catalog::parse_provider_catalog(
+        "vanora",
+        json!([
+            {"id":"gpt-new", "api":"openai-responses", "supportsFast":true}
+        ]),
+    )
+    .unwrap();
+    app.model_autocomplete_items = models.iter().map(PromptAutocompleteItem::from).collect();
     open_model_picker(&mut app);
     handle_key(&mut app, enter, 80);
     handle_key(&mut app, key(KeyCode::Down), 80);
     assert!(matches!(
         handle_key(&mut app, enter, 80),
         Action::SelectModel { value, speed: ModelSpeed::Fast }
-            if value == "openai/gpt-6.2-sol"
+            if value == "vanora/gpt-new"
     ));
 }
 

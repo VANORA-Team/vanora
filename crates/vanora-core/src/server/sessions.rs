@@ -2118,12 +2118,15 @@ pub(crate) struct ServerModelInfo {
     #[serde(rename = "maxTokens")]
     max_tokens: u64,
     supports_fast: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fast_description: Option<String>,
 }
 
 impl From<ModelRecord> for ServerModelInfo {
     fn from(model: ModelRecord) -> Self {
         Self {
             supports_fast: model.supports_fast(),
+            fast_description: model.fast_description().map(str::to_owned),
             rank: (model.rank() != 0).then(|| model.rank()),
             label: model.label().map(str::to_owned),
             provider: model.provider,

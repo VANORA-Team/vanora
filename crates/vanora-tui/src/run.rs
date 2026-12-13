@@ -1337,6 +1337,17 @@ async fn run_with_args(
                         "Model catalog refresh for {catalog_provider} failed: {error:#}"
                     ));
                 }
+                if matches!(catalog_provider.as_str(), "vanora" | "openai-codex")
+                    && let Ok(items) = cached_model_items(&catalog_provider)
+                {
+                    let _ = sink.event_tx.send((
+                        sink.tab_id,
+                        UiEvent::ModelSpeedsRefreshed {
+                            provider: catalog_provider,
+                            items,
+                        },
+                    ));
+                }
             });
         }
         let thinking_selection = args
