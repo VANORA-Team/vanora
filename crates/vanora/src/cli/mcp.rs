@@ -827,19 +827,11 @@ mod tests {
     #[test]
     fn self_mcp_filter_removes_recursive_vanora_entries_and_marks_child_depth() {
         let mut config = McpConfig::default();
-        let recursive = McpServerConfig {
-            command: Some("/usr/local/bin/vanora".to_owned()),
-            args: vec!["--mode".to_owned(), "mcp".to_owned()],
-            ..Default::default()
-        };
-        config.servers.insert("self-loop".to_owned(), recursive);
-
-        let external = McpServerConfig {
-            command: Some("npx".to_owned()),
-            args: vec!["@modelcontextprotocol/server-filesystem".to_owned()],
-            ..Default::default()
-        };
-        config.servers.insert("filesystem".to_owned(), external);
+        config.servers = serde_json::from_value(json!({
+            "self-loop": {"command": "/usr/local/bin/vanora", "args": ["--mode", "mcp"]},
+            "filesystem": {"command": "npx", "args": ["@modelcontextprotocol/server-filesystem"]},
+        }))
+        .unwrap();
 
         sanitize_nested_mcp_config(&mut config, false);
         assert!(!config.servers.contains_key("self-loop"));

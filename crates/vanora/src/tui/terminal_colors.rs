@@ -21,7 +21,6 @@
 
 use std::{
     io,
-    path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
@@ -73,41 +72,18 @@ pub(crate) fn query() -> (Option<TerminalPalette>, KeyboardSupport) {
 
 /// The cached terminal palette, beside the settings file. The cache is only a fallback: a
 /// successful query always replaces it.
-fn cache_path() -> Option<PathBuf> {
-    crate::tui::user_config_dir()
-        .ok()
-        .map(|directory| crate::runtime::storage::cache::path(&directory))
-}
-
 fn save_palette(palette: TerminalPalette) {
-    let Some(path) = cache_path() else {
-        return;
-    };
-    let _ = save_palette_at(&path, &palette);
+    if let (Ok(directory), Ok(payload)) = (
+        crate::tui::user_config_dir(),
+        serde_json::to_string(&palette),
+    ) {
+        let _ = crate::runtime::storage::save_terminal_palette(&directory, &payload);
+    }
 }
 
 fn load_palette() -> Option<TerminalPalette> {
-    load_palette_at(&cache_path()?)
-}
-
-fn save_palette_at(path: &Path, palette: &TerminalPalette) -> anyhow::Result<()> {
-    crate::runtime::storage::cache::open(path)?.execute(
-        "INSERT INTO terminal_palette (id, payload) VALUES (1, ?1)
-         ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
-        [serde_json::to_string(palette)?],
-    )?;
-    Ok(())
-}
-
-fn load_palette_at(path: &Path) -> Option<TerminalPalette> {
-    let connection = crate::runtime::storage::cache::open_existing(path).ok()??;
-    let payload: String = connection
-        .query_row(
-            "SELECT payload FROM terminal_palette WHERE id = 1",
-            [],
-            |row| row.get(0),
-        )
-        .ok()?;
+    let directory = crate::tui::user_config_dir().ok()?;
+    let payload = crate::runtime::storage::load_terminal_palette(&directory).ok()??;
     serde_json::from_str(&payload).ok()
 }
 

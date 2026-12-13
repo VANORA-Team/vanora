@@ -11,10 +11,10 @@ use std::{
 
 use crate::protocol::lan::{INVITE_TTL_SECONDS, is_direct_ip, is_lan_ip};
 use crate::remote::{
-    LanPairingInvitation, RemotePeer,
+    LanPairingInvitation, RemoteOptions, RemotePeer,
     relay::{RelayInvitation, RelayInviteOptions, RelayPairingDecision, RelaySettings},
 };
-use crate::tui::{HostTransport, RemoteOptions};
+use crate::tui::HostTransport;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use crossterm::{
@@ -349,7 +349,7 @@ fn print_invitation(pairing: &LanPairingInvitation) -> Result<()> {
     let interactive = output.is_terminal();
     let qr = if interactive {
         let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns));
-        crate::tui::PairingQr::new(&pairing.qr_text()?).and_then(|qr| qr.rows(columns))
+        crate::remote::PairingQr::new(&pairing.qr_text()?).and_then(|qr| qr.rows(columns))
     } else {
         None
     };

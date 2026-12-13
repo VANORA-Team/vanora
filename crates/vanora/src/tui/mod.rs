@@ -28,7 +28,6 @@ mod login;
 mod mcp_picker;
 mod options;
 mod paint;
-mod pairing_qr;
 mod panels;
 mod paste;
 mod pickers;
@@ -153,16 +152,16 @@ use unicode_segmentation::UnicodeSegmentation;
 use vanora_tui_sdk::{FrameClock, main_screen};
 use widgets::{markdown::MarkdownLayout, status::SearchButton, text};
 
+use crate::remote::PairingQr;
 pub(crate) use draw::*;
 pub(crate) use history_search::run_history_search;
-pub(crate) use hosts::{HostTransport, PairingInvite, RemoteOptions};
-pub(crate) use pairing_qr::PairingQr;
+pub(crate) use hosts::{HostTransport, PairingInvite};
 pub(crate) use pickers::{permission_settings, permission_settings_description};
 pub(crate) use run::{resume_local_session, run};
 /// Whether `grapheme` is one of the characters that keep a double-click selection in one word.
 pub(crate) use selection::*;
 pub(crate) use session_transcript::*;
-pub(crate) use text_util::sanitize_terminal_text;
+use text_util::sanitize_terminal_text;
 pub(crate) use trust_prompt::manager::run_workspace_manager;
 pub(crate) use workers::*;
 

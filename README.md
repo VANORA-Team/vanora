@@ -34,6 +34,8 @@ cd vanora
 cargo build --release --locked -p vanora --bin vanora
 ```
 
+Build just the core library with `cargo build --locked -p vanora-core`.
+
 Linux requires the system `bubblewrap` package. The `vanora` executable uses Seatbelt on macOS and includes Microsoft MXC on [supported Windows 11 builds](docs/sandbox.md#windows-installation). See [Building from source](docs/sandbox.md#building-from-source).
 
 For Android, see the [Termux builds for ARM64, x86-64 and both architectures in one package](docs/termux.md).
@@ -149,7 +151,7 @@ _[TUI plugins](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [Examples](
 
 ## One shared Rust runtime, _every surface_.
 
-The root Cargo workspace has two members: the `vanora` application (the default) and `vanora-plugin-sdk`. The TUI, CLI, server, and IM bridge are modules of the application and use the same session API. Product builds use the root `Cargo.lock`, exact direct dependency versions, `ring` for TLS, and three pinned Git submodules. [Plugin and adapter examples](examples/Cargo.toml) have their own workspace and lockfile.
+The root Cargo workspace has three members. The default application, `vanora`, provides the CLI and TUI. Both use `vanora-core` for sessions, the server, and the IM bridge. Plugins use `vanora-plugin-sdk`. Product builds use the root `Cargo.lock`, exact direct dependency versions, `ring` for TLS, and three pinned Git submodules. [Plugin and adapter examples](examples/Cargo.toml) have their own workspace and lockfile.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />
@@ -159,11 +161,11 @@ The root Cargo workspace has two members: the `vanora` application (the default)
 
 | Layer | Code |
 | :--- | :--- |
-| **Runtime & CLI** | [`vanora`](crates/vanora) (`src/cli`: headless CLI, JSON mode, RPC mode; `src/main.rs` entry) · [shared runtime](crates/vanora/src/runtime), including [transcript and durable storage](crates/vanora/src/runtime/storage) · [`protocol`](crates/vanora/src/protocol) |
+| **Runtime & CLI** | [`vanora`](crates/vanora) (`src/cli`: headless CLI, JSON mode, RPC mode; `src/main.rs` entry) · [`vanora-core` runtime](crates/vanora-core/src/runtime), including [transcript and durable storage](crates/vanora-core/src/runtime/storage) · [`protocol`](crates/vanora-core/src/protocol) |
 | **Terminal UI** | [`vanora`](crates/vanora/src/tui) (`src/tui`) · [Teahouse](crates/teahouse) *(submodule)* |
-| **Sandbox & UI Control** | `vanora-sandbox` *(submodule)* · [`browser`](crates/vanora/src/browser) · [`computer_use`](crates/vanora/src/computer_use) |
-| **Server, Remote Sessions & IM** | [`src/server`](crates/vanora/src/server) · [`remote`](crates/vanora/src/remote) · [`im`](crates/vanora/src/im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
-| **Plugins** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`wasm_host`](crates/vanora/src/wasm_host) · `tenon` *(submodule)* |
+| **Sandbox & UI Control** | `vanora-sandbox` *(submodule)* · [`browser_use`](crates/vanora-core/src/browser_use) · [`computer_use`](crates/vanora-core/src/computer_use) |
+| **Server, Remote Sessions & IM** | [`src/server`](crates/vanora-core/src/server) · [`remote`](crates/vanora-core/src/remote) · [`im`](crates/vanora-core/src/im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
+| **Plugins** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`wasm_host`](crates/vanora-core/src/wasm_host) · `tenon` *(submodule)* |
 
 ## Docs & License
 

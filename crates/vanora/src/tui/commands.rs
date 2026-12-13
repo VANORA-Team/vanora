@@ -1499,7 +1499,7 @@ const TERMUX_CLIPBOARD_SETUP: &str =
 #[cfg(target_os = "android")]
 impl SystemClipboard {
     fn write_text(&self, text: &str) -> std::result::Result<(), String> {
-        if !crate::runtime::termux::is_termux() {
+        if !crate::runtime::is_termux() {
             return Err(TERMUX_CLIPBOARD_SETUP.to_owned());
         }
         let tool = ClipboardTool {
@@ -1777,7 +1777,7 @@ fn clipboard_file_paths_text(clipboard: &mut arboard::Clipboard) -> Option<Strin
 // Termux:API only exposes clipboard text. An empty clipboard is a successful read.
 #[cfg(target_os = "android")]
 fn read_clipboard_payload(_allow_image: bool) -> ClipboardPayload {
-    if !crate::runtime::termux::is_termux() {
+    if !crate::runtime::is_termux() {
         return ClipboardPayload::Error(TERMUX_CLIPBOARD_SETUP.to_owned());
     }
     match run_clipboard_read_command("termux-clipboard-get", &[]) {

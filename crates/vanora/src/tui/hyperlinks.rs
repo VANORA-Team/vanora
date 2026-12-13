@@ -165,7 +165,7 @@ fn open_command(platform: OpenPlatform, url: &str) -> OpenCommand<'_> {
 
 fn current_platform() -> Option<OpenPlatform> {
     if cfg!(target_os = "android") {
-        crate::runtime::termux::is_termux().then_some(OpenPlatform::Termux)
+        crate::runtime::is_termux().then_some(OpenPlatform::Termux)
     } else if cfg!(target_os = "macos") {
         Some(OpenPlatform::MacOs)
     } else if cfg!(target_os = "windows") {

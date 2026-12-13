@@ -84,7 +84,7 @@ jobs:
           VANORA_MACOS_HELPER_SIGNING_IDENTITY: ${{ vars.VANORA_MACOS_HELPER_SIGNING_IDENTITY }}
           VANORA_MACOS_INSTALLER_SIGNING_IDENTITY: ${{ vars.VANORA_MACOS_INSTALLER_SIGNING_IDENTITY }}
         run: >-
-          bash crates/vanora/src/computer_use/macos/build-installer.sh
+          bash crates/vanora-core/src/computer_use/macos/build-installer.sh
           "target/$TARGET/release/vanora" "target/vanora-$TARGET.pkg"
       - uses: actions/upload-artifact@v7
         with:

@@ -995,17 +995,15 @@ fn the_workflow_runs_are_listed_again_while_one_runs() {
 }
 
 fn team_task(id: &str, title: &str, status: &str, owner: Option<&str>) -> crate::runtime::TeamTask {
-    crate::runtime::TeamTask {
-        id: id.to_owned(),
-        title: title.to_owned(),
-        details: String::new(),
-        status: status.to_owned(),
-        owner: owner.map(str::to_owned),
-        depends_on: Vec::new(),
-        created_by: "lead".to_owned(),
-        updated_at: NOW / 1_000,
-        dispatches: Vec::new(),
-    }
+    serde_json::from_value(serde_json::json!({
+        "id": id,
+        "title": title,
+        "status": status,
+        "owner": owner,
+        "created_by": "lead",
+        "updated_at": NOW / 1_000,
+    }))
+    .unwrap()
 }
 
 fn team_app() -> App {

@@ -35,7 +35,7 @@ def stage(destination, *, termux=None):
     for name, path in SUBMODULES.items():
         install_license(Path(path) / "LICENSE", licenses / f"{name}.txt")
     install_license(
-        "crates/vanora/src/runtime/storage/transcript/LICENSE", licenses / "vanora-session.txt"
+        "crates/vanora-core/src/runtime/storage/transcript/LICENSE", licenses / "vanora-session.txt"
     )
     install_license("crates/vanora/assets/lovely-mermaid.LICENSE", licenses / "lovely-mermaid.txt")
 

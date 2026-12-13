@@ -33,6 +33,8 @@ cd vanora
 cargo build --release --locked -p vanora --bin vanora
 ```
 
+单独构建核心库可运行 `cargo build --locked -p vanora-core`。
+
 Linux 需要安装系统的 `bubblewrap` 包。macOS 使用系统自带的 Seatbelt。[受支持的 Windows 11](docs/sandbox.md#windows-installation) 上，`vanora.exe` 已集成 Microsoft MXC。详见[沙箱构建说明](docs/sandbox.md#building-from-source)。
 
 Android 设备可下载 [Termux 的 ARM64、x86-64 或通用包](docs/termux.md)，也可从源码编译。
@@ -146,7 +148,7 @@ _[TUI 插件](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [示例](exa
 
 ## 一套 Rust 运行时，_驱动所有入口_。
 
-根 Cargo 工作区只有两个成员：`vanora` 应用（默认成员）和 `vanora-plugin-sdk`。TUI、CLI、服务端和 IM 桥接都是应用模块，共用一套会话 API。产品构建使用根目录的 `Cargo.lock`、精确锁定的直接依赖版本和三个固定版本的 Git 子模块，TLS 使用 `ring`。[插件与适配器示例](examples/Cargo.toml) 使用自己的工作区和锁文件。
+根 Cargo 工作区有三个成员。默认应用 `vanora` 提供 CLI 和终端界面。两者共用 `vanora-core` 的会话 API、服务端和 IM 桥接。`vanora-plugin-sdk` 提供插件接口。产品构建使用根目录的 `Cargo.lock`、精确锁定的直接依赖版本和三个固定版本的 Git 子模块，TLS 使用 `ring`。[插件与适配器示例](examples/Cargo.toml) 使用自己的工作区和锁文件。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />
@@ -156,11 +158,11 @@ _[TUI 插件](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [示例](exa
 
 | 分层 | 代码 |
 | :--- | :--- |
-| **核心运行时与 CLI** | [`vanora`](crates/vanora)（`src/cli`：无头 CLI、JSON 模式、RPC 模式；`src/main.rs` 为入口） · [共享运行时](crates/vanora/src/runtime)，包含[会话记录与持久任务存储](crates/vanora/src/runtime/storage) · [`protocol`](crates/vanora/src/protocol) |
+| **核心运行时与 CLI** | [`vanora`](crates/vanora)（`src/cli`：无头 CLI、JSON 模式、RPC 模式；`src/main.rs` 为入口） · [`vanora-core` 共享运行时](crates/vanora-core/src/runtime)，包含[会话记录与持久任务存储](crates/vanora-core/src/runtime/storage) · [`protocol`](crates/vanora-core/src/protocol) |
 | **终端界面** | [`vanora`](crates/vanora/src/tui)（`src/tui`） · [Teahouse](crates/teahouse) *（子模块）* |
-| **沙箱与界面控制** | `vanora-sandbox` *（子模块）* · [`browser`](crates/vanora/src/browser) · [`computer_use`](crates/vanora/src/computer_use) |
-| **服务端、远程会话与 IM** | [`src/server`](crates/vanora/src/server) · [`remote`](crates/vanora/src/remote) · [`im`](crates/vanora/src/im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
-| **插件** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`wasm_host`](crates/vanora/src/wasm_host) · `tenon` *（子模块）* |
+| **沙箱与界面控制** | `vanora-sandbox` *（子模块）* · [`browser_use`](crates/vanora-core/src/browser_use) · [`computer_use`](crates/vanora-core/src/computer_use) |
+| **服务端、远程会话与 IM** | [`src/server`](crates/vanora-core/src/server) · [`remote`](crates/vanora-core/src/remote) · [`im`](crates/vanora-core/src/im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
+| **插件** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`wasm_host`](crates/vanora-core/src/wasm_host) · `tenon` *（子模块）* |
 
 ## 文档与开源协议
 

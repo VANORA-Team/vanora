@@ -206,7 +206,7 @@ Build the installer locally from the repository root:
 
 ```bash
 python3 scripts/build-release.py
-bash crates/vanora/src/computer_use/macos/build-installer.sh target/release/vanora target/Vanora.pkg
+bash crates/vanora-core/src/computer_use/macos/build-installer.sh target/release/vanora target/Vanora.pkg
 ```
 
 Builds default to an ad hoc app signature and unsigned installer. For signed
@@ -223,7 +223,7 @@ Unit, protocol, capture pipeline, and cancellation tests (add `-- --ignored`
 for private Xvfb integration tests):
 
 ```sh
-cargo test -p vanora --lib --locked computer_use::
+cargo test -p vanora-core --lib --locked computer_use::
 ```
 
 ### Platform smoke scripts
@@ -233,11 +233,11 @@ Tk required for loopback provider/input modes; use separate evidence directories
 when combining them):
 
 ```sh
-bash crates/vanora/src/computer_use/macos/smoke.sh /Applications/Vanora.app
+bash crates/vanora-core/src/computer_use/macos/smoke.sh /Applications/Vanora.app
 ```
 
 ```powershell
-powershell -NoProfile -File crates/vanora/src/computer_use/windows/smoke.ps1 -VanoraPath C:\path\to\vanora.exe
+powershell -NoProfile -File crates/vanora-core/src/computer_use/windows/smoke.ps1 -VanoraPath C:\path\to\vanora.exe
 ```
 
 | macOS flag | Windows flag | Checks |
@@ -250,7 +250,7 @@ powershell -NoProfile -File crates/vanora/src/computer_use/windows/smoke.ps1 -Va
 | — | `-VerifyMixedDpi` | Cross-DPI window move, stale-frame rejection, and fresh crop clicks. |
 
 For the Windows service pipe path, run
-[`windows_service_bridge_smoke.py`](../crates/vanora/src/runtime/computer_use_transport/fixtures/windows_service_bridge_smoke.py)
+[`windows_service_bridge_smoke.py`](../crates/vanora-core/src/runtime/computer_use_transport/fixtures/windows_service_bridge_smoke.py)
 (`fixture --help` in the interactive login; `verify --help` from an elevated
 console against a session-0 service).
 
@@ -258,8 +258,8 @@ console against a session-0 service).
 
 | Test / script | Required environment / setup |
 | --- | --- |
-| `cargo test -p vanora --lib --locked installed_desktop_helper_observes_the_selected_window -- --ignored` | `VANORA_DESKTOP_SMOKE_BINARY`, `VANORA_DESKTOP_SMOKE_WINDOW`, optional `VANORA_DESKTOP_SMOKE_X11_DISPLAY` (leave `VANORA_MACOS_DESKTOP_HELPER` unset on macOS). |
-| `cargo test -p vanora --lib --locked installed_desktop_helper_invokes_the_selected_control -- --ignored` | Same as above, plus `VANORA_DESKTOP_SMOKE_INITIAL_LABEL` and `VANORA_DESKTOP_SMOKE_ACTIVATED_LABEL`. |
-| `cargo test -p vanora --lib --locked computer_use::linux::x11::tests::accessibility_runtime -- --ignored` | Linux: `dbus-run-session`, AT-SPI bus service, Python 3 with D-Bus and GTK 3. |
-| `cargo test -p vanora --lib --locked installed_wayland_helper_drags_as_its_first_input -- --ignored --nocapture` | Wayland with GTK 4 + PyGObject and `VANORA_DESKTOP_SMOKE_BINARY`. |
-| `python3 crates/vanora/src/runtime/computer_use_transport/fixtures/installed_provider_smoke.py` | `--vanora <bin> --workspace <dir> --environment <id> --window "<title>" --evidence-dir <dir>` (or `--ephemeral --verify-input --display :91` on X11). |
+| `cargo test -p vanora-core --lib --locked installed_desktop_helper_observes_the_selected_window -- --ignored` | `VANORA_DESKTOP_SMOKE_BINARY`, `VANORA_DESKTOP_SMOKE_WINDOW`, optional `VANORA_DESKTOP_SMOKE_X11_DISPLAY` (leave `VANORA_MACOS_DESKTOP_HELPER` unset on macOS). |
+| `cargo test -p vanora-core --lib --locked installed_desktop_helper_invokes_the_selected_control -- --ignored` | Same as above, plus `VANORA_DESKTOP_SMOKE_INITIAL_LABEL` and `VANORA_DESKTOP_SMOKE_ACTIVATED_LABEL`. |
+| `cargo test -p vanora-core --lib --locked computer_use::linux::x11::tests::accessibility_runtime -- --ignored` | Linux: `dbus-run-session`, AT-SPI bus service, Python 3 with D-Bus and GTK 3. |
+| `cargo test -p vanora-core --lib --locked installed_wayland_helper_drags_as_its_first_input -- --ignored --nocapture` | Wayland with GTK 4 + PyGObject and `VANORA_DESKTOP_SMOKE_BINARY`. |
+| `python3 crates/vanora-core/src/runtime/computer_use_transport/fixtures/installed_provider_smoke.py` | `--vanora <bin> --workspace <dir> --environment <id> --window "<title>" --evidence-dir <dir>` (or `--ephemeral --verify-input --display :91` on X11). |

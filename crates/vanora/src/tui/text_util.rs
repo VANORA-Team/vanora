@@ -94,21 +94,7 @@ pub(crate) fn truncate_fragment_to_width(text: &str, max_width: usize) -> (Strin
     (result, kept_width)
 }
 
-pub(crate) fn sanitize_terminal_text(text: &str) -> String {
-    let mut clean = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            // Expand tabs before wrapping so the displayed columns match Teahouse's layout.
-            '\t' => clean.extend(std::iter::repeat_n(' ', grapheme_width("\t"))),
-            '\r' if chars.as_str().starts_with('\n') => continue,
-            '\n' => clean.push('\n'),
-            ch if ch.is_control() => clean.push(char::REPLACEMENT_CHARACTER),
-            ch => clean.push(ch),
-        }
-    }
-    clean
-}
+pub(crate) use crate::sanitize_terminal_text;
 
 pub(crate) fn sanitize_single_line(text: &str) -> String {
     text.chars()

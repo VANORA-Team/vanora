@@ -292,7 +292,7 @@ directory for configuration, credentials, and sessions.
   selection). `--provider` / `VANORA_PROVIDER` restricts to one provider;
   `--model` and `--api` override explicitly. The `vanora` provider loads its
   catalog from `/v1/config`. Bundled provider metadata is tracked in
-  [`pi-catalog-manifest.json`](../crates/vanora/src/runtime/model_catalog/pi-catalog-manifest.json)
+  [`pi-catalog-manifest.json`](../crates/vanora-core/src/runtime/model_catalog/pi-catalog-manifest.json)
   and refreshed from `pi.dev`.
 - **llama.cpp** discovers chat and classifier models from a server running in
   [router mode](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md).

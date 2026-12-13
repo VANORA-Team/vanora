@@ -315,7 +315,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
         None => None,
     };
 
-    let grants_database = crate::runtime::storage::state::path(&user_config_dir);
+    let grants_database = crate::runtime::storage::state_path(&user_config_dir);
     let result = match (tls, durable, args.lan_pairing) {
         (Some(tls), durable, true) => {
             crate::server::serve_lan(

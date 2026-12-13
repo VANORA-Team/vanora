@@ -1,98 +1,18 @@
-//! User settings for the Relay endpoint and the local Core listener.
+//! Edit remote settings and choose a network interface.
 
-use std::{
-    collections::BTreeMap,
-    net::{IpAddr, SocketAddr},
-    path::Path,
+use crate::remote::{
+    RemoteOptions,
+    options::{Listen, NetworkInterface, listening_interfaces},
+    relay::service_url,
+    validate_pairing_name,
 };
-
-use crate::protocol::lan::is_direct_ip;
-use crate::remote::{relay::service_url, validate_pairing_name};
-use anyhow::{Context, Result};
-use crossterm::event::KeyCode;
-use serde::{Deserialize, Serialize};
-
 use crate::tui::{LineEditor, session::user_config_dir};
+use anyhow::Result;
+use crossterm::event::KeyCode;
 
 const LABELS: [&str; 2] = ["Relay URL", "Hostname"];
 const DEFAULTS: [&str; 2] = ["Default Relay", "System hostname"];
 const DEFAULT_PORT: u16 = 7717;
-
-/// Preferences shared by the remote menu and the Core launcher.
-#[derive(Default, Deserialize, Eq, PartialEq, Serialize)]
-pub struct RemoteOptions {
-    pub relay_url: Option<String>,
-    pub hostname: Option<String>,
-    #[serde(default)]
-    pub relay_auto_approve_same_account: bool,
-    listen: Option<Listen>,
-}
-
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(untagged)]
-enum Listen {
-    Interface {
-        interface: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        label: Option<String>,
-        port: u16,
-    },
-    Address(SocketAddr),
-}
-
-impl Listen {
-    fn port(&self) -> u16 {
-        match self {
-            Self::Interface { port, .. } => *port,
-            Self::Address(address) => address.port(),
-        }
-    }
-}
-
-impl RemoteOptions {
-    pub fn load() -> Result<Self> {
-        let path = user_config_dir()?.join("settings.json");
-        crate::runtime::read_user_settings_value(&path, "remote")?
-            .map(serde_json::from_value)
-            .transpose()
-            .map(Option::unwrap_or_default)
-            .context("read remote settings")
-    }
-
-    /// Resolve an interface's current IP each time the Core starts.
-    pub fn listen_address(&self) -> Result<Option<SocketAddr>> {
-        match &self.listen {
-            Some(Listen::Address(address)) => Ok(Some(*address)),
-            Some(Listen::Interface {
-                interface,
-                label,
-                port,
-            }) => {
-                let ip = listening_interfaces()?
-                    .into_iter()
-                    .find(|item| item.id == *interface)
-                    .and_then(|item| item.address)
-                    .with_context(|| {
-                        format!(
-                            "Listen interface {:?} has no active private IP address",
-                            label.as_deref().unwrap_or(interface)
-                        )
-                    })?;
-                Ok(Some(SocketAddr::new(ip, *port)))
-            }
-            None => Ok(None),
-        }
-    }
-
-    fn save(&self, directory: &Path) -> Result<()> {
-        let value = if self == &Self::default() {
-            None
-        } else {
-            Some(serde_json::to_value(self)?)
-        };
-        crate::runtime::set_settings_value_at(&directory.join("settings.json"), "remote", value)
-    }
-}
 
 pub(crate) struct Advanced {
     fields: [LineEditor; LABELS.len()],
@@ -238,41 +158,6 @@ impl Advanced {
 pub(crate) struct InterfacePicker {
     pub(crate) interfaces: Vec<NetworkInterface>,
     pub(crate) selected: usize,
-}
-
-pub(crate) struct NetworkInterface {
-    id: String,
-    pub(crate) name: String,
-    pub(crate) address: Option<IpAddr>,
-}
-
-fn listening_interfaces() -> Result<Vec<NetworkInterface>> {
-    let mut addresses = if_addrs::get_if_addrs().context("list network interfaces")?;
-    addresses.retain(|item| !item.is_loopback());
-    // Pick one stable address per interface, preferring IPv4 for direct pairing.
-    // A link-local address should only win when the interface has no routed address.
-    addresses.sort_unstable_by_key(|item| (item.is_link_local(), item.ip()));
-    let mut interfaces = BTreeMap::new();
-    for address in addresses {
-        let ip = address.ip();
-        let active = address.is_oper_up() && is_direct_ip(ip);
-        // The Windows name is display text and can change, so use the adapter identifier.
-        #[cfg(windows)]
-        let id = address.adapter_name;
-        #[cfg(not(windows))]
-        let id = address.name.clone();
-        let item = interfaces.entry(id.clone()).or_insert(NetworkInterface {
-            id,
-            name: address.name,
-            address: None,
-        });
-        if active && item.address.is_none() {
-            item.address = Some(ip);
-        }
-    }
-    let mut interfaces: Vec<_> = interfaces.into_values().collect();
-    interfaces.sort_unstable_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-    Ok(interfaces)
 }
 
 #[cfg(test)]

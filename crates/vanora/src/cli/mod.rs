@@ -25,9 +25,9 @@ use crate::runtime::{
     plugins::{PluginLoadConfig, PluginManager, load_plugins},
     search_session_history,
 };
-use crate::tui::sanitize_terminal_text;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{ArgAction, ArgGroup, Args as ClapArgs, Parser, ValueEnum};
+use vanora_core::sanitize_terminal_text;
 
 mod acp;
 mod computer_use;

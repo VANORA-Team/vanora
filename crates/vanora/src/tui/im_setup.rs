@@ -2270,13 +2270,9 @@ mod tests {
 
     #[test]
     fn a_maximum_guide_keeps_the_built_in_steps_on_a_narrow_frame() {
-        use crate::runtime::plugins::{MAX_IM_SETUP_GUIDE_BYTES, sanitize_im_setup_guide};
         let directory = tempfile::tempdir().unwrap();
         // A valid guide at the 512-byte limit, long enough to fill the dock.
-        let guide = "abcd ".repeat(MAX_IM_SETUP_GUIDE_BYTES / 5);
-        let guide = format!("{guide}xy");
-        assert_eq!(guide.len(), MAX_IM_SETUP_GUIDE_BYTES);
-        assert!(sanitize_im_setup_guide(&guide).is_ok());
+        let guide = format!("{}xy", "abcd ".repeat(512 / 5));
         let manifest = guide_manifest(
             "guide-pack",
             &serde_json::json!({ "telegram": guide }).to_string(),

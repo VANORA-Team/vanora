@@ -5,8 +5,8 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 ## Project facts
 
 - The workspace uses Rust edition 2024 and inherits package versions from the
-  root `Cargo.toml`. The root workspace contains `crates/vanora` (the default member)
-  and `crates/vanora-plugin-sdk`.
+  root `Cargo.toml`. The root workspace contains `crates/vanora` (the default member),
+  `crates/vanora-core`, and `crates/vanora-plugin-sdk`.
   Keep `rust-toolchain.toml` and the CI toolchain on the same channel.
 - Pin dependencies exactly in `[workspace.dependencies]` and prefer
   `workspace = true` in member crates. Justify new dependencies or changes to
@@ -24,21 +24,21 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 
 | Path | Contents |
 | --- | --- |
-| `crates/vanora/src/runtime` | Shared runtime: sessions, agent loop, providers, tools, permissions, MCP, LSP, plugins, sandbox glue |
-| `crates/vanora/src/runtime/storage` | JSONL session transcripts and the separate SQLite durable task journal |
+| `crates/vanora-core/src/runtime` | Shared runtime: sessions, agent loop, providers, tools, permissions, MCP, LSP, plugins, sandbox glue |
+| `crates/vanora-core/src/runtime/storage` | JSONL session transcripts and the separate SQLite durable task journal |
 | `crates/vanora` | `vanora` binary: headless CLI, JSON mode, RPC mode, and the ratatui terminal UI |
 | `crates/vanora/src/cli` | CLI front end: argument parsing, headless modes, and process entry |
 | `crates/vanora/src/tui` | Terminal UI (ratatui + crossterm); `themes/` and `assets/` sit at the package root |
 | `crates/teahouse` | Teahouse: reusable terminal runtime, streamed transcript, and widgets |
-| `crates/vanora/src/server` | Server mode: HTTP/WebSocket API, session workers, durable runs |
-| `crates/vanora/src/remote` | Host discovery, pairing, bidirectional sessions, and task delegation |
-| `crates/vanora/src/protocol` | Shared command and durable-run types |
-| `crates/vanora/src/browser_use` | Managed browser automation backend (Chromium CDP and Firefox WebDriver BiDi) |
-| `crates/vanora/src/computer_use` | Scoped desktop inspection and input automation (macOS, Windows, and Linux) |
-| `crates/vanora/src/im` | Native IM bridge and adapter supervision |
+| `crates/vanora-core/src/server` | Server mode: HTTP/WebSocket API, session workers, durable runs |
+| `crates/vanora-core/src/remote` | Host discovery, pairing, bidirectional sessions, and task delegation |
+| `crates/vanora-core/src/protocol` | Shared command and durable-run types |
+| `crates/vanora-core/src/browser_use` | Managed browser automation backend (Chromium CDP and Firefox WebDriver BiDi) |
+| `crates/vanora-core/src/computer_use` | Scoped desktop inspection and input automation (macOS, Windows, and Linux) |
+| `crates/vanora-core/src/im` | Native IM bridge and adapter supervision |
 | `crates/vanora-sandbox` | OS sandbox (crate `agent-sandbox`) |
 | `crates/tenon` | Plugin lifecycle and composition library |
-| `crates/vanora/src/wasm_host` | WebAssembly component host for plugins |
+| `crates/vanora-core/src/wasm_host` | WebAssembly component host for plugins |
 | `crates/vanora-plugin-sdk` | Plugin guest API, WIT contract, and optional native adapter helpers |
 | `docs/` | Feature guides |
 | `examples/` | Separate plugin and adapter workspace, plus example configurations and prompts |
@@ -63,7 +63,7 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
   and use the keymap when dispatching them.
 - `.merge-files` lists files that are merged across a rewrite and therefore need
   coordinated edits:
-  `crates/vanora/src/runtime/permissions.rs`, `settings.rs`, `tools/mod.rs`, and
+  `crates/vanora-core/src/runtime/permissions.rs`, `settings.rs`, `tools/mod.rs`, and
   `crates/vanora/src/tui/{commands,input,mod}.rs`. Edit these deliberately; do not
   restructure them casually.
 - Keep changes inside the workspace. `.git` internals and `.env` files are off

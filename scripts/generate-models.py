@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen
 
 SOURCE = "https://models.dev/api.json"
 MINIMUM_MODELS = 100
-RUNTIME_DIR = Path(__file__).resolve().parents[1] / "crates/vanora/src/runtime"
+RUNTIME_DIR = Path(__file__).resolve().parents[1] / "crates/vanora-core/src/runtime"
 
 
 def provider_defaults():

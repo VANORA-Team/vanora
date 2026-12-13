@@ -43,7 +43,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test macOS integration
         if: runner.os == 'macOS'
-        run: cargo test -p vanora --lib macos --locked
+        run: cargo test --workspace --lib macos --locked
       - name: Test Windows integration
         if: runner.os == 'Windows'
-        run: cargo test -p vanora --lib windows --locked -- --test-threads=1
+        run: cargo test --workspace --lib windows --locked -- --test-threads=1

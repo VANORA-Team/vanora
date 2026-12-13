@@ -4,22 +4,23 @@ use std::{collections::BTreeMap, future::Future, pin::Pin, time::Duration};
 
 use crate::protocol::lan::INVITE_TTL_SECONDS;
 use crate::protocol::workspace::{HostWorkspace, WorkspaceTrustStatus};
+pub(crate) use crate::remote::PairedHost;
 use crate::remote::{
-    LanHostCredentials, LanInvitation, LanPairingInvitation, RemoteServerHttpError,
+    LanInvitation, LanPairingInvitation, RemoteServerHttpError, read_paired_hosts,
     relay::{
-        RelayHostCredentials, RelayInvitation, RelayPairingCode, RelayPairingDecision,
-        RelayPendingDevice, RelaySettings,
+        RelayInvitation, RelayPairingCode, RelayPairingDecision, RelayPendingDevice, RelaySettings,
     },
+    save_paired_host,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use url::{Host, Url};
 
 use super::{trust_prompt::WorkspaceTrustMode, *};
 
 mod advanced;
 pub(crate) mod devices;
+use crate::remote::RemoteOptions;
 pub(crate) use advanced::Advanced;
-pub use advanced::RemoteOptions;
 
 pub(crate) type HostProfiles = BTreeMap<String, HostProfile>;
 pub type StartHost = fn(
@@ -1607,36 +1608,6 @@ pub(crate) enum HostProfile {
     Paired(PairedHost),
 }
 
-#[derive(Clone, Deserialize, Serialize)]
-#[serde(untagged)]
-pub(crate) enum PairedHost {
-    Lan(LanHostCredentials),
-    Relay(RelayHostCredentials),
-}
-
-impl PairedHost {
-    fn peer(&self) -> Result<RemotePeer> {
-        match self {
-            Self::Lan(credentials) => credentials.peer(),
-            Self::Relay(credentials) => {
-                let options = RemoteOptions::load()?;
-                let settings = RelaySettings::from_configured_url(options.relay_url.as_deref())?;
-                credentials.peer(&settings, || {
-                    Box::pin(crate::runtime::resolve_vanora_relay_token())
-                })
-            }
-        }
-    }
-
-    fn same_host(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Lan(left), Self::Lan(right)) => left.same_host(right),
-            (Self::Relay(left), Self::Relay(right)) => left.same_host(right),
-            _ => false,
-        }
-    }
-}
-
 pub(crate) fn load_profiles() -> Result<HostProfiles> {
     let path = match env::var_os("VANORA_HOSTS_PATH").filter(|path| !path.is_empty()) {
         Some(path) => PathBuf::from(path),
@@ -1671,67 +1642,10 @@ pub(crate) fn load_profiles() -> Result<HostProfiles> {
         .into_iter()
         .map(|(name, profile)| (name, HostProfile::Configured(profile)))
         .collect();
-    for (name, credentials) in read_paired_hosts(&paired_hosts_database()?)? {
+    for (name, credentials) in read_paired_hosts()? {
         profiles.insert(name, HostProfile::Paired(credentials));
     }
     Ok(profiles)
-}
-
-fn paired_hosts_database() -> Result<PathBuf> {
-    Ok(crate::runtime::storage::state::path(&user_config_dir()?))
-}
-
-fn read_paired_hosts(path: &Path) -> Result<BTreeMap<String, PairedHost>> {
-    let Some(connection) = crate::runtime::storage::state::open_existing(path)? else {
-        return Ok(BTreeMap::new());
-    };
-    paired_hosts_in(&connection)
-}
-
-fn paired_hosts_in(connection: &rusqlite::Connection) -> Result<BTreeMap<String, PairedHost>> {
-    let mut statement =
-        connection.prepare("SELECT name, credentials FROM paired_hosts ORDER BY name")?;
-    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
-    rows.map(|row| {
-        let (name, credentials) = row?;
-        Ok((
-            name,
-            serde_json::from_str(&credentials).context("decode paired host credentials")?,
-        ))
-    })
-    .collect()
-}
-
-fn save_paired_host(
-    base: String,
-    credentials: &PairedHost,
-    reserved: &HashSet<String>,
-) -> Result<String> {
-    let mut connection = crate::runtime::storage::state::open(&paired_hosts_database()?)?;
-    let transaction =
-        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let hosts = paired_hosts_in(&transaction)?;
-    let available_name = |name: &str| {
-        !reserved.contains(name)
-            && hosts
-                .get(name)
-                .is_none_or(|previous| previous.same_host(credentials))
-    };
-    let name = if available_name(&base) {
-        base
-    } else {
-        (2..)
-            .map(|index| format!("{base}-{index}"))
-            .find(|candidate| available_name(candidate))
-            .context("no available paired host name")?
-    };
-    transaction.execute(
-        "INSERT INTO paired_hosts (name, credentials) VALUES (?1, ?2)
-         ON CONFLICT(name) DO UPDATE SET credentials = excluded.credentials",
-        rusqlite::params![name, serde_json::to_string(credentials)?],
-    )?;
-    transaction.commit()?;
-    Ok(name)
 }
 
 fn validate_host_url(raw: &str) -> Result<()> {
