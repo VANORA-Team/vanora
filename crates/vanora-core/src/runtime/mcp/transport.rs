@@ -231,7 +231,7 @@ impl McpClient {
 
     pub(super) async fn refresh_tools(&mut self) -> Result<Vec<Value>> {
         if let Self::Http(http) = self {
-            return http.refresh_tools().await;
+            return http.refresh_tools(false).await;
         }
         let result = self.list_tools().await;
         if result.is_err()
@@ -1024,7 +1024,10 @@ impl McpHttpClient {
 
     pub(super) fn take_list_changes(&self) -> McpListChanges {
         McpListChanges {
-            tools: self.state.tools_changed.swap(false, Ordering::AcqRel),
+            // A notification stays pending until its replacement list is published. The
+            // refresher claims the flag under the lock so a later notification is not lost.
+            tools: self.state.tools_refresh.try_lock().is_err()
+                || self.state.tools_changed.load(Ordering::Acquire),
             resources: self.state.resources_changed.swap(false, Ordering::AcqRel),
             prompts: self.state.prompts_changed.swap(false, Ordering::AcqRel),
         }
@@ -1054,7 +1057,7 @@ impl McpHttpClient {
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(McpCallCancelled{notification_error: None}.into()),
-            result = self.refresh_tools() => result.map(|_| ()),
+            result = self.refresh_tools(true) => result.map(|_| ()),
         }
     }
 
@@ -1085,11 +1088,16 @@ impl McpHttpClient {
         Ok(())
     }
 
-    async fn refresh_tools(&self) -> Result<Vec<Value>> {
-        // Serialize background notifications with prompt-boundary refreshes. A notification
-        // arriving during the request must survive until the next refresh.
+    async fn refresh_tools(&self, force: bool) -> Result<Vec<Value>> {
+        // A prompt can join a background refresh. Only a binding mismatch requires a
+        // new list even if another request has already handled the notification.
         let _guard = self.state.tools_refresh.lock().await;
-        self.state.tools_changed.store(false, Ordering::Release);
+        if !self.state.tools_changed.swap(false, Ordering::AcqRel)
+            && !force
+            && let Some(tools) = self.cached_tools()
+        {
+            return Ok(tools);
+        }
         let result = self.list_tools().await;
         if let Ok(mut cached) = self.tools.lock() {
             *cached = Some(result.as_ref().cloned().unwrap_or_default());
@@ -1678,7 +1686,7 @@ impl McpHttpClient {
                             if self.state.tools_changed.load(Ordering::Acquire) {
                                 let refreshed = self.clone();
                                 tokio::spawn(async move {
-                                    let _ = refreshed.refresh_tools().await;
+                                    let _ = refreshed.refresh_tools(false).await;
                                 });
                             }
                             Ok(dispatch.response.is_some())

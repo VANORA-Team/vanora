@@ -1061,13 +1061,13 @@ impl McpClientManager {
                 };
                 (
                     client.concurrent_http(),
-                    client.cached_http_tools(),
                     client.take_list_changes(),
+                    client.cached_http_tools(),
                     client.take_logs(),
                     client.http_needs_auth(),
                 )
             };
-            let (http, cached, list_changes, logs, needs_auth) = snapshot;
+            let (http, list_changes, cached, logs, needs_auth) = snapshot;
             self.diagnostics.extend(logs);
             if list_changes.resources {
                 self.diagnostics.push(format!(
