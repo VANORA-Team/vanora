@@ -860,7 +860,7 @@ pub(crate) enum Action {
     HostTask(host_tasks::TaskAction),
     HostWorkspace(crate::hosts::HostWorkspaceAction),
     OpenRemote,
-    SetRemoteSwitches(crate::client::devices::RemoteSwitches),
+    SetRemoteSwitches(vanora_core::remote::devices::RemoteSwitches),
     OpenPairedDevices,
     RevokePairedDevice,
     ManageHost,

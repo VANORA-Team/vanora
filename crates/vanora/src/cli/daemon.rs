@@ -354,8 +354,13 @@ mod tests {
 
         // A guard that still owns its file removes it on drop.
         let own = directory.path().join("own.json");
-        let guard = DaemonEndpointFile::publish(&own, "https://127.0.0.1:3".to_owned(), "three", Vec::new())
-            .expect("publish own endpoint");
+        let guard = DaemonEndpointFile::publish(
+            &own,
+            "https://127.0.0.1:3".to_owned(),
+            "three",
+            Vec::new(),
+        )
+        .expect("publish own endpoint");
         assert!(own.exists());
         drop(guard);
         assert!(!own.exists(), "our own discovery file is cleaned up");

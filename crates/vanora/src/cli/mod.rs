@@ -246,8 +246,10 @@ fn cli_help() -> String {
     help.push_str("TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --host <name> [--workspace <path>], --server <url>, --server-token <token>, --participant-name <name>, --session <id>, --new-session, --use-theme <name>.\nSaved history: vanora search [QUERY] [--tool-dir PATH]\n");
     #[cfg(not(feature = "tui"))]
     help.push_str("Saved history: vanora search QUERY [--tool-dir PATH]\n");
+    // `remote-control` now issues and prints pairing invitations itself, so it
+    // runs without the TUI and stays in the headless help.
     help.push_str("Server mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\n\
-        Background host: vanora remote-control [start|status|stop|tasks]\n\
+        Background host: vanora remote-control [start|status|stop|pair|devices|tasks]\n\
         Workspace trust: vanora workspace-trust [status|trust|restrict|list] [PATH]\n\
         Chat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. ");
     #[cfg(feature = "tui")]
@@ -749,11 +751,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
     #[cfg(feature = "tui")]
     if should_launch_tui(&argv) {
         let _diagnostics = diagnostics::DeferRuntimeDiagnostics::begin();
-        crate::tui::run(
-            |transport, directory| Box::pin(remote_control::start_tui_host(transport, directory)),
-            remote_control::local_pairing_admin,
-        )
-        .await?;
+        crate::tui::run(remote_control::tui_callbacks()).await?;
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -828,15 +826,8 @@ async fn run_search(args: SearchArgs) -> Result<ExitCode> {
     if browse {
         let _diagnostics = diagnostics::DeferRuntimeDiagnostics::begin();
         if let Some(pick) = crate::tui::run_history_search(store, tool_dir.clone())? {
-            crate::tui::resume_local_session(
-                pick,
-                tool_dir,
-                |transport, directory| {
-                    Box::pin(remote_control::start_tui_host(transport, directory))
-                },
-                remote_control::local_pairing_admin,
-            )
-            .await?;
+            crate::tui::resume_local_session(pick, tool_dir, remote_control::tui_callbacks())
+                .await?;
         }
         return Ok(ExitCode::SUCCESS);
     }

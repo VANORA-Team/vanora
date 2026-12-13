@@ -16,7 +16,6 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     routing::{get, post},
 };
-use rusqlite::{OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 use tokio::{sync::oneshot, time::Instant};
 use uuid::Uuid;
@@ -288,26 +287,4 @@ fn reject_browser(headers: &HeaderMap) -> Result<(), StatusCode> {
 
 fn private_json<T>(value: T) -> PrivateJson<T> {
     ([(header::CACHE_CONTROL, "no-store")], Json(value))
-}
-
-fn relay_host_identity(path: &Path) -> anyhow::Result<RelayHostIdentity> {
-    let mut connection = crate::runtime::storage::state::open(path)?;
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let saved = transaction
-        .query_row(
-            "SELECT identity FROM relay_identity WHERE id = 1",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .optional()?;
-    if let Some(saved) = saved {
-        return Ok(serde_json::from_str(&saved)?);
-    }
-    let identity = RelayHostIdentity::generate()?;
-    transaction.execute(
-        "INSERT INTO relay_identity (id, identity) VALUES (1, ?1)",
-        [serde_json::to_string(&identity)?],
-    )?;
-    transaction.commit()?;
-    Ok(identity)
 }

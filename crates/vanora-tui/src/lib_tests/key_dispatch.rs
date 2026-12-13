@@ -971,10 +971,9 @@ fn remote_paired_devices_opens_on_one_click() {
 fn remote_advanced_field_click_focuses_and_interface_click_applies() {
     crate::widgets::init_test_theme();
     let mut tab = test_tab(1);
-    tab.app.host_picker = Some(hosts::HostPicker::RemoteMenu {
-        selected: 0,
-        switches: Default::default(),
-    });
+    tab.app.host_picker = Some(hosts::HostPicker::Advanced(Box::new(
+        hosts::Advanced::open(),
+    )));
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 20)).unwrap();
     let mut frame = terminal.get_frame();
     let click = |row| MouseEvent {
@@ -1019,7 +1018,7 @@ fn remote_advanced_field_click_focuses_and_interface_click_applies() {
     };
     hosts::handle_picker_key(&mut tab.app, key);
     let interfaces = draw(&tab.app, &[], 0, &mut frame, ImageProtocol::Off);
-    let automatic = interfaces
+    let all_lan = interfaces
         .picker
         .items
         .iter()

@@ -721,11 +721,20 @@ fn resolve_daemon_endpoint() -> Result<vanora_core::runtime::daemon::DaemonEndpo
         .context("the Vanora daemon did not publish its endpoint")
 }
 
-pub async fn run(
-    start_host: hosts::StartHost,
-    local_pairing_admin: fn() -> Result<RemotePeer>,
-) -> Result<()> {
-    run_with_args(Args::parse(), start_host, local_pairing_admin, None).await
+type RestoreRemote =
+    fn(Option<PathBuf>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
+
+/// Operations provided by the CLI for its managed Core.
+pub struct RemoteCallbacks {
+    pub start: hosts::StartHost,
+    pub restore: RestoreRemote,
+    pub set_switches: hosts::SetRemoteSwitches,
+    pub pairing_admin: LocalPairingAdmin,
+    pub owner: fn() -> Result<RemotePeer>,
+}
+
+pub async fn run(remote: RemoteCallbacks) -> Result<()> {
+    run_with_args(Args::parse(), remote, None).await
 }
 
 /// Resume the session of a match picked in the local history browser, with its conversation
@@ -733,26 +742,34 @@ pub async fn run(
 pub async fn resume_local_session(
     pick: history_search::HistoryPick,
     tool_dir: PathBuf,
-    start_host: hosts::StartHost,
-    local_pairing_admin: fn() -> Result<RemotePeer>,
+    remote: RemoteCallbacks,
 ) -> Result<()> {
     let mut args = Args::try_parse_from(["vanora"])?;
     args.resume = Some(pick.session_id);
     args.tool_dir = Some(tool_dir);
-    run_with_args(args, start_host, local_pairing_admin, Some(pick)).await
+    run_with_args(args, remote, Some(pick)).await
 }
 
 async fn run_with_args(
     mut args: Args,
-    start_host: hosts::StartHost,
-    local_pairing_admin: fn() -> Result<RemotePeer>,
+    remote: RemoteCallbacks,
     search: Option<history_search::HistoryPick>,
 ) -> Result<()> {
+    let RemoteCallbacks {
+        start: start_host,
+        restore,
+        set_switches: set_remote_switches,
+        pairing_admin: local_pairing_admin,
+        owner,
+    } = remote;
     let _clipboard_owner = SystemClipboard::acquire();
     if let Some(agent_dir) = args.agent_dir.clone() {
         vanora_core::runtime::set_agent_dir_override(Some(agent_dir));
     }
     vanora_core::runtime::storage::migration::migrate_if_needed(&user_config_dir()?)?;
+    if let Err(error) = restore(args.tool_dir.clone()).await {
+        eprintln!("vanora: could not restore Remote access: {error:#}");
+    }
     if args.daemon {
         attach_to_daemon(&mut args)?;
     }
@@ -816,7 +833,9 @@ async fn run_with_args(
         {
             bail!("local provider and --resume options cannot be combined with --server or --host");
         }
-        let mut peer = if let Some(name) = args.host.as_deref() {
+        let mut peer = if args.daemon {
+            owner()?
+        } else if let Some(name) = args.host.as_deref() {
             host_profiles
                 .get(name)
                 .with_context(|| format!("unknown host {name:?} in the host profiles"))?
@@ -2196,7 +2215,12 @@ async fn run_with_args(
                         continue;
                     }
                     if let Action::SetRemoteSwitches(switches) = action {
-                        hosts::set_switches(&mut tabs[active_tab], switches, &event_tx);
+                        hosts::set_switches(
+                            &mut tabs[active_tab],
+                            switches,
+                            set_remote_switches,
+                            &event_tx,
+                        );
                         continue;
                     }
                     if let Action::StartHost(transport) = action {

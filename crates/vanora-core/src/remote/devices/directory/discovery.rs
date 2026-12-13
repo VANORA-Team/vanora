@@ -12,12 +12,10 @@ use futures_util::{StreamExt, stream};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use tokio::time::timeout;
 
-use super::{
-    Controller, Device, Directory, RemoteServerClient, active_tag, relay_settings, resolve,
-};
+use super::{Controller, Device, Directory, RemotePeer, active_tag, relay_settings, resolve};
 use crate::{
-    client::relay::{RelayPeers, RelaySettings},
     protocol::lan::is_direct_ip,
+    remote::relay::{RelayPeers, RelaySettings},
 };
 
 const SERVICE: &str = "_vanora._tcp.local.";
@@ -85,7 +83,7 @@ async fn browse(accept: impl Fn(&str) -> bool) -> BTreeSet<(String, SocketAddr)>
     addresses
 }
 
-type Connected = (Device, RemoteServerClient);
+type Connected = (Device, RemotePeer);
 type Devices = BTreeMap<String, Device>;
 
 async fn reachable(
@@ -245,11 +243,7 @@ impl Controller {
         attempt
     }
 
-    pub(super) async fn connect(
-        &self,
-        device: &Device,
-        prefer_relay: bool,
-    ) -> Result<RemoteServerClient> {
+    pub(super) async fn connect(&self, device: &Device, prefer_relay: bool) -> Result<RemotePeer> {
         let mut failure = None;
         for via_relay in [prefer_relay, !prefer_relay] {
             if via_relay && device.relay_url.is_none() && device.account_tag.is_none() {

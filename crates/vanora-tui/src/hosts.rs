@@ -7,12 +7,13 @@ use url::{Host, Url};
 use vanora_core::protocol::lan::INVITE_TTL_SECONDS;
 use vanora_core::protocol::workspace::{HostWorkspace, WorkspaceTrustStatus};
 pub(crate) use vanora_core::remote::PairedHost;
+use vanora_core::remote::devices::{Device, pair_device, saved_devices};
+pub use vanora_core::remote::{HostTransport, PairingInvite};
 use vanora_core::remote::{
-    LanInvitation, LanPairingInvitation, RemoteServerHttpError, read_paired_hosts,
-    relay::{
-        RelayInvitation, RelayPairingCode, RelayPairingDecision, RelayPendingDevice, RelaySettings,
-    },
-    save_paired_host,
+    RemoteServerHttpError,
+    devices::RemoteSwitches,
+    forget_paired_host, read_paired_hosts,
+    relay::{RelayPairingDecision, RelayPendingDevice},
 };
 
 use super::{trust_prompt::WorkspaceTrustMode, *};
@@ -21,44 +22,21 @@ mod advanced;
 pub(crate) mod devices;
 pub(crate) mod directory;
 pub(crate) use advanced::Advanced;
-use vanora_core::remote::RemoteOptions;
 
 pub(crate) type HostProfiles = BTreeMap<String, HostProfile>;
+
+/// Starts a Core that accepts `transport` and returns the invitation to show the other device.
 pub type StartHost = fn(
     HostTransport,
     Option<PathBuf>,
 ) -> Pin<Box<dyn Future<Output = Result<PairingInvite>> + Send>>;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HostTransport {
-    Relay,
-    Lan,
-}
+/// Stores the `/remote` switches and restarts the local Core to match them.
+pub type SetRemoteSwitches =
+    fn(RemoteSwitches, Option<PathBuf>) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>;
 
-impl HostTransport {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Relay => "Relay",
-            Self::Lan => "LAN",
-        }
-    }
-
-    fn enabled(switches: RemoteSwitches) -> Option<Self> {
-        switches.enabled.then_some(if switches.relay {
-            Self::Relay
-        } else {
-            Self::Lan
-        })
-    }
-}
-
-pub enum PairingInvite {
-    Relay {
-        invitation: RelayInvitation,
-        admin: RemotePeer,
-    },
-    Lan(LanPairingInvitation),
-}
+/// Client for the local Core that lists and revokes the devices allowed to reach it.
+pub type LocalPairingAdmin = fn() -> Result<RemotePeer>;
 
 const REMOTE_PAIR: usize = 2;
 pub(crate) const REMOTE_DEVICES: usize = REMOTE_PAIR + 1;
@@ -140,6 +118,7 @@ pub(crate) fn open_remote(app: &mut App, selected: usize) {
 pub(crate) fn set_switches(
     tab: &mut Tab,
     switches: RemoteSwitches,
+    set_switches: SetRemoteSwitches,
     events: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
     let Some(HostPicker::RemoteMenu {
@@ -163,7 +142,7 @@ pub(crate) fn set_switches(
                 saved.enabled == current.enabled && saved.relay == current.relay,
                 "Remote settings changed. Review the current settings and try again."
             );
-            crate::cli::remote_control::set_remote_switches(switches, directory).await
+            set_switches(switches, directory).await
         }
         .await
         .map_err(|error| format!("{error:#}"));
@@ -1187,6 +1166,7 @@ pub(crate) fn draw_invitation(app: &App, frame: &mut Frame) -> bool {
 }
 
 pub(crate) struct Hosts {
+    /// Client for the local Core, supplied by the CLI so this crate stays independent of it.
     profiles: HostProfiles,
     device_aliases: HashMap<String, String>,
     purposes: BTreeMap<String, String>,
@@ -1252,13 +1232,13 @@ impl Hosts {
         &self.primary_mode
     }
 
-    pub(crate) fn client_for(&self, name: &str) -> Result<RemoteServerClient> {
+    pub(crate) fn peer_for(&self, name: &str) -> Result<RemotePeer> {
         let profile = self
             .profiles
             .get(name)
             .with_context(|| format!("unknown Host {name:?}"))?;
         if !matches!(profile, HostProfile::Configured(_)) {
-            return profile.client(name);
+            return profile.peer(name);
         }
         if self.primary_host.as_deref() == Some(name)
             && let SessionMode::Remote(remote) = &self.primary_mode
@@ -1268,7 +1248,7 @@ impl Hosts {
         if let Some(SessionMode::Remote(remote)) = self.modes.get(&Some(Arc::from(name))) {
             return Ok(remote.peer.clone());
         }
-        profile.client(name)
+        profile.peer(name)
     }
 
     pub(crate) fn purpose(&self, name: &str) -> Option<&str> {
@@ -1639,7 +1619,7 @@ pub(crate) fn load_profiles() -> Result<HostProfiles> {
         .map(|(name, profile)| (name, HostProfile::Configured(profile)))
         .collect();
     let mut certificates = HashSet::new();
-    for (name, credentials) in read_paired_hosts(&paired_hosts_path()?)? {
+    for (name, credentials) in read_paired_hosts()? {
         if certificates.insert(credentials.certificate().to_owned()) {
             let alias = directory::available_name(&name, |name| profiles.contains_key(name));
             profiles.insert(alias, HostProfile::Paired(credentials));
@@ -1670,7 +1650,7 @@ impl HostProfile {
     pub(crate) fn peer(&self, name: &str) -> Result<RemotePeer> {
         match self {
             Self::Device(device) => device.client(),
-            Self::Paired(credentials) => credentials.client(),
+            Self::Paired(credentials) => credentials.peer(),
             Self::Configured(profile) => {
                 validate_host_url(&profile.url).with_context(|| format!("host {name:?}"))?;
                 let token = env::var(&profile.token_env)
@@ -1910,7 +1890,7 @@ pub(crate) fn finish_workspace_trust(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::LanInvitation;
+    use vanora_core::remote::{LanInvitation, LanPairingInvitation, relay::RelayInvitation};
 
     #[test]
     fn remote_menu_requires_remote_before_relay_and_enables_lan_first() {
@@ -1964,7 +1944,7 @@ mod tests {
 
     #[test]
     fn pairing_uses_one_entry_and_the_enabled_transport() {
-        crate::tui::widgets::init_test_theme();
+        crate::widgets::init_test_theme();
         let mut app = App::new("test-provider", None, "test-model", String::new(), None);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         for (enabled, relay, expected) in [

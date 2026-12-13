@@ -1,5 +1,5 @@
 use super::*;
-use crate::tui::widgets::{equivalence::test_tab, init_test_theme};
+use crate::widgets::{equivalence::test_tab, init_test_theme};
 
 fn device(id: &str, name: &str) -> Device {
     serde_json::from_value(json!({
@@ -16,8 +16,8 @@ fn fixture(profiles: HostProfiles) -> (Hosts, Tab) {
     tab.host = Some("origin".into());
     let mode = SessionMode::Remote(Box::new(RemoteSessionMode {
         host: tab.host.clone(),
-        client: RemoteServerClient::new("http://127.0.0.1:7717", "fixture").unwrap(),
-        access: crate::client::RemoteAccess::Owner,
+        peer: RemotePeer::new("http://127.0.0.1:7717", "fixture").unwrap(),
+        access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: tab.app.keymap.clone(),
     }));

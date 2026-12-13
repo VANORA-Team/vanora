@@ -1,5 +1,5 @@
 use super::*;
-use crate::client::LanPairingCode;
+use crate::remote::LanPairingCode;
 
 fn device(id: &str) -> Device {
     Device {
@@ -138,7 +138,7 @@ async fn an_unverified_host_needs_its_own_working_manual_grant() -> Result<()> {
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let client = RemoteServerClient::new(
+    let client = RemotePeer::new(
         &format!("http://{}", listener.local_addr()?),
         UNAUTHENTICATED,
     )?;

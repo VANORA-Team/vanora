@@ -461,7 +461,8 @@ fn delegated_sandbox_escalation_waits_for_requester_decisions() {
             .build()
             .unwrap()
             .block_on(async {
-                let Ok(admin) = vanora_core::runtime::sandbox_admin::SandboxAdmin::from_environment()
+                let Ok(admin) =
+                    vanora_core::runtime::sandbox_admin::SandboxAdmin::from_environment()
                 else {
                     return false;
                 };

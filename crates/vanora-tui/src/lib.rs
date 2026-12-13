@@ -153,9 +153,9 @@ use widgets::{markdown::MarkdownLayout, status::SearchButton, text};
 
 pub(crate) use draw::*;
 pub use history_search::{HistoryPick, run_history_search};
-pub use hosts::{HostTransport, PairingInvite, StartHost};
+pub use hosts::{HostTransport, LocalPairingAdmin, PairingInvite, SetRemoteSwitches, StartHost};
 pub(crate) use pickers::{permission_settings, permission_settings_description};
-pub use run::{resume_local_session, run};
+pub use run::{RemoteCallbacks, resume_local_session, run};
 /// Whether `grapheme` is one of the characters that keep a double-click selection in one word.
 pub(crate) use selection::*;
 pub(crate) use session_transcript::*;

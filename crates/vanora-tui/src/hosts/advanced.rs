@@ -3,6 +3,7 @@
 use crate::{LineEditor, session::user_config_dir};
 use anyhow::Result;
 use crossterm::event::KeyCode;
+use vanora_core::protocol::lan::is_lan_ip;
 use vanora_core::remote::{
     RemoteOptions,
     options::{Listen, NetworkInterface, listening_interfaces},
@@ -176,6 +177,7 @@ impl InterfacePicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
 
     #[test]
     fn default_checks_all_lan_interfaces_and_manual_selection_limits_them() {

@@ -39,10 +39,13 @@ zstd.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+base64.workspace = true
+data-encoding.workspace = true
 dunce.workspace = true
 futures-util.workspace = true
 image.workspace = true
 portable-pty.workspace = true
+ring.workspace = true
 rusqlite.workspace = true
 shell-words.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

@@ -43,7 +43,7 @@ impl Outgoing {
     async fn disable(&self) -> Result<()> {
         match &self.profile {
             HostProfile::Device(device) if device.can_disable() => device.disable().await,
-            HostProfile::Paired(credentials) => credentials.client()?.disable_remote().await,
+            HostProfile::Paired(credentials) => credentials.peer()?.disable_remote().await,
             _ => bail!("Offline devices without Relay can only be forgotten locally"),
         }
     }
@@ -355,7 +355,7 @@ impl DeviceList {
 impl Hosts {
     pub(crate) fn open_devices(
         &self,
-        local_pairing_admin: fn() -> Result<RemoteServerClient>,
+        local_pairing_admin: LocalPairingAdmin,
         tab: &mut Tab,
         events: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {

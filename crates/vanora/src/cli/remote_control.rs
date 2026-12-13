@@ -16,8 +16,9 @@ use crate::client::{
     validate_pairing_name,
 };
 use crate::protocol::lan::{INVITE_TTL_SECONDS, is_direct_ip, is_lan_ip};
+use crate::remote::devices::pair_device;
+use crate::remote::{PairingInvite, RemoteOptions};
 use crate::runtime::daemon::{DaemonEndpoint, daemon_file_path};
-use crate::tui::{HostTransport, PairingInvite, RemoteOptions};
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use crossterm::{
@@ -125,6 +126,12 @@ impl StartArgs {
 }
 
 pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
+    if matches!(
+        args.command,
+        Command::Start(_) | Command::Pair { .. } | Command::PairWith { .. } | Command::Tasks { .. }
+    ) {
+        crate::runtime::storage::migration::migrate_if_needed(&super::user_config_dir()?)?;
+    }
     let path = daemon_file_path()?;
     match args.command {
         Command::Start(args) => {
@@ -162,8 +169,8 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
             io::stdin().read_line(&mut code)?;
             let device =
                 name.unwrap_or_else(|| gethostname::gethostname().to_string_lossy().into_owned());
-            let host = crate::tui::pair_relay_host_from_cli(code.trim(), device).await?;
-            println!("{host}");
+            let host = pair_device(code.trim(), device).await?;
+            println!("{}", host.name);
             Ok(ExitCode::SUCCESS)
         }
         Command::Devices => {
@@ -212,16 +219,17 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
 }
 
 #[cfg(feature = "tui")]
-pub(super) async fn start_tui_host(
-    _transport: HostTransport,
-    tool_dir: Option<PathBuf>,
-) -> Result<PairingInvite> {
-    create_invitation(&daemon_file_path()?, tool_dir, None, false).await
-}
-
-pub(crate) async fn restore_tui_host(tool_dir: Option<PathBuf>) {
-    if let Err(error) = restore_if_enabled(tool_dir).await {
-        eprintln!("vanora: could not restore Remote access: {error:#}");
+pub(super) fn tui_callbacks() -> crate::tui::RemoteCallbacks {
+    crate::tui::RemoteCallbacks {
+        start: |_, tool_dir| {
+            Box::pin(
+                async move { create_invitation(&daemon_file_path()?, tool_dir, None, false).await },
+            )
+        },
+        restore: |tool_dir| Box::pin(restore_if_enabled(tool_dir)),
+        set_switches: |switches, tool_dir| Box::pin(set_remote_switches(switches, tool_dir)),
+        pairing_admin: local_pairing_admin,
+        owner: local_owner_client,
     }
 }
 
@@ -504,8 +512,9 @@ fn print_invitation(pairing: &PairingInvite) -> Result<()> {
             (invitation.code.clone(), invitation.code.clone())
         }
     };
+    // The shared core owns the QR renderer so the pair command works headless.
     let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns));
-    let qr = crate::tui::PairingQr::new(&qr_text).and_then(|qr| qr.rows(columns));
+    let qr = crate::remote::PairingQr::new(&qr_text).and_then(|qr| qr.rows(columns));
     eprintln!(
         "Open /remote on the other device. The pairing code expires in {} minutes.",
         INVITE_TTL_SECONDS / 60
@@ -598,13 +607,24 @@ fn host_ip(url: &Url) -> Result<IpAddr> {
     }
 }
 
+fn default_data_dir(daemon_file: &Path) -> Option<PathBuf> {
+    let directory = crate::runtime::resolve_agent_dir().ok()?;
+    (crate::runtime::daemon::default_daemon_path(&directory) == daemon_file).then_some(directory)
+}
+
 fn identity_path(daemon_file: &Path) -> PathBuf {
+    if let Some(directory) = default_data_dir(daemon_file) {
+        return directory.join("identity/lan.pem");
+    }
     let mut path = daemon_file.as_os_str().to_owned();
     path.push(".lan.pem");
     PathBuf::from(path)
 }
 
 fn legacy_identity_path(daemon_file: &Path, ip: IpAddr) -> PathBuf {
+    if let Some(directory) = default_data_dir(daemon_file) {
+        return crate::runtime::daemon::lan_identity_path(&directory, ip);
+    }
     let mut path = daemon_file.as_os_str().to_owned();
     path.push(format!(".lan-{}.pem", ip.to_string().replace(':', "_")));
     PathBuf::from(path)
@@ -618,7 +638,15 @@ fn previous_identity(parent: &Path, daemon_file: &Path, ip: IpAddr) -> Result<Op
     let Some(filename) = daemon_file.file_name().and_then(|name| name.to_str()) else {
         return Ok(None);
     };
-    let prefix = format!("{filename}.lan-");
+    let prefix = if default_data_dir(daemon_file).is_some() {
+        let legacy = parent.join("legacy-lan.pem");
+        if legacy.is_file() {
+            return Ok(Some(legacy));
+        }
+        "lan-".to_owned()
+    } else {
+        format!("{filename}.lan-")
+    };
     let mut candidates = Vec::new();
     for entry in fs::read_dir(parent)? {
         let entry = entry?;
@@ -671,6 +699,7 @@ fn lan_identity(daemon_file: &Path, ip: IpAddr) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(feature = "tui")]
 pub(super) fn local_pairing_admin() -> Result<RemoteServerClient> {
     pairing_admin(&daemon_file_path()?).map(|(_, _, client)| client)
 }
@@ -720,6 +749,7 @@ fn pairing_certificate(pem: &str) -> Result<String> {
     Ok(format!("{begin}{body}{end}\n"))
 }
 
+#[cfg(feature = "tui")]
 pub(crate) fn local_owner_client() -> Result<RemoteServerClient> {
     let path = daemon_file_path()?;
     let endpoint =

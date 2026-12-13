@@ -137,7 +137,7 @@ impl Remote {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .to_owned();
-        let identity = identity_at(&database.with_extension("relay-identity.json"))?;
+        let identity = identity_at(database)?;
         let profile = RemoteProfile::at(&directory)?;
         let enabled = profile.as_ref().is_none_or(|saved| saved.switches.enabled);
         let profile = profile.unwrap_or_default();

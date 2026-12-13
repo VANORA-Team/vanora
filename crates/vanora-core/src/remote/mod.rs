@@ -35,8 +35,9 @@ use tokio_tungstenite::{
 
 mod coordinator;
 mod device_route;
-pub(crate) mod devices;
+pub mod devices;
 use device_route::{SessionSocket, SocketAccess};
+pub use devices::{HostTransport, PairingInvite};
 mod durable;
 mod history;
 mod host_capacity;
@@ -53,7 +54,7 @@ mod workspace;
 pub use lan::{LanHostCredentials, LanInvitation, LanPairingInvitation};
 pub use lan_discovery::LanPairingCode;
 pub use options::RemoteOptions;
-pub use paired_hosts::{PairedHost, read_paired_hosts, save_paired_host};
+pub use paired_hosts::{PairedHost, forget_paired_host, read_paired_hosts, save_paired_host};
 pub use pairing_qr::PairingQr;
 pub use provider_auth::RemoteProviderAuthLogin;
 

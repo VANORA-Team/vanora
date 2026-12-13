@@ -15,7 +15,7 @@ use tokio::time::{Interval, interval};
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 
 use super::{
-    HeaderValue, Message, RawSocket, RemoteServerClient, WebSocketError,
+    HeaderValue, Message, RawSocket, RemotePeer, WebSocketError,
     devices::{Device, RemoteSwitches},
     header,
     relay::Forwarder,
@@ -23,7 +23,7 @@ use super::{
 
 const DEVICE_BASE: &str = "https://device.invalid/";
 
-impl RemoteServerClient {
+impl RemotePeer {
     pub(crate) fn for_device(device: Device) -> Result<Self> {
         ensure!(
             device.host_id.len() == 64
@@ -172,10 +172,7 @@ pub(super) struct SocketAccess {
 }
 
 impl SocketAccess {
-    pub(super) fn for_route(
-        target: &RemoteServerClient,
-        client: &RemoteServerClient,
-    ) -> Result<Option<Self>> {
+    pub(super) fn for_route(target: &RemotePeer, client: &RemotePeer) -> Result<Option<Self>> {
         if target.device.is_none() {
             return Ok(None);
         }
@@ -220,7 +217,7 @@ pub(super) struct SessionSocket {
 impl SessionSocket {
     pub(super) fn new(
         socket: RawSocket,
-        client: &RemoteServerClient,
+        client: &RemotePeer,
         access: Option<SocketAccess>,
     ) -> Self {
         Self {
@@ -313,8 +310,8 @@ mod tests {
         let device: Device = serde_json::from_value(serde_json::json!({
             "host_id": "ab".repeat(32), "name": "office", "certificate": "fixture"
         }))?;
-        let target = RemoteServerClient::for_device(device)?;
-        let relay = RemoteServerClient::new("http://127.0.0.1:9000/core/", "temporary")?;
+        let target = RemotePeer::for_device(device)?;
+        let relay = RemotePeer::new("http://127.0.0.1:9000/core/", "temporary")?;
         let url = Url::parse("https://device.invalid/v2/sessions/room%2F1?after=44")?;
         assert_eq!(
             target.route_url(&relay, url)?.as_str(),

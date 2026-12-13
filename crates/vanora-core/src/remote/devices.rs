@@ -10,27 +10,59 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use rusqlite::{OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    RemoteServerClient, http_client_builder, read_json_with_limit,
+    RemotePeer, http_client_builder, read_json_with_limit,
     relay::{RelayHostIdentity, RelaySettings},
 };
 
 mod directory;
 pub(crate) mod proof;
 
-pub(crate) use directory::{Device, discover_devices, pair_device, saved_devices};
+pub use directory::{Device, discover_devices, pair_device, saved_devices};
 use proof::{Authentication, Challenge, ChallengeRequest, DeviceInfo, Session};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostTransport {
+    Relay,
+    Lan,
+}
+
+impl HostTransport {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Relay => "Relay",
+            Self::Lan => "LAN",
+        }
+    }
+
+    pub fn enabled(switches: RemoteSwitches) -> Option<Self> {
+        switches.enabled.then_some(if switches.relay {
+            Self::Relay
+        } else {
+            Self::Lan
+        })
+    }
+}
+
+pub enum PairingInvite {
+    Relay {
+        invitation: super::relay::RelayInvitation,
+        admin: super::RemotePeer,
+    },
+    Lan(super::LanPairingInvitation),
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct RemoteSwitches {
+pub struct RemoteSwitches {
     pub enabled: bool,
     pub relay: bool,
 }
 
 impl RemoteSwitches {
-    pub(crate) fn load() -> Result<Self> {
+    pub fn load() -> Result<Self> {
         Self::at(&config_dir()?)
     }
 
@@ -38,7 +70,7 @@ impl RemoteSwitches {
         Ok(RemoteProfile::at(directory)?.unwrap_or_default().switches)
     }
 
-    pub(crate) fn save(self) -> Result<()> {
+    pub fn save(self) -> Result<()> {
         RemoteProfile {
             switches: self,
             ..Default::default()
@@ -111,31 +143,29 @@ fn relay_settings() -> Result<RelaySettings> {
 }
 
 fn local_identity() -> Result<RelayHostIdentity> {
-    identity_at(&config_dir()?.join("grants.relay-identity.json"))
+    identity_at(&crate::runtime::storage::state::path(&config_dir()?))
 }
 
-pub(crate) fn identity_at(path: &Path) -> Result<RelayHostIdentity> {
-    match fs::read(path) {
-        Ok(saved) => return Ok(serde_json::from_slice(&saved)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+pub(crate) fn identity_at(path: &Path) -> anyhow::Result<RelayHostIdentity> {
+    let mut connection = crate::runtime::storage::state::open(path)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let saved = transaction
+        .query_row(
+            "SELECT identity FROM relay_identity WHERE id = 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(saved) = saved {
+        return Ok(serde_json::from_str(&saved)?);
     }
-    let directory = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(directory)?;
     let identity = RelayHostIdentity::generate()?;
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(file.as_file_mut(), &identity)?;
-    file.as_file().sync_all()?;
-    match file.persist_noclobber(path) {
-        Ok(_) => Ok(identity),
-        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-            Ok(serde_json::from_slice(&fs::read(path)?)?)
-        }
-        Err(error) => Err(error.into()),
-    }
+    transaction.execute(
+        "INSERT INTO relay_identity (id, identity) VALUES (1, ?1)",
+        [serde_json::to_string(&identity)?],
+    )?;
+    transaction.commit()?;
+    Ok(identity)
 }
 
 async fn probe(address: SocketAddr) -> Result<DeviceInfo> {
@@ -156,7 +186,7 @@ async fn probe(address: SocketAddr) -> Result<DeviceInfo> {
     checked_info(response).await
 }
 
-pub(crate) async fn device_info(client: &RemoteServerClient) -> Result<DeviceInfo> {
+pub(crate) async fn device_info(client: &RemotePeer) -> Result<DeviceInfo> {
     let url = client.endpoint(&["v2", "remote", "device"])?;
     checked_info(client.http.get(url).send().await?).await
 }
@@ -168,12 +198,12 @@ async fn checked_info(response: reqwest::Response) -> Result<DeviceInfo> {
 }
 
 pub(crate) async fn authenticate(
-    client: &RemoteServerClient,
+    client: &RemotePeer,
     host_id: &str,
     certificate: &str,
     key: &[u8; 32],
     seed: &[u8; 32],
-) -> Result<RemoteServerClient> {
+) -> Result<RemotePeer> {
     let request = ChallengeRequest::new(seed)?;
     let url = client.endpoint(&["v2", "remote", "challenge"])?;
     let response = client
@@ -197,8 +227,8 @@ pub(crate) async fn authenticate(
     client.with_bearer_token(session.bearer_token)
 }
 
-impl RemoteServerClient {
-    pub(crate) async fn set_remote_switches(
+impl RemotePeer {
+    pub async fn set_remote_switches(
         &self,
         switches: RemoteSwitches,
         name: String,

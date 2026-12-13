@@ -11,8 +11,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
-use crate::client::{
-    LanInvitation, RemoteServerClient,
+use crate::remote::{
+    LanInvitation, RemotePeer,
     lan::endpoint_address,
     lan_discovery::LanPairingLink,
     relay::{self, RelayPairingCode, RelaySettings},
@@ -30,7 +30,7 @@ const UNAUTHENTICATED: &str = "device-discovery";
 const MAX_SAVED_ADDRESSES: usize = 4;
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(crate) struct Device {
+pub struct Device {
     pub host_id: String,
     pub name: String,
     #[serde(skip)]
@@ -62,12 +62,12 @@ impl Device {
         })
     }
 
-    pub(crate) fn certificate(&self) -> &str {
+    pub fn certificate(&self) -> &str {
         &self.certificate
     }
 
-    pub(crate) fn client(&self) -> Result<RemoteServerClient> {
-        RemoteServerClient::for_device(self.clone())
+    pub fn client(&self) -> Result<RemotePeer> {
+        RemotePeer::for_device(self.clone())
     }
 
     fn retain_addresses(&mut self, previous: &Self) {
@@ -97,11 +97,11 @@ impl Device {
             })
     }
 
-    pub(crate) fn can_disable(&self) -> bool {
+    pub fn can_disable(&self) -> bool {
         self.online || self.offline_disable_available()
     }
 
-    pub(crate) async fn disable(&self) -> Result<()> {
+    pub async fn disable(&self) -> Result<()> {
         let controller = Controller::load()?;
         let current = controller.selected(&self.host_id)?;
         let client = if self.online || !current.offline_disable_available() {
@@ -129,11 +129,11 @@ impl Device {
         Directory::update(|saved| saved.withdraw(current.account_tag.as_deref(), &current.host_id))
     }
 
-    pub(crate) fn forget(&self) -> Result<()> {
+    pub fn forget(&self) -> Result<()> {
         Directory::update(|saved| saved.forget(self))
     }
 
-    pub(crate) async fn connect(&self, prefer_relay: bool) -> Result<RemoteServerClient> {
+    pub(crate) async fn connect(&self, prefer_relay: bool) -> Result<RemotePeer> {
         let controller = Controller::load()?;
         let current = controller.selected(&self.host_id)?;
         controller.connect(&current, prefer_relay).await
@@ -148,7 +148,7 @@ fn active_tag() -> Option<String> {
         .map(account_tag)
 }
 
-pub(crate) fn saved_devices() -> Result<Vec<Device>> {
+pub fn saved_devices() -> Result<Vec<Device>> {
     Ok(Directory::load()?
         .visible(active_tag().as_deref())
         .into_values()
@@ -187,9 +187,9 @@ impl Controller {
     async fn authorize(
         &self,
         mut device: Device,
-        client: RemoteServerClient,
+        client: RemotePeer,
         allow_account: bool,
-    ) -> Result<(Device, RemoteServerClient)> {
+    ) -> Result<(Device, RemotePeer)> {
         if allow_account
             && let Some(key) = self.key.as_ref()
             && let Ok(account) = authenticate(
@@ -218,16 +218,12 @@ impl Controller {
         Ok((device, paired))
     }
 
-    async fn lan(
-        &self,
-        host_id: &str,
-        address: SocketAddr,
-    ) -> Result<(Device, RemoteServerClient)> {
+    async fn lan(&self, host_id: &str, address: SocketAddr) -> Result<(Device, RemotePeer)> {
         timeout(LAN_TIMEOUT, async {
             let info = super::probe(address).await?;
             ensure!(info.host_id == host_id, "LAN device identity changed");
             let device = Device::from_info(info, Some(address))?;
-            let client = RemoteServerClient::with_lan_certificate(
+            let client = RemotePeer::with_lan_certificate(
                 &format!("https://{address}"),
                 UNAUTHENTICATED,
                 &device.certificate,
@@ -243,7 +239,7 @@ impl Controller {
         host_id: &str,
         certificate: &str,
         settings: &RelaySettings,
-    ) -> Result<(Device, RemoteServerClient)> {
+    ) -> Result<(Device, RemotePeer)> {
         ensure!(
             settings.uses_vanora_account() || self.saved.token(host_id).is_some(),
             "static Relay connections require a manual pairing"
@@ -272,7 +268,7 @@ impl Controller {
     }
 }
 
-pub(crate) async fn discover_devices() -> Result<Vec<Device>> {
+pub async fn discover_devices() -> Result<Vec<Device>> {
     static BACKFILL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     if matches!(account_device_key(), Ok(None)) {
         let _ = timeout(Duration::from_secs(3), async {
@@ -290,7 +286,7 @@ async fn prepare_lan(
 ) -> Result<(Device, LanInvitation)> {
     let invitation = LanInvitation::from_pairing_input(input).await?;
     let address = endpoint_address(&invitation.url)?;
-    let client = RemoteServerClient::with_lan_certificate(
+    let client = RemotePeer::with_lan_certificate(
         &invitation.url,
         UNAUTHENTICATED,
         &invitation.certificate,
@@ -316,7 +312,7 @@ async fn redeem_relay(
 ) -> Result<(Device, String)> {
     let (_, grant) = code.pair_with_seed(&settings, name, resolve, seed).await?;
     let (host_id, relay, _, certificate, token) = grant.parts();
-    let client = grant.client(&settings, resolve)?;
+    let client = grant.peer(&settings, resolve)?;
     let info = device_info(&client).await?;
     ensure!(
         info.host_id == host_id && info.certificate == certificate,
@@ -342,7 +338,7 @@ fn pairing_code(input: &str) -> Result<Option<RelayPairingCode>> {
     Ok(Some(RelayPairingCode::parse(code)?))
 }
 
-pub(crate) async fn pair_device(input: &str, device_name: String) -> Result<Device> {
+pub async fn pair_device(input: &str, device_name: String) -> Result<Device> {
     let input = input.trim();
     let identity = local_identity()?;
     let code = pairing_code(input)?;

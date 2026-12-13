@@ -1049,6 +1049,7 @@ fn a_short_dock_keeps_the_selected_model_and_setting_on_their_mouse_rows() {
     let (rows, drawn) = draw_rows(&app, &[], 80, 11);
     let row = usize::from(picker_item_row(&drawn, 14));
     assert!(rows[row].contains(SettingsRow::TuiMode.label()), "{rows:?}");
+}
 
 #[test]
 fn a_short_dock_keeps_the_selected_host_visible() {

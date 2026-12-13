@@ -19,7 +19,6 @@ use crate::server::sync::{CoreDatabase, mutex_lock};
 
 use super::DirectoryIdentity;
 
-
 const TASK_RECORDS: &str = "
 CREATE TEMP VIEW task_records AS
 SELECT *, (submitted_by = 'owner' OR submitted_by GLOB 'device:?*') AS supported
@@ -425,10 +424,9 @@ mod tests {
     #[test]
     fn retired_submitters_cannot_be_recovered_or_reopened_as_ordinary_sessions() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let path = directory.path().join(DATABASE_NAME);
+        let path = state::path(directory.path());
         {
-            let connection = Connection::open(&path)?;
-            connection.execute_batch(SCHEMA)?;
+            let connection = state::open(&path)?;
             for status in ["running", "queued", "completed"] {
                 connection.execute(
                     "INSERT INTO host_tasks
@@ -441,7 +439,7 @@ mod tests {
 
         assert!(read_local(&path, None)?.is_empty());
         assert!(read_local(&path, Some("completed"))?.is_empty());
-        let store = Store::open(&path)?;
+        let store = Store::open(CoreDatabase::acquire(&path)?)?;
         let load = store.load()?;
         assert_eq!((load.running, load.queued), (0, 0));
         assert!(store.recent_timings("project", None)?.is_empty());

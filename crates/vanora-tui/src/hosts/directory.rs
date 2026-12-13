@@ -2,8 +2,8 @@
 
 use uuid::Uuid;
 
-use crate::client::devices::discover_devices;
-use crate::tui::widgets::text;
+use crate::widgets::text;
+use vanora_core::remote::devices::discover_devices;
 
 use super::*;
 
@@ -50,7 +50,7 @@ fn device_alias(
     }) {
         alias.clone()
     } else {
-        let base = if crate::client::validate_pairing_name(&device.name).is_ok() {
+        let base = if vanora_core::remote::validate_pairing_name(&device.name).is_ok() {
             &device.name
         } else {
             "device"

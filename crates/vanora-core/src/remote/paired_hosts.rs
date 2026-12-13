@@ -22,6 +22,13 @@ pub enum PairedHost {
 }
 
 impl PairedHost {
+    pub fn certificate(&self) -> &str {
+        match self {
+            Self::Lan(credentials) => credentials.certificate(),
+            Self::Relay(credentials) => credentials.certificate(),
+        }
+    }
+
     pub fn peer(&self) -> Result<RemotePeer> {
         match self {
             Self::Lan(credentials) => credentials.peer(),
@@ -67,6 +74,22 @@ fn paired_hosts_in(connection: &rusqlite::Connection) -> Result<BTreeMap<String,
         ))
     })
     .collect()
+}
+
+/// Remove saved LAN and Relay entries for the same computer together.
+pub fn forget_paired_host(certificate: &str) -> Result<()> {
+    let Some(mut connection) = state::open_existing(&paired_hosts_database()?)? else {
+        return Ok(());
+    };
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for (name, credentials) in paired_hosts_in(&transaction)? {
+        if credentials.certificate() == certificate {
+            transaction.execute("DELETE FROM paired_hosts WHERE name = ?1", [name])?;
+        }
+    }
+    transaction.commit()?;
+    Ok(())
 }
 
 pub fn save_paired_host(

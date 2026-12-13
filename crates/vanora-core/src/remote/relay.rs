@@ -207,8 +207,7 @@ impl RelayHostCredentials {
     }
 
     #[doc(hidden)]
-    /// Open a local forwarder to the paired host through its Relay.
-    pub fn peer(
+    pub fn client(
         &self,
         settings: &RelaySettings,
         resolve_account_token: RelayAccountToken,
@@ -255,12 +254,12 @@ pub(crate) fn device_client(
     certificate: &str,
     token: &str,
     resolve_account_token: RelayAccountToken,
-) -> Result<RemoteServerClient> {
+) -> Result<RemotePeer> {
     let route = Route {
         relay: service_url(settings.url())?.to_string(),
         host_id: host_id.to_owned(),
     };
-    relay_client(
+    relay_peer(
         &route,
         settings,
         seed,

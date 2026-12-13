@@ -19,7 +19,7 @@ use super::{
     RelayAccountToken, RelayHost, RelayHostIdentity, RelaySettings,
     transport::{bearer_header, validate_host_id},
 };
-use crate::client::{http_client_builder, parse_ca_certificates, read_json_with_limit};
+use crate::remote::{http_client_builder, parse_ca_certificates, read_json_with_limit};
 
 const MAX_DEVICE_HEADER: usize = 8192;
 const MAX_PEERS_RESPONSE: usize = 2 * 1024 * 1024;
@@ -220,7 +220,7 @@ async fn send_command(request: RequestBuilder) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::relay::transport::{fingerprint, signing_key};
+    use crate::remote::relay::transport::{fingerprint, signing_key};
     use ring::signature::KeyPair as _;
     use serde_json::json;
 

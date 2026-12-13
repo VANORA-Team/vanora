@@ -10,7 +10,7 @@ use ring::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::client::{lan_discovery::fill_random, parse_ca_certificates, validate_pairing_name};
+use crate::remote::{lan_discovery::fill_random, parse_ca_certificates, validate_pairing_name};
 
 fn key_pair(seed: &[u8; 32]) -> Result<Ed25519KeyPair> {
     Ed25519KeyPair::from_seed_unchecked(seed).map_err(|_| anyhow!("invalid device seed"))
@@ -80,7 +80,7 @@ impl DeviceInfo {
     fn transcript(&self) -> Result<String> {
         validate_pairing_name(&self.name)?;
         if let Some(url) = self.relay_url.as_deref() {
-            crate::client::relay::service_url(url)?;
+            crate::remote::relay::service_url(url)?;
         }
         Ok(format!(
             "vanora-device-v1\n{}\n{}\n{}\n{}",

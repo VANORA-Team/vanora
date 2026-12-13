@@ -292,14 +292,22 @@ pub async fn serve_lan(
     .await
 }
 
+/// What [`serve_inner`] starts beyond the bound listener.
 #[derive(Default)]
-pub(crate) struct ServeOptions {
-    pub(crate) tls: Option<TlsConfig>,
-    pub(crate) lan_pairing: bool,
-    pub(crate) lan_listeners: Vec<TcpListener>,
+pub struct ServeOptions {
+    /// Serve HTTPS instead of plain HTTP. Required for non-loopback listeners.
+    pub tls: Option<TlsConfig>,
+    /// Expose device pairing over direct TLS and Relay.
+    pub lan_pairing: bool,
+    /// Additional LAN listeners sharing the Core's port.
+    pub lan_listeners: Vec<TcpListener>,
 }
 
-pub(crate) async fn serve_inner(
+/// Start the Core server on an already-bound listener with explicit options.
+///
+/// The CLI binds the listener so it can report the address before serving, and
+/// tests call this to exercise the same startup path.
+pub async fn serve_inner(
     listener: TcpListener,
     sessions: SessionManager,
     durable: Option<DurableManager>,

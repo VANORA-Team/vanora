@@ -101,8 +101,7 @@ impl LanInvitation {
         seed: &[u8; 32],
     ) -> Result<LanHostCredentials> {
         self.validate()?;
-        let client =
-            RemotePeer::with_lan_certificate(&self.url, &self.code, &self.certificate)?;
+        let client = RemotePeer::with_lan_certificate(&self.url, &self.code, &self.certificate)?;
         let request = RelayPairingRequest::signed(device_name, &self.code, seed)?;
         let endpoint = client.endpoint(&["v2", "lan", "pair"])?;
         let response: PairingResponse = client

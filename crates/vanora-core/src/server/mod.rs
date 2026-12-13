@@ -36,8 +36,8 @@ pub use durable::{
 };
 pub use host_tasks::read_local_host_tasks;
 pub use http::{
-    TlsConfig, serve, serve_lan, serve_tls, serve_tls_without_durable, serve_without_durable,
-    validate_owner_token,
+    ServeOptions, TlsConfig, serve, serve_inner, serve_lan, serve_tls, serve_tls_without_durable,
+    serve_without_durable, validate_owner_token,
 };
 pub use sessions::{
     ForkSessionError, SessionHandle, SessionManager, SessionSubscription, SessionSupervisor,
@@ -48,10 +48,9 @@ pub use sessions::{
 /// across modules.
 pub(crate) use access::authenticate;
 pub(crate) use http::{
-    ServeOptions, ServerState, SessionHttpError, authorize_http_session_id,
-    created_session_response, fork_session_http_error, forked_session_response,
-    read_http_session_snapshot, read_saved_http_session, saved_session_access_error, serve_inner,
-    session_http_error_response,
+    ServerState, SessionHttpError, authorize_http_session_id, created_session_response,
+    fork_session_http_error, forked_session_response, read_http_session_snapshot,
+    read_saved_http_session, saved_session_access_error, session_http_error_response,
 };
 pub(crate) use sessions::{EVENT_JOURNAL_MAX_RECORD_BYTES, SessionAccessError, select_fork_target};
 pub(crate) use sync::DatabaseLock;
