@@ -4,11 +4,10 @@
 //! environment-template, and command API keys use the same value syntax as Pi.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
-    time::SystemTime,
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail};
@@ -232,66 +231,6 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-/// One parsed model file, valid while its size and modification time match.
-struct CachedFileValue<T> {
-    len: u64,
-    modified: Option<SystemTime>,
-    value: Arc<T>,
-}
-
-/// Process-wide cache of parsed model files.
-///
-/// Startup and the model picker reuse parsed models.json while its file stamp is unchanged.
-struct ParsedFileCache<T> {
-    entries: OnceLock<Mutex<HashMap<PathBuf, CachedFileValue<T>>>>,
-}
-
-impl<T> ParsedFileCache<T> {
-    const fn new() -> Self {
-        Self {
-            entries: OnceLock::new(),
-        }
-    }
-
-    fn entries(&self) -> &Mutex<HashMap<PathBuf, CachedFileValue<T>>> {
-        self.entries.get_or_init(|| Mutex::new(HashMap::new()))
-    }
-
-    fn cached(&self, path: &Path, metadata: &fs::Metadata) -> Option<Arc<T>> {
-        let modified = metadata.modified().ok()?;
-        let entries = self
-            .entries()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = entries.get(path)?;
-        (entry.len == metadata.len() && entry.modified == Some(modified))
-            .then(|| Arc::clone(&entry.value))
-    }
-
-    fn store(&self, path: &Path, metadata: &fs::Metadata, value: T) -> Arc<T> {
-        let value = Arc::new(value);
-        let Ok(modified) = metadata.modified() else {
-            return value;
-        };
-        let entry = CachedFileValue {
-            len: metadata.len(),
-            modified: Some(modified),
-            value: Arc::clone(&value),
-        };
-        self.entries()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(path.to_path_buf(), entry);
-        value
-    }
-}
-
-fn same_file_stamp(current: &fs::Metadata, expected: &fs::Metadata) -> bool {
-    current.len() == expected.len() && current.modified().ok() == expected.modified().ok()
-}
-
-static MODELS_JSON_CACHE: ParsedFileCache<ModelConfig> = ParsedFileCache::new();
-
 /// Parsed provider configuration. It follows Pi's provider and chat-model
 /// fields; OAuth login and extension callbacks are not configured here.
 #[derive(Clone, Debug, Default)]
@@ -321,9 +260,7 @@ impl ModelConfig {
 
     /// Share the parsed user provider file with a caller that only reads it.
     ///
-    /// File resolution and errors match [`Self::load_default`], but the cached
-    /// parse comes back as an `Arc` instead of the deep clone `load` hands to
-    /// owners.
+    /// File resolution and errors match [`Self::load_default`].
     pub fn load_default_shared() -> Result<Arc<Self>> {
         Self::load_shared(Self::default_path())
     }
@@ -352,24 +289,17 @@ impl ModelConfig {
     }
 
     /// Load one models.json file. A missing path or file yields an empty config.
-    ///
-    /// The parsed configuration is cached until the file's size or mtime
-    /// changes, so repeated loads skip reading and parsing it.
     pub fn load(path: Option<PathBuf>) -> Result<Self> {
         Self::load_shared(path).map(Arc::unwrap_or_clone)
     }
 
-    /// Load one models.json file and share the cached parse with the caller.
-    ///
-    /// Read-only call sites use this to skip the deep clone [`Self::load`]
-    /// performs for its owned return value. The result is a snapshot: a later
-    /// write to the file is only observed by loading it again.
+    /// Read a new configuration snapshot that callers can share.
     pub fn load_shared(path: Option<PathBuf>) -> Result<Arc<Self>> {
         let Some(path) = path else {
             return Ok(Arc::new(Self::default()));
         };
-        let metadata = match fs::metadata(&path) {
-            Ok(metadata) => metadata,
+        let contents = match fs::read_to_string(&path) {
+            Ok(contents) => contents,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Arc::new(Self::default()));
             }
@@ -378,20 +308,11 @@ impl ModelConfig {
                     .with_context(|| format!("read model configuration {}", path.display()));
             }
         };
-        if let Some(config) = MODELS_JSON_CACHE.cached(&path, &metadata) {
-            return Ok(config);
-        }
-        let config = Self::parse(&path)?;
-        if fs::metadata(&path).is_ok_and(|current| same_file_stamp(&current, &metadata)) {
-            return Ok(MODELS_JSON_CACHE.store(&path, &metadata, config));
-        }
-        Ok(Arc::new(config))
+        Self::parse(&path, &contents).map(Arc::new)
     }
 
-    fn parse(path: &Path) -> Result<Self> {
-        let contents = fs::read_to_string(path)
-            .with_context(|| format!("read model configuration {}", path.display()))?;
-        let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+    fn parse(path: &Path, contents: &str) -> Result<Self> {
+        let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
         let contents = strip_json_comments(contents);
         let file: ModelsFile = serde_json::from_str(&contents)
             .with_context(|| format!("parse model configuration {}", path.display()))?;
@@ -1867,9 +1788,7 @@ mod model_config_tests {
 
     #[cfg(unix)]
     #[test]
-    fn model_config_cache_reuses_the_parsed_file_until_size_or_mtime_changes() {
-        use std::time::Duration;
-
+    fn model_config_observes_rewrites_with_unchanged_size_and_mtime() {
         const FIRST: &str = r#"{"providers":{"aa":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","models":[{"id":"m"}]}}}"#;
         const SECOND: &str = r#"{"providers":{"bb":{"api":"openai-completions","baseUrl":"http://127.0.0.1:9/v1","models":[{"id":"m"}]}}}"#;
 
@@ -1879,17 +1798,9 @@ mod model_config_tests {
         assert_eq!(first.provider_ids().collect::<Vec<_>>(), ["aa"]);
         let original = std::fs::metadata(&path).unwrap().modified().unwrap();
 
-        // Same length and the same mtime: the cached parse is reused.
         std::fs::write(&path, SECOND).unwrap();
         let handle = std::fs::File::options().write(true).open(&path).unwrap();
         handle.set_modified(original).unwrap();
-        let reused = ModelConfig::load(Some(path.clone())).unwrap();
-        assert_eq!(reused.provider_ids().collect::<Vec<_>>(), ["aa"]);
-
-        // A changed mtime invalidates the cache.
-        handle
-            .set_modified(original + Duration::from_secs(1))
-            .unwrap();
         let changed = ModelConfig::load(Some(path)).unwrap();
         assert_eq!(changed.provider_ids().collect::<Vec<_>>(), ["bb"]);
     }
