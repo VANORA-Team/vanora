@@ -216,12 +216,16 @@ fn read_catalogs(connection: &rusqlite::Connection) -> Result<VecDeque<CatalogEn
     let mut rows = statement.query(rusqlite::params![ID, MAX_CATALOGS])?;
     let mut entries = VecDeque::new();
     while let Some(row) = rows.next()? {
-        let key: String = row.get(0)?;
-        let Some(credential) = decode_hex_32(&key) else {
+        let Some(credential) = row.get_ref(0)?.as_str().ok().and_then(decode_hex_32) else {
             continue;
         };
-        let payload: String = row.get(1)?;
-        let models: Vec<ModelRecord> = serde_json::from_str(&payload)?;
+        let Ok(payload) = row.get_ref(1)?.as_str() else {
+            continue;
+        };
+        let Ok(models) = serde_json::from_str::<Vec<ModelRecord>>(payload) else {
+            log::warn!("vanora: ignoring a malformed account model catalog");
+            continue;
+        };
         entries.push_back(CatalogEntry {
             credential,
             models: models.into(),
@@ -1055,6 +1059,21 @@ mod tests {
                 .unwrap()[0]
                 .api,
             "openai-completions"
+        );
+
+        cache::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE model_catalogs SET payload = 'invalid' WHERE credential_scope = ?1",
+                [encode_hex_32(&credential_fingerprint(other_key))],
+            )
+            .unwrap();
+        writer.remember(Some(&path), credential, models("openai-completions"));
+        assert_eq!(cached_api(&mut reader), "openai-completions");
+        assert!(
+            reader
+                .catalog_for_credential(Some(&path), other_key)
+                .is_none()
         );
     }
 
