@@ -42,6 +42,8 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path examples/Cargo.toml --all -- --check
+      - name: Check the headless CLI
+        run: cargo check -p vanora --no-default-features --locked
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Check the plugin SDK package for Wasm

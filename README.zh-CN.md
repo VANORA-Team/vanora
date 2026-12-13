@@ -33,7 +33,7 @@ cd vanora
 cargo build --release --locked -p vanora --bin vanora
 ```
 
-单独构建核心库可运行 `cargo build --locked -p vanora-core`。
+只构建无头 CLI 和服务端可运行 `cargo build --locked -p vanora --no-default-features`。单独构建核心库可运行 `cargo build --locked -p vanora-core`。
 
 Linux 需要安装系统的 `bubblewrap` 包。macOS 使用系统自带的 Seatbelt。[受支持的 Windows 11](docs/sandbox.md#windows-installation) 上，`vanora.exe` 已集成 Microsoft MXC。详见[沙箱构建说明](docs/sandbox.md#building-from-source)。
 
@@ -148,7 +148,7 @@ _[TUI 插件](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [示例](exa
 
 ## 一套 Rust 运行时，_驱动所有入口_。
 
-根 Cargo 工作区有四个成员。默认应用 `vanora` 提供 CLI，通过 `vanora-tui` 提供交互界面。两者共用 `vanora-core` 的会话 API、服务端和 IM 桥接。`vanora-plugin-sdk` 提供插件接口。产品构建使用根目录的 `Cargo.lock`、精确锁定的直接依赖版本和三个固定版本的 Git 子模块，TLS 使用 `ring`。[插件与适配器示例](examples/Cargo.toml) 使用自己的工作区和锁文件。
+根 Cargo 工作区有四个成员。默认应用 `vanora` 提供 CLI，默认启用 `vanora-tui`。两者共用 `vanora-core` 的会话 API、服务端和 IM 桥接。`vanora-plugin-sdk` 提供插件接口。产品构建使用根目录的 `Cargo.lock`、精确锁定的直接依赖版本和三个固定版本的 Git 子模块，TLS 使用 `ring`。[插件与适配器示例](examples/Cargo.toml) 使用自己的工作区和锁文件。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />

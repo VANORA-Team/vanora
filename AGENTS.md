@@ -26,7 +26,7 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 | --- | --- |
 | `crates/vanora-core/src/runtime` | Shared runtime: sessions, agent loop, providers, tools, permissions, MCP, LSP, plugins, sandbox glue |
 | `crates/vanora-core/src/runtime/storage` | JSONL session transcripts and the separate SQLite durable task journal |
-| `crates/vanora` | `vanora` binary: headless CLI, JSON mode, RPC mode, and the ratatui terminal UI |
+| `crates/vanora` | `vanora` binary: headless CLI, JSON mode, RPC mode, and the optional terminal UI |
 | `crates/vanora/src/cli` | CLI front end: argument parsing, headless modes, and process entry |
 | `crates/vanora-tui/src` | Terminal UI (ratatui + crossterm); `themes/` and `assets/` sit at the package root |
 | `crates/teahouse` | Teahouse: reusable terminal runtime, streamed transcript, and widgets |
@@ -117,6 +117,7 @@ Run format and Clippy checks after code changes.
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo check -p vanora --no-default-features --locked
 ```
 
 - Run the affected tests, including any test you add or modify. Use

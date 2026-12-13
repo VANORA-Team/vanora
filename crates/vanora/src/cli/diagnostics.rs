@@ -86,8 +86,10 @@ pub(crate) fn install() {
 }
 
 /// Hold this guard around terminal UI calls so stderr never competes with the renderer.
+#[cfg(feature = "tui")]
 pub(crate) struct DeferRuntimeDiagnostics;
 
+#[cfg(feature = "tui")]
 impl DeferRuntimeDiagnostics {
     pub(crate) fn begin() -> Self {
         *LOGGER.deferred() = Some(Deferred::default());
@@ -95,6 +97,7 @@ impl DeferRuntimeDiagnostics {
     }
 }
 
+#[cfg(feature = "tui")]
 impl Drop for DeferRuntimeDiagnostics {
     fn drop(&mut self) {
         if let Some(deferred) = LOGGER.deferred().take() {

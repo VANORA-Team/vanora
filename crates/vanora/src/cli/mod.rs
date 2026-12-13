@@ -1,7 +1,7 @@
 //! Command-line frontend for the shared Vanora runtime.
 //!
 //! [`main()`] parses the `vanora` command line, runs the headless modes, and
-//! hands interactive invocations to the product TUI in [`crate::tui`].
+//! hands interactive invocations to the product TUI when enabled.
 
 use std::{
     env,
@@ -240,12 +240,30 @@ impl RuntimeArgs {
     }
 }
 
+fn cli_help() -> String {
+    let mut help = String::new();
+    #[cfg(feature = "tui")]
+    help.push_str("TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --host <name> [--workspace <path>], --server <url>, --server-token <token>, --participant-name <name>, --session <id>, --new-session, --use-theme <name>.\nSaved history: vanora search [QUERY] [--tool-dir PATH]\n");
+    #[cfg(not(feature = "tui"))]
+    help.push_str("Saved history: vanora search QUERY [--tool-dir PATH]\n");
+    help.push_str("Server mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\n\
+        Background host: vanora remote-control [start|status|stop|tasks]\n\
+        Workspace trust: vanora workspace-trust [status|trust|restrict|list] [PATH]\n\
+        Chat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. ");
+    #[cfg(feature = "tui")]
+    help.push_str("Type /im in the TUI for guided setup, or see docs/im.md.");
+    #[cfg(not(feature = "tui"))]
+    help.push_str("See docs/im.md.");
+    help.push_str("\nModel catalogs: vanora update --models.\nOS sandbox: vanora sandbox status.");
+    help
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "vanora",
     version,
-    about = "Rust coding agent: TUI by default, headless CLI and server available",
-    after_help = "TUI: run `vanora` with no prompt in a terminal. TUI options: --resume <id>, --host <name> [--workspace <path>], --server <url>, --server-token <token>, --participant-name <name>, --session <id>, --new-session, --use-theme <name>.\nSaved history: vanora search [QUERY] [--tool-dir PATH]\nServer mode: vanora serve [--provider PROVIDER] [--model MODEL] [OPTIONS]\nBackground host: vanora remote-control [start|status|stop|tasks]\nWorkspace trust: vanora workspace-trust [status|trust|restrict|list] [PATH]\nChat IM bridge: vanora serve --im [FILE] runs it inside the server; vanora im [--config FILE] connects to a running server. Type /im in the TUI for guided setup, or see docs/im.md.\nModel catalogs: vanora update --models.\nOS sandbox: vanora sandbox status.",
+    about = if cfg!(feature = "tui") { "Rust coding agent: TUI by default, headless CLI and server available" } else { "Rust coding agent with headless CLI and server" },
+    after_help = cli_help(),
     group(ArgGroup::new("offline_session_action")
         .args(["list_sessions", "export"])
         .conflicts_with_all([
@@ -298,7 +316,7 @@ struct Args {
     name = "vanora search",
     bin_name = "vanora search",
     version,
-    about = "Browse saved conversations or search them without starting an agent"
+    about = if cfg!(feature = "tui") { "Browse saved conversations or search them without starting an agent" } else { "Search saved conversations without starting an agent" }
 )]
 struct SearchArgs {
     /// Working directory to search. Defaults to the current directory.
@@ -309,7 +327,8 @@ struct SearchArgs {
     #[arg(long, value_name = "DIR")]
     agent_dir: Option<PathBuf>,
 
-    /// Literal text to find. Results are written as JSONL. Omit to open the history browser.
+    /// Literal text to find. Results are written as JSONL.
+    #[cfg_attr(feature = "tui", doc = "Omit to open the history browser.")]
     #[arg(value_name = "QUERY")]
     query: Vec<String>,
 }
@@ -320,7 +339,10 @@ struct SearchArgs {
     about = "Manage local workspace trust"
 )]
 struct WorkspaceTrustArgs {
-    /// Omit to open the workspace manager in a terminal.
+    #[cfg_attr(
+        feature = "tui",
+        doc = "Omit to open the workspace manager in a terminal."
+    )]
     #[arg(value_enum)]
     action: Option<WorkspaceTrustAction>,
     #[arg(default_value = ".")]
@@ -518,6 +540,7 @@ pub fn main() -> ExitCode {
 }
 
 /// `vanora` with no arguments opens the TUI; TUI-only options route there too.
+#[cfg(feature = "tui")]
 fn should_launch_tui(argv: &[OsString]) -> bool {
     tui_requested(argv, io::stdin().is_terminal(), io::stdout().is_terminal())
 }
@@ -528,6 +551,7 @@ fn text_print_mode(print: bool, stdin_is_terminal: bool, stdout_is_terminal: boo
     print || !stdin_is_terminal || !stdout_is_terminal
 }
 
+#[cfg(feature = "tui")]
 fn tui_requested(argv: &[OsString], stdin_is_terminal: bool, stdout_is_terminal: bool) -> bool {
     if !stdin_is_terminal || !stdout_is_terminal {
         return false;
@@ -606,6 +630,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
         let config_dir = user_config_dir()?;
         crate::runtime::storage::migration::migrate_if_needed(&config_dir)?;
         let store = crate::runtime::workspace_trust::WorkspaceTrustStore::new(config_dir);
+        #[cfg(feature = "tui")]
         if args.action.is_none() && io::stdin().is_terminal() && io::stdout().is_terminal() {
             crate::tui::run_workspace_manager(store, &args.workspace)?;
             return Ok(ExitCode::SUCCESS);
@@ -717,6 +742,14 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
         return Box::pin(run_search(args)).await;
     }
 
+    #[cfg(not(feature = "tui"))]
+    if argv.len() == 1 && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        use clap::CommandFactory;
+        Args::command().print_help()?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    #[cfg(feature = "tui")]
     if should_launch_tui(&argv) {
         let _diagnostics = diagnostics::DeferRuntimeDiagnostics::begin();
         crate::tui::run(
@@ -785,7 +818,8 @@ async fn run_search(args: SearchArgs) -> Result<ExitCode> {
     crate::runtime::set_agent_dir_override(args.agent_dir.clone());
     let browse = args.query.is_empty();
     ensure!(
-        !browse || (io::stdin().is_terminal() && io::stdout().is_terminal()),
+        !browse
+            || (cfg!(feature = "tui") && io::stdin().is_terminal() && io::stdout().is_terminal()),
         "provide a query to search without an interactive terminal"
     );
     let tool_dir = args.tool_dir.unwrap_or_else(|| PathBuf::from("."));
@@ -793,6 +827,7 @@ async fn run_search(args: SearchArgs) -> Result<ExitCode> {
     let store = settings
         .session_store()
         .context("locate the session store")?;
+    #[cfg(feature = "tui")]
     if browse {
         let _diagnostics = diagnostics::DeferRuntimeDiagnostics::begin();
         if let Some(pick) = crate::tui::run_history_search(store, tool_dir.clone())? {
@@ -806,19 +841,19 @@ async fn run_search(args: SearchArgs) -> Result<ExitCode> {
             )
             .await?;
         }
-    } else {
-        let query = args.query.join(" ");
-        let hits = search_session_history(
-            &store,
-            &tool_dir,
-            &query,
-            DEFAULT_SESSION_SEARCH_LIMIT,
-            None,
-        )?;
-        let mut output = io::stdout().lock();
-        for hit in hits {
-            write_json_line(&mut output, &hit)?;
-        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let query = args.query.join(" ");
+    let hits = search_session_history(
+        &store,
+        &tool_dir,
+        &query,
+        DEFAULT_SESSION_SEARCH_LIMIT,
+        None,
+    )?;
+    let mut output = io::stdout().lock();
+    for hit in hits {
+        write_json_line(&mut output, &hit)?;
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -2525,10 +2560,12 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tui")]
     fn argv(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
     }
 
+    #[cfg(feature = "tui")]
     #[test]
     fn plain_invocation_opens_the_tui_only_when_both_streams_are_terminals() {
         assert!(tui_requested(&argv(&["vanora"]), true, true));
@@ -2545,6 +2582,7 @@ mod tests {
         assert!(!text_print_mode(false, true, true));
     }
 
+    #[cfg(feature = "tui")]
     #[test]
     fn tui_options_route_to_the_tui() {
         for args in [

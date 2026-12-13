@@ -14,6 +14,7 @@ use crate::remote::{
     LanPairingInvitation, RemoteOptions, RemotePeer,
     relay::{RelayInvitation, RelayInviteOptions, RelayPairingDecision, RelaySettings},
 };
+#[cfg(feature = "tui")]
 use crate::tui::HostTransport;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -172,6 +173,7 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
     }
 }
 
+#[cfg(feature = "tui")]
 pub(super) async fn start_tui_host(
     transport: HostTransport,
     tool_dir: Option<PathBuf>,
@@ -179,7 +181,7 @@ pub(super) async fn start_tui_host(
     let options = RemoteOptions::load()?;
     match transport {
         HostTransport::Lan => {
-            let path = start_pairing_core(tool_dir, options.listen_address()?, transport).await?;
+            let path = start_pairing_core(tool_dir, options.listen_address()?, false).await?;
             create_invitation(&path, options.hostname)
                 .await
                 .map(crate::tui::PairingInvite::Lan)
@@ -194,10 +196,9 @@ pub(super) async fn start_tui_host(
 async fn start_pairing_core(
     tool_dir: Option<PathBuf>,
     requested: Option<SocketAddr>,
-    transport: HostTransport,
+    relay: bool,
 ) -> Result<PathBuf> {
     let path = crate::runtime::daemon::daemon_file_path()?;
-    let relay = transport == HostTransport::Relay;
     if let Some(address) = requested {
         ensure!(
             is_direct_ip(address.ip()) || (relay && address.ip().is_loopback()),
@@ -247,8 +248,7 @@ async fn start_relay_and_invite(
     if settings.uses_vanora_account() {
         crate::runtime::resolve_vanora_relay_token().await?;
     }
-    let path =
-        start_pairing_core(tool_dir, options.listen_address()?, HostTransport::Relay).await?;
+    let path = start_pairing_core(tool_dir, options.listen_address()?, true).await?;
     let (url, certificate, peer) = pairing_admin(&path)?;
     let name = match options.hostname {
         Some(name) => name,
@@ -471,6 +471,7 @@ fn lan_identity(daemon_file: &Path, ip: IpAddr) -> Result<PathBuf> {
     Ok(path)
 }
 
+#[cfg(feature = "tui")]
 pub(super) fn local_pairing_admin() -> Result<RemotePeer> {
     let path = crate::runtime::daemon::daemon_file_path()?;
     pairing_admin(&path).map(|(_, _, peer)| peer)

@@ -34,7 +34,7 @@ cd vanora
 cargo build --release --locked -p vanora --bin vanora
 ```
 
-Build just the core library with `cargo build --locked -p vanora-core`.
+Use `cargo build --locked -p vanora --no-default-features` for the headless CLI and server, or `cargo build --locked -p vanora-core` for the core library alone.
 
 Linux requires the system `bubblewrap` package. The `vanora` executable uses Seatbelt on macOS and includes Microsoft MXC on [supported Windows 11 builds](docs/sandbox.md#windows-installation). See [Building from source](docs/sandbox.md#building-from-source).
 
@@ -151,7 +151,7 @@ _[TUI plugins](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [Examples](
 
 ## One shared Rust runtime, _every surface_.
 
-The root Cargo workspace has four members. The default application, `vanora`, provides the CLI and uses `vanora-tui` for interactive sessions. Both use `vanora-core` for sessions, the server, and the IM bridge. Plugins use `vanora-plugin-sdk`. Product builds use the root `Cargo.lock`, exact direct dependency versions, `ring` for TLS, and three pinned Git submodules. [Plugin and adapter examples](examples/Cargo.toml) have their own workspace and lockfile.
+The root Cargo workspace has four members. The default application, `vanora`, provides the CLI and enables `vanora-tui` by default. Both use `vanora-core` for sessions, the server, and the IM bridge. Plugins use `vanora-plugin-sdk`. Product builds use the root `Cargo.lock`, exact direct dependency versions, `ring` for TLS, and three pinned Git submodules. [Plugin and adapter examples](examples/Cargo.toml) have their own workspace and lockfile.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />
