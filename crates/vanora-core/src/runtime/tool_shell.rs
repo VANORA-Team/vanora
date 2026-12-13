@@ -1,7 +1,8 @@
 //! The shell that runs commands on the local machine.
 //!
-//! Unix runs `bash -lc`. Local Windows sessions prefer Git Bash or another
-//! native Windows bash and fall back to Windows PowerShell. Windows
+//! Unix runs `bash -c` to inherit the parent environment without reloading
+//! login profiles for every command. Local Windows sessions prefer Git Bash
+//! or another native Windows bash and fall back to Windows PowerShell. Windows
 //! MXC sessions use Windows PowerShell, including for escalations
 //! approved by the user, so a retried command keeps its syntax.
 //!
@@ -27,7 +28,7 @@ use crate::runtime::tool_command::CommandConfinement;
 /// Which kind of shell runs commands.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ToolShellKind {
-    /// `bash -lc` on Unix.
+    /// `bash -c` on Unix.
     #[cfg_attr(windows, allow(dead_code))]
     UnixBash,
     /// A Windows `bash.exe`, such as Git Bash, run with `-c`.
@@ -165,7 +166,7 @@ impl ToolShell {
     fn invocation(&self, command: &str) -> ShellInvocation {
         match self.kind {
             ToolShellKind::UnixBash => ShellInvocation {
-                args: vec!["-lc".to_owned(), command.to_owned()],
+                args: vec!["-c".to_owned(), command.to_owned()],
                 environment: None,
             },
             // A login shell reads Git Bash's profile scripts, which takes
@@ -424,10 +425,25 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn unix_bash_runs_a_login_shell_and_names_the_platform() {
-        let linux = shell(ToolShellKind::UnixBash, "bash", "linux");
-        assert_eq!(args(&linux.command("echo hi")), ["-lc", "echo hi"]);
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_bash_keeps_the_parent_environment_without_running_login_profiles()
+    -> std::io::Result<()> {
+        let home = tempfile::tempdir()?;
+        std::fs::write(
+            home.path().join(".bash_profile"),
+            "export TOOL_ORIGIN=profile\n",
+        )?;
+        let output = tool_shell()
+            .command(r#"printf '%s' "$TOOL_ORIGIN""#)
+            .env("HOME", home.path())
+            .env_remove("BASH_ENV")
+            .env("TOOL_ORIGIN", "parent")
+            .output()
+            .await?;
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "parent");
+        Ok(())
     }
 
     #[test]

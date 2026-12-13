@@ -53,6 +53,11 @@ sandbox. Background processes terminate with the command. Cancelled,
 timed-out, or failed commands release their sandbox session. Idle sandboxes
 close after 10 minutes or when the session ends.
 
+On Unix, `bash` calls and manual `!` commands use `bash -c`. Outside the
+sandbox they inherit Vanora's environment and skip login profiles. Export
+any required `PATH` changes before starting Vanora, or use `bash -lc '…'`
+for a command that needs a login profile.
+
 The model's `bash` tool rejects explicit delay commands such as `sleep` and
 standalone `wait`. For a running command, use `write_stdin` to inspect available
 output or send input. Sessions with completion delivery enabled receive the
