@@ -489,7 +489,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "web_fetch".to_owned(),
-            description: "Fetch an http(s) URL and return bounded text. HTML is converted to plain text, responses are cached for 15 minutes, and private or local addresses are refused. Read-only.".to_owned(),
+            description: "Fetch an http(s) URL and return its current bounded text. HTML is converted to plain text, every call requests the URL again, and private or local addresses are refused. Read-only.".to_owned(),
             input_schema: json!({"type":"object","properties":{"url":{"type":"string","minLength":1}},"required":["url"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),

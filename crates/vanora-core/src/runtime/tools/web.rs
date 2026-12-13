@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -19,61 +19,8 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SEARCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_VANORA_QUERY_CHARS: usize = 8_000;
 const VANORA_SEARCH_ENDPOINT: &str = "https://vanora.dev/v1/alpha/search";
-const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
-const CACHE_CAPACITY: usize = 32;
-
-struct CacheEntry {
-    fetched_at: Instant,
-    text: String,
-}
-
-static CACHE: OnceLock<Mutex<HashMap<String, CacheEntry>>> = OnceLock::new();
-
-fn cache() -> &'static Mutex<HashMap<String, CacheEntry>> {
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn cached(url: &str) -> Option<String> {
-    let mut entries = cache().lock().ok()?;
-    let entry = entries.get(url)?;
-    if entry.fetched_at.elapsed() < CACHE_TTL {
-        return Some(entry.text.clone());
-    }
-    entries.remove(url);
-    None
-}
-
-fn store(url: String, text: String) {
-    let Ok(mut entries) = cache().lock() else {
-        return;
-    };
-    if entries.len() >= CACHE_CAPACITY
-        && let Some(oldest) = entries
-            .iter()
-            .min_by_key(|(_, entry)| entry.fetched_at)
-            .map(|(url, _)| url.clone())
-    {
-        entries.remove(&oldest);
-    }
-    entries.insert(
-        url,
-        CacheEntry {
-            fetched_at: Instant::now(),
-            text,
-        },
-    );
-}
 
 pub(crate) async fn fetch(input: &Value, cancellation: &CancellationToken) -> Result<String> {
-    let raw = input
-        .get("url")
-        .and_then(Value::as_str)
-        .context("web_fetch requires a string `url`")?;
-    let url = reqwest::Url::parse(raw).with_context(|| format!("invalid URL {raw:?}"))?;
-    validate_url(&url)?;
-    if let Some(text) = cached(url.as_str()) {
-        return Ok(text);
-    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
@@ -82,7 +29,21 @@ pub(crate) async fn fetch(input: &Value, cancellation: &CancellationToken) -> Re
         .dns_resolver(Arc::new(PublicDns))
         .build()
         .context("build web_fetch client")?;
-    let mut current = url.clone();
+    fetch_with_client(input, cancellation, &client).await
+}
+
+async fn fetch_with_client(
+    input: &Value,
+    cancellation: &CancellationToken,
+    client: &reqwest::Client,
+) -> Result<String> {
+    let raw = input
+        .get("url")
+        .and_then(Value::as_str)
+        .context("web_fetch requires a string `url`")?;
+    let url = reqwest::Url::parse(raw).with_context(|| format!("invalid URL {raw:?}"))?;
+    validate_url(&url)?;
+    let mut current = url;
     let mut redirects = 0;
     let response = loop {
         let request = client.get(current.clone()).send();
@@ -144,7 +105,6 @@ pub(crate) async fn fetch(input: &Value, cancellation: &CancellationToken) -> Re
     } else {
         text.into_owned()
     };
-    store(url.as_str().to_owned(), text.clone());
     Ok(text)
 }
 
@@ -1390,6 +1350,35 @@ mod tests {
         }
         // A NAT64 address embedding a public IPv4 stays public.
         assert!(ensure_public_ip("64:ff9b::5db8:85a3".parse().expect("ip")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn web_fetch_observes_changes_at_the_same_url() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("example.test", listener.local_addr()?)
+            .build()?;
+        let input = serde_json::json!({"url":format!("http://example.test:{}/",listener.local_addr()?.port())});
+        let server = tokio::spawn(async move {
+            for body in ["one", "two"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{body}"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        for expected in ["one", "two"] {
+            assert_eq!(
+                fetch_with_client(&input, &CancellationToken::new(), &client).await?,
+                expected
+            );
+        }
+        server.await?;
+        Ok(())
     }
 
     #[test]
