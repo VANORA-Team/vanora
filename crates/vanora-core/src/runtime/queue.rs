@@ -1114,23 +1114,16 @@ impl AgentQueueHandle {
         let mut updates = self.subscribe();
         'select_inputs: loop {
             let (behavior, selected) = {
-                let mut state = queue_lock(&self.0.state);
-                if state.drain_suspended {
+                let state = queue_lock(&self.0.state);
+                if state.drain_suspended || cancellation.is_cancelled() {
                     return Ok(Vec::new());
                 }
-                if !cancellation.is_cancelled() && !state.background_input.is_empty() {
-                    let background = std::mem::take(&mut state.background_input);
-                    drop(state);
-                    let inputs: Vec<_> = background
-                        .into_iter()
-                        .filter_map(|input| input.into_model_input(redactor, &mut collect_workflow))
-                        .collect();
-                    if inputs.is_empty() {
-                        continue 'select_inputs;
-                    }
-                    return Ok(inputs);
-                }
-                let (behavior, mode) = if allow_follow_up && state.steering.is_empty() {
+                // Completions share the steering boundary, without advancing
+                // follow-ups that must still wait for the current work to end.
+                let (behavior, mode) = if allow_follow_up
+                    && state.steering.is_empty()
+                    && state.background_input.is_empty()
+                {
                     (PromptBehavior::FollowUp, state.follow_up_mode)
                 } else {
                     (PromptBehavior::Steer, state.steering_mode)
@@ -1145,10 +1138,6 @@ impl AgentQueueHandle {
                     inputs.iter().take(count).cloned().collect::<Vec<_>>(),
                 )
             };
-            if selected.is_empty() || cancellation.is_cancelled() {
-                return Ok(Vec::new());
-            }
-
             let prepared: Vec<model::UserInput> = if selected
                 .iter()
                 .any(|input| matches!(input.input, QueuedInput::Raw { .. }))
@@ -1207,6 +1196,25 @@ impl AgentQueueHandle {
                         }
                     } else {
                         delivered.push(input);
+                    }
+                }
+            }
+            // Leave notifications queued during cancellable attachment preparation
+            // and plugin execution. Convert them outside the lock after claiming input.
+            if behavior == PromptBehavior::Steer {
+                let background = {
+                    let mut state = queue_lock(&self.0.state);
+                    if cancellation.is_cancelled() || state.drain_suspended {
+                        return Ok(delivered);
+                    }
+                    std::mem::take(&mut state.background_input)
+                };
+                if !background.is_empty() {
+                    delivered.extend(background.into_iter().filter_map(|input| {
+                        input.into_model_input(redactor, &mut collect_workflow)
+                    }));
+                    if delivered.is_empty() && selected.is_empty() {
+                        continue 'select_inputs;
                     }
                 }
             }
@@ -1306,6 +1314,52 @@ impl Drop for QueueRunGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn steering_shares_the_next_request_with_process_completions() -> Result<()> {
+        for (mode, first, remaining) in [
+            (QueueMode::OneAtATime, vec!["one"], vec!["two"]),
+            (QueueMode::All, vec!["one", "two"], vec![]),
+        ] {
+            let queue = AgentQueueHandle::new_detached();
+            queue.set_steering_mode(mode);
+            queue.enable_background_input();
+            let cancel = CancellationToken::new();
+            let _run = queue.start(QueueRunState::Prompt, cancel.clone())?;
+            queue.follow_up("later");
+            queue.steer("one");
+            queue
+                .background_sender()
+                .unwrap()
+                .send(BackgroundInput::ProcessCompleted {
+                    session_id: "running-shell".into(),
+                    exit_code: Some(0),
+                    timed_out: false,
+                    output: "done".into(),
+                    output_truncated: false,
+                })?;
+            queue.steer("two");
+            let mut batch = queue
+                .take_inputs_for_turn(false, None, &cancel, None, |_| None)
+                .await?;
+            let completion = batch.pop().unwrap();
+            assert!(completion.text.contains("running-shell"));
+            assert_eq!(
+                batch.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(),
+                first
+            );
+            assert_eq!(queue.snapshot().steering, remaining);
+            for expected in remaining.into_iter().chain(["later"]) {
+                let batch = queue
+                    .take_inputs_for_turn(true, None, &cancel, None, |_| None)
+                    .await?;
+                assert_eq!(batch.len(), 1);
+                assert_eq!(batch[0].text, expected);
+            }
+            assert!(!queue.has_pending());
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn isolated_run_preserves_queued_and_background_input() -> Result<()> {
