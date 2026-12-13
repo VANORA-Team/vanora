@@ -778,12 +778,12 @@ mod tests {
             exec: true,
             ..Default::default()
         };
+        // The command never runs: the cancelled token wins the biased select
+        // before the executor is asked to start it. It only has to be one the
+        // shared authorization path accepts, and `sleep` is refused there as an
+        // explicit model wait.
         let err = actions
-            .call(
-                "exec",
-                json!({ "command": "sh", "args": ["-c", "sleep 5"] }),
-                &plugin_perms,
-            )
+            .call("exec", json!({ "command": "true" }), &plugin_perms)
             .await
             .expect_err("cancelled plugin exec must error");
         assert_eq!(err.code, PluginErrorCode::Timeout);
