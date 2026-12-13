@@ -963,8 +963,6 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
     let switch_context = rpc::SessionSwitchContext {
         action_review_mode: args.runtime.action_review_override(),
         config: config.clone(),
-        prompt_templates: Arc::clone(&templates),
-        skill_catalog: Arc::clone(&skills),
         plugins: Arc::clone(&plugin_manager),
         task_completion_notification_mode: settings.task_completion_notification_mode,
         workspace_resources: workspace_resource_options(&args.runtime, user_config_dir.clone()),

@@ -4,8 +4,8 @@ use std::{path::Path, sync::Arc};
 
 use crate::protocol::{RpcOutputRecord, RpcResponse, SwitchSessionResult};
 use crate::runtime::{
-    AgentSession, PromptTemplates, RunConfig, ScopedModel, SessionId, SessionStore, SkillCatalog,
-    TaskCompletionNotificationMode, VanoraSettings,
+    AgentSession, RunConfig, ScopedModel, SessionId, SessionStore, TaskCompletionNotificationMode,
+    VanoraSettings,
 };
 use anyhow::{Context, Result};
 
@@ -20,8 +20,6 @@ use super::{
 pub(crate) struct SessionSwitchContext {
     pub action_review_mode: Option<crate::runtime::ActionReviewMode>,
     pub config: RunConfig,
-    pub prompt_templates: Arc<PromptTemplates>,
-    pub skill_catalog: Arc<SkillCatalog>,
     pub plugins: Arc<crate::runtime::plugins::PluginManager>,
     pub task_completion_notification_mode: TaskCompletionNotificationMode,
     pub workspace_resources: crate::runtime::workspace_resources::WorkspaceResourceOptions,
@@ -106,10 +104,11 @@ async fn prepare_switched_agent(
     agent.mark_opened_by_path();
     agent.enable_session_search();
     agent.enable_browser_control();
+    agent.set_workspace_resource_options(context.workspace_resources.clone());
     if let Some(resources) = resources {
         resources.install(&mut agent);
     } else {
-        // Reuse the startup resources, but install settings on the fresh agent too.
+        // Keep plugin registrations, but rediscover the files they and the workspace provide.
         let user_config_dir = &context.workspace_resources.user_config_dir;
         let settings = if workspace_trusted {
             VanoraSettings::read_for_workspace(&trust.workspace, user_config_dir)
@@ -117,14 +116,12 @@ async fn prepare_switched_agent(
             VanoraSettings::read_for_user(user_config_dir)
         };
         agent.set_settings(Arc::new(settings));
-        agent.set_prompt_templates(Arc::clone(&context.prompt_templates));
-        agent.set_skill_catalog(Arc::clone(&context.skill_catalog));
         agent.set_plugins(Arc::clone(&context.plugins));
+        agent.reload_workspace_resources().await?;
     }
     if let Some(mode) = context.action_review_mode {
         agent.set_action_review_mode(mode);
     }
-    agent.set_workspace_resource_options(context.workspace_resources.clone());
     Ok(agent)
 }
 
@@ -263,13 +260,30 @@ mod tests {
                 scoped_models: Vec::new(),
                 auto_resize_images: true,
             },
-            prompt_templates: Arc::default(),
-            skill_catalog: Arc::default(),
             plugins: Arc::new(crate::runtime::plugins::PluginManager::empty()),
             task_completion_notification_mode: Default::default(),
             workspace_resources: WorkspaceResourceOptions::new(user),
         };
         Ok((context, target))
+    }
+
+    #[tokio::test]
+    async fn same_workspace_switch_discovers_current_commands() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (context, target) = switch_fixture(directory.path(), Arc::default())?;
+        let user = &context.workspace_resources.user_config_dir;
+        std::fs::create_dir_all(user.join("prompts"))?;
+        std::fs::write(user.join("prompts/review.md"), "Review this change.")?;
+        let switched = prepare_switched_agent(&context, &target, Vec::new()).await?;
+        let commands = switched.queue_handle().prompt_command_metadata(false);
+        assert!(
+            commands["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["name"] == "review")
+        );
+        Ok(())
     }
 
     #[tokio::test]
