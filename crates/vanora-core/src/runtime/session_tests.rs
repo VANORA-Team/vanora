@@ -124,6 +124,125 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    // The fixture never releases stdin until it has seen the replacement request.
+    // A natural yield would also report a running process, so check the handoff
+    // while the only event waking the blocked prompt is the user's steer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn steering_yields_a_live_shell_to_the_next_request() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (mut session, transport) = tool_session(
+            directory.path(),
+            ToolExecutionMode::Parallel,
+            vec![
+                call_tool(
+                    "shell",
+                    "bash",
+                    json!({
+                        "command":"printf 'fixture-ready\\n'; IFS= read -r line; printf 'finished:%s' \"$line\"",
+                        "yieldMs":30000,
+                    }),
+                ),
+                completion(json!({"content":"Revised"})),
+                completion(json!({"content":"Followed up"})),
+            ],
+        )?;
+        let queue = session.queue_handle();
+        queue.enable_background_input();
+        let ready = tokio::sync::Notify::new();
+        let (ended, mut results) = tokio::sync::mpsc::unbounded_channel();
+        let mut sink = |event| {
+            match event {
+                AgentEvent::ToolCallOutput { id, delta, .. }
+                    if id == "shell" && delta.contains("fixture-ready") =>
+                {
+                    ready.notify_one()
+                }
+                AgentEvent::ToolCallEnd {
+                    id,
+                    details,
+                    is_error,
+                    content,
+                    ..
+                } => {
+                    assert_eq!(id, "shell");
+                    assert!(!is_error, "{content}");
+                    ended.send(details.unwrap())?;
+                }
+                AgentEvent::AgentCancelled => panic!("steer aborted the prompt"),
+                _ => {}
+            }
+            Ok(())
+        };
+        let details = {
+            let run = session.prompt("Start the shell".into(), &mut sink);
+            tokio::pin!(run);
+            tokio::select! {
+                biased;
+                result = &mut run => panic!("shell never waited for input: {result:?}"),
+                () = ready.notified() => {}
+            }
+            queue.follow_up("After the reply");
+            assert!(futures_util::poll!(&mut run).is_pending());
+            assert!(results.is_empty(), "follow-up interrupted bash");
+            queue.steer("Change direction");
+            let outcome = futures_util::poll!(&mut run);
+            let details = results
+                .try_recv()
+                .expect("steering must release the foreground wait without another process event");
+            match outcome {
+                std::task::Poll::Ready(result) => result?,
+                std::task::Poll::Pending => run.await?,
+            }
+            details
+        };
+        assert_eq!(details["status"], "running");
+        assert_eq!(details["completionNotification"], true);
+        let id = details["sessionId"]
+            .as_str()
+            .context("missing session ID")?;
+        let request = transport.request_body(1);
+        let messages = request["messages"].as_array().unwrap();
+        let tools: Vec<_> = messages.iter().filter(|m| m["role"] == "tool").collect();
+        let [result] = tools.as_slice() else {
+            panic!("{request}")
+        };
+        assert_eq!(result["tool_call_id"], "shell");
+        let output = result["content"].as_str().unwrap();
+        assert!(
+            output.contains("fixture-ready")
+                && output.contains(&format!("running with session ID {id}")),
+            "{output}"
+        );
+        assert_eq!(messages.last().unwrap()["content"], "Change direction");
+        assert!(!request["messages"].to_string().contains("After the reply"));
+        assert!(
+            transport.request_body(2)["messages"]
+                .to_string()
+                .contains("After the reply")
+        );
+        assert!(
+            session
+                .background_processes()
+                .iter()
+                .any(|p| p.session_id == id && p.is_running())
+        );
+        let executor = &session.command_executor;
+        let mut snapshot = executor.write_session(id, b"hello\n".to_vec()).await?;
+        let completion = queue.next_background_input().await;
+        assert!(
+            matches!(completion, BackgroundInput::ProcessCompleted { session_id, exit_code: Some(0), .. } if session_id == id)
+        );
+        let last = executor.read_session(id, std::time::Duration::ZERO).await?;
+        snapshot.stdout.extend(last.stdout);
+        assert_eq!(snapshot.stdout, b"finished:hello");
+        assert_eq!(
+            last.status,
+            ToolCommandSessionStatus::Exited { exit_code: Some(0) }
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn compact_tools_load_for_the_next_request_and_survive_resume() -> Result<()> {
         fn response(blocks: &[Value], stop_reason: &str) -> MockResponse {

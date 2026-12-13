@@ -9,6 +9,7 @@ use super::{
 use crate::runtime::{
     AgentEvent, BashExecutionResult, CancellationToken, DesktopLaunch,
     computer_use::DesktopProcessGrant,
+    queue::SteeringSignal,
     tool_command::{
         SandboxPermissions, ToolCommandExecutor, ToolCommandOutputCallback, ToolCommandRequest,
         ToolCommandSessionSnapshot, ToolCommandSessionStart, ToolCommandSessionStatus,
@@ -249,6 +250,7 @@ pub(super) fn truncate_bash_tail(content: &str) -> (String, BashTruncation) {
     (output, truncation)
 }
 
+#[cfg(test)]
 pub(super) async fn run_shell(
     input: &Value,
     root: &Path,
@@ -265,6 +267,7 @@ pub(super) async fn run_shell(
         executor,
         desktop_launch,
         cancellation,
+        &SteeringSignal::default(),
         call_id,
         emit_event,
     )
@@ -279,6 +282,7 @@ pub(super) async fn run_authorized_shell(
     executor: &dyn ToolCommandExecutor,
     desktop_launch: Option<DesktopProcessGrant<'_>>,
     cancellation: &CancellationToken,
+    steering: &SteeringSignal,
     call_id: &str,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<ToolResult> {
@@ -325,6 +329,7 @@ pub(super) async fn run_authorized_shell(
         _ = cancellation.cancelled() => bail!("Operation aborted"),
         _ = desktop_revoked(desktop) => bail!("Desktop launch grant was revoked"),
         _ = desktop_taken_over(desktop) => bail!("Desktop launch was interrupted by user takeover"),
+        () = steering.wait() => return Ok(ToolResult::steered()),
         result = executor.working_directory(root) => result?,
     };
     run_shell_with_session(
@@ -338,6 +343,7 @@ pub(super) async fn run_authorized_shell(
         executor,
         desktop,
         cancellation,
+        steering,
         call_id,
         emit_event,
     )
@@ -360,6 +366,7 @@ async fn run_shell_with_session(
     executor: &dyn ToolCommandExecutor,
     desktop: Option<(&DesktopLaunch, &CancellationToken, &CancellationToken)>,
     cancellation: &CancellationToken,
+    steering: &SteeringSignal,
     call_id: &str,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<ToolResult> {
@@ -368,6 +375,11 @@ async fn run_shell_with_session(
     let mut output_events = ToolOutputEventEmitter::new(call_id);
     let mut discarded_bytes = 0usize;
 
+    // Once launch starts, wait for the session ID even if the user steers.
+    // Dropping a launch can terminate a command that has already started.
+    if !cancellation.is_cancelled() && steering.is_steered() {
+        return Ok(ToolResult::steered());
+    }
     let mut snapshot = tokio::select! {
         biased;
         _ = cancellation.cancelled() => {
@@ -447,7 +459,7 @@ async fn run_shell_with_session(
                 aborted = true;
                 break;
             }
-            result = executor.read_session(&session_id, wait) => result?,
+            result = read_until_steered(executor, &session_id, wait, steering) => result?,
         };
         push_session_output(
             &mut snapshot,
@@ -457,6 +469,9 @@ async fn run_shell_with_session(
             &mut discarded_bytes,
             emit_event,
         )?;
+        if steering.is_steered() {
+            break;
+        }
     }
 
     if aborted || desktop.is_some_and(|(_, lease, _)| lease.is_cancelled()) {
@@ -642,6 +657,21 @@ async fn run_shell_with_session(
                 codemode_value: structured_output,
             })
         }
+    }
+}
+
+/// Interrupt only the read wait. A zero-wait snapshot still reports buffered
+/// output and an exit that raced the steer, exactly as on a normal yield.
+pub(super) async fn read_until_steered(
+    executor: &dyn ToolCommandExecutor,
+    session: &str,
+    wait: Duration,
+    steering: &SteeringSignal,
+) -> Result<ToolCommandSessionSnapshot> {
+    tokio::select! {
+        biased;
+        () = steering.wait() => executor.read_session(session, Duration::ZERO).await,
+        snapshot = executor.read_session(session, wait) => snapshot,
     }
 }
 

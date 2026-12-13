@@ -32,9 +32,10 @@ pub(crate) use registry::{
 };
 pub(crate) use web::{SearchSession, search_disabled_by_env};
 
+#[cfg(test)]
+use self::bash::run_shell;
 use self::{
     apply_patch::{ApplyPatchOutput, WriteTargetPolicy, apply_patch_tool},
-    bash::run_shell,
     edit::edit_file,
     find::find_files,
     grep::grep_files,
@@ -449,12 +450,14 @@ where
                 Some(desktop) => desktop.process_launch(desktop_session, cancellation).await,
                 None => None,
             };
-            match run_shell(
+            match bash::run_authorized_shell(
                 &call.input,
+                None,
                 root,
                 command_executor.as_ref(),
                 desktop_launch,
                 cancellation,
+                &authorized.steering,
                 &call.id,
                 emit_event,
             )
@@ -1348,6 +1351,7 @@ async fn dispatch_stateless(
                     command_executor.as_ref(),
                     None,
                     cancellation,
+                    &authorized.steering,
                     &call.id,
                     emit_event,
                 )
@@ -1374,6 +1378,7 @@ async fn dispatch_stateless(
                     &call.input,
                     command_executor.as_ref(),
                     cancellation,
+                    &authorized.steering,
                     &call.id,
                     emit_event,
                 )

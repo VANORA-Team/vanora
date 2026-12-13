@@ -1228,6 +1228,7 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
         &json!({"sessionId": id, "chars": "go\n", "yieldMs": 0}),
         &executor,
         &cancellation,
+        &SteeringSignal::default(),
         "process-write",
         &mut emit,
     )
@@ -1264,6 +1265,7 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
         &json!({"sessionId": id}),
         &executor,
         &cancellation,
+        &SteeringSignal::default(),
         "process-read",
         &mut emit,
     )
@@ -1273,6 +1275,133 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
         read.is_error,
         "non-zero exit from background process should mark write_stdin as error"
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn steering_releases_stdin_reads_without_replaying_input() -> Result<()> {
+    use crate::runtime::queue::QueueRunState;
+    use crate::runtime::tool_command::{SandboxPermissions, ToolCommandSessionStart};
+    use crate::runtime::{
+        ToolCommandFuture, ToolCommandOutput, ToolCommandRequest, ToolCommandSessionSnapshot,
+    };
+
+    // A pipe write can itself suspend. Report the read wait separately so the
+    // test doesn't mistake a pending write for a blocked output read.
+    #[derive(Default)]
+    struct ObservedSession {
+        local: LocalToolCommandExecutor,
+        reading: tokio::sync::Notify,
+    }
+
+    impl ToolCommandExecutor for ObservedSession {
+        fn execute(&self, request: ToolCommandRequest) -> ToolCommandFuture<'_, ToolCommandOutput> {
+            self.local.execute(request)
+        }
+
+        fn write_session<'a>(
+            &'a self,
+            id: &'a str,
+            input: Vec<u8>,
+        ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+            self.local.write_session(id, input)
+        }
+
+        fn read_session<'a>(
+            &'a self,
+            id: &'a str,
+            wait: Duration,
+        ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+            Box::pin(async move {
+                if !wait.is_zero() {
+                    self.reading.notify_one();
+                }
+                self.local.read_session(id, wait).await
+            })
+        }
+    }
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let observed = Arc::new(ObservedSession::default());
+    let executor: Arc<dyn ToolCommandExecutor> = observed.clone();
+    let queue = AgentQueueHandle::new_detached();
+    queue.enable_background_input();
+    let cancellation = CancellationToken::new();
+    let _run = queue.start(QueueRunState::Prompt, cancellation.clone())?;
+    let workspace = ToolWorkspace::local(root)?;
+    let mcp = McpClientManager::empty(root.to_owned());
+    let permissions = test_permissions(PermissionMode::Allow);
+    // The child only replies after two lines. A duplicated first line changes
+    // its answer, even if the second write also succeeds.
+    let id = observed
+        .local
+        .start_session(ToolCommandSessionStart {
+            command: "IFS= read -r a; IFS= read -r b; printf '%s/%s' \"$a\" \"$b\"".into(),
+            working_directory: executor.working_directory(root).await?,
+            initial_wait: Duration::ZERO,
+            timeout: None,
+            tty: false,
+            sandbox_permissions: SandboxPermissions::UseDefault,
+        })
+        .await?
+        .id;
+    observed.local.mark_session_backgrounded(&id);
+    assert!(
+        observed
+            .local
+            .watch_session_completion(
+                &id,
+                ToolCommandCompletion(queue.background_sender().unwrap())
+            )
+            .await?
+    );
+    for chars in ["first\n", ""] {
+        let steering = AgentQueueHandle::watch_steering(Some(&queue));
+        let call = tool_call(
+            "write_stdin",
+            json!({"sessionId":id,"chars":chars,"yieldMs":30000}),
+        );
+        let authorized =
+            authorize_without_wait(&call, root, &permissions, &HashSet::new())?.unwrap();
+        let mut emit = |_| Ok(());
+        let wait = execute_parallel_tool(
+            authorized.with_steering(&steering),
+            root,
+            &workspace,
+            &executor,
+            None,
+            Some(&queue),
+            &mcp,
+            &cancellation,
+            None,
+            &mut emit,
+        );
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            result = &mut wait => panic!("expected a blocked output read: {}", result.content),
+            () = observed.reading.notified() => {}
+        }
+        queue.steer("Respond now");
+        let std::task::Poll::Ready(result) = futures_util::poll!(&mut wait) else {
+            panic!("write_stdin still needs process output after steering");
+        };
+        assert!(!result.is_error, "{}", result.content);
+        let details = result.details.unwrap();
+        assert_eq!(details["sessionId"], id);
+        assert_eq!(details["status"], "running");
+    }
+    executor.write_session(&id, b"second\n".to_vec()).await?;
+    let crate::runtime::BackgroundInput::ProcessCompleted {
+        output, exit_code, ..
+    } = queue.next_background_input().await
+    else {
+        panic!("expected a process completion");
+    };
+    assert_eq!(exit_code, Some(0));
+    assert_eq!(output, "first/second");
     Ok(())
 }
 
@@ -1327,6 +1456,7 @@ async fn process_results_carry_the_session_state_as_fields() -> Result<()> {
         &json!({"sessionId": session_id, "chars": "fixture input\n", "yieldMs": 5000}),
         &executor,
         &cancellation,
+        &SteeringSignal::default(),
         "write-test-input",
         &mut emit,
     )
@@ -1342,6 +1472,7 @@ async fn process_results_carry_the_session_state_as_fields() -> Result<()> {
         &json!({"terminate": true, "sessionId": session_id}),
         &executor,
         &cancellation,
+        &SteeringSignal::default(),
         "call-process-fields-end",
         &mut emit,
     )
@@ -1423,6 +1554,7 @@ async fn command_start_and_output_poll_use_bounded_waits() -> Result<()> {
         &json!({"sessionId": session_id, "yieldMs": 250}),
         &executor,
         &cancellation,
+        &SteeringSignal::default(),
         "call-process-short-read",
         &mut emit,
     )

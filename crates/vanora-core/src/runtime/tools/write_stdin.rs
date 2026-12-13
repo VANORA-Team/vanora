@@ -1,10 +1,13 @@
 //! Input, output, and termination for a running shell session.
 
 use super::{
-    ToolOutputEventEmitter, ToolResult, bash::truncate_bash_tail, string_arg, truncation_details,
+    ToolOutputEventEmitter, ToolResult,
+    bash::{read_until_steered, truncate_bash_tail},
+    string_arg, truncation_details,
 };
 use crate::runtime::{
     AgentEvent, CancellationToken,
+    queue::SteeringSignal,
     tool_command::{ToolCommandExecutor, ToolCommandSessionSnapshot, ToolCommandSessionStatus},
 };
 use anyhow::{Context, Result, bail};
@@ -19,6 +22,7 @@ pub(super) async fn run_write_stdin(
     input: &Value,
     executor: &dyn ToolCommandExecutor,
     cancellation: &CancellationToken,
+    steering: &SteeringSignal,
     call_id: &str,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<ToolResult> {
@@ -69,13 +73,13 @@ pub(super) async fn run_write_stdin(
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => bail!("Operation aborted"),
-                result = executor.read_session(session, wait) => result?,
+                result = read_until_steered(executor, session, wait, steering) => result?,
             }
         } else {
             tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => bail!("Operation aborted; input may have been partially delivered"),
-                result = write_and_read(executor, session, chars, wait) => result?,
+                result = write_and_read(executor, session, chars, wait, steering) => result?,
             }
         }
     };
@@ -87,14 +91,17 @@ async fn write_and_read(
     session: &str,
     chars: &str,
     wait: Duration,
+    steering: &SteeringSignal,
 ) -> Result<ToolCommandSessionSnapshot> {
+    // The write may already have delivered input and drained output. Only its
+    // subsequent read can yield to steering without losing either.
     let mut written = executor
         .write_session(session, chars.as_bytes().to_vec())
         .await?;
     if wait.is_zero() || written.status != ToolCommandSessionStatus::Running {
         return Ok(written);
     }
-    let mut result = executor.read_session(session, wait).await?;
+    let mut result = read_until_steered(executor, session, wait, steering).await?;
     let mut output = take_output_text(&mut written);
     output.push_str(&take_output_text(&mut result));
     result.combined_output_text = Some(output);
