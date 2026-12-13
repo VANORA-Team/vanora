@@ -164,7 +164,7 @@ fn search_session_history_with_filter(
 
 /// The visible text of saved sessions, kept between searches.
 ///
-/// Each session is keyed by its file's length and modification time, so a session that changed
+/// Each session is keyed by its file's identity, length and modification time, so a session that changed
 /// is read again and the rest are searched from memory. A session recorded in another directory
 /// is remembered as such, so its file is not opened again either. A session whose file could not
 /// hold the phrase is not kept: telling that took no parse.
@@ -179,6 +179,10 @@ pub struct SessionSearchCache {
 struct FileStamp {
     len: u64,
     modified: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    digest: [u8; 32],
 }
 
 impl FileStamp {
@@ -187,6 +191,22 @@ impl FileStamp {
         Some(Self {
             len: metadata.len(),
             modified: metadata.modified().ok(),
+            #[cfg(unix)]
+            identity: {
+                use std::os::unix::fs::MetadataExt as _;
+                (
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.ctime(),
+                    metadata.ctime_nsec(),
+                )
+            },
+            // Without a stable file identity, check the bytes before reusing a parsed branch.
+            #[cfg(not(unix))]
+            digest: {
+                use sha2::{Digest, Sha256};
+                Sha256::digest(std::fs::read(path).ok()?).into()
+            },
         })
     }
 }
@@ -807,6 +827,17 @@ mod tests {
             cached,
             search_session_history(&store, directory.path(), "alpha", 10, None).unwrap()
         );
+        // An imported transcript can replace a file while preserving its length and mtime.
+        let path = store.session_path(first);
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let replacement = tempfile::NamedTempFile::new_in(store.sessions_dir()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(replacement.path(), text.replace("alpha", "bravo")).unwrap();
+        replacement.as_file().set_modified(modified).unwrap();
+        replacement.persist(&path).unwrap();
+        assert!(search(&mut cache, "alpha").is_empty());
+        assert_eq!(search(&mut cache, "bravo").len(), 2);
+
         // A deleted session leaves the cache.
         std::fs::remove_file(store.session_path(first)).unwrap();
         assert!(search(&mut cache, "alpha").is_empty());
