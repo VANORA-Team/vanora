@@ -1376,7 +1376,9 @@ impl ProviderClient {
     {
         // Erase the caller's closure types here so the adapters are compiled
         // once instead of once per caller.
-        self.complete_turn(
+        // Compaction runs inside the active prompt. Keep the nested provider
+        // future on the heap to bound stack usage on the same worker.
+        Box::pin(self.complete_turn(
             model,
             system,
             tools,
@@ -1384,7 +1386,7 @@ impl ProviderClient {
             &ResponseInterrupt::default(),
             on_text,
             on_stream_event,
-        )
+        ))
         .await
     }
 
