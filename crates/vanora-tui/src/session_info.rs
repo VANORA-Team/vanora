@@ -467,7 +467,15 @@ pub(crate) fn format_token_count(count: u64) -> String {
     } else if count < 1_000_000 {
         format!("{}k", count.saturating_add(500) / 1_000)
     } else if count < 10_000_000 {
-        format!("{:.1}M", count as f64 / 1_000_000.0)
+        // Keep one decimal for whole tenths, but distinguish 1.05M from 1.1M.
+        let hundredths = (count + 5_000) / 10_000;
+        let whole = hundredths / 100;
+        let fraction = hundredths % 100;
+        if fraction.is_multiple_of(10) {
+            format!("{whole}.{}M", fraction / 10)
+        } else {
+            format!("{whole}.{fraction:02}M")
+        }
     } else {
         format!("{}M", count.saturating_add(500_000) / 1_000_000)
     }

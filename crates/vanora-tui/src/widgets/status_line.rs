@@ -1329,7 +1329,7 @@ mod tests {
     fn every_band_target_covers_the_text_it_names() {
         init_test_theme();
         let mut app = usage_app();
-        app.context_window = Some(200_000);
+        app.context_window = Some(1_050_000);
         app.context_percent = Some(39.0);
         app.auto_compaction_enabled = true;
         let context = BandContext {
@@ -1358,6 +1358,7 @@ mod tests {
             "{text:?}"
         );
         let (start, _) = band.columns(BandTarget::Compact).unwrap();
+        assert!(text.contains("1.05M"), "{text:?}");
         assert_eq!(band.target_at(start), Some(BandTarget::Compact));
         assert_eq!(band.target_at(0), None, "the activity mark is no target");
 
