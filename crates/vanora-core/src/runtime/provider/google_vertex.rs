@@ -67,7 +67,12 @@ pub(crate) struct GoogleVertexProvider {
     pub base_url: Option<String>,
     pub project: Option<String>,
     pub location: Option<String>,
-    adc: Arc<Mutex<HashMap<Option<String>, AccessTokenCredentials>>>,
+    adc: Arc<Mutex<Option<VertexCredentials>>>,
+}
+
+struct VertexCredentials {
+    digest: Option<[u8; 32]>,
+    credentials: AccessTokenCredentials,
 }
 
 pub(crate) struct GoogleVertexProviderParams {
@@ -116,7 +121,7 @@ impl GoogleVertexProvider {
             base_url,
             project,
             location,
-            adc: Arc::new(Mutex::new(HashMap::new())),
+            adc: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -684,40 +689,48 @@ impl GoogleVertexProvider {
         &self,
         options: &ProviderRequestOptions,
     ) -> Result<AccessTokenCredentials> {
-        // Pi passes GOOGLE_APPLICATION_CREDENTIALS from its provider-scoped
-        // environment into GoogleAuth's keyFilename option. The Rust ADC
-        // builder only reads process environment, so load that explicit
-        // service-account file directly and cache credentials by path.
-        let explicit_path = options
-            .env
-            .as_ref()
-            .and_then(|env| env.get("GOOGLE_APPLICATION_CREDENTIALS"))
-            .and_then(|path| request_option_value(Some(path)));
-        if let Some(credentials) = self.adc.lock().await.get(&explicit_path).cloned() {
-            return Ok(credentials);
-        }
+        use sha2::{Digest, Sha256};
 
-        let credentials = build_vertex_adc(explicit_path.as_deref())?;
-        let mut cache = self.adc.lock().await;
-        Ok(cache.entry(explicit_path).or_insert(credentials).clone())
+        let contents = match request_env_value(options, "GOOGLE_APPLICATION_CREDENTIALS") {
+            Some(path) => Some(
+                tokio::fs::read(&path)
+                    .await
+                    .with_context(|| format!("read Google credentials file {path:?}"))?,
+            ),
+            None => None,
+        };
+        // Reuse the token only while the file that grants it is unchanged.
+        let digest = contents
+            .as_deref()
+            .map(|bytes| Sha256::digest(bytes).into());
+        let mut adc = self.adc.lock().await;
+        if let Some(entry) = adc.as_ref()
+            && entry.digest == digest
+        {
+            return Ok(entry.credentials.clone());
+        }
+        let credentials = build_vertex_adc(contents.as_deref())?;
+        *adc = Some(VertexCredentials {
+            digest,
+            credentials: credentials.clone(),
+        });
+        Ok(credentials)
     }
 }
 
-fn build_vertex_adc(path: Option<&str>) -> Result<AccessTokenCredentials> {
+fn build_vertex_adc(contents: Option<&[u8]>) -> Result<AccessTokenCredentials> {
     // google-cloud-auth is built without its aws-lc default provider, so it signs service-account
     // tokens and makes TLS calls with the process-wide rustls provider. `vanora` installs ring at
     // startup; this covers embedders and tests that never ran `main`.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let Some(path) = path else {
+    let Some(contents) = contents else {
         return AdcBuilder::default()
             .build_access_token_credentials()
             .context("load Google Application Default Credentials");
     };
 
-    let contents = std::fs::read_to_string(path)
-        .with_context(|| format!("read Google credentials file {path:?}"))?;
     let credentials: Value =
-        serde_json::from_str(&contents).context("parse Google credentials file")?;
+        serde_json::from_slice(contents).context("parse Google credentials file")?;
     let credential_type = credentials
         .get("type")
         .and_then(Value::as_str)
@@ -1731,5 +1744,68 @@ mod tests {
             "VALIDATED"
         );
         crate::runtime::model_catalog::replace_dynamic_provider_models("google-vertex", Vec::new());
+    }
+
+    #[tokio::test]
+    async fn explicit_adc_file_changes_take_effect_on_the_next_request() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("adc.json");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}/token", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            let body = json!({"access_token":"local", "token_type":"Bearer", "expires_in":3600});
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.to_string().len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        std::fs::write(&path, json!({"type":"authorized_user","client_id":"local", "client_secret":"local", "refresh_token":"local", "token_uri":endpoint}).to_string())?;
+        let mut provider = provider();
+        provider.api_key.clear();
+        let options = ProviderRequestOptions {
+            project: Some("local".into()),
+            location: Some("us-central1".into()),
+            env: Some(
+                [(
+                    "GOOGLE_APPLICATION_CREDENTIALS".into(),
+                    path.display().to_string(),
+                )]
+                .into(),
+            ),
+            http_transport: Some(Arc::new(ScriptedTransport::with_responses(vec![
+                (
+                    200,
+                    stream_body("STOP")
+                );
+                2
+            ]))),
+            ..Default::default()
+        };
+        let request = async || {
+            provider
+                .complete_with_stream_events(
+                    &[Message::User("go".into())],
+                    "",
+                    &[],
+                    &options,
+                    &mut |_| Ok(()),
+                    &mut |_| Ok(()),
+                )
+                .await
+        };
+        request().await?;
+        server.await?;
+        std::fs::write(&path, "{}")?;
+        let error = request()
+            .await
+            .err()
+            .context("used the old credential after replacement")?;
+        assert!(error.to_string().contains("credentials file"), "{error:#}");
+        Ok(())
     }
 }
