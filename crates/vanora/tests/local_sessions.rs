@@ -1964,9 +1964,27 @@ async fn rpc_scoped_models_reads_during_streaming_and_applies_after_the_turn() {
         .await
         .unwrap()
         .unwrap();
+    // A changed file must be visible to reads and to the deferred write, even mid-turn.
+    let mut config: Value = serde_json::from_slice(&fs::read(&models_path).unwrap()).unwrap();
+    let replacement = "next-model";
+    config["providers"][PROVIDER]["models"][0]["id"] = json!(replacement);
+    fs::write(&models_path, config.to_string()).unwrap();
+    stdin
+        .write_all(b"{\"type\":\"get_available_models\",\"id\":\"available\"}\n")
+        .await
+        .unwrap();
+    let available = read_scoped_rpc_response(&mut stdout, "available").await;
+    let ids = available["data"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["provider"] == PROVIDER)
+        .map(|m| m["id"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, [replacement]);
     let scope = json!([{
         "provider": PROVIDER,
-        "modelId": MODEL,
+        "modelId": replacement,
         "thinkingLevel": "off",
     }]);
     stdin.write_all(format!(
@@ -1984,7 +2002,7 @@ async fn rpc_scoped_models_reads_during_streaming_and_applies_after_the_turn() {
             .iter()
             .any(|model| {
                 model["provider"] == PROVIDER
-                    && model["id"] == MODEL
+                    && model["id"] == replacement
                     && model.get("baseUrl").is_none()
                     && model.get("headers").is_none()
             })
@@ -2000,7 +2018,7 @@ async fn rpc_scoped_models_reads_during_streaming_and_applies_after_the_turn() {
     assert_eq!(save["success"], true, "{save}");
     assert_eq!(
         vanora::runtime::read_settings_value_at(&settings).unwrap()["enabledModels"],
-        json!([format!("{PROVIDER}/{MODEL}:off")]),
+        json!([format!("{PROVIDER}/{replacement}:off")]),
     );
     drop(held_request);
 

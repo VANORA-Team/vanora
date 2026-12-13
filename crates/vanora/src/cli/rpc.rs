@@ -315,7 +315,7 @@ fn respond_new_session(
 pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext) -> Result<()> {
     let mut model_snapshot = RpcModelSnapshot::new(agent, &switch_context.config.agent_user_dir);
     let mut deferred_model_scope = VecDeque::new();
-    model_snapshot.refresh(agent).await;
+    model_snapshot.refresh(agent);
     let mut queue = agent.queue_handle();
     let mut queue_updates = QueueUpdateEmitter::new(queue.clone());
     let mut retry_control = agent.retry_control_handle();
@@ -412,7 +412,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                         retry_control = agent.retry_control_handle();
                         bash_control = agent.bash_control_handle();
                         session_name = agent.session_name_control_handle();
-                        model_snapshot.refresh(agent).await;
+                        model_snapshot.refresh(agent);
                     }
                     session_reader = agent.session_read_handle();
                     continue;
@@ -683,7 +683,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                 retry_control = agent.retry_control_handle();
                 bash_control = agent.bash_control_handle();
                 session_name = agent.session_name_control_handle();
-                model_snapshot.refresh(agent).await;
+                model_snapshot.refresh(agent);
             }
         }
         if eof {
@@ -928,7 +928,7 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
                         | RpcCommand::GetScopedModels { .. }
                         | RpcCommand::GetAvailableThinkingLevels { .. }
                     )))) => {
-                        let response = model_read_response(&command, model_snapshot).or_else(|| {
+                        let response = model_read_response(&command, model_snapshot).await.or_else(|| {
                             session_read_response(
                                 &command,
                                 session_reader,
@@ -1015,13 +1015,6 @@ async fn handle_idle_command(
     model_snapshot: &mut RpcModelSnapshot,
 ) -> Result<()> {
     match command {
-        command @ RpcCommand::GetScopedModels { .. } => {
-            model_snapshot.refresh(agent).await;
-            write_response(
-                output,
-                model_read_response(&command, model_snapshot).expect("model scope read command"),
-            )
-        }
         RpcCommand::SetScopedModels {
             id,
             models,
@@ -1151,7 +1144,7 @@ async fn handle_idle_command(
             {
                 Ok(model) => {
                     write_thinking_level_change(output, previous, agent.thinking_selection())?;
-                    model_snapshot.refresh(agent).await;
+                    model_snapshot.refresh(agent);
                     write_response(output, RpcResponse::success(id, "set_model", Some(model)))
                 }
                 Err(error) => write_failure(output, id, "set_model", format!("{error:#}")),
@@ -1165,16 +1158,19 @@ async fn handle_idle_command(
             {
                 Ok(result) => {
                     write_thinking_level_change(output, previous, agent.thinking_selection())?;
-                    model_snapshot.refresh(agent).await;
+                    model_snapshot.refresh(agent);
                     write_response(output, RpcResponse::success(id, "cycle_model", result))
                 }
                 Err(error) => write_failure(output, id, "cycle_model", format!("{error:#}")),
             }
         }
         command @ (RpcCommand::GetAvailableModels { .. }
+        | RpcCommand::GetScopedModels { .. }
         | RpcCommand::GetAvailableThinkingLevels { .. }) => write_response(
             output,
-            model_read_response(&command, model_snapshot).expect("matched model read command"),
+            model_read_response(&command, model_snapshot)
+                .await
+                .expect("matched model read command"),
         ),
         RpcCommand::SetAutoCompaction { id, enabled } => {
             match agent.set_auto_compaction_enabled(enabled) {
@@ -1840,7 +1836,9 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         ),
         command @ RpcCommand::GetScopedModels { .. } => write_response(
             output,
-            model_read_response(&command, model_snapshot).expect("model scope read command"),
+            model_read_response(&command, model_snapshot)
+                .await
+                .expect("model scope read command"),
         ),
         RpcCommand::SetScopedModels {
             id,
@@ -2082,7 +2080,9 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
         command @ (RpcCommand::GetAvailableModels { .. }
         | RpcCommand::GetAvailableThinkingLevels { .. }) => write_response(
             output,
-            model_read_response(&command, model_snapshot).expect("matched model read command"),
+            model_read_response(&command, model_snapshot)
+                .await
+                .expect("matched model read command"),
         ),
         RpcCommand::SetAutoCompaction { id, enabled } => {
             pending_switch.request_auto_compaction(enabled);

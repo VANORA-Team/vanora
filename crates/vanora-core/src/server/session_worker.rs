@@ -18,7 +18,7 @@ use crate::runtime::session_rpc::permissions::{
     rpc_permission_settings, updated_permission_axes,
 };
 use crate::runtime::session_rpc::{
-    is_session_runtime_request, model_scope_changed_event, model_scope_read_response,
+    is_session_runtime_request, model_catalog_response, model_scope_changed_event,
     public_model_info, reload_workspace_response, replace_session_model_scope,
     session_runtime_response, session_tree_change_event, session_tree_mutation_response,
 };
@@ -57,21 +57,15 @@ const MAX_DEFERRED_RUNTIME_REQUESTS: usize = 32;
 
 #[derive(Default)]
 struct RpcModelSnapshot {
-    models: Option<std::result::Result<Vec<serde_json::Value>, String>>,
+    catalog: crate::runtime::SessionModelCatalog,
     thinking_levels: Option<std::result::Result<Vec<String>, String>>,
     scoped_models: Vec<crate::protocol::RpcScopedModel>,
     model_scope_defaults: Option<Arc<crate::runtime::ScopedModelDefaults>>,
 }
 
 impl RpcModelSnapshot {
-    async fn refresh(&mut self, agent: &AgentSession) {
-        self.models = Some(
-            agent
-                .available_models()
-                .await
-                .map(|models| models.into_iter().map(public_model_info).collect())
-                .map_err(|error| format!("{error:#}")),
-        );
+    fn refresh(&mut self, agent: &AgentSession) {
+        self.catalog = agent.model_catalog();
         self.scoped_models = agent.scoped_models().iter().map(Into::into).collect();
         self.refresh_thinking_levels(agent);
     }
@@ -255,28 +249,11 @@ fn emit_compaction_event(
     Ok(())
 }
 
-fn model_read_response(command: &RpcCommand, snapshot: &RpcModelSnapshot) -> Option<RpcResponse> {
+async fn model_read_response(
+    command: &RpcCommand,
+    snapshot: &RpcModelSnapshot,
+) -> Option<RpcResponse> {
     match command {
-        RpcCommand::GetScopedModels { id } => Some(model_scope_read_response(
-            id.clone(),
-            &snapshot.scoped_models,
-            snapshot.models.as_ref(),
-        )),
-        RpcCommand::GetAvailableModels { id } => Some(match snapshot.models.as_ref() {
-            Some(Ok(models)) => RpcResponse::success(
-                id.clone(),
-                "get_available_models",
-                Some(json!({ "models": models })),
-            ),
-            Some(Err(error)) => {
-                RpcResponse::failure(id.clone(), "get_available_models", error.clone())
-            }
-            None => RpcResponse::failure(
-                id.clone(),
-                "get_available_models",
-                "model availability has not been initialized",
-            ),
-        }),
         RpcCommand::GetAvailableThinkingLevels { id } => {
             Some(match snapshot.thinking_levels.as_ref() {
                 Some(Ok(levels)) => RpcResponse::success(
@@ -294,7 +271,15 @@ fn model_read_response(command: &RpcCommand, snapshot: &RpcModelSnapshot) -> Opt
                 ),
             })
         }
-        _ => None,
+        _ => {
+            model_catalog_response(
+                command,
+                &snapshot.scoped_models,
+                &snapshot.catalog,
+                crate::runtime::session_rpc::SessionHistoryFormat::VanoraWebSocket,
+            )
+            .await
+        }
     }
 }
 
@@ -407,7 +392,7 @@ pub(crate) async fn run_worker(
         model_scope_defaults,
         ..Default::default()
     };
-    model_snapshot.refresh(&agent).await;
+    model_snapshot.refresh(&agent);
     let queue = agent.queue_handle();
     let initial_queue = queue.status();
     let retry_control = agent.retry_control_handle();
@@ -1109,7 +1094,7 @@ async fn handle_idle_command(
                 .await
             {
                 Ok(model) => {
-                    model_snapshot.refresh(agent).await;
+                    model_snapshot.refresh_thinking_levels(agent);
                     let model = public_model_info(model);
                     if previous
                         .as_ref()
@@ -1133,7 +1118,7 @@ async fn handle_idle_command(
                 .await
             {
                 Ok(mut result) => {
-                    model_snapshot.refresh(agent).await;
+                    model_snapshot.refresh_thinking_levels(agent);
                     if let Some(result) = result.as_mut()
                         && let Some(model) = result.get("model").cloned()
                     {
@@ -1160,16 +1145,12 @@ async fn handle_idle_command(
                 Err(error) => Ok(Some(failure(id, "cycle_model", format!("{error:#}")))),
             }
         }
-        command @ RpcCommand::GetScopedModels { id: Some(_) } => {
-            model_snapshot.refresh(agent).await;
-            Ok(Some(RpcOutputRecord::Response(
-                model_read_response(&command, model_snapshot).expect("model scope read command"),
-            )))
-        }
         command @ (RpcCommand::GetAvailableModels { .. }
         | RpcCommand::GetScopedModels { .. }
         | RpcCommand::GetAvailableThinkingLevels { .. }) => Ok(Some(RpcOutputRecord::Response(
-            model_read_response(&command, model_snapshot).expect("matched model read command"),
+            model_read_response(&command, model_snapshot)
+                .await
+                .expect("matched model read command"),
         ))),
         RpcCommand::SetAutoCompaction { id, enabled } => {
             let changed = agent.auto_compaction_enabled() != enabled;
@@ -2054,7 +2035,9 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
         | RpcCommand::GetScopedModels { .. }
         | RpcCommand::GetAvailableThinkingLevels { .. }) => send_response(
             response,
-            model_read_response(&command, model_snapshot).expect("matched model read command"),
+            model_read_response(&command, model_snapshot)
+                .await
+                .expect("matched model read command"),
         ),
         RpcCommand::SetAutoCompaction { id, enabled } => {
             pending_switch.request_auto_compaction(enabled);
@@ -2172,7 +2155,6 @@ async fn replace_model_scope(
 ) -> Result<()> {
     if replace_session_model_scope(
         agent,
-        snapshot.models.as_ref(),
         &models,
         save_default,
         snapshot.model_scope_defaults.as_ref(),

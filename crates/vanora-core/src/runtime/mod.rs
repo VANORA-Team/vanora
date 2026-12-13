@@ -256,7 +256,7 @@ pub(crate) use session_config::{
 };
 pub use session_history::{SessionHistoryPage, session_history_page};
 pub use session_model::{
-    ModelCycleDirection, ModelSpeed, PendingSwitchHandle, ThinkingSelection,
+    ModelCycleDirection, ModelSpeed, PendingSwitchHandle, SessionModelCatalog, ThinkingSelection,
     codex_model_fast_description, codex_model_supports_fast,
 };
 pub(crate) use session_model::{model_info_with_speed, selected_model_speed};

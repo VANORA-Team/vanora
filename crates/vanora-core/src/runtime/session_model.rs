@@ -137,6 +137,26 @@ pub(crate) struct PendingSwitchState {
 #[derive(Clone, Default)]
 pub struct SessionModelCatalog(Arc<HashMap<String, RuntimeProviderOverrides>>);
 
+impl SessionModelCatalog {
+    /// List the Pi-shaped chat models available to this session's credential
+    /// snapshot, in provider registry order.
+    pub async fn available_models(&self) -> Result<Vec<Value>> {
+        configured_model_snapshot(&self.0)
+            .await?
+            .into_iter()
+            .flat_map(|provider| provider.models)
+            .map(|model| {
+                let mut value = model.to_pi_model_value()?;
+                value["supportsFast"] = Value::Bool(model.supports_fast());
+                if let Some(description) = model.fast_description() {
+                    value["fastDescription"] = Value::String(description.to_owned());
+                }
+                Ok(value)
+            })
+            .collect()
+    }
+}
+
 impl fmt::Debug for SessionModelCatalog {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionModelCatalog")
@@ -321,22 +341,14 @@ impl AgentSession {
         configured_model_snapshot(&self.runtime_provider_overrides).await
     }
 
-    /// List the Pi-shaped chat models available to this session's credential
-    /// snapshot, in provider registry order.
+    /// Handle for querying the session's configured models while a turn is running.
+    pub fn model_catalog(&self) -> SessionModelCatalog {
+        self.pending_switch.catalog.clone()
+    }
+
+    /// List the currently available models in provider registry order.
     pub async fn available_models(&self) -> Result<Vec<Value>> {
-        self.configured_model_snapshot()
-            .await?
-            .into_iter()
-            .flat_map(|provider| provider.models)
-            .map(|model| {
-                let mut value = model.to_pi_model_value()?;
-                value["supportsFast"] = Value::Bool(model.supports_fast());
-                if let Some(description) = model.fast_description() {
-                    value["fastDescription"] = Value::String(description.to_owned());
-                }
-                Ok(value)
-            })
-            .collect()
+        self.model_catalog().available_models().await
     }
 
     /// Cycle to the next authenticated model in Pi provider/model order.

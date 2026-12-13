@@ -214,7 +214,7 @@ pub(super) async fn run_bash(params: RunBashParams<'_>) {
                             | RpcCommand::GetAvailableThinkingLevels { .. }
                         )) => send_response(
                             request.response,
-                            model_read_response(&command, model_snapshot)
+                            model_read_response(&command, model_snapshot).await
                                 .or_else(|| {
                                     session_read_response(
                                         &command,
@@ -438,7 +438,7 @@ pub(super) async fn run_compact(params: RunCompactParams<'_>) {
                         | RpcCommand::GetAvailableThinkingLevels { .. }
                     )) => send_response(
                         request.response,
-                        model_read_response(&command, model_snapshot)
+                        model_read_response(&command, model_snapshot).await
                             .or_else(|| {
                                 session_read_response(
                                     &command,

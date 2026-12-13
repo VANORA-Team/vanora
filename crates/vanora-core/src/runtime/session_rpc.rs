@@ -78,36 +78,39 @@ pub fn public_model_info(mut model: Value) -> Value {
     model
 }
 
-/// Serve the current scope from the snapshot a frontend can read during a turn.
-pub fn model_scope_read_response(
-    id: Option<String>,
-    models: &[crate::protocol::RpcScopedModel],
-    catalog: Option<&std::result::Result<Vec<Value>, String>>,
-) -> RpcResponse {
-    let command = crate::protocol::COMMAND_GET_SCOPED_MODELS;
-    match catalog {
-        Some(Ok(available)) => {
-            let available = available
-                .iter()
-                .cloned()
-                .map(public_model_info)
-                .collect::<Vec<_>>();
-            RpcResponse::success(
-                id,
-                command,
-                Some(json!({ "models": models, "available": available })),
-            )
+/// Resolve the catalog for each read, including while a turn owns the session.
+pub async fn model_catalog_response(
+    command: &RpcCommand,
+    scope: &[crate::protocol::RpcScopedModel],
+    catalog: &crate::runtime::SessionModelCatalog,
+    format: SessionHistoryFormat,
+) -> Option<RpcResponse> {
+    let (id, name, scoped) = match command {
+        RpcCommand::GetScopedModels { id } => {
+            (id.clone(), crate::protocol::COMMAND_GET_SCOPED_MODELS, true)
         }
-        Some(Err(error)) => RpcResponse::failure(id, command, error),
-        None => RpcResponse::failure(id, command, "model catalog is not initialized"),
+        RpcCommand::GetAvailableModels { id } => (id.clone(), "get_available_models", false),
+        _ => return None,
+    };
+    let mut available = match catalog.available_models().await {
+        Ok(models) => models,
+        Err(error) => return Some(RpcResponse::failure(id, name, format!("{error:#}"))),
+    };
+    if scoped || format == SessionHistoryFormat::VanoraWebSocket {
+        available = available.into_iter().map(public_model_info).collect();
     }
+    let data = if scoped {
+        json!({"models": scope, "available": available})
+    } else {
+        json!({"models": available})
+    };
+    Some(RpcResponse::success(id, name, Some(data)))
 }
 
 /// Validate and apply an ordered scope against the current session catalog.
 /// Persisting the default must succeed before the active scope changes.
 pub async fn replace_session_model_scope(
     session: &mut crate::runtime::AgentSession,
-    catalog: Option<&std::result::Result<Vec<Value>, String>>,
     models: &[crate::protocol::RpcScopedModel],
     save_default: bool,
     defaults: Option<&std::sync::Arc<crate::runtime::ScopedModelDefaults>>,
@@ -115,10 +118,7 @@ pub async fn replace_session_model_scope(
     use std::collections::HashSet;
     anyhow::ensure!(models.len() <= 4_096, "model scope exceeds 4096 entries");
     if !models.is_empty() {
-        let available = catalog
-            .context("model catalog is not initialized")?
-            .as_ref()
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let available = session.available_models().await?;
         let identities = available
             .iter()
             .filter_map(|model| Some((model["provider"].as_str()?, model["id"].as_str()?)))

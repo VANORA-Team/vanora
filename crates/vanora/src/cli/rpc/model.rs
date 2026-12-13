@@ -8,7 +8,7 @@ use std::{
 
 use crate::protocol::{RpcCommand, RpcOutputRecord, RpcResponse, RpcScopedModel};
 use crate::runtime::session_rpc::{
-    model_scope_changed_event, model_scope_read_response, replace_session_model_scope,
+    model_catalog_response, model_scope_changed_event, replace_session_model_scope,
 };
 use crate::runtime::{AgentSession, ScopedModel, ScopedModelDefaults};
 use anyhow::Result;
@@ -19,7 +19,7 @@ use super::{Output, lock, write_failure, write_record, write_response};
 #[derive(Default)]
 pub(super) struct RpcModelSnapshot {
     active_model: Mutex<Option<serde_json::Value>>,
-    models: Option<std::result::Result<Vec<serde_json::Value>, String>>,
+    catalog: crate::runtime::SessionModelCatalog,
     thinking_levels: Option<std::result::Result<Vec<String>, String>>,
     scoped_models: Vec<RpcScopedModel>,
     startup_scoped_models: Vec<ScopedModel>,
@@ -37,13 +37,8 @@ impl RpcModelSnapshot {
         }
     }
 
-    pub(super) async fn refresh(&mut self, agent: &AgentSession) {
-        self.models = Some(
-            agent
-                .available_models()
-                .await
-                .map_err(|error| format!("{error:#}")),
-        );
+    pub(super) fn refresh(&mut self, agent: &AgentSession) {
+        self.catalog = agent.model_catalog();
         self.refresh_active(agent);
     }
 
@@ -110,7 +105,6 @@ pub(super) async fn apply_model_scope_update(
     } = update;
     let result = replace_session_model_scope(
         agent,
-        model_snapshot.models.as_ref(),
         &models,
         save_default,
         model_snapshot.model_scope_defaults.as_ref(),
@@ -145,31 +139,11 @@ pub(super) async fn flush_model_scope_updates(
     Ok(())
 }
 
-pub(super) fn model_read_response(
+pub(super) async fn model_read_response(
     command: &RpcCommand,
     snapshot: &RpcModelSnapshot,
 ) -> Option<RpcResponse> {
     match command {
-        RpcCommand::GetScopedModels { id } => Some(model_scope_read_response(
-            id.clone(),
-            &snapshot.scoped_models,
-            snapshot.models.as_ref(),
-        )),
-        RpcCommand::GetAvailableModels { id } => Some(match snapshot.models.as_ref() {
-            Some(Ok(models)) => RpcResponse::success(
-                id.clone(),
-                "get_available_models",
-                Some(json!({ "models": models })),
-            ),
-            Some(Err(error)) => {
-                RpcResponse::failure(id.clone(), "get_available_models", error.clone())
-            }
-            None => RpcResponse::failure(
-                id.clone(),
-                "get_available_models",
-                "model availability has not been initialized",
-            ),
-        }),
         RpcCommand::GetAvailableThinkingLevels { id } => {
             Some(match snapshot.thinking_levels.as_ref() {
                 Some(Ok(levels)) => RpcResponse::success(
@@ -187,6 +161,14 @@ pub(super) fn model_read_response(
                 ),
             })
         }
-        _ => None,
+        _ => {
+            model_catalog_response(
+                command,
+                &snapshot.scoped_models,
+                &snapshot.catalog,
+                crate::runtime::session_rpc::SessionHistoryFormat::PiJsonl,
+            )
+            .await
+        }
     }
 }
