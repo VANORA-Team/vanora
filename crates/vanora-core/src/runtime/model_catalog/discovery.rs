@@ -457,7 +457,14 @@ fn is_retryable_status(status: reqwest::StatusCode) -> bool {
 /// behavior; use [`parse_typed_provider_catalog`] for all Pi model types.
 pub fn parse_provider_catalog(provider_id: &str, value: Value) -> Result<Vec<ModelRecord>> {
     let entries = provider_catalog_entries(value)?;
+    parse_chat_entries(provider_id, entries, parse_chat_model)
+}
 
+fn parse_chat_entries(
+    provider_id: &str,
+    entries: Vec<Value>,
+    decode: fn(Value) -> Result<ModelRecord>,
+) -> Result<Vec<ModelRecord>> {
     let mut models = BTreeMap::new();
     for entry in entries {
         let Some(object) = entry.as_object() else {
@@ -472,7 +479,7 @@ pub fn parse_provider_catalog(provider_id: &str, value: Value) -> Result<Vec<Mod
             continue;
         }
 
-        let mut model = parse_chat_model(entry)
+        let mut model = decode(entry)
             .with_context(|| format!("invalid model in provider catalog {provider_id:?}"))?;
         model.provider = provider_id.to_owned();
         models.insert(model.id.clone(), model);
@@ -489,6 +496,14 @@ pub fn parse_typed_provider_catalog(
     value: Value,
 ) -> Result<TypedProviderCatalog> {
     let entries = provider_catalog_entries(value)?;
+    parse_typed_entries(provider_id, entries, parse_chat_model)
+}
+
+fn parse_typed_entries(
+    provider_id: &str,
+    entries: Vec<Value>,
+    decode_chat: fn(Value) -> Result<ModelRecord>,
+) -> Result<TypedProviderCatalog> {
     let mut chat_entries = Vec::new();
     let mut images = BTreeMap::new();
     let mut classifiers = BTreeMap::new();
@@ -534,7 +549,7 @@ pub fn parse_typed_provider_catalog(
     }
 
     Ok(TypedProviderCatalog {
-        models: parse_provider_catalog(provider_id, Value::Array(chat_entries))?,
+        models: parse_chat_entries(provider_id, chat_entries, decode_chat)?,
         images: images.into_values().collect(),
         classifiers: classifiers.into_values().collect(),
         raw_typed_models,
@@ -583,7 +598,11 @@ pub fn parse_remote_model_catalog_cache(
         None => Vec::new(),
         Some(_) => bail!("stored model catalog `models` field must be an array"),
     };
-    let mut catalog = parse_typed_provider_catalog(provider_id, Value::Array(model_values))?;
+    let mut catalog = parse_typed_entries(provider_id, model_values, |entry| {
+        // Radius and imported Pi caches store flat entries. Only the cache reader
+        // also accepts serialized ModelRecords from Vanora's own catalog store.
+        ModelRecord::deserialize(&entry).or_else(|_| parse_chat_model(entry))
+    })?;
     let mut images = catalog
         .images
         .into_iter()
@@ -723,14 +742,6 @@ pub fn merge_provider_classifier_models(
 }
 
 fn parse_chat_model(value: Value) -> Result<ModelRecord> {
-    if value.get("capabilities").is_some() {
-        let mut model: ModelRecord =
-            serde_json::from_value(value).context("deserialize Vanora model record")?;
-        // The provider is always set by the containing provider endpoint.
-        model.provider.clear();
-        return Ok(model);
-    }
-
     let object = value
         .as_object()
         .context("model catalog entry must be an object")?;
@@ -806,6 +817,7 @@ fn is_known_chat_model_field(key: &str) -> bool {
             | "input"
             | "output"
             | "reasoning"
+            | "capabilities"
             | "tools"
             | "structuredOutput"
             | "cost"
@@ -1001,8 +1013,26 @@ fn parse_calendar_date_ms(year: i64, month: i64, day: i64, time: &str) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::parse_remote_model_catalog_cache;
+    use super::{parse_provider_catalog, parse_remote_model_catalog_cache};
     use serde_json::json;
+
+    // Unlike the Vanora account cache, the shared store reads both serialized
+    // ModelRecords and flat Pi entries. Both must restore the same chat features.
+    #[test]
+    fn restores_chat_features_from_both_catalog_cache_formats() {
+        let flat = json!([{
+            "id": "vision", "api": "openai-responses",
+            "input": ["text", "image"], "reasoning": true
+        }]);
+        let records = parse_provider_catalog("example", flat.clone()).unwrap();
+        for models in [flat, json!(records)] {
+            let cache =
+                parse_remote_model_catalog_cache("example", json!({"models": models})).unwrap();
+            let model = cache.models[0].to_pi_model_value().unwrap();
+            assert_eq!(model["input"], json!(["text", "image"]));
+            assert_eq!(model["reasoning"], true);
+        }
+    }
 
     #[test]
     fn restores_legacy_openrouter_image_models_without_rerouting_new_direct_models() {

@@ -886,8 +886,14 @@ mod tests {
                     "input": ["text", "image"],
                     "maxTokens": 131072
                 },
-                { "id": "gpt-new", "api": "openai-responses", "supportsFast": true },
-                { "id": "gpt-standard", "api": "openai-responses" },
+                {
+                    "id": "gpt-new", "api": "openai-responses", "supportsFast": true,
+                    "reasoning": true, "thinkingLevelMap": { "persistent": "persistent" }
+                },
+                {
+                    "id": "gpt-standard", "api": "openai-responses",
+                    "reasoning": true, "thinkingLevelMap": { "persistent": null }
+                },
                 { "id": "disabled", "type": "chat", "api": "openai-completions", "enabled": false },
                 { "id": "image", "type": "image", "api": "openai-completions" },
                 { "id": "gemini", "api": "google-generative-ai", "cost": null }
@@ -901,6 +907,14 @@ mod tests {
         };
         assert!(fast.supports_fast());
         assert!(!standard.supports_fast());
+        assert_eq!(
+            fast.thinking_level_map.as_ref().unwrap()["persistent"].as_deref(),
+            Some("persistent")
+        );
+        assert_eq!(
+            standard.thinking_level_map.as_ref().unwrap()["persistent"],
+            None
+        );
         assert!(!glm.supports_fast());
         assert_eq!(gemini.id, "gemini");
         assert_eq!(gemini.api, "google-generative-ai");
