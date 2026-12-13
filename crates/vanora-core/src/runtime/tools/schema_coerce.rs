@@ -17,28 +17,29 @@ pub(crate) fn coerce_tool_arguments(schema: &Value, input: &Value) -> Value {
     coerce_value(schema, input)
 }
 
-/// Strict providers require every optional field and use null for omissions.
-/// The static shell definition lacks the session's resource fields. Remove
-/// only their placeholders so unknown names and malformed values still reach
-/// the authorization gate unchanged.
-pub(super) fn omit_null_sandbox_options(input: &mut Value) {
-    fn omit(object: &mut Value, names: &[&str]) {
+/// Providers can fill unused sandbox options with null, empty lists or empty
+/// objects. Prune known fields from the leaves up so unknown names and values
+/// of the wrong type still reach the authorization gate.
+pub(super) fn omit_empty_sandbox_options(input: &mut Value) {
+    fn omit(object: &mut Value, names: &[&str], is_empty: fn(&Value) -> bool) {
         if let Some(fields) = object.as_object_mut() {
-            fields.retain(|key, value| !value.is_null() || !names.contains(&key.as_str()));
+            fields.retain(|key, value| !names.contains(&key.as_str()) || !is_empty(value));
         }
     }
 
-    omit(input, &["additionalPermissions"]);
     let Some(extra) = input.get_mut("additionalPermissions") else {
         return;
     };
-    omit(extra, &["fileSystem", "network"]);
+    let empty_list = |v: &Value| v.is_null() || v.as_array().is_some_and(Vec::is_empty);
+    let empty_object = |v: &Value| v.is_null() || v.as_object().is_some_and(Map::is_empty);
     if let Some(files) = extra.get_mut("fileSystem") {
-        omit(files, &["readRoots", "writeRoots"]);
+        omit(files, &["readRoots", "writeRoots"], empty_list);
     }
     if let Some(network) = extra.get_mut("network") {
-        omit(network, &["domains"]);
+        omit(network, &["domains"], empty_list);
     }
+    omit(extra, &["fileSystem", "network"], empty_object);
+    omit(input, &["additionalPermissions"], empty_object);
 }
 
 fn schema_types(schema: &Value) -> Vec<&str> {

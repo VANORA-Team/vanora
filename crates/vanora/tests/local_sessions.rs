@@ -1845,6 +1845,17 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
         "sandboxPermissions":null,
         "additionalPermissions":null
     });
+    let pwd = |extra: Value| {
+        json!({
+            "command":"pwd",
+            "sandboxPermissions":"use_default",
+            "additionalPermissions":extra
+        })
+    };
+    let placeholders = json!({
+        "fileSystem":{"readRoots":[], "writeRoots":null},
+        "network":{"domains":[]}
+    });
     // A script discovers the same scope and needs its own approval even
     // when repeating an already approved command verbatim.
     let scripted = json!({"code": format!(
@@ -1878,6 +1889,26 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
     let cases = [
         ("approved", &copy, Some("allow_scoped_once"), None),
         ("ordinary", &follow_up, None, None),
+        ("empty", &pwd(json!({})), None, None),
+        ("placeholders", &pwd(placeholders), None, None),
+        (
+            "unscoped",
+            &pwd(copy["additionalPermissions"].clone()),
+            None,
+            Some("invalid_request"),
+        ),
+        (
+            "unknown",
+            &pwd(json!({"fileSystem":{"roots":[]}})),
+            None,
+            Some("invalid_request"),
+        ),
+        (
+            "malformed",
+            &pwd(json!({"network":[]})),
+            None,
+            Some("invalid_request"),
+        ),
         ("denied", &scripted, Some("deny"), Some("approval_denied")),
         (
             "replaced",
@@ -1997,9 +2028,11 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
             } else if id == "approved" {
                 assert_eq!(result["details"]["effectiveAdditionalPermissions"], scope);
                 assert_eq!(fs::read_to_string(output.join("copy"))?, "fixture data");
-            } else {
+            } else if id == "ordinary" {
                 assert!(text.contains("isolated"), "{event}");
                 fs::remove_file(output.join("copy"))?;
+            } else {
+                assert!(text.contains(workspace.to_str().unwrap()), "{event}");
             }
         }
         loop {

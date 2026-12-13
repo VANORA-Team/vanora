@@ -89,7 +89,7 @@ pub(crate) fn coerce_call_for_known_tool(
         return;
     }
     if call.name == "bash" {
-        schema_coerce::omit_null_sandbox_options(&mut call.input);
+        schema_coerce::omit_empty_sandbox_options(&mut call.input);
     }
     let schema = if call.name == SESSION_SEARCH_TOOL_NAME {
         Some(session_search::definition().input_schema)
