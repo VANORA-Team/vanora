@@ -4210,31 +4210,32 @@ fn string_arg<'a>(input: &'a Value, name: &str) -> Result<&'a str> {
         .with_context(|| format!("tool input requires string field {name:?}"))
 }
 
-fn sandbox_permissions_arg(input: &Value) -> Result<SandboxPermissions> {
-    if input.get("additionalPermissions").is_some() {
-        bail!("invalid_request: additionalPermissions requires an approved scoped call");
+fn sandbox_permissions_arg(input: &Value) -> Result<Option<SandboxPermissions>> {
+    let mode = match input.get("sandboxPermissions") {
+        None | Some(Value::Null) => SandboxPermissions::UseDefault,
+        Some(value) if value == "use_default" => SandboxPermissions::UseDefault,
+        Some(value) if value == "require_escalated" => SandboxPermissions::RequireEscalated,
+        Some(value) if value == crate::runtime::sandbox::resources::SCOPED => return Ok(None),
+        Some(_) => bail!("sandboxPermissions must name a supported permission mode"),
+    };
+    if !input["additionalPermissions"].is_null() {
+        bail!("additionalPermissions requires sandboxPermissions=with_additional_permissions");
     }
-    match input.get("sandboxPermissions") {
-        None | Some(Value::Null) => Ok(SandboxPermissions::UseDefault),
-        Some(value) if value == "use_default" => Ok(SandboxPermissions::UseDefault),
-        Some(value) if value == "require_escalated" => Ok(SandboxPermissions::RequireEscalated),
-        Some(other) => {
-            bail!("invalid_request: unsupported or unapproved sandboxPermissions {other}")
-        }
-    }
+    Ok(Some(mode))
 }
 
-fn validate_escalation(input: &Value, permissions: &SandboxPermissions) -> Result<()> {
-    if matches!(permissions, SandboxPermissions::UseDefault) {
-        return Ok(());
-    }
-    let justification = input
-        .get("justification")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    if justification.is_empty() {
-        bail!("sandbox escalation requires a non-empty justification");
+fn validate_escalation(input: &Value, permissions: Option<&SandboxPermissions>) -> Result<()> {
+    let justification = match input.get("justification") {
+        None | Some(Value::Null) => "",
+        Some(value) => value.as_str().context("justification must be a string")?,
+    };
+    if !matches!(permissions, Some(SandboxPermissions::UseDefault))
+        && justification.trim().is_empty()
+    {
+        bail!(
+            "{} requires a non-empty justification",
+            input["sandboxPermissions"]
+        );
     }
     Ok(())
 }

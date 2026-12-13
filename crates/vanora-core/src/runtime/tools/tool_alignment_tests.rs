@@ -1223,28 +1223,75 @@ async fn sandbox_escalation_requires_a_permission_prompt() {
     );
 
     let (client, mut receiver) = InteractionClient::channel();
+    let mut grants = HashSet::new();
+    let root = Path::new(".");
+    let cancellation = CancellationToken::new();
+    let mut missing = call.clone();
+    missing
+        .input
+        .as_object_mut()
+        .unwrap()
+        .remove("justification");
+    let error = tokio::select! {
+        result = authorize(&missing, root, &mut permissions, Some(&client), &mut grants, &cancellation, None) => {
+            result.err().expect("missing justification was authorized")
+        }
+        _ = receiver.recv() => panic!("missing justification triggered approval"),
+    };
+    assert!(format!("{error:#}").contains("justification"));
+    for (field, value) in [
+        ("justification", json!(" \t")),
+        ("justification", json!(false)),
+        ("command", json!(" ")),
+        ("sandboxPermissions", json!(42)),
+        ("timeout", json!(0)),
+        ("yieldMs", json!(249)),
+        ("tty", json!([])),
+        ("desktopSessionId", json!("")),
+        ("prefixRule", json!(["cat", 1])),
+    ] {
+        let mut invalid = call.clone();
+        invalid.input[field] = value;
+        let error = authorize_without_wait(&invalid, root, &permissions, &grants)
+            .err()
+            .expect("invalid call reached approval or execution");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("invalid_request") && message.contains(field),
+            "{message}"
+        );
+    }
+    assert!(matches!(
+        authorize_without_wait(&call, root, &permissions, &grants),
+        Ok(None)
+    ));
     let responder = tokio::spawn(async move {
         let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
             panic!("expected an escalation permission request");
         };
         request
             .respond(InteractionResponse::Permission(
-                PermissionDecision::AllowOnce,
+                PermissionDecision::AllowSession,
             ))
             .unwrap();
     });
     authorize(
         &call,
-        Path::new("."),
+        root,
         &mut permissions,
         Some(&client),
-        &mut HashSet::new(),
-        &CancellationToken::new(),
+        &mut grants,
+        &cancellation,
         None,
     )
     .await
     .expect("approved escalation must run");
     responder.await.unwrap();
+    assert!(authorize_without_wait(&missing, root, &permissions, &grants).is_err());
+    assert!(matches!(
+        authorize_without_wait(&call, root, &permissions, &grants),
+        Ok(Some(_))
+    ));
 }
 
 #[tokio::test]
@@ -1364,12 +1411,16 @@ async fn approved_exec_prefix_is_limited_to_literal_commands_and_its_scope() {
     )
     .await
     .unwrap();
+    let mut malformed = similar.clone();
+    malformed.input["timeout"] = json!(-1);
+    assert!(authorize_without_wait(&malformed, Path::new("."), &permissions, &allowed).is_err());
     for different in [
         tool_call("bash", json!({"command": "cargo test; echo done"})),
         tool_call("bash", json!({"command": "cargo test \t$package"})),
         tool_call(
             "bash",
-            json!({"command": "cargo test --locked", "sandboxPermissions": "require_escalated"}),
+            json!({"command": "cargo test --locked", "sandboxPermissions": "require_escalated",
+                "justification": "test outside the sandbox"}),
         ),
         tool_call(
             "bash",

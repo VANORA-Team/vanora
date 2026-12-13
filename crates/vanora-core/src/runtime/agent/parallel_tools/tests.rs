@@ -32,7 +32,10 @@ async fn parallel_read_finishes_while_bash_waits_for_permission() {
         "sandboxPermissions": "require_escalated",
         "justification": "Test the approval flow for an escalated command"
     });
+    let mut invalid = command.clone();
+    invalid["justification"] = json!(" ");
     let calls = [
+        call("invalid", "bash", invalid),
         call("first", "bash", command.clone()),
         call("read", "read", json!({"path": "fixture.txt"})),
         call("last", "bash", command),
@@ -74,16 +77,33 @@ async fn parallel_read_finishes_while_bash_waits_for_permission() {
             let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
                 panic!("expected a command approval request");
             };
-            assert!(matches!(request.kind(), InteractionKind::Permission { tool_name, .. } if tool_name == "bash"));
-            loop {
-                if let AgentEvent::ToolCallEnd { id, content, is_error, .. } = event_receiver.recv().await.unwrap() {
-                    assert_eq!(id, "read");
-                    assert!(!is_error, "{content}");
-                    assert!(content.contains("readable before approval"), "{content}");
-                    break;
+            assert!(
+                matches!(request.kind(), InteractionKind::Permission { tool_name, input, .. }
+                if tool_name == "bash" && input == &calls[1].input)
+            );
+            let mut pending = HashSet::from(["invalid", "read"]);
+            while !pending.is_empty() {
+                if let AgentEvent::ToolCallEnd {
+                    id,
+                    content,
+                    is_error,
+                    ..
+                } = event_receiver.recv().await.unwrap()
+                {
+                    assert!(pending.remove(id.as_str()), "{id}");
+                    if id == "invalid" {
+                        assert!(is_error && content.contains("invalid_request"), "{content}");
+                    } else {
+                        assert!(!is_error, "{content}");
+                        assert!(content.contains("readable before approval"), "{content}");
+                    }
                 }
             }
-            request.respond(InteractionResponse::Permission(PermissionDecision::AllowSession)).unwrap();
+            request
+                .respond(InteractionResponse::Permission(
+                    PermissionDecision::AllowSession,
+                ))
+                .unwrap();
         };
         let (batch_result, ()) = tokio::join!(batch, frontend);
         assert!(!batch_result.unwrap().0);
@@ -100,7 +120,12 @@ async fn parallel_read_finishes_while_bash_waits_for_permission() {
         .collect::<Vec<_>>();
     assert_eq!(
         results,
-        [("first", false), ("read", false), ("last", false)],
+        [
+            ("invalid", true),
+            ("first", false),
+            ("read", false),
+            ("last", false)
+        ],
         "{messages:?}"
     );
 }

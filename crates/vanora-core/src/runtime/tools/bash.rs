@@ -69,6 +69,42 @@ pub(crate) fn bash_desktop_session_id(input: &Value) -> Result<Option<&str>> {
     }
 }
 
+/// Parse the same arguments before approval and at the shell entry point.
+/// A scoped request is not an executable permission until the owner approves it.
+pub(super) struct BashArguments<'a> {
+    command: &'a str,
+    desktop_session: Option<&'a str>,
+    timeout: Option<Duration>,
+    yield_wait: Duration,
+    tty: bool,
+    permissions: Option<SandboxPermissions>,
+}
+
+pub(super) fn validate_arguments(input: &Value) -> Result<BashArguments<'_>> {
+    let command = string_arg(input, "command")?;
+    if command.trim().is_empty() || command.contains('\0') {
+        bail!("command must be a non-empty string without NUL bytes");
+    }
+    let desktop_session = bash_desktop_session_id(input)?;
+    if let Some(prefix) = input.get("prefixRule").filter(|value| !value.is_null())
+        && !prefix.as_array().is_some_and(|words| {
+            (2..=8).contains(&words.len()) && words.iter().all(Value::is_string)
+        })
+    {
+        bail!("prefixRule must be an array of 2 to 8 literal command words");
+    }
+    let permissions = sandbox_permissions_arg(input)?;
+    validate_escalation(input, permissions.as_ref())?;
+    Ok(BashArguments {
+        command,
+        desktop_session,
+        timeout: bash_timeout(input)?,
+        yield_wait: bash_yield(input)?,
+        tty: tty_arg(input)?,
+        permissions,
+    })
+}
+
 pub(super) struct BashTruncation {
     pub(super) truncated: bool,
     pub(super) truncated_by_lines: bool,
@@ -213,7 +249,13 @@ pub(super) async fn run_authorized_shell(
     call_id: &str,
     emit_event: &mut impl FnMut(AgentEvent) -> Result<()>,
 ) -> Result<ToolResult> {
-    let desktop = if let Some(desktop_session) = bash_desktop_session_id(input)? {
+    let args = validate_arguments(input)?;
+    let sandbox_permissions = match (args.permissions, scoped_grant) {
+        (Some(mode), None) => mode,
+        (None, Some(grant)) => SandboxPermissions::WithAdditionalPermissions(grant),
+        _ => bail!("grant_expired: sandbox permissions do not match the approved scope"),
+    };
+    let desktop = if let Some(desktop_session) = args.desktop_session {
         let grant = desktop_launch
             .as_ref()
             .context("no test desktop launch granted for this run")?;
@@ -240,21 +282,14 @@ pub(super) async fn run_authorized_shell(
     } else {
         None
     };
-    let command_text = string_arg(input, "command")?;
     if let Some(program) = wait::explicit_wait(
-        command_text,
+        args.command,
         crate::runtime::tool_shell::ToolShell::for_confinement(executor.confinement()).kind(),
     ) {
         bail!(
             "Explicit waiting with `{program}` is disabled. Take a useful action or return control."
         );
     }
-    let timeout = bash_timeout(input)?;
-    let sandbox_permissions = match scoped_grant {
-        Some(grant) => SandboxPermissions::WithAdditionalPermissions(grant),
-        None => sandbox_permissions_arg(input)?,
-    };
-    validate_escalation(input, &sandbox_permissions)?;
     let started_at = Instant::now();
     let working_directory = tokio::select! {
         biased;
@@ -263,14 +298,12 @@ pub(super) async fn run_authorized_shell(
         _ = desktop_taken_over(desktop) => bail!("Desktop launch was interrupted by user takeover"),
         result = executor.working_directory(root) => result?,
     };
-    let yield_wait = bash_yield(input)?;
-    let tty = tty_arg(input)?;
     run_shell_with_session(
-        command_text,
+        args.command,
         working_directory,
-        timeout,
-        yield_wait,
-        tty,
+        args.timeout,
+        args.yield_wait,
+        args.tty,
         sandbox_permissions,
         started_at,
         executor,

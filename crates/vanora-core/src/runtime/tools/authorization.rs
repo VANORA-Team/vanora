@@ -159,10 +159,8 @@ fn check_authorization(
         );
     }
     if call.name == "bash" {
-        bash_desktop_session_id(&call.input)?;
-        if !requests_resources(call) {
-            sandbox_permissions_arg(&call.input)?;
-        }
+        // A session or prefix grant can only cover a valid command.
+        bash::validate_arguments(&call.input).context("invalid_request")?;
     }
     if call.name == "exit_plan_mode" {
         let permission_call = PermissionCall::new(&call.name, &call.input);
