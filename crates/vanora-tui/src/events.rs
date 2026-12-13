@@ -240,10 +240,6 @@ pub(crate) enum UiEvent {
         error: Option<String>,
     },
     EntryLabelObserved(vanora_core::protocol::EntryLabelResult),
-    UndoFinished {
-        direction: vanora_core::protocol::UndoDirection,
-        result: std::result::Result<vanora_core::protocol::UndoReply, String>,
-    },
     TreeNavigationFinished {
         editor_text: Option<String>,
         error: Option<String>,
@@ -744,7 +740,6 @@ pub(crate) enum SessionSettingRequest {
         custom_instructions: Option<String>,
         interrupt_running: bool,
     },
-    Undo(crate::undo::UndoRequest),
     LoadTree,
     CopyLastAssistant,
     LoadForkTargets(SessionId),
@@ -905,7 +900,6 @@ pub(crate) enum Action {
         summarize: bool,
         custom_instructions: Option<String>,
     },
-    Undo(crate::undo::UndoRequest),
     Suspend,
     CloseTab,
     /// Close a tab the history search opened and go back to the search's tab.

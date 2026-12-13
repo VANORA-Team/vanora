@@ -593,7 +593,6 @@ impl App {
                     self.update_entry_label(target, label.label, label.label_timestamp);
                 }
             }
-            UiEvent::UndoFinished { direction, result } => self.undo_finished(direction, result),
             UiEvent::TreeNavigationFinished { editor_text, error } => {
                 if let Some(error) = error {
                     self.status = format!(

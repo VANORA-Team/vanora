@@ -469,8 +469,6 @@ pub(crate) struct App {
     pub(crate) durable_panel: Option<DurablePanel>,
     pub(crate) pending_resume_session: Option<SessionResumeTarget>,
     pub(crate) branch_picker: Option<BranchPicker>,
-    /// pi's `Summarize branch?` selector, shown after choosing a tree entry.
-    pub(crate) undo_dialog: Option<crate::undo::UndoDialog>,
     pub(crate) branch_summary_picker: Option<BranchSummaryPicker>,
     /// The custom instructions editor reached from the summary selector.
     pub(crate) branch_summary_editor: Option<BranchSummaryEditor>,
@@ -854,7 +852,6 @@ impl App {
             durable_panel: None,
             pending_resume_session: None,
             branch_picker: None,
-            undo_dialog: None,
             branch_summary_picker: None,
             branch_summary_editor: None,
             branch_summary_skip_prompt: false,
@@ -1023,7 +1020,6 @@ impl App {
             || self.compact_confirm.is_some()
             || self.bug_report_prompt.is_some()
             || self.scoped_models_editor.is_some()
-            || self.undo_dialog.is_some()
             || self.branch_picker.is_some()
     }
 

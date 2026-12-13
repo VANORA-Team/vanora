@@ -496,7 +496,7 @@ pub(crate) async fn run_prompt(
         persist_review_usage: &mut |_, _, _| Ok(()),
         sink,
     };
-    run_prompt_inner(context, callbacks, None).await
+    run_prompt_inner(context, callbacks).await
 }
 
 pub(crate) fn subagent_requests_fork(input: &Value) -> bool {
@@ -522,13 +522,8 @@ pub(crate) fn tool_call_requests_subagent_fork(call: &ToolCall) -> bool {
 pub(crate) async fn run_prompt_with_queue(
     context: PromptRunContext<'_>,
     callbacks: PromptRunCallbacks<'_>,
-    mut workspace_undo: Option<&mut crate::runtime::session_undo::WorkspaceRecorder>,
 ) -> Result<RunPromptOutcome> {
-    let outcome = run_prompt_inner(context, callbacks, workspace_undo.as_deref_mut()).await;
-    if let Some(workspace_undo) = workspace_undo {
-        workspace_undo.finish().await?;
-    }
-    outcome
+    run_prompt_inner(context, callbacks).await
 }
 
 /// Bill only the portions of in-flight work owned by its original goal.
@@ -570,15 +565,13 @@ impl GoalWorkClock {
 fn run_prompt_inner<'run, 'ctx: 'run, 'cb: 'run>(
     context: PromptRunContext<'ctx>,
     callbacks: PromptRunCallbacks<'cb>,
-    workspace_undo: Option<&'run mut crate::runtime::session_undo::WorkspaceRecorder>,
 ) -> futures_util::future::BoxFuture<'run, Result<RunPromptOutcome>> {
-    Box::pin(run_prompt_body(context, callbacks, workspace_undo))
+    Box::pin(run_prompt_body(context, callbacks))
 }
 
 async fn run_prompt_body(
     context: PromptRunContext<'_>,
     callbacks: PromptRunCallbacks<'_>,
-    mut workspace_undo: Option<&mut crate::runtime::session_undo::WorkspaceRecorder>,
 ) -> Result<RunPromptOutcome> {
     let PromptRunContext {
         computer_use,
@@ -816,9 +809,6 @@ async fn run_prompt_body(
     let mut working_on_goal_alone = automatic_goal;
     const GOAL_CONTINUATION_STOPPED: &str = "Automatic goal continuation stopped";
     loop {
-        if let Some(workspace_undo) = workspace_undo.as_deref_mut() {
-            workspace_undo.finish().await?;
-        }
         if let Some(control) = live_goals {
             control.apply_pending(goal, todos, persist_goal, sink)?;
             if let Some(update) = control.take_objective_update(goal) {
@@ -940,9 +930,6 @@ async fn run_prompt_body(
             }
         }
 
-        if let Some(workspace_undo) = workspace_undo.as_deref_mut() {
-            workspace_undo.begin(cancellation);
-        }
         sink(AgentEvent::TurnStart { turn })?;
         for message in pending_wire_messages.drain(..) {
             emit_message_start_end(&message, sink)?;
@@ -2365,9 +2352,6 @@ async fn run_prompt_body(
             });
         }
 
-        if let Some(workspace_undo) = workspace_undo.as_deref_mut() {
-            workspace_undo.wait_for_start().await?;
-        }
         *subagent_config
             .fork_messages
             .lock()

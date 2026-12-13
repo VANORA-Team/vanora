@@ -691,20 +691,6 @@ async fn overlapping_prompts_from_two_instances_get_separate_runs_and_replies() 
         .await
         .unwrap();
     assert!(!read_reply(&mut reader, "steer").await.success);
-    writer
-        .send_record(RpcInputRecord::Command(RpcCommand::Undo {
-            id: Some("undo".to_owned()),
-            options: Default::default(),
-        }))
-        .await
-        .unwrap();
-    let undo = read_reply(&mut reader, "undo").await;
-    assert!(
-        undo.error
-            .as_deref()
-            .is_some_and(|error| error.contains("separate prompt runs")),
-        "{undo:?}"
-    );
     for command in [
         RpcCommand::Prompt {
             id: Some("peer-prompt".to_owned()),

@@ -110,9 +110,6 @@ impl std::str::FromStr for EntryId {
 #[serde(transparent)]
 pub struct SessionMetadata(pub Value);
 
-/// Internal session metadata updated together with the active leaf on undo.
-pub const WORKSPACE_UNDO_METADATA: &str = "workspaceUndo";
-
 impl SessionMetadata {
     /// Create metadata from a JSON value.
     pub fn new(value: Value) -> Self {
@@ -150,7 +147,6 @@ fn branch_metadata(
         object.insert("sourceMetadata".into(), source.0.clone());
         object
     });
-    metadata.remove(WORKSPACE_UNDO_METADATA);
     metadata.insert("parentSession".into(), Value::String(source_id.to_string()));
     if let Some(entry_id) = at {
         metadata.insert(
@@ -654,47 +650,11 @@ impl SessionSnapshot {
         {
             return Err(SessionError::EntryNotFound(leaf_id));
         }
-        if self.active_leaf != leaf
-            && let Some(undo) = self.metadata.0.get_mut(WORKSPACE_UNDO_METADATA)
-            && let Some(undo) = undo.as_object_mut()
-        {
-            undo.remove("boundary");
-        }
         self.active_leaf = leaf;
         Ok(entries
             .into_iter()
             .map(|(kind, data)| self.push_entry(kind, data).clone())
             .collect())
-    }
-
-    /// Change the branch and undo metadata only if the caller's snapshot is current.
-    pub fn compare_and_apply_workspace_undo(
-        &mut self,
-        expected_leaf: Option<EntryId>,
-        expected_undo: Option<&Value>,
-        leaf: Option<EntryId>,
-        undo: Value,
-    ) -> Result<bool, SessionError> {
-        if self.active_leaf != expected_leaf
-            || self.metadata.0.get(WORKSPACE_UNDO_METADATA) != expected_undo
-        {
-            return Ok(false);
-        }
-        if let Some(leaf) = leaf
-            && self.entry(leaf).is_none()
-        {
-            return Err(SessionError::EntryNotFound(leaf));
-        }
-        if let Some(metadata) = self.metadata.0.as_object_mut() {
-            metadata.insert(WORKSPACE_UNDO_METADATA.to_owned(), undo);
-        } else {
-            self.metadata.0 = serde_json::json!({
-                "sourceMetadata": self.metadata.0.take(),
-                (WORKSPACE_UNDO_METADATA): undo,
-            });
-        }
-        self.active_leaf = leaf;
-        Ok(true)
     }
 
     /// Append a Pi-compatible label change at the active leaf.
@@ -942,22 +902,6 @@ impl SessionStore {
     /// Return the directory containing session JSONL files.
     pub fn sessions_dir(&self) -> &Path {
         &self.sessions_dir
-    }
-
-    /// Rewrite checkpoints while the migration holds the session's writer lease.
-    pub(crate) fn migrate_workspace_checkpoints(&self, id: SessionId) -> anyhow::Result<usize> {
-        let _lock = self.lock(id, LockKind::Exclusive)?;
-        let mut snapshot = self.load_unlocked(id)?;
-        let mut changed = 0;
-        for entry in &mut snapshot.entries {
-            if crate::runtime::session_undo::migrate_checkpoint(entry)? {
-                changed += 1;
-            }
-        }
-        if changed > 0 {
-            self.persist(&snapshot)?;
-        }
-        Ok(changed)
     }
 
     /// Create and persist an empty session.
@@ -1828,25 +1772,6 @@ impl SessionStore {
         let appended = snapshot.apply_branch_navigation(leaf, entries)?;
         self.persist_with_on_disk(&snapshot, Some(&on_disk))?;
         Ok(appended)
-    }
-
-    /// Atomically compare and update both the active branch and undo metadata.
-    pub fn compare_and_apply_workspace_undo(
-        &self,
-        id: SessionId,
-        expected_leaf: Option<EntryId>,
-        expected_undo: Option<&Value>,
-        leaf: Option<EntryId>,
-        undo: Value,
-    ) -> Result<bool, SessionError> {
-        let _lock = self.lock(id, LockKind::Exclusive)?;
-        let mut snapshot = self.load_unlocked(id)?;
-        let on_disk = OnDiskSessionState::capture(&snapshot);
-        if !snapshot.compare_and_apply_workspace_undo(expected_leaf, expected_undo, leaf, undo)? {
-            return Ok(false);
-        }
-        self.persist_with_on_disk(&snapshot, Some(&on_disk))?;
-        Ok(true)
     }
 
     /// Append a label change at the active leaf, targeting any existing entry.

@@ -1,12 +1,11 @@
-//! Confirmation dialogs for compaction and undo.
+//! Confirmation dialogs for compaction.
 
 use super::block::blank_row;
 use super::picker::{
     PickerBlock, PickerHint, dim_row, header_row, hint_row, muted_row, select_row,
 };
-use super::rows::{clip_runs, dialog_title_runs, row_run, runs_row};
 use crate::widgets::text;
-use crate::{App, keymap, sanitize_single_line};
+use crate::{App, keymap};
 
 /// Shared keys for confirming an action or keeping the current state.
 pub(super) fn confirmation_hints() -> Vec<PickerHint> {
@@ -59,46 +58,5 @@ pub(super) fn compact_confirm_block(app: &App, width: u16) -> PickerBlock {
         );
     }
     rows.push(hint_row(app, width, &confirmation_hints()));
-    rows
-}
-
-pub(super) fn undo_dialog_block(app: &App, width: u16) -> PickerBlock {
-    let Some(dialog) = &app.undo_dialog else {
-        return PickerBlock::default();
-    };
-    let width = width.max(1);
-    let mut rows = PickerBlock::new([runs_row(dialog_title_runs(dialog.title()))]);
-    let message = runs_row(vec![row_run(None, sanitize_single_line(&dialog.message))]);
-    for line in text::wrap_lines(&[message], usize::from(width)) {
-        rows.push(line);
-    }
-    for line in dialog
-        .details
-        .iter()
-        .skip(dialog.offset)
-        .take(crate::undo::PREVIEW_ROWS)
-    {
-        rows.push(runs_row(clip_runs(
-            vec![row_run(None, sanitize_single_line(line))],
-            usize::from(width),
-        )));
-    }
-    let confirm = if dialog.confirmation.is_some() {
-        if dialog.conversation_only {
-            "restore conversation"
-        } else {
-            "apply to worktree"
-        }
-    } else {
-        ""
-    };
-    let mut hints: Vec<(&[&str], &str)> = vec![(&[keymap::SELECT_CANCEL], "close")];
-    if !confirm.is_empty() {
-        hints.insert(0, (&[keymap::SELECT_CONFIRM], confirm));
-    }
-    if dialog.details.len() > crate::undo::PREVIEW_ROWS {
-        hints.insert(0, (&[keymap::SELECT_UP, keymap::SELECT_DOWN], "scroll"));
-    }
-    rows.push(hint_row(app, width, &hints));
     rows
 }

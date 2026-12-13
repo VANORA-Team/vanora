@@ -1000,7 +1000,7 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                 if history_refresh_pending
                     && !outstanding.keys().any(|(command, _)| {
                         matches!(command.as_str(),
-                            crate::protocol::COMMAND_NAVIGATE_TREE | crate::protocol::COMMAND_UNDO | crate::protocol::COMMAND_REDO)
+                            crate::protocol::COMMAND_NAVIGATE_TREE)
                     })
                 {
                     return ActorExit::Resync { stable: stream_ready };

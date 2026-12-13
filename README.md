@@ -133,15 +133,7 @@ Use `vanora --mode acp` to run Vanora inside Zed or another Agent Client Protoco
 
 _[JSON mode, RPC & sessions](docs/json-mode.md)_
 
-### 10 · Instant `/undo` & `/redo` with workspace snapshots
-
-Took a wrong turn? No need to revert files by hand. Vanora quietly snapshots your worktree around each step: `/undo` rolls back the last turn together with its file changes and puts your prompt right back in the editor to tweak, and `/redo` restores the whole staged range in one shot. Pair it with `/tree` to switch branches in place or `/fork` into a new tab anytime.
-
-![Using /undo to rewind a turn and its workspace file changes while returning the prompt to the editor, then restoring both with /redo.](assets/screenshots/tui-undo-redo.gif)
-
-_[Undo & redo](docs/json-mode.md#undo-and-redo) · [Sessions](docs/json-mode.md)_
-
-### 11 · Extensible to fit your workflow
+### 10 · Extensible to fit your workflow
 
 Customize behavior with `AGENTS.md`, prompt templates, skills, TOML subagents, and TUI themes — or go further with hash-verified JavaScript/process plugins, interactive Teahouse terminal popups, and custom Rust IM channel adapters.
 

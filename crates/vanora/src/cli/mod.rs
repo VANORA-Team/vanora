@@ -615,10 +615,7 @@ async fn run_cli(argv: Vec<OsString>) -> Result<ExitCode> {
             crate::runtime::storage::migration::migrate(&directory, args.sessions_dir.as_deref())
         })
         .await??;
-        println!(
-            "Migrated {} workspace checkpoints and retired {} legacy files.",
-            report.checkpoints, report.retired_files
-        );
+        println!("Retired {} legacy files.", report.retired_files);
         return Ok(ExitCode::SUCCESS);
     }
 

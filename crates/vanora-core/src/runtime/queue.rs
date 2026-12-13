@@ -884,30 +884,6 @@ impl AgentQueueHandle {
         ))
     }
 
-    /// Withdraw the most recently submitted prompt across both pending lanes.
-    pub fn take_undo_prompt(&self) -> Option<crate::protocol::UndoPrompt> {
-        let input = {
-            let mut state = queue_lock(&self.0.state);
-            let last = |queue: &VecDeque<Arc<EnqueuedInput>>| queue.back().map(|input| input.order);
-            let input = if last(&state.steering) > last(&state.follow_up) {
-                state.steering.pop_back()
-            } else {
-                state.follow_up.pop_back()
-            }?;
-            self.publish(&state);
-            input
-        };
-        let input = input.prepare(None);
-        Some(crate::protocol::UndoPrompt {
-            text: input.text,
-            images: input
-                .images
-                .into_iter()
-                .filter_map(|image| serde_json::to_value(image).ok())
-                .collect(),
-        })
-    }
-
     /// Request cancellation of the active provider/tool operation.
     pub fn abort(&self) {
         let cancellation = queue_lock(&self.0.state).cancellation.clone();
@@ -1200,7 +1176,7 @@ impl AgentQueueHandle {
     }
 
     /// Only claim work that can start now. A plugin can wait on the host; during that
-    /// wait subsequent messages and commands must remain available to abort, undo or clear.
+    /// wait subsequent messages and commands must remain available to abort or clear.
     fn claim_through_next_command(
         &self,
         behavior: PromptBehavior,
@@ -1332,7 +1308,7 @@ mod tests {
     }
 
     #[test]
-    fn later_items_can_be_withdrawn_while_a_claimed_command_runs() {
+    fn later_items_stay_queued_while_a_claimed_command_runs() {
         let queue = AgentQueueHandle::new_detached();
         let lane = PromptBehavior::Steer;
         let cancellation = CancellationToken::new();
@@ -1349,7 +1325,6 @@ mod tests {
             queue.claim_through_next_command(lane, &selected, &cancellation),
             2
         );
-        assert_eq!(queue.take_undo_prompt().unwrap().text, "/later");
 
         cancellation.cancel();
         let tail = &selected[2..];
@@ -1357,7 +1332,7 @@ mod tests {
             queue.claim_through_next_command(lane, tail, &cancellation),
             0
         );
-        assert_eq!(queue.clear_queue().steering, ["second"]);
+        assert_eq!(queue.clear_queue().steering, ["second", "/later"]);
         queue.steer("second");
         assert_eq!(
             queue.claim_through_next_command(lane, tail, &CancellationToken::new()),
@@ -1397,8 +1372,6 @@ mod tests {
         queue.set_plugin_context(plugins, root.to_owned(), "s1".to_owned(), None);
         queue.set_steering_mode(QueueMode::All);
         let command = "/greet   Ada";
-        queue.steer(command);
-        assert_eq!(queue.take_undo_prompt().unwrap().text, command);
         queue.steer(command);
         assert_eq!(queue.clear_queue().steering, [command]);
         queue.steer(command);

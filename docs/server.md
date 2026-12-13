@@ -238,13 +238,13 @@ unfinished marker report `interrupted`.
 
 | Path | Contents |
 | --- | --- |
-| `~/.vanora/sessions/` (or `sessionDir`) | Session JSONL files with compact workspace checkpoints. |
+| `~/.vanora/sessions/` (or `sessionDir`) | Session JSONL conversation trees. |
 | `~/.vanora/state.sqlite` | Private Core state, including grants, paired hosts, Relay identity, Host task records, RPC request and run state, user trust decisions, Workflow history, and Team state. |
 | `~/.vanora/durable.sqlite` | Optional Durable task store. If it cannot be opened, `vanora serve` logs a warning and starts without `/v2/durable/*`. |
 | `~/.vanora/cache/cache.sqlite` | Rebuildable provider model catalogs and the last observed terminal palette. |
 
-Vanora imports legacy state and compacts saved workspace checkpoints when it
-opens a data directory with legacy state files. It also migrates legacy
+Vanora imports legacy state when it opens a data directory with legacy state
+files. It also migrates legacy
 Workflow history when it opens a configured session directory. Disconnect all peers
 and stop the old daemon before starting the new version. Migration retires
 legacy files after import and validation. It resumes on the next launch if
@@ -646,8 +646,7 @@ invalid fields return an uncorrelated `command: "parse"` failure.
 - **History & branching:** `new_session` (aborts work, optional `parentSession`,
   rebinds WS), `fork`, `clone` (both rebind WS), `set_entry_label` (emits
   `session_entry_label_changed`), `navigate_tree` (optional `summarize`,
-  `customInstructions`; emits `session_history_changed`), `undo`, `redo`
-  ([Undo and redo](json-mode.md#undo-and-redo)), `export_html` (optional
+  `customInstructions`; emits `session_history_changed`), `export_html` (optional
   `outputPath` ending in `.html`/`.htm`; parent directory must exist; writes on
   Core host; owner-only in writable non-task sessions).
 - **Reads & resources:** `get_state`, `get_messages` (optional `limit` `1–200`,

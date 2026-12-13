@@ -519,12 +519,6 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                                 ),
                             }));
                         }
-                        SessionSettingRequest::Undo(request) => {
-                            let _ = event_tx.send((tab_id, UiEvent::UndoFinished {
-                                direction: request.direction,
-                                result: Err("Connection was lost during restore. Check session history before retrying.".to_owned()),
-                            }));
-                        }
                         SessionSettingRequest::NavigateTree { .. } => {
                             let _ = event_tx.send((tab_id, UiEvent::TreeNavigationFinished {
                                 editor_text: None,
@@ -1202,11 +1196,6 @@ pub(crate) async fn run_remote_session_connection(
                                     label,
                                 }))
                                 .await?;
-                        }
-                        SessionSettingRequest::Undo(request) => {
-                            let command = request.clone().command(id.clone());
-                            pending_settings.insert(id, SessionSettingRequest::Undo(request));
-                            writer.send_request(uuid::Uuid::new_v4().to_string(), command).await?;
                         }
                         SessionSettingRequest::NavigateTree {
                             target,
@@ -2780,18 +2769,6 @@ pub(crate) async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
-                        if matches!(response.command.as_str(), vanora_core::protocol::COMMAND_UNDO | vanora_core::protocol::COMMAND_REDO) =>
-                    {
-                        if let Some(id) = response.id.as_deref()
-                            && let Some(SessionSettingRequest::Undo(request)) = pending_settings.remove(id)
-                        {
-                            event_tx.send((tab_id, UiEvent::UndoFinished {
-                                direction: request.direction,
-                                result: remote_response_data::<vanora_core::protocol::UndoReply>(response),
-                            })).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                    }
-                    RpcOutputRecord::Response(response)
                         if response.command == vanora_core::protocol::COMMAND_NAVIGATE_TREE =>
                     {
                         if let Some(id) = response.id.as_deref()
@@ -4273,23 +4250,6 @@ async fn run_session_worker_loop(
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
-                        SessionSettingRequest::Undo(request) => {
-                            let result = session.undo_or_redo(request.direction, request.options).await
-                                .map_err(|error| format!("{error:#}"));
-                            let changed = matches!(result, Ok(vanora_core::protocol::UndoReply::Applied { .. } | vanora_core::protocol::UndoReply::QueuedPrompt { .. }));
-                            event_tx.send((tab_id, UiEvent::UndoFinished {
-                                direction: request.direction, result,
-                            })).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                            if changed {
-                                let state = session.queue_handle().snapshot();
-                                if let Some(remaining) = retain_queue_inputs_for_snapshot(
-                                    &tracked_queue_inputs, &state.steering, &state.follow_up,
-                                ) {
-                                    tracked_queue_inputs = remaining;
-                                }
-                                send_agent_state(tab_id, session, &event_tx)?;
-                            }
-                        }
                         SessionSettingRequest::NavigateTree {
                             target,
                             summarize,
@@ -4740,23 +4700,6 @@ async fn run_session_worker_loop(
                             user_cancelled = true;
                             cancellation.cancel();
                             break None;
-                        }
-                        Some(SessionSettingRequest::Undo(request)) if request.is_fresh_undo() => {
-                            if let Some(prompt) = prompt_queue.take_undo_prompt() {
-                                let state = prompt_queue.snapshot();
-                                if let Some(remaining) = retain_queue_inputs_for_snapshot(
-                                    &tracked_queue_inputs, &state.steering, &state.follow_up,
-                                ) {
-                                    tracked_queue_inputs = remaining;
-                                }
-                                event_tx.send((tab_id, UiEvent::UndoFinished {
-                                    direction: request.direction,
-                                    result: Ok(vanora_core::protocol::UndoReply::QueuedPrompt { prompt }),
-                                })).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                            } else {
-                                cancellation.cancel();
-                                deferred_settings.push_back(SessionSettingRequest::Undo(request));
-                            }
                         }
                         request => handle_live_setting(request, &permission_control, &mut deferred_settings, &mut setting_channel_open, tab_id, &event_tx)?,
                     }

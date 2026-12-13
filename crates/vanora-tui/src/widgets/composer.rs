@@ -123,7 +123,6 @@ pub(crate) fn composer_overlay_open(app: &App) -> bool {
         || app.goal_confirmation.is_some()
         || app.compact_confirm.is_some()
         || app.bug_report_prompt.is_some()
-        || app.undo_dialog.is_some()
         || app.branch_picker.is_some()
         || app.branch_summary_picker.is_some()
         || app.branch_summary_editor.is_some()

@@ -8,7 +8,7 @@ use block::{block, push_block};
 use branch::branch_picker_block;
 use branch_summary::{branch_summary_editor_block, branch_summary_picker_block};
 use bug_report::bug_report_block;
-use confirm::{compact_confirm_block, undo_dialog_block};
+use confirm::compact_confirm_block;
 use goal::{goal_confirmation_block, goal_editor_block};
 use models::model_picker_block;
 use permissions::permissions_picker_block;
@@ -363,10 +363,6 @@ fn push_dock_blocks(
     push_block(
         lines,
         block(goal_editor_block(app, width, max_rows).framed(width).rows),
-    );
-    push_block(
-        lines,
-        block(undo_dialog_block(app, width).framed(width).rows),
     );
     push_login_panel(lines, &mut rows, app, width, max_rows);
     let panel_rows_left = |lines: &[Line<'static>]| {

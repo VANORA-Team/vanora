@@ -959,30 +959,6 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     )
     .view_only(),
     Command::new(
-        "undo",
-        "Undo the last request and its worktree changes",
-        "",
-        Immediate(|| {
-            Action::Undo(crate::undo::UndoRequest::new(
-                vanora_core::protocol::UndoDirection::Undo,
-            ))
-        }),
-    ),
-    Command::new(
-        "redo",
-        "Restore all requests and worktree changes staged by undo",
-        "",
-        Immediate(|| {
-            Action::Undo(crate::undo::UndoRequest::new(
-                vanora_core::protocol::UndoDirection::Redo,
-            ))
-        }),
-    )
-    // A redo restages the run's own worktree changes, so it waits for the worker boundary like
-    // other session writes.
-    .effect(CommandEffect::SessionWrite)
-    .requires_settled_session(),
-    Command::new(
         "tree",
         "Open the indented session tree",
         "",

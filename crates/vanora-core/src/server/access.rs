@@ -459,8 +459,6 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::SetSessionName { .. }
             | RpcCommand::SetEntryLabel { .. }
             | RpcCommand::NavigateTree { .. }
-            | RpcCommand::Undo { .. }
-            | RpcCommand::Redo { .. }
             | RpcCommand::GetTeam { .. }
             | RpcCommand::JoinTeam { .. }
             | RpcCommand::LeaveTeam { .. }

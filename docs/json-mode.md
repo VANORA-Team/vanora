@@ -118,38 +118,6 @@ offline without provider credentials.
   entry IDs. Remote TUIs offer interactive history search to owners and paired
   devices only.
 
-## Undo and redo
-
-In the TUI, `/undo` withdraws the latest queued prompt first, or rewinds the
-latest delivered request (cancelling any active run after tool cleanup) and
-returns its prompt to the composer. Repeat `/undo` to step farther back; one
-`/redo` restores the entire staged range. Sending a new message branches from
-the rewound point while keeping prior history in `/tree`.
-
-In trusted Git worktrees (with SHA-256 Git support), saved sessions capture
-regular tracked and eligible untracked files before and after agent steps in a
-private snapshot repository (respecting `.gitignore` and workspace bounds;
-excluding protected paths and submodule worktrees). Restoring changes already
-included in a Git commit asks for confirmation with a diff. External edits to
-target files, conflicting index entries, or a branch switch abort restore
-before moving the session cursor. Changes involving symlinks, hard links, or
-oversized files require conversation-only restore. Snapshot storage is bounded
-so old checkpoints may expire; interrupted restores are tracked via a recovery
-log checked on reopen.
-
-RPC commands:
-
-```json
-{"type":"undo","id":"u1"}
-{"type":"undo","id":"u2","options":{"conversationOnly":true}}
-{"type":"redo","id":"r1"}
-```
-
-`data.status` is `applied`, `queued_prompt`, `confirm`, `conflict` (includes
-conflicting paths), or `unavailable`. For `confirm`, resend the command with
-the returned `options.confirmation` token and `options.conversationOnly` value.
-An applied restore emits `session_history_changed`.
-
 ## Event format
 
 `--mode json` and `--mode rpc` share the same lifecycle event stream:

@@ -475,14 +475,7 @@ fn dispatch_worker_event(
         _ => None,
     };
 
-    let history_changed = matches!(
-        &event,
-        UiEvent::TreeNavigationFinished { error: None, .. }
-            | UiEvent::UndoFinished {
-                result: Ok(vanora_core::protocol::UndoReply::Applied { .. }),
-                ..
-            }
-    );
+    let history_changed = matches!(&event, UiEvent::TreeNavigationFinished { error: None, .. });
 
     if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
         match event {

@@ -130,15 +130,7 @@ _[服务端](docs/server.md) · [聊天 IM 桥接](docs/im.md)_
 
 _[JSON 模式、RPC 与会话](docs/json-mode.md)_
 
-### 10 · 随时撤回与重做，连同代码一起回滚
-
-改偏了也不用手动还原。Vanora 会用 Git 快照默默记下每轮改动：敲 `/undo` 就能把上一轮对话和工作区里的文件修改一起撤回，原提示词也会退回输入框方便你改完再发；想恢复时敲一次 `/redo` 就能整段还原。搭配 `/tree` 原地切分支、`/fork` 分叉到新标签，随便试错都不怕弄乱。
-
-![使用 /undo 将上一轮对话与工作区文件修改一起回滚并退回提示词，再用 /redo 一键恢复。](assets/screenshots/tui-undo-redo.gif)
-
-_[撤销与重做](docs/json-mode.md#undo-and-redo) · [会话历史](docs/json-mode.md)_
-
-### 11 · 自由扩展，适配你的工作流
+### 10 · 自由扩展，适配你的工作流
 
 日常定制可以直接写 `AGENTS.md`、Prompt 模板、Skills、自定义子 Agent 或换套主题；想玩得更深，还能用 JS 或独立进程写带校验的插件、用 Teahouse 给终端加交互弹窗，甚至用 Rust 自己接一套聊天软件通道。
 

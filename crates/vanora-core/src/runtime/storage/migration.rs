@@ -45,7 +45,6 @@ const LEGACY_JSON: &[&str] = &[
 
 #[derive(Debug, Default)]
 pub struct Report {
-    pub checkpoints: usize,
     pub retired_files: usize,
 }
 
@@ -94,7 +93,7 @@ pub(crate) fn migrate_session_store_if_needed(store: &SessionStore) -> Result<()
         })?;
     let mut retiring = Vec::new();
     import_workflow_history(store, &mut retiring)?;
-    migrate_checkpoints(store, &ids)?;
+    clear_unused_session_locks(store, &ids)?;
     for path in &retiring {
         remove_file(path)?;
     }
@@ -178,24 +177,13 @@ pub fn migrate(directory: &Path, sessions_dir: Option<&Path>) -> Result<Report> 
     import_identity_files(directory, &mut retiring)?;
     let mut report = Report::default();
     for (store, ids) in stores.iter().zip(&sessions) {
-        report.checkpoints += migrate_checkpoints(store, ids)?;
+        clear_unused_session_locks(store, ids)?;
     }
     for path in &retiring {
         report.retired_files += usize::from(remove_file(path)?);
     }
     remove_empty_legacy_directories(directory, &stores)?;
     Ok(report)
-}
-
-fn migrate_checkpoints(store: &SessionStore, ids: &[SessionId]) -> Result<usize> {
-    let mut changed = 0;
-    for id in ids {
-        changed += store
-            .migrate_workspace_checkpoints(*id)
-            .with_context(|| format!("migrate checkpoints in session {id}"))?;
-    }
-    clear_unused_session_locks(store, ids)?;
-    Ok(changed)
 }
 
 fn lock(path: &Path) -> Result<DatabaseLock> {
@@ -850,7 +838,7 @@ fn copy_private(path: &Path, data: &[u8]) -> Result<()> {
     temporary.write_all(data)?;
     temporary.as_file().sync_all()?;
     match temporary.persist_noclobber(path) {
-        Ok(_) => crate::runtime::undo_snapshot::sync_directory(parent),
+        Ok(_) => sync_directory(parent),
         Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
             ensure!(
                 fs::read(path)? == data,
@@ -861,6 +849,14 @@ fn copy_private(path: &Path, data: &[u8]) -> Result<()> {
         }
         Err(error) => Err(error.into()),
     }
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    fs::File::open(path)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 fn remove_empty_legacy_directories(directory: &Path, stores: &[SessionStore]) -> Result<()> {

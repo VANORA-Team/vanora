@@ -664,8 +664,6 @@ impl AgentSession {
         let compaction_settings = self.compaction_settings;
         let compact_tool_catalog = self.compact_tool_catalog();
         let auto_resize_images = Arc::clone(&self.auto_resize_images.enabled);
-        let mut workspace_undo = self.workspace_recorder().await?;
-        self.commit_staged_undo()?;
         let sink_failed = AtomicBool::new(false);
         let live_goals = self.live_goals.upgrade();
         let mut audited_goal = self.goal.active().map(|goal| goal.id);
@@ -1101,7 +1099,6 @@ impl AgentSession {
                         persist_review_usage: &mut persist_review_usage,
                         sink: &mut tracked_sink,
                     },
-                    workspace_undo.as_mut(),
                 ))
                 .await?;
                 if !has_collaborator_permission

@@ -448,17 +448,6 @@ static TIPS: &[TipSpec] = &[
         filter: TipFilter::WRITE,
         segments: &[
             Text("Run "),
-            Code("/undo"),
-            Text(" to revert the last turn and its file edits, or "),
-            Code("/redo"),
-            Text("."),
-        ],
-    },
-    TipSpec {
-        pool: General,
-        filter: TipFilter::WRITE,
-        segments: &[
-            Text("Run "),
             Code("/init"),
             Text(" in a repo to draft a tailored "),
             Code("AGENTS.md"),
@@ -830,9 +819,9 @@ mod tests {
     use crate::widgets::{equivalence::test_app, init_test_theme};
 
     #[test]
-    fn catalog_contains_sixty_tips_and_every_tip_fits_eighty_columns() {
+    fn catalog_tips_fit_eighty_columns() {
         init_test_theme();
-        assert_eq!(TIPS.len(), 59);
+        assert_eq!(TIPS.len(), 58);
         let app = test_app();
         let keymap = app.keymap.current();
         for (index, spec) in TIPS.iter().enumerate() {
