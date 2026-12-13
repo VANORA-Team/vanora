@@ -11,7 +11,7 @@ version = "0.1.0"
 
 [workspace.dependencies]
 agent-client-protocol = { version = "=5.6.1", features = ["stdio"] }
-agent-sandbox = { version = "=0.2.0", path = "crates/vanora-sandbox" }
+agent-sandbox = { version = "=0.3.0", path = "crates/vanora-sandbox" }
 arboard = "=3.6.1"
 base64 = "=0.22.1"
 data-encoding = "=2.11.1"
@@ -74,11 +74,13 @@ rustls = { version = "=0.23.46", default-features = false, features = ["ring", "
 rustls-native-certs = "=0.8.5"
 rcgen = { version = "=0.14.10", default-features = false, features = ["ring", "pem"] }
 tempfile = "=3.27.0"
+tenon = { version = "=0.1.0", path = "crates/tenon" }
 thiserror = "=2.0.21"
 # Each user adds the TLS root features it needs.
 tokio-tungstenite = "=0.29.0"
 webpki-roots = "=0.26.11"
 toml = "=0.8.23"
+vanora-tui-sdk = { package = "teahouse", version = "=0.1.0", path = "crates/teahouse" }
 wasm-encoder = "=0.263.0"
 wasmtime = { version = "=51.0.1", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "anyhow", "wat", "wit-parser"] }
 wat = "=1.263.0"

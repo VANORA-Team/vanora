@@ -3,9 +3,10 @@
 ## Pinned submodules
 
 Vanora ships code from [vanora-sandbox](https://github.com/VANORA-Team/vanora-sandbox),
-[vanora-tui-sdk](https://github.com/VANORA-Team/vanora-tui-sdk), and
-[Tenon](https://github.com/VANORA-Team/tenon). Tenon declares GPL-3.0-or-later.
-The root GPL text also accompanies Tenon in the release package.
+[Teahouse](https://github.com/VANORA-Team/teahouse), and
+[Tenon](https://github.com/VANORA-Team/tenon). All three declare GPL-3.0-or-later.
+Release packages include the GPL text for each dependency and list its exact
+source revision in `SOURCE.txt`.
 
 ## Microsoft MXC on Windows
 

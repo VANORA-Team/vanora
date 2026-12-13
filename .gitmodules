@@ -3,7 +3,7 @@
 	url = https://github.com/VANORA-Team/vanora-sandbox.git
 [submodule "crates/vanora-tui-sdk"]
 	path = crates/teahouse
-	url = https://github.com/VANORA-Team/vanora-tui-sdk.git
+	url = https://github.com/VANORA-Team/teahouse.git
 [submodule "crates/tenon"]
 	path = crates/tenon
 	url = https://github.com/VANORA-Team/tenon.git

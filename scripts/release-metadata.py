@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 UPSTREAM = "https://github.com/VANORA-Team"
 SUBMODULES = {
     "vanora-sandbox": "crates/vanora-sandbox",
-    "vanora-tui-sdk": "crates/teahouse",
+    "teahouse": "crates/teahouse",
     "tenon": "crates/tenon",
 }
 
@@ -33,9 +33,7 @@ def stage(destination, *, termux=None):
     for name in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
         install_license(name, destination / name)
     for name, path in SUBMODULES.items():
-        # The release supplies Vanora's root GPL text for Tenon's declared license.
-        source = "LICENSE" if name == "tenon" else Path(path) / "LICENSE"
-        install_license(source, licenses / f"{name}.txt")
+        install_license(Path(path) / "LICENSE", licenses / f"{name}.txt")
     install_license(
         "crates/vanora/src/runtime/storage/transcript/LICENSE", licenses / "vanora-session.txt"
     )

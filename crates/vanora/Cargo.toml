@@ -48,7 +48,7 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 sha2.workspace = true
 shell-words.workspace = true
 tempfile.workspace = true
-tenon = { path = "../tenon" }
+tenon.workspace = true
 thiserror.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["fs", "sync"] }
@@ -60,7 +60,7 @@ unicode-width.workspace = true
 url.workspace = true
 uuid.workspace = true
 vanora-plugin-sdk = { path = "../vanora-plugin-sdk", default-features = false, features = ["native-channel"] }
-vanora-tui-sdk = { package = "teahouse", path = "../teahouse" }
+vanora-tui-sdk.workspace = true
 wasm-encoder.workspace = true
 wasmtime.workspace = true
 wat.workspace = true

@@ -130,9 +130,10 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 ### CI
 
-[CI](.github/workflows/ci.yml) tests both the product and example workspaces with
-`--workspace --locked` and defines platform-specific submodule checks. CI treats
-Clippy warnings as errors.
+[CI](.github/workflows/ci.yml) tests the product workspace with
+`--workspace --locked`, checks example formatting and dependencies, and runs
+macOS and Windows integration tests. Each submodule runs its own checks and
+tests in its repository. CI treats Clippy warnings as errors.
 Run the full workspace test suite locally only when the scope of the change
 warrants it or the user explicitly requests it.
 

@@ -42,14 +42,8 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path examples/Cargo.toml --all -- --check
-          cargo fmt --manifest-path crates/teahouse/Cargo.toml --all -- --check
-          cargo fmt --manifest-path crates/tenon/Cargo.toml --all -- --check
-          cargo fmt --manifest-path crates/vanora-sandbox/Cargo.toml --all -- --check
       - name: Run Clippy
-        run: |
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo clippy --manifest-path crates/teahouse/Cargo.toml --all-targets --locked -- -D warnings
-          cargo clippy --manifest-path crates/tenon/Cargo.toml --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Check the plugin SDK package for Wasm
         run: cargo package --locked -p vanora-plugin-sdk --target wasm32-unknown-unknown
       - uses: taiki-e/install-action@v2
@@ -60,33 +54,3 @@ jobs:
         run: |
           cargo audit
           cargo audit --file examples/Cargo.lock
-          cargo audit --file crates/tenon/Cargo.lock
-          cargo audit --file crates/teahouse/Cargo.lock
-          cargo audit --file crates/vanora-sandbox/Cargo.lock
-
-  sandbox:
-    name: Sandbox Clippy (${{ matrix.platform }})
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: Linux
-            runner: ubuntu-latest
-          - platform: macOS
-            runner: macos-latest
-          - platform: Windows
-            runner: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: recursive
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Run sandbox Clippy
-        working-directory: crates/vanora-sandbox
-        run: cargo clippy --all-targets --locked --keep-going -- -D warnings

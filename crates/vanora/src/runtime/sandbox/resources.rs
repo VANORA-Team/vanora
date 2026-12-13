@@ -378,6 +378,11 @@ impl FileDenials {
     }
 }
 
+fn host_layout() -> agent_sandbox::HostLayout {
+    agent_sandbox::HostLayout::new(".vanora", "vanora/sandbox")
+        .expect("valid Vanora sandbox layout")
+}
+
 fn host_configuration(config: &SandboxExecutorConfig) -> Result<(HostPolicy, String)> {
     let mut digest = Sha256::new();
     let (policy, policy_bytes) = read_host_policy(&config.settings_file, &config.workspace_root)?;
@@ -392,7 +397,7 @@ fn host_configuration(config: &SandboxExecutorConfig) -> Result<(HostPolicy, Str
             "grant_expired: reload sandbox settings"
         );
     }
-    if let Some(version) = agent_sandbox::policy_version()? {
+    if let Some(version) = host_layout().policy_version()? {
         digest.update(version);
     }
     if let Some(bytes) = policy_bytes {
@@ -443,6 +448,7 @@ impl SandboxAuthority {
             normalize_roots(roots, None)?;
         }
         let mut resources = ResourcePolicy {
+            layout: host_layout(),
             managed_checkout: config
                 .managed_checkout
                 .as_ref()

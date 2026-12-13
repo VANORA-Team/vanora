@@ -21,10 +21,6 @@ jobs:
           sudo apt-get install -y bubblewrap
       - name: Test Vanora and the plugin SDK
         run: cargo test --workspace --locked --no-fail-fast
-      - name: Test Teahouse
-        run: cargo test --manifest-path crates/teahouse/Cargo.toml --locked
-      - name: Test Tenon
-        run: cargo test --manifest-path crates/tenon/Cargo.toml --locked
 
   platform:
     name: ${{ matrix.platform }}
@@ -34,33 +30,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: Linux
-            runner: ubuntu-latest
           - platform: macOS
             runner: macos-latest
           - platform: Windows
             runner: windows-latest
-            test-args: -- --test-threads=1
     steps:
       - uses: actions/checkout@v7
         with:
           submodules: recursive
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-        id: toolchain
       - uses: Swatinem/rust-cache@v2
-      - name: Install Bubblewrap
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap
       - name: Test macOS integration
         if: runner.os == 'macOS'
         run: cargo test -p vanora --lib macos --locked
       - name: Test Windows integration
         if: runner.os == 'Windows'
         run: cargo test -p vanora --lib windows --locked -- --test-threads=1
-      - name: Test the native sandbox
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        working-directory: crates/vanora-sandbox
-        run: cargo test --locked --no-fail-fast ${{ matrix.test-args }}

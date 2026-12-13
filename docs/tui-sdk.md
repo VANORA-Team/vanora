@@ -24,7 +24,7 @@ The submodule configuration key retains its old name for existing checkouts.
 
 ```sh
 git -c protocol.file.allow=always \
-    -c submodule.crates/vanora-tui-sdk.url=/path/to/vanora-tui-sdk \
+    -c submodule.crates/vanora-tui-sdk.url=/path/to/teahouse \
     submodule update --init -- crates/teahouse
 ```
 

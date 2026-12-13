@@ -2,7 +2,9 @@ name: Rust CI
 
 on:
   push:
-    branches: [rust-rewrite]
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -23,5 +25,6 @@ jobs:
 
   build:
     name: Build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/rust-rewrite'
     needs: check
     uses: ./.github/workflows/build.yml
