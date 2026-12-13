@@ -134,7 +134,7 @@ impl ImagePreview {
         };
         let (width, height) = image.dimensions;
         text::line(vec![
-            text::span(theme::fg("accent"), "▧ "),
+            text::span(theme::fg("accent"), "🖼 "),
             text::span(theme::fg("text"), "Image"),
             text::span(theme::fg("muted"), format!(" · {width}×{height}")),
         ])

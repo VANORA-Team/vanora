@@ -247,7 +247,7 @@ fn legacy_render_image_preview(image: &Value) -> String {
     let (source_width, source_height) = decoded.dimensions();
     format!(
         "{}{}{}\n",
-        theme::foreground("accent", "▧ "),
+        theme::foreground("accent", "🖼 "),
         theme::foreground("text", "Image"),
         theme::foreground("muted", &format!(" · {source_width}×{source_height}"))
     )
