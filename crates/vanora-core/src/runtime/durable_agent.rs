@@ -666,7 +666,7 @@ fn model_tool_specs(
     if !action_review_enabled {
         catalog.remove(crate::runtime::action_review::TOOL_NAME);
     }
-    Ok(catalog.visible(messages, mcp, None, false, false, |_| false))
+    Ok(catalog.visible(messages, mcp, None, false))
 }
 
 /// Rebuild the provider transcript from committed Durable entries.

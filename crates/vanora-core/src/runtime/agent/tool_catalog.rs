@@ -35,9 +35,7 @@ pub(crate) fn current_model_tool_specs(
         EditToolPreference::Replacements,
     )?;
     Ok(catalog
-        .visible(messages, mcp, codemode_inline_budget, false, false, |_| {
-            false
-        })
+        .visible(messages, mcp, codemode_inline_budget, false)
         .specs)
 }
 
@@ -98,8 +96,6 @@ pub(crate) struct RequestTools {
 pub(crate) struct ModelToolCatalog {
     pub(super) direct: Vec<crate::runtime::model::ToolSpec>,
     pub(super) deferred: Vec<crate::runtime::model::ToolSpec>,
-    write_stdin: Option<crate::runtime::model::ToolSpec>,
-    exit_plan_mode: Option<crate::runtime::model::ToolSpec>,
     compact: bool,
     codemode_mode: CodeModeMode,
     codemode_tools: Vec<ToolSpec>,
@@ -137,8 +133,6 @@ impl ModelToolCatalog {
         let mut catalog = Self {
             direct: Vec::new(),
             deferred: Vec::new(),
-            write_stdin: None,
-            exit_plan_mode: None,
             compact,
             codemode_mode,
             codemode_tools,
@@ -153,8 +147,8 @@ impl ModelToolCatalog {
             match tool.name.as_str() {
                 "tool_search" => search = Some(tool),
                 crate::runtime::html_preview::TOOL_NAME => {}
-                "write_stdin" if compact => catalog.write_stdin = Some(tool),
-                "exit_plan_mode" if compact => catalog.exit_plan_mode = Some(tool),
+                // Keep the prefix stable. Dispatch checks the shell session and plan state.
+                "write_stdin" | "exit_plan_mode" => catalog.direct.push(tool),
                 // A model that was not trained on the patch format keeps the
                 // exact-text tools only; the tool stays out of the catalog
                 // entirely rather than being hidden at serialization time.
@@ -245,8 +239,6 @@ impl ModelToolCatalog {
                 self.direct.push(tool);
             }
         }
-        self.write_stdin = None;
-        self.exit_plan_mode = None;
         self.codemode_tools.clear();
         self.pending_namespaces.clear();
         self.compact = false;
@@ -310,9 +302,7 @@ impl ModelToolCatalog {
         messages: &[Message],
         mcp: &McpClientManager,
         codemode_inline_budget: Option<usize>,
-        plan_active: bool,
         goal_active: bool,
-        shell_session_available: impl Fn(&str) -> bool,
     ) -> RequestTools {
         let mut visible = self.direct.clone();
         if let Some(search) = visible.iter_mut().find(|tool| tool.name == "tool_search") {
@@ -331,16 +321,6 @@ impl ModelToolCatalog {
         {
             visible.push(tool.clone());
         }
-        if let Some(tool) = &self.write_stdin
-            && has_pending_shell_output(messages, shell_session_available)
-        {
-            visible.push(tool.clone());
-        }
-        if let Some(tool) = &self.exit_plan_mode
-            && plan_active
-        {
-            visible.push(tool.clone());
-        }
         let codemode_prompt = crate::runtime::codemode::prepare_model_tools(
             &mut visible,
             &self.codemode_tools,
@@ -354,36 +334,6 @@ impl ModelToolCatalog {
             codemode_prompt,
         }
     }
-}
-
-fn has_pending_shell_output(
-    messages: &[Message],
-    shell_session_available: impl Fn(&str) -> bool,
-) -> bool {
-    let mut seen = HashSet::new();
-    for message in messages.iter().rev() {
-        let Message::ToolResult {
-            replay: Some(result),
-            ..
-        } = message
-        else {
-            continue;
-        };
-        if !matches!(result.tool_name.as_str(), "bash" | "write_stdin") {
-            continue;
-        }
-        let Some(details) = &result.details else {
-            continue;
-        };
-        if let Some(id) = details["sessionId"].as_str()
-            && seen.insert(id)
-            && details["status"] == "running"
-            && shell_session_available(id)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn restored_tool_search_names(messages: &[Message]) -> Vec<&str> {
@@ -505,7 +455,7 @@ mod tests {
     use crate::runtime::model::ToolCall;
 
     #[test]
-    fn compact_tools_follow_plan_goal_and_shell_session_state() -> Result<()> {
+    fn compact_tools_keep_shell_and_plan_declarations_stable() -> Result<()> {
         let mcp = McpClientManager::empty(std::env::current_dir()?);
         let catalog = ModelToolCatalog::new(
             &mcp,
@@ -530,14 +480,22 @@ mod tests {
                 serde_json::json!({"sessionId": "cmd-1", "status": status}),
             )
         };
+        let initial = catalog.visible(&[], &mcp, None, true);
         let mut messages = vec![result("bash", "running")];
-        let active = catalog.visible(&messages, &mcp, None, true, true, |id| id == "cmd-1");
+        let active = catalog.visible(&messages, &mcp, None, true);
         for name in ["write_stdin", "exit_plan_mode", "goal"] {
             assert!(active.specs.iter().any(|tool| tool.name == name), "{name}");
         }
         messages.push(result("write_stdin", "exited"));
-        let finished = catalog.visible(&messages, &mcp, None, false, false, |_| true);
-        assert!(!finished.specs.iter().any(|tool| tool.name == "write_stdin"));
+        let finished = catalog.visible(&messages, &mcp, None, true);
+        let names = |view: &RequestTools| {
+            view.specs
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&initial), names(&active));
+        assert_eq!(names(&active), names(&finished));
         Ok(())
     }
 
@@ -555,7 +513,7 @@ mod tests {
                 EditToolPreference::for_model(model),
             )?;
             Ok(catalog
-                .visible(&[], &mcp, None, false, false, |_| false)
+                .visible(&[], &mcp, None, false)
                 .specs
                 .into_iter()
                 .map(|tool| tool.name)
@@ -615,7 +573,7 @@ mod tests {
             EditToolPreference::Replacements,
         )?;
         let names = catalog
-            .visible(&[], &mcp, None, false, false, |_| false)
+            .visible(&[], &mcp, None, false)
             .specs
             .into_iter()
             .map(|tool| tool.name)
@@ -642,9 +600,7 @@ mod tests {
             ("阶段依赖", "workflow"),
             ("会话间通信", "team_session_list"),
         ] {
-            let mut active = catalog
-                .visible(&[], &mcp, None, false, false, |_| false)
-                .specs;
+            let mut active = catalog.visible(&[], &mcp, None, false).specs;
             let names: HashSet<_> = active.iter().map(|tool| tool.name.clone()).collect();
             assert!(!names.contains(expected));
             let (_, loaded) = search_and_load_tools(

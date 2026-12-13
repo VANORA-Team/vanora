@@ -855,9 +855,7 @@ impl AgentSession {
             &self.messages,
             &self.mcp,
             self.subagent_config.codemode_inline_budget,
-            self.permission.plan.is_active(),
             self.goal.active().is_some(),
-            |id| self.command_executor.session_available(id),
         ))
     }
 

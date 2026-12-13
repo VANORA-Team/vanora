@@ -850,9 +850,7 @@ async fn run_prompt_body(
             messages,
             mcp,
             subagent_config.codemode_inline_budget,
-            permissions.plan.is_active(),
             goal.active().is_some(),
-            |id| command_executor.session_available(id),
         );
         let mut turn_tool_mask = None;
         // The team is read at every turn: the agent may have joined one during the run.
@@ -1066,9 +1064,7 @@ async fn run_prompt_body(
                 messages,
                 mcp,
                 subagent_config.codemode_inline_budget,
-                permissions.plan.is_active(),
                 goal.active().is_some(),
-                |id| command_executor.session_available(id),
             );
             if let Some(mask) = &turn_tool_mask {
                 mask.apply(&mut tool_specs.specs);
