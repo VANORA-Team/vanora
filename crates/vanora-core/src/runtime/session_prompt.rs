@@ -475,8 +475,14 @@ impl AgentSession {
             self.subagent_config.base_url.as_deref(),
         )? {
             let effective = crate::runtime::model_selection::normalized_thinking_selection(
-                self.thinking_selection,
+                self.thinking_selection(),
                 self.provider.model_record(),
+            );
+            self.thinking_selection.select(
+                &self.provider,
+                self.credential_type.as_deref(),
+                self.request_options.model_speed,
+                effective,
             );
             self.apply_thinking_selection(effective);
         }

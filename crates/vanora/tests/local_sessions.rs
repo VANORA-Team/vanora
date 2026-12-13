@@ -1610,6 +1610,31 @@ async fn rpc_get_state_reports_session_file_and_in_memory_identity() {
     );
     assert_eq!(state["thinkingLevel"], "off");
 
+    // A resumed branch with no saved level inherits the model default without editing history.
+    let path = project.write_model_config();
+    let mut config: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    config["providers"][PROVIDER]["models"][0] = json!({
+        "id": MODEL, "reasoning": true, "thinkingLevelMap": {"off": null, "max": "max"}
+    });
+    fs::write(&path, config.to_string()).unwrap();
+    fs::write(
+        project.1.join(".vanora/settings.json"),
+        r#"{"defaultThinkingLevel":"max"}"#,
+    )
+    .unwrap();
+    let resumed = project
+        .rpc_records_with_models(
+            &["--session", &session.id.to_string()],
+            b"{\"type\":\"get_state\",\"id\":\"resume\"}\n",
+            &path,
+        )
+        .await;
+    assert_eq!(
+        rpc_response_with_id(&resumed, "resume")["data"]["thinkingLevel"],
+        "max"
+    );
+    fs::remove_file(project.1.join(".vanora/settings.json")).unwrap();
+
     // An in-memory session must report live permissions without a saved transcript.
     let records = project
         .rpc_records(

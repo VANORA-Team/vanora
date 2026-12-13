@@ -624,6 +624,12 @@ impl AgentSession {
         self.persistence = new_persistence;
         self.restore_workflow_history();
         self.sync_session_name_state(None);
+        self.thinking_selection = session_model::LiveSelection::new(
+            &self.provider,
+            self.credential_type.as_deref(),
+            self.request_options.model_speed,
+            self.thinking_selection(),
+        );
         self.persist_current_thinking_selection()?;
         Ok(self.persistence.as_ref().map(|persistence| persistence.id))
     }
@@ -739,6 +745,7 @@ impl AgentSession {
                     switch.configured_reasoning,
                 );
                 switch.subagent_config.request_options.reasoning = switch.request_options.reasoning;
+                self.credential_type = switch.credential_type;
                 self.provider = switch.provider_client;
                 self.subagent_config = switch.subagent_config;
                 self.configured_reasoning = switch.configured_reasoning;
@@ -750,6 +757,12 @@ impl AgentSession {
                 self.provider.model_record(),
             ),
         };
+        self.thinking_selection = session_model::LiveSelection::new(
+            &self.provider,
+            self.credential_type.as_deref(),
+            self.request_options.model_speed,
+            effective_selection,
+        );
         self.apply_thinking_selection(effective_selection);
         if effective_selection != branch_thinking_selection
             && let Some(data) = thinking_selection_entry(effective_selection)

@@ -587,7 +587,7 @@ pub(crate) async fn apply_model_switch(
     provider: &mut provider::ProviderClient,
     subagent_config: &mut SubagentConfig,
     request_options: &mut ProviderRequestOptions,
-    thinking_selection: &mut ThinkingSelection,
+    thinking_selection: &mut super::session_model::LiveSelection,
     configured_reasoning: &mut Option<ThinkingLevel>,
     credential_type: &mut Option<String>,
     runtime_provider_overrides: &HashMap<String, RuntimeProviderOverrides>,
@@ -602,7 +602,7 @@ pub(crate) async fn apply_model_switch(
         provider_id,
         model_id,
         request_options,
-        *thinking_selection,
+        thinking_selection.thinking(),
         runtime_provider_overrides,
         subagent_config,
         true,
@@ -619,7 +619,7 @@ pub(crate) async fn apply_model_switch(
     }
     let effective_selection = match thinking_override {
         Some(selection) => normalized_thinking_selection(selection, Some(&switch.model)),
-        None => normalized_thinking_selection(*thinking_selection, Some(&switch.model)),
+        None => normalized_thinking_selection(thinking_selection.thinking(), Some(&switch.model)),
     };
     apply_thinking_selection(
         &mut switch.request_options,
@@ -638,7 +638,7 @@ pub(crate) async fn apply_model_switch(
             }),
         )?;
     }
-    if effective_selection != *thinking_selection
+    if effective_selection != thinking_selection.thinking()
         && let Some(data) = thinking_selection_entry(effective_selection)
     {
         append_session_entry(persistence, read_snapshot, "thinking_level_change", data)?;
@@ -648,7 +648,12 @@ pub(crate) async fn apply_model_switch(
     *configured_reasoning = switch.configured_reasoning;
     *request_options = switch.request_options;
     *credential_type = switch.credential_type;
-    *thinking_selection = effective_selection;
+    thinking_selection.select(
+        provider,
+        credential_type.as_deref(),
+        request_options.model_speed,
+        effective_selection,
+    );
     Ok(())
 }
 
@@ -661,7 +666,7 @@ pub(crate) async fn apply_pending_switches(
     provider: &mut provider::ProviderClient,
     subagent_config: &mut SubagentConfig,
     request_options: &mut ProviderRequestOptions,
-    thinking_selection: &mut ThinkingSelection,
+    thinking_selection: &mut super::session_model::LiveSelection,
     configured_reasoning: &mut Option<ThinkingLevel>,
     credential_type: &mut Option<String>,
     runtime_provider_overrides: &HashMap<String, RuntimeProviderOverrides>,
@@ -678,7 +683,7 @@ pub(crate) async fn apply_pending_switches(
         let (provider_id, api, model_id) = provider.history_identity();
         (provider_id.to_owned(), api.to_owned(), model_id.to_owned())
     };
-    let previous_thinking_selection = *thinking_selection;
+    let previous_thinking_selection = thinking_selection.thinking();
     let previous_speed = request_options.model_speed.unwrap_or_default();
     let previous_auto_compaction = *auto_compaction_enabled;
     let previous_auto_retry = *auto_retry_enabled;
@@ -739,12 +744,12 @@ pub(crate) async fn apply_pending_switches(
         None
     };
     if let Some(selection) = selection
-        && *thinking_selection != selection
+        && thinking_selection.thinking() != selection
     {
         if let Some(data) = thinking_selection_entry(selection) {
             append_session_entry(persistence, read_snapshot, "thinking_level_change", data)?;
         }
-        *thinking_selection = selection;
+        thinking_selection.set_thinking(selection);
         apply_thinking_selection(request_options, selection, *configured_reasoning);
         subagent_config.request_options.reasoning = request_options.reasoning;
     }
@@ -788,8 +793,8 @@ pub(crate) async fn apply_pending_switches(
     if let Some(model) = current_model {
         sink(AgentEvent::SessionModelChanged { model })?;
     }
-    if *thinking_selection != previous_thinking_selection
-        && let Some(level) = thinking_selection_level_name(*thinking_selection)
+    if thinking_selection.thinking() != previous_thinking_selection
+        && let Some(level) = thinking_selection_level_name(thinking_selection.thinking())
     {
         sink(AgentEvent::SessionThinkingLevelChanged {
             level: level.to_owned(),

@@ -500,7 +500,6 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
                                 write_session_run_event(
                                     &output,
                                     &mut PiJsonEventMapper::with_vanora_extensions(),
-                                    &model_snapshot,
                                     AgentEvent::GoalTodoStateChanged {
                                         goal: result.goal.clone(),
                                         todos: agent.todo_state().clone(),
@@ -814,7 +813,6 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
         side_source,
         deferred_model_scope,
     } = params;
-    model_snapshot.remember_model(agent.model_info().ok());
     let permission_preset = Some(rpc_permission_preset(agent.permission_preset()));
     let permission = Some(rpc_permission_settings(agent.permission_axes()));
     let mut event_mapper = PiJsonEventMapper::with_vanora_extensions();
@@ -935,7 +933,6 @@ async fn run_compact(params: CliRunCompactParams<'_>) -> Result<bool> {
                                 queue,
                                 SessionReadOptions {
                                     is_compacting: true,
-                                    active_model: model_snapshot.active_model(),
                                     permission_preset,
                                     permission,
                                     ..SessionReadOptions::default()
@@ -1394,7 +1391,6 @@ async fn handle_idle_command(
                 agent.session_read_handle().as_ref(),
                 queue,
                 SessionReadOptions {
-                    active_model: agent.model_info().ok(),
                     context_usage: agent.context_usage(),
                     permission_preset: Some(rpc_permission_preset(agent.permission_preset())),
                     permission: Some(rpc_permission_settings(agent.permission_axes())),
@@ -1450,13 +1446,11 @@ struct CliRunTurnParams<'a> {
 fn write_session_run_event(
     output: &Output,
     event_mapper: &mut PiJsonEventMapper,
-    model_snapshot: &RpcModelSnapshot,
     event: AgentEvent,
 ) -> Result<()> {
     // The generic Pi output mapper omits Vanora's applied session switches.
     // RPC clients need the applied model, including an in-memory speed change.
-    if let AgentEvent::SessionModelChanged { model } = &event {
-        model_snapshot.remember_model(Some(model.clone()));
+    if let AgentEvent::SessionModelChanged { .. } = &event {
         return write_record(
             output,
             &RpcOutputRecord::Event(serde_json::to_value(event)?),
@@ -1498,7 +1492,6 @@ async fn run_turn(
         model_snapshot,
         notification_mode,
     } = params;
-    model_snapshot.remember_model(agent.model_info().ok());
     let permission_preset = Some(rpc_permission_preset(agent.permission_preset()));
     let permission = Some(rpc_permission_settings(agent.permission_axes()));
     let cancellation = CancellationToken::new();
@@ -1541,7 +1534,7 @@ async fn run_turn(
                 )?;
                 accepted = true;
             }
-            write_session_run_event(&output, &mut event_mapper, model_snapshot, event)
+            write_session_run_event(&output, &mut event_mapper, event)
         };
 
         let result = {
@@ -2207,7 +2200,6 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
                 session_reader,
                 queue,
                 SessionReadOptions {
-                    active_model: model_snapshot.active_model(),
                     permission_preset,
                     permission,
                     ..SessionReadOptions::default()
@@ -2221,7 +2213,6 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
 #[derive(Default)]
 struct SessionReadOptions {
     is_compacting: bool,
-    active_model: Option<serde_json::Value>,
     context_usage: Option<serde_json::Value>,
     permission_preset: Option<RpcPermissionPreset>,
     permission: Option<PermissionSettings>,
@@ -2235,7 +2226,6 @@ fn session_read_response(
 ) -> Option<RpcResponse> {
     let SessionReadOptions {
         is_compacting,
-        active_model,
         context_usage,
         permission_preset,
         permission,
@@ -2261,7 +2251,7 @@ fn session_read_response(
                         queue.running || !queue.steering.is_empty() || !queue.follow_up.is_empty();
                     let pending_message_count =
                         queue.steering.len().saturating_add(queue.follow_up.len());
-                    let model = active_model.or(snapshot.model);
+                    let model = snapshot.model;
                     let thinking_level =
                         rpc_effective_thinking_level(snapshot.thinking_selection, model.as_ref());
                     Ok(serde_json::to_value(JsonlRpcSessionState {

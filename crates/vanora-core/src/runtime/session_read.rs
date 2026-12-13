@@ -32,6 +32,7 @@ use crate::runtime::{
 /// during a model run without borrowing the agent or blocking its command loop.
 #[derive(Clone)]
 pub struct SessionReadHandle {
+    pub(crate) selection: Option<super::session_model::LiveSelection>,
     pub(crate) source: SessionReadSource,
     pub(crate) working_directory: PathBuf,
     pub(crate) compaction_active: Arc<AtomicBool>,
@@ -199,7 +200,7 @@ pub struct SessionReadSnapshot {
     pub stats: SessionStatsSnapshot,
     /// Pi-shaped model information selected on the active branch.
     pub model: Option<Value>,
-    /// Explicit thinking choice on the active branch, if one was persisted.
+    /// The live thinking selection, or the branch choice for a detached reader.
     pub thinking_selection: ThinkingSelection,
     /// Whether automatic context compaction is enabled on the active branch.
     pub auto_compaction_enabled: bool,
@@ -1025,13 +1026,16 @@ impl SessionReadHandle {
         recent: Option<(NonZeroUsize, usize)>,
     ) -> Result<(SessionReadSnapshot, Option<EntryId>)> {
         let session_id = self.session_id();
+        let selection = self.selection.as_ref();
         if projection.history {
             // Decoding every message takes long enough that an in-memory
             // session is copied first rather than read under its lock.
             let snapshot = self.load_session_snapshot()?;
-            return project_session(&snapshot, session_id, projection, recent);
+            return project_session(&snapshot, session_id, projection, recent, selection);
         }
-        self.read_session(|snapshot| project_session(snapshot, session_id, projection, recent))
+        self.read_session(|snapshot| {
+            project_session(snapshot, session_id, projection, recent, selection)
+        })
     }
 }
 
@@ -1040,26 +1044,32 @@ fn project_session(
     session_id: Option<SessionId>,
     projection: Projection,
     recent: Option<(NonZeroUsize, usize)>,
+    selection: Option<&super::session_model::LiveSelection>,
 ) -> Result<(SessionReadSnapshot, Option<EntryId>)> {
     let stats = if projection.history {
         compute_session_stats(snapshot, session_id)
     } else {
         SessionStatsSnapshot::default()
     };
-    let thinking_selection = persisted_thinking_selection(snapshot)?;
     let agent_settings = persisted_session_settings(snapshot)?;
-    let model = persisted_model_selection(snapshot)?
-        .as_ref()
-        .map(|selection| {
-            model_info_value(
-                model_record_for_identity(&selection.provider, &selection.model_id)?.as_ref(),
-                &selection.provider,
-                &selection.model_id,
-                selection.api.as_deref(),
-                None,
-            )
-        })
-        .transpose()?;
+    let (model, thinking_selection) = if let Some(selected) = selection {
+        let (model, thinking) = selected.read()?;
+        (Some(model), thinking)
+    } else {
+        let model = persisted_model_selection(snapshot)?
+            .as_ref()
+            .map(|selection| {
+                model_info_value(
+                    model_record_for_identity(&selection.provider, &selection.model_id)?.as_ref(),
+                    &selection.provider,
+                    &selection.model_id,
+                    selection.api.as_deref(),
+                    None,
+                )
+            })
+            .transpose()?;
+        (model, persisted_thinking_selection(snapshot)?)
+    };
     let branch = snapshot.active_branch()?;
     let page = recent
         .map(|(max_entries, max_entry_bytes)| {
@@ -1496,6 +1506,7 @@ mod tests {
                 working_directory: directory.path().to_path_buf(),
                 compaction_active: Arc::new(AtomicBool::new(false)),
                 image_auto_resize: crate::runtime::ImageAutoResizeHandle::new(true, None),
+                selection: None,
                 sandbox_capabilities: Default::default(),
             };
             for path in [&session_path, &session_path.with_extension("lock")] {
@@ -1537,6 +1548,7 @@ mod tests {
             working_directory: directory.path().to_path_buf(),
             compaction_active: Arc::new(AtomicBool::new(false)),
             image_auto_resize: crate::runtime::ImageAutoResizeHandle::new(true, None),
+            selection: None,
             sandbox_capabilities: Default::default(),
         };
 
@@ -1582,6 +1594,7 @@ mod tests {
             working_directory: PathBuf::from("."),
             compaction_active: Arc::new(AtomicBool::new(false)),
             image_auto_resize: crate::runtime::ImageAutoResizeHandle::new(true, None),
+            selection: None,
             sandbox_capabilities: Default::default(),
         };
 
@@ -1653,6 +1666,7 @@ mod tests {
             working_directory: PathBuf::from("."),
             compaction_active: Arc::new(AtomicBool::new(false)),
             image_auto_resize: crate::runtime::ImageAutoResizeHandle::new(true, None),
+            selection: None,
             sandbox_capabilities: Default::default(),
         };
 

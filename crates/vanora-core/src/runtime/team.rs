@@ -1625,6 +1625,7 @@ pub(crate) fn session_history(
         working_directory: PathBuf::new(),
         compaction_active: Default::default(),
         image_auto_resize: crate::runtime::ImageAutoResizeHandle::new(false, None),
+        selection: None,
         sandbox_capabilities: Default::default(),
     };
     let (snapshot, older) = reader

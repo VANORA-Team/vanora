@@ -1,10 +1,6 @@
 //! Read model settings and apply deferred changes in RPC command order.
 
-use std::{
-    collections::VecDeque,
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{collections::VecDeque, path::Path, sync::Arc};
 
 use crate::protocol::{RpcCommand, RpcOutputRecord, RpcResponse, RpcScopedModel};
 use crate::runtime::session_rpc::{
@@ -14,11 +10,10 @@ use crate::runtime::{AgentSession, ScopedModel, ScopedModelDefaults};
 use anyhow::Result;
 use serde_json::json;
 
-use super::{Output, lock, write_failure, write_record, write_response};
+use super::{Output, write_failure, write_record, write_response};
 
 #[derive(Default)]
 pub(super) struct RpcModelSnapshot {
-    active_model: Mutex<Option<serde_json::Value>>,
     catalog: crate::runtime::SessionModelCatalog,
     thinking_levels: Option<std::result::Result<Vec<String>, String>>,
     scoped_models: Vec<RpcScopedModel>,
@@ -44,7 +39,6 @@ impl RpcModelSnapshot {
 
     pub(super) fn refresh_active(&mut self, agent: &AgentSession) {
         self.scoped_models = agent.scoped_models().iter().map(Into::into).collect();
-        self.remember_model(agent.model_info().ok());
         self.thinking_levels = Some(
             agent
                 .available_thinking_levels()
@@ -57,14 +51,6 @@ impl RpcModelSnapshot {
             .as_deref()
             .and_then(ScopedModelDefaults::saved)
             .unwrap_or_else(|| self.startup_scoped_models.clone())
-    }
-
-    pub(super) fn remember_model(&self, model: Option<serde_json::Value>) {
-        *lock(&self.active_model) = model;
-    }
-
-    pub(super) fn active_model(&self) -> Option<serde_json::Value> {
-        lock(&self.active_model).clone()
     }
 }
 

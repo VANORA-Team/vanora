@@ -183,6 +183,7 @@ mod tests {
             working_directory: PathBuf::new(),
             compaction_active: Arc::new(false.into()),
             image_auto_resize: crate::runtime::ImageAutoResizeHandle::new(true, None),
+            selection: None,
             sandbox_capabilities: Default::default(),
         };
 

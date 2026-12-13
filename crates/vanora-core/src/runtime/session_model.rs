@@ -14,6 +14,95 @@ pub enum ThinkingSelection {
     Level(ThinkingLevel),
 }
 
+/// The active selection is shared with readers while the agent owns a turn. A transcript
+/// alone cannot describe an inherited default or an account-specific model.
+#[derive(Clone)]
+pub(crate) struct LiveSelection(Arc<Mutex<SelectedModel>>);
+
+struct SelectedModel {
+    provider: String,
+    api: String,
+    id: String,
+    record: Option<Arc<ModelRecord>>,
+    credential_type: Option<String>,
+    speed: Option<ModelSpeed>,
+    thinking: ThinkingSelection,
+}
+
+impl SelectedModel {
+    fn new(
+        client: &provider::ProviderClient,
+        credential_type: Option<&str>,
+        speed: Option<ModelSpeed>,
+        thinking: ThinkingSelection,
+    ) -> Self {
+        let (provider, api, id) = client.history_identity();
+        Self {
+            provider: provider.into(),
+            api: api.into(),
+            id: id.into(),
+            record: client.shared_model_record(),
+            credential_type: credential_type.map(str::to_owned),
+            speed,
+            thinking,
+        }
+    }
+}
+
+impl LiveSelection {
+    pub(crate) fn new(
+        client: &provider::ProviderClient,
+        credential_type: Option<&str>,
+        speed: Option<ModelSpeed>,
+        thinking: ThinkingSelection,
+    ) -> Self {
+        Self(Arc::new(Mutex::new(SelectedModel::new(
+            client,
+            credential_type,
+            speed,
+            thinking,
+        ))))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SelectedModel> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn thinking(&self) -> ThinkingSelection {
+        self.lock().thinking
+    }
+    pub(crate) fn set_thinking(&self, value: ThinkingSelection) {
+        self.lock().thinking = value;
+    }
+
+    pub(crate) fn select(
+        &self,
+        client: &provider::ProviderClient,
+        credential_type: Option<&str>,
+        speed: Option<ModelSpeed>,
+        thinking: ThinkingSelection,
+    ) {
+        *self.lock() = SelectedModel::new(client, credential_type, speed, thinking);
+    }
+
+    pub(crate) fn read(&self) -> Result<(Value, ThinkingSelection)> {
+        let selected = self.lock();
+        let model = model_info_value(
+            selected.record.as_deref(),
+            &selected.provider,
+            &selected.id,
+            Some(&selected.api),
+            selected.credential_type.as_deref(),
+        )?;
+        Ok((
+            model_info_with_speed(model, selected.speed),
+            selected.thinking,
+        ))
+    }
+}
+
 /// Direction used when cycling through the ordered authenticated model list.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ModelCycleDirection {
@@ -382,7 +471,7 @@ impl AgentSession {
         ) else {
             return Ok(None);
         };
-        let inherited_level = match self.thinking_selection {
+        let inherited_level = match self.thinking_selection() {
             ThinkingSelection::Off => "off",
             ThinkingSelection::Level(level) => thinking_level_name(level),
             ThinkingSelection::Unspecified => self
@@ -471,7 +560,7 @@ impl AgentSession {
             provider_id,
             model_id,
             &self.request_options,
-            self.thinking_selection,
+            self.thinking_selection(),
             &self.runtime_provider_overrides,
             &self.subagent_config,
             true,
@@ -487,7 +576,7 @@ impl AgentSession {
             switch.configured_reasoning = self.configured_reasoning;
         }
         let effective_selection =
-            normalized_thinking_selection(self.thinking_selection, Some(&switch.model));
+            normalized_thinking_selection(self.thinking_selection(), Some(&switch.model));
         apply_thinking_selection(
             &mut switch.request_options,
             effective_selection,
@@ -502,7 +591,7 @@ impl AgentSession {
                 serde_json::json!({ "provider": switch.provider.id(), "modelId": switch.model_id }),
             )?;
         }
-        if effective_selection != self.thinking_selection
+        if effective_selection != self.thinking_selection()
             && let Some(data) = thinking_selection_entry(effective_selection)
         {
             append_session_entry(
@@ -512,7 +601,7 @@ impl AgentSession {
                 data,
             )?;
         }
-        if !identity_changed && effective_selection != self.thinking_selection {
+        if !identity_changed && effective_selection != self.thinking_selection() {
             self.pending_switch.clear_thinking();
         }
 
@@ -521,7 +610,12 @@ impl AgentSession {
         self.subagent_config = switch.subagent_config;
         self.configured_reasoning = switch.configured_reasoning;
         self.request_options = switch.request_options;
-        self.thinking_selection = effective_selection;
+        self.thinking_selection.select(
+            &self.provider,
+            switch.credential_type.as_deref(),
+            speed,
+            effective_selection,
+        );
         self.credential_type = switch.credential_type;
         Ok(model_info_with_speed(switch.model_value, speed))
     }

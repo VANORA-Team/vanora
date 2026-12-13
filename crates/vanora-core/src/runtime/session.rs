@@ -71,7 +71,7 @@ pub struct AgentSession {
     pub(crate) mid_convo_state: agent::MidConvoState,
     pub(crate) request_options: ProviderRequestOptions,
     pub(crate) configured_reasoning: Option<ThinkingLevel>,
-    pub(crate) thinking_selection: ThinkingSelection,
+    pub(crate) thinking_selection: session_model::LiveSelection,
     pub(crate) scoped_models: Vec<ScopedModel>,
     pub(crate) auto_compaction_enabled: bool,
     pub(crate) auto_retry_enabled: bool,
@@ -627,6 +627,12 @@ impl AgentSession {
         if let Some(api_key) = config.api_key_override.as_ref() {
             redactor.register_secret(api_key.as_str());
         }
+        let thinking_selection = session_model::LiveSelection::new(
+            &provider,
+            credential_type.as_deref(),
+            config.request_options.model_speed,
+            thinking_selection,
+        );
         let pending_switch = PendingSwitchHandle::new(&runtime_provider_overrides);
         let session = Self {
             provider,
@@ -892,7 +898,7 @@ impl AgentSession {
                 })
             })
             .unwrap_or_else(|| serde_json::json!({ "provider": provider, "id": model_id }));
-        let thinking = match self.thinking_selection {
+        let thinking = match self.thinking_selection() {
             ThinkingSelection::Unspecified => None,
             ThinkingSelection::Off => Some("off".to_owned()),
             ThinkingSelection::Level(level) => Some(format!("{level:?}").to_lowercase()),
@@ -1120,7 +1126,7 @@ impl AgentSession {
     }
 
     pub(crate) fn apply_thinking_selection(&mut self, selection: ThinkingSelection) {
-        self.thinking_selection = selection;
+        self.thinking_selection.set_thinking(selection);
         apply_thinking_selection(
             &mut self.request_options,
             selection,
@@ -1130,7 +1136,7 @@ impl AgentSession {
     }
 
     pub(crate) fn persist_current_thinking_selection(&self) -> Result<()> {
-        let Some(data) = thinking_selection_entry(self.thinking_selection) else {
+        let Some(data) = thinking_selection_entry(self.thinking_selection()) else {
             return Ok(());
         };
         append_session_entry(
@@ -1155,7 +1161,7 @@ impl AgentSession {
     /// Return the explicitly selected reasoning level for the active session.
     /// `Unspecified` means the provider/model default is in effect.
     pub fn thinking_selection(&self) -> ThinkingSelection {
-        self.thinking_selection
+        self.thinking_selection.thinking()
     }
 
     /// Whether automatic context compaction is enabled for this session.
@@ -1267,7 +1273,7 @@ impl AgentSession {
 
         self.pending_switch.clear_thinking();
         let selection = normalized_thinking_selection(selection, self.provider.model_record());
-        if self.thinking_selection == selection {
+        if self.thinking_selection() == selection {
             return Ok(());
         }
         if let Some(data) = thinking_selection_entry(selection) {
@@ -1694,6 +1700,7 @@ impl AgentSession {
                     .map(|persistence| persistence.store.clone()),
             });
         Some(SessionReadHandle {
+            selection: Some(self.thinking_selection.clone()),
             sandbox_capabilities: Arc::clone(&self.sandbox_capabilities),
             source,
             working_directory: self.tool_dir.clone(),

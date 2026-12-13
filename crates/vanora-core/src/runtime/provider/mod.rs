@@ -1237,6 +1237,10 @@ impl ProviderClient {
         self.model_record.as_deref()
     }
 
+    pub(crate) fn shared_model_record(&self) -> Option<std::sync::Arc<ModelRecord>> {
+        self.model_record.clone()
+    }
+
     pub(crate) fn refresh_vanora_model(
         &mut self,
         kind: &ProviderKind,
