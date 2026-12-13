@@ -5,13 +5,12 @@
 //! incomplete. Pi's `~/.pi` files are not read or written.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     env, fs,
     io::Write,
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    sync::OnceLock,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -22,7 +21,6 @@ use serde_json::{Map, Value};
 use tokio::{
     io::AsyncWriteExt,
     process::Command,
-    sync::Mutex as AsyncMutex,
     time::{Instant, sleep, timeout},
 };
 
@@ -74,8 +72,6 @@ const CLOUDFLARE_API_KEY_ENV: &str = "CLOUDFLARE_API_KEY";
 const CLOUDFLARE_ACCOUNT_ID_ENV: &str = "CLOUDFLARE_ACCOUNT_ID";
 const CLOUDFLARE_GATEWAY_ID_ENV: &str = "CLOUDFLARE_GATEWAY_ID";
 static AUTH_TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-static COMMAND_CONFIG_VALUE_CACHE: OnceLock<AsyncMutex<HashMap<String, Option<String>>>> =
-    OnceLock::new();
 
 /// Provider auth resolved from Vanora's credential store.
 ///
@@ -1969,8 +1965,8 @@ async fn resolve_config_value(
     scoped_env: Option<&Value>,
     env_override: Option<&ProviderEnv>,
 ) -> Result<Option<String>> {
-    if key.starts_with('!') {
-        return Ok(resolve_command_config_value(key).await);
+    if let Some(command) = key.strip_prefix('!') {
+        return Ok(execute_default_shell_command(command).await.ok().flatten());
     }
     let scoped_env = scoped_env.and_then(Value::as_object);
     let mut result = String::with_capacity(key.len());
@@ -2044,19 +2040,6 @@ async fn resolve_config_value(
         index = end_index;
     }
     Ok(Some(result))
-}
-
-async fn resolve_command_config_value(config: &str) -> Option<String> {
-    let cache = COMMAND_CONFIG_VALUE_CACHE.get_or_init(|| AsyncMutex::new(HashMap::new()));
-    let mut cache = cache.lock().await;
-    if let Some(value) = cache.get(config) {
-        return value.clone();
-    }
-
-    let command = config.strip_prefix('!')?;
-    let value = execute_default_shell_command(command).await.ok().flatten();
-    cache.insert(config.to_owned(), value.clone());
-    value
 }
 
 /// How a shell for a `!command` value gets the command text.
@@ -2206,6 +2189,29 @@ fn valid_env_name(name: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn configured_headers_follow_command_recovery_and_rotation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key = dir.path().join("key");
+        let path = dir.path().join("models.json");
+        std::fs::write(&path, json!({"providers": {"local": {
+            "api": "openai-completions", "baseUrl": "http://localhost",
+            "models": [{"id": "test", "headers": {"X-Local": format!("!cat '{}'",key.display())}}]
+        }}}).to_string())?;
+        let provider = crate::runtime::ModelConfig::load(Some(path))?
+            .provider_kind("local")?
+            .unwrap();
+        let resolve = || apply_configured_model_auth(&provider, "test", Default::default());
+        assert!(resolve().await.is_err());
+        for value in ["first", "rotated"] {
+            std::fs::write(&key, value)?;
+            let headers = resolve().await?.request_options.headers.unwrap();
+            assert_eq!(headers["X-Local"].as_deref(), Some(value));
+        }
+        Ok(())
+    }
 
     /// Git Bash gets `!command` values with their backslashes and quotes.
     #[cfg(windows)]
