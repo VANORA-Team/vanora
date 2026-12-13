@@ -140,6 +140,9 @@ warrants it or the user explicitly requests it.
 
 - Commit only when the user asks. Check `git status` and stage only the paths
   changed for the current task. Use a concise subject such as `fix(tui): restore focus`.
+- Keep commits atomic within each submodule. At the end of the task, update
+  all affected submodule pins together in a single commit in the parent
+  repository.
 - Preserve unrelated staged, unstaged, and untracked changes. Avoid broad
   resets, cleanups, checkout, or stash operations. During a rebase, resolve
   conflicts only in files you changed and ask about conflicts elsewhere.
