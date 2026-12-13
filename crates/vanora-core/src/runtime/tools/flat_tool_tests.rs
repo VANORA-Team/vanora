@@ -165,6 +165,7 @@ async fn execute_flat_tool(
         reviewer: None,
         interaction: None,
         queue: None,
+        steering: &Default::default(),
         session_allowed_tools: &mut HashSet::new(),
         mcp: &mut crate::runtime::mcp::McpClientManager::empty(root.to_path_buf()),
         goal: &mut crate::runtime::GoalState::default(),

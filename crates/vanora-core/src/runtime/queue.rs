@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use tokio::sync::{Notify, watch};
 
@@ -109,6 +110,61 @@ pub(crate) struct PromptResources {
 /// prompt. The conversation itself remains owned by `AgentSession`.
 #[derive(Clone)]
 pub struct AgentQueueHandle(Arc<QueueController>, Option<Arc<QueueController>>);
+
+/// A request and its tools share one boundary. Only the turn loop consumes input.
+#[derive(Clone, Default)]
+pub(crate) struct SteeringSignal(Option<Arc<SteeringWatch>>);
+
+struct SteeringWatch {
+    queue: Arc<QueueController>,
+    boundary: u64,
+    observed: AtomicBool,
+}
+
+impl SteeringSignal {
+    /// Only race work that can be dropped before the tool has been dispatched.
+    pub(crate) async fn before_dispatch<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            () = self.wait() => None,
+            result = work => Some(result),
+        }
+    }
+
+    pub(crate) fn is_steered(&self) -> bool {
+        let Some(watch) = &self.0 else { return false };
+        let state = queue_lock(&watch.queue.state);
+        // A withdrawal before observation has no effect. Once one call has
+        // yielded, clearing the queue must not restart the rest of the batch.
+        if watch.observed.load(Ordering::Relaxed) {
+            return true;
+        }
+        if state
+            .steering
+            .iter()
+            .rev()
+            .take_while(|entry| entry.order > watch.boundary)
+            .any(|entry| entry.redirects_request())
+        {
+            watch.observed.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) async fn wait(&self) {
+        let Some(watch) = &self.0 else {
+            return std::future::pending().await;
+        };
+        // Subscribe before checking for input that arrived during preparation.
+        let mut updates = watch.queue.updates.subscribe();
+        while !self.is_steered() {
+            if updates.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+    }
+}
 
 /// Input that can arrive while a conversation is idle or streaming.
 #[derive(Debug, PartialEq, Eq)]
@@ -949,35 +1005,18 @@ impl AgentQueueHandle {
 
     /// Capture the boundary before draining input. A one-at-a-time batch may
     /// leave older steers queued, which must not preempt the new request.
-    pub(crate) fn watch_steering(queue: Option<&Self>) -> impl Future<Output = ()> + '_ {
-        let watch = queue.and_then(|queue| {
+    pub(crate) fn watch_steering(queue: Option<&Self>) -> SteeringSignal {
+        SteeringSignal(queue.and_then(|queue| {
             let state = queue_lock(&queue.0.state);
             // Detached child inboxes and isolated runs drain only at their own boundaries.
-            (state.run == QueueRunState::Prompt && !state.drain_suspended)
-                .then_some((queue, state.enqueue_order))
-        });
-        async move {
-            let Some((queue, boundary)) = watch else {
-                return std::future::pending().await;
-            };
-            // Subscribe before inspecting the queue so a steer arriving during
-            // request preparation cannot be missed. Withdrawn inputs do not count.
-            let mut updates = queue.subscribe();
-            loop {
-                if queue_lock(&queue.0.state)
-                    .steering
-                    .iter()
-                    .rev()
-                    .take_while(|entry| entry.order > boundary)
-                    .any(|entry| entry.redirects_request())
-                {
-                    return;
-                }
-                if updates.changed().await.is_err() {
-                    return std::future::pending().await;
-                }
-            }
-        }
+            (state.run == QueueRunState::Prompt && !state.drain_suspended).then(|| {
+                Arc::new(SteeringWatch {
+                    queue: Arc::clone(&queue.0),
+                    boundary: state.enqueue_order,
+                    observed: AtomicBool::new(false),
+                })
+            })
+        }))
     }
 
     /// Wait until the active run and its final event delivery have settled.

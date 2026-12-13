@@ -61,6 +61,7 @@ use crate::runtime::{
     },
     plugins::{PluginActions, PluginManager},
     provider::ThinkingLevel,
+    queue::SteeringSignal,
     sandbox::resources::{AdditionalPermissions, SCOPED},
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
     subagent_runtime::{
@@ -138,6 +139,9 @@ const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 
 pub(crate) const BACKGROUND_COMPLETION_GUIDANCE: &str = "The result will be delivered to this session on completion and can start a new turn while idle.";
 
+pub(crate) const STEERED_BEFORE_DISPATCH: &str =
+    "Tool not executed because new user input arrived. Reassess the call after reading it.";
+
 const TOOL_OUTPUT_EVENT_MAX_DELTA_BYTES: usize = 8 * 1024;
 
 const TOOL_OUTPUT_EVENT_INTERVAL: Duration = Duration::from_millis(100);
@@ -167,6 +171,10 @@ pub(crate) struct ToolResult {
 }
 
 impl ToolResult {
+    pub(crate) fn steered() -> Self {
+        Self::text(STEERED_BEFORE_DISPATCH.to_owned(), true)
+    }
+
     pub(crate) fn text(content: String, is_error: bool) -> Self {
         Self {
             content,
@@ -260,6 +268,7 @@ pub(crate) struct ToolExecuteContext<'a, 'publisher, PG, PT, PP, EE, PC> {
     pub reviewer: Option<&'a dyn AutoReviewer>,
     pub interaction: Option<&'a InteractionClient>,
     pub queue: Option<&'a AgentQueueHandle>,
+    pub steering: &'a SteeringSignal,
     pub session_allowed_tools: &'a mut HashSet<String>,
     pub mcp: &'a mut McpClientManager,
     pub goal: &'a mut GoalState,
@@ -305,6 +314,7 @@ where
         reviewer,
         interaction,
         queue,
+        steering,
         session_allowed_tools,
         mcp,
         goal,
@@ -330,7 +340,14 @@ where
         multi_user_mode,
     } = context;
 
-    let interaction = interaction.map(|client| client.for_tool_call(&call.id));
+    let interaction = interaction.map(|client| {
+        let client = client.for_tool_call(&call.id);
+        if matches!(call.name.as_str(), "lsp" | "lsp_diagnostics" | "agent") {
+            client.with_permission_steering(steering)
+        } else {
+            client
+        }
+    });
     let interaction = interaction.as_ref();
     *execution_started_at = None;
     if let Some(message) = call.arguments_error_message() {
@@ -399,7 +416,7 @@ where
         }
     }
 
-    let authorized = match authorize(
+    let authorization = authorize(
         &call,
         root,
         permissions,
@@ -407,11 +424,11 @@ where
         session_allowed_tools,
         cancellation,
         reviewer,
-    )
-    .await
-    {
-        Ok(authorized) => authorized,
-        Err(error) => return error_result(format!("tool permission error: {error:#}")),
+    );
+    let authorized = match steering.before_dispatch(authorization).await {
+        Some(Ok(authorized)) => authorized.with_steering(steering),
+        Some(Err(error)) => return error_result(format!("tool permission error: {error:#}")),
+        None => return ToolResult::steered(),
     };
     let call = authorized.call();
     let review = match authorized
@@ -1430,6 +1447,7 @@ async fn dispatch_stateless(
 /// Both dispatch entry points require this token before any tool can run.
 pub(crate) struct AuthorizedCall {
     call: ToolCall,
+    steering: SteeringSignal,
     boundary: Boundary,
     approval_lifetime: CancellationToken,
     host_task_checkout: Option<PathBuf>,
@@ -1453,6 +1471,7 @@ impl AuthorizedCall {
             || sandbox_permissions(&call.input) == Some("require_escalated");
         Self {
             call: call.clone(),
+            steering: SteeringSignal::default(),
             boundary,
             approval_lifetime: permissions.approval_lifetime.clone(),
             host_task_checkout: permissions.host_task_checkout.clone(),
@@ -1468,6 +1487,13 @@ impl AuthorizedCall {
             proposal_permissions: (call.name == crate::runtime::action_review::TOOL_NAME)
                 .then(|| Box::new(permissions.clone())),
         }
+    }
+
+    /// Only direct calls share the model turn. Nested and background work has
+    /// its own lifecycle, even when it uses the same notification queue.
+    pub(crate) fn with_steering(mut self, steering: &SteeringSignal) -> Self {
+        self.steering = steering.clone();
+        self
     }
 
     pub(crate) fn with_action_review_origin(mut self, origin: Origin) -> Self {
@@ -1487,6 +1513,9 @@ impl AuthorizedCall {
         background_subagents: Option<&BackgroundSubagentManager>,
         cancellation: &CancellationToken,
     ) -> std::result::Result<Option<PendingRead>, Box<ToolResult>> {
+        if self.steering.is_steered() {
+            return Err(Box::new(ToolResult::steered()));
+        }
         if !self.action_review.enabled() {
             return Ok(None);
         }
@@ -1522,6 +1551,9 @@ impl AuthorizedCall {
             return Err(Box::new(error_result(
                 "Operation aborted before execution.".to_owned(),
             )));
+        }
+        if self.steering.is_steered() {
+            return Err(Box::new(ToolResult::steered()));
         }
         if let Some(suggestion) = review.suggestion {
             let mut result = ToolResult::text(

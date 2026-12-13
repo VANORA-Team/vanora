@@ -525,6 +525,7 @@ impl Runtime {
                 .then(|| state.last_messages.clone()),
         ));
         let (result, aborted) = {
+            let steering = Default::default();
             let execution = tools::execute(tools::ToolExecuteContext {
                 call: &tool_call,
                 root: &self.tool_dir,
@@ -535,6 +536,7 @@ impl Runtime {
                 reviewer: Some(&reviewer),
                 interaction: None,
                 queue: None,
+                steering: &steering,
                 session_allowed_tools: &mut state.session_allowed_tools,
                 mcp: &mut state.mcp,
                 goal: &mut state.goal,

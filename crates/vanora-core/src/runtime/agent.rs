@@ -887,7 +887,6 @@ async fn run_prompt_body(
         }
         pending_mid_convo = None;
         let steering = AgentQueueHandle::watch_steering(queue);
-        tokio::pin!(steering);
         if let Some(queue) = queue {
             if queued_for_turn.is_empty() {
                 let allow_follow_up = (turn == 1 && continuing_assistant_tail)
@@ -1562,7 +1561,7 @@ async fn run_prompt_body(
                         tokio::select! {
                             biased;
                             () = observation_revoked => None,
-                            () = &mut steering, if !cancellation.is_cancelled() => {
+                            () = steering.wait(), if !cancellation.is_cancelled() => {
                                 // Only an active Responses WebSocket can settle this request
                                 // in place. Every other transport is dropped immediately.
                                 let settled = if interrupt.request() {
@@ -2039,7 +2038,7 @@ async fn run_prompt_body(
                         biased;
                         _ = cancellation.cancelled() => 0,
                         _ = retry_cancellation.cancelled() => 1,
-                        () = &mut steering => 2,
+                        () = steering.wait() => 2,
                         _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => 2,
                     }
                 };
@@ -2486,6 +2485,7 @@ async fn run_prompt_body(
                 reviewer,
                 interaction,
                 queue,
+                &steering,
                 session_allowed_tools,
                 cancellation,
                 image_resize_options(provider, auto_resize_images),
@@ -2573,6 +2573,13 @@ async fn run_prompt_body(
                     arguments_error,
                 })?;
 
+                if steering.is_steered() {
+                    tool_result_values.push(turn_output::finish_steered_call(
+                        call, messages, persist, sink,
+                    )?);
+                    continue;
+                }
+
                 if call.name == "goal" && call.input["action"] != "get" && request_goal_changed() {
                     let content = "The user changed the goal during this request. The previous goal state is stale. The get action returns the current goal.".to_owned();
                     sink(AgentEvent::ToolCallEnd {
@@ -2650,6 +2657,7 @@ async fn run_prompt_body(
                             biased;
                             () = lifetime.cancelled() => Err(cancelled()),
                             () = cancellation.cancelled() => Err(cancelled()),
+                            () = steering.wait() => return None,
                             authorized = tools::authorize(
                                 call,
                                 tool_dir,
@@ -2663,9 +2671,12 @@ async fn run_prompt_body(
                                 "The current session policy denied the browser action.",
                             )),
                         };
-                        match authorization {
+                        Some(match authorization {
                             Ok(authorized) => {
                                 authorized.observe_action(cancellation).await;
+                                if steering.is_steered() {
+                                    return None;
+                                }
                                 match serde_json::from_value::<Request>(
                                     authorized.call().input.clone(),
                                 ) {
@@ -2690,7 +2701,7 @@ async fn run_prompt_body(
                                 }
                             }
                             Err(error) => Err(error),
-                        }
+                        })
                     };
                     let result = crate::runtime::SessionGoalControl::while_running(
                         live_goals,
@@ -2707,6 +2718,13 @@ async fn run_prompt_body(
                         request_goal_id,
                         persist_review_usage,
                     )?;
+                    let Some(result) = result else {
+                        tool_clock.account(goal, Instant::now(), 0);
+                        tool_result_values.push(turn_output::finish_steered_call(
+                            call, messages, persist, sink,
+                        )?);
+                        continue;
+                    };
                     let (details, is_error) = match result {
                         Ok((reply, lifetime)) => {
                             let (details, observation) =
@@ -2753,7 +2771,11 @@ async fn run_prompt_body(
 
                     let started_at = Instant::now();
                     let mut tool_clock = GoalWorkClock::new(request_goal_id, started_at);
-                    let interaction = interaction.map(|client| client.for_tool_call(&call.id));
+                    let interaction = interaction.map(|client| {
+                        client
+                            .for_tool_call(&call.id)
+                            .with_permission_steering(&steering)
+                    });
                     let interaction = interaction.as_ref();
                     let generation = if call.input["action"] == "open" {
                         // Opening a grant always starts a new observation lifetime.
@@ -2762,7 +2784,7 @@ async fn run_prompt_body(
                         desktop.observation_generation()
                     };
                     let work = async {
-                        let output = match tools::authorize(
+                        let authorization = tools::authorize(
                             call,
                             tool_dir,
                             permissions,
@@ -2770,13 +2792,21 @@ async fn run_prompt_body(
                             session_allowed_tools,
                             cancellation,
                             reviewer,
-                        )
-                        .await
-                        {
+                        );
+                        let Some(authorization) = steering.before_dispatch(authorization).await
+                        else {
+                            return Ok(None);
+                        };
+                        if let Ok(authorized) = &authorization {
+                            authorized.observe_action(cancellation).await;
+                            if steering.is_steered() {
+                                return Ok(None);
+                            }
+                        }
+                        let output = match authorization {
                             Ok(authorized)
                                 if desktop_export && call.input["action"] == "export" =>
                             {
-                                authorized.observe_action(cancellation).await;
                                 match desktop
                                     .export_frame(
                                         &authorized.call().input,
@@ -2799,7 +2829,6 @@ async fn run_prompt_body(
                                 }
                             }
                             Ok(authorized) => {
-                                authorized.observe_action(cancellation).await;
                                 let input = &authorized.call().input;
                                 let reply = desktop
                                     .execute(
@@ -2831,17 +2860,23 @@ async fn run_prompt_body(
                                 false,
                             )?,
                         };
-                        Ok::<_, anyhow::Error>(output)
+                        Ok::<_, anyhow::Error>(Some(output))
                     };
-                    let (details, observation, is_error) =
-                        crate::runtime::SessionGoalControl::while_running(
-                            live_goals,
-                            Box::pin(work),
-                            |control| {
-                                tool_clock.apply_commands(control, goal, todos, persist_goal, sink)
-                            },
-                        )
-                        .await??;
+                    let result = crate::runtime::SessionGoalControl::while_running(
+                        live_goals,
+                        Box::pin(work),
+                        |control| {
+                            tool_clock.apply_commands(control, goal, todos, persist_goal, sink)
+                        },
+                    )
+                    .await??;
+                    let Some((details, observation, is_error)) = result else {
+                        tool_clock.account(goal, Instant::now(), 0);
+                        tool_result_values.push(turn_output::finish_steered_call(
+                            call, messages, persist, sink,
+                        )?);
+                        continue;
+                    };
                     match call.input["action"].as_str() {
                         Some("open" | "close" | "select" | "act" | "invoke") => {
                             desktop_frame = None;
@@ -2906,20 +2941,27 @@ async fn run_prompt_body(
                     );
                     let search = match crate::runtime::SessionGoalControl::while_running(
                         live_goals,
-                        Box::pin(authorization),
+                        Box::pin(steering.before_dispatch(authorization)),
                         |control| {
                             tool_clock.apply_commands(control, goal, todos, persist_goal, sink)
                         },
                     )
                     .await?
                     {
-                        Ok(authorized) => search_and_load_tools(
+                        None => {
+                            tool_clock.account(goal, Instant::now(), 0);
+                            tool_result_values.push(turn_output::finish_steered_call(
+                                call, messages, persist, sink,
+                            )?);
+                            continue;
+                        }
+                        Some(Ok(authorized)) => search_and_load_tools(
                             &authorized.call().input,
                             &mut tool_specs,
                             &request_tool_names,
                             &catalog.deferred,
                         ),
-                        Err(error) => Err(error.context("tool permission error")),
+                        Some(Err(error)) => Err(error.context("tool permission error")),
                     };
                     let (content, loaded, is_error) = match search {
                         Ok((content, loaded)) => (content, loaded, false),
@@ -3005,6 +3047,7 @@ async fn run_prompt_body(
                         reviewer,
                         interaction,
                         queue,
+                        steering: &steering,
                         session_allowed_tools,
                         mcp,
                         goal: &mut tool_goal,

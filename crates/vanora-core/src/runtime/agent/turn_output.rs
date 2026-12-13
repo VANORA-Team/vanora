@@ -147,6 +147,34 @@ pub(crate) fn synthetic_interrupted_tool_result(call: &ToolCall, content: String
     tool_result_message(call, content, true, None)
 }
 
+/// Close the already emitted start event without entering the abort lifecycle.
+pub(super) fn finish_steered_call<P, F>(
+    call: &ToolCall,
+    messages: &mut Vec<Message>,
+    persist: &mut P,
+    sink: &mut F,
+) -> Result<Value>
+where
+    P: FnMut(&Message) -> Result<()> + ?Sized,
+    F: FnMut(AgentEvent) -> Result<()> + ?Sized,
+{
+    let content = crate::runtime::tools::STEERED_BEFORE_DISPATCH.to_owned();
+    sink(AgentEvent::ToolCallEnd {
+        id: call.id.clone(),
+        name: call.name.clone(),
+        content: content.clone(),
+        is_error: true,
+        details: None,
+        duration_ms: None,
+    })?;
+    append_tool_result_message(
+        messages,
+        synthetic_interrupted_tool_result(call, content),
+        persist,
+        sink,
+    )
+}
+
 fn tool_result_message_with_blocks(
     call: &ToolCall,
     content: String,

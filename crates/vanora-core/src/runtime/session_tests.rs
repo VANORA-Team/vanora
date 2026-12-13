@@ -6,6 +6,7 @@ use super::*;
 #[cfg(test)]
 mod session_initialization_tests {
     use super::*;
+    use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
     use crate::runtime::storage::transcript::SessionEntry;
     use serde_json::json;
 
@@ -41,10 +42,90 @@ mod session_initialization_tests {
         }
     }
 
+    fn tool_session(
+        root: &Path,
+        mode: ToolExecutionMode,
+        responses: Vec<MockResponse>,
+    ) -> Result<(AgentSession, Arc<MockTransport>)> {
+        let transport = MockTransport::with_responses(responses);
+        let mut config = run_config(root);
+        config.provider = "groq".parse()?;
+        config.api = Some(ProviderApi::OpenAiCompletions);
+        config.permission_preset = Some(PermissionPreset::FullAccess);
+        config.tool_execution_mode = mode;
+        config.request_options.http_transport = Some(transport.clone());
+        Ok((AgentSession::new(config)?, transport))
+    }
+
+    fn completion(delta: Value) -> MockResponse {
+        let reason = if delta.get("tool_calls").is_some() {
+            "tool_calls"
+        } else {
+            "stop"
+        };
+        let chunk = json!({"id":"fixture-tool","object":"chat.completion.chunk","model":"gpt-4o-mini",
+            "choices":[{"index":0,"delta":delta,"finish_reason":reason}]});
+        MockResponse::new(200, format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+    }
+
+    fn call_tool(id: &str, name: &str, input: Value) -> MockResponse {
+        completion(
+            json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{
+                "name":name,"arguments":input.to_string()
+            }}]}),
+        )
+    }
+
+    #[tokio::test]
+    async fn steering_after_generation_skips_serial_mutations() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (mut session, transport) = tool_session(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            vec![
+                call_tool(
+                    "old",
+                    "write",
+                    json!({"path":"old.txt","content":"obsolete"}),
+                ),
+                completion(json!({"content":"Revised"})),
+            ],
+        )?;
+        let queue = session.queue_handle();
+        let mut events = Vec::new();
+        session
+            .prompt("Write a file".into(), &mut |event| {
+                match event {
+                    AgentEvent::MessageEnd { message } if message["stopReason"] == "toolUse" => {
+                        queue.steer("Do not write");
+                    }
+                    AgentEvent::ToolCallStart { id, .. } => events.push((id, None)),
+                    AgentEvent::ToolCallEnd { id, is_error, .. } => {
+                        events.push((id, Some(is_error)))
+                    }
+                    AgentEvent::AgentCancelled => panic!("steering cancelled the run"),
+                    _ => {}
+                }
+                Ok(())
+            })
+            .await?;
+        assert!(!directory.path().join("old.txt").exists());
+        assert_eq!(events, [("old".into(), None), ("old".into(), Some(true))]);
+        let request = transport.request_body(1);
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|m| m["tool_call_id"] == "old")
+                .count(),
+            1
+        );
+        assert_eq!(messages.last().unwrap()["content"], "Do not write");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn compact_tools_load_for_the_next_request_and_survive_resume() -> Result<()> {
-        use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
-
         fn response(blocks: &[Value], stop_reason: &str) -> MockResponse {
             fn event(kind: &str, value: Value) -> String {
                 format!("event: {kind}\ndata: {value}\n\n")

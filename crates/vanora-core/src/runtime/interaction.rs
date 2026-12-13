@@ -8,7 +8,7 @@ use std::sync::{
 use anyhow::{Result, anyhow};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
-use crate::runtime::queue::{AgentQueueHandle, BackgroundInputSender};
+use crate::runtime::queue::{AgentQueueHandle, BackgroundInputSender, SteeringSignal};
 
 const MAX_INTERACTION_ID: u64 = (1 << 53) - 1;
 
@@ -29,6 +29,7 @@ pub struct InteractionClient {
     host_coordination: Option<Arc<AtomicBool>>,
     subagent_step: Option<crate::runtime::subagent_runtime::StepProgress>,
     tool_call_id: Option<Arc<str>>,
+    permission_steering: SteeringSignal,
     background: bool,
     submission_ref: Option<Arc<str>>,
     multi_user: Option<Arc<crate::runtime::multi_user::MultiUserContext>>,
@@ -167,6 +168,7 @@ impl InteractionClient {
                 host_coordination: None,
                 subagent_step: None,
                 tool_call_id: None,
+                permission_steering: SteeringSignal::default(),
                 background: false,
                 submission_ref: None,
                 multi_user: None,
@@ -242,6 +244,7 @@ impl InteractionClient {
     /// foreground turn completion does not discard its pending approvals.
     pub fn for_background(&self) -> Self {
         let mut client = self.blocking_only();
+        client.permission_steering = SteeringSignal::default();
         client.background = true;
         client
     }
@@ -253,6 +256,7 @@ impl InteractionClient {
         let mut client = self.blocking_only();
         client.subagent_step = step.cloned();
         client.tool_call_id = None;
+        client.permission_steering = SteeringSignal::default();
         client
     }
 
@@ -262,6 +266,13 @@ impl InteractionClient {
             client.tool_call_id = Some(Arc::from(id));
         }
         client
+    }
+
+    /// Some tools request permission only after resolving a concrete target,
+    /// such as the language server to start or the desktop to share.
+    pub(crate) fn with_permission_steering(mut self, steering: &SteeringSignal) -> Self {
+        self.permission_steering = steering.clone();
+        self
     }
 
     /// Post questions and deliver their answers as a later input to the session.
@@ -295,7 +306,14 @@ impl InteractionClient {
 
     /// Send an interaction to the frontend and wait for its response.
     pub async fn request(&self, kind: InteractionKind) -> Result<InteractionResponse> {
-        let (response, _) = self.request_authored(kind).await?;
+        let (response, _) = if matches!(kind, InteractionKind::Permission { .. }) {
+            self.permission_steering
+                .before_dispatch(self.request_authored(kind))
+                .await
+                .ok_or_else(|| anyhow!(crate::runtime::tools::STEERED_BEFORE_DISPATCH))??
+        } else {
+            self.request_authored(kind).await?
+        };
         Ok(response)
     }
 

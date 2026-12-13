@@ -9,6 +9,12 @@ use serde_json::json;
 
 #[tokio::test]
 async fn parallel_read_finishes_while_bash_waits_for_permission() {
+    for steer in [false, true] {
+        finish_parallel_approval(steer).await;
+    }
+}
+
+async fn finish_parallel_approval(steer: bool) {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     std::fs::write(root.join("fixture.txt"), "readable before approval").unwrap();
@@ -46,8 +52,24 @@ async fn parallel_read_finishes_while_bash_waits_for_permission() {
     let mut messages = Vec::new();
     let mut tool_results = Vec::new();
     let cancellation = CancellationToken::new();
+    let queue = AgentQueueHandle::new_detached();
+    let _run = queue
+        .start(
+            crate::runtime::queue::QueueRunState::Prompt,
+            cancellation.clone(),
+        )
+        .unwrap();
+    let steering = AgentQueueHandle::watch_steering(Some(&queue));
     let mut persist = |_: &Message| Ok(());
-    let mut sink = |event| Ok(events.send(event)?);
+    let mut active = HashSet::new();
+    let mut sink = |event| {
+        match &event {
+            AgentEvent::ToolCallStart { id, .. } => assert!(active.insert(id.clone())),
+            AgentEvent::ToolCallEnd { id, .. } => assert!(active.remove(id)),
+            _ => {}
+        }
+        Ok(events.send(event)?)
+    };
 
     tokio::time::timeout(Duration::from_secs(5), async {
         let batch = execute_parallel_tool_batch(
@@ -60,7 +82,8 @@ async fn parallel_read_finishes_while_bash_waits_for_permission() {
             &mut permissions,
             None,
             Some(&interaction),
-            None,
+            Some(&queue),
+            &steering,
             &mut grants,
             &cancellation,
             None,
@@ -99,14 +122,27 @@ async fn parallel_read_finishes_while_bash_waits_for_permission() {
                     }
                 }
             }
+            if steer {
+                // Queue a reply in the same poll as the steer. Even a reply already
+                // in transit must not allow either pending command to start.
+                queue.steer("Change direction");
+            }
+            let id = request.id();
             request
                 .respond(InteractionResponse::Permission(
                     PermissionDecision::AllowSession,
                 ))
                 .unwrap();
+            id
         };
-        let (batch_result, ()) = tokio::join!(batch, frontend);
+        let (batch_result, id) = tokio::join!(batch, frontend);
         assert!(!batch_result.unwrap().0);
+        drop(interaction);
+        if steer {
+            assert!(
+                matches!(receiver.recv().await, Some(InteractionEvent::Withdrawn(n)) if n == id)
+            );
+        }
     })
     .await
     .expect("the independent read or the session grant was blocked");
@@ -122,12 +158,14 @@ async fn parallel_read_finishes_while_bash_waits_for_permission() {
         results,
         [
             ("invalid", true),
-            ("first", false),
+            ("first", steer),
             ("read", false),
-            ("last", false)
+            ("last", steer)
         ],
         "{messages:?}"
     );
+    assert!(active.is_empty());
+    assert_eq!(grants.is_empty(), steer);
 }
 
 #[tokio::test]
@@ -172,6 +210,7 @@ async fn parallel_batch_coerces_arguments_and_aborts_skipped_calls_with_operatio
     let mut sink = |event| Ok(events.send(event)?);
 
     let (cancelled, _) = {
+        let steering = SteeringSignal::default();
         let batch = execute_parallel_tool_batch(
             &calls,
             &tool_names,
@@ -183,6 +222,7 @@ async fn parallel_batch_coerces_arguments_and_aborts_skipped_calls_with_operatio
             None,
             Some(&interaction),
             None,
+            &steering,
             &mut session_allowed,
             &cancellation,
             None,
@@ -363,6 +403,7 @@ async fn parallel_tool_batch_invokes_plugin_tool_call_and_tool_result_hooks() {
         None,
         None,
         None,
+        &SteeringSignal::default(),
         &mut grants,
         &cancellation,
         None,
