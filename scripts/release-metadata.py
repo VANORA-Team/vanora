@@ -37,7 +37,7 @@ def stage(destination, *, termux=None):
     install_license(
         "crates/vanora-core/src/runtime/storage/transcript/LICENSE", licenses / "vanora-session.txt"
     )
-    install_license("crates/vanora/assets/lovely-mermaid.LICENSE", licenses / "lovely-mermaid.txt")
+    install_license("crates/vanora-tui/assets/lovely-mermaid.LICENSE", licenses / "lovely-mermaid.txt")
 
     commit = revision("HEAD")
     build = "python3 scripts/build-release.py"

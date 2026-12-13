@@ -8,22 +8,14 @@ version.workspace = true
 agent-client-protocol.workspace = true
 agent-sandbox.workspace = true
 anyhow.workspace = true
-axum.workspace = true
-base64.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 fs2.workspace = true
 gethostname.workspace = true
 if-addrs.workspace = true
-image.workspace = true
-indexmap.workspace = true
 log.workspace = true
-palette.workspace = true
-ratatui.workspace = true
 rcgen.workspace = true
-regex.workspace = true
 reqwest = { workspace = true, features = ["multipart", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
-rquickjs.workspace = true
 rustls = { workspace = true, features = ["tls12"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
@@ -31,22 +23,17 @@ sha2.workspace = true
 tempfile.workspace = true
 time.workspace = true
 tokio = { workspace = true, features = ["fs", "sync"] }
-tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 toml.workspace = true
-unicode-segmentation.workspace = true
-unicode-width.workspace = true
 url.workspace = true
-uuid.workspace = true
 vanora-core.workspace = true
-vanora-tui-sdk.workspace = true
+vanora-tui.workspace = true
 zstd.workspace = true
 
-[target.'cfg(not(target_os = "android"))'.dependencies]
-arboard.workspace = true
-
 [dev-dependencies]
+axum.workspace = true
 dunce.workspace = true
 futures-util.workspace = true
+image.workspace = true
 portable-pty.workspace = true
 rusqlite.workspace = true
 shell-words.workspace = true

@@ -148,7 +148,7 @@ _[TUI 插件](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [示例](exa
 
 ## 一套 Rust 运行时，_驱动所有入口_。
 
-根 Cargo 工作区有三个成员。默认应用 `vanora` 提供 CLI 和终端界面。两者共用 `vanora-core` 的会话 API、服务端和 IM 桥接。`vanora-plugin-sdk` 提供插件接口。产品构建使用根目录的 `Cargo.lock`、精确锁定的直接依赖版本和三个固定版本的 Git 子模块，TLS 使用 `ring`。[插件与适配器示例](examples/Cargo.toml) 使用自己的工作区和锁文件。
+根 Cargo 工作区有四个成员。默认应用 `vanora` 提供 CLI，通过 `vanora-tui` 提供交互界面。两者共用 `vanora-core` 的会话 API、服务端和 IM 桥接。`vanora-plugin-sdk` 提供插件接口。产品构建使用根目录的 `Cargo.lock`、精确锁定的直接依赖版本和三个固定版本的 Git 子模块，TLS 使用 `ring`。[插件与适配器示例](examples/Cargo.toml) 使用自己的工作区和锁文件。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />
@@ -159,7 +159,7 @@ _[TUI 插件](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [示例](exa
 | 分层 | 代码 |
 | :--- | :--- |
 | **核心运行时与 CLI** | [`vanora`](crates/vanora)（`src/cli`：无头 CLI、JSON 模式、RPC 模式；`src/main.rs` 为入口） · [`vanora-core` 共享运行时](crates/vanora-core/src/runtime)，包含[会话记录与持久任务存储](crates/vanora-core/src/runtime/storage) · [`protocol`](crates/vanora-core/src/protocol) |
-| **终端界面** | [`vanora`](crates/vanora/src/tui)（`src/tui`） · [Teahouse](crates/teahouse) *（子模块）* |
+| **终端界面** | [`vanora-tui`](crates/vanora-tui) · [Teahouse](crates/teahouse) *（子模块）* |
 | **沙箱与界面控制** | `vanora-sandbox` *（子模块）* · [`browser_use`](crates/vanora-core/src/browser_use) · [`computer_use`](crates/vanora-core/src/computer_use) |
 | **服务端、远程会话与 IM** | [`src/server`](crates/vanora-core/src/server) · [`remote`](crates/vanora-core/src/remote) · [`im`](crates/vanora-core/src/im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
 | **插件** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`wasm_host`](crates/vanora-core/src/wasm_host) · `tenon` *（子模块）* |

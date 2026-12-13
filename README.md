@@ -151,7 +151,7 @@ _[TUI plugins](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [Examples](
 
 ## One shared Rust runtime, _every surface_.
 
-The root Cargo workspace has three members. The default application, `vanora`, provides the CLI and TUI. Both use `vanora-core` for sessions, the server, and the IM bridge. Plugins use `vanora-plugin-sdk`. Product builds use the root `Cargo.lock`, exact direct dependency versions, `ring` for TLS, and three pinned Git submodules. [Plugin and adapter examples](examples/Cargo.toml) have their own workspace and lockfile.
+The root Cargo workspace has four members. The default application, `vanora`, provides the CLI and uses `vanora-tui` for interactive sessions. Both use `vanora-core` for sessions, the server, and the IM bridge. Plugins use `vanora-plugin-sdk`. Product builds use the root `Cargo.lock`, exact direct dependency versions, `ring` for TLS, and three pinned Git submodules. [Plugin and adapter examples](examples/Cargo.toml) have their own workspace and lockfile.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />
@@ -162,7 +162,7 @@ The root Cargo workspace has three members. The default application, `vanora`, p
 | Layer | Code |
 | :--- | :--- |
 | **Runtime & CLI** | [`vanora`](crates/vanora) (`src/cli`: headless CLI, JSON mode, RPC mode; `src/main.rs` entry) · [`vanora-core` runtime](crates/vanora-core/src/runtime), including [transcript and durable storage](crates/vanora-core/src/runtime/storage) · [`protocol`](crates/vanora-core/src/protocol) |
-| **Terminal UI** | [`vanora`](crates/vanora/src/tui) (`src/tui`) · [Teahouse](crates/teahouse) *(submodule)* |
+| **Terminal UI** | [`vanora-tui`](crates/vanora-tui) · [Teahouse](crates/teahouse) *(submodule)* |
 | **Sandbox & UI Control** | `vanora-sandbox` *(submodule)* · [`browser_use`](crates/vanora-core/src/browser_use) · [`computer_use`](crates/vanora-core/src/computer_use) |
 | **Server, Remote Sessions & IM** | [`src/server`](crates/vanora-core/src/server) · [`remote`](crates/vanora-core/src/remote) · [`im`](crates/vanora-core/src/im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
 | **Plugins** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`wasm_host`](crates/vanora-core/src/wasm_host) · `tenon` *(submodule)* |

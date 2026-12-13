@@ -1,0 +1,37 @@
+[package]
+name = "vanora-tui"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+image.workspace = true
+indexmap.workspace = true
+log.workspace = true
+palette.workspace = true
+ratatui.workspace = true
+regex.workspace = true
+rquickjs.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "sync"] }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+url.workspace = true
+uuid.workspace = true
+vanora-core.workspace = true
+vanora-tui-sdk.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+arboard.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

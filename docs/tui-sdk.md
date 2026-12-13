@@ -1,12 +1,12 @@
 # Teahouse TUI SDK
 
 `crates/teahouse` is a pinned Git submodule with its own Cargo manifest,
-lockfile, examples, and tests, consumed by the `vanora` package's TUI module
-(`crates/vanora/src/tui`) via a path dependency. The Cargo package is `teahouse`;
+lockfile, examples, and tests, consumed by `vanora-tui`
+(`crates/vanora-tui/src`) via a path dependency. The Cargo package is `teahouse`;
 Vanora keeps the `vanora-tui-sdk` dependency alias for its existing imports.
 
 The SDK provides terminal I/O, frame scheduling, a plain-text streaming
-transcript, and reusable widgets. `crates/vanora/src/tui` owns product-specific
+transcript, and reusable widgets. `crates/vanora-tui/src` owns product-specific
 session state, transcript and composer logic, slash commands, and the plugin
 host (see [TUI plugins](tui-plugins.md)).
 

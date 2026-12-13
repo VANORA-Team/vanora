@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vanora", "crates/vanora-core", "crates/vanora-plugin-sdk"]
+members = ["crates/vanora", "crates/vanora-core", "crates/vanora-tui", "crates/vanora-plugin-sdk"]
 default-members = ["crates/vanora"]
 exclude = ["examples", "crates/vanora-sandbox", "crates/teahouse", "crates/tenon"]
 resolver = "3"
@@ -81,6 +81,7 @@ tokio-tungstenite = "=0.29.0"
 webpki-roots = "=0.26.11"
 toml = "=0.8.23"
 vanora-core = { version = "=0.1.0", path = "crates/vanora-core" }
+vanora-tui = { version = "=0.1.0", path = "crates/vanora-tui" }
 vanora-tui-sdk = { package = "teahouse", version = "=0.1.0", path = "crates/teahouse" }
 wasm-encoder = "=0.263.0"
 wasmtime = { version = "=51.0.1", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "anyhow", "wat", "wit-parser"] }

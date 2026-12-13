@@ -6,7 +6,7 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 
 - The workspace uses Rust edition 2024 and inherits package versions from the
   root `Cargo.toml`. The root workspace contains `crates/vanora` (the default member),
-  `crates/vanora-core`, and `crates/vanora-plugin-sdk`.
+  `crates/vanora-core`, `crates/vanora-tui`, and `crates/vanora-plugin-sdk`.
   Keep `rust-toolchain.toml` and the CI toolchain on the same channel.
 - Pin dependencies exactly in `[workspace.dependencies]` and prefer
   `workspace = true` in member crates. Justify new dependencies or changes to
@@ -28,7 +28,7 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
 | `crates/vanora-core/src/runtime/storage` | JSONL session transcripts and the separate SQLite durable task journal |
 | `crates/vanora` | `vanora` binary: headless CLI, JSON mode, RPC mode, and the ratatui terminal UI |
 | `crates/vanora/src/cli` | CLI front end: argument parsing, headless modes, and process entry |
-| `crates/vanora/src/tui` | Terminal UI (ratatui + crossterm); `themes/` and `assets/` sit at the package root |
+| `crates/vanora-tui/src` | Terminal UI (ratatui + crossterm); `themes/` and `assets/` sit at the package root |
 | `crates/teahouse` | Teahouse: reusable terminal runtime, streamed transcript, and widgets |
 | `crates/vanora-core/src/server` | Server mode: HTTP/WebSocket API, session workers, durable runs |
 | `crates/vanora-core/src/remote` | Host discovery, pairing, bidirectional sessions, and task delegation |
@@ -59,12 +59,12 @@ Vanora is a Rust coding agent with a TUI, headless CLI, server, and IM bridge.
   terminal I/O, rendering, and widget primitives there. Keep Vanora session
   state, slash commands, plugin host APIs and examples, and product-specific
   panels in the main repository.
-- Define configurable application shortcuts in `crates/vanora/src/tui/keymap.rs`
+- Define configurable application shortcuts in `crates/vanora-tui/src/keymap.rs`
   and use the keymap when dispatching them.
 - `.merge-files` lists files that are merged across a rewrite and therefore need
   coordinated edits:
   `crates/vanora-core/src/runtime/permissions.rs`, `settings.rs`, `tools/mod.rs`, and
-  `crates/vanora/src/tui/{commands,input,mod}.rs`. Edit these deliberately; do not
+  `crates/vanora-tui/src/{commands,input,lib}.rs`. Edit these deliberately; do not
   restructure them casually.
 - Keep changes inside the workspace. `.git` internals and `.env` files are off
   limits. Keep credentials, local session state, and build output out of commits.
@@ -125,7 +125,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
   tests under `crates/<crate>/tests/`. Use offline fixtures, such as the provider
   in `crates/vanora/tests/local_sessions.rs`, for provider-dependent tests.
 - For TUI rendering changes, run
-  `cargo test --release -p vanora perf_bench -- --ignored --nocapture --test-threads=1`.
+  `cargo test --release -p vanora-tui perf_bench -- --ignored --nocapture --test-threads=1`.
 - Use `python3 scripts/build-release.py` to verify the release binary.
 
 ### CI
