@@ -1858,6 +1858,8 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
     });
     let mut empty_request = copy.clone();
     empty_request["additionalPermissions"] = placeholders.clone();
+    let mut inside = copy.clone();
+    inside["additionalPermissions"] = json!({"fileSystem":{"readRoots":[workspace]}});
     // A script discovers the same scope and needs its own approval even
     // when repeating an already approved command verbatim.
     let scripted = json!({"code": format!(
@@ -1917,6 +1919,7 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
             None,
             Some("invalid_request"),
         ),
+        ("inside", &inside, None, Some("policy_denied")),
         ("denied", &scripted, Some("deny"), Some("approval_denied")),
         (
             "replaced",
@@ -2032,6 +2035,7 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
             if let Some(code) = error {
                 assert!(text.contains(code), "{event}");
                 let detail = match id {
+                    "inside" => "use_default",
                     "explicit-empty" => "at least one resource",
                     "unscoped" => "with_additional_permissions",
                     "unknown" => "additionalPermissions.fileSystem.roots",

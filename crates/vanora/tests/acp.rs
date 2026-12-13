@@ -597,7 +597,7 @@ async fn editor_must_opt_in_to_review_additional_sandbox_permissions() {
             let expected = if enabled {
                 "approved-sdk-version"
             } else {
-                "approval_denied"
+                "capability_unavailable"
             };
             assert!(result["content"].to_string().contains(expected), "{result}");
             reply(&mut follow_up, vec![json!({"content":"Done"})], "stop").await;

@@ -1221,20 +1221,19 @@ async fn sandbox_escalation_requires_a_permission_prompt() {
             "justification": "inspect the host name"
         }),
     );
-    assert!(
-        authorize(
-            &call,
-            Path::new("."),
-            &mut permissions,
-            None,
-            &mut HashSet::new(),
-            &CancellationToken::new(),
-            None,
-        )
-        .await
-        .is_err(),
-        "escalation ran without an approval"
-    );
+    let unavailable = authorize(
+        &call,
+        Path::new("."),
+        &mut permissions,
+        None,
+        &mut HashSet::new(),
+        &CancellationToken::new(),
+        None,
+    )
+    .await
+    .err()
+    .expect("escalation ran without an approval");
+    assert!(unavailable.to_string().contains("capability_unavailable"));
 
     let (client, mut receiver) = InteractionClient::channel();
     let mut grants = HashSet::new();

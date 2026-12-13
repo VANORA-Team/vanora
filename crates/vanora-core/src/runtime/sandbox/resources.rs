@@ -773,13 +773,22 @@ impl ScopedGrant {
         let mut resources = authority.resources.clone();
         for path in read.iter().chain(&write) {
             ensure!(
-                !overlap(path, &authority.workspace_root)
-                    && !overlap(path, &authority.settings_file)
+                !within(path, &authority.workspace_root),
+                "policy_denied: {} is already inside the workspace; set sandboxPermissions=use_default and omit additionalPermissions",
+                path.display()
+            );
+            ensure!(
+                !within(&authority.workspace_root, path),
+                "policy_denied: {} contains the workspace; request only a directory outside it",
+                path.display()
+            );
+            ensure!(
+                !overlap(path, &authority.settings_file)
                     && !resources
                         .deny_read
                         .iter()
                         .any(|denied| overlap(path, denied)),
-                "policy_denied: directory overlaps the workspace or a protected resource"
+                "policy_denied: directory overlaps a protected resource"
             );
         }
         for path in &write {
@@ -810,7 +819,9 @@ impl ScopedGrant {
             }
             resources.domains.clone_from(&domains);
         }
-        Sandbox::probe(&authority.sdk_config(mode, &resources)?)?;
+        Sandbox::probe(&authority.sdk_config(mode, &resources)?).context(
+            "sandbox_unavailable: cannot start the sandbox with the requested resources",
+        )?;
         Ok(Self {
             authority,
             resources,

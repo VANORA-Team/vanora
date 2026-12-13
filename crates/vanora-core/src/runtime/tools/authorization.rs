@@ -72,7 +72,9 @@ async fn authorize_current(
     if let Some((command, resources)) = pending.scoped {
         let interaction = interaction
             .filter(|client| client.supports_sandbox_review())
-            .context("approval_denied: the client cannot review additional sandbox permissions")?;
+            .context(
+                "capability_unavailable: the client cannot review additional sandbox permissions",
+            )?;
         let cwd = root.to_path_buf();
         let snapshot = permissions.clone();
         let grant = tokio::task::spawn_blocking(move || {
@@ -113,6 +115,9 @@ async fn authorize_current(
         match reviewer.review(&request).await {
             ReviewDecision::Allow => return Ok((boundary, None)),
             ReviewDecision::Ask => {}
+            ReviewDecision::Deny if call.name == "bash" => {
+                bail!("approval_denied: automatic review denied the tool call")
+            }
             ReviewDecision::Deny => bail!("automatic review denied the tool call"),
         }
     }
@@ -152,7 +157,7 @@ fn check_authorization(
             || call.input.get("additionalPermissions").is_some())
     {
         bail!(
-            "write_stdin does not accept sandboxPermissions and uses the existing session permissions"
+            "invalid_request: write_stdin inherits the running command's permissions; omit sandboxPermissions and additionalPermissions"
         );
     }
     // A session or prefix grant can only cover a valid command.
@@ -269,10 +274,13 @@ fn check_authorization(
         boundary = Boundary::InsideSandbox;
     }
     let decision = decide(&permission_call, &permissions.context(boundary));
-    if scoped.is_some() {
-        if decision.action == DecisionAction::Deny {
-            bail!("policy_denied: {}", decision.reason);
+    if call.name == "bash" && decision.action == DecisionAction::Deny {
+        if permissions.sandbox_refusal.as_deref() == Some(decision.reason.as_str()) {
+            bail!("sandbox_unavailable: {}", decision.reason);
         }
+        bail!("policy_denied: {}", decision.reason);
+    }
+    if scoped.is_some() {
         if boundary != Boundary::InsideSandbox
             || !permissions.effective_axes().approval.asks_for_approval()
         {
@@ -408,8 +416,9 @@ async fn request_permission(
     prefix: Option<ProposedExecGrant>,
 ) -> Result<()> {
     let interaction = interaction.ok_or_else(|| {
+        let category = if call.name == "bash" { "capability_unavailable: " } else { "" };
         anyhow::anyhow!(
-            "tool {:?} requires permission ({reason}), but no interaction frontend is connected",
+            "{category}tool {:?} requires permission ({reason}), but no interaction frontend is connected",
             call.name
         )
     })?;
@@ -446,9 +455,17 @@ async fn request_permission(
             session_allowed_tools.insert(grant.key);
             Ok(())
         }
-        InteractionResponse::Permission(PermissionDecision::Deny) => Err(anyhow::Error::msg(
-            format!("user denied permission to run tool {:?}", call.name),
-        )),
+        InteractionResponse::Permission(PermissionDecision::Deny) => {
+            let category = if call.name == "bash" {
+                "approval_denied: "
+            } else {
+                ""
+            };
+            bail!(
+                "{category}user denied permission to run tool {:?}",
+                call.name
+            )
+        }
         InteractionResponse::Answer(_) | InteractionResponse::Answers(_) => {
             Err(anyhow::Error::msg(format!(
                 "permission request for tool {:?} received an answer",
