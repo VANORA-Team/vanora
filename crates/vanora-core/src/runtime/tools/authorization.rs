@@ -253,28 +253,51 @@ fn check_authorization(
         return Ok((Boundary::InsideSandbox, None));
     }
 
-    let workspace_path = if matches!(call.name.as_str(), "write" | "edit") {
-        call.input["path"].as_str().and_then(|path| {
-            workspace_relative_absolute_path(root, path).or_else(|| {
-                permissions
-                    .additional_workspace_roots
-                    .iter()
-                    .find_map(|root| workspace_relative_absolute_path(root, path))
-            })
-        })
+    // A patch carries its paths inside its own text, so every one of them has to
+    // reach the rules and the boundary: judging only a `path` argument that a
+    // patch does not have would let it write anywhere the rules allowed `write`.
+    let patch_paths = if call.name == crate::runtime::tools::APPLY_PATCH_TOOL_NAME {
+        let patch = call
+            .input
+            .get("input")
+            .and_then(Value::as_str)
+            .context("apply_patch requires the complete patch text in `input`")?;
+        Some(crate::runtime::apply_patch::affected_paths(patch)?)
+    } else {
+        None
+    };
+    let patch_policy_paths = patch_paths
+        .iter()
+        .flatten()
+        .map(|path| policy_path(root, permissions, path))
+        .collect::<Vec<_>>();
+    let workspace_path = if patch_paths.is_some() {
+        None
+    } else if matches!(call.name.as_str(), "write" | "edit") {
+        call.input["path"]
+            .as_str()
+            .and_then(|path| workspace_relative(root, permissions, path))
     } else {
         None
     };
     // Match workspace path rules against the same name for both spellings.
     // Keep the original call for execution and approval details.
     let policy_input = workspace_path.as_ref().map(|path| json!({"path": path}));
-    let permission_call =
-        PermissionCall::new(&call.name, policy_input.as_ref().unwrap_or(&call.input));
-    let mut boundary = permission_boundary(call, permissions);
-    if boundary == Boundary::OutsideSandbox
+    let permission_call = if patch_paths.is_some() {
+        PermissionCall::with_paths(&call.name, &call.input, &patch_policy_paths)
+    } else {
+        PermissionCall::new(&call.name, policy_input.as_ref().unwrap_or(&call.input))
+    };
+    let mut boundary = if patch_paths.is_some() {
+        patch_boundary(&call.id, &patch_policy_paths, permissions)
+    } else {
+        permission_boundary(call, permissions)
+    };
+    if patch_paths.is_none()
+        && boundary == Boundary::OutsideSandbox
         && workspace_path
             .as_deref()
-            .is_some_and(|path| !names_project_config(path))
+            .is_some_and(|path| !names_project_config(Path::new(path)))
     {
         boundary = Boundary::InsideSandbox;
     }
@@ -302,11 +325,19 @@ fn check_authorization(
         && let Some(checkout) = &permissions.host_task_checkout
         && classify_tool(&call.name, &call.input) == ToolCapability::FileWrite
     {
-        if !call
-            .input
-            .get("path")
-            .and_then(Value::as_str)
-            .is_some_and(|path| task_path_within_checkout(root, checkout, path))
+        let single_path = policy_path(
+            root,
+            permissions,
+            call.input["path"].as_str().unwrap_or_default(),
+        );
+        let written: &[String] = if patch_paths.is_some() {
+            &patch_policy_paths
+        } else {
+            std::slice::from_ref(&single_path)
+        };
+        if !written
+            .iter()
+            .all(|path| task_path_within_checkout(root, checkout, path))
         {
             bail!("Host task file writes must stay within the task workspace");
         }
@@ -314,6 +345,15 @@ fn check_authorization(
         boundary = Boundary::InsideSandbox;
     }
     let decision = decide(&permission_call, &permissions.context(boundary));
+    // An approval or denial has to name every file the patch would change.
+    let decision = if patch_paths.is_some() {
+        Decision {
+            reason: describe_patch_paths(&decision.reason, &patch_policy_paths),
+            ..decision
+        }
+    } else {
+        decision
+    };
     if call.name == "bash" && decision.action == DecisionAction::Deny {
         if permissions.sandbox_refusal.as_deref() == Some(decision.reason.as_str()) {
             bail!("sandbox_unavailable: {}", decision.reason);
@@ -575,6 +615,78 @@ fn permission_boundary(call: &ToolCall, permissions: &SessionPermissions) -> Bou
         }
         ToolCapability::Other => Boundary::OutsideSandbox,
     }
+}
+
+/// The path a permission rule matches: workspace-relative when the path names
+/// something inside the workspace, otherwise exactly what the caller wrote.
+fn policy_path(root: &Path, permissions: &SessionPermissions, path: &str) -> String {
+    workspace_relative(root, permissions, path).unwrap_or_else(|| path.to_owned())
+}
+
+/// The workspace-relative spelling of a path inside the workspace.
+///
+/// Absolute spellings get the same relative form so one rule selects both, and
+/// an outside path keeps no relative form at all.
+fn workspace_relative(root: &Path, permissions: &SessionPermissions, path: &str) -> Option<String> {
+    workspace_relative_absolute_path(root, path)
+        .or_else(|| {
+            permissions
+                .additional_workspace_roots
+                .iter()
+                .find_map(|root| workspace_relative_absolute_path(root, path))
+        })
+        .map(|relative| relative.to_string_lossy().into_owned())
+}
+
+/// The confinement a multi-file patch leaves: the strictest of its files.
+///
+/// Each path is judged exactly as a `write` to that path is judged, so a patch
+/// that reaches outside the workspace, into project configuration, or at a
+/// protected path cannot borrow the boundary of a file it also changes.
+fn patch_boundary(call_id: &str, paths: &[String], permissions: &SessionPermissions) -> Boundary {
+    paths
+        .iter()
+        .fold(Boundary::InsideSandbox, |strictest, path| {
+            let call = crate::runtime::model::ToolCall {
+                id: call_id.to_owned(),
+                name: "write".to_owned(),
+                input: json!({ "path": path }),
+                arguments_error: None,
+            };
+            let boundary = permission_boundary(&call, permissions);
+            if boundary_rank(boundary) > boundary_rank(strictest) {
+                boundary
+            } else {
+                strictest
+            }
+        })
+}
+
+fn boundary_rank(boundary: Boundary) -> u8 {
+    match boundary {
+        Boundary::InsideSandbox => 0,
+        Boundary::OutsideSandbox => 1,
+        Boundary::SandboxUnavailable => 2,
+        Boundary::ProtectedPath => 3,
+    }
+}
+
+/// Name every file a patch would change in the approval or denial text.
+fn describe_patch_paths(reason: &str, paths: &[String]) -> String {
+    const MAX_LISTED: usize = 32;
+    let mut text = format!("{reason} (patch files: ");
+    for (index, path) in paths.iter().take(MAX_LISTED).enumerate() {
+        if index > 0 {
+            text.push_str(", ");
+        }
+        text.push_str(path);
+    }
+    if paths.len() > MAX_LISTED {
+        use std::fmt::Write as _;
+        let _ = write!(text, ", and {} more", paths.len() - MAX_LISTED);
+    }
+    text.push(')');
+    text
 }
 
 /// A workspace-relative path with no `..` component stays inside the file

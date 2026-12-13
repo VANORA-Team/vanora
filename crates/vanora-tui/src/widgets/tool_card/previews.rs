@@ -58,6 +58,14 @@ pub(super) fn has_edit_diff(details: &Value) -> bool {
     details.get("editDiff").is_some() || details.get("diff").is_some()
 }
 
+/// Whether a tool-details value carries the per-file changes of an `apply_patch` call.
+pub(super) fn has_patch_files(details: &Value) -> bool {
+    details
+        .get("files")
+        .and_then(Value::as_array)
+        .is_some_and(|files| !files.is_empty())
+}
+
 /// The file body a write call carries, with the trailing blank lines trimmed.
 pub(super) fn write_content_lines(detail: &ToolCallDetails) -> Option<Vec<&str>> {
     let content = detail.input.get("content").and_then(Value::as_str)?;

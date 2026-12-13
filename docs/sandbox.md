@@ -65,11 +65,12 @@ host user and request approval before starting in sandboxed sessions (see
 
 ### Protected paths
 
-- Sandboxed commands and host-side `write` and `edit` tools cannot write to
-  `.git` or `.env`.
+- Sandboxed commands and the host-side `write`, `edit`, and `apply_patch` tools
+  cannot write to `.git` or `.env`.
 - `<workspace>/.vanora` is write-protected by default so sandboxed
   commands cannot alter project configuration.
-  Explicit `write`/`edit` calls to `.vanora` require outside-sandbox approval.
+  Explicit `write`, `edit`, or `apply_patch` calls to `.vanora` require
+  outside-sandbox approval.
   Vanora refuses writes through unapproved symlinks and writes to `.vanora`
   during delegated Host tasks.
 
@@ -162,9 +163,11 @@ Session permissions combine two independent axes:
 
 `danger-full-access` and separately approved `require_escalated` commands run
 outside sandbox confinement and sandbox network policy. Protected paths and
-explicit permission rules still apply. In `workspace-write`, `write` and `edit`
-accept relative or absolute paths inside the workspace; paths outside the
-workspace follow the approval policy.
+explicit permission rules still apply. In `workspace-write`, `write`, `edit`,
+and `apply_patch` accept relative or absolute paths inside the workspace; paths
+outside the workspace follow the approval policy. A patch is judged on every
+path it names, including both sides of a move, and rules written for `Write`
+or `Edit` select the files a patch changes.
 
 ### Presets
 

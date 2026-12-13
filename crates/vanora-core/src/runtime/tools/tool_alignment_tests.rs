@@ -238,6 +238,439 @@ async fn absolute_workspace_writes_and_edits_run_without_approval() -> Result<()
     Ok(())
 }
 
+/// Authorize and run one patch through the same entry points the agent loop uses.
+async fn run_patch(
+    root: &std::path::Path,
+    workspace: &ToolWorkspace,
+    permissions: &SessionPermissions,
+    patch: &str,
+) -> Result<ToolResult> {
+    let call = tool_call(
+        crate::runtime::tools::APPLY_PATCH_TOOL_NAME,
+        json!({"input": patch}),
+    );
+    let authorized = authorize_without_wait(&call, root, permissions, &HashSet::new())?
+        .context("the patch unexpectedly needs approval")?;
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let mcp = McpClientManager::empty(root.to_path_buf());
+    Ok(execute_parallel_tool(
+        authorized,
+        root,
+        workspace,
+        &executor,
+        None,
+        None,
+        &mcp,
+        &CancellationToken::new(),
+        None,
+        &mut |_| Ok(()),
+    )
+    .await)
+}
+
+#[tokio::test]
+async fn apply_patch_adds_updates_moves_and_deletes_in_one_call() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    fs::write(
+        root.join("main.rs"),
+        "fn main() {\n    let timeout = 30;\n}\n",
+    )?;
+    fs::write(root.join("old.rs"), "old\n")?;
+    fs::write(root.join("obsolete.rs"), "gone\n")?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let permissions = SessionPermissions::new(
+        PermissionPreset::FullAccess,
+        PermissionRules::empty(),
+        false,
+    );
+    let result = run_patch(
+        &root,
+        &workspace,
+        &permissions,
+        "*** Begin Patch\n\
+         *** Add File: config.rs\n\
+         +pub const TIMEOUT: u64 = 60;\n\
+         *** Update File: main.rs\n\
+         @@\n\
+         -    let timeout = 30;\n\
+         +    let timeout = 60;\n\
+         *** Update File: old.rs\n\
+         *** Move to: new.rs\n\
+         @@\n\
+         -old\n\
+         +new\n\
+         *** Delete File: obsolete.rs\n\
+         *** End Patch\n",
+    )
+    .await?;
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(
+        fs::read_to_string(root.join("config.rs"))?,
+        "pub const TIMEOUT: u64 = 60;\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("main.rs"))?,
+        "fn main() {\n    let timeout = 60;\n}\n"
+    );
+    assert_eq!(fs::read_to_string(root.join("new.rs"))?, "new\n");
+    assert!(!root.join("old.rs").exists());
+    assert!(!root.join("obsolete.rs").exists());
+    // The model-facing summary names every file, as Codex's does.
+    let details = result.details.context("the patch reports its files")?;
+    assert_eq!(details["applyPatch"]["added"], 1);
+    assert_eq!(details["applyPatch"]["modified"], 2);
+    assert_eq!(details["applyPatch"]["deleted"], 1);
+    assert_eq!(details["applyPatch"]["moved"], 1);
+    // A deleted file quotes the lines it removed, so the card can show them.
+    let deleted = details["files"]
+        .as_array()
+        .and_then(|files| files.iter().find(|file| file["path"] == "obsolete.rs"))
+        .context("the deleted file is reported")?;
+    assert_eq!(deleted["action"], "deleted");
+    assert_eq!(deleted["removedLines"], 1);
+    assert_eq!(deleted["diff"], "-gone");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_patch_move_keeps_the_files_mode() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let script = root.join("run.sh");
+    fs::write(&script, "#!/bin/sh\necho hi\n")?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let permissions = SessionPermissions::new(
+        PermissionPreset::FullAccess,
+        PermissionRules::empty(),
+        false,
+    );
+    let result = run_patch(
+        &root,
+        &workspace,
+        &permissions,
+        "*** Begin Patch\n\
+         *** Update File: run.sh\n\
+         *** Move to: bin/run.sh\n\
+         @@\n\
+         -echo hi\n\
+         +echo hello\n\
+         *** End Patch\n",
+    )
+    .await?;
+    assert!(!result.is_error, "{}", result.content);
+    // A copy-then-delete move would hand the destination the default mode.
+    let moved = root.join("bin/run.sh");
+    assert_eq!(fs::read_to_string(&moved)?, "#!/bin/sh\necho hello\n");
+    assert_eq!(fs::metadata(&moved)?.permissions().mode() & 0o777, 0o755);
+    assert!(!script.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn apply_patch_writes_nothing_when_one_hunk_does_not_match() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    fs::write(root.join("first.txt"), "one\n")?;
+    fs::write(root.join("second.txt"), "two\n")?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let permissions = SessionPermissions::new(
+        PermissionPreset::FullAccess,
+        PermissionRules::empty(),
+        false,
+    );
+    let result = run_patch(
+        &root,
+        &workspace,
+        &permissions,
+        "*** Begin Patch\n\
+         *** Update File: first.txt\n\
+         @@\n\
+         -one\n\
+         +ONE\n\
+         *** Update File: second.txt\n\
+         @@\n\
+         -missing\n\
+         +MISSING\n\
+         *** End Patch\n",
+    )
+    .await?;
+    assert!(result.is_error, "an unmatched hunk must fail the patch");
+    assert!(result.content.contains("second.txt"), "{}", result.content);
+    assert_eq!(fs::read_to_string(root.join("first.txt"))?, "one\n");
+    assert_eq!(fs::read_to_string(root.join("second.txt"))?, "two\n");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_patch_replaces_an_existing_file_like_codex() -> Result<()> {
+    // `Add File` writes the file a patch names, so it replaces one that is
+    // already there; the result says so instead of hiding it.
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    fs::write(root.join("keep.txt"), "keep\n")?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let permissions = SessionPermissions::new(
+        PermissionPreset::FullAccess,
+        PermissionRules::empty(),
+        false,
+    );
+    let result = run_patch(
+        &root,
+        &workspace,
+        &permissions,
+        "*** Begin Patch\n*** Add File: keep.txt\n+replaced\n*** End Patch\n",
+    )
+    .await?;
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(fs::read_to_string(root.join("keep.txt"))?, "replaced\n");
+    let details = result.details.context("the patch reports its files")?;
+    assert_eq!(details["files"][0]["replaced"], true);
+    assert!(
+        result.content.contains("(replaced an existing file)"),
+        "{}",
+        result.content
+    );
+    Ok(())
+}
+
+/// A frontend that keeps no unsaved buffers, so only its presence matters here.
+struct AttachedFrontend;
+
+impl crate::runtime::EditorBuffers for AttachedFrontend {
+    fn read_text<'a>(
+        &'a self,
+        _path: &'a std::path::Path,
+    ) -> crate::runtime::tool_fs::ToolFileSystemFuture<'a, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+}
+
+#[tokio::test]
+async fn a_patch_reports_whole_file_text_only_with_a_frontend() -> Result<()> {
+    for (attached, expected) in [(false, false), (true, true)] {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        fs::write(root.join("doc.txt"), "before\n")?;
+        let mut workspace = ToolWorkspace::local(&root)?;
+        if attached {
+            workspace.set_editor_buffers(Arc::new(AttachedFrontend));
+        }
+        let permissions = SessionPermissions::new(
+            PermissionPreset::FullAccess,
+            PermissionRules::empty(),
+            false,
+        );
+        let result = run_patch(
+            &root,
+            &workspace,
+            &permissions,
+            "*** Begin Patch\n\
+             *** Update File: doc.txt\n\
+             @@\n\
+             -before\n\
+             +after\n\
+             *** End Patch\n",
+        )
+        .await?;
+        assert!(!result.is_error, "{}", result.content);
+        let details = result.details.context("the patch reports its files")?;
+        let file = &details["files"][0];
+        assert_eq!(
+            file.get("oldText").and_then(Value::as_str),
+            expected.then_some("before\n"),
+            "attached: {attached}"
+        );
+        assert_eq!(
+            file.get("newText").and_then(Value::as_str),
+            expected.then_some("after\n"),
+            "attached: {attached}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_operations_on_one_file_apply_in_patch_order() -> Result<()> {
+    // Codex replays the patch in order, so a second entry for the same file
+    // continues from the first instead of reading the stale disk content.
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    fs::write(root.join("doc.txt"), "one\nthree\n")?;
+    fs::write(root.join("gone.txt"), "bye\n")?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let permissions = SessionPermissions::new(
+        PermissionPreset::FullAccess,
+        PermissionRules::empty(),
+        false,
+    );
+    let result = run_patch(
+        &root,
+        &workspace,
+        &permissions,
+        "*** Begin Patch\n\
+         *** Update File: doc.txt\n\
+         @@\n\
+         -one\n\
+         +two\n\
+         *** Update File: doc.txt\n\
+         @@\n\
+         -three\n\
+         +four\n\
+         *** Update File: gone.txt\n\
+         @@\n\
+         -bye\n\
+         +bye again\n\
+         *** Delete File: gone.txt\n\
+         *** End Patch\n",
+    )
+    .await?;
+    assert!(!result.is_error, "{}", result.content);
+    assert_eq!(fs::read_to_string(root.join("doc.txt"))?, "two\nfour\n");
+    assert!(!root.join("gone.txt").exists());
+    Ok(())
+}
+
+#[test]
+fn apply_patch_obeys_the_rules_that_guard_edit_and_write() -> Result<()> {
+    let rules = PermissionRules::from_value(&json!({
+        "deny": ["Edit(private/**)"],
+        "ask": ["Write(notes.txt)"],
+    }))?;
+    let permissions = SessionPermissions::new(PermissionPreset::AskForApproval, rules, true);
+    let root = std::path::Path::new(".");
+    let patch = |files: &str| {
+        tool_call(
+            crate::runtime::tools::APPLY_PATCH_TOOL_NAME,
+            json!({"input": files}),
+        )
+    };
+    let denied =
+        patch("*** Begin Patch\n*** Update File: private/gen.rs\n@@\n-a\n+b\n*** End Patch\n");
+    let error = match authorize_without_wait(&denied, root, &permissions, &HashSet::new()) {
+        Err(error) => error,
+        Ok(_) => panic!("an Edit deny rule must cover a patch"),
+    };
+    assert!(error.to_string().contains("private"), "{error}");
+
+    let asked = patch("*** Begin Patch\n*** Add File: notes.txt\n+x\n*** End Patch\n");
+    assert!(
+        authorize_without_wait(&asked, root, &permissions, &HashSet::new())?.is_none(),
+        "a Write ask rule must cover a patch"
+    );
+
+    // One allowed file does not buy the patch a denied neighbour.
+    let mixed = patch(
+        "*** Begin Patch\n\
+         *** Add File: src/ok.rs\n+x\n\
+         *** Delete File: .env\n\
+         *** End Patch\n",
+    );
+    let error = match authorize_without_wait(&mixed, root, &permissions, &HashSet::new()) {
+        Err(error) => error,
+        Ok(_) => panic!("a protected path in any operation must deny the patch"),
+    };
+    assert!(error.to_string().contains("protected"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn apply_patch_move_targets_are_checked_like_the_source() -> Result<()> {
+    let permissions = SessionPermissions::new(
+        PermissionPreset::AskForApproval,
+        PermissionRules::empty(),
+        false,
+    );
+    let call = tool_call(
+        crate::runtime::tools::APPLY_PATCH_TOOL_NAME,
+        json!({"input": "*** Begin Patch\n*** Update File: inside.rs\n*** Move to: ../escape.rs\n@@\n-a\n+b\n*** End Patch\n"}),
+    );
+    assert!(
+        authorize_without_wait(
+            &call,
+            std::path::Path::new("."),
+            &permissions,
+            &HashSet::new()
+        )?
+        .is_none(),
+        "moving a file out of the workspace needs approval"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_read_only_sandbox_denies_a_patch() -> Result<()> {
+    let permissions = SessionPermissions::from_axes(
+        PermissionAxes::new(SandboxMode::ReadOnly, ApprovalPolicy::Never),
+        PermissionRules::empty(),
+        false,
+    );
+    let call = tool_call(
+        crate::runtime::tools::APPLY_PATCH_TOOL_NAME,
+        json!({"input": "*** Begin Patch\n*** Add File: new.rs\n+x\n*** End Patch\n"}),
+    );
+    let error = match authorize_without_wait(
+        &call,
+        std::path::Path::new("."),
+        &permissions,
+        &HashSet::new(),
+    ) {
+        Err(error) => error,
+        Ok(_) => panic!("a read-only session must not patch files"),
+    };
+    assert!(error.to_string().contains("read-only"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn a_restricted_tool_list_can_still_name_the_patch_tool() -> Result<()> {
+    // A subagent that names `apply_patch` gets it; one that names only the
+    // exact-text tools does not silently gain the patch tool.
+    let patch_only = definitions_for(Some(
+        &[crate::runtime::tools::APPLY_PATCH_TOOL_NAME.to_owned()].into(),
+    ))?;
+    assert_eq!(patch_only.len(), 1);
+    assert_eq!(
+        patch_only[0].name,
+        crate::runtime::tools::APPLY_PATCH_TOOL_NAME
+    );
+    let exact_text = definitions_for(Some(&["write".to_owned()].into()))?;
+    assert!(
+        exact_text
+            .iter()
+            .all(|tool| tool.name != crate::runtime::tools::APPLY_PATCH_TOOL_NAME),
+        "naming write must not add apply_patch"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_patch_tool_offers_grammar_and_function_calling() -> Result<()> {
+    let spec = definitions()
+        .into_iter()
+        .find(|tool| tool.name == crate::runtime::tools::APPLY_PATCH_TOOL_NAME)
+        .context("the patch tool is part of the built-in catalog")?;
+    // A model with grammar tools streams the raw patch text into `input`.
+    let grammar = crate::runtime::tool_sampling::resolve_grammar_constrained_sampling(&spec, true)?
+        .context("a grammar-capable model uses the patch grammar")?;
+    assert_eq!(grammar.syntax, "lark");
+    assert_eq!(grammar.input_property, "input");
+    assert!(grammar.definition.contains("*** Begin Patch"));
+    assert!(grammar.definition.contains("*** End of File"));
+    // Every other model sends the same text in the same string property.
+    assert!(
+        crate::runtime::tool_sampling::resolve_grammar_constrained_sampling(&spec, false)?
+            .is_none()
+    );
+    assert_eq!(spec.input_schema["required"], json!(["input"]));
+    assert_eq!(spec.input_schema["properties"]["input"]["type"], "string");
+    Ok(())
+}
+
 #[test]
 fn absolute_workspace_writes_and_edits_keep_path_rules() -> Result<()> {
     let directory = tempfile::tempdir()?;

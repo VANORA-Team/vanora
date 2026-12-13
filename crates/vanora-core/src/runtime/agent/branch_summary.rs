@@ -125,6 +125,15 @@ struct FileOperations {
 impl FileOperations {
     fn record_tool_calls(&mut self, calls: &[crate::runtime::model::ToolCall]) {
         for call in calls {
+            if call.name == crate::runtime::tools::APPLY_PATCH_TOOL_NAME {
+                // A patch names its files inside the patch text, not in `path`.
+                if let Some(patch) = call.input.get("input").and_then(Value::as_str)
+                    && let Ok(paths) = crate::runtime::apply_patch::affected_paths(patch)
+                {
+                    self.edited.extend(paths);
+                }
+                continue;
+            }
             let Some(path) = call.input.get("path").and_then(Value::as_str) else {
                 continue;
             };

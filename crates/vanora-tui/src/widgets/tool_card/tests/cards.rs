@@ -193,6 +193,69 @@ fn a_copy_of_an_expanded_card_leaves_out_its_hide_button() {
 }
 
 #[test]
+fn a_patch_card_lists_every_changed_file() {
+    init_test_theme();
+    // The result text only repeats the file list, so the card paints the
+    // per-file records the tool returned instead.
+    let mut detail = with_output(
+        tool_detail(
+            "apply_patch",
+            json!({"input": "*** Begin Patch\n*** End Patch\n"}),
+        ),
+        "Success. Updated the following files:\nM src/main.rs",
+    );
+    detail.result_details = Some(json!({
+        "files": [
+            {
+                "path": "src/main.rs",
+                "action": "modified",
+                "addedLines": 1,
+                "removedLines": 1,
+                "diff": "@@\n-    let timeout = 30;\n+    let timeout = 60;"
+            },
+            {
+                "path": "src/config.rs",
+                "action": "added",
+                "addedLines": 1,
+                "removedLines": 0,
+                "diff": "+pub const TIMEOUT: u64 = 60;"
+            },
+            {
+                "path": "src/obsolete.rs",
+                "action": "deleted",
+                "addedLines": 0,
+                "removedLines": 0
+            }
+        ],
+        "applyPatch": {"added": 1, "modified": 1, "deleted": 1, "moved": 0, "operations": 3}
+    }));
+
+    let rows = card_texts(&render(&detail, true, false, 100, None, "Ctrl+O"));
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("[Patch: 3 file(s) · +2/−1 lines]")),
+        "{rows:?}"
+    );
+    for expected in [
+        "M src/main.rs",
+        "-    let timeout = 30;",
+        "+    let timeout = 60;",
+        "A src/config.rs",
+        "+pub const TIMEOUT: u64 = 60;",
+        "D src/obsolete.rs",
+    ] {
+        assert!(
+            rows.iter().any(|row| row.trim() == expected),
+            "{expected:?} missing from {rows:?}"
+        );
+    }
+    assert!(
+        !rows.iter().any(|row| row.contains("Success. Updated")),
+        "the file list is painted once: {rows:?}"
+    );
+}
+
+#[test]
 fn a_collapsed_card_never_prints_raw_details() {
     init_test_theme();
     let mut detail = tool_detail("bash", json!({}));

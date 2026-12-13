@@ -1,5 +1,6 @@
 //! Fixed built-in tool set used by the headless agent runtime.
 
+mod apply_patch;
 mod ask;
 mod authorization;
 mod bash;
@@ -32,8 +33,15 @@ pub(crate) use registry::{
 pub(crate) use web::{SearchSession, search_disabled_by_env};
 
 use self::{
-    bash::run_shell, edit::edit_file, find::find_files, grep::grep_files, ls::list_directory,
-    read::read_file, write::write_file, write_stdin::run_write_stdin,
+    apply_patch::{ApplyPatchOutput, WriteTargetPolicy, apply_patch_tool},
+    bash::run_shell,
+    edit::edit_file,
+    find::find_files,
+    grep::grep_files,
+    ls::list_directory,
+    read::read_file,
+    write::write_file,
+    write_stdin::run_write_stdin,
 };
 #[cfg(test)]
 use crate::runtime::subagents::discover_agent_catalog;
@@ -47,9 +55,9 @@ use crate::runtime::{
     mcp::McpClientManager,
     model::{PiInputContent, ToolCall},
     permissions::{
-        AutoReviewer, Boundary, DecisionAction, PermissionCall, PermissionRules, PlanState,
-        ReviewDecision, ReviewRequest, SessionPermissions, ToolCapability, classify_tool, decide,
-        is_protected_path,
+        AutoReviewer, Boundary, Decision, DecisionAction, PermissionCall, PermissionRules,
+        PlanState, ReviewDecision, ReviewRequest, SessionPermissions, ToolCapability,
+        classify_tool, decide, is_protected_path,
     },
     plugins::{PluginActions, PluginManager},
     provider::ThinkingLevel,
@@ -80,6 +88,9 @@ use tempfile::Builder as TempFileBuilder;
 pub(crate) use self::bash::{bash_desktop_session_id, run_rpc_bash};
 pub(crate) use self::schema_coerce::coerce_tool_arguments;
 pub(crate) use self::session_search::SESSION_SEARCH_TOOL_NAME;
+
+/// The native Codex-compatible multi-file patch tool.
+pub const APPLY_PATCH_TOOL_NAME: &str = "apply_patch";
 
 pub(crate) fn coerce_call_for_known_tool(
     call: &mut ToolCall,
@@ -1280,6 +1291,33 @@ async fn dispatch_stateless(
                         ordered_content: None,
                         codemode_value: None,
                     }),
+                    Err(error) => error_result(format!("tool error: {error:#}")),
+                },
+            );
+        }
+        APPLY_PATCH_TOOL_NAME => {
+            let policy = WriteTargetPolicy {
+                root,
+                boundary: authorized.boundary,
+                additional_roots: &authorized.additional_workspace_roots,
+                host_task_checkout: authorized.host_task_checkout.as_deref(),
+            };
+            return Some(
+                match apply_patch_tool(
+                    &call.input,
+                    &call.id,
+                    workspace,
+                    policy,
+                    cancellation,
+                    emit_event,
+                )
+                .await
+                {
+                    Ok(ApplyPatchOutput { content, details }) => {
+                        let mut result = ToolResult::text(content, false);
+                        result.details = Some(details);
+                        finalize_tool_result(result)
+                    }
                     Err(error) => error_result(format!("tool error: {error:#}")),
                 },
             );

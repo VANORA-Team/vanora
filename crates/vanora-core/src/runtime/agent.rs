@@ -24,7 +24,7 @@ pub(crate) use system_prompt::{
 };
 #[cfg(test)]
 pub(crate) use tool_catalog::current_model_tool_specs;
-pub(crate) use tool_catalog::{ModelToolCatalog, RequestTools};
+pub(crate) use tool_catalog::{EditToolPreference, ModelToolCatalog, RequestTools};
 
 use context::{
     CompactionGoalEvents, LiveContextUsage, OverflowRecoveryOutcome, compact_and_retry_overflow,
@@ -681,6 +681,7 @@ async fn run_prompt_body(
     let _team_run = _team_run.flatten();
     let catalog_allowlist =
         crate::runtime::browser_use::catalog_allowlist(allowed_tools, browser.is_some());
+    let (_, _, model_id) = provider.history_identity();
     let mut catalog = ModelToolCatalog::new(
         mcp,
         plugins,
@@ -688,6 +689,7 @@ async fn run_prompt_body(
         subagent_config.codemode_mode,
         session_search.is_some(),
         compact_tool_catalog,
+        EditToolPreference::for_model(model_id),
     )?;
     catalog.restrict_to_workspace(tool_workspace);
     if !permissions.action_review.enabled() {
@@ -3312,6 +3314,9 @@ async fn run_prompt_body(
 fn settles_before_cancel(call: &ToolCall) -> bool {
     match call.name.as_str() {
         "bash" | "write" | "edit" | "agent" => true,
+        // A patch holds every affected path's lock and may already have written
+        // part of the patch; dropping it would leave the writes unaccounted for.
+        name if name == crate::runtime::tools::APPLY_PATCH_TOOL_NAME => true,
         "write_stdin" => call.input.get("terminate").and_then(Value::as_bool) == Some(true),
         _ => false,
     }

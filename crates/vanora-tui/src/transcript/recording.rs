@@ -253,7 +253,9 @@ impl Transcript {
         let Some(detail) = self.tool_details.get_mut(&detail_id) else {
             return false;
         };
-        if detail.name != "edit" || detail.finished {
+        // A patch previews the changes it is about to write, exactly as an edit
+        // does, so the card shows the same files before and after the call.
+        if !matches!(detail.name.as_str(), "edit" | "apply_patch") || detail.finished {
             return false;
         }
         detail.preview_details = Some(details);

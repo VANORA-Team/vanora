@@ -285,6 +285,50 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             execution_mode: None,
         },
         ToolSpec {
+            name: super::APPLY_PATCH_TOOL_NAME.to_owned(),
+            description: concat!(
+                "Apply a Codex patch to one or more files. Send the complete patch as text in `input`, starting at '*** Begin Patch' and without code fences.\n",
+                "*** Begin Patch\n",
+                "*** Add File: src/config.rs\n",
+                "+pub const TIMEOUT: u64 = 60;\n",
+                "*** Update File: src/main.rs\n",
+                "@@ fn main\n",
+                "-    let timeout = 30;\n",
+                "+    let timeout = 60;\n",
+                "*** Update File: src/old.rs\n",
+                "*** Move to: src/new.rs\n",
+                "@@\n",
+                "-old\n",
+                "+new\n",
+                "*** Delete File: src/obsolete.rs\n",
+                "*** End Patch\n",
+                "Every Add File line starts with '+'. Each Update File hunk lists context lines (leading space), ",
+                "removed lines ('-') and added lines ('+'); hunks apply in file order and must match the file exactly. ",
+                "'@@ text' is a hint that starts the hunk after the next line containing `text`, and is ignored when no line contains it. ",
+                "'*** End of File' requires the hunk to end the file. ",
+                "A Move to is written before the old file is removed. Nothing is written unless the whole patch parses and every hunk matches, ",
+                "and every path follows the same rules as write and edit."
+            ).to_owned(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "input": {
+                        "type": "string",
+                        "description": "The complete patch, from '*** Begin Patch' through '*** End Patch'."
+                    }
+                },
+                "required": ["input"],
+                "additionalProperties": false
+            }),
+            constrained_sampling: Some(ConstrainedSampling::Grammar {
+                openai_lark: Some(
+                    crate::runtime::apply_patch::OPENAI_LARK_GRAMMAR.to_owned(),
+                ),
+                openai_regex: None,
+            }),
+            execution_mode: None,
+        },
+        ToolSpec {
             name: "write".to_owned(),
             description: "Create or overwrite a text file. Relative paths are resolved from the working directory. Automatically creates missing parent directories. Paths are subject to the current file access policy.".to_owned(),
             input_schema: json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}),

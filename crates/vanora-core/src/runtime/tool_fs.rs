@@ -362,6 +362,36 @@ pub trait ToolFileSystem: Send + Sync {
     /// Replace a file's contents.
     fn write<'a>(&'a self, path: &'a ToolPath, contents: Vec<u8>) -> ToolFileSystemFuture<'a, ()>;
 
+    /// Move a file, keeping its bytes and its mode.
+    ///
+    /// Callers resolve both paths for writing, prepare the destination's parent,
+    /// and hold both mutation locks. A backend that cannot move has to refuse:
+    /// falling back to a copy would silently drop the source's mode and leave
+    /// two copies when a delete fails.
+    fn rename<'a>(
+        &'a self,
+        _root: &'a ToolPath,
+        _from: &'a ToolPath,
+        _to: &'a ToolPath,
+        _cancellation: &'a CancellationToken,
+    ) -> ToolFileSystemFuture<'a, ()> {
+        Box::pin(async { bail!("this tool filesystem does not support moving files") })
+    }
+
+    /// Remove a regular file.
+    ///
+    /// A patch that deletes files must not half-apply, so a backend that cannot
+    /// delete has to refuse instead of leaving the file behind. Callers hold the
+    /// path's mutation lock and have already resolved the path for writing.
+    fn remove<'a>(
+        &'a self,
+        _root: &'a ToolPath,
+        _path: &'a ToolPath,
+        _cancellation: &'a CancellationToken,
+    ) -> ToolFileSystemFuture<'a, ()> {
+        Box::pin(async { bail!("this tool filesystem does not support deleting files") })
+    }
+
     /// Publish a new file of private bytes without replacing any existing entry.
     fn create_private<'a>(
         &'a self,

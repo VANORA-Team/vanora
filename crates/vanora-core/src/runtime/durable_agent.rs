@@ -362,6 +362,7 @@ impl Runtime {
             &state.mcp,
             state.tool_runtime.permissions.web_search.enabled(),
             state.tool_runtime.permissions.action_review.enabled(),
+            state.provider.history_identity().2,
         )?;
 
         // Durable executions have no interactive approval channel.
@@ -646,6 +647,7 @@ fn model_tool_specs(
     mcp: &mcp::McpClientManager,
     web_search_enabled: bool,
     action_review_enabled: bool,
+    model: &str,
 ) -> Result<agent::RequestTools> {
     let mut catalog = agent::ModelToolCatalog::new(
         mcp,
@@ -654,6 +656,7 @@ fn model_tool_specs(
         crate::runtime::CodeModeMode::On,
         false,
         false,
+        agent::EditToolPreference::for_model(model),
     )?;
     if !web_search_enabled {
         catalog.disable_web_search();
@@ -764,13 +767,14 @@ mod tests {
             &mcp,
             VanoraSettings::default().web_search_enabled,
             false,
+            "claude-sonnet-4",
         )?;
         assert_eq!(
             defaults.specs.iter().any(|tool| tool.name == "web_search"),
             !tools::search_disabled_by_env()
         );
 
-        let disabled = model_tool_specs(&[], &mcp, false, false)?;
+        let disabled = model_tool_specs(&[], &mcp, false, false, "claude-sonnet-4")?;
         assert!(disabled.specs.iter().any(|tool| tool.name == "web_fetch"));
         assert!(disabled.specs.iter().any(|tool| tool.name == "codemode"));
         assert!(disabled.specs.iter().all(|tool| tool.name != "web_search"));

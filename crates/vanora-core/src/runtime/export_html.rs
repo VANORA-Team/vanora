@@ -755,7 +755,8 @@ fn render_tool_result(html: &mut String, payload: &Value) {
             html.push_str("</p>");
         }
         if let Some(details) = details.filter(|details| !details.is_null()) {
-            let has_edit_diff = tool_name == Some("edit") && details.get("editDiff").is_some();
+            let has_edit_diff = (tool_name == Some("edit") && details.get("editDiff").is_some())
+                || (tool_name == Some("apply_patch") && details.get("files").is_some());
             if !has_edit_diff {
                 render_json_details(html, "Tool details", details);
             }
@@ -773,6 +774,7 @@ fn render_tool_result_text(
 ) {
     match tool_name.unwrap_or_default() {
         "edit" => render_edit_result(html, text, details),
+        "apply_patch" => render_patch_result(html, text, details),
         "bash" | "write_stdin" | "process" => {
             render_preformatted_tool_output(html, text, "shell-output")
         }
@@ -831,28 +833,89 @@ fn render_edit_result(html: &mut String, text: &str, details: Option<&Value>) {
         .or_else(|| edit_diff.get("diff"))
         .and_then(Value::as_str)
     {
-        html.push_str("<pre class=\"diff\">");
-        for (index, line) in diff.lines().enumerate() {
-            if index > 0 {
-                html.push('\n');
-            }
-            let class = match line.as_bytes().first() {
-                Some(b'+') => Some("diff-add"),
-                Some(b'-') => Some("diff-remove"),
-                Some(b' ') => Some("diff-context"),
-                _ => None,
-            };
-            if let Some(class) = class {
-                html.push_str("<span class=\"");
-                html.push_str(class);
-                html.push_str("\">");
-            }
-            push_ansi_text(html, line);
-            if class.is_some() {
-                html.push_str("</span>");
-            }
+        render_diff_block(html, diff);
+    }
+    if !text.is_empty() {
+        html.push_str("<p class=\"tool-success\">");
+        push_ansi_text(html, text);
+        html.push_str("</p>");
+    }
+}
+
+/// One unified-diff block, with the added, removed, and context rows classed.
+fn render_diff_block(html: &mut String, diff: &str) {
+    html.push_str("<pre class=\"diff\">");
+    for (index, line) in diff.lines().enumerate() {
+        if index > 0 {
+            html.push('\n');
         }
-        html.push_str("</pre>");
+        let class = match line.as_bytes().first() {
+            Some(b'+') => Some("diff-add"),
+            Some(b'-') => Some("diff-remove"),
+            Some(b' ') => Some("diff-context"),
+            _ => None,
+        };
+        if let Some(class) = class {
+            html.push_str("<span class=\"");
+            html.push_str(class);
+            html.push_str("\">");
+        }
+        push_ansi_text(html, line);
+        if class.is_some() {
+            html.push_str("</span>");
+        }
+    }
+    html.push_str("</pre>");
+}
+
+/// The rows of an `apply_patch` result: one summary, then each file's diff.
+fn render_patch_result(html: &mut String, text: &str, details: Option<&Value>) {
+    let Some(files) = details
+        .and_then(|details| details.get("files"))
+        .and_then(Value::as_array)
+    else {
+        render_preformatted_tool_output(html, text, "tool-output");
+        return;
+    };
+    let sum = |field: &str| -> u64 {
+        files
+            .iter()
+            .filter_map(|file| file.get(field).and_then(Value::as_u64))
+            .sum()
+    };
+    html.push_str("<p class=\"meta tool-summary\">Patch · ");
+    let _ = write!(
+        html,
+        "{} file(s) · <span class=\"diff-add\">+{}</span>/<span class=\"diff-remove\">-{}</span> lines</p>",
+        files.len(),
+        sum("addedLines"),
+        sum("removedLines")
+    );
+    for file in files {
+        let marker = match file.get("action").and_then(Value::as_str) {
+            Some("added") => "A",
+            Some("deleted") => "D",
+            _ => "M",
+        };
+        html.push_str("<p class=\"meta\">");
+        html.push_str(marker);
+        html.push_str(" <code>");
+        push_escaped(
+            html,
+            file.get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown path"),
+        );
+        html.push_str("</code>");
+        if let Some(target) = file.get("movedTo").and_then(Value::as_str) {
+            html.push_str(" → <code>");
+            push_escaped(html, target);
+            html.push_str("</code>");
+        }
+        html.push_str("</p>");
+        if let Some(diff) = file.get("diff").and_then(Value::as_str) {
+            render_diff_block(html, diff);
+        }
     }
     if !text.is_empty() {
         html.push_str("<p class=\"tool-success\">");

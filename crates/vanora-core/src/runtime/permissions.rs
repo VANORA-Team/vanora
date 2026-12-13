@@ -426,6 +426,7 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         }
         "workflow_directory" if input_action(input) == Some("read") => ToolCapability::ReadOnly,
         "write" | "edit" | "workflow_directory" => ToolCapability::FileWrite,
+        name if name == crate::runtime::tools::APPLY_PATCH_TOOL_NAME => ToolCapability::FileWrite,
         "bash" => ToolCapability::Shell,
         "write_stdin" => {
             if input.is_object()
@@ -495,11 +496,39 @@ pub enum Boundary {
 pub struct PermissionCall<'a> {
     pub name: &'a str,
     pub input: &'a Value,
+    /// Every path a single call affects, for tools that mutate more than one
+    /// file. Empty means the call's `path` argument is its only path.
+    paths: &'a [String],
 }
 
 impl<'a> PermissionCall<'a> {
     pub fn new(name: &'a str, input: &'a Value) -> Self {
-        Self { name, input }
+        Self {
+            name,
+            input,
+            paths: &[],
+        }
+    }
+
+    /// A call that affects several files, such as a multi-file patch.
+    pub fn with_paths(name: &'a str, input: &'a Value, paths: &'a [String]) -> Self {
+        Self { name, input, paths }
+    }
+
+    /// Every path this call affects, and none when it has no path argument.
+    ///
+    /// Path rules and the boundary checks have to see all of them: a tool that
+    /// names one path in `path` and more in its own arguments would otherwise
+    /// be judged on the first path only.
+    pub fn affected_paths(&self) -> impl Iterator<Item = &'a str> {
+        self.paths
+            .iter()
+            .map(String::as_str)
+            .chain(if self.paths.is_empty() {
+                self.path()
+            } else {
+                None
+            })
     }
 
     fn command(&self) -> Option<&'a str> {
@@ -665,6 +694,9 @@ impl RuleMatcher {
             "read" | "write" | "edit" => {
                 parse_path_rule(&tool.to_ascii_lowercase(), argument, text)
             }
+            "applypatch" | "apply_patch" => {
+                parse_path_rule(&tool.to_ascii_lowercase(), argument, text)
+            }
             "websearch" | "web_search" => {
                 let glob = GlobBuilder::new(argument)
                     .case_insensitive(true)
@@ -704,6 +736,13 @@ impl RuleMatcher {
                     || (tool == "process"
                         && (call.name.eq_ignore_ascii_case("bash")
                             || call.name.eq_ignore_ascii_case("write_stdin")))
+                    // A multi-file patch is the same file-write capability as
+                    // `write` and `edit`, so a rule naming either selects it
+                    // instead of leaving a deny or ask rule blind to patches.
+                    || (tool == "write" || tool == "edit")
+                        && call
+                            .name
+                            .eq_ignore_ascii_case(crate::runtime::tools::APPLY_PATCH_TOOL_NAME)
             }
             Self::BashPrefix(prefix) => {
                 (call.name.eq_ignore_ascii_case("bash")
@@ -725,11 +764,16 @@ impl RuleMatcher {
                         .is_some_and(|command| exec_prefix_matches(prefix, command, action))
             }
             Self::Path { tool, glob, .. } => {
-                call.name.eq_ignore_ascii_case(tool)
+                let tool_matches = call.name.eq_ignore_ascii_case(tool)
+                    || (matches!(tool.as_str(), "write" | "edit")
+                        && call
+                            .name
+                            .eq_ignore_ascii_case(crate::runtime::tools::APPLY_PATCH_TOOL_NAME));
+                tool_matches
                     && call
-                        .path()
-                        .and_then(normalize_rule_path)
-                        .is_some_and(|path| glob.is_match(&path))
+                        .affected_paths()
+                        .filter_map(normalize_rule_path)
+                        .any(|path| glob.is_match(&path))
             }
             Self::WebSearchQuery { matcher, .. } => {
                 call.name.eq_ignore_ascii_case("web_search")
@@ -1763,8 +1807,8 @@ pub(crate) fn decide_with_approval_kind(
         return Decision::deny("path is protected by permission policy");
     }
     if let Some(path) = call
-        .path()
-        .filter(|path| is_protected_path(Path::new(path)))
+        .affected_paths()
+        .find(|path| is_protected_path(Path::new(path)))
     {
         return Decision::deny(format!(
             "path {path:?} is protected by permission policy (.git or .env)"
@@ -1772,8 +1816,8 @@ pub(crate) fn decide_with_approval_kind(
     }
     if context.multi_user_privacy
         && let Some(path) = call
-            .path()
-            .filter(|path| crate::runtime::privacy::is_privacy_protected_path(Path::new(path)))
+            .affected_paths()
+            .find(|path| crate::runtime::privacy::is_privacy_protected_path(Path::new(path)))
     {
         return Decision::deny(format!(
             "path {path:?} is blocked by multi-user privacy policy (host credentials or private keys)"

@@ -31,12 +31,61 @@ pub(crate) fn current_model_tool_specs(
         codemode_mode,
         session_search_enabled,
         false,
+        // A helper for tests that do not model a specific agent's editing tools.
+        EditToolPreference::Replacements,
     )?;
     Ok(catalog
         .visible(messages, mcp, codemode_inline_budget, false, false, |_| {
             false
         })
         .specs)
+}
+
+/// Which file-editing tool a session's model is offered.
+///
+/// The Codex models were trained on the Codex patch format, so they are offered
+/// `apply_patch`. Every other model keeps the exact-text `edit` and `write`
+/// tools. Whether a model can use OpenAI's grammar form is a separate provider
+/// question: an unsupported provider sends the same tool as a plain function.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EditToolPreference {
+    ApplyPatch,
+    Replacements,
+}
+
+impl EditToolPreference {
+    /// Prefer the patch tool for the Codex and GPT-5 families.
+    pub(crate) fn for_model(model: &str) -> Self {
+        let id = model
+            .rsplit('/')
+            .next()
+            .unwrap_or(model)
+            .trim()
+            .to_ascii_lowercase();
+        if patch_trained_family(&id) {
+            Self::ApplyPatch
+        } else {
+            Self::Replacements
+        }
+    }
+}
+
+/// Whether a lowercase model id names a family trained on the patch format.
+///
+/// `gpt-5`, `gpt-5.3-codex` and `gpt-6.3-astra` are trained families; a version
+/// prefix only counts when the id ends there or continues with a separator, so
+/// a hypothetical `gpt-50` stays out.
+fn patch_trained_family(id: &str) -> bool {
+    let Some(version) = id.strip_prefix("gpt-") else {
+        return id.starts_with("codex");
+    };
+    ["5", "6"].iter().any(|major| {
+        version.strip_prefix(major).is_some_and(|rest| {
+            rest.chars()
+                .next()
+                .is_none_or(|next| matches!(next, '.' | '-' | '_'))
+        })
+    })
 }
 
 /// The two parts of a request's tool catalog are built from the same visibility rules.
@@ -65,6 +114,7 @@ impl ModelToolCatalog {
         codemode_mode: CodeModeMode,
         session_search_enabled: bool,
         compact: bool,
+        edit_tool: EditToolPreference,
     ) -> Result<Self> {
         let definitions =
             tools::definitions_for_with_plugins(allowed_tools, plugins, session_search_enabled)?;
@@ -95,12 +145,24 @@ impl ModelToolCatalog {
             pending_namespaces: mcp.pending_namespaces(allowed_tools),
         };
         let mut search = None;
+        // The model's preference decides the default, and an explicit tool list
+        // decides for itself: a session that names the patch tool gets it.
+        let patch_tool = edit_tool == EditToolPreference::ApplyPatch
+            || allowed_tools.is_some_and(|allowed| allowed.contains(tools::APPLY_PATCH_TOOL_NAME));
         for tool in definitions {
             match tool.name.as_str() {
                 "tool_search" => search = Some(tool),
                 crate::runtime::html_preview::TOOL_NAME => {}
                 "write_stdin" if compact => catalog.write_stdin = Some(tool),
                 "exit_plan_mode" if compact => catalog.exit_plan_mode = Some(tool),
+                // A model that was not trained on the patch format keeps the
+                // exact-text tools only; the tool stays out of the catalog
+                // entirely rather than being hidden at serialization time.
+                name if name == tools::APPLY_PATCH_TOOL_NAME => {
+                    if patch_tool {
+                        catalog.direct.push(tool);
+                    }
+                }
                 "read" | "bash" | "edit" | "write" | "grep" | "find" => catalog.direct.push(tool),
                 _ if plugins.is_some_and(|plugins| {
                     plugins
@@ -445,7 +507,15 @@ mod tests {
     #[test]
     fn compact_tools_follow_plan_goal_and_shell_session_state() -> Result<()> {
         let mcp = McpClientManager::empty(std::env::current_dir()?);
-        let catalog = ModelToolCatalog::new(&mcp, None, None, CodeModeMode::On, false, true)?;
+        let catalog = ModelToolCatalog::new(
+            &mcp,
+            None,
+            None,
+            CodeModeMode::On,
+            false,
+            true,
+            EditToolPreference::Replacements,
+        )?;
         let result = |tool: &str, status: &str| {
             tool_result_message_with_details(
                 &ToolCall {
@@ -472,9 +542,100 @@ mod tests {
     }
 
     #[test]
+    fn the_patch_tool_follows_the_models_editing_preference() -> Result<()> {
+        let mcp = McpClientManager::empty(std::env::current_dir()?);
+        let visible = |model: &str, compact: bool| -> Result<Vec<String>> {
+            let catalog = ModelToolCatalog::new(
+                &mcp,
+                None,
+                None,
+                CodeModeMode::On,
+                false,
+                compact,
+                EditToolPreference::for_model(model),
+            )?;
+            Ok(catalog
+                .visible(&[], &mcp, None, false, false, |_| false)
+                .specs
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect())
+        };
+        for model in [
+            "gpt-5",
+            "gpt-5.3-codex",
+            "gpt-6.3-astra",
+            "openai/gpt-5.4",
+            "codex-mini-latest",
+        ] {
+            for compact in [false, true] {
+                let names = visible(model, compact)?;
+                assert!(
+                    names.iter().any(|name| name == "apply_patch"),
+                    "{model} (compact: {compact}) must be offered the patch tool"
+                );
+                // The exact-text tools stay, so an existing workflow or path
+                // rule that names `edit` or `write` keeps working.
+                assert!(
+                    names.iter().any(|name| name == "edit")
+                        && names.iter().any(|name| name == "write"),
+                    "{model} keeps edit and write"
+                );
+            }
+        }
+        for model in [
+            "claude-sonnet-4.5",
+            "gpt-4o",
+            "gemini-2.5-pro",
+            "gpt-50-preview",
+            "mistral-large",
+        ] {
+            let names = visible(model, false)?;
+            assert!(
+                !names.iter().any(|name| name == "apply_patch"),
+                "{model} must not be offered the patch tool"
+            );
+        }
+        Ok(())
+    }
+
+    /// An explicit tool list is the user's decision, so it overrides the
+    /// model's default editing tools in both directions.
+    #[test]
+    fn an_explicit_tool_list_selects_the_patch_tool_on_any_model() -> Result<()> {
+        let mcp = McpClientManager::empty(std::env::current_dir()?);
+        let allowed = HashSet::from([tools::APPLY_PATCH_TOOL_NAME.to_owned()]);
+        let catalog = ModelToolCatalog::new(
+            &mcp,
+            None,
+            Some(&allowed),
+            CodeModeMode::On,
+            false,
+            false,
+            EditToolPreference::Replacements,
+        )?;
+        let names = catalog
+            .visible(&[], &mcp, None, false, false, |_| false)
+            .specs
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, [tools::APPLY_PATCH_TOOL_NAME]);
+        Ok(())
+    }
+
+    #[test]
     fn compact_catalog_finds_collaboration_tools_by_capability() -> Result<()> {
         let mcp = McpClientManager::empty(std::env::current_dir()?);
-        let catalog = ModelToolCatalog::new(&mcp, None, None, CodeModeMode::On, false, true)?;
+        let catalog = ModelToolCatalog::new(
+            &mcp,
+            None,
+            None,
+            CodeModeMode::On,
+            false,
+            true,
+            EditToolPreference::Replacements,
+        )?;
         for (query, expected) in [
             ("分别排查几个独立问题", "agent"),
             ("parallel investigations", "agent"),

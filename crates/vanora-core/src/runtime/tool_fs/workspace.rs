@@ -139,6 +139,15 @@ impl ToolWorkspace {
         }
     }
 
+    /// Whether a frontend consumes whole-file before/after text for its diff.
+    ///
+    /// An in-place editor is the signal: the tools that report such a diff only
+    /// do so when one is attached, which keeps file contents out of a transcript
+    /// that no frontend will render.
+    pub(crate) fn has_editor_buffers(&self) -> bool {
+        self.editor_buffers.is_some()
+    }
+
     pub(crate) fn set_editor_buffers(&mut self, editor: Arc<dyn EditorBuffers>) {
         self.editor_buffers = Some(editor);
     }
@@ -302,6 +311,25 @@ impl ToolWorkspace {
                 })
         };
         lock.lock_owned().await
+    }
+
+    /// Acquire several paths at once for one multi-file mutation.
+    ///
+    /// Locks are taken in a stable path order because two callers that hold one
+    /// lock each and then wait for the other's would deadlock. Duplicates are
+    /// dropped, so a patch that names a path twice takes one lock for it.
+    pub(crate) async fn lock_paths(
+        &self,
+        paths: &[ToolPath],
+    ) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+        let mut ordered = paths.iter().collect::<Vec<_>>();
+        ordered.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        ordered.dedup_by(|left, right| left.as_str() == right.as_str());
+        let mut guards = Vec::with_capacity(ordered.len());
+        for path in ordered {
+            guards.push(self.lock_path(path).await);
+        }
+        guards
     }
 }
 

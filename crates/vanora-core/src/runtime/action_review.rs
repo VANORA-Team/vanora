@@ -375,6 +375,7 @@ fn automatic_tool(name: &str) -> bool {
             | "ls"
             | "write"
             | "edit"
+            | crate::runtime::tools::APPLY_PATCH_TOOL_NAME
             | "web_search"
             | "web_fetch"
             | "agent"

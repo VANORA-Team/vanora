@@ -103,6 +103,57 @@ fn tool_output_notices(details: &Value, shown_lines: usize) -> Vec<String> {
     notices
 }
 
+/// The rows of an `apply_patch` result: one header, then each file's marker and diff.
+///
+/// One card shows every file the patch changed, so the header states the totals
+/// and each file keeps its own marker (`A`, `M`, `D`) and moved-to note.
+fn patch_detail_rows(files: &[Value]) -> Vec<Line<'static>> {
+    let sum = |field: &str| -> u64 {
+        files
+            .iter()
+            .filter_map(|file| file.get(field).and_then(Value::as_u64))
+            .sum()
+    };
+    let added = sum("addedLines");
+    let removed = sum("removedLines");
+    let mut lines = vec![text::line(vec![
+        text::span(
+            theme::fg("muted"),
+            format!("[Patch: {} file(s) · ", files.len()),
+        ),
+        text::span(theme::fg("toolDiffAdded"), format!("+{added}")),
+        text::span(theme::fg("muted"), "/"),
+        text::span(theme::fg("toolDiffRemoved"), format!("−{removed}")),
+        text::span(theme::fg("muted"), " lines]"),
+    ])];
+    for file in files {
+        let path = file.get("path").and_then(Value::as_str).unwrap_or("?");
+        let (marker, token) = match file.get("action").and_then(Value::as_str) {
+            Some("added") => ("A", "toolDiffAdded"),
+            Some("deleted") => ("D", "toolDiffRemoved"),
+            _ => ("M", "accent"),
+        };
+        let mut label = format!("{marker} {}", sanitize_single_line(path));
+        if let Some(target) = file.get("movedTo").and_then(Value::as_str) {
+            label.push_str(&format!(" → {}", sanitize_single_line(target)));
+        }
+        lines.push(text::line(vec![text::span(theme::fg(token), label)]));
+        if let Some(diff) = file.get("diff").and_then(Value::as_str) {
+            for line in diff.lines() {
+                let sanitized = sanitize_terminal_text(line);
+                let color = match line.as_bytes().first() {
+                    Some(b'+') => "toolDiffAdded",
+                    Some(b'-') => "toolDiffRemoved",
+                    Some(b' ') => "toolDiffContext",
+                    _ => "muted",
+                };
+                lines.push(text::line(vec![text::span(theme::fg(color), sanitized)]));
+            }
+        }
+    }
+    lines
+}
+
 /// pi's size format: `512B`, `50.0KB`, `1.5MB`.
 pub(crate) fn format_size(bytes: u64) -> String {
     if bytes < 1024 {
@@ -190,6 +241,14 @@ pub(super) fn tool_result_detail_rows(
     }
     for notice in tool_output_notices(details, shown_lines) {
         lines.push(warning_row(notice));
+    }
+
+    if let Some(files) = details
+        .get("files")
+        .and_then(Value::as_array)
+        .filter(|files| !files.is_empty())
+    {
+        lines.extend(patch_detail_rows(files));
     }
 
     if let Some(edit_diff) = details.get("editDiff") {

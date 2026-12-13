@@ -3,7 +3,7 @@
 use super::{ensure_target_not_protected, string_arg};
 use crate::runtime::{
     CancellationToken,
-    tool_fs::{ToolPath, ToolWorkspace},
+    tool_fs::{ToolFileSystem, ToolPath, ToolWorkspace},
 };
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -68,6 +68,10 @@ pub(super) fn editor_diff(path: &ToolPath, previous: Option<&str>, current: &str
         .then(|| json!({"path": path.as_str(), "oldText": previous, "newText": current}))
 }
 
+/// Write one already-resolved path while the caller keeps its mutation lock.
+///
+/// The lock is moved into a worker so it stays held until the write settles,
+/// whether or not the awaiting caller is dropped.
 pub(super) async fn write_file_with_guard(
     workspace: &ToolWorkspace,
     path: &crate::runtime::tool_fs::ToolPath,
@@ -82,29 +86,69 @@ pub(super) async fn write_file_with_guard(
     let cancellation = cancellation.clone();
     tokio::spawn(async move {
         let _write_guard = write_guard;
-        if cancellation.is_cancelled() {
-            bail!("Operation aborted");
-        }
-        if create_parent_directories {
-            file_system.prepare_write(&root, &path).await?;
-        } else {
-            // In-place edits must not recreate a vanished parent or follow a
-            // symlink swapped in after path resolution.
-            file_system.verify_write(&root, &path).await?;
-        }
-        if cancellation.is_cancelled() {
-            bail!("Operation aborted");
-        }
-        file_system
-            .write(&path, contents)
-            .await
-            .with_context(|| format!("write {}", path.as_str()))?;
-        if cancellation.is_cancelled() {
-            bail!("Operation aborted");
-        }
-        Ok(())
+        write_owned(
+            file_system,
+            root,
+            path,
+            contents,
+            create_parent_directories,
+            cancellation,
+        )
+        .await
     })
     .await
     .context("file write worker failed")??;
+    Ok(())
+}
+
+/// Write a resolved path for a caller that already holds every lock it needs.
+///
+/// `create_parent_directories` selects between creating a destination that may
+/// not exist yet and rechecking one that must, so an in-place rewrite cannot
+/// recreate a vanished parent or follow a symlink swapped in after resolution.
+pub(super) async fn write_resolved(
+    workspace: &ToolWorkspace,
+    path: &ToolPath,
+    contents: Vec<u8>,
+    create_parent_directories: bool,
+    cancellation: &CancellationToken,
+) -> Result<()> {
+    write_owned(
+        Arc::clone(&workspace.file_system),
+        workspace.root.clone(),
+        path.clone(),
+        contents,
+        create_parent_directories,
+        cancellation.clone(),
+    )
+    .await
+}
+
+async fn write_owned(
+    file_system: Arc<dyn ToolFileSystem>,
+    root: ToolPath,
+    path: ToolPath,
+    contents: Vec<u8>,
+    create_parent_directories: bool,
+    cancellation: CancellationToken,
+) -> Result<()> {
+    if cancellation.is_cancelled() {
+        bail!("Operation aborted");
+    }
+    if create_parent_directories {
+        file_system.prepare_write(&root, &path).await?;
+    } else {
+        file_system.verify_write(&root, &path).await?;
+    }
+    if cancellation.is_cancelled() {
+        bail!("Operation aborted");
+    }
+    file_system
+        .write(&path, contents)
+        .await
+        .with_context(|| format!("write {}", path.as_str()))?;
+    if cancellation.is_cancelled() {
+        bail!("Operation aborted");
+    }
     Ok(())
 }

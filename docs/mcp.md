@@ -195,8 +195,9 @@ rules cannot override a plan-mode refusal.
 
 ## Tool exposure
 
-Sessions default to `"toolExposure": "compact"`, exposing seven direct
-built-in tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `tool_search`)
+Sessions default to `"toolExposure": "compact"`, exposing direct built-in
+tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `tool_search`, plus
+`apply_patch` for models that edit with patches)
 and loading others via `tool_search` (by exact name or BM25 query over names,
 descriptions, parameter schemas, built-in capability summaries, and search aliases). `write_stdin` (active `bash` session),
 `exit_plan_mode` (plan mode), and `goal` (active goal) appear automatically.

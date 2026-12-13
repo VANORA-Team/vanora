@@ -462,6 +462,45 @@ fn tool_title_segments_with(
             segments.extend(limit(" (limit ", ")"));
             segments
         }
+        "apply_patch" => {
+            // The paths live inside the patch text, so the title reads the
+            // resolved file list the preview or result recorded instead.
+            let files = detail
+                .preview_details
+                .as_ref()
+                .and_then(|details| details.get("files"))
+                .or_else(|| {
+                    detail
+                        .result_details
+                        .as_ref()
+                        .and_then(|details| details.get("files"))
+                })
+                .and_then(Value::as_array);
+            let mut segments = vec![name("apply_patch")];
+            match files.and_then(|files| files.first().map(|first| (files.len(), first))) {
+                Some((count, first)) => {
+                    let path = first.get("path").and_then(Value::as_str).unwrap_or("?");
+                    segments.push(ToolTitleSegment {
+                        token: "accent",
+                        bold: false,
+                        text: format!(" {}", shorten(path)),
+                    });
+                    if count > 1 {
+                        segments.push(ToolTitleSegment {
+                            token: "muted",
+                            bold: false,
+                            text: format!(" and {} more", count - 1),
+                        });
+                    }
+                }
+                None => segments.push(ToolTitleSegment {
+                    token: "muted",
+                    bold: false,
+                    text: " patch".to_owned(),
+                }),
+            }
+            segments
+        }
         _ => plain(sanitize_single_line(&detail.name)),
     }
 }

@@ -850,6 +850,95 @@ impl ToolFileSystem for LocalToolFileSystem {
         })
     }
 
+    /// Move a file with a rename, so its inode, mode, and timestamps survive.
+    ///
+    /// Both parents are rechecked first: a directory swapped in after path
+    /// resolution could otherwise redirect either end outside the workspace.
+    fn rename<'a>(
+        &'a self,
+        root: &'a ToolPath,
+        from: &'a ToolPath,
+        to: &'a ToolPath,
+        cancellation: &'a CancellationToken,
+    ) -> ToolFileSystemFuture<'a, ()> {
+        Box::pin(async move {
+            let from = local_path(from);
+            let to = local_path(to);
+            self.denials.check_write(&from)?;
+            self.denials.check_write(&to)?;
+            self.check_privacy_path(&from)?;
+            self.check_privacy_path(&to)?;
+            if self.host_task_checkout.is_some() {
+                bail!("a Host task workspace does not support moving files");
+            }
+            let root = local_path(root);
+            let write_outside = self.write_outside.load(Ordering::Acquire);
+            for path in [&from, &to] {
+                let base = self.additional_root(path);
+                let base = base.as_deref().unwrap_or(&root);
+                if !write_outside && !starts_with_native(path, base) {
+                    bail!("path escapes the working directory: {}", path.display());
+                }
+            }
+            for path in [&from, &to] {
+                let parent = path.parent().context("file path has no parent directory")?;
+                let canonical_parent = fs::canonicalize(parent)
+                    .await
+                    .with_context(|| format!("resolve parent directory {}", parent.display()))?;
+                if canonical_parent != parent {
+                    bail!("path changed before moving: {}", path.display());
+                }
+            }
+            if cancellation.is_cancelled() {
+                bail!("Operation aborted");
+            }
+            fs::rename(&from, &to)
+                .await
+                .with_context(|| format!("move {} to {}", from.display(), to.display()))
+        })
+    }
+
+    /// Delete a file the caller has already resolved for writing and locked.
+    ///
+    /// A Host task checkout only exposes delegated read and write operations, so
+    /// deleting there fails instead of reaching the host filesystem directly.
+    fn remove<'a>(
+        &'a self,
+        root: &'a ToolPath,
+        path: &'a ToolPath,
+        cancellation: &'a CancellationToken,
+    ) -> ToolFileSystemFuture<'a, ()> {
+        Box::pin(async move {
+            let path = local_path(path);
+            self.denials.check_write(&path)?;
+            self.check_privacy_path(&path)?;
+            if self.host_task_checkout.is_some() {
+                bail!("a Host task workspace does not support deleting files");
+            }
+            let root = local_path(root);
+            let extra = self.additional_root(&path);
+            let base = extra.as_deref().unwrap_or(&root);
+            if !self.write_outside.load(Ordering::Acquire) && !starts_with_native(&path, base) {
+                bail!("path escapes the working directory: {}", path.display());
+            }
+            if cancellation.is_cancelled() {
+                bail!("Operation aborted");
+            }
+            let parent = path.parent().context("file path has no parent directory")?;
+            // Recheck the parent so a directory swapped in after path resolution
+            // cannot redirect the deletion outside the workspace.
+            let canonical_parent = fs::canonicalize(parent)
+                .await
+                .with_context(|| format!("resolve parent directory {}", parent.display()))?;
+            if canonical_parent != parent {
+                bail!("path changed before deleting: {}", path.display());
+            }
+            fs::remove_file(&path)
+                .await
+                .with_context(|| format!("delete {}", path.display()))
+        })
+    }
+
     fn create_private<'a>(
         &'a self,
         root: &'a ToolPath,

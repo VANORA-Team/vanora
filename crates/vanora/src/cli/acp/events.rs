@@ -116,6 +116,15 @@ impl TurnEvents {
                 if self.tools.contains_key(&self.tool_id(&id)) =>
             {
                 let id = self.tool_id(&id);
+                // A patch names its files before it writes them, so the client
+                // can mark every one of them as being edited right away.
+                let locations = patch_locations(&self.cwd, &details);
+                if !locations.is_empty() {
+                    return vec![
+                        json!({"sessionUpdate": "tool_call_update", "toolCallId": id,
+                       "status": "in_progress", "locations": locations}),
+                    ];
+                }
                 if let Some(path) = details.pointer("/editDiff/path").and_then(Value::as_str) {
                     return vec![
                         json!({"sessionUpdate": "tool_call_update", "toolCallId": id,
@@ -659,7 +668,12 @@ fn tool_update(id: &str, status: &str, content: Vec<Value>) -> Value {
 fn tool_content(cwd: &Path, text: &str, details: Option<&Value>) -> Vec<Value> {
     let mut content = Vec::new();
     if let Some(details) = details {
-        if let (Some(path), Some(new_text)) = (
+        let patched = patch_diffs(cwd, details);
+        if !patched.is_empty() {
+            // A patch reports one diff per file, so a client sees the same
+            // before/after documents an `edit` call gives it.
+            content.extend(patched);
+        } else if let (Some(path), Some(new_text)) = (
             details.pointer("/editDiff/path").and_then(Value::as_str),
             details.pointer("/editDiff/newText").and_then(Value::as_str),
         ) {
@@ -676,6 +690,44 @@ fn tool_content(cwd: &Path, text: &str, details: Option<&Value>) -> Vec<Value> {
         content.push(tool_text(&text));
     }
     content
+}
+
+/// The files an `apply_patch` preview reports, so a client can mark them early.
+fn patch_locations(cwd: &Path, details: &Value) -> Vec<Value> {
+    details
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|file| file.get("path").and_then(Value::as_str))
+                .map(|path| json!({"path": cwd.join(path)}))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The per-file diffs of an `apply_patch` result.
+///
+/// A file the frontend receives no before/after text for (because it was too
+/// large) still appears in the result text; it just has no diff block.
+fn patch_diffs(cwd: &Path, details: &Value) -> Vec<Value> {
+    let Some(files) = details.get("files").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    files
+        .iter()
+        .filter_map(|file| {
+            let path = file.get("path").and_then(Value::as_str)?;
+            let new_text = file.get("newText").and_then(Value::as_str)?;
+            Some(json!({
+                "type": "diff",
+                "path": cwd.join(path),
+                "oldText": file.get("oldText"),
+                "newText": new_text,
+            }))
+        })
+        .collect()
 }
 
 fn trim_output(output: &mut String) {
@@ -703,4 +755,58 @@ fn tool_text(text: &str) -> Value {
 
 fn text_block(text: &str) -> Value {
     json!({"type": "text", "text": text})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_patch_result_becomes_one_diff_block_per_file() {
+        let details = json!({
+            "files": [
+                {
+                    "path": "src/main.rs",
+                    "action": "modified",
+                    "oldText": "old\n",
+                    "newText": "new\n"
+                },
+                { "path": "src/gone.rs", "action": "deleted", "oldText": "bye\n", "newText": "" },
+                // A file whose contents were too large to report has no diff.
+                { "path": "src/big.rs", "action": "modified", "diff": "+x" }
+            ],
+            "applyPatch": { "files": 3 }
+        });
+        let content = tool_content(
+            Path::new("/work"),
+            "Success. Updated the following files:",
+            Some(&details),
+        );
+        let diffs = content
+            .iter()
+            .filter(|block| block["type"] == "diff")
+            .collect::<Vec<_>>();
+        assert_eq!(diffs.len(), 2, "{content:?}");
+        assert_eq!(diffs[0]["path"], json!("/work/src/main.rs"));
+        assert_eq!(diffs[0]["oldText"], json!("old\n"));
+        assert_eq!(diffs[0]["newText"], json!("new\n"));
+        assert_eq!(diffs[1]["path"], json!("/work/src/gone.rs"));
+        assert_eq!(diffs[1]["newText"], json!(""));
+        assert!(
+            content
+                .iter()
+                .any(|block| block["content"]["text"] == "Success. Updated the following files:"),
+            "the summary still reaches the client: {content:?}"
+        );
+    }
+
+    #[test]
+    fn a_patch_preview_lists_every_file_it_will_touch() {
+        let details = json!({"files": [{"path": "a.rs"}, {"path": "b.rs"}]});
+        let locations = patch_locations(Path::new("/work"), &details);
+        assert_eq!(
+            locations,
+            [json!({"path": "/work/a.rs"}), json!({"path": "/work/b.rs"})]
+        );
+    }
 }

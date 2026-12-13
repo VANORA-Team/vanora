@@ -3,6 +3,7 @@
 
 mod action_review;
 mod agent;
+mod apply_patch;
 mod auto_review;
 mod browser_use;
 pub mod bug_report;

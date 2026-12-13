@@ -30,8 +30,8 @@ use details::{output_shown_lines, render_tool_result_details, tool_result_detail
 use previews::{
     collapsed_bash_preview, collapsed_edit_preview, collapsed_read_preview_state,
     collapsed_search_preview, collapsed_todo_list_preview, collapsed_write_preview,
-    expanded_read_lines, has_edit_diff, more_lines_hint, session_search_hits, session_search_rows,
-    write_content_lines,
+    expanded_read_lines, has_edit_diff, has_patch_files, more_lines_hint, session_search_hits,
+    session_search_rows, write_content_lines,
 };
 
 /// How one call state dresses its card: the frame color and the status icon in the title.
@@ -968,12 +968,15 @@ fn bash_timer(detail: &ToolCallDetails) -> Option<String> {
 }
 
 /// The tools whose expanded card paints the call's result instead of its JSON arguments.
-const RESULT_FIRST_TOOLS: [&str; 11] = [
+const RESULT_FIRST_TOOLS: [&str; 12] = [
     "bash",
     "write_stdin",
     "read",
     "edit",
     "write",
+    // A patch's arguments are the whole patch text; the card paints the files
+    // it changed instead of echoing them.
+    "apply_patch",
     "grep",
     "find",
     "ls",
@@ -1077,6 +1080,15 @@ fn push_expanded_result(detail: &ToolCallDetails, rows: &mut Rows) {
             let has_diff = detail.result_details.as_ref().is_some_and(has_edit_diff)
                 || detail.preview_details.as_ref().is_some_and(has_edit_diff);
             if !has_diff {
+                push_output(rows, &cleaned);
+            }
+        }
+        "apply_patch" => {
+            // The per-file diffs in the details stand in for the result text,
+            // which only repeats the file list.
+            let has_files = detail.result_details.as_ref().is_some_and(has_patch_files)
+                || detail.preview_details.as_ref().is_some_and(has_patch_files);
+            if !has_files {
                 push_output(rows, &cleaned);
             }
         }
