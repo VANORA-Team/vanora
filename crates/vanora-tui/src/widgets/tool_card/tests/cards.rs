@@ -230,29 +230,31 @@ fn a_patch_card_lists_every_changed_file() {
         "applyPatch": {"added": 1, "modified": 1, "deleted": 1, "moved": 0, "operations": 3}
     }));
 
-    let rows = card_texts(&render(&detail, true, false, 100, None, "Ctrl+O"));
-    assert!(
-        rows.iter()
-            .any(|row| row.contains("[Patch: 3 file(s) · +2/−1 lines]")),
-        "{rows:?}"
-    );
-    for expected in [
-        "M src/main.rs",
-        "-    let timeout = 30;",
-        "+    let timeout = 60;",
-        "A src/config.rs",
-        "+pub const TIMEOUT: u64 = 60;",
-        "D src/obsolete.rs",
-    ] {
+    for expanded in [false, true] {
+        let rows = card_texts(&render(&detail, expanded, false, 100, None, "Ctrl+O"));
         assert!(
-            rows.iter().any(|row| row.trim() == expected),
-            "{expected:?} missing from {rows:?}"
+            rows.iter()
+                .any(|row| row.contains("[Patch: 3 file(s) · +2/−1 lines]")),
+            "{rows:?}"
+        );
+        for expected in [
+            "M src/main.rs",
+            "-    let timeout = 30;",
+            "+    let timeout = 60;",
+            "A src/config.rs",
+            "+pub const TIMEOUT: u64 = 60;",
+            "D src/obsolete.rs",
+        ] {
+            assert!(
+                rows.iter().any(|row| row.trim() == expected),
+                "{expected:?} missing from {rows:?}"
+            );
+        }
+        assert!(
+            !rows.iter().any(|row| row.contains("Success. Updated")),
+            "the file list is painted once: {rows:?}"
         );
     }
-    assert!(
-        !rows.iter().any(|row| row.contains("Success. Updated")),
-        "the file list is painted once: {rows:?}"
-    );
 }
 
 #[test]

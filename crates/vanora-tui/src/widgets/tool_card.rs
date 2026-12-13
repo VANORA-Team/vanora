@@ -481,6 +481,18 @@ fn collapsed_title(detail: &ToolCallDetails, workspace_root: Option<&Path>) -> V
     title
 }
 
+/// A successful patch's per-file diffs replace the redundant file list in both views.
+fn patch_details(detail: &ToolCallDetails) -> Option<&Value> {
+    if detail.name != "apply_patch" || detail.is_error {
+        return None;
+    }
+    detail
+        .result_details
+        .as_ref()
+        .or(detail.preview_details.as_ref())
+        .filter(|details| has_patch_files(details))
+}
+
 /// The collapsed card and whether it leaves out content its viewport can scroll to: earlier or
 /// later output rows, or a read or written file's body.
 fn collapsed(
@@ -507,9 +519,12 @@ fn collapsed(
             .map(|line| styled_row(output_style, sanitize_terminal_text(line)))
             .collect::<Vec<_>>()
     };
+    let patch = patch_details(detail);
     let is_todo_list = detail.name == "todo";
     let mut read_hides_content = false;
-    let (preview_start_notice, preview_lines, more_notice) = if is_todo_list {
+    let (preview_start_notice, preview_lines, more_notice) = if patch.is_some() {
+        (None, Vec::new(), None)
+    } else if is_todo_list {
         collapsed_todo_list_preview(&detail.input, output_style).map_or_else(
             || {
                 (
@@ -610,7 +625,7 @@ fn collapsed(
     if detail.output_truncated {
         lines.push(muted_row("… earlier live output omitted"));
     }
-    if let Some(preview_details) = detail.preview_details.as_ref() {
+    if let Some(preview_details) = patch.or(detail.preview_details.as_ref()) {
         lines.extend(tool_result_detail_rows(
             preview_details,
             output_shown_lines(detail),
@@ -1083,15 +1098,7 @@ fn push_expanded_result(detail: &ToolCallDetails, rows: &mut Rows) {
                 push_output(rows, &cleaned);
             }
         }
-        "apply_patch" => {
-            // The per-file diffs in the details stand in for the result text,
-            // which only repeats the file list.
-            let has_files = detail.result_details.as_ref().is_some_and(has_patch_files)
-                || detail.preview_details.as_ref().is_some_and(has_patch_files);
-            if !has_files {
-                push_output(rows, &cleaned);
-            }
-        }
+        "apply_patch" if patch_details(detail).is_some() => {}
         "write" if !detail.is_error => match write_content_lines(detail) {
             Some(lines) => {
                 for line in lines {
