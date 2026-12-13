@@ -86,11 +86,11 @@ pub(crate) fn append_sandbox_capabilities(
         .is_some_and(|flags| flags.values().any(|enabled| enabled == true))
     {
         prompt.push_str(
-            "\nUse the default sandbox when possible. For one command that needs extra access, \
-             set `sandboxPermissions` to `with_additional_permissions`, explain why in `justification`, \
-             and include only the needed requestable resources in `additionalPermissions`. \
-             This requires one-time approval and keeps the command sandboxed. Omit `prefixRule` \
-             and `desktopSessionId`. A denial does not authorize an unconfined retry.",
+            "\nFor ordinary workspace commands use `use_default` and omit `additionalPermissions` \
+             (null in strict mode). For a one-time sandboxed grant, set `sandboxPermissions` to \
+             `with_additional_permissions`, give a non-empty `justification`, and list only the \
+             required requestable resources in `additionalPermissions`. Omit `prefixRule` and \
+             `desktopSessionId`. Never escalate after a denial.",
         );
     }
 }

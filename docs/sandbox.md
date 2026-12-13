@@ -291,8 +291,13 @@ paths and destinations in `details.effectiveAdditionalPermissions`.
 | `with_additional_permissions` | Requests additional access for this command |
 | `require_escalated` | Requests execution outside the sandbox under the escalation policy |
 
-Only `with_additional_permissions` accepts `additionalPermissions`. It
-requires a nonempty `justification` and at least one resource. Omit `prefixRule` and `desktopSessionId`.
+For ordinary workspace commands, use `use_default` and omit
+`additionalPermissions` (`null` in strict mode). Both `require_escalated` and
+`with_additional_permissions` require a nonempty `justification`. Do not
+escalate to retry a denied request.
+
+Only `with_additional_permissions` accepts additional resources. Specify at
+least one in `additionalPermissions` and omit `prefixRule` and `desktopSessionId`.
 Use absolute paths to existing directories outside the workspace. Wildcards,
 `..`, home directories, credential stores and conflicting or protected roots
 are rejected. The host resolves aliases and rechecks directory identities

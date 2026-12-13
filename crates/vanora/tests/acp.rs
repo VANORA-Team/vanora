@@ -552,6 +552,13 @@ async fn editor_must_opt_in_to_review_additional_sandbox_permissions() {
                 .is_some(),
             enabled
         );
+        assert_eq!(
+            bash["function"]["parameters"]["properties"]["sandboxPermissions"]
+                .to_string()
+                .contains("with_additional_permissions"),
+            enabled,
+            "the permission mode must only be advertised to capable clients"
+        );
         // A model can send a request even when the tool schema omits it.
         reply(
             &mut socket,
