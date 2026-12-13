@@ -464,16 +464,23 @@ fn automatic_remote_settlement_and_status_band_runs_summary_stay_accurate() {
         process("1", None),
         process("2", None),
     ]));
-    // The agents sidebar leaves shell processes out, so their count must stay on the band.
-    let visible = band(&app, true, 60);
-    assert!(visible.contains("Bash ●2"), "{visible}");
+    let activity =
+        |app: &App| crate::line_text(&widgets::status_line::working_row(app, 140, Instant::now()));
+    assert!(activity(&app).contains("Bash ●2"));
+    assert!(!band(&app, true, 140).contains("Bash"));
 
+    app.state = RunState::Running;
     app.handle_worker_event(UiEvent::BackgroundProcesses(vec![
         process("1", Some(0)),
         process("2", None),
     ]));
     let mixed = band(&app, false, 140);
-    assert!(mixed.contains("Bash ●1 ✓1"), "{mixed}");
+    let working = activity(&app);
+    assert!(
+        working.contains("Bash ●1") && !working.contains('✓'),
+        "{working}"
+    );
+    assert!(!mixed.contains("Bash"), "{mixed}");
     assert!(mixed.contains("⧉ 1 failed"), "{mixed}");
 
     app.handle_worker_event(UiEvent::BackgroundProcesses(vec![
@@ -481,7 +488,8 @@ fn automatic_remote_settlement_and_status_band_runs_summary_stay_accurate() {
         process("2", Some(7)),
     ]));
     let settled = band(&app, false, 140);
-    assert!(settled.contains("Bash ✓1 ✗1"), "{settled}");
+    assert!(!activity(&app).contains("Bash"));
+    assert!(!settled.contains("Bash"), "{settled}");
     assert!(settled.contains("⧉ 1 failed"), "{settled}");
 }
 

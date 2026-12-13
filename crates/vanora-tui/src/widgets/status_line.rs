@@ -199,8 +199,6 @@ enum SegmentKind {
     Path,
     Git,
     Runs,
-    Bash,
-    BashHistory,
     Cache,
     Speed,
     Cost,
@@ -210,16 +208,14 @@ enum SegmentKind {
 
 /// The segments a band too narrow for everything gives up, first to last. The mark and the model
 /// are never dropped; the model is shortened instead.
-const DROP_ORDER: [SegmentKind; 9] = [
+const DROP_ORDER: [SegmentKind; 7] = [
     SegmentKind::Git,
-    SegmentKind::BashHistory,
     SegmentKind::Cache,
     SegmentKind::Speed,
     SegmentKind::Cost,
     SegmentKind::Quota,
     SegmentKind::Runs,
     SegmentKind::Path,
-    SegmentKind::Bash,
 ];
 
 /// The working directory the band names: the tab's root, relative to the home directory when it
@@ -523,43 +519,6 @@ fn usage_segments(app: &App, surface: Style) -> Vec<Segment> {
     segments
 }
 
-/// Bash cards and the band use the same marks. Shell processes have no sidebar entry, so the
-/// band keeps their counts when the sidebar opens and gives live commands priority over history.
-fn bash_segment(app: &App, surface: Style) -> Option<Segment> {
-    if app.background_processes.is_empty() {
-        return None;
-    }
-    let (mut running, mut completed, mut failed) = (0, 0, 0);
-    for process in &app.background_processes {
-        if process.is_running() {
-            running += 1;
-        } else if process.is_failed() {
-            failed += 1;
-        } else {
-            completed += 1;
-        }
-    }
-    let mut spans = vec![text::span(surface.patch(theme::fg("muted")), "Bash")];
-    for (count, mark, token) in [
-        (running, "●", "accent"),
-        (completed, "✓", "success"),
-        (failed, "✗", "error"),
-    ] {
-        if count > 0 {
-            spans.push(text::span(
-                surface.patch(theme::fg(token)),
-                format!(" {mark}{count}"),
-            ));
-        }
-    }
-    let kind = if running > 0 {
-        SegmentKind::Bash
-    } else {
-        SegmentKind::BashHistory
-    };
-    Some(Segment::new(kind, spans))
-}
-
 /// The agents and workflows the band summarizes while the sidebar is closed.
 fn runs_segment(app: &App, surface: Style, sidebar_visible: bool) -> Option<Segment> {
     if sidebar_visible || (app.subagent_runs.is_empty() && app.workflow_runs.is_empty()) {
@@ -836,11 +795,7 @@ fn band_target(kind: SegmentKind) -> Option<BandTarget> {
         SegmentKind::Speed => Some(BandTarget::Speed),
         SegmentKind::Quota => Some(BandTarget::Quota),
         SegmentKind::Runs => Some(BandTarget::Agents),
-        SegmentKind::Mark
-        | SegmentKind::Git
-        | SegmentKind::Bash
-        | SegmentKind::BashHistory
-        | SegmentKind::Cost => None,
+        SegmentKind::Mark | SegmentKind::Git | SegmentKind::Cost => None,
     }
 }
 
@@ -962,9 +917,6 @@ pub(crate) fn status_band_layout(app: &App, context: &BandContext<'_>, width: us
     }
     if let Some(runs) = runs_segment(app, surface, context.sidebar_visible) {
         left.push(runs);
-    }
-    if let Some(bash) = bash_segment(app, surface) {
-        left.push(bash);
     }
     let mut right = usage_segments(app, surface);
 
@@ -1180,27 +1132,48 @@ pub(crate) fn working_row_layout(
                 ));
             }
         }
-        // The model turns since the reader's last message, counted on through the passes an active
-        // goal starts by itself. The row names what it counts, so the number does not read as the
-        // goal's own turn count or a turn of the session; a row too narrow for the whole phrase
-        // leaves it out rather than show a bare number.
-        if app.turns_since_message > 0 && matches!(app.state, RunState::Running) {
-            let turns = [
-                text::span(theme::fg("dim"), " · "),
-                text::span(
-                    theme::fg("muted"),
-                    format!("turn {}", app.turns_since_message),
-                ),
-                text::span(theme::fg("dim"), " since your message"),
-            ];
-            let used = left
-                .iter()
-                .chain(&turns)
-                .map(|span| display_width(&span.content))
-                .sum::<usize>();
-            if used + reserved_for_name <= width {
-                left.extend(turns);
-            }
+    }
+    let running = app
+        .background_processes
+        .iter()
+        .filter(|process| process.is_running())
+        .count();
+    if running > 0 {
+        let separator = if left.is_empty() { " " } else { " · " };
+        let bash = [
+            text::span(theme::fg("dim"), separator),
+            text::span(theme::fg("muted"), "Bash"),
+            text::span(theme::fg("accent"), format!(" ●{running}")),
+        ];
+        let used = left
+            .iter()
+            .chain(&bash)
+            .map(|span| display_width(&span.content))
+            .sum::<usize>();
+        if used <= width {
+            left.extend(bash);
+        }
+    }
+    // The model turns since the reader's last message, counted on through the passes an active
+    // goal starts by itself. The row names what it counts, so the number does not read as the
+    // goal's own turn count or a turn of the session; a row too narrow for the whole phrase
+    // leaves it out rather than show a bare number.
+    if app.turns_since_message > 0 && matches!(app.state, RunState::Running) {
+        let turns = [
+            text::span(theme::fg("dim"), " · "),
+            text::span(
+                theme::fg("muted"),
+                format!("turn {}", app.turns_since_message),
+            ),
+            text::span(theme::fg("dim"), " since your message"),
+        ];
+        let used = left
+            .iter()
+            .chain(&turns)
+            .map(|span| display_width(&span.content))
+            .sum::<usize>();
+        if used + reserved_for_name <= width {
+            left.extend(turns);
         }
     }
     let waiting_on = app.host_tasks.awaiting_reply_on();
