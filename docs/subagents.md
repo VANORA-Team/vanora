@@ -208,10 +208,15 @@ Per-task options:
 ### Agents sidebar and page in the TUI
 
 `/sidebar` (`Ctrl-B`) toggles the agents sidebar (`/sidebar close` closes it).
-On terminals at least 100 columns wide it opens automatically while a subagent,
-background workflow, or background `bash` process runs, closing once idle unless
-opened manually. On narrower terminals, the status band shows active counts and
-focusing opens a full page.
+On terminals at least 100 columns wide it opens automatically while a subagent
+or background workflow runs, closing once idle unless opened manually. On
+narrower terminals, the status band shows active counts and focusing opens a
+full page.
+
+Background shell commands have their own count on the status band, even with
+the sidebar open. `Bash ●2 ✓3 ✗1` means two commands are running and the
+recent results include three successes and one failure. Timeouts count as
+failures. The corresponding Bash cards show each command's result.
 
 ```text
 ╭─ Agents · 3 working · 1 new ─────────╮

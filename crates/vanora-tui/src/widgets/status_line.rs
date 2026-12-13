@@ -2,9 +2,9 @@
 //!
 //! The band forms the top edge of the composer's rounded frame (`╭─ left ─ gauge ─ right ─╮`),
 //! matching the framed cards used for tool calls and interaction panels. The left group names the
-//! activity, the model and its thinking level, the working directory and the git branch; the right
-//! group carries the cache hit rate, how fast the model writes, and the plan quota or session
-//! spend; the token counts behind them are on the `/session` page. The border rule between them
+//! activity, the model and its thinking level, the working directory, the git branch and background
+//! work. The right group carries the cache hit rate, how fast the model writes, and the plan quota
+//! or session spend. The token counts are on the `/session` page. The border rule between them
 //! doubles as a context gauge: its filled part is the share of the context window the session
 //! uses, with the percentage riding on the boundary and the window size and compaction icon at its
 //! end.
@@ -199,6 +199,8 @@ enum SegmentKind {
     Path,
     Git,
     Runs,
+    Bash,
+    BashHistory,
     Cache,
     Speed,
     Cost,
@@ -208,14 +210,16 @@ enum SegmentKind {
 
 /// The segments a band too narrow for everything gives up, first to last. The mark and the model
 /// are never dropped; the model is shortened instead.
-const DROP_ORDER: [SegmentKind; 7] = [
+const DROP_ORDER: [SegmentKind; 9] = [
     SegmentKind::Git,
+    SegmentKind::BashHistory,
     SegmentKind::Cache,
     SegmentKind::Speed,
     SegmentKind::Cost,
     SegmentKind::Quota,
     SegmentKind::Runs,
     SegmentKind::Path,
+    SegmentKind::Bash,
 ];
 
 /// The working directory the band names: the tab's root, relative to the home directory when it
@@ -519,13 +523,46 @@ fn usage_segments(app: &App, surface: Style) -> Vec<Segment> {
     segments
 }
 
-/// The background run summary the band shows when the sidebar is not on screen.
+/// Bash cards and the band use the same marks. Shell processes have no sidebar entry, so the
+/// band keeps their counts when the sidebar opens and gives live commands priority over history.
+fn bash_segment(app: &App, surface: Style) -> Option<Segment> {
+    if app.background_processes.is_empty() {
+        return None;
+    }
+    let (mut running, mut completed, mut failed) = (0, 0, 0);
+    for process in &app.background_processes {
+        if process.is_running() {
+            running += 1;
+        } else if process.is_failed() {
+            failed += 1;
+        } else {
+            completed += 1;
+        }
+    }
+    let mut spans = vec![text::span(surface.patch(theme::fg("muted")), "Bash")];
+    for (count, mark, token) in [
+        (running, "●", "accent"),
+        (completed, "✓", "success"),
+        (failed, "✗", "error"),
+    ] {
+        if count > 0 {
+            spans.push(text::span(
+                surface.patch(theme::fg(token)),
+                format!(" {mark}{count}"),
+            ));
+        }
+    }
+    let kind = if running > 0 {
+        SegmentKind::Bash
+    } else {
+        SegmentKind::BashHistory
+    };
+    Some(Segment::new(kind, spans))
+}
+
+/// The agents and workflows the band summarizes while the sidebar is closed.
 fn runs_segment(app: &App, surface: Style, sidebar_visible: bool) -> Option<Segment> {
-    if sidebar_visible
-        || (app.subagent_runs.is_empty()
-            && app.workflow_runs.is_empty()
-            && app.background_processes.is_empty())
-    {
+    if sidebar_visible || (app.subagent_runs.is_empty() && app.workflow_runs.is_empty()) {
         return None;
     }
     let top_runs = app
@@ -541,11 +578,6 @@ fn runs_segment(app: &App, surface: Style, sidebar_visible: bool) -> Option<Segm
             .workflow_runs
             .iter()
             .filter(|run| run.is_active())
-            .count()
-        + app
-            .background_processes
-            .iter()
-            .filter(|process| process.is_running())
             .count();
     let completed = top_runs
         .iter()
@@ -555,11 +587,6 @@ fn runs_segment(app: &App, surface: Style, sidebar_visible: bool) -> Option<Segm
             .workflow_runs
             .iter()
             .filter(|run| !run.is_active() && !run.failed && !run.cancelled)
-            .count()
-        + app
-            .background_processes
-            .iter()
-            .filter(|process| !process.is_running() && !process.is_failed())
             .count();
     let failed = top_runs
         .iter()
@@ -569,11 +596,6 @@ fn runs_segment(app: &App, surface: Style, sidebar_visible: bool) -> Option<Segm
             .workflow_runs
             .iter()
             .filter(|run| !run.is_active() && run.failed)
-            .count()
-        + app
-            .background_processes
-            .iter()
-            .filter(|process| !process.is_running() && process.is_failed())
             .count();
     let stopped = top_runs
         .iter()
@@ -814,7 +836,11 @@ fn band_target(kind: SegmentKind) -> Option<BandTarget> {
         SegmentKind::Speed => Some(BandTarget::Speed),
         SegmentKind::Quota => Some(BandTarget::Quota),
         SegmentKind::Runs => Some(BandTarget::Agents),
-        SegmentKind::Mark | SegmentKind::Git | SegmentKind::Cost => None,
+        SegmentKind::Mark
+        | SegmentKind::Git
+        | SegmentKind::Bash
+        | SegmentKind::BashHistory
+        | SegmentKind::Cost => None,
     }
 }
 
@@ -936,6 +962,9 @@ pub(crate) fn status_band_layout(app: &App, context: &BandContext<'_>, width: us
     }
     if let Some(runs) = runs_segment(app, surface, context.sidebar_visible) {
         left.push(runs);
+    }
+    if let Some(bash) = bash_segment(app, surface) {
+        left.push(bash);
     }
     let mut right = usage_segments(app, surface);
 

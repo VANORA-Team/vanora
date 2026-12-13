@@ -433,29 +433,56 @@ fn automatic_remote_settlement_and_status_band_runs_summary_stay_accurate() {
         started_at_ms: 1_000,
         elapsed_ms: 2_000,
     });
-    app.background_processes.push(BackgroundProcessSnapshot {
-        session_id: "1".to_owned(),
+    let process = |id: &str, exit_code: Option<i32>| BackgroundProcessSnapshot {
+        session_id: id.to_owned(),
         command: "pytest".to_owned(),
         working_directory: "/tmp".to_owned(),
-        status: BackgroundProcessStatus::Exited,
-        exit_code: Some(0),
+        status: if exit_code.is_some() {
+            BackgroundProcessStatus::Exited
+        } else {
+            BackgroundProcessStatus::Running
+        },
+        exit_code,
         timed_out: false,
         started_at_ms: 1_000,
-        ended_at_ms: Some(2_000),
+        ended_at_ms: exit_code.map(|_| 2_000),
         output_preview: String::new(),
-    });
-    let band = widgets::status_line::status_band_layout(
-        &app,
-        &widgets::status_line::BandContext {
-            root: None,
-            git_branch: None,
-            sidebar_visible: false,
-            working_row: false,
-        },
-        140,
-    );
-    let rendered = crate::line_text(&band.line);
-    assert!(rendered.contains("1 done · 1 failed"), "{rendered}");
+    };
+    let band = |app: &App, sidebar_visible, width| {
+        crate::line_text(&widgets::status_line::status_band(
+            app,
+            &widgets::status_line::BandContext {
+                root: None,
+                git_branch: None,
+                sidebar_visible,
+                working_row: false,
+            },
+            width,
+        ))
+    };
+    app.handle_worker_event(UiEvent::BackgroundProcesses(vec![
+        process("1", None),
+        process("2", None),
+    ]));
+    // The agents sidebar leaves shell processes out, so their count must stay on the band.
+    let visible = band(&app, true, 60);
+    assert!(visible.contains("Bash ●2"), "{visible}");
+
+    app.handle_worker_event(UiEvent::BackgroundProcesses(vec![
+        process("1", Some(0)),
+        process("2", None),
+    ]));
+    let mixed = band(&app, false, 140);
+    assert!(mixed.contains("Bash ●1 ✓1"), "{mixed}");
+    assert!(mixed.contains("⧉ 1 failed"), "{mixed}");
+
+    app.handle_worker_event(UiEvent::BackgroundProcesses(vec![
+        process("1", Some(0)),
+        process("2", Some(7)),
+    ]));
+    let settled = band(&app, false, 140);
+    assert!(settled.contains("Bash ✓1 ✗1"), "{settled}");
+    assert!(settled.contains("⧉ 1 failed"), "{settled}");
 }
 
 #[test]
