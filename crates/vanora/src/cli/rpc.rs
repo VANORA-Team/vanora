@@ -2058,11 +2058,14 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             provider,
             model_id,
             fast,
-        } => match pending_switch.request_model_with_speed(
-            &provider,
-            &model_id,
-            crate::runtime::ModelSpeed::from_fast(fast.unwrap_or_default()),
-        ) {
+        } => match pending_switch
+            .request_configured_model(
+                &provider,
+                &model_id,
+                crate::runtime::ModelSpeed::from_fast(fast.unwrap_or_default()),
+            )
+            .await
+        {
             Ok(mut model) => {
                 model["pending"] = json!(true);
                 write_response(output, RpcResponse::success(id, "set_model", Some(model)))

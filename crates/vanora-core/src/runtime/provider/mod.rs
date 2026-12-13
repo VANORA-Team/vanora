@@ -397,7 +397,7 @@ fn sampling_params_from_value(value: Option<&Value>) -> Option<SamplingParams> {
     })
 }
 
-fn vanora_model_record(credential: &str, model: &str) -> Option<ModelRecord> {
+pub(crate) fn vanora_model_record(credential: &str, model: &str) -> Option<ModelRecord> {
     vanora_api::catalog_for_credential(credential)
         .and_then(|models| models.iter().find(|record| record.id == model).cloned())
 }

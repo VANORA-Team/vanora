@@ -1871,6 +1871,80 @@ async fn rpc_switch_session_cancels_an_active_run_before_switching() {
     assert_eq!(state["data"]["messageCount"], 1);
 }
 
+// Only the gateway resolves capabilities and availability from account-scoped catalogs.
+fn gateway_catalog(project: &TestProject, key: &str, ids: &[&str], reasoning: bool, recency: i64) {
+    use sha2::{Digest, Sha256};
+    let dir = project.1.join(".vanora/cache");
+    fs::create_dir_all(&dir).unwrap();
+    let db = rusqlite::Connection::open(dir.join("cache.sqlite")).unwrap();
+    db.execute_batch("CREATE TABLE IF NOT EXISTS model_catalogs(provider TEXT, credential_scope TEXT, payload TEXT, recency INTEGER, PRIMARY KEY(provider,credential_scope))").unwrap();
+    let scope =
+        Sha256::digest(format!("api-key:{key}"))
+            .iter()
+            .fold(String::new(), |mut output, byte| {
+                use std::fmt::Write as _;
+                write!(output, "{byte:02x}").unwrap();
+                output
+            });
+    let models = ids.iter().map(|id| json!({
+        "provider":"vanora", "id":id, "name":id, "api":"openai-completions", "contextWindow":128000, "maxTokens":4000,
+        "capabilities":{"inputModalities":["text"], "outputModalities":["text"], "reasoning":reasoning}, "cost":{},
+        "thinkingLevelMap":{"off":null, "minimal":null, "low":"low", "medium":"medium", "high":"high", "xhigh":"xhigh", "max":"max"}
+    })).collect::<Vec<_>>();
+    db.execute(
+        "INSERT OR REPLACE INTO model_catalogs VALUES ('vanora',?1,?2,?3)",
+        rusqlite::params![scope, json!(models).to_string(), recency],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn rpc_gateway_follows_account_catalog_during_a_turn() {
+    let project = TestProject::new();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    gateway_catalog(&project, "local-a", &["start", "only-a"], true, 1);
+    gateway_catalog(&project, "local-b", &["only-b"], true, 2);
+    let mut child = project.spawn_rpc(
+        &[
+            "--no-session",
+            "--provider",
+            "vanora",
+            "--model",
+            "start",
+            "--api-key",
+            "local-a",
+            "--base-url",
+            &base,
+        ],
+        &project.0.join("models.json"),
+    );
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    input
+        .write_all(b"{\"type\":\"prompt\",\"id\":\"turn\",\"message\":\"hello\"}\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        read_scoped_rpc_response(&mut output, "turn").await["success"],
+        true
+    );
+    let (mut socket, _) = listener.accept().await.unwrap();
+    read_fixture_request(&mut socket).await;
+    for (model, expected) in [("only-a", true), ("only-b", false)] {
+        let command = json!({"type":"set_model","provider":"vanora","modelId":model,"id":model});
+        input
+            .write_all(format!("{command}\n").as_bytes())
+            .await
+            .unwrap();
+        let reply = read_scoped_rpc_response(&mut output, model).await;
+        assert_eq!(reply["success"], expected, "{reply}");
+    }
+    child.kill().await.unwrap();
+}
+
 #[tokio::test]
 async fn rpc_scoped_models_reads_during_streaming_and_applies_after_the_turn() {
     let project = TestProject::new();

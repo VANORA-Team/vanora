@@ -133,15 +133,56 @@ pub(crate) struct PendingSwitchState {
     pub(crate) auto_retry: Option<bool>,
 }
 
+/// Session-local overrides for resolving models while a turn owns the agent.
+#[derive(Clone, Default)]
+pub struct SessionModelCatalog(Arc<HashMap<String, RuntimeProviderOverrides>>);
+
+impl fmt::Debug for SessionModelCatalog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionModelCatalog")
+            .finish_non_exhaustive()
+    }
+}
+
 /// Cloneable slot used by RPC frontends to request a model or thinking switch
 /// while the session is owned by an in-flight agent run. The agent applies the
 /// stored request at the next turn boundary, before its next provider request.
 #[derive(Clone, Debug, Default)]
 pub struct PendingSwitchHandle {
     pub(crate) state: Arc<Mutex<PendingSwitchState>>,
+    pub(crate) catalog: SessionModelCatalog,
 }
 
 impl PendingSwitchHandle {
+    pub(crate) fn new(overrides: &HashMap<String, RuntimeProviderOverrides>) -> Self {
+        Self {
+            catalog: SessionModelCatalog(Arc::new(overrides.clone())),
+            ..Default::default()
+        }
+    }
+
+    /// Use the same credential and model checks as an idle switch. The request itself
+    /// is prepared again at the turn boundary, when authentication may have changed.
+    pub async fn request_configured_model(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        speed: ModelSpeed,
+    ) -> Result<Value> {
+        let config = ModelConfig::load_default_shared()?;
+        let overrides = self.catalog.0.get(provider_id);
+        let (_, model, _) = configured_model_for_selection(
+            &config,
+            provider_id,
+            model_id,
+            overrides.and_then(|o| o.api_key.clone()),
+            overrides.and_then(|o| o.base_url.as_deref()),
+            true,
+        )
+        .await?;
+        self.queue_model(&model, speed)
+    }
+
     /// Validate that the model exists in the configured catalog and remember it
     /// for the next turn. Credential resolution is deferred until the switch is
     /// applied, so auth failures surface on the next provider request.
@@ -155,24 +196,33 @@ impl PendingSwitchHandle {
         model_id: &str,
         speed: ModelSpeed,
     ) -> Result<Value> {
-        let model_config = ModelConfig::load_default_shared()?;
-        let model = model_config
-            .chat_models(provider_id)?
-            .into_iter()
-            .find(|model| model.id == model_id)
-            .or_else(|| model_catalog::find_model(provider_id, model_id))
-            .with_context(|| format!("Model not found: {provider_id}/{model_id}"))?;
+        let model = if provider_id == provider::VANORA_PROVIDER_ID {
+            // Synchronous callers cannot resolve stored credentials. Never substitute
+            // the most recently viewed account for the session's explicit key.
+            self.catalog
+                .0
+                .get(provider_id)
+                .and_then(|o| o.api_key.as_deref())
+                .and_then(|key| provider::vanora_model_record(key, model_id))
+        } else {
+            model_record_for_identity(provider_id, model_id)?
+        }
+        .with_context(|| format!("Model not found: {provider_id}/{model_id}"))?;
+        self.queue_model(&model, speed)
+    }
+
+    fn queue_model(&self, model: &ModelRecord, speed: ModelSpeed) -> Result<Value> {
         let value = model_info_with_speed(
             model.to_pi_model_value()?,
-            selected_model_speed(&model, speed)?,
+            selected_model_speed(model, speed)?,
         );
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.model = Some(PendingModelSwitch {
-            provider_id: provider_id.to_owned(),
-            model_id: model_id.to_owned(),
+            provider_id: model.provider.clone(),
+            model_id: model.id.clone(),
             speed,
         });
         state.model_cycle = None;
@@ -397,7 +447,8 @@ impl AgentSession {
         if queue.running {
             return self
                 .pending_switch
-                .request_model_with_speed(provider_id, model_id, speed);
+                .request_configured_model(provider_id, model_id, speed)
+                .await;
         }
         if !queue.steering.is_empty() || !queue.follow_up.is_empty() {
             anyhow::bail!("cannot set model while the session is running");

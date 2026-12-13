@@ -2026,11 +2026,14 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             provider,
             model_id,
             fast,
-        } => match pending_switch.request_model_with_speed(
-            &provider,
-            &model_id,
-            crate::runtime::ModelSpeed::from_fast(fast.unwrap_or_default()),
-        ) {
+        } => match pending_switch
+            .request_configured_model(
+                &provider,
+                &model_id,
+                crate::runtime::ModelSpeed::from_fast(fast.unwrap_or_default()),
+            )
+            .await
+        {
             Ok(model) => {
                 let mut model = public_model_info(model);
                 if let Some(object) = model.as_object_mut() {

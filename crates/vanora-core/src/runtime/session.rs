@@ -627,6 +627,7 @@ impl AgentSession {
         if let Some(api_key) = config.api_key_override.as_ref() {
             redactor.register_secret(api_key.as_str());
         }
+        let pending_switch = PendingSwitchHandle::new(&runtime_provider_overrides);
         let session = Self {
             provider,
             credential_type,
@@ -705,7 +706,7 @@ impl AgentSession {
             computer_use,
             browser: None,
             queue,
-            pending_switch: PendingSwitchHandle::default(),
+            pending_switch,
             mcp,
             plugins: Arc::clone(&plugins),
             plugins_started: false,
