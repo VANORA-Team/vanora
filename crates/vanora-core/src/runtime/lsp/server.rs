@@ -878,8 +878,17 @@ impl ServerHandle {
         let deadline = Instant::now() + timeout;
         let mut documents =
             wait_for_io(deadline, Some(cancellation), self.documents.lock()).await?;
+        if let Some(document) = documents.get(&uri)
+            && document.text == text
+        {
+            return Ok((uri, document.version));
+        }
+        // Clear unversioned reports before notifying the server, which may reply immediately.
+        self.published
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&uri);
         match documents.get_mut(&uri) {
-            Some(document) if document.text == text => Ok((uri, document.version)),
             Some(document) => {
                 let version = document.version + 1;
                 self.notify(
@@ -1422,7 +1431,6 @@ mod tests {
                                 &mut writer,
                                 &json!({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {
                                     "uri": uri,
-                                    "version": version,
                                     "diagnostics": [{"range": {"start": {"line": 1, "character": 2}, "end": {"line": 1, "character": 3}}, "severity": 2, "message": "unused variable"}]
                                 }}),
                             )
@@ -1518,6 +1526,21 @@ mod tests {
             .unwrap();
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].message, "unused variable");
+
+        // The server publishes an unversioned report on open and nothing after edits.
+        let error = handle
+            .diagnostics(
+                &path,
+                "fn b() {}\n",
+                Duration::from_secs(1),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("did not publish diagnostics"),
+            "{error:#}"
+        );
     }
 
     #[tokio::test]
