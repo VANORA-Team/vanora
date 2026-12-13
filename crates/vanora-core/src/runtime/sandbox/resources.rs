@@ -686,7 +686,7 @@ impl SessionPermissions {
                     "description":"Exact DNS names, optionally with a port. Defaults to port 443."}}});
         }
         props.insert("additionalPermissions".to_owned(),json!({"type":"object",
-            "description":"Omit for ordinary calls (null in strict mode). Only with_additional_permissions accepts resources: specify at least one and give a non-empty justification. Omit prefixRule and desktopSessionId.",
+            "description":"Omit for ordinary calls. Only with_additional_permissions accepts resources. Specify at least one and give a non-empty justification. Omit prefixRule and desktopSessionId.",
             "properties":resources,"additionalProperties":false}));
     }
 

@@ -2518,12 +2518,9 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
         "fileSystem":{"readRoots":[source], "writeRoots":[output]},
         "network":{"domains":[]}
     });
-    // Strict providers send null for omitted optional fields. An ordinary
-    // command must still run with the default sandbox after the scoped one.
+    // A command alone must use the default sandbox after a scoped grant.
     let follow_up = json!({
-        "command":format!("test ! -e {src}/data && test ! -e {dst}/copy && echo isolated"),
-        "sandboxPermissions":null,
-        "additionalPermissions":null
+        "command":format!("test ! -e {src}/data && test ! -e {dst}/copy && echo isolated")
     });
     let pwd = |extra: Value| {
         json!({
@@ -2573,6 +2570,12 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
     let cases = [
         ("approved", &copy, Some("allow_scoped_once"), None),
         ("ordinary", &follow_up, None, None),
+        (
+            "null",
+            &json!({"command":"pwd", "sandboxPermissions":null, "additionalPermissions":null}),
+            None,
+            None,
+        ),
         ("empty", &pwd(json!({})), None, None),
         ("placeholders", &pwd(placeholders), None, None),
         (
@@ -2619,18 +2622,21 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
                     .iter()
                     .find(|tool| tool["function"]["name"] == "bash")
                     .unwrap()["function"];
-                assert_eq!(bash["strict"], true);
+                // Even on a strict-capable provider, ordinary calls should
+                // not need placeholders for the optional permission fields.
+                assert_eq!(bash["parameters"]["required"], json!(["command"]));
+                assert_eq!(bash["strict"], false);
                 let properties = &bash["parameters"]["properties"];
                 assert!(
-                    properties["sandboxPermissions"]["anyOf"][0]["enum"]
+                    properties["sandboxPermissions"]["enum"]
                         .as_array()
                         .unwrap()
                         .contains(&json!("with_additional_permissions"))
                 );
-                let extra = &properties["additionalPermissions"]["anyOf"][0]["properties"];
-                let roots = &extra["fileSystem"]["anyOf"][0]["properties"];
+                let extra = &properties["additionalPermissions"]["properties"];
+                let roots = &extra["fileSystem"]["properties"];
                 for field in ["readRoots", "writeRoots"] {
-                    assert_eq!(roots[field]["anyOf"][0]["type"], "array");
+                    assert_eq!(roots[field]["type"], "array");
                 }
                 assert!(extra.get("network").is_none());
                 let (prompt, snapshot) = request["messages"]

@@ -86,8 +86,8 @@ pub(crate) fn append_sandbox_capabilities(
         .is_some_and(|flags| flags.values().any(|enabled| enabled == true))
     {
         prompt.push_str(
-            "\nFor ordinary workspace commands use `use_default` and omit `additionalPermissions` \
-             (null in strict mode). For a one-time sandboxed grant, set `sandboxPermissions` to \
+            "\nFor ordinary workspace commands omit the permission fields. \
+             For a one-time sandboxed grant, set `sandboxPermissions` to \
              `with_additional_permissions`, give a non-empty `justification`, and list only the \
              required requestable resources in `additionalPermissions`. Omit `prefixRule` and \
              `desktopSessionId`. Never escalate after a denial.",

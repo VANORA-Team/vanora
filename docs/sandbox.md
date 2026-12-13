@@ -299,8 +299,8 @@ paths and destinations in `details.effectiveAdditionalPermissions`.
 | `with_additional_permissions` | Requests additional access for this command |
 | `require_escalated` | Requests execution outside the sandbox under the escalation policy |
 
-For ordinary workspace commands, use `use_default` and omit
-`additionalPermissions` (`null` in strict mode). Both `require_escalated` and
+For ordinary workspace commands, only `command` is required. Omit the
+permission fields to use the session defaults. Both `require_escalated` and
 `with_additional_permissions` require a nonempty `justification`. Do not
 escalate to retry a denied request.
 
