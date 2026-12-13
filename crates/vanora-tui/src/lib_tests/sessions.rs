@@ -1504,6 +1504,100 @@ fn a_loaded_resume_becomes_one_active_tab_with_the_next_id() {
     );
 }
 
+fn local_session_mode(workspace: &Path, store: &SessionStore, model: &str) -> SessionMode {
+    let provider = "openai".parse::<ProviderKind>().unwrap();
+    SessionMode::Local(Box::new(LocalSessionMode {
+        provider: provider.clone(),
+        api: Some(ProviderApi::OpenAiResponses),
+        model: model.to_owned(),
+        model_autocomplete_items: Vec::new(),
+        thinking_autocomplete_items: Vec::new(),
+        scoped_model_options: Vec::new(),
+        keymap: keymap::KeymapCell::new(None),
+        signed_out: false,
+        cli_plugins: None,
+        closing_sessions: Arc::default(),
+        pending_sessions: Arc::default(),
+        settings: SessionSettings {
+            workspace_trusted: false,
+            plugins: Arc::new(PluginManager::empty()),
+            provider,
+            api: Some(ProviderApi::OpenAiResponses),
+            model: model.to_owned(),
+            api_key: "test-key".to_owned(),
+            api_key_override: Some("test-key".to_owned()),
+            base_url_override: Some("http://127.0.0.1:1".to_owned()),
+            request_options: Default::default(),
+            thinking_selection: ThinkingSelection::Unspecified,
+            base_url: Some("http://127.0.0.1:1".to_owned()),
+            google_cloud_project: None,
+            google_cloud_location: None,
+            tool_dir: workspace.to_path_buf(),
+            agent_user_dir: workspace.join("user-agents"),
+            agent_project_dir: workspace.join(".vanora/agents"),
+            settings_skill_paths: Vec::new(),
+            settings_prompt_paths: Vec::new(),
+            store: store.clone(),
+            permission_mode: None,
+            permission_preset: None,
+            sandbox_mode: None,
+            approval_policy: None,
+            auto_review: None,
+            mcp: Default::default(),
+            prompt_templates: Arc::new(PromptTemplates::default()),
+            skills: Arc::new(SkillCatalog::default()),
+            scoped_models: Vec::new(),
+            session_defaults: SessionDefaults::default(),
+            task_completion_notification_mode: TaskCompletionNotificationMode::default(),
+            settings: Arc::new(VanoraSettings::default()),
+        },
+    }))
+}
+
+#[tokio::test]
+async fn saved_thinking_applies_to_new_tabs_and_sessions_missing_a_level() -> Result<()> {
+    widgets::init_test_theme();
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path();
+    let store = SessionStore::project(root);
+    let model = "gpt-6.3-astra";
+    let mode = local_session_mode(root, &store, model);
+    let settings = root.join("settings.json");
+    let max = ThinkingSelection::Level(ThinkingLevel::Max);
+    thinking_save_status(max, &settings);
+
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    let tab = mode.create_tab(1, None, events).await?;
+    let new_level = tab.app.thinking_selection;
+    shutdown_tab(tab, &mut receiver, &mut VecDeque::new()).await;
+
+    let original = store.create(vanora_core::runtime::SessionMetadata::new(json!({
+        "provider": "openai", "api": "openai-responses", "model": model, "cwd": root,
+    })))?;
+    let target = SessionResumeTarget::Id(original.id);
+    let resumed = mode.load_resumed_session(target.clone(), None).await?;
+    assert_eq!(store.load(original.id)?, original);
+    assert_eq!(
+        (new_level, resumed.session.thinking_selection()),
+        (max, max)
+    );
+
+    // This model has no `off` level. Only a valid session choice takes priority over `max`.
+    for (saved, expected) in [
+        ("off", max),
+        ("low", ThinkingSelection::Level(ThinkingLevel::Low)),
+    ] {
+        store.append(
+            original.id,
+            "thinking_level_change",
+            json!({"thinkingLevel": saved}),
+        )?;
+        let resumed = mode.load_resumed_session(target.clone(), None).await?;
+        assert_eq!(resumed.session.thinking_selection(), expected);
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
     widgets::init_test_theme();
@@ -1525,53 +1619,7 @@ async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
         "Use the old project",
     )
     .unwrap();
-    let provider = "openai".parse::<ProviderKind>().unwrap();
-    let mode = SessionMode::Local(Box::new(LocalSessionMode {
-        provider: provider.clone(),
-        api: Some(ProviderApi::OpenAiResponses),
-        model: "gpt-4.1-mini".to_owned(),
-        model_autocomplete_items: Vec::new(),
-        thinking_autocomplete_items: Vec::new(),
-        scoped_model_options: Vec::new(),
-        keymap: keymap::KeymapCell::new(None),
-        signed_out: false,
-        cli_plugins: None,
-        closing_sessions: Arc::default(),
-        pending_sessions: Arc::default(),
-        settings: SessionSettings {
-            workspace_trusted: false,
-            plugins: Arc::new(PluginManager::empty()),
-            provider,
-            api: Some(ProviderApi::OpenAiResponses),
-            model: "gpt-4.1-mini".to_owned(),
-            api_key: "test-key".to_owned(),
-            api_key_override: Some("test-key".to_owned()),
-            base_url_override: Some("http://127.0.0.1:1".to_owned()),
-            request_options: Default::default(),
-            thinking_selection: ThinkingSelection::Unspecified,
-            base_url: Some("http://127.0.0.1:1".to_owned()),
-            google_cloud_project: None,
-            google_cloud_location: None,
-            tool_dir: workspace.path().to_path_buf(),
-            agent_user_dir: workspace.path().join("user-agents"),
-            agent_project_dir: workspace.path().join(".vanora/agents"),
-            settings_skill_paths: Vec::new(),
-            settings_prompt_paths: Vec::new(),
-            store: store.clone(),
-            permission_mode: None,
-            permission_preset: None,
-            sandbox_mode: None,
-            approval_policy: None,
-            auto_review: None,
-            mcp: Default::default(),
-            prompt_templates: Arc::new(PromptTemplates::default()),
-            skills: Arc::new(SkillCatalog::default()),
-            scoped_models: Vec::new(),
-            session_defaults: SessionDefaults::default(),
-            task_completion_notification_mode: TaskCompletionNotificationMode::default(),
-            settings: Arc::new(VanoraSettings::default()),
-        },
-    }));
+    let mode = local_session_mode(workspace.path(), &store, "gpt-4.1-mini");
     let restricted = mode
         .load_resumed_session(SessionResumeTarget::Id(session.id), None)
         .await

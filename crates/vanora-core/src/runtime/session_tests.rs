@@ -1112,11 +1112,7 @@ mod session_initialization_tests {
             ..Default::default()
         };
         let mut session = AgentSession::new(config).unwrap();
-        let context_window = session
-            .current_model_record()
-            .unwrap()
-            .expect("a catalog model")
-            .context_window;
+        let context_window = session.provider.context_window();
         let mut events = Vec::new();
         session
             .prompt("Summarize the parser.".to_owned(), &mut |event| {
@@ -2821,6 +2817,46 @@ mod session_initialization_tests {
 
         let resumed = AgentSession::resume(config, store, id).unwrap();
         assert_eq!(resumed.thinking_selection(), ThinkingSelection::Off);
+    }
+
+    // Account catalogs can include models that the process-wide picker does not know about.
+    #[tokio::test]
+    async fn thinking_follows_the_request_model_across_restart_and_changes() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = SessionStore::project(directory.path());
+        let mut config = run_config(directory.path());
+        let mut model = model_catalog::find_model("openai", "gpt-6.3-astra").unwrap();
+        model.id = "account-only-model".into();
+        config.model = model.id.clone();
+        config.provider = ProviderKind::with_runtime(
+            provider::provider_spec("openai"),
+            provider::ConfiguredProviderRuntime {
+                id: model.provider.clone(),
+                name: None,
+                base_url: None,
+                api_key: None,
+                api: None,
+                headers: Default::default(),
+                auth_header: false,
+                models: vec![model],
+            },
+        );
+        let max = ThinkingSelection::Level(ThinkingLevel::Max);
+        config.thinking_selection = max;
+        let session = AgentSession::create(config.clone(), store.clone())?;
+        session.persist_pending_for_test()?;
+        let id = session.session_id().unwrap();
+        drop(session);
+
+        config.thinking_selection = ThinkingSelection::Unspecified;
+        let mut resumed = AgentSession::resume(config, store, id)?;
+        assert_eq!(resumed.thinking_selection(), max);
+        assert_eq!(resumed.cycle_thinking_level()?.as_deref(), Some("low"));
+        let pending = resumed.pending_switch_handle();
+        pending.request_thinking(max);
+        apply_pending(&mut resumed, &pending).await;
+        assert_eq!(resumed.thinking_selection(), max);
+        Ok(())
     }
 
     #[tokio::test]

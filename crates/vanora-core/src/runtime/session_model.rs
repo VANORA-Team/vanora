@@ -355,8 +355,9 @@ impl AgentSession {
     /// Return supported Pi thinking levels for the active model.
     pub fn available_thinking_levels(&self) -> Result<Vec<String>> {
         let levels = self
-            .current_model_record()?
-            .map(|model| supported_thinking_levels(&model))
+            .provider
+            .model_record()
+            .map(supported_thinking_levels)
             .unwrap_or_else(|| vec!["off"]);
         Ok(levels.into_iter().map(str::to_owned).collect())
     }
@@ -364,18 +365,13 @@ impl AgentSession {
     /// Advance the active model's thinking level in Pi's supported-level order.
     /// Returns `None` when the model does not advertise reasoning support.
     pub fn cycle_thinking_level(&mut self) -> Result<Option<String>> {
-        let model = self.current_model_record()?;
-        let Some(next_level) = next_thinking_level(model.as_ref(), self.request_options.reasoning)
+        let Some(next_level) =
+            next_thinking_level(self.provider.model_record(), self.request_options.reasoning)
         else {
             return Ok(None);
         };
         self.set_thinking_selection(thinking_selection_from_name(next_level))?;
         Ok(Some(next_level.to_owned()))
-    }
-
-    pub(crate) fn current_model_record(&self) -> Result<Option<ModelRecord>> {
-        let (provider_id, _, model_id) = self.provider.history_identity();
-        model_record_for_identity(provider_id, model_id)
     }
 
     /// Switch subsequent requests to a configured chat model.

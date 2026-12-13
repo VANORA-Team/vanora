@@ -497,6 +497,26 @@ impl AgentSession {
         let mut start = config.with_session_defaults(settings);
         start.host_task_checkout = host_task_checkout;
         let mut session = Self::new(start)?;
+        // Older branches can lack a level or carry an `off` recorded when the model was
+        // missing from the catalog. Recover the workspace default without editing history.
+        if requested_selection == ThinkingSelection::Unspecified
+            && let Some(model) = session.provider.model_record()
+            && model.capabilities.reasoning
+            && (persisted_selection == ThinkingSelection::Unspecified
+                || (persisted_selection == ThinkingSelection::Off
+                    && session.thinking_selection() != ThinkingSelection::Off))
+        {
+            let settings = if session.workspace_trusted {
+                VanoraSettings::read_for_workspace(&session.tool_dir, &session.context_agent_dir)
+            } else {
+                VanoraSettings::read_for_user(&session.context_agent_dir)
+            };
+            if let Some(level) =
+                settings.default_thinking_selection_for_model(&model.provider, &model.id)
+            {
+                session.apply_thinking_selection(normalized_thinking_selection(level, Some(model)));
+            }
+        }
         let selection_changed = requested_selection != ThinkingSelection::Unspecified
             && session.thinking_selection() != persisted_selection;
         session.messages = messages;
@@ -727,7 +747,7 @@ impl AgentSession {
             }
             None => normalized_thinking_selection(
                 branch_thinking_selection,
-                self.current_model_record()?.as_ref(),
+                self.provider.model_record(),
             ),
         };
         self.apply_thinking_selection(effective_selection);

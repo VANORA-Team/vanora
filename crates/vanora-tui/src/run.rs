@@ -1350,15 +1350,6 @@ async fn run_with_args(
                 }
             });
         }
-        let thinking_selection = args
-            .thinking
-            .map(ThinkingArg::selection)
-            .or_else(|| {
-                args.resume.is_none().then(|| {
-                    vanora_settings.default_thinking_selection_for_model(provider.id(), &model)
-                })?
-            })
-            .unwrap_or(ThinkingSelection::Unspecified);
         let session_defaults = vanora_settings.session_defaults_for_model(provider.id(), &model);
         let project_agent_dir = tool_dir.join(".vanora").join("agents");
         let agent_user_dir = user_agent_dir()?;
@@ -1422,7 +1413,10 @@ async fn run_with_args(
             api_key_override: args.api_key.clone(),
             base_url_override: args.base_url.clone(),
             request_options: request_options.clone(),
-            thinking_selection,
+            thinking_selection: args
+                .thinking
+                .map(ThinkingArg::selection)
+                .unwrap_or(ThinkingSelection::Unspecified),
             base_url,
             google_cloud_project: args
                 .google_cloud_project

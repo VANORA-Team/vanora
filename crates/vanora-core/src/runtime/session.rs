@@ -496,16 +496,6 @@ impl AgentSession {
             defaults,
             host_task_checkout,
         } = config.into();
-        let configured_reasoning = config.request_options.reasoning;
-        let thinking_selection = normalized_thinking_selection(
-            config.thinking_selection,
-            model_record_for_identity(config.provider.id(), &config.model)?.as_ref(),
-        );
-        apply_thinking_selection(
-            &mut config.request_options,
-            thinking_selection,
-            configured_reasoning,
-        );
         let tool_dir = config.tool_dir.canonicalize().with_context(|| {
             format!(
                 "tool directory does not exist: {}",
@@ -585,6 +575,17 @@ impl AgentSession {
         subagent_config.codemode_mode = defaults.codemode_mode;
         subagent_config.codemode_inline_budget = defaults.codemode_inline_budget;
         let provider = subagent_config.provider_client(None)?;
+        // The picker can have a different account's catalog. Validate against the model
+        // that will receive the request before recording the initial level in the session.
+        let configured_reasoning = config.request_options.reasoning;
+        let thinking_selection =
+            normalized_thinking_selection(config.thinking_selection, provider.model_record());
+        apply_thinking_selection(
+            &mut config.request_options,
+            thinking_selection,
+            configured_reasoning,
+        );
+        subagent_config.request_options.reasoning = config.request_options.reasoning;
         let credential_type = session_credential_type(
             config.provider.id(),
             config.api_key_override.is_some(),
@@ -1264,8 +1265,7 @@ impl AgentSession {
         }
 
         self.pending_switch.clear_thinking();
-        let selection =
-            normalized_thinking_selection(selection, self.current_model_record()?.as_ref());
+        let selection = normalized_thinking_selection(selection, self.provider.model_record());
         if self.thinking_selection == selection {
             return Ok(());
         }

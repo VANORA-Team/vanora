@@ -321,13 +321,13 @@ pub(crate) fn normalized_thinking_selection(
     selection: ThinkingSelection,
     model: Option<&ModelRecord>,
 ) -> ThinkingSelection {
-    let ThinkingSelection::Level(level) = selection else {
+    let Some(level) = thinking_selection_level_name(selection) else {
         return selection;
     };
     let supported = model
         .map(supported_thinking_levels)
         .unwrap_or_else(|| vec!["off"]);
-    let level = clamp_thinking_level(thinking_level_name(level), &supported);
+    let level = clamp_thinking_level(level, &supported);
     thinking_selection_from_name(level)
 }
 
@@ -381,18 +381,9 @@ pub(crate) async fn configured_model_for_selection(
     let provider = model_config
         .provider_kind(provider_id)?
         .with_context(|| format!("unknown Vanora provider {provider_id:?}"))?;
-    let model = model_config
-        .chat_models(provider_id)?
-        .into_iter()
-        .find(|model| model.id == model_id)
-        .with_context(|| format!("Model not found: {provider_id}/{model_id}"))?;
-    let api = model.api.parse::<ProviderApi>()?;
-    if !provider.chat_apis().contains(&api) {
-        anyhow::bail!("provider {} does not use chat API {api}", provider.id());
-    }
-
+    // Account-specific models may only be present in the authenticated catalog.
     let configured = provider::configured_chat_models_with_auth_policy(
-        Some(provider.clone()),
+        Some(provider),
         None,
         explicit_api_key,
         base_url,
@@ -410,6 +401,10 @@ pub(crate) async fn configured_model_for_selection(
         .into_iter()
         .find(|candidate| candidate.id == model_id)
         .with_context(|| format!("Model not found: {provider_id}/{model_id}"))?;
+    let api = model.api.parse::<ProviderApi>()?;
+    if !available.provider.chat_apis().contains(&api) {
+        anyhow::bail!("provider {provider_id} does not use chat API {api}");
+    }
     let auth = apply_configured_model_auth(&available.provider, model_id, available.auth).await?;
     Ok((available.provider, model, auth))
 }
@@ -732,37 +727,26 @@ pub(crate) async fn apply_pending_switches(
             .await?;
         }
     }
-    if let Some(selection) = state.thinking {
-        let (provider_id, _, model_id) = provider.history_identity();
-        let model = model_record_for_identity(provider_id, model_id)?;
-        let selection = normalized_thinking_selection(selection, model.as_ref());
-        if *thinking_selection != selection {
-            if let Some(data) = thinking_selection_entry(selection) {
-                append_session_entry(persistence, read_snapshot, "thinking_level_change", data)?;
-            }
-            *thinking_selection = selection;
-            apply_thinking_selection(request_options, selection, *configured_reasoning);
-            subagent_config.request_options.reasoning = request_options.reasoning;
-        }
+    let selection = if let Some(selection) = state.thinking {
+        Some(normalized_thinking_selection(
+            selection,
+            provider.model_record(),
+        ))
     } else if state.cycle_thinking {
-        let (provider_id, _, model_id) = provider.history_identity();
-        let model = model_record_for_identity(provider_id, model_id)?;
-        if let Some(next_level) = next_thinking_level(model.as_ref(), request_options.reasoning) {
-            let selection = thinking_selection_from_name(next_level);
-            if *thinking_selection != selection {
-                if let Some(data) = thinking_selection_entry(selection) {
-                    append_session_entry(
-                        persistence,
-                        read_snapshot,
-                        "thinking_level_change",
-                        data,
-                    )?;
-                }
-                *thinking_selection = selection;
-                apply_thinking_selection(request_options, selection, *configured_reasoning);
-                subagent_config.request_options.reasoning = request_options.reasoning;
-            }
+        next_thinking_level(provider.model_record(), request_options.reasoning)
+            .map(thinking_selection_from_name)
+    } else {
+        None
+    };
+    if let Some(selection) = selection
+        && *thinking_selection != selection
+    {
+        if let Some(data) = thinking_selection_entry(selection) {
+            append_session_entry(persistence, read_snapshot, "thinking_level_change", data)?;
         }
+        *thinking_selection = selection;
+        apply_thinking_selection(request_options, selection, *configured_reasoning);
+        subagent_config.request_options.reasoning = request_options.reasoning;
     }
     let next_auto_compaction = state.auto_compaction.unwrap_or(*auto_compaction_enabled);
     let next_auto_retry = state.auto_retry.unwrap_or(*auto_retry_enabled);

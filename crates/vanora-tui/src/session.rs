@@ -43,6 +43,7 @@ pub(crate) struct SessionSettings {
     pub(crate) api_key_override: Option<String>,
     pub(crate) base_url_override: Option<String>,
     pub(crate) request_options: ProviderRequestOptions,
+    /// Only an explicit `--thinking` applies across new tabs. Each tab resolves its own defaults.
     pub(crate) thinking_selection: ThinkingSelection,
     pub(crate) base_url: Option<String>,
     pub(crate) google_cloud_project: Option<String>,
@@ -116,9 +117,16 @@ impl SessionSettings {
     }
 
     pub(crate) fn create_session(&self) -> Result<AgentSession> {
+        let mut config = self.run_config();
+        if config.thinking_selection == ThinkingSelection::Unspecified
+            && let Some(level) = self
+                .settings
+                .default_thinking_selection_for_model(config.provider.id(), &config.model)
+        {
+            config.thinking_selection = level;
+        }
         let mut session = AgentSession::create(
-            self.run_config()
-                .with_session_defaults(self.session_defaults),
+            config.with_session_defaults(self.session_defaults),
             self.store.clone(),
         )?;
         session.set_settings(Arc::clone(&self.settings));
@@ -589,6 +597,15 @@ impl LocalSessionMode {
         let mut settings = self.settings.clone();
         let trusted = trust.allows_project_resources();
         if trust.workspace == settings.tool_dir && trusted == settings.workspace_trusted {
+            // Both the global and per-model pickers can save defaults while this TUI is open.
+            let current = if trusted {
+                VanoraSettings::read_for_workspace(&trust.workspace, config_dir)
+            } else {
+                VanoraSettings::read_for_user(config_dir)
+            };
+            let defaults = Arc::make_mut(&mut settings.settings);
+            defaults.default_thinking_level = current.default_thinking_level;
+            defaults.model_thinking_levels = current.model_thinking_levels;
             settings.mcp = load_local_mcp_config(&settings.tool_dir, trusted, &settings.plugins)?;
             return Ok(settings);
         }
