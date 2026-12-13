@@ -3,8 +3,8 @@
 mod wait;
 
 use super::{
-    ToolOutputEventEmitter, ToolResult, bash_timeout, format_size, sandbox_permissions_arg,
-    string_arg, truncation_details, tty_arg, validate_escalation,
+    BashPermissionRequest, ToolOutputEventEmitter, ToolResult, bash_timeout, format_size,
+    sandbox_permissions_arg, string_arg, truncation_details, tty_arg, validate_escalation,
 };
 use crate::runtime::{
     AgentEvent, BashExecutionResult, CancellationToken, DesktopLaunch,
@@ -72,16 +72,36 @@ pub(crate) fn bash_desktop_session_id(input: &Value) -> Result<Option<&str>> {
 /// Parse the same arguments before approval and at the shell entry point.
 /// A scoped request is not an executable permission until the owner approves it.
 pub(super) struct BashArguments<'a> {
-    command: &'a str,
+    pub(super) command: &'a str,
     desktop_session: Option<&'a str>,
     timeout: Option<Duration>,
     yield_wait: Duration,
     tty: bool,
-    permissions: Option<SandboxPermissions>,
+    pub(super) permissions: BashPermissionRequest,
 }
 
 pub(super) fn validate_arguments(input: &Value) -> Result<BashArguments<'_>> {
     let command = string_arg(input, "command")?;
+    for key in input
+        .as_object()
+        .context("bash arguments must be an object")?
+        .keys()
+    {
+        if !matches!(
+            key.as_str(),
+            "command"
+                | "desktopSessionId"
+                | "timeout"
+                | "yieldMs"
+                | "tty"
+                | "sandboxPermissions"
+                | "justification"
+                | "prefixRule"
+                | "additionalPermissions"
+        ) {
+            bail!("unknown bash field {key}");
+        }
+    }
     if command.trim().is_empty() || command.contains('\0') {
         bail!("command must be a non-empty string without NUL bytes");
     }
@@ -94,7 +114,7 @@ pub(super) fn validate_arguments(input: &Value) -> Result<BashArguments<'_>> {
         bail!("prefixRule must be an array of 2 to 8 literal command words");
     }
     let permissions = sandbox_permissions_arg(input)?;
-    validate_escalation(input, permissions.as_ref())?;
+    validate_escalation(input, &permissions)?;
     Ok(BashArguments {
         command,
         desktop_session,
@@ -251,8 +271,11 @@ pub(super) async fn run_authorized_shell(
 ) -> Result<ToolResult> {
     let args = validate_arguments(input)?;
     let sandbox_permissions = match (args.permissions, scoped_grant) {
-        (Some(mode), None) => mode,
-        (None, Some(grant)) => SandboxPermissions::WithAdditionalPermissions(grant),
+        (BashPermissionRequest::Default, None) => SandboxPermissions::UseDefault,
+        (BashPermissionRequest::Escalated, None) => SandboxPermissions::RequireEscalated,
+        (BashPermissionRequest::Scoped(_), Some(grant)) => {
+            SandboxPermissions::WithAdditionalPermissions(grant)
+        }
         _ => bail!("grant_expired: sandbox permissions do not match the approved scope"),
     };
     let desktop = if let Some(desktop_session) = args.desktop_session {

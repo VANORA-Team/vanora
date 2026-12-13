@@ -53,6 +53,7 @@ use crate::runtime::{
     },
     plugins::{PluginActions, PluginManager},
     provider::ThinkingLevel,
+    sandbox::resources::{AdditionalPermissions, SCOPED},
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
     subagent_runtime::{
         BackgroundSubagentKind, BackgroundSubagentManager, BackgroundSubagentMessageOutcome,
@@ -62,7 +63,7 @@ use crate::runtime::{
     },
     subagent_workspace::IsolatedSubagentWorkspace,
     subagents::{SubagentDefinition, discover_agent_catalog_with_extras, strip_subagent_catalog},
-    tool_command::{SandboxPermissions, ToolCommandCompletion, ToolCommandExecutor},
+    tool_command::{ToolCommandCompletion, ToolCommandExecutor},
     tool_fs::{ToolWorkspace, task_path_within_checkout, workspace_relative_absolute_path},
 };
 use anyhow::{Context, Result, bail};
@@ -4210,28 +4211,47 @@ fn string_arg<'a>(input: &'a Value, name: &str) -> Result<&'a str> {
         .with_context(|| format!("tool input requires string field {name:?}"))
 }
 
-fn sandbox_permissions_arg(input: &Value) -> Result<Option<SandboxPermissions>> {
-    let mode = match input.get("sandboxPermissions") {
-        None | Some(Value::Null) => SandboxPermissions::UseDefault,
-        Some(value) if value == "use_default" => SandboxPermissions::UseDefault,
-        Some(value) if value == "require_escalated" => SandboxPermissions::RequireEscalated,
-        Some(value) if value == crate::runtime::sandbox::resources::SCOPED => return Ok(None),
-        Some(_) => bail!("sandboxPermissions must name a supported permission mode"),
-    };
-    if !input["additionalPermissions"].is_null() {
-        bail!("additionalPermissions requires sandboxPermissions=with_additional_permissions");
-    }
-    Ok(Some(mode))
+enum BashPermissionRequest {
+    Default,
+    Escalated,
+    Scoped(AdditionalPermissions),
 }
 
-fn validate_escalation(input: &Value, permissions: Option<&SandboxPermissions>) -> Result<()> {
+fn sandbox_permissions_arg(input: &Value) -> Result<BashPermissionRequest> {
+    let resources = AdditionalPermissions::parse(&input["additionalPermissions"])?;
+    let mode = match input.get("sandboxPermissions") {
+        None | Some(Value::Null) => "use_default",
+        Some(value) => value
+            .as_str()
+            .context("sandboxPermissions must be a string")?,
+    };
+    match mode {
+        SCOPED => {
+            for field in ["prefixRule", "desktopSessionId"] {
+                if !input[field].is_null() {
+                    bail!("omit {field} when requesting {SCOPED}");
+                }
+            }
+            let resources = resources.context("with_additional_permissions requires at least one resource in additionalPermissions")?;
+            Ok(BashPermissionRequest::Scoped(resources))
+        }
+        "use_default" | "require_escalated" if resources.is_some() => {
+            bail!(
+                "additionalPermissions cannot be combined with {mode}; omit it or request {SCOPED} with a justification"
+            )
+        }
+        "use_default" => Ok(BashPermissionRequest::Default),
+        "require_escalated" => Ok(BashPermissionRequest::Escalated),
+        _ => bail!("unsupported sandboxPermissions; use a mode listed in the bash tool schema"),
+    }
+}
+
+fn validate_escalation(input: &Value, permissions: &BashPermissionRequest) -> Result<()> {
     let justification = match input.get("justification") {
         None | Some(Value::Null) => "",
         Some(value) => value.as_str().context("justification must be a string")?,
     };
-    if !matches!(permissions, Some(SandboxPermissions::UseDefault))
-        && justification.trim().is_empty()
-    {
+    if !matches!(permissions, BashPermissionRequest::Default) && justification.trim().is_empty() {
         bail!(
             "{} requires a non-empty justification",
             input["sandboxPermissions"]

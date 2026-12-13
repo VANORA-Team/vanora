@@ -1,11 +1,7 @@
 //! Tool authorization, approval routing, and protected paths.
 
 use super::*;
-use crate::runtime::sandbox::resources::{SCOPED, ScopedGrant};
-
-fn requests_resources(call: &ToolCall) -> bool {
-    call.name == "bash" && sandbox_permissions(&call.input) == Some(SCOPED)
-}
+use crate::runtime::sandbox::resources::ScopedGrant;
 
 pub(super) fn valid_action_review_target(name: &str) -> bool {
     !name.is_empty()
@@ -73,17 +69,17 @@ async fn authorize_current(
         return Ok((boundary, None));
     };
 
-    if requests_resources(call) {
+    if let Some((command, resources)) = pending.scoped {
         let interaction = interaction
             .filter(|client| client.supports_sandbox_review())
             .context("approval_denied: the client cannot review additional sandbox permissions")?;
-        let input = call.input.clone();
         let cwd = root.to_path_buf();
         let snapshot = permissions.clone();
-        let grant =
-            tokio::task::spawn_blocking(move || ScopedGrant::prepare(&input, &cwd, &snapshot))
-                .await
-                .context("sandbox resource preflight failed")??;
+        let grant = tokio::task::spawn_blocking(move || {
+            ScopedGrant::prepare(command, resources, &cwd, &snapshot)
+        })
+        .await
+        .context("sandbox resource preflight failed")??;
         let request = InteractionKind::Permission {
             tool_name: call.name.clone(),
             input: grant.approval_input(&call.input),
@@ -135,6 +131,7 @@ async fn authorize_current(
 }
 
 struct PendingAuthorization {
+    scoped: Option<(String, AdditionalPermissions)>,
     permission_key: String,
     reason: String,
     prefix: Option<ProposedExecGrant>,
@@ -158,9 +155,13 @@ fn check_authorization(
             "write_stdin does not accept sandboxPermissions and uses the existing session permissions"
         );
     }
+    // A session or prefix grant can only cover a valid command.
+    let mut scoped = None;
     if call.name == "bash" {
-        // A session or prefix grant can only cover a valid command.
-        bash::validate_arguments(&call.input).context("invalid_request")?;
+        let args = bash::validate_arguments(&call.input).context("invalid_request")?;
+        if let BashPermissionRequest::Scoped(resources) = args.permissions {
+            scoped = Some((args.command.to_owned(), resources));
+        }
     }
     if call.name == "exit_plan_mode" {
         let permission_call = PermissionCall::new(&call.name, &call.input);
@@ -191,6 +192,7 @@ fn check_authorization(
             return Ok((
                 Boundary::InsideSandbox,
                 Some(PendingAuthorization {
+                    scoped: None,
                     permission_key: session_permission_key(
                         call,
                         root,
@@ -267,7 +269,7 @@ fn check_authorization(
         boundary = Boundary::InsideSandbox;
     }
     let decision = decide(&permission_call, &permissions.context(boundary));
-    if requests_resources(call) {
+    if scoped.is_some() {
         if decision.action == DecisionAction::Deny {
             bail!("policy_denied: {}", decision.reason);
         }
@@ -283,6 +285,7 @@ fn check_authorization(
         return Ok((
             boundary,
             Some(PendingAuthorization {
+                scoped,
                 permission_key: String::new(),
                 reason:
                     "Grant the listed resources to this sandboxed command and its children once"
@@ -317,6 +320,7 @@ fn check_authorization(
     Ok((
         boundary,
         Some(PendingAuthorization {
+            scoped: None,
             permission_key,
             reason: decision.reason,
             prefix,

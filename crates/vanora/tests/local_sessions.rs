@@ -1856,6 +1856,8 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
         "fileSystem":{"readRoots":[], "writeRoots":null},
         "network":{"domains":[]}
     });
+    let mut empty_request = copy.clone();
+    empty_request["additionalPermissions"] = placeholders.clone();
     // A script discovers the same scope and needs its own approval even
     // when repeating an already approved command verbatim.
     let scripted = json!({"code": format!(
@@ -1891,6 +1893,12 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
         ("ordinary", &follow_up, None, None),
         ("empty", &pwd(json!({})), None, None),
         ("placeholders", &pwd(placeholders), None, None),
+        (
+            "explicit-empty",
+            &empty_request,
+            None,
+            Some("invalid_request"),
+        ),
         (
             "unscoped",
             &pwd(copy["additionalPermissions"].clone()),
@@ -2023,6 +2031,14 @@ async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result
             let text = result["content"][0]["text"].as_str().unwrap();
             if let Some(code) = error {
                 assert!(text.contains(code), "{event}");
+                let detail = match id {
+                    "explicit-empty" => "at least one resource",
+                    "unscoped" => "with_additional_permissions",
+                    "unknown" => "additionalPermissions.fileSystem.roots",
+                    "malformed" => "additionalPermissions.network",
+                    _ => code,
+                };
+                assert!(text.contains(detail), "{event}");
                 assert!(!output.join("copy").exists());
                 assert!(!home.join("old-output/copy").exists());
             } else if id == "approved" {

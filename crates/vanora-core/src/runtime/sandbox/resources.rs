@@ -24,24 +24,74 @@ struct HostPolicy {
     domains: Vec<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
-struct AdditionalPermissions {
-    file_system: FileSystem,
-    network: Network,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields, default)]
-struct FileSystem {
+/// Parse resource names and types before policy lookup, without touching the host.
+#[derive(Default)]
+pub(crate) struct AdditionalPermissions {
     read_roots: Vec<PathBuf>,
     write_roots: Vec<PathBuf>,
+    domains: Vec<NetworkTarget>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields, default)]
-struct Network {
-    domains: Vec<String>,
+impl AdditionalPermissions {
+    pub(crate) fn parse(extra: &Value) -> Result<Option<Self>> {
+        if extra.is_null() {
+            return Ok(None);
+        }
+        let groups = extra
+            .as_object()
+            .context("additionalPermissions must be an object")?;
+        let mut request = Self::default();
+        for (group, value) in groups {
+            let path = format!("additionalPermissions.{group}");
+            ensure!(
+                matches!(group.as_str(), "fileSystem" | "network"),
+                "unknown field {path}"
+            );
+            if value.is_null() {
+                continue;
+            }
+            let fields = value
+                .as_object()
+                .with_context(|| format!("{path} must be an object"))?;
+            for (name, list) in fields {
+                let field = format!("{path}.{name}");
+                match (group.as_str(), name.as_str()) {
+                    ("fileSystem", "readRoots") => {
+                        request.read_roots = resource_list(list, &field)?
+                    }
+                    ("fileSystem", "writeRoots") => {
+                        request.write_roots = resource_list(list, &field)?
+                    }
+                    ("network", "domains") => {
+                        let domains = resource_list::<String>(list, &field)?;
+                        request.domains = targets(&domains).context(field)?;
+                    }
+                    _ => bail!("unknown field {field}"),
+                }
+            }
+        }
+        let empty = request.read_roots.is_empty()
+            && request.write_roots.is_empty()
+            && request.domains.is_empty();
+        Ok((!empty).then_some(request))
+    }
+}
+
+fn resource_list<'a, T: From<&'a str>>(list: &'a Value, field: &str) -> Result<Vec<T>> {
+    if list.is_null() {
+        return Ok(Vec::new());
+    }
+    list.as_array()
+        .with_context(|| format!("{field} must be an array of strings"))?
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            item.as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(T::from)
+                .with_context(|| format!("{field}[{i}] must be a non-empty string"))
+        })
+        .collect()
 }
 
 fn targets(domains: &[String]) -> Result<Vec<NetworkTarget>> {
@@ -687,35 +737,14 @@ pub struct ScopedGrant {
 
 impl ScopedGrant {
     pub(crate) fn prepare(
-        input: &Value,
+        command: String,
+        additional: AdditionalPermissions,
         root: &Path,
         permissions: &SessionPermissions,
     ) -> Result<Self> {
-        let command = input["command"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .context("invalid_request: missing command")?;
-        ensure!(
-            input["justification"]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty()),
-            "invalid_request: a scoped grant requires a non-empty justification"
-        );
-        ensure!(
-            input["prefixRule"].is_null() && input["desktopSessionId"].is_null(),
-            "invalid_request: scoped grants cannot authorize a prefix or desktop"
-        );
-        let additional: AdditionalPermissions =
-            serde_json::from_value(input["additionalPermissions"].clone())
-                .context("invalid_request: invalid additionalPermissions")?;
-        let mut read = additional.file_system.read_roots;
-        let mut write = additional.file_system.write_roots;
-        let domains = targets(&additional.network.domains)?;
-        let count = read.len() + write.len() + domains.len();
-        ensure!(
-            count > 0,
-            "invalid_request: request at least one explicit resource"
-        );
+        let mut read = additional.read_roots;
+        let mut write = additional.write_roots;
+        let domains = additional.domains;
         let allowed = permissions.requestable();
         ensure!(
             read.is_empty() || allowed.read_roots,
@@ -787,7 +816,7 @@ impl ScopedGrant {
             resources,
             directories,
             requested_domains: domains,
-            command: command.to_owned(),
+            command,
             mode,
             lifetime: permissions.approval_lifetime.clone(),
             used: AtomicBool::new(false),

@@ -1119,7 +1119,14 @@ async fn plan_mode_allows_reads_and_exit_but_denies_mutation() {
         let mut plan_permissions = permissions.clone();
         assert!(
             authorize(
-                &tool_call(name, json!({"path": "src/main.rs", "command": "true"})),
+                &tool_call(
+                    name,
+                    if name == "bash" {
+                        json!({"command":"true"})
+                    } else {
+                        json!({"path":"src/main.rs"})
+                    }
+                ),
                 Path::new("."),
                 &mut plan_permissions,
                 None,
@@ -1180,7 +1187,14 @@ async fn write_and_bash_still_fail_closed_without_a_frontend() {
             let mut permissions = test_permissions(mode);
             assert!(
                 authorize(
-                    &tool_call(name, json!({})),
+                    &tool_call(
+                        name,
+                        if name == "bash" {
+                            json!({"command":"true"})
+                        } else {
+                            json!({})
+                        }
+                    ),
                     Path::new("."),
                     &mut permissions,
                     None,
@@ -1244,6 +1258,11 @@ async fn sandbox_escalation_requires_a_permission_prompt() {
         ("justification", json!(false)),
         ("command", json!(" ")),
         ("sandboxPermissions", json!(42)),
+        ("additionalPermission", json!({})),
+        (
+            "additionalPermissions",
+            json!({"network":{"domains":["example.com"]}}),
+        ),
         ("timeout", json!(0)),
         ("yieldMs", json!(249)),
         ("tty", json!([])),
@@ -1296,13 +1315,48 @@ async fn sandbox_escalation_requires_a_permission_prompt() {
 
 #[tokio::test]
 async fn additional_sandbox_permissions_are_rejected_before_execution() {
-    for (name, input) in [
+    let permissions = test_permissions(PermissionMode::Allow);
+    let scoped = json!({
+        "command":"echo test", "sandboxPermissions":"with_additional_permissions",
+        "justification":"Contact the test service",
+        "additionalPermissions":{"network":{"domains":["example.com"]}}
+    });
+    for (field, value, location) in [
+        ("justification", json!(" "), "justification"),
+        ("desktopSessionId", json!("test"), "desktopSessionId"),
+        ("prefixRule", json!(["echo", "test"]), "prefixRule"),
         (
-            "bash",
-            json!({
-                "command": "true",
-                "sandboxPermissions": "with_additional_permissions"
-            }),
+            "additionalPermissions",
+            json!({"fileSystem":{"readRoots":"/tmp"}}),
+            "fileSystem.readRoots",
+        ),
+        (
+            "additionalPermissions",
+            json!({"network":{"domains":[false]}}),
+            "network.domains[0]",
+        ),
+    ] {
+        let mut input = scoped.clone();
+        input[field] = value;
+        let error = authorize_without_wait(
+            &tool_call("bash", input),
+            Path::new("."),
+            &permissions,
+            &HashSet::new(),
+        )
+        .err()
+        .expect("invalid request reached policy or approval");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("invalid_request") && message.contains(location),
+            "{message}"
+        );
+    }
+    for (name, input) in [
+        ("bash", scoped),
+        (
+            "write_stdin",
+            json!({"sessionId":"command-1","additionalPermissions":{"network":{"domains":["example.com"]}}}),
         ),
         (
             "write_stdin",
