@@ -24,9 +24,13 @@ struct SelectedModel {
     api: String,
     id: String,
     record: Option<Arc<ModelRecord>>,
+    vanora_account: Option<[u8; 32]>,
     credential_type: Option<String>,
     speed: Option<ModelSpeed>,
-    thinking: ThinkingSelection,
+    requested: ThinkingSelection,
+    // A saved off may have been written before the gateway reported any reasoning levels.
+    // Only use the resume default if the refreshed model actually rules out off.
+    resume_default: Option<ThinkingSelection>,
 }
 
 impl SelectedModel {
@@ -42,10 +46,28 @@ impl SelectedModel {
             api: api.into(),
             id: id.into(),
             record: client.shared_model_record(),
+            vanora_account: client.vanora_account,
             credential_type: credential_type.map(str::to_owned),
             speed,
-            thinking,
+            requested: thinking,
+            resume_default: None,
         }
+    }
+
+    fn choice(&self, model: Option<&ModelRecord>) -> ThinkingSelection {
+        if let Some(default) = self.resume_default
+            && normalized_thinking_selection(self.requested, model) != ThinkingSelection::Off
+        {
+            return default;
+        }
+        self.requested
+    }
+
+    fn current_record(&self) -> Option<Arc<ModelRecord>> {
+        self.vanora_account
+            .and_then(|account| provider::vanora_account_model(account, &self.id))
+            .map(Arc::new)
+            .or_else(|| self.record.clone())
     }
 }
 
@@ -70,11 +92,39 @@ impl LiveSelection {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn thinking(&self) -> ThinkingSelection {
-        self.lock().thinking
+    pub(crate) fn requested(&self) -> ThinkingSelection {
+        let selected = self.lock();
+        if selected.resume_default.is_some() {
+            return selected.choice(selected.current_record().as_deref());
+        }
+        selected.requested
     }
+
+    pub(crate) fn restore_off(&self, default: ThinkingSelection) {
+        self.lock().resume_default = Some(default);
+    }
+
+    pub(crate) fn thinking(&self) -> ThinkingSelection {
+        let selected = self.lock();
+        let record = selected.current_record();
+        normalized_thinking_selection(selected.choice(record.as_deref()), record.as_deref())
+    }
+
+    fn levels(&self) -> Vec<String> {
+        self.lock()
+            .current_record()
+            .as_deref()
+            .map(supported_thinking_levels)
+            .unwrap_or_else(|| vec!["off"])
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
     pub(crate) fn set_thinking(&self, value: ThinkingSelection) {
-        self.lock().thinking = value;
+        let mut selected = self.lock();
+        selected.requested = value;
+        selected.resume_default = None;
     }
 
     pub(crate) fn select(
@@ -89,8 +139,9 @@ impl LiveSelection {
 
     pub(crate) fn read(&self) -> Result<(Value, ThinkingSelection)> {
         let selected = self.lock();
+        let record = selected.current_record();
         let model = model_info_value(
-            selected.record.as_deref(),
+            record.as_deref(),
             &selected.provider,
             &selected.id,
             Some(&selected.api),
@@ -98,8 +149,21 @@ impl LiveSelection {
         )?;
         Ok((
             model_info_with_speed(model, selected.speed),
-            selected.thinking,
+            normalized_thinking_selection(selected.choice(record.as_deref()), record.as_deref()),
         ))
+    }
+}
+
+/// Gateway capabilities are refreshed in the background. Keep the requested level
+/// across those updates, while static models retain their effective branch level.
+pub(crate) fn selection_to_store(
+    client: &provider::ProviderClient,
+    requested: ThinkingSelection,
+) -> ThinkingSelection {
+    if client.vanora_account.is_some() {
+        requested
+    } else {
+        normalized_thinking_selection(requested, client.model_record())
     }
 }
 
@@ -224,13 +288,23 @@ pub(crate) struct PendingSwitchState {
 
 /// Session-local overrides for resolving models while a turn owns the agent.
 #[derive(Clone, Default)]
-pub struct SessionModelCatalog(Arc<HashMap<String, RuntimeProviderOverrides>>);
+pub struct SessionModelCatalog {
+    overrides: Arc<HashMap<String, RuntimeProviderOverrides>>,
+    pub(crate) selection: Option<LiveSelection>,
+}
 
 impl SessionModelCatalog {
+    pub(crate) fn thinking_levels(&self) -> Vec<String> {
+        self.selection
+            .as_ref()
+            .map(LiveSelection::levels)
+            .unwrap_or_default()
+    }
+
     /// List the Pi-shaped chat models available to this session's credential
     /// snapshot, in provider registry order.
     pub async fn available_models(&self) -> Result<Vec<Value>> {
-        configured_model_snapshot(&self.0)
+        configured_model_snapshot(&self.overrides)
             .await?
             .into_iter()
             .flat_map(|provider| provider.models)
@@ -263,9 +337,15 @@ pub struct PendingSwitchHandle {
 }
 
 impl PendingSwitchHandle {
-    pub(crate) fn new(overrides: &HashMap<String, RuntimeProviderOverrides>) -> Self {
+    pub(crate) fn new(
+        overrides: &HashMap<String, RuntimeProviderOverrides>,
+        selection: LiveSelection,
+    ) -> Self {
         Self {
-            catalog: SessionModelCatalog(Arc::new(overrides.clone())),
+            catalog: SessionModelCatalog {
+                overrides: Arc::new(overrides.clone()),
+                selection: Some(selection),
+            },
             ..Default::default()
         }
     }
@@ -279,7 +359,7 @@ impl PendingSwitchHandle {
         speed: ModelSpeed,
     ) -> Result<Value> {
         let config = ModelConfig::load_default_shared()?;
-        let overrides = self.catalog.0.get(provider_id);
+        let overrides = self.catalog.overrides.get(provider_id);
         let (_, model, _) = configured_model_for_selection(
             &config,
             provider_id,
@@ -306,13 +386,18 @@ impl PendingSwitchHandle {
         speed: ModelSpeed,
     ) -> Result<Value> {
         let model = if provider_id == provider::VANORA_PROVIDER_ID {
-            // Synchronous callers cannot resolve stored credentials. Never substitute
-            // the most recently viewed account for the session's explicit key.
             self.catalog
-                .0
-                .get(provider_id)
-                .and_then(|o| o.api_key.as_deref())
-                .and_then(|key| provider::vanora_model_record(key, model_id))
+                .selection
+                .as_ref()
+                .and_then(|selection| selection.lock().vanora_account)
+                .and_then(|account| provider::vanora_account_model(account, model_id))
+                .or_else(|| {
+                    self.catalog
+                        .overrides
+                        .get(provider_id)
+                        .and_then(|o| o.api_key.as_deref())
+                        .and_then(|key| provider::vanora_model_record(key, model_id))
+                })
         } else {
             model_record_for_identity(provider_id, model_id)?
         }
@@ -505,17 +590,36 @@ impl AgentSession {
 
     /// Return supported Pi thinking levels for the active model.
     pub fn available_thinking_levels(&self) -> Result<Vec<String>> {
-        let levels = self
-            .provider
-            .model_record()
-            .map(supported_thinking_levels)
-            .unwrap_or_else(|| vec!["off"]);
-        Ok(levels.into_iter().map(str::to_owned).collect())
+        Ok(self.thinking_selection.levels())
+    }
+
+    /// Refresh the adapter and request options together. An older catalog may have
+    /// clamped the requested level to off while the account was loading.
+    pub(crate) fn refresh_request_model(&mut self) -> Result<bool> {
+        if !self.provider.refresh_vanora_model(
+            &self.subagent_config.provider,
+            self.subagent_config.api,
+            &self.subagent_config.api_key,
+            self.subagent_config.base_url.as_deref(),
+        )? {
+            return Ok(false);
+        }
+        let requested = self.thinking_selection.requested();
+        self.thinking_selection.select(
+            &self.provider,
+            self.credential_type.as_deref(),
+            self.request_options.model_speed,
+            requested,
+        );
+        self.apply_thinking_selection(requested);
+        self.invalidate_context_usage();
+        Ok(true)
     }
 
     /// Advance the active model's thinking level in Pi's supported-level order.
     /// Returns `None` when the model does not advertise reasoning support.
     pub fn cycle_thinking_level(&mut self) -> Result<Option<String>> {
+        self.refresh_request_model()?;
         let Some(next_level) =
             next_thinking_level(self.provider.model_record(), self.request_options.reasoning)
         else {
@@ -575,8 +679,13 @@ impl AgentSession {
         if !identity_changed {
             switch.configured_reasoning = self.configured_reasoning;
         }
-        let effective_selection =
-            normalized_thinking_selection(self.thinking_selection(), Some(&switch.model));
+        let inherited = if identity_changed {
+            self.thinking_selection()
+        } else {
+            self.thinking_selection.requested()
+        };
+        let effective_selection = normalized_thinking_selection(inherited, Some(&switch.model));
+        let stored = session_model::selection_to_store(&switch.provider_client, inherited);
         apply_thinking_selection(
             &mut switch.request_options,
             effective_selection,
@@ -591,8 +700,8 @@ impl AgentSession {
                 serde_json::json!({ "provider": switch.provider.id(), "modelId": switch.model_id }),
             )?;
         }
-        if effective_selection != self.thinking_selection()
-            && let Some(data) = thinking_selection_entry(effective_selection)
+        if stored != self.thinking_selection.requested()
+            && let Some(data) = thinking_selection_entry(stored)
         {
             append_session_entry(
                 self.persistence.as_ref(),
@@ -614,7 +723,7 @@ impl AgentSession {
             &self.provider,
             switch.credential_type.as_deref(),
             speed,
-            effective_selection,
+            stored,
         );
         self.credential_type = switch.credential_type;
         Ok(model_info_with_speed(switch.model_value, speed))
@@ -623,17 +732,7 @@ impl AgentSession {
     /// Return the Pi-shaped description of the model selected for this
     /// session's subsequent requests.
     pub fn model_info(&self) -> Result<Value> {
-        let (provider, api, model) = self.provider.history_identity();
-        Ok(model_info_with_speed(
-            model_info_value(
-                self.provider.model_record(),
-                provider,
-                model,
-                Some(api),
-                self.credential_type.as_deref(),
-            )?,
-            self.request_options.model_speed,
-        ))
+        self.thinking_selection.read().map(|(model, _)| model)
     }
 
     /// Models configured for Ctrl+P-style model cycling, in resolution order.

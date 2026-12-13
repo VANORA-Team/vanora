@@ -294,7 +294,7 @@ fn respond_new_session(
         Ok(_) => {
             close_pending_interactions(pending, output, true)?;
             agent.set_scoped_models(model_snapshot.default_scoped_models());
-            model_snapshot.refresh_active(agent);
+            model_snapshot.refresh(agent);
             write_response(
                 output,
                 RpcResponse::success(
@@ -601,7 +601,7 @@ pub async fn run(agent: &mut AgentSession, switch_context: SessionSwitchContext)
         close_pending_interactions(&pending, &output, false)?;
         let (eof, new_session, manual_compaction, pending_session_switch) = turn_result?;
         side_questions.flush_to_agent(agent);
-        model_snapshot.refresh_active(agent);
+        model_snapshot.refresh(agent);
         // Apply settings to the outgoing session before honoring any
         // requested session switch.
         flush_model_scope_updates(
@@ -1238,7 +1238,7 @@ async fn handle_idle_command(
             write_response(output, response)?;
             if let Some(event) = event {
                 close_pending_interactions(pending, output, false)?;
-                model_snapshot.refresh_active(agent);
+                model_snapshot.refresh(agent);
                 let thinking_level = effective_thinking_level(agent);
                 if thinking_level != previous_thinking {
                     write_record(
@@ -1323,7 +1323,7 @@ async fn handle_idle_command(
             match result {
                 Ok(result) => {
                     close_pending_interactions(pending, output, true)?;
-                    model_snapshot.refresh_active(agent);
+                    model_snapshot.refresh(agent);
                     let thinking_level = effective_thinking_level(agent);
                     if thinking_level != previous_thinking {
                         write_record(
@@ -1353,7 +1353,7 @@ async fn handle_idle_command(
             match result {
                 Ok(result) => {
                     close_pending_interactions(pending, output, true)?;
-                    model_snapshot.refresh_active(agent);
+                    model_snapshot.refresh(agent);
                     let thinking_level = effective_thinking_level(agent);
                     if thinking_level != previous_thinking {
                         write_record(
@@ -1450,6 +1450,12 @@ fn write_session_run_event(
 ) -> Result<()> {
     // The generic Pi output mapper omits Vanora's applied session switches.
     // RPC clients need the applied model, including an in-memory speed change.
+    if let AgentEvent::SessionThinkingLevelChanged { level } = &event {
+        return write_record(
+            output,
+            &RpcOutputRecord::Event(json!({"type":"thinking_level_changed","level":level})),
+        );
+    }
     if let AgentEvent::SessionModelChanged { .. } = &event {
         return write_record(
             output,

@@ -499,12 +499,17 @@ impl AgentSession {
         let mut session = Self::new(start)?;
         // Older branches can lack a level or carry an `off` recorded when the model was
         // missing from the catalog. Recover the workspace default without editing history.
+        let (provider_id, _, model_id) = session.provider.history_identity();
         if requested_selection == ThinkingSelection::Unspecified
-            && let Some(model) = session.provider.model_record()
-            && model.capabilities.reasoning
-            && (persisted_selection == ThinkingSelection::Unspecified
-                || (persisted_selection == ThinkingSelection::Off
-                    && session.thinking_selection() != ThinkingSelection::Off))
+            && matches!(
+                persisted_selection,
+                ThinkingSelection::Unspecified | ThinkingSelection::Off
+            )
+            && (provider_id == provider::VANORA_PROVIDER_ID
+                || session
+                    .provider
+                    .model_record()
+                    .is_some_and(|model| model.capabilities.reasoning))
         {
             let settings = if session.workspace_trusted {
                 VanoraSettings::read_for_workspace(&session.tool_dir, &session.context_agent_dir)
@@ -512,13 +517,22 @@ impl AgentSession {
                 VanoraSettings::read_for_user(&session.context_agent_dir)
             };
             if let Some(level) =
-                settings.default_thinking_selection_for_model(&model.provider, &model.id)
+                settings.default_thinking_selection_for_model(provider_id, model_id)
             {
-                session.apply_thinking_selection(normalized_thinking_selection(level, Some(model)));
+                if persisted_selection == ThinkingSelection::Off
+                    && session.thinking_selection() == ThinkingSelection::Off
+                {
+                    session.thinking_selection.restore_off(level);
+                } else {
+                    session.apply_thinking_selection(session_model::selection_to_store(
+                        &session.provider,
+                        level,
+                    ));
+                }
             }
         }
         let selection_changed = requested_selection != ThinkingSelection::Unspecified
-            && session.thinking_selection() != persisted_selection;
+            && session.thinking_selection.requested() != persisted_selection;
         session.messages = messages;
         session.retry_excluded_messages = retry_excluded_messages;
         session.goal = goal;
@@ -628,8 +642,9 @@ impl AgentSession {
             &self.provider,
             self.credential_type.as_deref(),
             self.request_options.model_speed,
-            self.thinking_selection(),
+            self.thinking_selection.requested(),
         );
+        self.pending_switch.catalog.selection = Some(self.thinking_selection.clone());
         self.persist_current_thinking_selection()?;
         Ok(self.persistence.as_ref().map(|persistence| persistence.id))
     }
@@ -735,37 +750,24 @@ impl AgentSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = branch;
 
-        let effective_selection = match switch {
-            Some(mut switch) => {
-                let effective =
-                    normalized_thinking_selection(branch_thinking_selection, Some(&switch.model));
-                apply_thinking_selection(
-                    &mut switch.request_options,
-                    effective,
-                    switch.configured_reasoning,
-                );
-                switch.subagent_config.request_options.reasoning = switch.request_options.reasoning;
-                self.credential_type = switch.credential_type;
-                self.provider = switch.provider_client;
-                self.subagent_config = switch.subagent_config;
-                self.configured_reasoning = switch.configured_reasoning;
-                self.request_options = switch.request_options;
-                effective
-            }
-            None => normalized_thinking_selection(
-                branch_thinking_selection,
-                self.provider.model_record(),
-            ),
-        };
+        if let Some(switch) = switch {
+            self.credential_type = switch.credential_type;
+            self.provider = switch.provider_client;
+            self.subagent_config = switch.subagent_config;
+            self.configured_reasoning = switch.configured_reasoning;
+            self.request_options = switch.request_options;
+        }
+        let stored = session_model::selection_to_store(&self.provider, branch_thinking_selection);
         self.thinking_selection = session_model::LiveSelection::new(
             &self.provider,
             self.credential_type.as_deref(),
             self.request_options.model_speed,
-            effective_selection,
+            stored,
         );
-        self.apply_thinking_selection(effective_selection);
-        if effective_selection != branch_thinking_selection
-            && let Some(data) = thinking_selection_entry(effective_selection)
+        self.pending_switch.catalog.selection = Some(self.thinking_selection.clone());
+        self.apply_thinking_selection(stored);
+        if stored != branch_thinking_selection
+            && let Some(data) = thinking_selection_entry(stored)
         {
             append_session_entry(
                 self.persistence.as_ref(),

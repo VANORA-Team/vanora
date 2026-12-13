@@ -617,10 +617,15 @@ pub(crate) async fn apply_model_switch(
     if !identity_changed {
         switch.configured_reasoning = *configured_reasoning;
     }
-    let effective_selection = match thinking_override {
-        Some(selection) => normalized_thinking_selection(selection, Some(&switch.model)),
-        None => normalized_thinking_selection(thinking_selection.thinking(), Some(&switch.model)),
-    };
+    let inherited = thinking_override.unwrap_or_else(|| {
+        if identity_changed {
+            thinking_selection.thinking()
+        } else {
+            thinking_selection.requested()
+        }
+    });
+    let effective_selection = normalized_thinking_selection(inherited, Some(&switch.model));
+    let stored = super::session_model::selection_to_store(&switch.provider_client, inherited);
     apply_thinking_selection(
         &mut switch.request_options,
         effective_selection,
@@ -638,8 +643,8 @@ pub(crate) async fn apply_model_switch(
             }),
         )?;
     }
-    if effective_selection != thinking_selection.thinking()
-        && let Some(data) = thinking_selection_entry(effective_selection)
+    if stored != thinking_selection.requested()
+        && let Some(data) = thinking_selection_entry(stored)
     {
         append_session_entry(persistence, read_snapshot, "thinking_level_change", data)?;
     }
@@ -652,7 +657,7 @@ pub(crate) async fn apply_model_switch(
         provider,
         credential_type.as_deref(),
         request_options.model_speed,
-        effective_selection,
+        stored,
     );
     Ok(())
 }
@@ -685,6 +690,27 @@ pub(crate) async fn apply_pending_switches(
     };
     let previous_thinking_selection = thinking_selection.thinking();
     let previous_speed = request_options.model_speed.unwrap_or_default();
+    let refreshed = provider.refresh_vanora_model(
+        &subagent_config.provider,
+        subagent_config.api,
+        &subagent_config.api_key,
+        subagent_config.base_url.as_deref(),
+    )?;
+    if refreshed {
+        let requested = thinking_selection.requested();
+        thinking_selection.select(
+            provider,
+            credential_type.as_deref(),
+            request_options.model_speed,
+            requested,
+        );
+        apply_thinking_selection(
+            request_options,
+            normalized_thinking_selection(requested, provider.model_record()),
+            *configured_reasoning,
+        );
+        subagent_config.request_options.reasoning = request_options.reasoning;
+    }
     let previous_auto_compaction = *auto_compaction_enabled;
     let previous_auto_retry = *auto_retry_enabled;
     if let Some(request) = state.model {
@@ -733,9 +759,8 @@ pub(crate) async fn apply_pending_switches(
         }
     }
     let selection = if let Some(selection) = state.thinking {
-        Some(normalized_thinking_selection(
-            selection,
-            provider.model_record(),
+        Some(super::session_model::selection_to_store(
+            provider, selection,
         ))
     } else if state.cycle_thinking {
         next_thinking_level(provider.model_record(), request_options.reasoning)
@@ -744,13 +769,17 @@ pub(crate) async fn apply_pending_switches(
         None
     };
     if let Some(selection) = selection
-        && thinking_selection.thinking() != selection
+        && thinking_selection.requested() != selection
     {
         if let Some(data) = thinking_selection_entry(selection) {
             append_session_entry(persistence, read_snapshot, "thinking_level_change", data)?;
         }
         thinking_selection.set_thinking(selection);
-        apply_thinking_selection(request_options, selection, *configured_reasoning);
+        apply_thinking_selection(
+            request_options,
+            normalized_thinking_selection(selection, provider.model_record()),
+            *configured_reasoning,
+        );
         subagent_config.request_options.reasoning = request_options.reasoning;
     }
     let next_auto_compaction = state.auto_compaction.unwrap_or(*auto_compaction_enabled);
@@ -771,7 +800,8 @@ pub(crate) async fn apply_pending_switches(
 
     let current_model = {
         let (provider_id, api, model_id) = provider.history_identity();
-        if previous_model.0 == provider_id
+        if !refreshed
+            && previous_model.0 == provider_id
             && previous_model.1 == api
             && previous_model.2 == model_id
             && previous_speed == request_options.model_speed.unwrap_or_default()
@@ -793,7 +823,7 @@ pub(crate) async fn apply_pending_switches(
     if let Some(model) = current_model {
         sink(AgentEvent::SessionModelChanged { model })?;
     }
-    if thinking_selection.thinking() != previous_thinking_selection
+    if (refreshed || thinking_selection.thinking() != previous_thinking_selection)
         && let Some(level) = thinking_selection_level_name(thinking_selection.thinking())
     {
         sink(AgentEvent::SessionThinkingLevelChanged {

@@ -569,6 +569,12 @@ impl App {
                 };
                 self.follow_stream_output();
             }
+            AgentEvent::SessionModelChanged { model } => self.update_model_info(&model),
+            AgentEvent::SessionThinkingLevelChanged { level } => {
+                if let Some(selection) = parse_thinking_level_name(&level) {
+                    self.update_thinking_selection(selection);
+                }
+            }
             AgentEvent::PlanQuota { quota } => {
                 self.plan_quota_fetch = None;
                 self.plan_quota = Some(quota);

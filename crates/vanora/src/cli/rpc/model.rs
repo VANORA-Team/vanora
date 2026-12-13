@@ -8,14 +8,12 @@ use crate::runtime::session_rpc::{
 };
 use crate::runtime::{AgentSession, ScopedModel, ScopedModelDefaults};
 use anyhow::Result;
-use serde_json::json;
 
 use super::{Output, write_failure, write_record, write_response};
 
 #[derive(Default)]
 pub(super) struct RpcModelSnapshot {
     catalog: crate::runtime::SessionModelCatalog,
-    thinking_levels: Option<std::result::Result<Vec<String>, String>>,
     scoped_models: Vec<RpcScopedModel>,
     startup_scoped_models: Vec<ScopedModel>,
     model_scope_defaults: Option<Arc<ScopedModelDefaults>>,
@@ -34,16 +32,7 @@ impl RpcModelSnapshot {
 
     pub(super) fn refresh(&mut self, agent: &AgentSession) {
         self.catalog = agent.model_catalog();
-        self.refresh_active(agent);
-    }
-
-    pub(super) fn refresh_active(&mut self, agent: &AgentSession) {
         self.scoped_models = agent.scoped_models().iter().map(Into::into).collect();
-        self.thinking_levels = Some(
-            agent
-                .available_thinking_levels()
-                .map_err(|error| format!("{error:#}")),
-        );
     }
 
     pub(super) fn default_scoped_models(&self) -> Vec<ScopedModel> {
@@ -129,32 +118,11 @@ pub(super) async fn model_read_response(
     command: &RpcCommand,
     snapshot: &RpcModelSnapshot,
 ) -> Option<RpcResponse> {
-    match command {
-        RpcCommand::GetAvailableThinkingLevels { id } => {
-            Some(match snapshot.thinking_levels.as_ref() {
-                Some(Ok(levels)) => RpcResponse::success(
-                    id.clone(),
-                    "get_available_thinking_levels",
-                    Some(json!({ "levels": levels })),
-                ),
-                Some(Err(error)) => {
-                    RpcResponse::failure(id.clone(), "get_available_thinking_levels", error.clone())
-                }
-                None => RpcResponse::failure(
-                    id.clone(),
-                    "get_available_thinking_levels",
-                    "thinking levels have not been initialized",
-                ),
-            })
-        }
-        _ => {
-            model_catalog_response(
-                command,
-                &snapshot.scoped_models,
-                &snapshot.catalog,
-                crate::runtime::session_rpc::SessionHistoryFormat::PiJsonl,
-            )
-            .await
-        }
-    }
+    model_catalog_response(
+        command,
+        &snapshot.scoped_models,
+        &snapshot.catalog,
+        crate::runtime::session_rpc::SessionHistoryFormat::PiJsonl,
+    )
+    .await
 }

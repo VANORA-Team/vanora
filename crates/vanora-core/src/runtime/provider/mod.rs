@@ -107,9 +107,9 @@ pub use request::{
     ToolChoice, UserAgentMode,
 };
 pub(crate) use responses_websocket::ResponseInterrupt;
-pub(crate) use vanora_api::ID as VANORA_PROVIDER_ID;
 pub(crate) use vanora_api::oauth_session_id as vanora_oauth_session_id;
 pub(crate) use vanora_api::refresh_catalog as refresh_vanora_catalog;
+pub(crate) use vanora_api::{ID as VANORA_PROVIDER_ID, account_model as vanora_account_model};
 
 static HTTP_IDLE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DEFAULT_HTTP_IDLE_TIMEOUT_MS);
 
@@ -310,6 +310,7 @@ pub(crate) struct ProviderClient {
     model_cost: Option<ModelCost>,
     dynamic_oauth: Option<DynamicOAuthSource>,
     vanora_plan_auth: Option<vanora_api::PlanAuth>,
+    pub(crate) vanora_account: Option<[u8; 32]>,
     /// The request model resolved with this client's configuration and credential.
     model_record: Option<std::sync::Arc<ModelRecord>>,
     model_sampling_params: Option<SamplingParams>,
@@ -417,6 +418,7 @@ impl ProviderClient {
             model_cost,
             dynamic_oauth: None,
             vanora_plan_auth: None,
+            vanora_account: None,
             model_record: model_record.map(std::sync::Arc::new),
             model_sampling_params: None,
             model_sampling_params_by_thinking_level: None,
@@ -537,6 +539,8 @@ impl ProviderClient {
         } else {
             None
         };
+        let vanora_account =
+            (kind.id() == vanora_api::ID).then(|| vanora_api::credential_fingerprint(&api_key));
         let vanora_plan_auth = (kind.id() == vanora_api::ID)
             .then(|| vanora_api::plan_auth(&api_key, base_url.as_deref()))
             .flatten();
@@ -772,6 +776,7 @@ impl ProviderClient {
             model_cost,
             dynamic_oauth,
             vanora_plan_auth,
+            vanora_account,
             model_record: model_record.map(std::sync::Arc::new),
             model_sampling_params,
             model_sampling_params_by_thinking_level,

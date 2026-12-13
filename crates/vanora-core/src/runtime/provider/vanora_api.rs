@@ -106,8 +106,15 @@ impl CatalogStore {
     }
 
     fn catalog_for_credential(&mut self, path: Option<&Path>, credential: &str) -> Option<Catalog> {
+        self.catalog_for_account(path, credential_fingerprint(credential))
+    }
+
+    fn catalog_for_account(
+        &mut self,
+        path: Option<&Path>,
+        fingerprint: [u8; 32],
+    ) -> Option<Catalog> {
         self.ensure_loaded(path);
-        let fingerprint = credential_fingerprint(credential);
         self.entries
             .iter()
             .find(|entry| entry.credential == fingerprint)
@@ -167,7 +174,7 @@ fn cache_path() -> Option<PathBuf> {
 /// short-lived access tokens continue hitting the same cached catalog, and by
 /// a salted SHA-256 digest for API keys so distinct keys stay isolated without
 /// writing raw credentials to disk.
-fn credential_fingerprint(credential: &str) -> [u8; 32] {
+pub(super) fn credential_fingerprint(credential: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     if let Some(session_id) = oauth_session_id(credential) {
         hasher.update(b"oauth-sid:");
@@ -250,6 +257,15 @@ pub(crate) fn catalog_for_credential(credential: &str) -> Option<Catalog> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .catalog_for_credential(path.as_deref(), credential)
+}
+
+pub(crate) fn account_model(account: [u8; 32], model: &str) -> Option<ModelRecord> {
+    let path = cache_path();
+    let models = CATALOGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .catalog_for_account(path.as_deref(), account)?;
+    models.iter().find(|m| m.id == model).cloned()
 }
 
 pub(super) fn remember_catalog(credential: &str, models: Vec<ModelRecord>) {

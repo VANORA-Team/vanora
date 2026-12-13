@@ -477,6 +477,14 @@ fn dispatch_worker_event(
     let history_changed = matches!(&event, UiEvent::TreeNavigationFinished { error: None, .. });
 
     if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
+        if matches!(&event, UiEvent::ModelSpeedsRefreshed {provider,..} | UiEvent::ModelCatalogRefreshed {provider,..} if provider=="vanora")
+            && let Some(reader) = &tab.session_reader
+            && let Ok(Some((model, selection))) = reader.active_model_selection()
+            && model["provider"] == "vanora"
+        {
+            tab.app.update_model_info(&model);
+            tab.app.update_thinking_selection(selection);
+        }
         match event {
             UiEvent::PluginPanelLoaded(request, result) => {
                 crate::plugin_panel::deliver(tab, request, result)

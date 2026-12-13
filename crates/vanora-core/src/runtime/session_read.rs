@@ -725,6 +725,14 @@ impl Projection {
 }
 
 impl SessionReadHandle {
+    /// Read the active account's current capabilities without loading the transcript.
+    pub fn active_model_selection(&self) -> Result<Option<(Value, ThinkingSelection)>> {
+        self.selection
+            .as_ref()
+            .map(|selection| selection.read())
+            .transpose()
+    }
+
     /// The Core workspace captured by this session, including unsaved drafts.
     pub fn working_directory(&self) -> &Path {
         &self.working_directory

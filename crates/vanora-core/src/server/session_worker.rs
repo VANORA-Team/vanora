@@ -58,25 +58,8 @@ const MAX_DEFERRED_RUNTIME_REQUESTS: usize = 32;
 #[derive(Default)]
 struct RpcModelSnapshot {
     catalog: crate::runtime::SessionModelCatalog,
-    thinking_levels: Option<std::result::Result<Vec<String>, String>>,
     scoped_models: Vec<crate::protocol::RpcScopedModel>,
     model_scope_defaults: Option<Arc<crate::runtime::ScopedModelDefaults>>,
-}
-
-impl RpcModelSnapshot {
-    fn refresh(&mut self, agent: &AgentSession) {
-        self.catalog = agent.model_catalog();
-        self.scoped_models = agent.scoped_models().iter().map(Into::into).collect();
-        self.refresh_thinking_levels(agent);
-    }
-
-    fn refresh_thinking_levels(&mut self, agent: &AgentSession) {
-        self.thinking_levels = Some(
-            agent
-                .available_thinking_levels()
-                .map_err(|error| format!("{error:#}")),
-        );
-    }
 }
 
 pub(crate) fn emit<T: Serialize>(events: &SessionEventHub, value: T) -> Result<()> {
@@ -253,34 +236,13 @@ async fn model_read_response(
     command: &RpcCommand,
     snapshot: &RpcModelSnapshot,
 ) -> Option<RpcResponse> {
-    match command {
-        RpcCommand::GetAvailableThinkingLevels { id } => {
-            Some(match snapshot.thinking_levels.as_ref() {
-                Some(Ok(levels)) => RpcResponse::success(
-                    id.clone(),
-                    "get_available_thinking_levels",
-                    Some(json!({ "levels": levels })),
-                ),
-                Some(Err(error)) => {
-                    RpcResponse::failure(id.clone(), "get_available_thinking_levels", error.clone())
-                }
-                None => RpcResponse::failure(
-                    id.clone(),
-                    "get_available_thinking_levels",
-                    "thinking levels have not been initialized",
-                ),
-            })
-        }
-        _ => {
-            model_catalog_response(
-                command,
-                &snapshot.scoped_models,
-                &snapshot.catalog,
-                crate::runtime::session_rpc::SessionHistoryFormat::VanoraWebSocket,
-            )
-            .await
-        }
-    }
+    model_catalog_response(
+        command,
+        &snapshot.scoped_models,
+        &snapshot.catalog,
+        crate::runtime::session_rpc::SessionHistoryFormat::VanoraWebSocket,
+    )
+    .await
 }
 
 fn model_selection_changed(previous: &serde_json::Value, current: &serde_json::Value) -> bool {
@@ -390,9 +352,9 @@ pub(crate) async fn run_worker(
     } = options;
     let mut model_snapshot = RpcModelSnapshot {
         model_scope_defaults,
-        ..Default::default()
+        catalog: agent.model_catalog(),
+        scoped_models: agent.scoped_models().iter().map(Into::into).collect(),
     };
-    model_snapshot.refresh(&agent);
     let queue = agent.queue_handle();
     let initial_queue = queue.status();
     let retry_control = agent.retry_control_handle();
@@ -686,7 +648,6 @@ pub(crate) async fn run_worker(
         // Idle commands and manual compactions must not inherit the previous run's origin.
         // Background work started by the run retains its own copy of the attributed client.
         agent.set_interaction_client(interactive_client.clone());
-        model_snapshot.refresh_thinking_levels(&agent);
         if let Some(compaction) = pending_compaction {
             if *shutdown.borrow() {
                 send_failure(
@@ -1094,7 +1055,6 @@ async fn handle_idle_command(
                 .await
             {
                 Ok(model) => {
-                    model_snapshot.refresh_thinking_levels(agent);
                     let model = public_model_info(model);
                     if previous
                         .as_ref()
@@ -1118,7 +1078,6 @@ async fn handle_idle_command(
                 .await
             {
                 Ok(mut result) => {
-                    model_snapshot.refresh_thinking_levels(agent);
                     if let Some(result) = result.as_mut()
                         && let Some(model) = result.get("model").cloned()
                     {

@@ -468,23 +468,17 @@ impl AgentSession {
     {
         let _author_guard = ActiveTriggerAuthorGuard::set(&self.multi_user, author.clone());
         self.sync_multi_user_privacy();
-        if self.provider.refresh_vanora_model(
-            &self.subagent_config.provider,
-            self.subagent_config.api,
-            &self.subagent_config.api_key,
-            self.subagent_config.base_url.as_deref(),
-        )? {
-            let effective = crate::runtime::model_selection::normalized_thinking_selection(
-                self.thinking_selection(),
-                self.provider.model_record(),
-            );
-            self.thinking_selection.select(
-                &self.provider,
-                self.credential_type.as_deref(),
-                self.request_options.model_speed,
-                effective,
-            );
-            self.apply_thinking_selection(effective);
+        if self.refresh_request_model()? {
+            sink(AgentEvent::SessionModelChanged {
+                model: self.model_info()?,
+            })?;
+            if let Some(level) =
+                model_selection::thinking_selection_level_name(self.thinking_selection())
+            {
+                sink(AgentEvent::SessionThinkingLevelChanged {
+                    level: level.to_owned(),
+                })?;
+            }
         }
         let (provider, _, model) = self.provider.history_identity();
         if crate::runtime::is_signed_out_model(provider, model) {

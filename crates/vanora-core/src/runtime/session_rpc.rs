@@ -86,6 +86,13 @@ pub async fn model_catalog_response(
     format: SessionHistoryFormat,
 ) -> Option<RpcResponse> {
     let (id, name, scoped) = match command {
+        RpcCommand::GetAvailableThinkingLevels { id } => {
+            return Some(RpcResponse::success(
+                id.clone(),
+                "get_available_thinking_levels",
+                Some(json!({"levels":catalog.thinking_levels()})),
+            ));
+        }
         RpcCommand::GetScopedModels { id } => {
             (id.clone(), crate::protocol::COMMAND_GET_SCOPED_MODELS, true)
         }

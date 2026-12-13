@@ -1971,6 +1971,94 @@ async fn rpc_gateway_follows_account_catalog_during_a_turn() {
 }
 
 #[tokio::test]
+async fn rpc_gateway_keeps_requested_thinking_when_capabilities_change() {
+    for resume_off in [false, true] {
+        let project = TestProject::new();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        gateway_catalog(&project, "local-a", &["start"], false, 1);
+        let session_id;
+        let mut args = vec![
+            "--provider",
+            "vanora",
+            "--model",
+            "start",
+            "--api-key",
+            "local-a",
+            "--base-url",
+            &base,
+        ];
+        if resume_off {
+            let store = project.store();
+            let session = store
+                .create(SessionMetadata::new(
+                    json!({"provider":"vanora","model":"start"}),
+                ))
+                .unwrap();
+            store
+                .append(
+                    session.id,
+                    "thinking_level_change",
+                    json!({"thinkingLevel":"off"}),
+                )
+                .unwrap();
+            fs::write(
+                project.1.join(".vanora/settings.json"),
+                r#"{"defaultThinkingLevel":"max"}"#,
+            )
+            .unwrap();
+            session_id = session.id.to_string();
+            args.extend(["--session", session_id.as_str()]);
+        } else {
+            args.extend(["--no-session", "--thinking", "max"]);
+        }
+        let mut child = project.spawn_rpc(&args, &project.0.join("models.json"));
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        input
+            .write_all(b"{\"type\":\"get_state\",\"id\":\"initial\"}\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_scoped_rpc_response(&mut output, "initial").await["data"]["thinkingLevel"],
+            "off"
+        );
+        gateway_catalog(&project, "local-a", &["start"], true, 2);
+        input
+            .write_all(b"{\"type\":\"get_available_thinking_levels\",\"id\":\"levels\"}\n")
+            .await
+            .unwrap();
+        let levels = read_scoped_rpc_response(&mut output, "levels").await;
+        input
+            .write_all(b"{\"type\":\"prompt\",\"id\":\"turn\",\"message\":\"hello\"}\n")
+            .await
+            .unwrap();
+        assert_eq!(
+            read_scoped_rpc_response(&mut output, "turn").await["success"],
+            true
+        );
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let body = read_fixture_request(&mut socket).await;
+        input
+            .write_all(b"{\"type\":\"get_state\",\"id\":\"current\"}\n")
+            .await
+            .unwrap();
+        let state = read_scoped_rpc_response(&mut output, "current").await;
+        child.kill().await.unwrap();
+        assert_eq!(body["reasoning_effort"], "max");
+        assert_eq!(state["data"]["thinkingLevel"], "max");
+        assert!(
+            levels["data"]["levels"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("max"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn rpc_scoped_models_reads_during_streaming_and_applies_after_the_turn() {
     let project = TestProject::new();
     let model_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))

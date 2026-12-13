@@ -631,9 +631,10 @@ impl AgentSession {
             &provider,
             credential_type.as_deref(),
             config.request_options.model_speed,
-            thinking_selection,
+            session_model::selection_to_store(&provider, config.thinking_selection),
         );
-        let pending_switch = PendingSwitchHandle::new(&runtime_provider_overrides);
+        let pending_switch =
+            PendingSwitchHandle::new(&runtime_provider_overrides, thinking_selection.clone());
         let session = Self {
             provider,
             credential_type,
@@ -1127,6 +1128,7 @@ impl AgentSession {
 
     pub(crate) fn apply_thinking_selection(&mut self, selection: ThinkingSelection) {
         self.thinking_selection.set_thinking(selection);
+        let selection = normalized_thinking_selection(selection, self.provider.model_record());
         apply_thinking_selection(
             &mut self.request_options,
             selection,
@@ -1136,7 +1138,7 @@ impl AgentSession {
     }
 
     pub(crate) fn persist_current_thinking_selection(&self) -> Result<()> {
-        let Some(data) = thinking_selection_entry(self.thinking_selection()) else {
+        let Some(data) = thinking_selection_entry(self.thinking_selection.requested()) else {
             return Ok(());
         };
         append_session_entry(
@@ -1272,8 +1274,9 @@ impl AgentSession {
         }
 
         self.pending_switch.clear_thinking();
-        let selection = normalized_thinking_selection(selection, self.provider.model_record());
-        if self.thinking_selection() == selection {
+        self.refresh_request_model()?;
+        let selection = session_model::selection_to_store(&self.provider, selection);
+        if self.thinking_selection.requested() == selection {
             return Ok(());
         }
         if let Some(data) = thinking_selection_entry(selection) {
