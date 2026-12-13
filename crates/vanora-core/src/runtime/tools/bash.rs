@@ -125,6 +125,19 @@ pub(super) fn validate_arguments(input: &Value) -> Result<BashArguments<'_>> {
     })
 }
 
+pub(super) fn validate_model_command(
+    command: &str,
+    confinement: crate::runtime::tool_command::CommandConfinement,
+) -> Result<()> {
+    let shell = crate::runtime::tool_shell::ToolShell::for_confinement(confinement);
+    if let Some(program) = wait::explicit_wait(command, shell.kind()) {
+        bail!(
+            "Explicit waiting with `{program}` is disabled. Take a useful action or return control."
+        );
+    }
+    Ok(())
+}
+
 pub(super) struct BashTruncation {
     pub(super) truncated: bool,
     pub(super) truncated_by_lines: bool,
@@ -305,14 +318,7 @@ pub(super) async fn run_authorized_shell(
     } else {
         None
     };
-    if let Some(program) = wait::explicit_wait(
-        args.command,
-        crate::runtime::tool_shell::ToolShell::for_confinement(executor.confinement()).kind(),
-    ) {
-        bail!(
-            "Explicit waiting with `{program}` is disabled. Take a useful action or return control."
-        );
-    }
+    validate_model_command(args.command, executor.confinement())?;
     let started_at = Instant::now();
     let working_directory = tokio::select! {
         biased;

@@ -12,6 +12,24 @@ pub(super) fn valid_action_review_target(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
+/// Direct RPC commands are submitted by the user, not the model. They can reuse
+/// grants but have no channel for a new approval or automatic review.
+pub(crate) fn authorize_direct_bash(
+    call: &ToolCall,
+    root: &Path,
+    permissions: &SessionPermissions,
+    grants: &HashSet<String>,
+) -> Result<()> {
+    let (_, pending) = check_authorization(call, root, permissions, grants, Origin::User)?;
+    if let Some(pending) = pending {
+        bail!(
+            "capability_unavailable: direct bash requires permission ({}), but no interaction frontend is connected",
+            pending.reason
+        );
+    }
+    Ok(())
+}
+
 /// Authorize calls that can proceed without a review or user decision.
 pub(crate) fn authorize_without_wait(
     call: &ToolCall,
@@ -19,10 +37,13 @@ pub(crate) fn authorize_without_wait(
     permissions: &SessionPermissions,
     session_allowed_tools: &HashSet<String>,
 ) -> Result<Option<AuthorizedCall>> {
-    if permissions.approval_lifetime.is_cancelled() {
-        bail!("the session's permission settings changed");
-    }
-    let (boundary, pending) = check_authorization(call, root, permissions, session_allowed_tools)?;
+    let (boundary, pending) = check_authorization(
+        call,
+        root,
+        permissions,
+        session_allowed_tools,
+        Origin::Agent,
+    )?;
     Ok(pending
         .is_none()
         .then(|| AuthorizedCall::new(call, permissions, boundary)))
@@ -64,7 +85,13 @@ async fn authorize_current(
     cancellation: &CancellationToken,
     reviewer: Option<&dyn AutoReviewer>,
 ) -> Result<(Boundary, Option<Arc<ScopedGrant>>)> {
-    let (boundary, pending) = check_authorization(call, root, permissions, session_allowed_tools)?;
+    let (boundary, pending) = check_authorization(
+        call,
+        root,
+        permissions,
+        session_allowed_tools,
+        Origin::Agent,
+    )?;
     let Some(pending) = pending else {
         return Ok((boundary, None));
     };
@@ -148,7 +175,11 @@ fn check_authorization(
     root: &Path,
     permissions: &SessionPermissions,
     session_allowed_tools: &HashSet<String>,
+    origin: Origin,
 ) -> Result<(Boundary, Option<PendingAuthorization>)> {
+    if permissions.approval_lifetime.is_cancelled() {
+        bail!("the session's permission settings changed");
+    }
     if call.name == "web_search" && !permissions.web_search.enabled() {
         bail!("web_search is disabled");
     }
@@ -164,6 +195,15 @@ fn check_authorization(
     let mut scoped = None;
     if call.name == "bash" {
         let args = bash::validate_arguments(&call.input).context("invalid_request")?;
+        if !matches!(origin, Origin::User) {
+            use crate::runtime::tool_command::CommandConfinement;
+            let confinement = if permissions.sandbox_active {
+                CommandConfinement::Sandbox(permissions.effective_sandbox_mode())
+            } else {
+                CommandConfinement::Unconfined
+            };
+            bash::validate_model_command(args.command, confinement).context("policy_denied")?;
+        }
         if let BashPermissionRequest::Scoped(resources) = args.permissions {
             scoped = Some((args.command.to_owned(), resources));
         }

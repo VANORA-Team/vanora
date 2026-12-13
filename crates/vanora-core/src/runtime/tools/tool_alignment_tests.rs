@@ -724,26 +724,19 @@ async fn bash_rejects_explicit_wait_commands_but_allows_literal_data() -> Result
     let executor = LocalToolCommandExecutor::default();
     let cancellation = CancellationToken::new();
     let mut emit = |_event: AgentEvent| Ok(());
+    let permissions = test_permissions(PermissionMode::Ask);
     for command in [
         "sleep 0",
         "wait",
         "if true; then sleep 0; fi",
         "bash -lc 'command sleep 0'",
     ] {
-        let error = run_shell(
-            &json!({"command": command}),
-            &root,
-            &executor,
-            None,
-            &cancellation,
-            "explicit-wait",
-            &mut emit,
-        )
-        .await
-        .err()
-        .expect("the shell tool must reject the explicit wait");
+        let call = tool_call("bash", json!({"command": command}));
+        let error = authorize_without_wait(&call, &root, &permissions, &HashSet::new())
+            .err()
+            .expect("the shell tool must reject the explicit wait");
         assert!(
-            error.to_string().contains("Explicit waiting"),
+            format!("{error:#}").contains("Explicit waiting"),
             "{command}: {error:#}"
         );
     }

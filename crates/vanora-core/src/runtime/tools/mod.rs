@@ -17,7 +17,7 @@ mod web;
 
 use authorization::valid_action_review_target;
 pub(crate) use authorization::{
-    authorize, authorize_without_wait, ensure_target_not_protected,
+    authorize, authorize_direct_bash, authorize_without_wait, ensure_target_not_protected,
     ensure_write_target_not_protected,
 };
 

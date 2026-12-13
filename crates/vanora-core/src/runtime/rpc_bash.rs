@@ -193,21 +193,9 @@ impl RpcBashExecutionTask {
             input: serde_json::json!({"command": self.command}),
             arguments_error: None,
         };
-        let mut permissions = self.permissions.clone();
-        let mut allowed_tools = self.allowed_tools.clone();
-        // Direct Bash has no interactive approval exchange. Use the shared
-        // rules and grants without silently accepting any new approval.
-        tools::authorize(
-            &call,
-            &self.tool_dir,
-            &mut permissions,
-            None,
-            &mut allowed_tools,
-            &self.cancellation,
-            None,
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!("direct bash is not permitted: {error:#}"))?;
+        let permissions = &self.permissions;
+        tools::authorize_direct_bash(&call, &self.tool_dir, permissions, &self.allowed_tools)
+            .map_err(|error| anyhow::anyhow!("direct bash is not permitted: {error:#}"))?;
 
         permissions
             .action_review
