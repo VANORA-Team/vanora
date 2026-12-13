@@ -88,6 +88,8 @@ configuration changes should be validated by their own means.
 
 ### Test design
 
+- Test whether actual behavior matches expectations. Do not write tests for
+  unexpected scenarios.
 - Extend the test that already covers the behavior. Update its expectations
   when the behavior changes. Add a test only when existing tests cannot cover
   the change without losing focus. Keep it with related tests and explain why
