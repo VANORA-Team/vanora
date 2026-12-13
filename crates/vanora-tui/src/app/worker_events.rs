@@ -790,6 +790,13 @@ impl App {
                     self.status = format!("Connection restored · current model: {model}");
                 }
             }
+            UiEvent::PlanQuotaFetchStarted(token) => self.plan_quota_fetch = Some(token),
+            UiEvent::PlanQuotaFetched { token, quota } => {
+                if self.plan_quota_fetch == Some(token) {
+                    self.plan_quota_fetch = None;
+                    self.plan_quota = Some(quota);
+                }
+            }
             UiEvent::ModelSwitchFinished {
                 command,
                 model_info,
@@ -804,6 +811,10 @@ impl App {
                         self.status = "Model selection queued for the next turn".to_owned();
                         return;
                     }
+                    // Reselecting the same model can replace its credential.
+                    self.plan_quota_fetch = None;
+                    self.plan_quota = None;
+                    self.plan_quota_window = None;
                     // The session only accepts a switch to a model it found a credential for.
                     let was_signed_out = std::mem::take(&mut self.needs_login);
                     self.update_model_info(&model_info);

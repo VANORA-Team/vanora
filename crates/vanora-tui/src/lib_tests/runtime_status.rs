@@ -354,11 +354,26 @@ fn a_plan_quota_belongs_to_the_provider_account_that_reported_it() {
         "another model on the same account draws on the same plan"
     );
 
+    let quota = app.plan_quota.clone().unwrap();
+    app.handle_worker_event(UiEvent::PlanQuotaFetchStarted(1));
     app.update_model_info(&json!({"provider": "anthropic", "id": "claude-opus"}));
+    app.handle_worker_event(UiEvent::PlanQuotaFetched {
+        token: 1,
+        quota: quota.clone(),
+    });
     assert_eq!(
         app.plan_quota, None,
         "another provider's account has a plan of its own, or none"
     );
+    app.handle_worker_event(UiEvent::PlanQuotaFetchStarted(2));
+    app.handle_worker_event(UiEvent::PlanQuotaFetchStarted(3));
+    app.handle_worker_event(UiEvent::PlanQuotaFetched {
+        token: 2,
+        quota: quota.clone(),
+    });
+    assert!(app.plan_quota.is_none());
+    app.handle_worker_event(UiEvent::PlanQuotaFetched { token: 3, quota });
+    assert!(app.plan_quota.is_some());
 }
 
 #[tokio::test]

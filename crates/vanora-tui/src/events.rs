@@ -282,6 +282,11 @@ pub(crate) enum UiEvent {
         result: std::result::Result<usize, String>,
     },
     ModelInfo(serde_json::Value),
+    PlanQuotaFetchStarted(u64),
+    PlanQuotaFetched {
+        token: u64,
+        quota: vanora_core::runtime::PlanQuota,
+    },
     ModelSwitchFinished {
         command: String,
         model_info: Option<serde_json::Value>,

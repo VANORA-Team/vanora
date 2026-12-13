@@ -569,7 +569,10 @@ impl App {
                 };
                 self.follow_stream_output();
             }
-            AgentEvent::PlanQuota { quota } => self.plan_quota = Some(quota),
+            AgentEvent::PlanQuota { quota } => {
+                self.plan_quota_fetch = None;
+                self.plan_quota = Some(quota);
+            }
             // The run reports its context as it works; the session's own figure replaces this
             // estimate when the run ends.
             AgentEvent::ContextUsage {

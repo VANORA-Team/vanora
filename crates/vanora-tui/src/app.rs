@@ -246,6 +246,8 @@ pub(crate) struct App {
     pub(crate) plan_quota: Option<vanora_core::runtime::PlanQuota>,
     /// The quota window the reader clicked through to; `None` shows the one that runs out first.
     pub(crate) plan_quota_window: Option<usize>,
+    /// Only the latest local fetch may update the currently selected account.
+    plan_quota_fetch: Option<u64>,
     pub(crate) context_window: Option<u64>,
     pub(crate) context_percent: Option<f64>,
     /// The session's spend, which the band shows when the provider reports no plan quota.
@@ -720,6 +722,7 @@ impl App {
             token_speed: TokenSpeed::default(),
             plan_quota: None,
             plan_quota_window: None,
+            plan_quota_fetch: None,
             context_window: None,
             context_percent: None,
             session_cost: 0.0,
@@ -1097,6 +1100,7 @@ impl App {
             if previous_provider != Some(provider) {
                 self.plan_quota = None;
                 self.plan_quota_window = None;
+                self.plan_quota_fetch = None;
             }
             self.current_model_value = Some(format!("{provider}/{model}"));
             let name = model_info.get("name").and_then(serde_json::Value::as_str);

@@ -5165,13 +5165,19 @@ fn spawn_plan_quota_fetch(
     session: &AgentSession,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_FETCH: AtomicU64 = AtomicU64::new(0);
+
+    // Invalidate the previous fetch even when the new account has no quota endpoint.
+    let token = NEXT_FETCH.fetch_add(1, Ordering::Relaxed);
+    let _ = event_tx.send((tab_id, UiEvent::PlanQuotaFetchStarted(token)));
     if let Some(fetch) = session.plan_quota_fetch()
         && let Ok(runtime) = tokio::runtime::Handle::try_current()
     {
         let event_tx = event_tx.clone();
         runtime.spawn(async move {
             if let Some(quota) = fetch.await {
-                let _ = event_tx.send((tab_id, UiEvent::Agent(AgentEvent::PlanQuota { quota })));
+                let _ = event_tx.send((tab_id, UiEvent::PlanQuotaFetched { token, quota }));
             }
         });
     }
