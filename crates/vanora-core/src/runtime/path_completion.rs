@@ -2,31 +2,17 @@
 
 use std::{
     cmp::Reverse,
-    path::{Component, Path, PathBuf},
-    sync::Arc,
-    time::{Duration, Instant},
+    path::{Component, Path},
 };
 
 use crate::protocol::WorkspacePathCompletion;
 use anyhow::{Result, bail};
-use tokio::sync::Mutex;
 
 use crate::runtime::{LocalToolFileSystem, ToolFileSystem, ToolPath};
 
 const MAX_WALK_ENTRIES: usize = 20_000;
 const MAX_SUGGESTIONS: usize = 20;
 const MAX_PATH_BYTES: usize = 4096;
-const CACHE_TTL: Duration = Duration::from_secs(2);
-
-struct CachedWorkspacePaths {
-    root: PathBuf,
-    walked_at: Instant,
-    entries: Arc<[WorkspacePathCompletion]>,
-}
-
-// Keep repeated keystrokes cheap and serialize cache misses so simultaneous
-// clients do not start independent walks of the same workspace.
-static WORKSPACE_PATHS: Mutex<Option<CachedWorkspacePaths>> = Mutex::const_new(None);
 
 fn is_relative_path(path: &str) -> bool {
     path.len() <= MAX_PATH_BYTES
@@ -39,18 +25,11 @@ fn is_relative_path(path: &str) -> bool {
             .all(|component| matches!(component, Component::CurDir | Component::Normal(_)))
 }
 
-async fn workspace_paths(root: &Path) -> Result<Arc<[WorkspacePathCompletion]>> {
-    let mut cache = WORKSPACE_PATHS.lock().await;
+async fn workspace_paths(root: &Path) -> Result<Vec<WorkspacePathCompletion>> {
     // Roots are canonicalized when a session opens. A replacement symlink
     // must not take a completion walk to a different workspace.
     if tokio::fs::canonicalize(root).await? != root {
         bail!("completion workspace changed");
-    }
-    if let Some(cache) = cache.as_ref()
-        && cache.root == root
-        && cache.walked_at.elapsed() < CACHE_TTL
-    {
-        return Ok(Arc::clone(&cache.entries));
     }
     let workspace = ToolPath::new(root.to_string_lossy().into_owned());
     let walk = LocalToolFileSystem::default()
@@ -59,7 +38,7 @@ async fn workspace_paths(root: &Path) -> Result<Arc<[WorkspacePathCompletion]>> 
     if tokio::fs::canonicalize(root).await? != root {
         bail!("completion workspace changed");
     }
-    let entries: Arc<[_]> = walk
+    Ok(walk
         .entries
         .into_iter()
         .filter(|entry| !entry.is_symlink && is_relative_path(&entry.relative_path))
@@ -67,13 +46,7 @@ async fn workspace_paths(root: &Path) -> Result<Arc<[WorkspacePathCompletion]>> 
             path: entry.relative_path,
             is_directory: entry.is_directory,
         })
-        .collect();
-    *cache = Some(CachedWorkspacePaths {
-        root: root.to_path_buf(),
-        walked_at: Instant::now(),
-        entries: Arc::clone(&entries),
-    });
-    Ok(entries)
+        .collect())
 }
 
 /// Complete a relative path prefix within a canonical session working directory.
@@ -95,7 +68,7 @@ pub async fn complete_workspace_paths(
     let case_sensitive = query.chars().any(char::is_uppercase);
     let entries = workspace_paths(root).await?;
     let mut matches = Vec::new();
-    for entry in entries.iter() {
+    for entry in &entries {
         let Some(relative_path) = entry.path.strip_prefix(search_base) else {
             continue;
         };
@@ -163,8 +136,8 @@ fn verify_candidate(
     root: &Path,
     mut entry: WorkspacePathCompletion,
 ) -> Option<WorkspacePathCompletion> {
-    // The walk and cache are name indexes. Resolve the few selected paths
-    // before returning them, since a directory can move during a walk.
+    // The walk is a name index. Resolve the few selected paths before
+    // returning them, since a directory can move during a walk.
     let candidate = root.join(&entry.path);
     let canonical = candidate.canonicalize().ok()?;
     let canonical_relative = canonical.strip_prefix(root).ok()?;
@@ -216,6 +189,12 @@ mod tests {
         let entries = complete_workspace_paths(&root, "src/Read").await?;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "src/ReadMore");
+        std::fs::write(root.join(".ignore"), "read-secret\nsrc/ReadMore\n")?;
+        std::fs::write(root.join("src/ReadNew"), "")?;
+        let entries = complete_workspace_paths(&root, "src/Read").await?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "src/ReadNew");
+
         let other = tempfile::tempdir()?;
         let other_root = other.path().canonicalize()?;
         assert!(
