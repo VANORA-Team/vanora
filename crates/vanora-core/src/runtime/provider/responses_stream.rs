@@ -45,6 +45,7 @@ pub(super) struct ResponseStream {
     partial_calls: BTreeMap<usize, PartialToolCall>,
     compaction_items: Vec<Value>,
     compaction_item: Option<(usize, Value)>,
+    timing_by_index: BTreeMap<usize, Value>,
     completed_indexes: BTreeSet<usize>,
     missing_output: bool,
     pub draining: bool,
@@ -436,7 +437,7 @@ impl ResponseStream {
                                 })?;
                             }
                         }
-                        _ => {}
+                        _ => self.record_timing_item(index, item, on_stream_event)?,
                     }
                 }
             }
@@ -444,6 +445,15 @@ impl ResponseStream {
                 let response = payload
                     .get("response")
                     .context("Responses terminal event is missing its response")?;
+                // Some gateways only return hosted items in the final envelope.
+                // Indexing both forms by output_index avoids double replay.
+                if let Some(output) = response["output"].as_array() {
+                    for (index, item) in output.iter().enumerate() {
+                        if !self.completed_indexes.contains(&index) {
+                            self.record_timing_item(index, item, on_stream_event)?;
+                        }
+                    }
+                }
                 // A gateway may report additional output only in the terminal
                 // envelope. The local transcript cannot stand in for those items.
                 self.missing_output = response["output"]
@@ -472,7 +482,12 @@ impl ResponseStream {
                 self.raw_stop_reason = raw_responses_stop_reason(status, reason);
                 let reason = reason.filter(|s| !s.is_empty());
                 let mapped = match status {
-                    _ if self.draining && self.content_by_index.is_empty() => "steered",
+                    _ if self.draining
+                        && self.content_by_index.is_empty()
+                        && self.timing_by_index.is_empty() =>
+                    {
+                        "steered"
+                    }
                     _ if self.draining => "stop",
                     None | Some("completed" | "queued" | "in_progress") => "stop",
                     Some("incomplete") if reason == Some("max_output_tokens") => "length",
@@ -532,6 +547,22 @@ impl ResponseStream {
                 self.record_error(message, false);
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    fn record_timing_item(
+        &mut self,
+        index: usize,
+        item: &Value,
+        on_stream_event: &mut StreamEventCallback<'_>,
+    ) -> Result<()> {
+        if !self.codex && openai::is_timing_item(item) {
+            if let Some(deadline_ms) = crate::runtime::model::reasoning_deadline_ms(item) {
+                on_stream_event(AssistantStreamEvent::ReasoningDeadline { deadline_ms })?;
+            }
+            self.completed_indexes.insert(index);
+            self.timing_by_index.insert(index, item.clone());
         }
         Ok(())
     }
@@ -601,9 +632,16 @@ impl ResponseStream {
             .map(|(index, item)| ResponsesCompactionOutput {
                 item,
                 preceding_assistant_blocks: self.content_by_index.range(..index).count(),
+                preceding_timing_items: self.timing_by_index.range(..index).count(),
             });
+        let responses_timing = self
+            .timing_by_index
+            .into_iter()
+            .map(|(index, item)| (self.content_by_index.range(..index).count(), item))
+            .collect();
         StreamResult {
             completion: Completion {
+                responses_timing,
                 text: self.text_by_index.into_values().collect(),
                 tool_calls: self.calls.into_values().collect(),
                 usage: self.usage,

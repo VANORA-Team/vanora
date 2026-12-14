@@ -1925,6 +1925,50 @@ fn gateway_catalog(project: &TestProject, key: &str, ids: &[&str], reasoning: bo
     .unwrap();
 }
 
+// A gateway alias can enable the hosted clock independently of the model name.
+// Exercise the CLI flag and RPC model switch against the same account snapshot.
+#[tokio::test]
+async fn rpc_gateway_persistent_is_explicit_and_follows_the_model() {
+    let project = TestProject::new();
+    gateway_catalog(&project, "local-a", &["alias", "standard"], true, 1);
+    let db = rusqlite::Connection::open(project.1.join(".vanora/cache/cache.sqlite")).unwrap();
+    db.execute("UPDATE model_catalogs SET payload = json_set(payload, '$[0].api', 'openai-responses', '$[0].thinkingLevelMap.persistent', 'persistent') WHERE provider='vanora'", []).unwrap();
+    let records = project
+        .rpc_records_with_models(
+            &[
+                "--no-session",
+                "--provider",
+                "vanora",
+                "--model",
+                "alias",
+                "--api-key",
+                "local-a",
+                "--base-url",
+                "http://127.0.0.1:9/v1",
+                "--thinking",
+                "persistent",
+            ],
+            br#"{"type":"get_state","id":"initial"}
+{"type":"set_thinking_level","id":"max","level":"max"}
+{"type":"cycle_thinking_level","id":"cycle"}
+{"type":"set_thinking_level","id":"enable","level":"persistent"}
+{"type":"set_model","id":"switch","provider":"vanora","modelId":"standard"}
+{"type":"set_thinking_level","id":"reject","level":"persistent"}
+{"type":"get_state","id":"end"}
+"#,
+            &project.0.join("models.json"),
+        )
+        .await;
+    let reply = |id| rpc_response_with_id(&records, id);
+    assert_eq!(reply("initial")["data"]["thinkingLevel"], "persistent");
+    assert_eq!(reply("max")["success"], true);
+    assert_eq!(reply("cycle")["data"]["level"], "low");
+    assert_eq!(reply("enable")["success"], true);
+    assert_eq!(reply("switch")["success"], true);
+    assert_eq!(reply("reject")["success"], false);
+    assert_eq!(reply("end")["data"]["thinkingLevel"], "medium");
+}
+
 #[tokio::test]
 async fn rpc_gateway_follows_account_catalog_during_a_turn() {
     let project = TestProject::new();

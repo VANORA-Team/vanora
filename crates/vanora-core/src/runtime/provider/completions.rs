@@ -3729,6 +3729,8 @@ mod tests {
                 timestamp: 0,
                 duration_ms: None,
                 first_token_ms: None,
+                responses_timing: Vec::new(),
+                reasoning_deadline_ms: None,
             }),
         };
         let _ = provider

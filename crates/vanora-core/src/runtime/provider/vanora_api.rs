@@ -927,6 +927,9 @@ mod tests {
             panic!("expected four chat models");
         };
         assert!(fast.supports_fast());
+        assert!(fast.supports_persistent());
+        assert!(!standard.supports_persistent());
+        assert!(!glm.supports_persistent());
         let compat = fast.compat.as_ref().unwrap();
         assert_eq!(compat["supportsNativeToolSearch"], true);
         assert_eq!(compat["supportsWebSocketContinuation"], false);

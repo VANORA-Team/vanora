@@ -376,6 +376,9 @@ impl Runtime {
         )?;
 
         let mut tool_specs = catalog.visible(&messages, &state.mcp, None);
+        if agent::persistent::codex_budget(&state.provider, &self.request_options).is_some() {
+            tool_specs.specs.push(agent::persistent::clock_spec());
+        }
         // Durable executions have no interactive approval channel.
         state.tool_runtime.permissions.update_review_task(&messages);
         state
@@ -390,6 +393,14 @@ impl Runtime {
             &state.tool_runtime.permissions,
             false,
         );
+        let mut options = self.request_options.clone();
+        let timestamp = unix_timestamp_ms();
+        let client_deadline = agent::persistent::prepare_codex_request(
+            &state.provider,
+            &messages,
+            timestamp,
+            &mut options,
+        );
         let started = Instant::now();
         let mut streamed_text = String::new();
         let mut aborted = false;
@@ -402,7 +413,7 @@ impl Runtime {
                 &messages,
                 &system_prompt,
                 &tool_specs.specs,
-                &self.request_options,
+                &options,
                 &mut on_text,
             );
             tokio::pin!(completion);
@@ -445,21 +456,29 @@ impl Runtime {
         }
 
         let (provider_id, api, model_id) = state.provider.history_identity();
-        let thinking_level = self
-            .request_options
-            .reasoning
-            .map(|level| format!("{level:?}").to_ascii_lowercase());
+        let thinking_level = self.request_options.thinking_name().map(str::to_owned);
         let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        let (message, tool_calls) = agent::assistant_message_from_completion(
+        let (mut message, tool_calls) = agent::assistant_message_from_completion(
             &completion,
             provider_id,
             api,
             model_id,
             thinking_level,
             &streamed_text,
-            unix_timestamp_ms(),
+            if client_deadline.is_some() {
+                timestamp
+            } else {
+                unix_timestamp_ms()
+            },
             Some(duration_ms),
         );
+        if let model::Message::Assistant {
+            replay: Some(replay),
+            ..
+        } = &mut message
+        {
+            replay.reasoning_deadline_ms = replay.reasoning_deadline_ms.or(client_deadline);
+        }
         let entry = EntryDraft {
             kind: AGENT_MESSAGE_ENTRY_KIND.to_owned(),
             model: Some(vec![serde_json::to_value(&message)?]),
@@ -630,6 +649,11 @@ impl Runtime {
                 workspace: &state.tool_runtime.workspace,
                 command_executor: &state.tool_runtime.command_executor,
                 desktop: None,
+                codex_clock: agent::persistent::codex_budget(
+                    &state.provider,
+                    &self.request_options,
+                )
+                .is_some(),
                 permissions: &mut state.tool_runtime.permissions,
                 reviewer: Some(&reviewer),
                 interaction: None,

@@ -321,6 +321,8 @@ pub(super) fn persist_inline_checkpoint(
         tokens_before,
         response_id: Some(response_id.to_owned()),
         preceding_assistant_blocks: Some(output.preceding_assistant_blocks),
+        preceding_timing_items: (output.preceding_timing_items > 0)
+            .then_some(output.preceding_timing_items),
         compacted_tokens: None,
         usage: None,
     };
@@ -485,6 +487,7 @@ where
             tokens_before,
             response_id: Some(remote.response_id),
             preceding_assistant_blocks: None,
+            preceding_timing_items: None,
             compacted_tokens: usage
                 .as_ref()
                 .map(|usage| usage.output_tokens)
@@ -745,7 +748,7 @@ pub(super) struct ContextView {
     /// Server-reported size of the state an opaque server checkpoint replaces.
     server_compacted_tokens: Option<u64>,
     /// The inline compaction response and how much of its output it replaced.
-    compacted_assistant: Option<(usize, usize)>,
+    compacted_assistant: Option<(usize, usize, usize)>,
     /// Summary a local checkpoint projects ahead of the retained records.
     summary: Option<Message>,
     /// Transcript indices of the remaining projected records, in ascending order.
@@ -811,7 +814,11 @@ impl ContextView {
             && let Some(response_id) = &server.response_id
             && matches!(messages.get(index + 1), Some(Message::Assistant { response_id: Some(id), .. }) if id == response_id)
         {
-            Some((index + 1, prefix_blocks))
+            Some((
+                index + 1,
+                prefix_blocks,
+                server.preceding_timing_items.unwrap_or_default(),
+            ))
         } else {
             None
         };
@@ -858,9 +865,9 @@ impl ContextView {
 
     fn project_message<'a>(&self, messages: &'a [Message], index: usize) -> Cow<'a, Message> {
         let message = &messages[index];
-        let Some((_, prefix_blocks)) = self
+        let Some((_, prefix_blocks, prefix_timings)) = self
             .compacted_assistant
-            .filter(|(source, _)| *source == index)
+            .filter(|(source, ..)| *source == index)
         else {
             return Cow::Borrowed(message);
         };
@@ -876,6 +883,21 @@ impl ContextView {
             // billing in the transcript and estimate only the replayed suffix.
             *usage = None;
             replay.usage = Default::default();
+            // The checkpoint already contains earlier clock calls. Keep the
+            // deadline and rebase remaining timings onto the visible suffix.
+            let removed = replay
+                .content
+                .iter()
+                .take(prefix_blocks)
+                .filter(|block| !matches!(block, PiAssistantContent::ToolCall(_)))
+                .count();
+            let mut timing_index = 0;
+            replay.responses_timing.retain_mut(|(position, item)| {
+                let keep = timing_index >= prefix_timings || item["type"] == "reasoning_deadline";
+                timing_index += 1;
+                *position = position.saturating_sub(removed);
+                keep
+            });
             let mut index = 0;
             replay.content.retain(|block| {
                 let keep =
@@ -1104,7 +1126,7 @@ impl ContextView {
                 } if !excluded_from_context(message, index, excluded_messages)
                     && self
                         .compacted_assistant
-                        .is_none_or(|(source, _)| source != index)
+                        .is_none_or(|(source, ..)| source != index)
                     && !matches!(stop_reason.as_deref(), Some("aborted" | "error")) =>
                 {
                     let tokens = if usage.total_tokens > 0 {
@@ -1187,6 +1209,11 @@ fn replace_projected_message_text(message: &Message, replacement: &str) -> Messa
             let new_replay = replay.as_ref().map(|existing| {
                 let mut cloned = existing.clone();
                 cloned.response_id = None;
+                // A text rewrite invalidates clock positions, but not the active deadline.
+                cloned.responses_timing.retain_mut(|(position, item)| {
+                    *position = 0;
+                    item["type"] == "reasoning_deadline"
+                });
                 cloned
                     .content
                     .retain(|block| matches!(block, PiAssistantContent::ToolCall(_)));
@@ -1837,6 +1864,7 @@ pub(super) enum SummaryResult {
 /// matching Pi's `sessionId ?? uuidv7()` fallback.
 fn summary_request_options(request_options: &ProviderRequestOptions) -> ProviderRequestOptions {
     let mut summary_options = request_options.clone();
+    summary_options.persistent = false;
     summary_options.tool_choice = None;
     summary_options.max_tokens = None;
     summary_options.responses_compaction = None;

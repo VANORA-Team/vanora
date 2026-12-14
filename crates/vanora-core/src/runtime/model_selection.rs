@@ -40,6 +40,7 @@ pub(crate) fn supported_thinking_levels(model: &ModelRecord) -> Vec<&'static str
             }
             true
         })
+        .chain(model.supports_persistent().then_some("persistent"))
         .collect()
 }
 
@@ -54,7 +55,9 @@ pub(crate) fn next_thinking_level(
     if !model.capabilities.reasoning {
         return None;
     }
-    let levels = supported_thinking_levels(model);
+    let mut levels = supported_thinking_levels(model);
+    // Cycling is for ranked levels. Entering Persistent always requires an explicit choice.
+    levels.retain(|level| *level != "persistent");
     if levels.is_empty() {
         return None;
     }
@@ -160,11 +163,18 @@ pub(crate) fn clamp_thinking_level<'a>(requested: &str, available: &'a [&'a str]
     if let Some(level) = available.iter().find(|level| **level == requested) {
         return level;
     }
+    if requested == "persistent" {
+        return clamp_thinking_level("medium", available);
+    }
     let Some(index) = PI_THINKING_LEVELS
         .iter()
         .position(|candidate| *candidate == requested)
     else {
-        return available.first().copied().unwrap_or("off");
+        return available
+            .iter()
+            .copied()
+            .find(|level| *level != "persistent")
+            .unwrap_or("off");
     };
     PI_THINKING_LEVELS[index..]
         .iter()
@@ -177,7 +187,6 @@ pub(crate) fn clamp_thinking_level<'a>(requested: &str, available: &'a [&'a str]
                 .copied()
                 .find(|candidate| available.contains(candidate))
         })
-        .or_else(|| available.first().copied())
         .unwrap_or("off")
 }
 
@@ -297,9 +306,10 @@ pub(crate) fn apply_thinking_selection(
     selection: ThinkingSelection,
     configured_reasoning: Option<ThinkingLevel>,
 ) {
+    options.persistent = selection == ThinkingSelection::Persistent;
     options.reasoning = match selection {
         ThinkingSelection::Unspecified => configured_reasoning,
-        ThinkingSelection::Off => None,
+        ThinkingSelection::Off | ThinkingSelection::Persistent => None,
         ThinkingSelection::Level(level) => Some(level),
     };
 }
@@ -307,6 +317,7 @@ pub(crate) fn apply_thinking_selection(
 pub(crate) fn thinking_selection_from_name(name: &str) -> ThinkingSelection {
     match name {
         "off" => ThinkingSelection::Off,
+        "persistent" => ThinkingSelection::Persistent,
         "minimal" => ThinkingSelection::Level(ThinkingLevel::Minimal),
         "low" => ThinkingSelection::Level(ThinkingLevel::Low),
         "medium" => ThinkingSelection::Level(ThinkingLevel::Medium),
@@ -491,6 +502,7 @@ pub(crate) async fn prepare_model_switch(
         google_cloud_project.clone(),
         google_cloud_location.clone(),
     )?;
+    let model = provider_client.model_record().cloned().unwrap_or(model);
     let model_value = model.to_pi_model_value()?;
 
     let mut subagent_config = subagent_config.clone();
@@ -506,6 +518,7 @@ pub(crate) async fn prepare_model_switch(
     subagent_config.google_cloud_project = google_cloud_project;
     subagent_config.google_cloud_location = google_cloud_location;
     subagent_config.request_options = request_options.clone();
+    subagent_config.request_options.persistent = false;
     subagent_config.provider_overrides = runtime_provider_overrides.clone();
 
     Ok(PreparedModelSwitch {
@@ -847,16 +860,13 @@ pub(crate) fn thinking_selection_level_name(selection: ThinkingSelection) -> Opt
     match selection {
         ThinkingSelection::Unspecified => None,
         ThinkingSelection::Off => Some("off"),
+        ThinkingSelection::Persistent => Some("persistent"),
         ThinkingSelection::Level(level) => Some(thinking_level_name(level)),
     }
 }
 
 pub(crate) fn thinking_selection_entry(selection: ThinkingSelection) -> Option<Value> {
-    let thinking_level = match selection {
-        ThinkingSelection::Unspecified => return None,
-        ThinkingSelection::Off => Value::String("off".to_owned()),
-        ThinkingSelection::Level(level) => Value::String(thinking_level_name(level).to_owned()),
-    };
+    let thinking_level = thinking_selection_level_name(selection)?;
     Some(serde_json::json!({ "thinkingLevel": thinking_level }))
 }
 
@@ -876,6 +886,9 @@ pub(crate) fn persisted_thinking_selection(
         .get("thinkingLevel")
         .and_then(Value::as_str)
         .with_context(|| format!("thinking-level entry {} has no string level", entry.id))?;
+    if level == "persistent" {
+        return Ok(ThinkingSelection::Persistent);
+    }
     if level == "off" {
         return Ok(ThinkingSelection::Off);
     }

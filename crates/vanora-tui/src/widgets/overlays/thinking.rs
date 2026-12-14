@@ -16,6 +16,7 @@ fn thinking_level_description(level: &str) -> &'static str {
         "high" => "Deep reasoning (~16k tokens)",
         "xhigh" => "Extra-high reasoning (~32k tokens)",
         "max" => "Maximum reasoning",
+        "persistent" => "Manage reasoning time across tool calls",
         _ => "",
     }
 }

@@ -60,6 +60,8 @@ enum ThinkingArg {
     High,
     Xhigh,
     Max,
+    /// Keep the model's reasoning effort across tool calls within a turn.
+    Persistent,
 }
 
 impl ThinkingArg {
@@ -72,6 +74,7 @@ impl ThinkingArg {
             Self::High => ThinkingSelection::Level(ThinkingLevel::High),
             Self::Xhigh => ThinkingSelection::Level(ThinkingLevel::Xhigh),
             Self::Max => ThinkingSelection::Level(ThinkingLevel::Max),
+            Self::Persistent => ThinkingSelection::Persistent,
         }
     }
 }
@@ -106,7 +109,9 @@ struct RuntimeArgs {
     #[arg(long)]
     api: Option<ProviderApi>,
 
-    /// Provider reasoning effort. `off` clears provider-configured reasoning.
+    /// Provider reasoning effort. `off` clears provider-configured reasoning;
+    /// `persistent` keeps reasoning active across tool calls on models that
+    /// support it.
     #[arg(long, value_enum)]
     thinking: Option<ThinkingArg>,
 

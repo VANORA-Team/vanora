@@ -49,6 +49,10 @@ impl ProviderUsage {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AssistantStreamEvent {
     Start,
+    /// An absolute UTC cutoff from the hosted clock, available before any text.
+    ReasoningDeadline {
+        deadline_ms: u64,
+    },
     TextStart {
         content_index: usize,
     },

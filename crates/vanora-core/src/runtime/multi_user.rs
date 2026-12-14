@@ -635,6 +635,7 @@ pub(crate) async fn classify_room_message(
     let mut options = provider.request_options_without_continuation(request_options);
     options.signal = Some(cancellation.clone());
     options.reasoning = None;
+    options.persistent = false;
     options.google_thinking = None;
     options.thinking_budgets = None;
     options.mistral_reasoning_effort = None;

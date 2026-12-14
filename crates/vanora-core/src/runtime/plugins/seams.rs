@@ -952,6 +952,7 @@ fn emit_and_decode_plugin_completion(
         provider_thinking_level: None,
         diagnostics: Vec::new(),
         responses_compaction: None,
+        responses_timing: Vec::new(),
     })
 }
 

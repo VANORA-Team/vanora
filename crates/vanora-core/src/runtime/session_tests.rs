@@ -1034,65 +1034,84 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    fn responses_text(value: &str) -> Value {
+        json!({"type": "message", "role": "assistant", "content": [
+            {"type": "output_text", "text": value, "annotations": []}
+        ]})
+    }
+
+    fn responses_reply(id: &str, output: Vec<Value>, usage: Option<u64>) -> MockResponse {
+        let mut wire = String::new();
+        for (index, item) in output.iter().enumerate() {
+            let event =
+                json!({"type": "response.output_item.done", "output_index": index, "item": item});
+            wire.push_str(&format!("data: {event}\n\n"));
+        }
+        let mut done = json!({"type": "response.completed", "response": {
+            "id": id, "status": "completed", "output": output,
+        }});
+        if let Some(tokens) = usage {
+            done["response"]["usage"] = json!({"input_tokens": tokens, "output_tokens": 15});
+        }
+        wire.push_str(&format!("data: {done}\n\n"));
+        MockResponse::new(200, wire)
+    }
+
     #[tokio::test]
     async fn vanora_gpt_compacts_inline_and_replays_the_saved_checkpoint() -> Result<()> {
-        use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
-
-        fn text(value: &str) -> Value {
-            json!({"type": "message", "role": "assistant", "content": [
-                {"type": "output_text", "text": value, "annotations": []}
-            ]})
-        }
-
-        fn response(id: &str, output: Vec<Value>) -> MockResponse {
-            let mut wire = String::new();
-            for (index, item) in output.iter().enumerate() {
-                let event = json!({"type": "response.output_item.done", "output_index": index, "item": item});
-                wire.push_str(&format!("data: {event}\n\n"));
-            }
-            let mut done = json!({"type": "response.completed", "response": {
-                "id": id, "status": "completed", "output": output,
-            }});
-            if id == "resp_inline" {
-                // The server can report the original input size after compacting it.
-                done["response"]["usage"] = json!({"input_tokens": 4200, "output_tokens": 15});
-            }
-            wire.push_str(&format!("data: {done}\n\n"));
-            MockResponse::new(200, wire)
-        }
-
         let directory = tempfile::tempdir()?;
         let store = SessionStore::project(directory.path());
         let mut config = run_config(directory.path());
         config.provider = "vanora".parse()?;
         config.model = "gpt-fixture".to_owned();
         config.base_url = Some("http://127.0.0.1:9/v1".to_owned());
+        let deadline = json!({"type":"reasoning_deadline","reason":"activated","deadline":"2030-01-02T10:00:00Z"});
+        let before = json!({"type":"current_time_reminder","current_time":"2030-01-01T10:00:00Z"});
+        let after = json!({"type":"current_time_reminder","current_time":"2030-01-01T10:05:00Z"});
         let inline = json!({"type": "compaction", "encrypted_content": "inline-fixture"});
         let explicit = json!({"type": "compaction", "encrypted_content": "explicit-fixture"});
         let transport = MockTransport::with_responses(vec![
-            response(
+            responses_reply(
                 "resp_inline",
                 vec![
-                    text("Superseded text"),
+                    deadline.clone(),
+                    responses_text("Superseded text"),
+                    before.clone(),
                     inline.clone(),
-                    text("Retained suffix"),
+                    after.clone(),
+                    responses_text("Retained suffix"),
                 ],
+                // The server can report the original input size after compacting it.
+                Some(4200),
             ),
-            response("resp_next", vec![text("Continued")]),
-            response("resp_explicit", vec![explicit.clone()]),
-            response("resp_after", vec![text("Continued again")]),
+            responses_reply("resp_next", vec![responses_text("Continued")], None),
+            responses_reply("resp_explicit", vec![explicit.clone()], None),
+            responses_reply("resp_after", vec![responses_text("Continued again")], None),
             MockResponse::new(
                 400,
                 r#"{"error":{"message":"Unsupported parameter: context_management"}}"#,
             ),
-            response("resp_fallback", vec![text("Retried")]),
-            response("resp_compat", vec![text("Continued without it")]),
+            responses_reply("resp_fallback", vec![responses_text("Retried")], None),
+            responses_reply(
+                "resp_compat",
+                vec![
+                    json!({"type":"function_call", "id":"fc_note", "call_id":"call_read",
+                    "name":"read", "arguments":r#"{"path":"note.txt"}"#}),
+                ],
+                None,
+            ),
+            responses_reply(
+                "resp_result",
+                vec![responses_text("Continued without it")],
+                None,
+            ),
         ]);
         config.request_options.http_transport = Some(transport.clone());
         let mut models = crate::runtime::model_catalog::parse_provider_catalog(
             "vanora",
             json!({"models": [{
                 "id": "gpt-fixture", "api": "openai-responses", "contextWindow": 4000, "maxTokens": 64,
+                "reasoning": true, "thinkingLevelMap": {"persistent":"persistent"},
             }]}),
         )?;
         let model = models.pop().expect("fixture model");
@@ -1109,6 +1128,7 @@ mod session_initialization_tests {
         };
         let mut session = AgentSession::create(config.clone(), store.clone())?;
         session.provider = provider()?;
+        session.set_thinking_selection(ThinkingSelection::Persistent)?;
         session.set_compaction_trigger_percent(Some(50));
         let mut compacted = false;
         session
@@ -1136,13 +1156,26 @@ mod session_initialization_tests {
         drop(session);
         let mut session = AgentSession::resume(config.clone(), store, id)?;
         session.provider = provider()?;
+        session.set_thinking_selection(ThinkingSelection::Persistent)?;
         session.set_auto_compaction_enabled(false)?;
         session
             .prompt("Continue after resume".to_owned(), &mut |_| Ok(()))
             .await?;
         let second = transport.request_body(1);
         assert!(second.get("context_management").is_none());
-        assert!(second["input"].as_array().unwrap().contains(&inline));
+        let input = second["input"].as_array().unwrap();
+        assert!(input.contains(&inline));
+        let timing: Vec<_> = input
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item["type"].as_str(),
+                    Some("reasoning_deadline" | "current_time_reminder")
+                )
+            })
+            .collect();
+        // The reminders on either side of the checkpoint share a content offset.
+        assert_eq!(timing, [&deadline, &after]);
         let replay = second["input"].to_string();
         assert!(replay.contains("Retained suffix"));
         assert!(!replay.contains("Superseded text"));
@@ -1174,12 +1207,191 @@ mod session_initialization_tests {
         let retried = transport.request_body(5);
         assert!(rejected.get("context_management").is_some());
         assert!(retried.get("context_management").is_none());
+        std::fs::write(directory.path().join("note.txt"), "gateway fixture")?;
         session
-            .prompt("Continue on this connection".to_owned(), &mut |_| Ok(()))
+            .prompt("Read the note on this connection".to_owned(), &mut |_| {
+                Ok(())
+            })
             .await?;
         let next = transport.request_body(6);
         assert!(next.get("context_management").is_none());
-        assert_eq!(transport.request_count(), 7);
+        // A stateless continuation must keep the original gateway call and item IDs distinct.
+        let continued = transport.request_body(7);
+        let items = continued["input"].as_array().unwrap();
+        let call = items
+            .iter()
+            .find(|item| item["type"] == "function_call")
+            .unwrap();
+        assert_eq!(call["call_id"], "call_read");
+        assert_eq!(call["id"], "fc_note");
+        assert!(
+            items
+                .iter()
+                .any(|item| item["type"] == "function_call_output"
+                    && item["call_id"] == "call_read"
+                    && item["output"].to_string().contains("gateway fixture"))
+        );
+        assert_eq!(transport.request_count(), 8);
+        Ok(())
+    }
+
+    // A local summary can discard the first request in a still-active tool loop.
+    // Unlike an opaque server checkpoint, the summary cannot carry its cutoff.
+    #[tokio::test]
+    async fn persistent_local_compaction_preserves_only_the_active_deadline() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(directory.path().join("note.txt"), "fixture")?;
+        let mut config = run_config(directory.path());
+        config.model = "gpt-6.3-astra".into();
+        config.thinking_selection = ThinkingSelection::Persistent;
+        let deadline = json!({"type":"reasoning_deadline","reason":"activated","deadline":"2030-01-02T10:00:00Z"});
+        let call = |id: &str| json!({"type":"function_call","call_id":id,"name":"read","arguments":r#"{"path":"note.txt"}"#});
+        let transport = MockTransport::with_responses(vec![
+            responses_reply("first", vec![deadline.clone(), call("first_read")], None),
+            responses_reply("second", vec![call("second_read")], Some(1_000_000)),
+            responses_reply(
+                "summary",
+                vec![responses_text("Read the first note.")],
+                None,
+            ),
+            responses_reply("done", vec![responses_text("Done")], None),
+            responses_reply("normal", vec![responses_text("Follow up")], None),
+        ]);
+        config.request_options.http_transport = Some(transport.clone());
+        let mut session = AgentSession::new(config)?;
+        session.compaction_settings.keep_recent_tokens = 1;
+        session.set_compaction_trigger_percent(Some(50));
+        session
+            .prompt("Read the note twice".into(), &mut |_| Ok(()))
+            .await?;
+        let summary = transport.request_body(2);
+        assert!(summary["reasoning"].get("experimental").is_none());
+        let next = transport.request_body(3);
+        let input = next["input"].as_array().unwrap();
+        assert!(!input.iter().any(|item| item["call_id"] == "first_read"));
+        assert!(input.iter().any(|item| item["call_id"] == "second_read"));
+        assert_eq!(input.iter().filter(|item| **item == deadline).count(), 1);
+        session.set_thinking_selection(ThinkingSelection::Level(ThinkingLevel::High))?;
+        session.prompt("Follow up".into(), &mut |_| Ok(())).await?;
+        let normal = transport.request_body(4);
+        assert!(!normal["input"].as_array().unwrap().contains(&deadline));
+        assert!(
+            !normal["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|tool| tool["type"] == "clock"))
+        );
+        Ok(())
+    }
+
+    // A real tool boundary distinguishes a persistent turn from repeated fresh
+    // deadlines. Regular thinking tests never exercise the hosted clock.
+    #[tokio::test]
+    async fn persistent_reasoning_continues_across_tool_results_and_resume() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = SessionStore::project(directory.path());
+        let mut config = run_config(directory.path());
+        config.model = "gpt-6.3-astra".into();
+        config.api_key = "sk-offline".into();
+        config.base_url = Some("https://api.openai.com/v1".into());
+        let deadline = json!({"type":"reasoning_deadline", "id":"rd_1", "reason":"activated",
+            "deadline":"2030-01-02T10:00:00Z"});
+        let reminder =
+            json!({"type":"current_time_reminder","current_time":"2030-01-01T10:00:00Z"});
+        let clock = json!({"type":"clock_call","call_id":"clock_1"});
+        let clock_output =
+            json!({"type":"clock_call_output","call_id":"clock_1","output":"2030-01-01T10:00:01Z"});
+        let call = json!({"type":"function_call", "id":"fc_1", "call_id":"call_1",
+            "name":"read", "arguments":r#"{"path":"note.txt"}"#});
+        std::fs::write(directory.path().join("note.txt"), "session fixture")?;
+        let done = |id: &str, items: Vec<Value>| {
+            let mut wire = String::new();
+            for (index, item) in items.iter().enumerate() {
+                // The gateway can omit a hosted item until the terminal envelope.
+                if item["type"] == "current_time_reminder" {
+                    continue;
+                }
+                let event =
+                    json!({"type":"response.output_item.done","output_index":index,"item":item});
+                wire.push_str(&format!("data: {event}\n\n"));
+            }
+            let end = json!({"type":"response.completed","response":{
+                "status":"completed", "id":id, "output":items
+            }});
+            MockResponse::new(200, format!("{wire}data: {end}\n\n"))
+        };
+        let text = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]});
+        let transport = MockTransport::with_responses(vec![
+            done(
+                "resp_tool",
+                vec![
+                    deadline.clone(),
+                    reminder.clone(),
+                    json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checking."}]}),
+                    clock.clone(),
+                    clock_output.clone(),
+                    call,
+                ],
+            ),
+            done("resp_done", vec![text.clone()]),
+            done("resp_normal", vec![text]),
+        ]);
+        config.request_options.http_transport = Some(transport.clone());
+        let mut session = AgentSession::create(config.clone(), store.clone())?;
+        assert!(
+            session
+                .available_thinking_levels()?
+                .iter()
+                .any(|v| v == "persistent")
+        );
+        session
+            .set_thinking_selection(model_selection::thinking_selection_from_name("persistent"))?;
+        session
+            .prompt("Read the note".into(), &mut |_| Ok(()))
+            .await?;
+        for request in [transport.request_body(0), transport.request_body(1)] {
+            assert_eq!(
+                request["reasoning"]["experimental"]["persistent"]["deadline"],
+                "24h"
+            );
+            assert!(request["reasoning"].get("effort").is_none());
+            assert!(
+                request["tools"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!({"type":"clock"}))
+            );
+            assert!(
+                !request["input"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["type"] == "configuration_update")
+            );
+        }
+        let next = transport.request_body(1);
+        let input = next["input"].as_array().unwrap();
+        let start = input.iter().position(|v| v == &deadline).unwrap();
+        assert_eq!(input[start + 1], reminder);
+        assert_eq!(input[start + 2]["role"], "assistant");
+        assert_eq!(input[start + 3], clock);
+        assert_eq!(input[start + 4], clock_output);
+        assert_eq!(input[start + 5]["type"], "function_call");
+        assert!(input.iter().any(|v| v["type"] == "function_call_output"
+            && v["output"].to_string().contains("session fixture")));
+        let id = session.session_id().unwrap();
+        drop(session);
+        let mut session = AgentSession::resume(config, store, id)?;
+        assert_eq!(
+            model_selection::thinking_selection_level_name(session.thinking_selection()),
+            Some("persistent")
+        );
+        session.set_thinking_selection(ThinkingSelection::Level(ThinkingLevel::High))?;
+        session.prompt("Follow up".into(), &mut |_| Ok(())).await?;
+        let normal = transport.request_body(2);
+        let history = normal["input"].as_array().unwrap();
+        assert_eq!(history.iter().filter(|v| *v == &deadline).count(), 1);
+        assert_eq!(history.iter().filter(|v| *v == &clock_output).count(), 1);
+        assert_eq!(history.last().unwrap()["reasoning"]["effort"], "high");
         Ok(())
     }
 
@@ -3386,7 +3598,13 @@ mod session_initialization_tests {
         assert!(!session.has_nonpersistent_runtime_state());
 
         let pending = session.pending_switch_handle();
-        pending.request_thinking(ThinkingSelection::Off);
+        assert!(
+            pending
+                .request_thinking(ThinkingSelection::Persistent)
+                .is_err()
+        );
+        assert!(!session.has_nonpersistent_runtime_state());
+        pending.request_thinking(ThinkingSelection::Off).unwrap();
         assert!(session.has_nonpersistent_runtime_state());
 
         pending.take();
@@ -3472,7 +3690,7 @@ mod session_initialization_tests {
         assert_eq!(resumed.thinking_selection(), max);
         assert_eq!(resumed.cycle_thinking_level()?.as_deref(), Some("low"));
         let pending = resumed.pending_switch_handle();
-        pending.request_thinking(max);
+        pending.request_thinking(max)?;
         apply_pending(&mut resumed, &pending).await;
         assert_eq!(resumed.thinking_selection(), max);
         Ok(())
@@ -3506,7 +3724,8 @@ mod session_initialization_tests {
             .unwrap();
         session
             .pending_switch_handle()
-            .request_thinking(ThinkingSelection::Level(ThinkingLevel::High));
+            .request_thinking(ThinkingSelection::Level(ThinkingLevel::High))
+            .unwrap();
         let result = session
             .fork_session(Some(fork_point.id), SessionForkPosition::At)
             .await

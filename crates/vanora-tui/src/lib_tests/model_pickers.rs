@@ -756,10 +756,42 @@ fn scoped_models_editor_search_filters_rows_and_clamps_the_selection() {
     );
 }
 
+// A direct toggle needs to restore the previous level even when a remote session
+// reports the same selection more than once. The picker only sets explicit levels.
+#[test]
+fn persistent_toggle_uses_the_current_models_levels() {
+    let mut app = test_app();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let high = ThinkingSelection::Level(ThinkingLevel::High);
+    app.update_model_info(&json!({"reasoning":true,"supportsPersistent":true}));
+    app.update_thinking_selection(high);
+    for expected in [ThinkingSelection::Persistent, high] {
+        assert!(handle_tui_persistent_command(&mut app, &tx, "/persistent"));
+        let SessionSettingRequest::Thinking(request) = rx.try_recv().unwrap() else {
+            panic!("expected a thinking selection")
+        };
+        assert_eq!(request.selection, expected);
+        app.handle_worker_event(UiEvent::ThinkingLevelFinished {
+            command: request.command,
+            selection: Some(expected),
+            error: None,
+            uncertain: false,
+        });
+        app.update_thinking_selection(expected);
+    }
+    app.update_model_info(&json!({"reasoning":true}));
+    assert!(handle_tui_thinking_command(
+        &mut app,
+        &tx,
+        "/thinking persistent"
+    ));
+    assert!(rx.try_recv().is_err());
+}
+
 #[test]
 fn thinking_without_argument_opens_a_model_level_picker() {
     let mut app = test_app();
-    app.thinking_autocomplete_items = prompt_model_thinking_items(true, None);
+    app.update_model_info(&json!({"reasoning":true,"supportsPersistent":true}));
     app.thinking_selection = ThinkingSelection::Level(ThinkingLevel::Low);
     let (setting_tx, _setting_rx) = mpsc::unbounded_channel();
     assert!(handle_tui_thinking_command(
@@ -768,6 +800,7 @@ fn thinking_without_argument_opens_a_model_level_picker() {
         "/thinking"
     ));
     let picker = app.thinking_picker.as_ref().expect("picker opens");
+    assert!(picker.items.iter().any(|item| item.value == "persistent"));
     assert_eq!(
         picker
             .items

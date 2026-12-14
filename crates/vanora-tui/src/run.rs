@@ -1262,11 +1262,12 @@ async fn run_with_args(
             .cloned()
             .or_else(|| vanora_core::runtime::model_catalog::find_model(provider.id(), &model));
         let thinking_autocomplete_items = model_record.as_ref().map_or_else(
-            || prompt_model_thinking_items(false, None),
+            || prompt_model_thinking_items(false, None, false),
             |record| {
                 prompt_model_thinking_items(
                     record.capabilities.reasoning,
                     record.thinking_level_map.as_ref(),
+                    record.supports_persistent(),
                 )
             },
         );

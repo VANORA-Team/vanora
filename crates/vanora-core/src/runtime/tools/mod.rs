@@ -267,6 +267,7 @@ pub(crate) struct ToolExecuteContext<'a, 'publisher, PG, PT, PP, EE, PC> {
     pub workspace: &'a ToolWorkspace,
     pub command_executor: &'a Arc<dyn ToolCommandExecutor>,
     pub desktop: Option<&'a crate::runtime::computer_use::DesktopTool>,
+    pub codex_clock: bool,
     pub permissions: &'a mut SessionPermissions,
     /// Foreground automatic reviewer; `None` falls back to human approval.
     pub reviewer: Option<&'a dyn AutoReviewer>,
@@ -314,6 +315,7 @@ where
         workspace,
         command_executor,
         desktop,
+        codex_clock,
         permissions,
         reviewer,
         interaction,
@@ -373,8 +375,9 @@ where
     let mut call = call.clone();
     coerce_call_for_known_tool(&mut call, mcp, plugins);
 
-    let is_known_tool = (call.name == host_coordination::TOOL_NAME
-        && interaction.is_some_and(InteractionClient::host_coordination_available))
+    let is_known_tool = (codex_clock && call.name == crate::runtime::agent::persistent::CLOCK_TOOL)
+        || (call.name == host_coordination::TOOL_NAME
+            && interaction.is_some_and(InteractionClient::host_coordination_available))
         || (call.name == REQUEST_PERMISSIONS
             && allowed_tools.is_none()
             && permissions.resources.enabled)
@@ -614,6 +617,9 @@ where
                     );
                 }
             }
+        }
+        crate::runtime::agent::persistent::CLOCK_TOOL if codex_clock => {
+            Ok(crate::runtime::agent::persistent::read_clock())
         }
         "goal" => execute_goal_action(goal, &call.input),
         "todo" => todos.execute(&call.input),
@@ -4100,6 +4106,20 @@ async fn run_child_agent(
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
             .unwrap_or_default();
+        // The child starts a separate task even when it sees the parent's tool history.
+        for message in &mut forked {
+            if let crate::runtime::model::Message::Assistant {
+                replay: Some(replay),
+                ..
+            } = message
+                && replay.thinking_level.as_deref() == Some("persistent")
+            {
+                replay.responses_timing.clear();
+                replay.reasoning_deadline_ms = None;
+                replay.provider_thinking_level = None;
+                replay.thinking_level = None;
+            }
+        }
         if child_permissions.multi_user_privacy {
             forked.retain(|message| {
                 message.room_class() != Some(crate::protocol::RoomMessageClass::Chitchat)

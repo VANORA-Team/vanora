@@ -115,6 +115,12 @@ width in terminal columns for new images.
 - **Next run model/thinking:** `/model` and `/thinking` queue changes for when
   the current run finishes; picking the active value again clears the queued
   change.
+- **Persistent reasoning** is available in `/thinking` on supported models.
+  Use `/persistent` to toggle it or `/persistent on` and `/persistent off` to
+  choose explicitly. Turning it off restores the previous level in the tab,
+  or `medium` if the tab opened in Persistent. The status band shows the
+  remaining time when the current run has a deadline. Use `/goal` separately
+  if you want work to continue across turns.
 
 `/tree` can be browsed mid-stream. Confirming a jump interrupts the active run,
 returns queued messages to the editor, and switches to the selected entry.

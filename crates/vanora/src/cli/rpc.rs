@@ -222,6 +222,7 @@ fn core_thinking_selection(level: RpcThinkingLevel) -> ThinkingSelection {
         RpcThinkingLevel::High => ThinkingSelection::Level(ThinkingLevel::High),
         RpcThinkingLevel::Xhigh => ThinkingSelection::Level(ThinkingLevel::Xhigh),
         RpcThinkingLevel::Max => ThinkingSelection::Level(ThinkingLevel::Max),
+        RpcThinkingLevel::Persistent => ThinkingSelection::Persistent,
     }
 }
 
@@ -229,6 +230,7 @@ fn rpc_thinking_level(selection: ThinkingSelection) -> RpcThinkingLevel {
     match selection {
         ThinkingSelection::Unspecified => RpcThinkingLevel::Medium,
         ThinkingSelection::Off => RpcThinkingLevel::Off,
+        ThinkingSelection::Persistent => RpcThinkingLevel::Persistent,
         ThinkingSelection::Level(ThinkingLevel::Minimal) => RpcThinkingLevel::Minimal,
         ThinkingSelection::Level(ThinkingLevel::Low) => RpcThinkingLevel::Low,
         ThinkingSelection::Level(ThinkingLevel::Medium) => RpcThinkingLevel::Medium,
@@ -2036,7 +2038,9 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             write_response(output, RpcResponse::success(id, "set_follow_up_mode", None))
         }
         RpcCommand::SetThinkingLevel { id, level } => {
-            pending_switch.request_thinking(core_thinking_selection(level));
+            if let Err(error) = pending_switch.request_thinking(core_thinking_selection(level)) {
+                return write_failure(output, id, "set_thinking_level", format!("{error:#}"));
+            }
             write_record(
                 output,
                 &RpcOutputRecord::Event(thinking_level_changed_event(level)),

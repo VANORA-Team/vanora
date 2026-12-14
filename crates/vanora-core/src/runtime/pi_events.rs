@@ -447,6 +447,7 @@ impl PiJsonEventMapper {
     fn assistant_message_event(&mut self, event: &AssistantStreamEvent) -> Option<Value> {
         let assistant_event = match event {
             AssistantStreamEvent::Start
+            | AssistantStreamEvent::ReasoningDeadline { .. }
             | AssistantStreamEvent::Done { .. }
             | AssistantStreamEvent::Error { .. } => return None,
             AssistantStreamEvent::TextStart {

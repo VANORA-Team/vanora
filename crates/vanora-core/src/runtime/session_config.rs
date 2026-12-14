@@ -516,7 +516,10 @@ impl SubagentConfig {
             plugin_subagent_paths: Vec::new(),
             subagent_models: SubagentModels::default(),
             fork_messages: std::sync::Arc::new(Mutex::new(None)),
-            request_options: config.request_options.clone(),
+            request_options: ProviderRequestOptions {
+                persistent: false,
+                ..config.request_options.clone()
+            },
             provider_overrides: HashMap::new(),
             codemode_mode: CodeModeMode::On,
             codemode_inline_budget: None,

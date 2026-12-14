@@ -184,6 +184,7 @@ async fn execute_flat_tool(
         workspace: &workspace,
         command_executor: &executor,
         desktop: None,
+        codex_clock: false,
         permissions: &mut crate::runtime::permissions::SessionPermissions::new(
             crate::runtime::legacy_permission_preset(PermissionMode::Allow),
             crate::runtime::permissions::PermissionRules::empty(),

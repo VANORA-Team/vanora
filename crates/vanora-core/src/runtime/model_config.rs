@@ -887,7 +887,7 @@ fn validate_thinking_level_params(
         for level in levels.keys() {
             if !matches!(
                 level.as_str(),
-                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent"
             ) {
                 bail!(
                     "provider {provider_id:?}, model {model_id:?}: invalid samplingParamsByThinkingLevel key {level:?}"
@@ -907,7 +907,7 @@ fn validate_thinking_level_map(
         for level in levels.keys() {
             if !matches!(
                 level.as_str(),
-                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent"
             ) {
                 bail!(
                     "provider {provider_id:?}, model {model_id:?}: invalid thinkingLevelMap key {level:?}"

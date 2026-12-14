@@ -53,6 +53,7 @@ fn codex_checkpoint_keeps_its_opaque_item_and_visible_tool_exchange() {
     let [tool_call, tool_result] = tool_exchange();
     let checkpoint = ServerCompactionCheckpoint {
         preceding_assistant_blocks: None,
+        preceding_timing_items: None,
         version: 1,
         provider: CODEX_IDENTITY.0.to_owned(),
         api: CODEX_IDENTITY.1.to_owned(),

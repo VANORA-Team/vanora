@@ -1359,6 +1359,9 @@ fn thinking_selection_setting_value(selection: ThinkingSelection) -> Result<Stri
         ThinkingSelection::Unspecified => {
             bail!("the provider default is not a per-model thinking level")
         }
+        ThinkingSelection::Persistent => {
+            bail!("Persistent must be enabled for the current conversation")
+        }
         ThinkingSelection::Off => return Ok("off".to_owned()),
         ThinkingSelection::Level(level) => level,
     };

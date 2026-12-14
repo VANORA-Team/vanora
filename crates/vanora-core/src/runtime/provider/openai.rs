@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use super::ServerCompaction;
 use super::callbacks::{StreamEventCallback, TextCallback};
 use super::responses_common::{
-    prepare_responses_messages, request_effort_baseline, request_service_tier,
+    prepare_responses_messages, request_effort_baseline, request_service_tier, responses_reasoning,
 };
 use super::responses_stream::ResponseStream;
 use super::responses_websocket::{ResponseInterrupt, WebSocketPool, WebSocketRequest, start_once};
@@ -256,6 +256,15 @@ impl OpenAiProvider {
         let grammar_tool_input_properties =
             resolve_grammar_tool_input_properties(tools, supports_openai_grammar_tools)?;
         let configuration_update_effort = self.configuration_update_effort(options);
+        // Replaying a Persistent prefix after turning it off requires an explicit
+        // switch back to fixed effort. Side questions cannot use the hosted clock.
+        let replay_persistent = options.persistent
+            || (configuration_update_effort.is_some()
+                && options.tool_choice != Some(ToolChoice::None)
+                && self
+                    .model_record
+                    .as_ref()
+                    .is_some_and(|record| record.supports_persistent()));
         let replay_messages = prepare_responses_messages(messages);
         let supports_images = self.model_record.as_ref().is_some_and(|record| {
             record
@@ -350,7 +359,7 @@ impl OpenAiProvider {
                     replay,
                     ..
                 } => {
-                    let assistant_items =
+                    let mut assistant_items =
                         response_assistant_input_items(ResponseAssistantInputItemsParams {
                             message_index,
                             text,
@@ -361,6 +370,14 @@ impl OpenAiProvider {
                             model: &self.model,
                             grammar_tool_input_properties: &grammar_tool_input_properties,
                         })?;
+                    // A refreshed gateway catalog can revoke an existing model's clock.
+                    if !replay_persistent
+                        && replay
+                            .as_ref()
+                            .is_some_and(|m| !m.responses_timing.is_empty())
+                    {
+                        assistant_items.retain(|item| !is_timing_item(item));
+                    }
                     // convertResponsesMessages skips empty assistant projections before
                     // incrementing its fallback message ID index.
                     if assistant_items.is_empty() {
@@ -373,11 +390,12 @@ impl OpenAiProvider {
                                 && replay.model == self.model)
                                 .then_some(replay.provider_thinking_level.as_deref())
                                 .flatten()
+                                .filter(|level| *level != "persistent" || replay_persistent)
                         })
                     {
                         input.push(json!({
                             "type": "configuration_update",
-                            "reasoning": {"effort": previous_effort}
+                            "reasoning": responses_reasoning(previous_effort)
                         }));
                     }
                     input.extend(assistant_items);
@@ -417,7 +435,7 @@ impl OpenAiProvider {
         // Opt out without assuming support for tools that request strict sampling.
         let send_strict_marker =
             supports_strict_mode.unwrap_or(self.provider == super::VANORA_PROVIDER_ID);
-        let tool_definitions = super::responses_tools::ToolReplay {
+        let mut tool_definitions = super::responses_tools::ToolReplay {
             provider: &self.provider,
             model: &self.model,
             compat: self.compat.as_ref(),
@@ -435,6 +453,17 @@ impl OpenAiProvider {
             tools,
             options.mid_convo.as_deref(),
         )?;
+        // A replay can start in one mode and switch in either direction. A clock
+        // must be present for each Persistent segment, including the baseline.
+        let includes_persistent = options.persistent
+            || effort_baseline.as_deref() == Some("persistent")
+            || input.iter().any(|item| {
+                item["type"] == "configuration_update"
+                    && item["reasoning"]["experimental"]["persistent"].is_object()
+            });
+        if includes_persistent {
+            tool_definitions.push(json!({"type":"clock"}));
+        }
         if options.responses_compaction == Some(ResponsesCompactionMode::Explicit) {
             input.push(json!({"type": "compaction_trigger"}));
         }
@@ -1252,7 +1281,15 @@ pub(super) fn response_assistant_input_items(
     let same_provider_and_api = replay.provider == provider && replay.api == api;
     let same_model = same_provider_and_api && replay.model == model;
     let mut text_index = 0;
-    for block in &replay.content {
+    let mut timing = replay
+        .responses_timing
+        .iter()
+        .filter(|(_, item)| same_model && is_timing_item(item))
+        .peekable();
+    for (index, block) in replay.content.iter().enumerate() {
+        while let Some((_, item)) = timing.next_if(|(position, _)| *position <= index) {
+            output.push(item.clone());
+        }
         match block {
             PiAssistantContent::Thinking(block) if same_model => {
                 if let Some(signature) = block
@@ -1294,7 +1331,15 @@ pub(super) fn response_assistant_input_items(
             }
         }
     }
+    output.extend(timing.map(|(_, item)| item.clone()));
     Ok(output)
+}
+
+pub(super) fn is_timing_item(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some("reasoning_deadline" | "current_time_reminder" | "clock_call" | "clock_call_output")
+    )
 }
 
 fn response_text_input_item(
@@ -1942,10 +1987,10 @@ fn apply_responses_options(params: ApplyResponsesOptionsParams<'_>) -> Result<()
             requested_reasoning_effort(options, thinking_level_map)
         };
         if let Some(effort) = effort {
-            request_body["reasoning"] = json!({
-                "effort": effort,
-                "summary": reasoning_summary.unwrap_or("auto")
-            });
+            request_body["reasoning"] = responses_reasoning(&effort);
+            if effort != "persistent" || reasoning_summary.is_some() {
+                request_body["reasoning"]["summary"] = json!(reasoning_summary.unwrap_or("auto"));
+            }
             request_body["include"] = json!(["reasoning.encrypted_content"]);
         } else if provider != "github-copilot"
             && let Some(off) = disabled_reasoning_effort(thinking_level_map)
@@ -1987,8 +2032,12 @@ fn requested_reasoning_effort(
     options: &ProviderRequestOptions,
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
 ) -> Option<String> {
+    if options.persistent {
+        return Some("persistent".to_owned());
+    }
     if let Some(level) = options.reasoning {
-        return clamp_responses_reasoning(level, thinking_level_map);
+        return clamp_responses_reasoning(level, thinking_level_map)
+            .filter(|effort| effort != "persistent");
     }
     // A summary alone selects literal medium, bypassing the model's level map.
     options
@@ -2002,7 +2051,7 @@ fn disabled_reasoning_effort(
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
 ) -> Option<&str> {
     match thinking_level_map.and_then(|map| map.get("off")) {
-        Some(effort) => effort.as_deref(),
+        Some(effort) => effort.as_deref().filter(|effort| *effort != "persistent"),
         None => Some("none"),
     }
 }
@@ -2451,7 +2500,12 @@ fn add_chatgpt_usage_hint(provider: &str, error: anyhow::Error) -> anyhow::Error
 }
 
 fn split_responses_tool_call_id<'a>(provider: &str, id: &'a str) -> (&'a str, Option<&'a str>) {
-    if matches!(provider, "openai" | "openai-codex" | "opencode" | "azure") {
+    // Responses stores the call and item IDs together in the transcript. A
+    // gateway must receive the original call ID on both sides of the exchange.
+    if matches!(
+        provider,
+        "openai" | "openai-codex" | "opencode" | "azure" | super::VANORA_PROVIDER_ID
+    ) {
         let mut parts = id.split('|');
         let call_id = parts.next().unwrap_or(id);
         (call_id, parts.next())

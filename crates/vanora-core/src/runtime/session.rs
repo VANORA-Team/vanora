@@ -590,6 +590,9 @@ impl AgentSession {
         let provider = subagent_config.provider_client(None)?;
         // The picker can have a different account's catalog. Validate against the model
         // that will receive the request before recording the initial level in the session.
+        if config.thinking_selection == ThinkingSelection::Persistent {
+            provider.validate_persistent()?;
+        }
         let configured_reasoning = config.request_options.reasoning;
         let thinking_selection =
             normalized_thinking_selection(config.thinking_selection, provider.model_record());
@@ -919,11 +922,8 @@ impl AgentSession {
                 })
             })
             .unwrap_or_else(|| serde_json::json!({ "provider": provider, "id": model_id }));
-        let thinking = match self.thinking_selection() {
-            ThinkingSelection::Unspecified => None,
-            ThinkingSelection::Off => Some("off".to_owned()),
-            ThinkingSelection::Level(level) => Some(format!("{level:?}").to_lowercase()),
-        };
+        let thinking = model_selection::thinking_selection_level_name(self.thinking_selection())
+            .map(str::to_owned);
         let image_resize = self.image_resize_options().cloned();
         let messages = self
             .messages
@@ -1327,12 +1327,14 @@ impl AgentSession {
     /// next turn boundary before building its provider request.
     pub fn set_thinking_selection(&mut self, selection: ThinkingSelection) -> Result<()> {
         if self.queue.snapshot().running {
-            self.pending_switch.request_thinking(selection);
-            return Ok(());
+            return self.pending_switch.request_thinking(selection);
         }
 
         self.pending_switch.clear_thinking();
         self.refresh_request_model()?;
+        if selection == ThinkingSelection::Persistent {
+            self.provider.validate_persistent()?;
+        }
         let selection = session_model::selection_to_store(&self.provider, selection);
         if self.thinking_selection.requested() == selection {
             return Ok(());

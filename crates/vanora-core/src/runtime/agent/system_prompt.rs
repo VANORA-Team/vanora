@@ -21,6 +21,14 @@ const SYSTEM_PROMPT_AFTER_SHELL: &str = concat!(
     "and do not retry a denied side effect through another tool.",
 );
 
+/// Persistent turns can use additional time without changing scope or permissions.
+pub(crate) const PERSISTENT_INSTRUCTIONS: &str = concat!(
+    "In Persistent mode, work through the user's request to a verified result. ",
+    "Use the available time to test assumptions, try alternatives after failures, and make meaningful improvements within scope. ",
+    "Address steering messages and return to unfinished work. Respect the user's time limits, approvals, and stop requests. ",
+    "Finish when the requested outcome is verified or further progress requires the user. Do not spend time just to fill the budget."
+);
+
 const NO_IDLE_WAITING: &str = concat!(
     "Use tools for work that advances the request. Do not issue sleep commands, timed wait ",
     "actions, or repeated status queries just to pass time. If you have no useful action ",

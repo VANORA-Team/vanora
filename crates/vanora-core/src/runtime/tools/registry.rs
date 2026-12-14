@@ -721,6 +721,7 @@ pub(crate) fn is_reserved_builtin_tool_name(name: &str) -> bool {
     let normalized = name.trim();
     let lower = normalized.to_ascii_lowercase();
     normalized.eq_ignore_ascii_case(SESSION_SEARCH_TOOL_NAME)
+        || normalized.eq_ignore_ascii_case(crate::runtime::agent::persistent::CLOCK_TOOL)
         || normalized.eq_ignore_ascii_case("request_permissions")
         || normalized.eq_ignore_ascii_case(host_coordination::TOOL_NAME)
         || normalized.eq_ignore_ascii_case(crate::runtime::computer_use::TOOL_NAME)

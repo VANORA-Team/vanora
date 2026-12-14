@@ -569,6 +569,8 @@ pub(crate) fn pending_pi_assistant_event_value(
             timestamp,
             duration_ms: None,
             first_token_ms: None,
+            responses_timing: Vec::new(),
+            reasoning_deadline_ms: None,
         },
     ))?)
 }
@@ -606,6 +608,9 @@ pub(crate) struct ServerCompactionCheckpoint {
     /// in history, but the opaque checkpoint already covers their context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preceding_assistant_blocks: Option<usize>,
+    /// Clock items can straddle a checkpoint without an intervening content block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preceding_timing_items: Option<usize>,
     /// The server's output-token count is the best available estimate for
     /// the opaque compacted state when projecting the next request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -780,6 +785,13 @@ pub(crate) struct PiAssistantMessage {
     /// speed is measured over. Older sessions have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_token_ms: Option<u64>,
+    /// Hosted Responses items paired with the number of preceding assistant blocks.
+    /// These carry the model's clock across tool calls without exposing local tools.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub responses_timing: Vec<(usize, Value)>,
+    /// The last cutoff reported by Responses or supplied by the Codex client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_deadline_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -1608,6 +1620,7 @@ pub(crate) struct ToolSpec {
 pub(crate) struct ResponsesCompactionOutput {
     pub item: Value,
     pub preceding_assistant_blocks: usize,
+    pub preceding_timing_items: usize,
 }
 
 /// Complete provider output in both Pi's ordered assistant-content form and
@@ -1656,6 +1669,8 @@ pub(crate) struct Completion {
     /// The newest opaque checkpoint returned alongside this response.
     #[serde(skip)]
     pub responses_compaction: Option<ResponsesCompactionOutput>,
+    #[serde(skip)]
+    pub responses_timing: Vec<(usize, Value)>,
 }
 
 impl Completion {
@@ -1769,8 +1784,26 @@ impl Completion {
             timestamp,
             duration_ms,
             first_token_ms: None,
+            responses_timing: self.responses_timing.clone(),
+            reasoning_deadline_ms: self
+                .responses_timing
+                .iter()
+                .rev()
+                .find_map(|(_, item)| reasoning_deadline_ms(item)),
         }
     }
+}
+
+pub(crate) fn reasoning_deadline_ms(item: &Value) -> Option<u64> {
+    if item["type"] != "reasoning_deadline" {
+        return None;
+    }
+    let deadline = time::OffsetDateTime::parse(
+        item["deadline"].as_str()?,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()?;
+    u64::try_from(deadline.unix_timestamp_nanos() / 1_000_000).ok()
 }
 
 impl PiAssistantMessage {

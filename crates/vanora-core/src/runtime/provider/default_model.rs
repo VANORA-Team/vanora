@@ -253,6 +253,11 @@ pub fn configured_chat_models_for_provider(
     if provider.id() == "openai-codex" {
         super::codex_tiers::apply(&mut models, Some(&auth.api_key), auth.base_url.as_deref());
     }
+    if provider.id() == "openai" && auth.base_url.is_some() {
+        for model in &mut models {
+            model.restrict_persistent(api_filter, auth.base_url.as_deref());
+        }
+    }
     if provider.id() == super::llama_cpp::ID && provider.configured_runtime().is_none() {
         models.retain(|model| model.base_url == auth.base_url);
         models.sort_by_key(ModelRecord::rank);

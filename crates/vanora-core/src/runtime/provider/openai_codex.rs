@@ -312,6 +312,7 @@ impl OpenAiCodexResponsesProvider {
             &grammar_tool_input_properties,
             &self.model,
             supports_images,
+            options.persistent,
             configuration_update_effort.as_deref(),
         )?);
         let supports_strict_mode = model_compat
@@ -522,6 +523,7 @@ impl OpenAiCodexResponsesProvider {
             &grammar_tool_input_properties,
             &self.model,
             supports_images,
+            options.persistent,
             configuration_update_effort.as_deref(),
         )?);
         let supports_strict_mode = model_compat
@@ -1606,6 +1608,9 @@ fn codex_configuration_update_effort(
     {
         return None;
     }
+    if options.persistent {
+        return Some("disabled".to_owned());
+    }
     match options.reasoning {
         Some(level) => clamp_codex_reasoning(level, true, thinking_level_map),
         None => match thinking_level_map.and_then(|map| map.get("off")) {
@@ -1641,7 +1646,8 @@ fn apply_codex_generation_options(
         };
     }
 
-    if let Some(effort) = request_effort_baseline {
+    // Codex uses its client-side turn budget with the wire effort `disabled`.
+    if let Some(effort) = request_effort_baseline.or(options.persistent.then_some("disabled")) {
         request_body["reasoning"] = json!({
             "effort": effort,
             "summary": codex_reasoning_summary(options)?
@@ -1896,6 +1902,7 @@ fn codex_input(
     grammar_tool_input_properties: &BTreeMap<String, String>,
     model: &str,
     supports_images: bool,
+    persistent: bool,
     configuration_update_effort: Option<&str>,
 ) -> Result<Vec<Value>> {
     let replay_messages = prepare_responses_messages(messages);
@@ -1925,20 +1932,29 @@ fn codex_input(
             supports_images,
         )?;
         if !message_items.is_empty() {
-            if configuration_update_effort.is_some()
-                && let Message::Assistant {
-                    replay: Some(replay),
-                    ..
-                } = message
+            if let Message::Assistant {
+                replay: Some(replay),
+                ..
+            } = message
                 && replay.provider == "openai-codex"
                 && replay.api == "openai-codex-responses"
                 && replay.model == model
-                && let Some(previous_effort) = replay.provider_thinking_level.as_deref()
             {
-                input.push(json!({
-                    "type": "configuration_update",
-                    "reasoning": {"effort": previous_effort}
-                }));
+                if configuration_update_effort.is_some()
+                    && let Some(previous_effort) = replay.provider_thinking_level.as_deref()
+                {
+                    input.push(json!({
+                        "type": "configuration_update",
+                        "reasoning": {"effort": previous_effort}
+                    }));
+                }
+                if persistent
+                    && let Some(deadline) = replay.reasoning_deadline_ms
+                    && let Some(reminder) =
+                        crate::runtime::agent::persistent::time_reminder(replay.timestamp, deadline)
+                {
+                    input.push(json!({"role":"developer", "content":reminder}));
+                }
             }
             input.extend(message_items);
             message_index += 1;
@@ -2250,7 +2266,8 @@ mod tests {
                 Message::User("Continue".to_owned()),
             ];
 
-            let input = codex_input(&messages, &BTreeMap::new(), model, false, None).unwrap();
+            let input =
+                codex_input(&messages, &BTreeMap::new(), model, false, false, None).unwrap();
             let tool_items = input
                 .iter()
                 .filter_map(|item| Some((item["type"].as_str()?, item["call_id"].as_str()?)))
@@ -2411,6 +2428,109 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         };
         tokio::try_join!(generate, server)?;
+        Ok(())
+    }
+
+    // Only Codex uses a client clock. The hosted Responses fixture cannot show
+    // whether a real function result and the original budget reach its next request.
+    #[tokio::test]
+    async fn codex_persistent_runs_the_client_clock_with_one_turn_budget() -> Result<()> {
+        use crate::runtime::{
+            AgentSession, ProviderApi, ThinkingSelection,
+            classifier::test_support::{MockResponse, MockTransport},
+            session_tree::branch_navigation_tests::run_config,
+        };
+        let directory = tempfile::tempdir()?;
+        let mut config = run_config(directory.path());
+        config.provider = "openai-codex".parse()?;
+        config.api = Some(ProviderApi::OpenAiCodexResponses);
+        config.model = "gpt-6.3-astra".into();
+        config.api_key = account_token();
+        config.base_url = Some("http://127.0.0.1:9".into());
+        let response = |item: Value| {
+            let event = json!({"type":"response.output_item.done","output_index":0,"item":item});
+            let done = json!({"type":"response.completed","response":{"status":"completed","output":[item]}});
+            MockResponse::new(200, format!("data: {event}\n\ndata: {done}\n\n"))
+        };
+        let transport = MockTransport::with_responses(vec![
+            response(
+                json!({"type":"function_call","name":"curr_time","call_id":"clock1","arguments":"{}"}),
+            ),
+            response(
+                json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}),
+            ),
+            response(
+                json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Normal"}]}),
+            ),
+        ]);
+        config.request_options.http_transport = Some(transport.clone());
+        config.request_options.transport = Some(crate::runtime::PreferredTransport::Sse);
+        let mut session = AgentSession::new(config.clone())?;
+        let mut record = session.provider.model_record().unwrap().clone();
+        record.extra.insert(
+            "codexPersistentBudget".into(),
+            json!({"budget_seconds":86400,"refresh_interval_seconds":43200}),
+        );
+        session.provider = super::super::ProviderClient::new_with_model_record(
+            config.provider,
+            config.api,
+            (&config.model, Some(record)),
+            config.api_key,
+            config.base_url,
+            None,
+            None,
+        )?;
+        session.set_thinking_selection(ThinkingSelection::Persistent)?;
+        session
+            .prompt("Check the clock".into(), &mut |_| Ok(()))
+            .await?;
+        let first = request_json(&transport.request(0));
+        let next = request_json(&transport.request(1));
+        assert_eq!(first["reasoning"]["effort"], "disabled");
+        assert!(
+            first["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|item| item["tools"].as_array())
+                .flatten()
+                .any(|tool| tool["name"] == "curr_time")
+        );
+        let input = next["input"].as_array().unwrap();
+        let result = input
+            .iter()
+            .find(|item| item["type"] == "function_call_output")
+            .unwrap();
+        assert_eq!(result["call_id"], "clock1");
+        assert!(result["output"].to_string().contains("current_time"));
+        let cutoffs = input
+            .iter()
+            .filter_map(|item| {
+                item["content"]
+                    .as_str()?
+                    .split_once("Task deadline: ")
+                    .map(|(_, deadline)| deadline)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(cutoffs.len(), 2);
+        assert_eq!(cutoffs[0], cutoffs[1]);
+        session.set_thinking_selection(ThinkingSelection::Level(ThinkingLevel::High))?;
+        session.prompt("Follow up".into(), &mut |_| Ok(())).await?;
+        let normal = request_json(&transport.request(2));
+        let history = normal["input"].as_array().unwrap();
+        assert!(!history.iter().any(|item| {
+            item["role"] == "developer"
+                && item["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(cutoffs[0]))
+        }));
+        assert!(
+            !history
+                .iter()
+                .filter_map(|item| item["tools"].as_array())
+                .flatten()
+                .any(|tool| tool["name"] == "curr_time")
+        );
         Ok(())
     }
 

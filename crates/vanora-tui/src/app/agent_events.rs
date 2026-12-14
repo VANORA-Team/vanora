@@ -302,6 +302,7 @@ impl App {
     pub(crate) fn handle_agent_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::AgentStart => {
+                self.reasoning_deadline_ms = None;
                 self.working_since = Some(Instant::now());
                 self.tip_seed = self.tip_seed.wrapping_add(1);
                 self.clear_retry_status();
@@ -328,6 +329,9 @@ impl App {
             AgentEvent::MessageStart { message } => {
                 match message.get("role").and_then(Value::as_str) {
                     Some("assistant") => {
+                        if let Some(deadline) = message["reasoningDeadlineMs"].as_u64() {
+                            self.reasoning_deadline_ms = Some(deadline);
+                        }
                         self.transcript.interrupted_notice_shown = false;
                         self.painted_submitted_prompt = false;
                         self.user_message_open = false;
@@ -361,6 +365,9 @@ impl App {
                 match message.get("role").and_then(Value::as_str) {
                     Some("user") => self.handle_user_message_end(&message, user_started),
                     Some("assistant") => {
+                        if let Some(deadline) = message["reasoningDeadlineMs"].as_u64() {
+                            self.reasoning_deadline_ms = Some(deadline);
+                        }
                         let text = message
                             .get("content")
                             .and_then(Value::as_array)
@@ -821,6 +828,10 @@ impl App {
         // end stops it with the output tokens the provider counted.
         let now = Instant::now();
         match &event {
+            AssistantStreamEvent::ReasoningDeadline { deadline_ms } => {
+                self.reasoning_deadline_ms = Some(*deadline_ms);
+                return;
+            }
             AssistantStreamEvent::Start | AssistantStreamEvent::Error { .. } => {
                 self.token_speed.start();
             }

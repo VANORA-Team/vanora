@@ -414,6 +414,7 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         | "find"
         | "ls"
         | crate::runtime::tools::SESSION_SEARCH_TOOL_NAME
+        | crate::runtime::agent::persistent::CLOCK_TOOL
         | crate::runtime::action_review::TOOL_NAME
         | "ask"
         | "lsp"

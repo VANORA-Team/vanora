@@ -44,7 +44,7 @@ shell-words.workspace = true
 tempfile.workspace = true
 tenon.workspace = true
 thiserror.workspace = true
-time.workspace = true
+time = { workspace = true, features = ["parsing"] }
 tokio = { workspace = true, features = ["fs", "sync"] }
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 toml.workspace = true

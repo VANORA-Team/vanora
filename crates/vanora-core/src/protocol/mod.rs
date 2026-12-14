@@ -748,6 +748,10 @@ pub enum RpcQueueMode {
 }
 
 /// Thinking level accepted by `set_thinking_level` and returned by `get_state`.
+///
+/// `persistent` is a separate selection rather than a step in the reasoning
+/// ladder: models advertise it through `thinkingLevelMap`, and switching to it
+/// never happens through `cycle_thinking_level`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RpcThinkingLevel {
@@ -758,6 +762,7 @@ pub enum RpcThinkingLevel {
     High,
     Xhigh,
     Max,
+    Persistent,
 }
 
 /// Direction used by `cycle_model` to walk the ordered model list.

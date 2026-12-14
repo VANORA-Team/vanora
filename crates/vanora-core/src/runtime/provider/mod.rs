@@ -440,7 +440,7 @@ impl ProviderClient {
         google_cloud_project: Option<String>,
         google_cloud_location: Option<String>,
     ) -> Result<Self> {
-        let model_record = if kind.id() == vanora_api::ID {
+        let mut model_record = if kind.id() == vanora_api::ID {
             vanora_model_record(&api_key, model)
         } else {
             kind.configured_runtime()
@@ -453,6 +453,15 @@ impl ProviderClient {
                 })
                 .or_else(|| find_model(kind.id(), model))
         };
+        if kind.id() == "openai-codex"
+            && let Some(record) = model_record.as_mut()
+        {
+            codex_tiers::apply(
+                std::slice::from_mut(record),
+                Some(&api_key),
+                base_url.as_deref(),
+            );
+        }
         Self::new_with_model_record(
             kind,
             requested_api,
@@ -473,7 +482,7 @@ impl ProviderClient {
         google_cloud_project: Option<String>,
         google_cloud_location: Option<String>,
     ) -> Result<Self> {
-        let (model, model_record) = request_model;
+        let (model, mut model_record) = request_model;
         let model_api = model_record
             .as_ref()
             .map(|record| {
@@ -531,6 +540,9 @@ impl ProviderClient {
             }
             _ => Some(normalize_base_url(base_url.or(default_url), api)?),
         };
+        if let Some(record) = model_record.as_mut() {
+            record.restrict_persistent(Some(api), base_url.as_deref());
+        }
         let dynamic_oauth = if kind.id() == vanora_api::ID {
             vanora_api::oauth_session_id(&api_key)
                 .map(|session_id| DynamicOAuthSource::Vanora { session_id })
@@ -1131,6 +1143,7 @@ impl ProviderClient {
         conversation: &ProviderRequestOptions,
     ) -> ProviderRequestOptions {
         let mut options = self.request_options_without_continuation(conversation);
+        options.persistent = false;
         options.tool_choice = Some(ToolChoice::None);
         options.mid_convo = None;
         options.deferred = None;
@@ -1155,7 +1168,27 @@ impl ProviderClient {
         options
     }
 
+    pub(crate) fn validate_persistent(&self) -> Result<()> {
+        if !self
+            .model_record()
+            .is_some_and(|model| model.api == self.api.as_str() && model.supports_persistent())
+        {
+            bail!(
+                "Persistent reasoning is unavailable for {}/{}",
+                self.provider_id,
+                self.model
+            );
+        }
+        Ok(())
+    }
+
     fn ensure_supported_request_options(&self, options: &ProviderRequestOptions) -> Result<()> {
+        if options.persistent {
+            self.validate_persistent()?;
+            if options.reasoning.is_some() {
+                bail!("Persistent reasoning cannot be combined with a fixed effort");
+            }
+        }
         let supported = self.supported_request_option_names();
         let unsupported = options
             .non_default_option_names()
@@ -1476,7 +1509,11 @@ impl ProviderClient {
             || self.model_sampling_params_by_thinking_level.is_some())
         {
             let mut sampling_params = self.model_sampling_params.clone().unwrap_or_default();
-            let thinking_level = self.effective_sampling_thinking_level(options.reasoning);
+            let thinking_level = if options.persistent {
+                "persistent"
+            } else {
+                self.effective_sampling_thinking_level(options.reasoning)
+            };
             if let Some(level_params) = self
                 .model_sampling_params_by_thinking_level
                 .as_ref()
@@ -1555,6 +1592,13 @@ impl ProviderClient {
         };
         let options = &effective_options;
         self.ensure_supported_request_options(options)?;
+        let persistent_prompt;
+        let system = if options.persistent {
+            persistent_prompt = format!("{system}\n\n{}", super::agent::PERSISTENT_INSTRUCTIONS);
+            &persistent_prompt
+        } else {
+            system
+        };
 
         let completion = match self.adapter.as_ref() {
             ProviderAdapter::OpenAiResponses(provider) => {
@@ -3348,6 +3392,15 @@ mod tests {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let mut config = run_config(directory.path());
         config.model = "gpt-fixture".into();
+        let mut model = configured_model(ChatApi::OpenAiResponses);
+        model.provider = "openai".into();
+        model.id.clone_from(&config.model);
+        model
+            .thinking_level_map
+            .get_or_insert_default()
+            .insert("persistent".into(), Some("persistent".into()));
+        config.provider = config.provider.with_discovered_models(vec![model]);
+        config.thinking_selection = crate::runtime::ThinkingSelection::Persistent;
         config.base_url = Some(format!("http://{}/v1", listener.local_addr()?));
         config.api_key_override = Some(config.api_key.clone());
         config.request_options.transport = Some(PreferredTransport::WebsocketCached);
@@ -3374,9 +3427,15 @@ mod tests {
             let first = receive(&mut ws).await?;
             assert!(first.get("stream").is_none());
             assert!(first.get("background").is_none());
+            let deadline = json!({"type":"reasoning_deadline","reason":"activated","deadline":"2030-01-02T10:00:00Z"});
             send(
                 &mut ws,
-                json!({"type":"response.output_item.done","output_index":0,
+                json!({"type":"response.output_item.done","output_index":0,"item":deadline}),
+            )
+            .await?;
+            send(
+                &mut ws,
+                json!({"type":"response.output_item.done","output_index":1,
                     "item":{"type":"message","role":"assistant","id":"msg_a",
                         "content":[{"type":"output_text","text":"answer"}]}
                 }),
@@ -3411,10 +3470,11 @@ mod tests {
             let history = first["input"].as_array().unwrap();
             let input = retry["input"].as_array().unwrap();
             assert_eq!(&input[..history.len()], history);
-            assert_eq!(input[history.len()]["id"], "msg_a");
-            assert_eq!(input[history.len()]["content"][0]["text"], "answer");
+            assert_eq!(input[history.len()], deadline);
+            assert_eq!(input[history.len() + 1]["id"], "msg_a");
+            assert_eq!(input[history.len() + 1]["content"][0]["text"], "answer");
             assert_eq!(
-                &input[history.len() + 1..],
+                &input[history.len() + 2..],
                 delta["input"].as_array().unwrap()
             );
             send(

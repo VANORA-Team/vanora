@@ -181,7 +181,9 @@ impl SlashCommand {
     }
 
     fn access_blocker(&self, access: CommandAccess) -> Option<&'static str> {
-        if self.local_only && access.remote {
+        if self.name == "persistent" && !access.supports_persistent {
+            Some("unavailable for the current model")
+        } else if self.local_only && access.remote {
             Some("available in local sessions")
         } else if !self.allow_view_only && access.view_only {
             Some("unavailable for view-only guests")
@@ -208,6 +210,7 @@ pub(crate) struct CommandAccess {
     view_only: bool,
     message_only: bool,
     session_grant: bool,
+    supports_persistent: bool,
     pending: bool,
 }
 
@@ -225,6 +228,7 @@ impl From<RunState> for CommandAccess {
             view_only: false,
             message_only: false,
             session_grant: false,
+            supports_persistent: false,
             pending: false,
         }
     }
@@ -241,6 +245,7 @@ impl From<&App> for CommandAccess {
                 .remote_access
                 .as_ref()
                 .is_some_and(|access| access.session_id().is_some()),
+            supports_persistent: app.supports_persistent(),
             pending: app.has_pending_session_operation(),
         }
     }
@@ -950,6 +955,14 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         rank_prompt_autocomplete_items(prefix, items.thinking_levels.iter().cloned())
     }))
     .view_only()
+    .requires_settled_session(),
+    Command::new(
+        "persistent",
+        "Toggle persistent thinking, restoring the previous level when turned off",
+        "[on|off]",
+        Settings(handle_tui_persistent_command),
+    )
+    .arguments(Values(&["on", "off"]))
     .requires_settled_session(),
     Command::new(
         "todos",

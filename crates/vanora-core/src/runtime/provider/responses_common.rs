@@ -31,6 +31,16 @@ pub(super) fn request_service_tier(options: &ProviderRequestOptions) -> Option<&
     }
 }
 
+/// `persistent` is the session's selection. The Responses API accepts a deadline
+/// in place of a fixed effort, including when switching inside a cached prefix.
+pub(super) fn responses_reasoning(selection: &str) -> Value {
+    if selection == "persistent" {
+        json!({"experimental":{"persistent":{"deadline":"24h"}}})
+    } else {
+        json!({"effort":selection})
+    }
+}
+
 pub(super) fn request_effort_baseline(
     input: &mut Vec<Value>,
     effort: Option<&str>,
@@ -38,7 +48,7 @@ pub(super) fn request_effort_baseline(
     let effort = effort?;
     input.push(json!({
         "type": "configuration_update",
-        "reasoning": {"effort": effort}
+        "reasoning": responses_reasoning(effort)
     }));
     // The first effort sets the request baseline. Replaying it as an update
     // can lower the initial effort and invalidate an otherwise reusable prefix.
@@ -48,7 +58,11 @@ pub(super) fn request_effort_baseline(
         if item["type"] != "configuration_update" {
             return true;
         }
-        let Some(effort) = item["reasoning"]["effort"].as_str() else {
+        let effort = if item["reasoning"]["experimental"]["persistent"].is_object() {
+            "persistent"
+        } else if let Some(effort) = item["reasoning"]["effort"].as_str() {
+            effort
+        } else {
             return true;
         };
         if previous.as_deref() == Some(effort) {

@@ -123,6 +123,8 @@ pub(crate) struct App {
     /// the run ends.
     pub(crate) next_run_thinking: Option<ThinkingSelection>,
     pub(crate) thinking_selection: ThinkingSelection,
+    pub(crate) persistent_thinking_restore: Option<ThinkingSelection>,
+    pub(crate) reasoning_deadline_ms: Option<u64>,
     pub(crate) thinking_switch_pending: bool,
     pub(crate) thinking_switch_uncertain: bool,
     pub(crate) auto_compaction_enabled: bool,
@@ -622,6 +624,8 @@ impl App {
             next_run_model: None,
             next_run_thinking: None,
             thinking_selection: ThinkingSelection::Unspecified,
+            persistent_thinking_restore: None,
+            reasoning_deadline_ms: None,
             thinking_switch_pending: false,
             thinking_switch_uncertain: false,
             auto_compaction_enabled: true,
@@ -1040,7 +1044,7 @@ impl App {
         self.model_label = SIGNED_OUT_MODEL_LABEL.to_owned();
         self.model_speed = None;
         self.current_model_value = None;
-        self.thinking_autocomplete_items = prompt_model_thinking_items(false, None);
+        self.thinking_autocomplete_items = prompt_model_thinking_items(false, None, false);
         self.status = self.signed_out_status().to_owned();
         if self.remote_access.is_some() && self.remote_provider_auth.is_none() {
             return;
@@ -1088,6 +1092,7 @@ impl App {
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false),
             thinking_level_map.as_ref(),
+            model_info["supportsPersistent"] == true,
         );
         if let (Some(provider), Some(model)) = (provider, model) {
             // A plan quota belongs to the provider's account; another provider's says nothing
@@ -1102,7 +1107,12 @@ impl App {
                 self.plan_quota_window = None;
                 self.plan_quota_fetch = None;
             }
-            self.current_model_value = Some(format!("{provider}/{model}"));
+            let identity = format!("{provider}/{model}");
+            if self.current_model_value.as_ref() != Some(&identity) {
+                self.reasoning_deadline_ms = None;
+                self.persistent_thinking_restore = None;
+            }
+            self.current_model_value = Some(identity);
             let name = model_info.get("name").and_then(serde_json::Value::as_str);
             let item = prompt_model_autocomplete_item(provider, model, name);
             if !self
@@ -1170,7 +1180,18 @@ impl App {
             .and_then(serde_json::Value::as_u64);
     }
 
+    pub(crate) fn supports_persistent(&self) -> bool {
+        self.thinking_autocomplete_items
+            .iter()
+            .any(|item| item.value == "persistent")
+    }
+
     pub(crate) fn update_thinking_selection(&mut self, selection: ThinkingSelection) {
+        if selection != self.thinking_selection {
+            self.persistent_thinking_restore =
+                (selection == ThinkingSelection::Persistent).then_some(self.thinking_selection);
+            self.reasoning_deadline_ms = None;
+        }
         self.thinking_selection = selection;
         self.thinking_switch_uncertain = false;
     }

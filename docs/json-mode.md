@@ -297,6 +297,13 @@ directory for configuration, credentials, and sessions.
   and `Ctrl+S` saves as default. OpenAI Responses and Codex models that
   accept mid-conversation effort changes use the first level as the request
   baseline and send only subsequent changes as `configuration_update` items.
+- **Persistent reasoning** lets a supported model manage its time across tool
+  calls and verification attempts. Select `--thinking persistent` or use
+  `/thinking persistent` in the TUI. Vanora API and OpenAI Responses use a
+  [hosted clock and a 24-hour window](https://developers.openai.com/api/docs/guides/persistent-reasoning).
+  Codex uses the time budget in your account's model catalog. A task can finish
+  early. Longer runs can consume more tokens and increase costs. This choice
+  is saved with the session and skipped when cycling through fixed levels.
 - **Compaction:** triggers when estimated usage exceeds
   `contextWindow - reserveTokens`, or at `compaction.triggerPercent` (`1–100`,
   or `null` to restore reserve-based calculation; configurable in `/settings` →

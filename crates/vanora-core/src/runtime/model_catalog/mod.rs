@@ -124,13 +124,23 @@ impl ModelRecord {
     /// modalities and reasoning as top-level fields.
     pub fn to_pi_model_value(&self) -> serde_json::Result<Value> {
         if let Some(original) = self.original_pi_catalog_entry() {
-            return Ok(original.clone());
+            let mut value = original.clone();
+            if self.supports_persistent() {
+                value["supportsPersistent"] = Value::Bool(true);
+            }
+            return Ok(value);
         }
 
         let mut value = serde_json::to_value(self)?;
         let object = value
             .as_object_mut()
             .expect("a model record serializes as an object");
+        object.remove("codexPersistentBudget");
+        if self.supports_persistent() {
+            object.insert("supportsPersistent".to_owned(), Value::Bool(true));
+        } else {
+            object.remove("supportsPersistent");
+        }
         let capabilities = object
             .remove("capabilities")
             .and_then(|value| value.as_object().cloned())

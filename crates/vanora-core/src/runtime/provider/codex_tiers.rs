@@ -1,11 +1,11 @@
-//! Account-specific Fast availability from the ChatGPT Codex model catalog.
+//! Account-specific Fast and Persistent availability from the ChatGPT Codex model catalog.
 
 use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde::Deserialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::openai_codex::{DEFAULT_CODEX_BASE_URL, codex_user_agent, extract_account_id};
@@ -24,6 +24,29 @@ struct Model {
     slug: String,
     #[serde(default)]
     service_tiers: Vec<Tier>,
+    #[serde(default)]
+    supported_reasoning_levels: Vec<Value>,
+    model_messages: Option<ModelMessages>,
+}
+
+#[derive(Deserialize)]
+struct ModelMessages {
+    persistent_turn_budget: Option<TurnBudget>,
+}
+
+/// Only use timing parameters from the account catalog. Remote prompt text
+/// does not become a Vanora developer instruction.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub(crate) struct TurnBudget {
+    pub budget_seconds: u32,
+    pub refresh_interval_seconds: Option<u32>,
+}
+
+const BUDGET_KEY: &str = "codexPersistentBudget";
+
+pub(crate) fn persistent_budget(model: &ModelRecord) -> Option<TurnBudget> {
+    let budget: TurnBudget = serde_json::from_value(model.extra.get(BUDGET_KEY)?.clone()).ok()?;
+    (budget.budget_seconds > 0).then_some(budget)
 }
 
 #[derive(Deserialize)]
@@ -40,18 +63,29 @@ impl Catalog {
     fn save(self, path: &Path, account: &str) -> Result<()> {
         let mut descriptions = BTreeMap::new();
         for model in self.models {
-            if let Some(tier) = model
+            let fast = model
                 .service_tiers
-                .into_iter()
+                .iter()
                 .find(|tier| tier.id == "priority")
-            {
-                let text = tier
-                    .description
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("increased usage");
-                descriptions.insert(model.slug, text.to_owned());
+                .map(|tier| {
+                    tier.description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("increased usage")
+                });
+            let budget = model
+                .model_messages
+                .and_then(|messages| messages.persistent_turn_budget)
+                .filter(|budget| {
+                    budget.budget_seconds != 0
+                        && model
+                            .supported_reasoning_levels
+                            .iter()
+                            .any(|level| level["effort"] == "persistent")
+                });
+            if fast.is_some() || budget.is_some() {
+                descriptions.insert(model.slug, json!({"fast":fast, "budget":budget}));
             }
         }
         // A successful empty result revokes any previously advertised tiers.
@@ -133,12 +167,21 @@ fn apply_cached(models: &mut [ModelRecord], source: Option<(&Path, &str)>) {
     });
     for model in models {
         model.extra.remove("fastDescription");
+        model.extra.remove(BUDGET_KEY);
         if official(model.base_url.as_deref())
-            && let Some(Value::String(text)) = tiers.as_ref().and_then(|map| map.get(&model.id))
+            && let Some(entry) = tiers.as_ref().and_then(|map| map.get(&model.id))
         {
-            model
-                .extra
-                .insert("fastDescription".into(), Value::String(text.clone()));
+            // Older cache entries contain only the priority tier description.
+            if let Some(text) = entry.as_str().or_else(|| entry["fast"].as_str()) {
+                model
+                    .extra
+                    .insert("fastDescription".into(), Value::String(text.to_owned()));
+            }
+            if entry["budget"].is_object() {
+                model
+                    .extra
+                    .insert(BUDGET_KEY.into(), entry["budget"].clone());
+            }
         }
     }
 }
@@ -149,30 +192,35 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn codex_fast_follows_account_catalog_across_refreshes() -> Result<()> {
+    fn codex_fast_and_persistent_follow_account_catalog_across_refreshes() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = cache::path(dir.path());
         let mut models = crate::runtime::model_catalog::parse_provider_catalog(
             "openai-codex",
             json!([
                 {"id":"gpt-6.2-sol", "api":"openai-codex-responses"},
-                {"id":"gpt-next", "api":"openai-codex-responses"}
+                {"id":"gpt-next", "api":"openai-codex-responses", "reasoning":true}
             ]),
         )?;
         let catalog: Catalog = serde_json::from_value(json!({"models":[
             {"slug":"gpt-6.2-sol", "service_tiers":[{"id":"ultrafast"}]},
-            {"slug":"gpt-next", "service_tiers":[{"id":"priority","description":"account speed"}]}
+            {"slug":"gpt-next", "service_tiers":[{"id":"priority","description":"account speed"}],
+             "supported_reasoning_levels":[{"effort":"persistent"}],
+             "model_messages":{"persistent_turn_budget":{"budget_seconds":86400,"refresh_interval_seconds":43200}}}
         ]}))?;
         catalog.save(&path, "first")?;
         apply_cached(&mut models, Some((&path, "first")));
         assert!(!models[0].supports_fast());
         assert_eq!(models[1].fast_description(), Some("account speed"));
+        assert!(models[1].supports_persistent());
         apply_cached(&mut models, Some((&path, "second")));
         assert!(!models[1].supports_fast());
+        assert!(!models[1].supports_persistent());
         let revoked: Catalog = serde_json::from_value(json!({"models":[{"slug":"gpt-next"}]}))?;
         revoked.save(&path, "first")?;
         apply_cached(&mut models, Some((&path, "first")));
         assert!(!models[1].supports_fast());
+        assert!(!models[1].supports_persistent());
         Ok(())
     }
 }

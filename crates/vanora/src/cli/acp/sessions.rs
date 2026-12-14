@@ -371,6 +371,7 @@ pub(super) async fn config(agent: &AgentSession) -> Result<Vec<Value>> {
     let current_thinking = match agent.thinking_selection() {
         ThinkingSelection::Unspecified => "default".to_owned(),
         ThinkingSelection::Off => "off".to_owned(),
+        ThinkingSelection::Persistent => "persistent".to_owned(),
         ThinkingSelection::Level(level) => serde_json::from_value(serde_json::to_value(level)?)?,
     };
     let mut thinking_choices = vec![json!({"value": "default", "name": "Default"})];
@@ -454,6 +455,7 @@ pub(super) async fn set_config(
             let selection = match value {
                 "default" => ThinkingSelection::Unspecified,
                 "off" => ThinkingSelection::Off,
+                "persistent" => ThinkingSelection::Persistent,
                 level
                     if agent
                         .available_thinking_levels()?

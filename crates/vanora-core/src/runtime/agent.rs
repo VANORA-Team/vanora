@@ -8,6 +8,7 @@ mod computer_use_context_tests;
 mod context;
 pub(crate) mod deferred_tools;
 mod parallel_tools;
+pub(crate) mod persistent;
 mod retry;
 mod system_prompt;
 mod tool_catalog;
@@ -21,8 +22,8 @@ pub(crate) use context::{
 };
 pub(crate) use retry::{RetryPolicy, is_permanent_provider_limit_error};
 pub(crate) use system_prompt::{
-    append_model_identity, append_sandbox_capabilities, build_system_prompt, default_system_prompt,
-    model_system_prompt,
+    PERSISTENT_INSTRUCTIONS, append_model_identity, append_sandbox_capabilities,
+    build_system_prompt, default_system_prompt, model_system_prompt,
 };
 #[cfg(test)]
 pub(crate) use tool_catalog::current_model_tool_specs;
@@ -705,6 +706,11 @@ async fn run_prompt_body(
         EditToolPreference::for_model(model_id),
     )?;
     catalog.restrict_to_workspace(tool_workspace);
+    let codex_clock =
+        allowed_tools.is_none() && persistent::codex_budget(provider, request_options).is_some();
+    if codex_clock {
+        catalog.direct.push(persistent::clock_spec());
+    }
     if !permissions.action_review.enabled() {
         catalog.remove(crate::runtime::action_review::TOOL_NAME);
     }
@@ -1279,7 +1285,7 @@ async fn run_prompt_body(
         let provider_thinking_level = provider.provider_thinking_level(request_options);
         // Pi emits the assistant start when the provider stream starts, not
         // before the request, so the snapshot carries the provider's effort.
-        let pending_assistant_start = pending_pi_assistant_event_value(
+        let mut pending_assistant_start = pending_pi_assistant_event_value(
             provider_id,
             api,
             model_id,
@@ -1312,6 +1318,15 @@ async fn run_prompt_body(
         let mut observed_request_options =
             request_options_with_response_observer(request_options, retry_response.clone());
         observed_request_options.mid_convo = pending_mid_convo.clone();
+        let client_deadline = persistent::prepare_codex_request(
+            provider,
+            messages,
+            assistant_timestamp,
+            &mut observed_request_options,
+        );
+        if let Some(deadline) = client_deadline {
+            pending_assistant_start["reasoningDeadlineMs"] = deadline.into();
+        }
         let inline_compaction_threshold = auto_compaction_enabled
             .then(|| {
                 compaction::inline_threshold(
@@ -1482,7 +1497,8 @@ async fn run_prompt_body(
                     ensure_message_started()?;
                 }
                 match &event {
-                    AssistantStreamEvent::Start => {}
+                    AssistantStreamEvent::Start
+                    | AssistantStreamEvent::ReasoningDeadline { .. } => {}
                     AssistantStreamEvent::Done { .. } | AssistantStreamEvent::Error { .. } => {
                         stream_terminal.store(true, Ordering::Relaxed)
                     }
@@ -1598,6 +1614,13 @@ async fn run_prompt_body(
             };
             loop {
                 {
+                    if request_options.persistent {
+                        persistent::restore_hosted_deadline(
+                            provider,
+                            messages,
+                            &mut context_messages,
+                        );
+                    }
                     let live_request_options = (desktop_request_cancellation.is_some()
                         || browser_request_cancellation.is_some())
                     .then(|| {
@@ -1707,7 +1730,8 @@ async fn run_prompt_body(
                 let reply = match settled {
                     Some(reply)
                         if matches!(reply.stop_reason.as_deref(), Some("stop" | "toolUse"))
-                            && !reply.content.is_empty() =>
+                            && (!reply.content.is_empty()
+                                || !reply.responses_timing.is_empty()) =>
                     {
                         streamed_text.clear();
                         reply
@@ -1816,9 +1840,7 @@ async fn run_prompt_body(
         let response_id = completion.response_id.clone();
         let error_message = completion.error_message.clone();
         let (provider_id, api, model_id) = provider.history_identity();
-        let thinking_level = request_options
-            .reasoning
-            .map(|level| format!("{level:?}").to_ascii_lowercase());
+        let thinking_level = request_options.thinking_name().map(str::to_owned);
         let (mut assistant_message, mut tool_calls) = assistant_message_from_completion(
             &completion,
             provider_id,
@@ -1829,6 +1851,13 @@ async fn run_prompt_body(
             assistant_timestamp,
             Some(duration.as_millis().min(u128::from(u64::MAX)) as u64),
         );
+        if let Message::Assistant {
+            replay: Some(replay),
+            ..
+        } = &mut assistant_message
+        {
+            replay.reasoning_deadline_ms = replay.reasoning_deadline_ms.or(client_deadline);
+        }
         crate::runtime::computer_use::redact_assistant_message(&mut assistant_message);
         crate::runtime::browser_use::redact_assistant_message(&mut assistant_message);
         for call in &mut tool_calls {
@@ -3205,6 +3234,7 @@ async fn run_prompt_body(
                         workspace: tool_workspace,
                         command_executor,
                         desktop: desktop.as_ref(),
+                        codex_clock,
                         permissions,
                         reviewer,
                         interaction,

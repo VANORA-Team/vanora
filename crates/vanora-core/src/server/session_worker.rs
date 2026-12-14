@@ -893,6 +893,7 @@ fn core_thinking_selection(level: RpcThinkingLevel) -> ThinkingSelection {
         RpcThinkingLevel::High => ThinkingSelection::Level(ThinkingLevel::High),
         RpcThinkingLevel::Xhigh => ThinkingSelection::Level(ThinkingLevel::Xhigh),
         RpcThinkingLevel::Max => ThinkingSelection::Level(ThinkingLevel::Max),
+        RpcThinkingLevel::Persistent => ThinkingSelection::Persistent,
     }
 }
 
@@ -900,6 +901,7 @@ fn rpc_thinking_level(selection: ThinkingSelection) -> Option<RpcThinkingLevel> 
     match selection {
         ThinkingSelection::Unspecified => None,
         ThinkingSelection::Off => Some(RpcThinkingLevel::Off),
+        ThinkingSelection::Persistent => Some(RpcThinkingLevel::Persistent),
         ThinkingSelection::Level(ThinkingLevel::Minimal) => Some(RpcThinkingLevel::Minimal),
         ThinkingSelection::Level(ThinkingLevel::Low) => Some(RpcThinkingLevel::Low),
         ThinkingSelection::Level(ThinkingLevel::Medium) => Some(RpcThinkingLevel::Medium),
@@ -918,6 +920,7 @@ fn rpc_thinking_level_name(level: RpcThinkingLevel) -> &'static str {
         RpcThinkingLevel::High => "high",
         RpcThinkingLevel::Xhigh => "xhigh",
         RpcThinkingLevel::Max => "max",
+        RpcThinkingLevel::Persistent => "persistent",
     }
 }
 
@@ -1947,7 +1950,9 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             );
         }
         RpcCommand::SetThinkingLevel { id, level } => {
-            pending_switch.request_thinking(core_thinking_selection(level));
+            if let Err(error) = pending_switch.request_thinking(core_thinking_selection(level)) {
+                return send_failure(response, id, "set_thinking_level", format!("{error:#}"));
+            }
             emit_session_thinking_level_changed(events, rpc_thinking_level_name(level));
             send_response(
                 response,

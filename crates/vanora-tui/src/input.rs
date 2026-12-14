@@ -1385,8 +1385,18 @@ pub(crate) fn prompt_resource_commands_from_rpc_metadata(
 pub(crate) fn prompt_model_thinking_items(
     reasoning: bool,
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
+    supports_persistent: bool,
 ) -> Vec<PromptAutocompleteItem> {
-    const LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+    const LEVELS: &[&str] = &[
+        "off",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "persistent",
+    ];
     if !reasoning {
         return vec![PromptAutocompleteItem {
             value: "off".to_owned(),
@@ -1402,7 +1412,10 @@ pub(crate) fn prompt_model_thinking_items(
             let mapped = thinking_level_map.and_then(|levels| levels.get(*level));
             let explicitly_unavailable = mapped.is_some_and(|value| value.is_none());
             let requires_explicit_mapping = matches!(*level, "xhigh" | "max");
-            if explicitly_unavailable || (requires_explicit_mapping && mapped.is_none()) {
+            if explicitly_unavailable
+                || (requires_explicit_mapping && mapped.is_none())
+                || (*level == "persistent" && !supports_persistent)
+            {
                 return None;
             }
 

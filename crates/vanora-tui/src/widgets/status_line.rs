@@ -154,6 +154,7 @@ pub(crate) fn thinking_glyph(selection: ThinkingSelection) -> &'static str {
         ThinkingSelection::Level(ThinkingLevel::High) => "◒",
         ThinkingSelection::Level(ThinkingLevel::Xhigh) => "◕",
         ThinkingSelection::Level(ThinkingLevel::Max) => "◉",
+        ThinkingSelection::Persistent => "∞",
     }
 }
 
@@ -168,6 +169,7 @@ fn thinking_short_label(selection: ThinkingSelection) -> Option<&'static str> {
         ThinkingSelection::Level(ThinkingLevel::High) => Some("high"),
         ThinkingSelection::Level(ThinkingLevel::Xhigh) => Some("xhigh"),
         ThinkingSelection::Level(ThinkingLevel::Max) => Some("max"),
+        ThinkingSelection::Persistent => Some("Persistent"),
     }
 }
 
@@ -337,9 +339,18 @@ fn model_segment(app: &App, surface: Style, qualified: bool, max_width: usize) -
         .filter(|provider| qualified && !provider.is_empty())
         .map(|provider| format!(" ({provider})"))
         .unwrap_or_default();
-    let level = thinking_short_label(app.thinking_selection)
+    let mut level = thinking_short_label(app.thinking_selection)
         .map(|label| format!(" {label}"))
         .unwrap_or_default();
+    if app.thinking_selection == ThinkingSelection::Persistent
+        && matches!(app.state, RunState::Running | RunState::AwaitingInteraction)
+        && let Some(deadline) = app.reasoning_deadline_ms
+    {
+        let minutes = deadline
+            .saturating_sub(crate::session_picker::unix_now_ms())
+            .div_ceil(60_000);
+        level.push_str(&format!(" · {}h {:02}m left", minutes / 60, minutes % 60));
+    }
     let routed = app
         .last_routed_model
         .as_deref()
