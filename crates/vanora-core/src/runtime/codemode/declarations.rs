@@ -88,14 +88,6 @@ impl From<&ToolManifestEntry> for ToolSearchEntry {
         {
             parts.push((*summary).to_owned());
         }
-        // Aliases contribute to discovery without expanding the advertised schema.
-        let aliases = match tool.name.as_str() {
-            "agent" => "分别排查 独立问题 并行调查 子代理",
-            "workflow" => "工作流 阶段依赖 编排",
-            "team_session_list" => "团队协作 会话间通信 队友",
-            _ => "",
-        };
-        parts.push(aliases.to_owned());
         let mut seen_refs = HashSet::new();
         append_schema_search_text(
             &tool.input_schema,

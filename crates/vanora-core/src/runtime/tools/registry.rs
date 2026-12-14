@@ -24,21 +24,25 @@ pub(crate) const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
         "lsp_diagnostics",
         "get language-server diagnostics for specific files",
     ),
-    ("todo", "track progress on a multi-step task"),
+    ("todo", "track your own progress within this session"),
     ("goal", "track a user-requested goal across turns"),
     ("ask", "questions with deferred or blocking replies"),
     (
         "agent",
-        "parallel investigations or assignments in separate child contexts can reduce elapsed time at the cost of extra model usage and handoff",
+        "delegate bounded work, including parallel investigations and isolated implementations",
     ),
     ("list_agents", "find a suitable subagent role"),
     (
         "workflow",
-        "script concurrent steps, dependencies and branches across subagents at the cost of script setup",
+        "script dependent stages, parallel branches and shared verification with subagents",
+    ),
+    (
+        "team_task_create",
+        "start a shared board to coordinate multiple repositories or workstreams, ownership, dependencies and integration checks",
     ),
     (
         "team_session_list",
-        "existing sessions with a shared mailbox and task board",
+        "find independent teammates, workspaces, availability and how new sessions join",
     ),
     (
         "codemode",
@@ -435,8 +439,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "agent".to_owned(),
             description: concat!(
-                "Runs an assignment for the current agent in a child context. A configured role supplies instructions, tool access and optional model settings. ",
-                "A tasks batch runs independent assignments concurrently, which can reduce elapsed time. Each child adds model usage and a result to integrate. Overlapping writes can conflict. agent and task identify one assignment. A chain passes each result to the next assignment. ",
+                "Delegate bounded work you can integrate directly. Each child adds model usage. A configured role supplies instructions, tool access and optional model settings. ",
+                "Use agent and task for one assignment, tasks for independent parallel work, or chain to pass each result to the next assignment. Set cwd and owns to separate work. Overlapping writes can conflict. ",
                 "Context can be fresh or forked. Explorer reads in place by default. Writable built-in roles default to isolated Git worktrees. Direct isolation works in the specified directory. ",
                 "Worktree results include the branch and diff for the parent. Project-defined roles require confirmation. Child agents cannot spawn agents. ",
                 "Background runs return a taskId. task_get reads progress and results, send_message delivers input and task_stop requests cancellation. Resume continues a saved run from its conversation and worktree.",
@@ -527,35 +531,45 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "team_session_list".to_owned(),
-            description: "List the registered independent sessions in the local Team mailbox, including their session IDs, names, status, and workspace paths so teammates can see whether they share a checkout or work in separate Git worktrees. Linked Git worktrees of the same repository share the default repository team automatically.".to_owned(),
+            description: concat!(
+                "List other registered Team sessions by ID, name, status and workspace without joining. An empty list means no other members here.\n",
+                "Members are independent sessions. Users can open another with /new and use /team join in the TUI. Linked worktrees share a default Team. Across repositories, use /team join <name> in each session before creating tasks.",
+            ).to_owned(),
             input_schema: json!({"type": "object", "properties": {}, "additionalProperties": false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
         },
         ToolSpec {
             name: "team_task_create".to_owned(),
-            description: "Creates a record on the shared Team task board. depends_on records prerequisite task IDs. Details can identify deliverables, files, branches and worktrees. Creating the record does not launch a session or isolate a checkout.".to_owned(),
+            description: concat!(
+                "Start or extend the shared Team board, even alone. If unjoined, this registers you in the workspace Team. For independent sessions across repositories, users should first join the same named Team via /team join <name>.\n",
+                "Record interfaces, file boundaries and acceptance criteria in details. Create prerequisites first and pass their IDs in depends_on, including for integration and review. ",
+                "Tasks start pending and unowned. Claim or assign separately. Creation launches no work or isolated checkout.",
+            ).to_owned(),
             input_schema: json!({"type":"object","properties":{"title":{"type":"string","minLength":1},"details":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}}},"required":["title"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
         },
         ToolSpec {
             name: "team_task_update".to_owned(),
-            description: "Updates a shared Team task. The task's owner can link their own subagent or dispatch with dispatch, sharing its status, results and errors with teammates.".to_owned(),
+            description: concat!(
+                "Assign owner by session ID or update progress. Assignment alone neither starts work nor checks dependencies. Message the owner separately.\n",
+                "Only the current task owner can link their own saved agent run via dispatch (taskId or individual child reference). This shares progress and results. Verify the deliverable before setting status to completed.",
+            ).to_owned(),
             input_schema: json!({"type":"object","properties":{"id":{"type":"string","minLength":1},"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]},"owner":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},"details":{"type":"string"},"dispatch":{"type":"string","minLength":1}},"required":["id"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
         },
         ToolSpec {
             name: "team_task_claim".to_owned(),
-            description: "Claim a pending, unowned shared team task whose dependencies are complete.".to_owned(),
+            description: "Take ownership of a pending, unowned Team task once its dependencies are complete. Marks it in_progress for this session. Execute or delegate the work separately.".to_owned(),
             input_schema: json!({"type":"object","properties":{"id":{"type":"string","minLength":1}},"required":["id"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
         },
         ToolSpec {
             name: "team_task_list".to_owned(),
-            description: "List shared team tasks, their owners, status and dependencies, and the status and outcomes of linked subagents shared with team members.".to_owned(),
+            description: "List Team tasks, owners, status and dependencies without joining. Members also see linked subagent progress, results and errors. Check prerequisites and integrate the outputs for end-to-end verification.".to_owned(),
             input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
@@ -563,7 +577,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "workflow".to_owned(),
             description: concat!(
-                "Runs a multi-stage subagent workflow in a script. Independent steps can overlap. Data dependencies and branches can be expressed in the script at the cost of writing and running it. ",
+                "Script dependent implementation stages in JavaScript. Pass outputs to later steps, branch on results or join parallel work for shared verification. ",
                 "agent() starts a step under its role permissions. parallel accepts promises, pipeline applies an async mapper to items in order, and phase labels progress. args contains the supplied input. ",
                 "Git worktree steps return isolated output for parent integration. Single steps default to the role's isolation: explorer reads in place and writable built-in roles use worktrees in Git repositories with a commit. Without a usable repository, the default falls back to direct. Explicit isolation: 'worktree' requires Git. ",
                 "cwd selects a step's directory, including an earlier step's delivered worktree. schema describes structured output. A changed worktree step returning an object includes branch, path, patch, source_snapshot and changed_paths under _worktree. ",
@@ -606,7 +620,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "tool_search".to_owned(),
-            description: "Finds available tools by name or capability. Matches include active tools and deferred tools that become callable on the next model request.".to_owned(),
+            description: "Find tools by name or capability. Translate the user's intent into exact tool names or short English keywords from the catalog. Deferred matches become callable on the next model request.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{

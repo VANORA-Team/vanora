@@ -347,6 +347,57 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    // The first request needs a way to start a board without any peers. Loading
+    // the tools for its execution must keep the original instructions in place.
+    #[tokio::test]
+    async fn collaboration_discovery_keeps_the_initial_request_prefix() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (mut session, transport) = tool_session(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            vec![
+                call_tool("board", "tool_search", json!({"query":"team_task_create"})),
+                call_tool(
+                    "contract",
+                    "team_task_create",
+                    json!({"title":"Agree on the API"}),
+                ),
+                call_tool("stages", "tool_search", json!({"query":"workflow"})),
+                call_tool("workers", "tool_search", json!({"query":"agent"})),
+                completion(json!({"content":"Ready"})),
+            ],
+        )?;
+        session
+            .prompt(
+                "Coordinate the client and server repositories".into(),
+                &mut |_| Ok(()),
+            )
+            .await?;
+        assert!(session.team_membership().is_joined());
+        let first = transport.request_body(0);
+        let tools = first["tools"].as_array().unwrap();
+        let search = tools
+            .iter()
+            .find(|t| t["function"]["name"] == "tool_search")
+            .unwrap();
+        let hints = search["function"]["description"].as_str().unwrap();
+        for name in ["team_task_create", "team_session_list", "workflow", "agent"] {
+            assert!(
+                hints.split_whitespace().any(|entry| entry == name),
+                "{name}"
+            );
+            assert!(!tools.iter().any(|t| t["function"]["name"] == name));
+        }
+        for (index, name) in [(1, "team_task_create"), (3, "workflow"), (4, "agent")] {
+            let body = transport.request_body(index);
+            let loaded = body["tools"].as_array().unwrap();
+            assert!(loaded.iter().any(|t| t["function"]["name"] == name));
+            assert!(loaded.starts_with(tools));
+            assert_eq!(body["messages"][0], first["messages"][0], "{name}");
+        }
+        Ok(())
+    }
+
     // Revocation must also narrow previously loaded tools, including only the
     // Team route of a messaging tool that can still reach child runs.
     #[tokio::test]

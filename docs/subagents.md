@@ -72,12 +72,19 @@ tool access and model settings. Its context can start fresh or fork from the
 parent. The built-in explorer traces code read-only in place, the worker
 implements scoped changes, and the reviewer inspects changes read-only.
 
-A single assignment uses `agent` and `task`. A `tasks` batch can overlap
-independent parts of the same request, including small investigations. This
-can save elapsed time in exchange for extra model usage and handoff. A
-`chain` passes earlier output to later assignments. A `workflow` script
-can express dependencies or branch on results. Team tools provide messaging
-and shared task ownership for existing sessions.
+Focused work can stay in the current session. For a bounded assignment, use
+`agent` and `task`. A `tasks` batch runs independent assignments in parallel
+when their results can be integrated directly. Each child adds model usage
+and handoff. A `chain` passes earlier output to later assignments. Use a
+`workflow` script to branch on results or follow parallel stages with shared
+verification.
+
+For substantial work across repositories or contributors, start a Team board
+before dispatch. Agree on shared interfaces, ownership and acceptance checks.
+Each owner can run agents or workflows for their part. The coordinating
+session integrates the results and verifies the full request. Use `todo` for
+local steps without duplicating the board. A user-requested `goal` can keep
+the overall objective active across turns.
 
 For bug fixes, the default agent and built-in implementation roles define scope
 by the condition that failed and the paths that share it. Verification follows
@@ -87,12 +94,17 @@ exceptions and the evidence that the regression detects the original defect.
 
 ## Team sessions
 
-Join a team via `/team join` (workspace team) or `/team join <name>` (cross-workspace
-named team), or leave with `/team leave`. An agent also auto-joins its
-workspace's team when sending a team message or touching the shared task board.
-Linked Git worktrees of the same repository share one default team (keyed by
-the Git common directory); unrelated projects or separate clones remain
-isolated.
+Each member is an independent session. Open another session with `/new` in
+the TUI and use `/team join` in each session for the workspace team. Linked
+Git worktrees share that default team. For separate repositories or clones,
+open a session in each workspace on the same host and use `/team join <name>`
+with the same name **before** creating tasks. Each team has its own board.
+Use `/team leave` to leave.
+
+An agent can start a board even when no other members are listed. Creating,
+claiming or updating a task, or sending a team message, registers the current
+session in its workspace team if it hasn't joined one. Listing sessions or
+tasks does not register it. Child agents stay under their parent session.
 
 The user state database stores each team's membership and task board.
 Mailboxes live under `<data>/team/teams/`. Each member entry records its name (or first-message
@@ -104,6 +116,13 @@ session reclamation.
 
 - `team_session_list` lists teammates (without joining) along with their
   `workspace` path.
+- `team_task_create` creates an unowned pending task. Pass earlier task IDs
+  in `depends_on`. For example, an integration check can depend on all
+  implementations and the test environment.
+- `team_task_claim` takes an unowned pending task for the current session
+  once its dependencies are complete. `team_task_update` can assign `owner`
+  by session ID directly. Check dependencies before assigning and message
+  the owner to start work. The board does not schedule execution.
 - `send_message` with `session` sends a message (`steer` default, or
   `follow_up`), prefixed with `[Team message from <label> (<id>)]:`. Working
   sessions drain messages at turn boundaries; idle sessions with background
@@ -112,9 +131,11 @@ session reclamation.
   to Vanora's data directory directly.
 - A teammate who owns a board task can attach work it delegated with
   `team_task_update({id, dispatch})`. Pass the reference of a whole dispatch or
-  one subagent. `team_task_list` shows linked subagents' progress, results and
-  errors to teammates. The session that dispatched them controls their
-  messages, cancellation and resume.
+  one subagent. For workflows, link the child task ID reported by the
+  workflow. The workflow's own `run_id` is not a dispatch reference.
+  `team_task_list` shows linked subagents' progress, results and errors to
+  teammates. The session that dispatched them controls their messages,
+  cancellation and resume. Mark tasks completed after checking the results.
 
 ## Background tasks and persistence
 

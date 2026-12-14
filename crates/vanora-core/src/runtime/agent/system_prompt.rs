@@ -43,6 +43,10 @@ pub(crate) fn model_system_prompt(
     visible_tools: &mut RequestTools,
     provider: &ProviderClient,
 ) -> String {
+    let agent = visible_tools.offers_coordination("agent");
+    let workflow = visible_tools.offers_coordination("workflow");
+    let board = visible_tools.offers_coordination("team_task_create");
+    let link = visible_tools.offers_coordination("team_task_update");
     let tools = &mut visible_tools.specs;
     let search = tools.iter().any(|tool| tool.name == "tool_search");
     let deferred = search && provider.supports_responses_search();
@@ -52,7 +56,7 @@ pub(crate) fn model_system_prompt(
         .iter_mut()
         .find(|t| matches!(t.name.as_str(), "agent" | "workflow" | "list_agents"));
     let mut prompt = match delegation {
-        Some(_) if !deferred => base.to_owned(),
+        Some(_) if !search => base.to_owned(),
         tool => {
             if let Some(tool) = tool
                 && let Some((_, rest)) = base.split_once("<available_subagents>")
@@ -65,10 +69,45 @@ pub(crate) fn model_system_prompt(
             crate::runtime::subagents::strip_subagent_catalog(base)
         }
     };
-    if base.starts_with(default_system_prompt()) && search {
-        prompt.push_str("\n\nThe session catalog describes additional capabilities, including different ways to carry out parts of a request. Matching deferred tools become callable on the next model request.");
+    if base.starts_with(default_system_prompt()) {
+        if search {
+            prompt.push_str("\n\nUse tool_search to discover capabilities. Matches become callable on the next request.");
+        }
+        if board || agent || workflow {
+            prompt.push_str("\n\nWork directly on focused tasks.");
+            if board {
+                prompt.push_str(" For substantial cross-repository work or shared ownership, prefer Team. Set up the board, interfaces, owners, dependencies and acceptance checks before dispatch, even without peers.");
+            }
+            if agent {
+                prompt.push_str(
+                    " Delegate bounded, independent work to agents, in parallel when useful.",
+                );
+            }
+            if workflow {
+                prompt.push_str(
+                    " Use workflow for dependent stages, branches and shared verification.",
+                );
+            }
+            if board && link && agent {
+                prompt.push_str(" Link delegated work to Team tasks.");
+            }
+            prompt.push_str(" Integrate and verify the user's full objective yourself.");
+        }
     }
     for tool in tools {
+        if board {
+            match tool.name.as_str() {
+                "agent" => {
+                    tool.description.push_str("\nFor shared ownership across workstreams or repositories, organize Team tasks first. Children do not become Team members.");
+                    if link {
+                        tool.description.push_str(" Owners can link runs with team_task_update.dispatch.");
+                    }
+                }
+                "workflow" if link => tool.description.push_str("\nUpdate Team tasks outside the script. Link saved child references from workflow results via team_task_update.dispatch. A workflow run_id is ineligible."),
+                "team_session_list" => tool.description.push_str("\nEven with no peers, team_task_create starts a shared board and registers this session."),
+                _ => {}
+            }
+        }
         let target = if deferred {
             &mut tool.description
         } else {

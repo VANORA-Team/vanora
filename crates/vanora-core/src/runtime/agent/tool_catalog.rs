@@ -98,6 +98,16 @@ const COORDINATION_TOOLS: &[&str] = &[
 pub(crate) struct RequestTools {
     pub(crate) specs: Vec<ToolSpec>,
     pub(super) codemode_prompt: String,
+    deferred_coordination: Vec<&'static str>,
+}
+
+impl RequestTools {
+    /// Check the final turn mask, including whether discovery is still available.
+    pub(super) fn offers_coordination(&self, name: &str) -> bool {
+        self.specs.iter().any(|tool| tool.name == name)
+            || (self.deferred_coordination.contains(&name)
+                && self.specs.iter().any(|tool| tool.name == "tool_search"))
+    }
 }
 
 /// Exposure changes the request only. Dispatch still enforces the advertised set and permissions.
@@ -377,6 +387,11 @@ impl ModelToolCatalog {
         RequestTools {
             specs: visible,
             codemode_prompt,
+            deferred_coordination: COORDINATION_TOOLS
+                .iter()
+                .copied()
+                .filter(|name| self.deferred.iter().any(|tool| tool.name == *name))
+                .collect(),
         }
     }
 }
@@ -623,10 +638,13 @@ mod tests {
             EditToolPreference::Replacements,
         )?;
         for (query, expected) in [
-            ("分别排查几个独立问题", "agent"),
             ("parallel investigations", "agent"),
-            ("阶段依赖", "workflow"),
-            ("会话间通信", "team_session_list"),
+            ("dependent implementation stages", "workflow"),
+            ("join a team", "team_session_list"),
+            ("spawn teammates", "team_session_list"),
+            ("create a team", "team_task_create"),
+            ("coordinate multiple repositories", "team_task_create"),
+            ("shared ownership", "team_task_create"),
         ] {
             let mut active = catalog.visible(&[], &mcp, None).specs;
             let names: HashSet<_> = active.iter().map(|tool| tool.name.clone()).collect();
