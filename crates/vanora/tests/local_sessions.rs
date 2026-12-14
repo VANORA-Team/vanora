@@ -1278,7 +1278,9 @@ impl TestProject {
 
     fn command(&self) -> Command {
         let mut command = self.binary_command();
-        command.arg("--tool-dir").arg(&self.0);
+        // Tokio inherits the runner's stdin even for output(). One-shot prompts
+        // need EOF, while spawn_rpc supplies its own input pipe.
+        command.arg("--tool-dir").arg(&self.0).stdin(Stdio::null());
         command
     }
 
