@@ -366,12 +366,14 @@ impl Transcript {
         }
 
         if let Some((session_id, exit_code, timed_out, failed)) = write_stdin_settlement {
-            self.settle_bash_card(&session_id, exit_code, timed_out, failed, None);
+            self.settle_bash_cards(&session_id, exit_code, timed_out, failed, None);
         }
         true
     }
 
-    fn settle_bash_card(
+    /// A command and its earlier input or output calls can all report the same running session.
+    /// Only the launch card receives the final preview. Each read keeps its own output.
+    fn settle_bash_cards(
         &mut self,
         session_id: &str,
         exit_code: Option<i64>,
@@ -381,13 +383,20 @@ impl Transcript {
     ) -> bool {
         let mut touched = Vec::new();
         for (&detail_id, detail) in &mut self.tool_details {
-            if detail.name != "bash" || !detail.finished {
+            if !detail.finished || !matches!(detail.name.as_str(), "bash" | "write_stdin") {
                 continue;
             }
             let Some(details) = detail.result_details.as_mut() else {
                 continue;
             };
             if details.get("sessionId").and_then(Value::as_str) != Some(session_id) {
+                continue;
+            }
+            // A completed stop or read already has its own outcome, including a successful
+            // termination even when the process itself exited with a signal.
+            if detail.name == "write_stdin"
+                && details.get("status").and_then(Value::as_str) != Some("running")
+            {
                 continue;
             }
             let mut changed = false;
@@ -411,7 +420,9 @@ impl Transcript {
                 detail.is_error = failed;
                 changed = true;
             }
-            if let Some(preview) = preview_output.filter(|text| !text.trim().is_empty()) {
+            if detail.name == "bash"
+                && let Some(preview) = preview_output.filter(|text| !text.trim().is_empty())
+            {
                 let current = detail.output.as_deref().unwrap_or_default();
                 let placeholder =
                     current.trim().is_empty() || current.starts_with("(no output yet)");
@@ -445,7 +456,7 @@ impl Transcript {
                     .insert(process.session_id.clone(), process.command.clone());
             }
             if !process.is_running() {
-                changed |= self.settle_bash_card(
+                changed |= self.settle_bash_cards(
                     &process.session_id,
                     process.exit_code.map(i64::from),
                     process.timed_out,

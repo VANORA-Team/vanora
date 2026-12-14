@@ -333,6 +333,19 @@ fn background_bash_card_tracks_running_then_settled_state_and_write_stdin_title(
     assert_eq!(rows[1], "compiling...");
     assert_eq!(rows.last().unwrap(), "Running in background");
 
+    // An earlier read can report a running process before a later read observes its exit.
+    transcript.record_tool_start(
+        "call-early".to_owned(),
+        "write_stdin".to_owned(),
+        json!({"sessionId": "cmd-99-0"}),
+    );
+    transcript.record_tool_end(
+        "call-early",
+        "progress\n\nProcess running with session ID cmd-99-0".to_owned(),
+        false,
+        None,
+        Some(json!({"sessionId": "cmd-99-0", "status": "running"})),
+    );
     transcript.record_tool_start(
         "call-poll".to_owned(),
         "write_stdin".to_owned(),
@@ -346,7 +359,16 @@ fn background_bash_card_tracks_running_then_settled_state_and_write_stdin_title(
         Some(json!({"sessionId": "cmd-99-0", "status": "exited", "exitCode": 101})),
     );
 
-    let poll_detail = transcript.tool_details.get(&2).unwrap();
+    let early = &transcript.tool_details[&transcript.call_detail_ids["call-early"]];
+    let early_rows = render(early, false, false, 70, None, "Ctrl+O");
+    assert!(
+        texts(&early_rows)[0].starts_with("╭─ ✗ "),
+        "{:?}",
+        texts(&early_rows)
+    );
+    assert_eq!(card_texts(&early_rows)[1], "progress");
+
+    let poll_detail = &transcript.tool_details[&transcript.call_detail_ids["call-poll"]];
     let poll_collapsed = card_texts(&render(poll_detail, false, false, 70, None, "Ctrl+O"));
     assert_eq!(poll_collapsed[0], "bash (output) · cargo test --workspace");
     assert!(
