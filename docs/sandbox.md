@@ -167,8 +167,11 @@ Session permissions combine two independent axes:
 | `granular[:categories]` | Enables only listed approval routes: `sandbox-approval`, `rules`, `project-mcp`, `project-agents`. Bare `granular` disables all four. |
 
 `danger-full-access` and separately approved `require_escalated` commands run
-outside sandbox confinement and sandbox network policy. Protected paths and
-explicit permission rules still apply. In `workspace-write`, `write`, `edit`,
+outside sandbox confinement and sandbox network policy. If the host explicitly
+configures `denyRead` or `denyWrite` entries in `sandbox-policy.json` or
+`linux-policy.json`, Vanora refuses unconfined commands, including with
+`enabled: false`. Use a restricted session to run commands under those rules.
+File tools still enforce their own protected paths. In `workspace-write`, `write`, `edit`,
 and `apply_patch` accept relative or absolute paths inside the workspace; paths
 outside the workspace follow the approval policy. A patch is judged on every
 path it names, including both sides of a move, and rules written for `Write`

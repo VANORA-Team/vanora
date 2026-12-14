@@ -324,7 +324,7 @@ pub(crate) fn build_command_executor(
     managed_host_checkout: bool,
 ) -> Arc<dyn ToolCommandExecutor> {
     match sandbox_mode {
-        SandboxMode::DangerFullAccess => Arc::new(LocalToolCommandExecutor::default()),
+        SandboxMode::DangerFullAccess => local_command_executor(tool_dir, None),
         SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite
             if crate::runtime::sandbox::OS_SANDBOX_DISABLED =>
         {
@@ -341,6 +341,16 @@ pub(crate) fn build_command_executor(
             ),
             sandbox_mode,
         ),
+    }
+}
+
+fn local_command_executor(
+    workspace: &Path,
+    settings: Option<&Path>,
+) -> Arc<dyn ToolCommandExecutor> {
+    match crate::runtime::sandbox::resources::check_local_policy(workspace, settings) {
+        Ok(()) => Arc::new(LocalToolCommandExecutor::default()),
+        Err(error) => crate::runtime::sandbox::refuse_unconfined_commands(error),
     }
 }
 
@@ -363,7 +373,7 @@ fn command_executor_from_config(
         {
             return crate::runtime::sandbox::refuse_unconfined_commands(error);
         }
-        return Arc::new(LocalToolCommandExecutor::default());
+        return local_command_executor(&config.workspace_root, Some(&config.settings_file));
     }
     config.settings.mode = sandbox_mode;
     match SandboxCommandExecutor::with_config(config) {

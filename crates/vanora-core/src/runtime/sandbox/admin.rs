@@ -300,7 +300,10 @@ impl SandboxAdmin {
             problem: None,
         };
         if status.mode == SandboxMode::DangerFullAccess {
-            status.problem = None;
+            status.problem =
+                super::resources::check_local_policy(workspace, Some(&self.settings_file))
+                    .err()
+                    .map(|error| Problem::new(format!("{error:#}")));
         } else if let Err(error) = self
             .settings
             .validate_network_configuration()
@@ -311,7 +314,10 @@ impl SandboxAdmin {
         {
             status.problem = Some(Problem::new(format!("{error:#}")));
         } else if !status.enabled {
-            status.problem = None;
+            status.problem =
+                super::resources::check_local_policy(workspace, Some(&self.settings_file))
+                    .err()
+                    .map(|error| Problem::new(format!("{error:#}")));
         } else if status.problem.is_none() {
             match self.probe(workspace).await {
                 Ok(authority) => {

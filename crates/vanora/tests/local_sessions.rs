@@ -2692,6 +2692,96 @@ async fn host_file_tools_enforce_sandbox_policy() -> anyhow::Result<()> {
     Ok(())
 }
 
+// Explicit denials must still apply when a standing allow rule would otherwise
+// send a command straight to the local executor. Keep this workspace free of
+// hard links so sandbox startup succeeds independently of the denial.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn host_file_denials_require_a_confined_shell() -> anyhow::Result<()> {
+    for (mode, escalation, backend) in [
+        ("ask-for-approval", true, false),
+        ("full-access", false, true),
+    ] {
+        let project = TestProject::new();
+        let config = project.1.join(".vanora");
+        vanora::runtime::workspace_trust::WorkspaceTrustStore::new(&config)
+            .set(&project.0, true)?;
+        fs::write(
+            config.join("permissions.json"),
+            r#"{"allow":["Bash(echo approved:*)"]}"#,
+        )?;
+        let protected = project.0.join("protected");
+        fs::write(&protected, "locked")?;
+        let policy = if backend {
+            let linux = project.1.join(".config/vanora/sandbox");
+            fs::create_dir_all(&linux)?;
+            linux.join("linux-policy.json")
+        } else {
+            config.join("sandbox-policy.json")
+        };
+        use std::os::unix::fs::OpenOptionsExt;
+        serde_json::to_writer(
+            File::options()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(policy)?,
+            &json!({"denyWrite":[protected]}),
+        )?;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let models =
+            project.write_model_config_at(&format!("http://{}/v1", listener.local_addr()?));
+        let mut command = tokio::process::Command::from(project.command());
+        command
+            .env("VANORA_MODELS_PATH", models)
+            .args([
+                "--mode",
+                "json",
+                "--provider",
+                PROVIDER,
+                "--model",
+                MODEL,
+                "--permissions",
+                mode,
+                "Check policy",
+            ])
+            .kill_on_drop(true);
+        let output = command.output();
+        tokio::pin!(output);
+        let mut args = json!({"command":"echo approved"});
+        if escalation {
+            args["sandboxPermissions"] = json!("require_escalated");
+            args["justification"] = json!("Check the host boundary");
+        }
+        let call = json!({"index":0,"id":"escape","type":"function","function":{"name":"bash","arguments":args.to_string()}});
+        for (delta, reason) in [
+            (json!({"tool_calls":[call]}), "tool_calls"),
+            (json!({"content":"Done"}), "stop"),
+        ] {
+            let mut socket = tokio::select! {
+                result = listener.accept() => result?.0,
+                result = &mut output => panic!("prompt ended before {reason}: {:?}", result?),
+            };
+            read_fixture_request(&mut socket).await;
+            write_fixture_reply(&mut socket, delta, reason).await?;
+        }
+        let result = successful_stdout(output.await?)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|e| e["type"] == "tool_execution_end")
+            .expect("shell result");
+        assert_eq!(result["isError"], true, "{mode}: {result}");
+        assert!(
+            result["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("policy_denied"),
+            "{result}"
+        );
+    }
+    Ok(())
+}
+
 // Exercise approval and execution in the same CLI session so a grant
 // leaking into the next command is observable.
 #[cfg(target_os = "linux")]

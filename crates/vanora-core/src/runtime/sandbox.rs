@@ -620,6 +620,9 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         request: ToolCommandRequest,
     ) -> ToolCommandFuture<'a, ToolCommandOutput> {
         if request.sandbox_permissions.is_escalated() {
+            if let Err(error) = self.config.check_escalation() {
+                return Box::pin(async move { Err(error) });
+            }
             return self.local.execute(request);
         }
         let config = Arc::clone(&self.config);
@@ -653,6 +656,9 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         request: ToolCommandRequest,
     ) -> ToolCommandFuture<'a, (Vec<u8>, Option<i32>)> {
         if request.sandbox_permissions.is_escalated() {
+            if let Err(error) = self.config.check_escalation() {
+                return Box::pin(async move { Err(error) });
+            }
             return self.local.execute_combined(request);
         }
         let config = Arc::clone(&self.config);
@@ -683,6 +689,9 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         on_output: &'a mut ToolCommandOutputCallback<'a>,
     ) -> ToolCommandFuture<'a, Option<i32>> {
         if request.sandbox_permissions.is_escalated() {
+            if let Err(error) = self.config.check_escalation() {
+                return Box::pin(async move { Err(error) });
+            }
             return self.local.execute_combined_stream(request, on_output);
         }
         let config = Arc::clone(&self.config);
@@ -724,6 +733,9 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         request: ToolCommandSessionStart,
     ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
         if request.sandbox_permissions.is_escalated() {
+            if let Err(error) = self.config.check_escalation() {
+                return Box::pin(async move { Err(error) });
+            }
             return self.local.start_session(request);
         }
         Box::pin(async move {
@@ -824,6 +836,9 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
             return self.start_session(request);
         }
         if request.sandbox_permissions.is_escalated() {
+            if let Err(error) = self.config.check_escalation() {
+                return Box::pin(async move { Err(error) });
+            }
             return self.local.start_session_with_desktop(request, desktop);
         }
         Box::pin(async {

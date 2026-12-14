@@ -1351,6 +1351,7 @@ pub struct PermissionContext<'a> {
     /// Whether shell commands really run inside the OS sandbox.
     pub sandbox_active: bool,
     pub(crate) sandbox_refusal: Option<&'a str>,
+    pub(crate) requires_file_confinement: bool,
     pub plan_active: bool,
     /// Whether multi-user privacy isolation hard-denies host secret paths.
     pub(crate) multi_user_privacy: bool,
@@ -1620,6 +1621,10 @@ impl SessionPermissions {
             .with_sandbox_active(self.sandbox_active)
             .with_plan_active(self.plan.is_active());
         context.sandbox_refusal = self.sandbox_refusal.as_deref();
+        context.requires_file_confinement = self
+            .sandbox_authority
+            .as_ref()
+            .is_some_and(|host| host.requires_file_confinement);
         context.multi_user_privacy = self.multi_user_privacy;
         context
     }
@@ -1633,6 +1638,7 @@ impl<'a> PermissionContext<'a> {
             rules,
             sandbox_active: false,
             sandbox_refusal: None,
+            requires_file_confinement: false,
             plan_active: false,
             multi_user_privacy: false,
         }
@@ -1702,6 +1708,9 @@ pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> Strin
     ) {
         (true, _, _) => text.push_str(
             "Escalation is unavailable while shell execution is blocked. Non-shell tools retain their own permission boundaries.\n",
+        ),
+        (false, true, _) if context.requires_file_confinement || context.plan_active => text.push_str(
+            "The current policy requires confinement. Shell commands cannot leave the sandbox.\n",
         ),
         (false, true, true) => text.push_str(
             "An exception for a command that requires execution outside the sandbox uses `sandboxPermissions` \
@@ -1872,6 +1881,12 @@ pub(crate) fn decide_with_approval_kind(
         && let Some(reason) = context.sandbox_refusal
     {
         return Decision::deny(reason);
+    }
+    if capability == ToolCapability::Shell
+        && context.requires_file_confinement
+        && call.input["sandboxPermissions"] == "require_escalated"
+    {
+        return Decision::deny(crate::runtime::sandbox::resources::CONFINEMENT_REQUIRED);
     }
 
     let plan_allowance = if context.plan_active {

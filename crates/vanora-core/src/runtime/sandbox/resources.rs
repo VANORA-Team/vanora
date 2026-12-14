@@ -433,6 +433,37 @@ fn host_layout() -> agent_sandbox::HostLayout {
         .expect("valid Vanora sandbox layout")
 }
 
+impl HostPolicy {
+    fn requires_file_confinement(&self) -> Result<bool> {
+        Ok(!self.deny_read.is_empty()
+            || !self.deny_write.is_empty()
+            || host_layout().requires_file_confinement()?)
+    }
+}
+
+pub(crate) const CONFINEMENT_REQUIRED: &str =
+    "host file denials require a sandbox, so unconfined commands are unavailable";
+
+pub(crate) fn check_local_policy(workspace: &Path, settings: Option<&Path>) -> Result<()> {
+    if OS_SANDBOX_DISABLED {
+        return Ok(());
+    }
+    let paths;
+    let settings = match settings {
+        Some(settings) => settings,
+        None => {
+            paths = SandboxPaths::from_environment()?;
+            paths.selected()?
+        }
+    };
+    let (policy, _) = read_host_policy(settings, workspace)?;
+    ensure!(
+        !policy.requires_file_confinement()?,
+        "policy_denied: {CONFINEMENT_REQUIRED}"
+    );
+    Ok(())
+}
+
 fn host_configuration(config: &SandboxExecutorConfig) -> Result<(HostPolicy, String)> {
     let mut digest = Sha256::new();
     let (policy, policy_bytes) = read_host_policy(&config.settings_file, &config.workspace_root)?;
@@ -471,6 +502,7 @@ pub struct SandboxAuthority {
     pub(crate) version: String,
     ceiling: NetworkMode,
     has_proxy_destinations: bool,
+    pub(crate) requires_file_confinement: bool,
     workspace: Directory,
 }
 
@@ -533,6 +565,7 @@ impl SandboxAuthority {
             resources.domains = destinations;
         }
         Ok(Self {
+            requires_file_confinement: policy.requires_file_confinement()?,
             config,
             resources,
             policy,
@@ -550,6 +583,14 @@ impl SandboxAuthority {
             "grant_expired: sandbox policy changed, reload the session"
         );
         Ok(())
+    }
+
+    pub(super) fn check_escalation(&self) -> Result<()> {
+        ensure!(
+            !self.requires_file_confinement,
+            "policy_denied: {CONFINEMENT_REQUIRED}"
+        );
+        self.verify()
     }
 
     fn allows_domains(&self) -> bool {
