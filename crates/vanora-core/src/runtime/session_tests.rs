@@ -1615,6 +1615,27 @@ mod session_initialization_tests {
             .unwrap();
         assert_eq!(resumed.permission_preset(), starting.matching_preset());
 
+        // A permission event after the plan entry supersedes the saved mode
+        // in both the read-only projection and the resumed session.
+        resumed
+            .set_permission_preset(PermissionPreset::ReadOnly)
+            .unwrap();
+        resumed.apply_plan_action(&json!({"action":"on"})).unwrap();
+        resumed
+            .set_permission_preset(PermissionPreset::FullAccess)
+            .unwrap();
+        let view = resumed.session_read_handle().unwrap().load_state().unwrap();
+        assert_eq!(view.plan["previousSandboxMode"], "danger-full-access");
+        drop(resumed);
+        let mut resumed =
+            AgentSession::resume(run_config(directory.path()), store.clone(), id).unwrap();
+        assert_eq!(resumed.sandbox_mode(), SandboxMode::ReadOnly);
+        resumed.apply_plan_action(&json!({"action":"off"})).unwrap();
+        assert_eq!(
+            resumed.permission_axes(),
+            PermissionPreset::FullAccess.axes()
+        );
+
         // A persisted inactive plan must not keep a session in read-only mode
         // after it is resumed.
         let mut inactive_config = run_config(directory.path());
@@ -1720,6 +1741,73 @@ mod session_initialization_tests {
             .unwrap();
         assert_eq!(session.permission_axes(), starting);
         assert_eq!(session.command_executor_sandbox_mode, starting.sandbox_mode);
+    }
+
+    // Resume already limits old plans. Changing permissions during a running
+    // plan must also change what the session will restore on exit.
+    #[test]
+    fn plan_exit_keeps_the_latest_explicit_permission_selection() -> Result<()> {
+        for live in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let mut config = run_config(directory.path());
+            config.permission_preset = Some(PermissionPreset::FullAccess);
+            let mut session = AgentSession::new(config)?;
+            session.apply_plan_action(&json!({"action":"on"}))?;
+            if live {
+                let control = session.begin_live_permissions();
+                control.update(|_| PermissionPreset::ReadOnly.axes())?;
+                session.finish_live_permissions();
+            } else {
+                session.set_permission_preset(PermissionPreset::ReadOnly)?;
+            }
+            session.apply_plan_action(&json!({"action":"off"}))?;
+            assert_eq!(session.permission_axes(), PermissionPreset::ReadOnly.axes());
+        }
+        Ok(())
+    }
+
+    // This shell runs in the same prompt as the approval, before the outer
+    // session has a chance to reconcile its executor.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn approved_plan_restores_shell_before_next_tool() -> Result<()> {
+        use crate::runtime::{
+            InteractionClient, InteractionEvent, InteractionResponse, PlanDecision,
+        };
+        let directory = tempfile::tempdir()?;
+        let (mut session, _) = tool_session(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            vec![
+                call_tool(
+                    "plan",
+                    "exit_plan_mode",
+                    json!({"plan":"Write the approved output"}),
+                ),
+                call_tool(
+                    "output",
+                    "bash",
+                    json!({"command":"printf done > approved.txt"}),
+                ),
+                completion(json!({"content":"Done"})),
+            ],
+        )?;
+        let (client, mut receiver) = InteractionClient::channel();
+        session.set_interaction_client(client);
+        session.apply_plan_action(&json!({"action":"on"}))?;
+        let approve = async {
+            let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+                panic!("missing plan approval");
+            };
+            request.respond(InteractionResponse::Plan(PlanDecision::Execute))
+        };
+        let mut sink = |_| Ok(());
+        tokio::try_join!(session.prompt("Plan the output".into(), &mut sink), approve)?;
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("approved.txt"))?,
+            "done"
+        );
+        Ok(())
     }
 
     #[test]

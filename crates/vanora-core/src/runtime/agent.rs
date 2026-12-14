@@ -304,11 +304,26 @@ pub(crate) struct PromptRunContext<'a> {
 }
 
 pub(crate) struct SessionRunPermissions<'a> {
+    pub(crate) executor_handle: &'a Mutex<Arc<dyn ToolCommandExecutor>>,
+    pub(crate) capabilities: &'a std::sync::RwLock<Option<Value>>,
+    pub(crate) sandbox_review: bool,
     pub(crate) control: Option<&'a crate::runtime::SessionPermissionControl>,
     pub(crate) executor_mode: &'a mut crate::runtime::permissions::SandboxMode,
 }
 
 impl SessionRunPermissions<'_> {
+    fn publish(&self, permissions: &SessionPermissions) {
+        if let Some(control) = self.control {
+            control.publish_if_current(permissions);
+        } else {
+            *self
+                .capabilities
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                permissions.sandbox_capabilities(self.sandbox_review);
+        }
+    }
+
     fn refresh(
         &mut self,
         permissions: &mut SessionPermissions,
@@ -316,28 +331,36 @@ impl SessionRunPermissions<'_> {
         tool_dir: &Path,
         workspace: &ToolWorkspace,
         executor: &mut Arc<dyn ToolCommandExecutor>,
+        plan_approved: bool,
     ) {
-        if let Some(control) = self.control
-            && control.refresh(permissions, grants)
-        {
-            if crate::runtime::session::executor_needs_update(
-                executor.as_ref(),
-                *self.executor_mode,
-                permissions.effective_sandbox_mode(),
-            ) {
-                *self.executor_mode = crate::runtime::session::rebuild_command_executor_for_session(
-                    tool_dir,
-                    permissions.host_task_checkout.clone().as_deref(),
-                    workspace.workspace_trusted,
-                    executor,
-                    &control.command_executor_handle,
-                    permissions,
-                );
-                control.executor_rebuilt(permissions);
-            }
-            let access = permissions.tool_file_access();
-            workspace.set_file_access(access.read_outside, access.write_outside);
+        let changed = self
+            .control
+            .is_some_and(|control| control.refresh(permissions, grants));
+        // The approval tool updates the running permissions directly. Reconcile
+        // that transition even if no frontend sent a settings change.
+        if !changed && !plan_approved {
+            return;
         }
+        if crate::runtime::session::executor_needs_update(
+            executor.as_ref(),
+            *self.executor_mode,
+            permissions.effective_sandbox_mode(),
+        ) {
+            *self.executor_mode = crate::runtime::session::rebuild_command_executor_for_session(
+                tool_dir,
+                permissions.host_task_checkout.clone().as_deref(),
+                workspace.workspace_trusted,
+                executor,
+                self.executor_handle,
+                permissions,
+            );
+            executor.set_strip_sensitive_env(permissions.multi_user_privacy);
+        }
+        // Leaving a read-only plan can re-enable scoped requests even if the
+        // configured sandbox is also read-only and the executor stays put.
+        self.publish(permissions);
+        let access = permissions.tool_file_access();
+        workspace.set_file_access(access.read_outside, access.write_outside);
     }
 }
 
@@ -814,6 +837,7 @@ async fn run_prompt_body(
                 return Ok(RunPromptOutcome::NoResponse);
             }
         }
+        let sandbox_review = interaction.is_some_and(InteractionClient::supports_sandbox_review);
         if let Some(settings) = session_permissions.as_mut() {
             settings.refresh(
                 permissions,
@@ -821,6 +845,7 @@ async fn run_prompt_body(
                 tool_dir,
                 tool_workspace,
                 command_executor,
+                false,
             );
         }
         let request_goal_id = goal.active().map(|goal| goal.id);
@@ -831,7 +856,6 @@ async fn run_prompt_body(
         }
         // The catalog outlives a turn. Rebuild the shell schema after a
         // permission change and before rendering any nested declarations.
-        let sandbox_review = interaction.is_some_and(InteractionClient::supports_sandbox_review);
         catalog.apply_sandbox_tools(permissions, sandbox_review);
         let mut catalog = catalog.for_turn(
             tool_dir,
@@ -2438,6 +2462,7 @@ async fn run_prompt_body(
                     tool_dir,
                     tool_workspace,
                     command_executor,
+                    false,
                 );
             }
             if limit_goal_at_budget(goal, todos, persist_goal, sink)? {
@@ -2518,6 +2543,7 @@ async fn run_prompt_body(
                         tool_dir,
                         tool_workspace,
                         command_executor,
+                        false,
                     );
                 }
                 if cancellation.is_cancelled() {
@@ -2980,6 +3006,7 @@ async fn run_prompt_body(
                 // A running script owns a draft of the goal. User changes commit to the
                 // session immediately and invalidate any write based on the old draft.
                 let mut tool_goal = goal.clone();
+                let planning = permissions.plan.is_active();
                 let mut committed_goal = false;
                 let result = {
                     let access = Mutex::new((
@@ -3076,6 +3103,19 @@ async fn run_prompt_body(
                     )
                     .await?
                 };
+                if planning
+                    && !permissions.plan.is_active()
+                    && let Some(settings) = session_permissions.as_mut()
+                {
+                    settings.refresh(
+                        permissions,
+                        session_allowed_tools,
+                        tool_dir,
+                        tool_workspace,
+                        command_executor,
+                        true,
+                    );
+                }
                 if !committed_goal && !request_goal_changed() && tool_goal != previous_goal {
                     *goal = goal.reconcile_script_update(&previous_goal, tool_goal)?;
                 }

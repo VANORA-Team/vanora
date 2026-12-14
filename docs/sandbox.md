@@ -215,7 +215,8 @@ and `--permission-mode` take precedence over the saved default. Explicit
 `--sandbox-mode`, `--approval-policy`, and `--auto-review` flags override the
 corresponding preset values. Combinations that match no preset display as
 `custom`. Plan mode narrows `sandbox_mode` to `read-only`
-without altering `approval_policy`, restoring the saved mode on exit.
+without altering `approval_policy`. If you change permissions while planning,
+the new settings apply when you exit, including through plan approval.
 
 ### Interactive approvals and rules
 

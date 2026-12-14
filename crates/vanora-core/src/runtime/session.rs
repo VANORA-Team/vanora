@@ -9,7 +9,7 @@ pub use live_goal::{GoalActionResult, SessionGoalControl, goal_action_starts_run
 /// A headless conversation runtime. Frontends own presentation and send prompts
 /// through this object; conversation state remains in the shared core.
 pub struct AgentSession {
-    sandbox_capabilities: Arc<std::sync::RwLock<Option<serde_json::Value>>>,
+    pub(super) sandbox_capabilities: Arc<std::sync::RwLock<Option<serde_json::Value>>>,
     pub(crate) provider: provider::ProviderClient,
     /// Credential kind resolved for the session's provider, such as `oauth` or
     /// `api_key`. `None` when nothing records it, such as an explicit API key.
@@ -168,7 +168,8 @@ impl SessionPermissionControl {
             bail!("the session operation has already finished");
         }
         let mut permission = state.permission.clone();
-        let axes = update(permission.effective_axes());
+        // A partial edit must inherit the configured mode through a plan overlay.
+        let axes = update(permission.axes);
         let effective = axes.for_host();
         if permission.axes != effective {
             append_session_entry(
@@ -240,13 +241,13 @@ impl SessionPermissionControl {
         changed
     }
 
-    pub(crate) fn executor_rebuilt(&self, permission: &SessionPermissions) {
+    pub(crate) fn publish_if_current(&self, permission: &SessionPermissions) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Executor startup runs outside the lock. A newer permission update
-        // must keep its snapshot and be applied at the next refresh.
+        // Executor startup and resource reviews run outside the lock. A newer
+        // permission update must keep its snapshot until the next refresh.
         if !state.changed && !state.closed {
             self.publish_permissions(&mut state, permission);
         }
@@ -2184,7 +2185,7 @@ impl AgentSession {
             .filter(|plan| !plan.is_empty())
             .map(str::to_owned);
         let previous_plan = self.permission.plan.clone();
-        let previous_axes = self.permission.axes;
+        let previous_preset = self.permission.preset;
         let previous_mode = self.permission_mode;
         match action {
             "on" | "enter" | "start" => {
@@ -2220,7 +2221,7 @@ impl AgentSession {
             )
         {
             self.permission.plan = previous_plan;
-            self.permission.set_axes(previous_axes);
+            self.permission.preset = previous_preset;
             self.permission_mode = previous_mode;
             self.sync_command_executor();
             return Err(error.context("could not persist plan state"));

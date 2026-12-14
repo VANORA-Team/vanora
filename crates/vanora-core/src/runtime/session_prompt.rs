@@ -1039,6 +1039,9 @@ impl AgentSession {
                         command_executor,
                         permissions: active_permission,
                         session_permissions: Some(agent::SessionRunPermissions {
+                            executor_handle: &self.command_executor_handle,
+                            capabilities: &self.sandbox_capabilities,
+                            sandbox_review: interaction.as_ref().is_some_and(InteractionClient::supports_sandbox_review),
                             control: active_live_permissions,
                             executor_mode: command_executor_sandbox_mode,
                         }),

@@ -1223,6 +1223,13 @@ fn project_session(
                 plan = PlanState::deserialize(&entry.data)
                     .with_context(|| format!("decode persisted plan state entry {}", entry.id))?;
             }
+            "permission_state" if plan.is_active() => {
+                let axes = crate::runtime::permissions::PermissionAxes::deserialize(&entry.data)
+                    .with_context(|| {
+                        format!("decode persisted permission state entry {}", entry.id)
+                    })?;
+                plan.permission_changed(axes.for_host().sandbox_mode);
+            }
             "codemode_store" => {
                 if projection.history {
                     let _: codemode::StoreWrites = codemode::StoreWrites::deserialize(&entry.data)

@@ -1263,8 +1263,8 @@ pub fn user_rules_path() -> Option<PathBuf> {
 
 /// Plan-mode bookkeeping for one session.
 ///
-/// Entering plan mode records the sandbox mode and forces [`SandboxMode::ReadOnly`];
-/// leaving plan mode restores that mode. The approval policy is unchanged.
+/// While planning, the sandbox is effectively [`SandboxMode::ReadOnly`]. The
+/// saved mode follows explicit permission changes and is restored on exit.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PlanState {
@@ -1288,6 +1288,14 @@ impl PlanState {
 
     pub fn previous_sandbox_mode(&self) -> Option<SandboxMode> {
         self.previous_sandbox_mode
+    }
+
+    /// An explicit permission edit supersedes an earlier plan entry. Apply
+    /// the same rule during live updates and ordered transcript replay.
+    pub(crate) fn permission_changed(&mut self, mode: SandboxMode) {
+        if self.active {
+            self.previous_sandbox_mode = Some(mode);
+        }
     }
 
     /// A saved plan can narrow the session's authority, but cannot grant it.
@@ -1320,9 +1328,11 @@ impl PlanState {
         }
     }
 
-    /// Leave plan mode and restore the sandbox mode that was active before.
+    /// Leave plan mode and restore the latest configured sandbox mode.
     pub fn deactivate(&mut self, sandbox_mode: &mut SandboxMode) {
-        if let Some(previous) = self.previous_sandbox_mode.take() {
+        if let Some(previous) = self.previous_sandbox_mode.take()
+            && self.active
+        {
             *sandbox_mode = previous;
         }
         self.active = false;
@@ -1385,9 +1395,9 @@ impl ShellSessionTracker {
 /// alone are not evidence of a working sandbox.
 #[derive(Clone, Debug)]
 pub struct SessionPermissions {
-    /// Bundle label matching [`Self::axes`], or [`PermissionPreset::Custom`]
-    /// after an axis was set individually.
+    /// The displayed bundle label, narrowed on entry to plan mode.
     pub preset: PermissionPreset,
+    /// Configured axes. Tool authorization always uses [`Self::effective_axes`].
     pub axes: PermissionAxes,
     pub plan: PlanState,
     pub rules: PermissionRules,
@@ -1515,20 +1525,21 @@ impl SessionPermissions {
         grants.clear();
     }
 
-    /// Replace the axes and keep the bundle label truthful.
+    /// A setting change during planning also replaces the mode saved for exit.
     pub fn set_axes(&mut self, axes: PermissionAxes) {
+        self.plan.permission_changed(axes.sandbox_mode);
         self.axes = axes;
         self.preset = axes.matching_preset();
     }
 
-    /// Enter plan mode: the sandbox narrows to read-only and the bundle label
-    /// follows the narrowed axes.
+    /// Narrow the displayed preset without overwriting the configured axes.
     pub fn enter_plan(&mut self) {
-        self.plan.activate(&mut self.axes.sandbox_mode);
-        self.preset = self.axes.matching_preset();
+        let mut effective = self.axes;
+        self.plan.activate(&mut effective.sandbox_mode);
+        self.preset = effective.matching_preset();
     }
 
-    /// Leave plan mode and restore the sandbox mode from before it.
+    /// Leave plan mode and restore the latest configured sandbox mode.
     pub fn leave_plan(&mut self) {
         self.plan.deactivate(&mut self.axes.sandbox_mode);
         self.preset = self.axes.matching_preset();

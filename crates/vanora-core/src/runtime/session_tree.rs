@@ -839,15 +839,18 @@ impl AgentSession {
         mut plan: PlanState,
         persisted_axes: Option<crate::runtime::permissions::PermissionAxes>,
     ) {
-        let axes = persisted_axes
-            .map(crate::runtime::permissions::PermissionAxes::for_host)
-            .unwrap_or(self.initial_permission_axes);
-        self.permission.set_axes(axes);
+        let mut axes = persisted_axes
+            .unwrap_or(self.initial_permission_axes)
+            .for_host();
         let previous = plan.previous_sandbox_mode();
         plan.adopt(axes.sandbox_mode);
         self.pending_permission_review =
             previous.is_some() && previous != plan.previous_sandbox_mode();
+        if plan.is_active() {
+            axes.sandbox_mode = plan.previous_sandbox_mode().unwrap_or(axes.sandbox_mode);
+        }
         self.permission.plan = plan;
+        self.permission.set_axes(axes.for_host());
         if self.permission.plan.is_active() {
             self.permission.enter_plan();
         }

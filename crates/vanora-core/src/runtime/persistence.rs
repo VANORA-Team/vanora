@@ -536,10 +536,12 @@ pub(crate) fn decode_persisted_session(
                     .with_context(|| format!("decode persisted plan state entry {}", entry.id))?;
             }
             "permission_state" => {
-                permission_axes =
-                    Some(serde_json::from_value(entry.data.clone()).with_context(|| {
+                let axes = crate::runtime::permissions::PermissionAxes::deserialize(&entry.data)
+                    .with_context(|| {
                         format!("decode persisted permission state entry {}", entry.id)
-                    })?);
+                    })?;
+                plan.permission_changed(axes.for_host().sandbox_mode);
+                permission_axes = Some(axes);
             }
             "codemode_store" => {
                 let writes: codemode::StoreWrites = serde_json::from_value(entry.data.clone())

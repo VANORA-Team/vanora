@@ -139,7 +139,7 @@ pub fn apply_permission_settings(
     auto_review: Option<bool>,
 ) -> Result<()> {
     let axes = updated_permission_axes(
-        agent.permission_axes(),
+        agent.permission.axes,
         preset,
         sandbox_mode,
         approval_policy,
