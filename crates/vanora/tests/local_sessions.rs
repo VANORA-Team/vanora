@@ -2955,14 +2955,7 @@ async fn linux_rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::
                     assert_eq!(roots[field]["type"], "array");
                 }
                 assert!(extra.get("network").is_none());
-                let (prompt, snapshot) = request["messages"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|message| message["role"] == "system")
-                    .filter_map(|message| message["content"].as_str())
-                    .find_map(|prompt| prompt.split_once("<sandbox_capabilities>"))
-                    .expect("system prompt with sandbox capabilities");
+                let (prompt, capabilities) = sandbox_prompt(&request);
                 // The inline signature is built independently of the direct tool
                 // and the declaration returned by describeTool inside a script.
                 let (_, catalog) = prompt.split_once("<codemode>").expect("inline catalog");
@@ -2971,8 +2964,6 @@ async fn linux_rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::
                     catalog.contains("additionalPermissions"),
                     "missing inline resource schema"
                 );
-                let (snapshot, _) = snapshot.split_once("</sandbox_capabilities>").unwrap();
-                let capabilities: Value = serde_json::from_str(snapshot)?;
                 assert_eq!(
                     capabilities["requestable"],
                     json!({
@@ -3079,6 +3070,66 @@ async fn linux_rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::
     tokio::try_join!(provider, client)?;
     drop(stdin);
     successful_stdout(child.wait_with_output().await?);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn sandbox_prompt(request: &Value) -> (&str, Value) {
+    let (prompt, snapshot) = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .filter_map(|message| message["content"].as_str())
+        .find_map(|prompt| prompt.split_once("<sandbox_capabilities>"))
+        .expect("system prompt with sandbox capabilities");
+    let (snapshot, _) = snapshot.split_once("</sandbox_capabilities>").unwrap();
+    (prompt, serde_json::from_str(snapshot).unwrap())
+}
+
+// An explicit offline setting changes what a user can grant, even when
+// the same Linux backend and host policy support proxy destinations.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sandbox_reports_host_support_separately_from_allowed_requests() -> anyhow::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let project = TestProject::new();
+    let policy = project.1.join(".config/vanora/sandbox");
+    fs::create_dir_all(&policy)?;
+    fs::write(
+        policy.join("linux-policy.json"),
+        r#"{"network":"proxy-only","proxyDomains":{"packages.example.org":"allow"}}"#,
+    )?;
+    let config = project.1.join(".vanora");
+    vanora::runtime::workspace_trust::WorkspaceTrustStore::new(&config).set(&project.0, true)?;
+    serde_json::to_writer(
+        File::options()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(config.join("sandbox.json"))?,
+        &json!({"network":{"mode":"offline"}}),
+    )?;
+    let output = project
+        .binary_command()
+        .args(["sandbox", "--json", "status", "--workspace"])
+        .arg(&project.0)
+        .output()?;
+    let status: Value = serde_json::from_str(&successful_stdout(output))?;
+    let session = project.rpc_state(&["--permissions", "read-only"]).await;
+    for caps in [&status["capabilities"], &session["sandboxCapabilities"]] {
+        assert_eq!(caps["supported"]["domains"], true, "{caps}");
+        assert_eq!(caps["allowed"]["domains"], false);
+        assert_eq!(caps["allowed"]["writeRoots"], true);
+        assert_eq!(caps["requestable"]["writeRoots"], false);
+        assert_eq!(caps["requestable"]["domains"], false);
+        assert_eq!(caps["effective"]["network"], "offline");
+    }
+    assert_eq!(status["capabilities"]["requestable"]["readRoots"], false);
+    assert_eq!(
+        session["sandboxCapabilities"]["requestable"]["readRoots"],
+        true
+    );
     Ok(())
 }
 

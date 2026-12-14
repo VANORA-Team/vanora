@@ -277,7 +277,9 @@ pub(crate) fn permission_preset_description(preset: PermissionPreset) -> &'stati
             "unconfined calls are reviewed automatically; uncertain calls ask"
         }
         PermissionPreset::FullAccess => "no sandbox · no prompts",
-        PermissionPreset::ReadOnly => "inspection only · all writes denied",
+        PermissionPreset::ReadOnly => {
+            "sandboxed writes blocked · other settings may allow external actions"
+        }
         PermissionPreset::Custom => "sandbox and approval chosen independently",
     }
 }

@@ -478,8 +478,9 @@ impl SandboxCommandExecutor {
     /// waits in the pool and the first command builds the session.
     fn build(config: SandboxExecutorConfig, prepare: bool) -> Result<Self> {
         let mode = config.settings.mode;
-        let config = SandboxAuthority::resolve(config)?;
+        let mut config = SandboxAuthority::resolve(config)?;
         let sandbox = build_sandbox(&config, mode)?;
+        config.supported = sandbox.capabilities()?.capabilities;
         let config = Arc::new(config);
         let pool = SandboxPool::new();
         if prepare {

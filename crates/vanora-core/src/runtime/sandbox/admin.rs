@@ -83,10 +83,16 @@ fn capability_rows(capabilities: &Value) -> Vec<(&'static str, String)> {
     if let Some(count) = effective["toolRootCount"].as_u64() {
         rows.push(("Active tool roots", count.to_string()));
     }
-    if capabilities["requestable"].is_object() {
-        let requested = enabled_features(&capabilities["requestable"]);
+    for (field, label) in [
+        ("allowed", "Allowed by host"),
+        ("requestable", "Requestable"),
+    ] {
+        if !capabilities[field].is_object() {
+            continue;
+        }
+        let requested = enabled_features(&capabilities[field]);
         rows.push((
-            "Requestable",
+            label,
             if requested.is_empty() {
                 "none".to_owned()
             } else {
@@ -342,7 +348,7 @@ impl SandboxAdmin {
         tokio::time::timeout(
             PROBE_TIMEOUT,
             tokio::task::spawn_blocking(move || {
-                let authority = SandboxAuthority::resolve(config)?;
+                let mut authority = SandboxAuthority::resolve(config)?;
                 authority.probe(mode)?;
                 Ok(authority)
             }),

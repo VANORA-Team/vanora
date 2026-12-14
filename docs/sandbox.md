@@ -37,7 +37,8 @@ the following fields.
 
 | Field | Meaning |
 | --- | --- |
-| `supported` | Restrictions the execution host can enforce. |
+| `supported` | Restrictions available on the execution host after probing the backend. |
+| `allowed` | Resource classes permitted by host policy and network settings. Individual paths and destinations still need validation. |
 | `requestable` | Additional permissions the agent can request in this session. |
 | `effective` | Current `mode`, `network`, and `toolRootCount`. |
 

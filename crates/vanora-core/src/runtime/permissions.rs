@@ -1677,7 +1677,11 @@ pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> Strin
             "sandbox_mode is `{mode}` but no sandbox confines this session's shell commands, so commands run unconfined. "
         ));
         text.push_str(&format!("The approval policy is `{approval}`. "));
-        text.push_str(approval_sentence(approval, false));
+        if mode == SandboxMode::DangerFullAccess {
+            text.push_str("Full access permits local execution. Explicit permission rules still apply. Calls requiring approval are refused when approvals are unavailable.");
+        } else {
+            text.push_str(approval_sentence(approval, false));
+        }
         text.push('\n');
         text.push_str("</permission_profile>\n");
     } else {
@@ -1727,10 +1731,12 @@ pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> Strin
             "There is no sandbox to escalate out of. Sandbox approvals are disabled.\n",
         ),
     }
-    text.push_str(
-        "\n`write` and `edit` are confined to the workspace. MCP, subagent, and CodeMode tools are not \
-         sandboxed; permission rules govern them. `.git` and `.env` paths are denied regardless of the axes.\n",
-    );
+    text.push_str(match mode {
+        SandboxMode::ReadOnly => "\nFile tools cannot write in read-only mode. ",
+        SandboxMode::WorkspaceWrite => "\nFile tools can write in the workspace. Outside writes and changes to project `.vanora` settings follow the approval policy. ",
+        SandboxMode::DangerFullAccess => "\nFile tools can write outside the workspace. ",
+    });
+    text.push_str("File tools run on the host. They protect `.git` and `.env` and honor host denials. Shell grants do not change file tools, MCP or subagent permissions. CodeMode checks each nested action.\n");
     text
 }
 
@@ -1759,10 +1765,10 @@ fn approval_sentence(approval: ApprovalPolicy, sandbox_active: bool) -> &'static
 fn sandbox_mode_sentence(mode: SandboxMode) -> &'static str {
     match mode {
         SandboxMode::ReadOnly => {
-            "The sandbox only permits reading files; commands that write are denied inside it."
+            "The sandbox keeps the workspace read-only. Commands may write private temporary files."
         }
         SandboxMode::WorkspaceWrite => {
-            "The sandbox permits reading files and writing inside the workspace; writes elsewhere are denied inside it."
+            "The sandbox permits workspace writes and private temporary files. Other directories may be hidden or read-only unless granted."
         }
         SandboxMode::DangerFullAccess => "The sandbox does not restrict filesystem access.",
     }

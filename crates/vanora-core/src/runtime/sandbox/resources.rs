@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::runtime::{CancellationToken, permissions::SessionPermissions};
-use agent_sandbox::{NetworkTarget, ResourcePolicy, backend_name, platform_limitations};
+use agent_sandbox::{
+    Capability, NetworkTarget, ResourcePolicy, backend_name, platform_limitations,
+};
 use anyhow::ensure;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -502,6 +504,7 @@ pub struct SandboxAuthority {
     pub(crate) version: String,
     ceiling: NetworkMode,
     has_proxy_destinations: bool,
+    pub(super) supported: Vec<Capability>,
     pub(crate) requires_file_confinement: bool,
     workspace: Directory,
 }
@@ -572,6 +575,7 @@ impl SandboxAuthority {
             version,
             ceiling: limits.ceiling,
             has_proxy_destinations: limits.has_proxy_destinations,
+            supported: Vec::new(),
             workspace,
         })
     }
@@ -594,7 +598,8 @@ impl SandboxAuthority {
     }
 
     fn allows_domains(&self) -> bool {
-        self.ceiling == NetworkMode::ProxyOnly
+        self.supported.contains(&Capability::ProxyDomains)
+            && self.ceiling == NetworkMode::ProxyOnly
             && self.settings.requested_network() != NetworkMode::Unrestricted
             && self
                 .settings
@@ -604,23 +609,58 @@ impl SandboxAuthority {
             && self.has_proxy_destinations
     }
 
+    fn allowed(&self) -> Requestable {
+        Requestable {
+            read_roots: self
+                .policy
+                .read_roots
+                .as_ref()
+                .is_none_or(|roots| !roots.is_empty()),
+            write_roots: self
+                .policy
+                .write_roots
+                .as_ref()
+                .is_none_or(|roots| !roots.is_empty()),
+            domains: self.allows_domains(),
+        }
+    }
+
     pub(super) fn host_capabilities(&self) -> Value {
         self.capabilities(self.settings.mode, Requestable::default())
     }
 
     fn capabilities(&self, mode: SandboxMode, requestable: Requestable) -> Value {
         let mut limitations = Vec::new();
-        let domains = self.allows_domains();
-        if !domains {
+        let allowed = self.allowed();
+        if !allowed.domains {
             limitations.push(
-                "Scoped proxy access is unavailable under the current backend or network policy.",
+                if self
+                    .settings
+                    .network
+                    .as_ref()
+                    .is_some_and(|n| n.mode == NetworkMode::Offline)
+                {
+                    "An explicit offline setting blocks domain grants."
+                } else {
+                    "Domain grants require a working managed proxy with allowed destinations."
+                },
             );
+        }
+        if self.requires_file_confinement {
+            limitations.push(CONFINEMENT_REQUIRED);
+        }
+        if !allowed.read_roots || !allowed.write_roots {
+            limitations.push("The host limits additional directory requests.");
         }
         limitations.extend_from_slice(platform_limitations());
         json!({
             "backend": backend_name(), "policyVersion":self.version,
-            "supported": {"readRoots":true, "writeRoots":true, "domains":domains, "offline":true,
-                          "unrestricted": self.ceiling == NetworkMode::Unrestricted, "privateTemp":true},
+            "supported": {"readRoots":self.supported.contains(&Capability::ReadRoots),
+                          "writeRoots":self.supported.contains(&Capability::WriteRoots),
+                          "domains":self.supported.contains(&Capability::ProxyDomains),
+                          "offline":self.supported.contains(&Capability::NetworkIsolation),
+                          "unrestricted":self.supported.contains(&Capability::DirectNetwork), "privateTemp":true},
+            "allowed":allowed,
             "requestable":requestable,
             "effective":{"mode":mode, "network":self.settings.requested_network(), "toolRootCount":self.resources.tool_roots.len()},
             "limitations":limitations
@@ -642,8 +682,9 @@ impl SandboxAuthority {
         Ok(config)
     }
 
-    pub(super) fn probe(&self, mode: SandboxMode) -> Result<()> {
-        Sandbox::probe(&self.sdk_config(mode, &self.resources)?)?;
+    pub(super) fn probe(&mut self, mode: SandboxMode) -> Result<()> {
+        self.supported =
+            Sandbox::probe_capabilities(&self.sdk_config(mode, &self.resources)?)?.capabilities;
         Ok(())
     }
 }
@@ -656,21 +697,27 @@ pub(crate) struct Requestable {
     pub domains: bool,
 }
 
+impl Requestable {
+    pub(crate) fn any(&self) -> bool {
+        self.read_roots || self.write_roots || self.domains
+    }
+}
+
 impl SessionPermissions {
     pub(crate) fn sandbox_capabilities(&self, interactive: bool) -> Option<Value> {
         let mode = self.effective_sandbox_mode();
-        if mode == SandboxMode::DangerFullAccess {
-            return None;
-        }
         if self.sandbox_refusal.is_some() {
             return Some(json!({
                 "backend":backend_name(), "policyVersion":null,
                 "supported":{"readRoots":false,"writeRoots":false,"domains":false,"offline":false,
                     "unrestricted":false,"privateTemp":false},
-                "requestable":Requestable::default(),
+                "allowed":Requestable::default(), "requestable":Requestable::default(),
                 "effective":{"mode":mode,"network":null,"toolRootCount":0},
-                "limitations":["Sandbox unavailable. Restricted commands cannot start."]
+                "limitations":["The executor refused shell commands. Check sandbox status and host policy."]
             }));
+        }
+        if mode == SandboxMode::DangerFullAccess {
+            return None;
         }
         let host = self.sandbox_authority.as_ref()?;
         let requestable = if interactive {
@@ -678,7 +725,18 @@ impl SessionPermissions {
         } else {
             Requestable::default()
         };
-        Some(host.capabilities(mode, requestable))
+        let mut snapshot = host.capabilities(mode, requestable);
+        let reason = if !interactive {
+            Some("The client cannot review sandbox resource requests.")
+        } else {
+            self.resource_restriction(host)
+        };
+        if let Some(reason) = reason
+            && let Some(limits) = snapshot["limitations"].as_array_mut()
+        {
+            limits.push(json!(reason));
+        }
+        Some(snapshot)
     }
 
     /// A catalog can survive several changes of mode during the same turn.
@@ -701,12 +759,38 @@ impl SessionPermissions {
         else {
             return;
         };
-        modes.retain(|v| v != SCOPED);
+        modes.clear();
+        modes.push(json!("use_default"));
+        let escalation = self.sandbox_active
+            && self.sandbox_refusal.is_none()
+            && self.effective_sandbox_mode() != SandboxMode::DangerFullAccess
+            && !self.plan.is_active()
+            && self.effective_axes().approval.asks_for_approval()
+            && !self
+                .sandbox_authority
+                .as_ref()
+                .is_some_and(|host| host.requires_file_confinement);
+        if escalation {
+            modes.push(json!("require_escalated"));
+        }
         let allowed = self.requestable();
-        if !interactive || !(allowed.read_roots || allowed.write_roots || allowed.domains) {
+        let scoped = interactive && allowed.any();
+        if scoped {
+            modes.push(json!(SCOPED));
+        }
+        let mut description =
+            String::from("Omit for ordinary commands. use_default uses the session policy.");
+        if scoped {
+            description.push_str(" with_additional_permissions requests specific sandbox resources for one command. Omit prefixRule or use null.");
+        }
+        if escalation {
+            description.push_str(" require_escalated asks to run outside the sandbox. Give a reason and omit additionalPermissions.");
+        }
+        props.get_mut("sandboxPermissions").expect("mode field")["description"] =
+            json!(description);
+        if !scoped {
             return;
         }
-        modes.push(json!(SCOPED));
         let mut resources = json!({});
         if allowed.read_roots || allowed.write_roots {
             let mut fs = json!({});
@@ -731,34 +815,37 @@ impl SessionPermissions {
             "properties":resources,"additionalProperties":false}));
     }
 
+    fn resource_restriction(&self, host: &SandboxAuthority) -> Option<&'static str> {
+        if !self.sandbox_active
+            || self.sandbox_refusal.is_some()
+            || self.effective_sandbox_mode() == SandboxMode::DangerFullAccess
+        {
+            Some("Resource grants require an active sandbox.")
+        } else if !host.workspace_trusted {
+            Some("Resource grants require a trusted workspace.")
+        } else if self.host_task_checkout.is_some() || self.multi_user_privacy {
+            Some("This delegated or private session cannot request sandbox resources.")
+        } else if self.plan.is_active() {
+            Some("Resource grants are unavailable while planning.")
+        } else if !self.effective_axes().approval.asks_for_approval() {
+            Some("Sandbox approvals are disabled by the session policy.")
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn requestable(&self) -> Requestable {
         let Some(host) = self.sandbox_authority.as_ref() else {
             return Requestable::default();
         };
-        if !self.sandbox_active
-            || !host.workspace_trusted
-            || self.host_task_checkout.is_some()
-            || self.multi_user_privacy
-            || self.plan.is_active()
-            || !self.effective_axes().approval.asks_for_approval()
-            || self.effective_sandbox_mode() == SandboxMode::DangerFullAccess
-        {
+        if self.resource_restriction(host).is_some() {
             return Requestable::default();
         }
-        Requestable {
-            read_roots: host
-                .policy
-                .read_roots
-                .as_ref()
-                .is_none_or(|v| !v.is_empty()),
-            write_roots: self.effective_sandbox_mode() == SandboxMode::WorkspaceWrite
-                && host
-                    .policy
-                    .write_roots
-                    .as_ref()
-                    .is_none_or(|v| !v.is_empty()),
-            domains: host.allows_domains(),
-        }
+        let mut allowed = host.allowed();
+        allowed.read_roots &= host.supported.contains(&Capability::ReadRoots);
+        allowed.write_roots &= self.effective_sandbox_mode() == SandboxMode::WorkspaceWrite
+            && host.supported.contains(&Capability::WriteRoots);
+        allowed
     }
 }
 
