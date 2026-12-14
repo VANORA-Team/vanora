@@ -704,9 +704,11 @@ async fn trusted_editor_can_forward_a_stdio_mcp_server_without_echoing_its_envir
     let home = TempDir::new().unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let models = test_models(project.path(), &listener);
-    WorkspaceTrustStore::new(home.path().join(".vanora"))
+    let config = home.path().join(".vanora");
+    WorkspaceTrustStore::new(&config)
         .set(project.path(), true)
         .unwrap();
+    std::fs::write(config.join("settings.json"), r#"{"toolExposure":"full"}"#).unwrap();
     let script = project.path().join("fixture-mcp.sh");
     std::fs::write(&script, r#"#!/bin/sh
 IFS= read -r initialize || exit 1
@@ -715,7 +717,7 @@ printf '%s\n' "$initialize" > fixture-mcp-initialized
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","serverInfo":{"name":"fixture","version":"1"},"capabilities":{"tools":{}}}}'
 while IFS= read -r request; do
     case "$request" in
-        *'"method":"tools/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}' ;;
+        *'"method":"tools/list"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ready","inputSchema":{"type":"object"}}]}}' ;;
     esac
 done
 "#).unwrap();
@@ -752,8 +754,31 @@ done
         .unwrap();
     let request = request_body(&mut socket).await;
     assert!(!request.to_string().contains("mcp-test-not-for-display"));
+    // The first model request can precede MCP startup. A named lookup waits for
+    // this server's handshake and tool list, even when it is still connecting.
     reply(
         &mut socket,
+        vec![tool_delta(
+            "lookup",
+            "codemode",
+            json!({"code":"return await describeNamespace('fixture')"}),
+        )],
+        "tool_calls",
+    )
+    .await;
+    let mut follow_up = listener.accept().await.unwrap().0;
+    let request = request_body(&mut follow_up).await;
+    assert!(!request.to_string().contains("mcp-test-not-for-display"));
+    let result = request["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(result["role"], "tool");
+    assert!(
+        result["content"]
+            .to_string()
+            .contains("mcp__fixture__ready"),
+        "{result}"
+    );
+    reply(
+        &mut follow_up,
         vec![json!({"content":"MCP connected"})],
         "stop",
     )
