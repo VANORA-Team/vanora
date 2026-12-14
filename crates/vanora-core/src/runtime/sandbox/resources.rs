@@ -711,7 +711,7 @@ impl SessionPermissions {
         if allowed.read_roots || allowed.write_roots {
             let mut fs = json!({});
             let roots = json!({"type":"array","items":{"type":"string","minLength":1},
-                "description":"Absolute paths of existing directories outside the workspace."});
+                "description":"Absolute paths of existing directories outside the workspace, including parents. No wildcards or '..'."});
             if allowed.read_roots {
                 fs["readRoots"] = roots.clone();
             }
@@ -727,7 +727,7 @@ impl SessionPermissions {
                     "description":"Exact DNS names, optionally with a port. Defaults to port 443."}}});
         }
         props.insert("additionalPermissions".to_owned(),json!({"type":"object",
-            "description":"Omit for ordinary calls. Only with_additional_permissions accepts resources. Specify at least one and give a non-empty justification. Omit prefixRule and desktopSessionId.",
+            "description":"Only for with_additional_permissions. Request at least one resource and give a justification. Omit prefixRule and desktopSessionId or set both to null.",
             "properties":resources,"additionalProperties":false}));
     }
 
@@ -818,28 +818,27 @@ impl ScopedGrant {
                 "policy_denied: {} is already inside the workspace; set sandboxPermissions=use_default and omit additionalPermissions",
                 path.display()
             );
-            ensure!(
-                !within(&authority.workspace_root, path),
-                "policy_denied: {} contains the workspace; request only a directory outside it",
-                path.display()
-            );
+            // An ancestor adds access to siblings. The backend keeps the
+            // workspace's own mount and all protected paths more specific.
             ensure!(
                 !overlap(path, &authority.settings_file)
                     && !resources
                         .deny_read
                         .iter()
-                        .any(|denied| overlap(path, denied)),
+                        .any(|denied| within(path, denied)),
                 "policy_denied: directory overlaps a protected resource"
             );
         }
         for path in &write {
             ensure!(
-                !resources
-                    .tool_roots
-                    .iter()
-                    .chain(&read)
-                    .chain(&resources.deny_write)
-                    .any(|other| overlap(path, other)),
+                !resources.tool_roots.iter().any(|tool| overlap(path, tool))
+                    && !read
+                        .iter()
+                        .any(|other| within(path, other) && within(other, path))
+                    && !resources
+                        .deny_write
+                        .iter()
+                        .any(|denied| within(path, denied)),
                 "policy_denied: write root overlaps a read-only resource"
             );
         }

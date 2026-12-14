@@ -45,6 +45,12 @@ Unconfined sessions can omit `sandboxCapabilities` or return `null`. If
 the sandbox fails to start, the supported flags are false and
 `effective.network` is `null`.
 
+A command can see the workspace, its private temporary files, runtime files
+and configured tool roots. An outside directory can be hidden even if the
+host user can read it. For example, listing the parent of the workspace may
+show only the workspace. Request the specific directory needed to read a
+sibling project. File tools run on the host and have a separate access policy.
+
 A session reuses its sandbox across commands. Concurrent commands and
 commands with [additional sandbox permissions](#additional-sandbox-permissions)
 use separate sandboxes. Commands use a private home, temporary directory,
@@ -311,9 +317,14 @@ permission fields to use the session defaults. Both `require_escalated` and
 `with_additional_permissions` require a nonempty `justification`. Do not
 escalate to retry a denied request.
 
-Only `with_additional_permissions` accepts additional resources. Specify at
-least one in `additionalPermissions` and omit `prefixRule` and `desktopSessionId`.
-Use absolute paths to existing directories outside the workspace. Wildcards,
+For `bash`, only `with_additional_permissions` accepts additional resources.
+Specify at least one in `additionalPermissions`. Omit `prefixRule` and
+`desktopSessionId` or set them to `null`.
+Use absolute paths to existing directories outside the workspace. A parent
+directory can be granted. A read-only parent leaves a writable workspace
+writable. For nested ordinary grants the most specific directory wins.
+The same directory cannot have both access levels. Host denials, tool roots
+and managed checkouts retain their protections. Wildcards,
 `..`, home directories, credential stores and conflicting or protected roots
 are rejected. The host resolves aliases and rechecks directory identities
 before launch. Read-only sessions cannot request write roots.

@@ -2787,7 +2787,10 @@ async fn host_file_denials_require_a_confined_shell() -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn linux_rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result<()> {
-    let project = TestProject::new();
+    let tree = TestProject::new();
+    let project = TestProject(tree.0.join("workspace"), tree.1.clone());
+    fs::create_dir(&project.0)?;
+    let parent = tree.0.canonicalize()?;
     let home = project.1.canonicalize()?;
     let workspace = project.0.canonicalize()?;
     let probe = project
@@ -2826,6 +2829,13 @@ async fn linux_rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::
     // A command alone must use the default sandbox after a scoped grant.
     let follow_up = json!({
         "command":format!("test ! -e {src}/data && test ! -e {dst}/copy && echo isolated")
+    });
+    fs::write(parent.join("sibling"), "outside")?;
+    let ancestor = json!({
+        "command":"test ! -w ../sibling && cat ../sibling && printf done > result",
+        "sandboxPermissions":"with_additional_permissions", "prefixRule":null,
+        "justification":"Read a sibling while keeping the workspace writable",
+        "additionalPermissions":{"fileSystem":{"readRoots":[parent]}}
     });
     let pwd = |extra: Value| {
         json!({
@@ -2875,6 +2885,7 @@ async fn linux_rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::
     let cases = [
         ("approved", &copy, Some("allow_scoped_once"), None),
         ("ordinary", &follow_up, None, None),
+        ("ancestor", &ancestor, Some("allow_scoped_once"), None),
         (
             "null",
             &json!({"command":"pwd", "sandboxPermissions":null, "additionalPermissions":null}),
@@ -2991,8 +3002,16 @@ async fn linux_rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::
                         let kind = &record["kind"];
                         assert_eq!(kind["owner_only"], true, "{record}");
                         let input = &kind["input"];
-                        assert_eq!(input["command"], copy["command"]);
-                        assert_eq!(input["additionalPermissions"], scope);
+                        if id == "ancestor" {
+                            assert_eq!(input["command"], ancestor["command"]);
+                            assert_eq!(
+                                input["additionalPermissions"]["fileSystem"]["readRoots"],
+                                json!([parent])
+                            );
+                        } else {
+                            assert_eq!(input["command"], copy["command"]);
+                            assert_eq!(input["additionalPermissions"], scope);
+                        }
                         let approval = &input["approvalScope"];
                         assert_eq!(approval["workspace"], json!(workspace));
                         assert_eq!(approval["mode"], "workspace-write");
@@ -3042,6 +3061,9 @@ async fn linux_rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::
             } else if id == "ordinary" {
                 assert!(text.contains("isolated"), "{event}");
                 fs::remove_file(output.join("copy"))?;
+            } else if id == "ancestor" {
+                assert!(text.contains("outside"), "{event}");
+                assert_eq!(fs::read_to_string(workspace.join("result"))?, "done");
             } else {
                 assert!(text.contains(workspace.to_str().unwrap()), "{event}");
             }

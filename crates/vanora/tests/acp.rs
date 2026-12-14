@@ -540,9 +540,8 @@ async fn linux_editor_must_opt_in_to_review_additional_sandbox_permissions() {
             .await;
         let mut socket = listener.accept().await.unwrap().0;
         let request = request_body(&mut socket).await;
-        let bash = request["tools"]
-            .as_array()
-            .unwrap()
+        let tools = request["tools"].as_array().unwrap();
+        let bash = tools
             .iter()
             .find(|tool| tool["function"]["name"] == "bash")
             .unwrap();
@@ -559,6 +558,15 @@ async fn linux_editor_must_opt_in_to_review_additional_sandbox_permissions() {
             enabled,
             "the permission mode must only be advertised to capable clients"
         );
+        if enabled {
+            // Providers can require every key. An inline resource request must
+            // still be expressible without proposing a reusable command prefix.
+            assert!(
+                bash["function"]["parameters"]["properties"]["prefixRule"]["anyOf"]
+                    .as_array()
+                    .is_some_and(|options| options.iter().any(|option| option["type"] == "null"))
+            );
+        }
         // A model can send a request even when the tool schema omits it.
         reply(
             &mut socket,

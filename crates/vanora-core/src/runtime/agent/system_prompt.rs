@@ -150,7 +150,8 @@ pub(crate) fn append_sandbox_capabilities(
              For a one-time sandboxed grant, set `sandboxPermissions` to \
              `with_additional_permissions`, give a non-empty `justification`, and list only the \
              required requestable resources in `additionalPermissions`. Omit `prefixRule` and \
-             `desktopSessionId`. Never escalate after a denial.",
+             `desktopSessionId` or set both to null. An existing parent directory can be requested \
+             to access siblings. Never escalate after a denial.",
         );
     }
 }
