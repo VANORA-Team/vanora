@@ -96,6 +96,7 @@ async fn authorize_action(
     permission_key: &str,
     tool_name: &str,
     input: Value,
+    root: &std::path::Path,
     permissions: &SessionPermissions,
     boundary: Boundary,
     interaction: Option<&InteractionClient>,
@@ -121,7 +122,9 @@ async fn authorize_action(
     if decision.action == DecisionAction::Review
         && let Some(reviewer) = reviewer
     {
-        let request = ReviewRequest::new(&permission_call, boundary, permissions.effective_axes());
+        let request = ReviewRequest::new(&permission_call, boundary, permissions.effective_axes())
+            .with_workspace(root)
+            .with_task(permissions.review_task.clone());
         let review = tokio::select! {
             biased;
             _ = permissions.approval_lifetime.cancelled() => {
@@ -220,6 +223,7 @@ async fn authorize_model_call(
         &key,
         &tool,
         input,
+        root,
         permissions,
         Boundary::OutsideSandbox,
         interaction,
@@ -232,6 +236,7 @@ async fn authorize_model_call(
 
 async fn authorize_store_writes(
     writes: &StoreWrites,
+    root: &std::path::Path,
     permissions: &SessionPermissions,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
@@ -246,6 +251,7 @@ async fn authorize_store_writes(
         CODEMODE_STORE_PERMISSION_KEY,
         "CodeMode store",
         input,
+        root,
         permissions,
         Boundary::InsideSandbox,
         interaction,
@@ -978,6 +984,7 @@ pub(crate) async fn execute(
         }
         if let Err(error) = authorize_store_writes(
             &store_writes,
+            root,
             permissions,
             interaction,
             session_allowed_tools,

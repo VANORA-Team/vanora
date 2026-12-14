@@ -366,6 +366,7 @@ impl Runtime {
         )?;
 
         // Durable executions have no interactive approval channel.
+        state.tool_runtime.permissions.update_review_task(&messages);
         state
             .tool_runtime
             .permissions

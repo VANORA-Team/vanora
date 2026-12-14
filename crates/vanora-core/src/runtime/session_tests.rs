@@ -1810,6 +1810,38 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    // The standalone reviewer needs the session workspace and task even
+    // when the host process was started in another directory.
+    #[tokio::test]
+    async fn automatic_review_receives_the_selected_workspace_and_user_task() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (mut session, transport) = tool_session(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            vec![
+                call_tool(
+                    "write",
+                    "write",
+                    json!({"path":"../draft.txt", "content":"draft"}),
+                ),
+                completion(json!({"content":r#"{"decision":"deny","reason":"local policy"}"#})),
+                completion(json!({"content":"Stopped"})),
+            ],
+        )?;
+        session.set_permission_preset(PermissionPreset::ApproveForMe)?;
+        let task = "Prepare the project-specific draft";
+        session.prompt(task.into(), &mut |_| Ok(())).await?;
+        let request = transport.request_body(1);
+        let review = request["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            review.contains(directory.path().to_str().unwrap()) && review.contains(task),
+            "{review}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn permission_axes_persist_and_resume_over_the_starting_preset() {
         let directory = tempfile::tempdir().unwrap();

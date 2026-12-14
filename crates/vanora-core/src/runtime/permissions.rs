@@ -17,6 +17,7 @@ use std::{
     path::{Component, Path, PathBuf},
     pin::Pin,
     str::FromStr,
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -1406,6 +1407,7 @@ pub struct SessionPermissions {
     pub(crate) sandbox_refusal: Option<String>,
     pub(crate) sandbox_authority:
         Option<std::sync::Arc<super::sandbox::resources::SandboxAuthority>>,
+    pub(crate) review_task: Option<Arc<str>>,
     /// Delegated tasks confine file tools to this checkout and require a shell sandbox.
     pub(crate) host_task_checkout: Option<PathBuf>,
     pub(crate) managed_host_checkout: bool,
@@ -1446,6 +1448,7 @@ impl SessionPermissions {
             sandbox_active,
             sandbox_refusal: None,
             sandbox_authority: None,
+            review_task: None,
             host_task_checkout: None,
             managed_host_checkout: false,
             additional_workspace_roots: std::sync::Arc::default(),
@@ -1468,6 +1471,7 @@ impl SessionPermissions {
             sandbox_active,
             sandbox_refusal: None,
             sandbox_authority: None,
+            review_task: None,
             host_task_checkout: None,
             managed_host_checkout: false,
             additional_workspace_roots: std::sync::Arc::default(),
@@ -1517,6 +1521,18 @@ impl SessionPermissions {
         session_id: &str,
     ) -> Option<ShellSessionConfinement> {
         self.shell_sessions.get(session_id)
+    }
+
+    /// Only actual user messages supply intent. Tool results and runtime
+    /// notifications cannot change the task seen by the reviewer.
+    pub(crate) fn update_review_task(&mut self, messages: &[super::model::Message]) {
+        use super::model::Message;
+        self.review_task = messages.iter().rev().find_map(|message| match message {
+            Message::User(text)
+            | Message::UserAt { text, .. }
+            | Message::UserWithImages { text, .. } => Some(Arc::from(text.as_str())),
+            _ => None,
+        });
     }
 
     /// Start a new approval lifetime and retire snapshots of the previous one.
@@ -1746,6 +1762,8 @@ fn sandbox_mode_sentence(mode: SandboxMode) -> &'static str {
 /// One tool call offered to an [`AutoReviewer`].
 #[derive(Clone, Debug)]
 pub struct ReviewRequest {
+    pub workspace: Option<PathBuf>,
+    pub task: Option<Arc<str>>,
     pub tool_name: String,
     pub input: Value,
     pub boundary: Boundary,
@@ -1755,11 +1773,23 @@ pub struct ReviewRequest {
 impl ReviewRequest {
     pub fn new(call: &PermissionCall<'_>, boundary: Boundary, axes: PermissionAxes) -> Self {
         Self {
+            workspace: None,
+            task: None,
             tool_name: call.name.to_owned(),
             input: call.input.clone(),
             boundary,
             axes,
         }
+    }
+
+    pub fn with_workspace(mut self, root: &Path) -> Self {
+        self.workspace = Some(root.to_owned());
+        self
+    }
+
+    pub fn with_task(mut self, task: Option<Arc<str>>) -> Self {
+        self.task = task;
+        self
     }
 }
 

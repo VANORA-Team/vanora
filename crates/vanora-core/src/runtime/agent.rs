@@ -940,6 +940,7 @@ async fn run_prompt_body(
             }
         }
 
+        permissions.update_review_task(messages);
         sink(AgentEvent::TurnStart { turn })?;
         for message in pending_wire_messages.drain(..) {
             emit_message_start_end(&message, sink)?;

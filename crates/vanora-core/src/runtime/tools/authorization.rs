@@ -138,7 +138,9 @@ async fn authorize_current(
             &permission_call,
             review_boundary,
             permissions.effective_axes(),
-        );
+        )
+        .with_workspace(root)
+        .with_task(permissions.review_task.clone());
         match reviewer.review(&request).await {
             ReviewDecision::Allow => return Ok((boundary, None)),
             ReviewDecision::Ask => {}

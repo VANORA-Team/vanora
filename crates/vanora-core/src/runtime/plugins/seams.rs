@@ -94,6 +94,7 @@ impl AutoReviewer for PluginAutoReviewer<'_> {
 
             let payload = json!({
                 "toolName": request.tool_name,
+                "workspace": request.workspace,
                 "input": request.input,
                 "boundary": boundary_str(request.boundary),
                 "sandboxMode": request.axes.sandbox_mode.to_string(),

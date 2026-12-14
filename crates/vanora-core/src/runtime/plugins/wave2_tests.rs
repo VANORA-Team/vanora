@@ -629,6 +629,8 @@ async fn permission_reviewer_seam_enforces_builtin_denylist_fails_closed_and_hon
     let plugin_dir = tempdir().expect("plugin dir");
 
     let make_request = |command: &str| ReviewRequest {
+        workspace: Some(workspace.path().to_owned()),
+        task: None,
         tool_name: "bash".to_owned(),
         input: json!({ "command": command }),
         boundary: Boundary::OutsideSandbox,
