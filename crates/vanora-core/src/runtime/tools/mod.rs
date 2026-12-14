@@ -2543,37 +2543,56 @@ async fn run_subagents(
         || cancellation.clone(),
         |registration| registration.cancellation.clone(),
     );
-    // The child's whole agent loop runs inside this call. Keep its state on the
-    // heap, off the stack of whatever polls the parent's turn.
     let run = registration
         .as_ref()
         .map(|registration| registration.run.clone());
     let inbox = registration
         .as_ref()
-        .map(|registration| &registration.inbox);
+        .map(|registration| registration.inbox.clone());
     metadata.task_id = run.as_ref().map(RunHandle::reference);
     if let (Some(observer), Some(task_id)) =
         (&permission.on_task_started, metadata.task_id.as_deref())
     {
         observer(task_id);
     }
-    let result = Box::pin(dispatch_subagent_work(
-        parsed.invocation,
-        definitions,
-        root.to_path_buf(),
-        workspace.clone(),
-        Arc::clone(command_executor),
-        config.clone(),
-        permission.clone(),
-        interaction.cloned(),
-        session_allowed_tools,
-        run_cancellation.clone(),
-        inbox,
-        background_subagents,
-        run,
-        resume_plan.as_ref(),
-    ))
-    .await;
+    // Poll a foreground child on its own task, so its agent loop never nests
+    // inside the parent's polling stack. Dropping the parent aborts the job.
+    let root = root.to_path_buf();
+    let workspace = workspace.clone();
+    let command_executor = Arc::clone(command_executor);
+    let config = config.clone();
+    let interaction = interaction.cloned();
+    let mut grants = session_allowed_tools.clone();
+    let cancellation = run_cancellation.clone();
+    let manager = background_subagents.cloned();
+    let mut job = tokio::task::JoinSet::new();
+    job.spawn(async move {
+        let result = dispatch_subagent_work(
+            parsed.invocation,
+            definitions,
+            root,
+            workspace,
+            command_executor,
+            config,
+            permission,
+            interaction,
+            &mut grants,
+            cancellation,
+            inbox.as_ref(),
+            manager.as_ref(),
+            run,
+            resume_plan.as_ref(),
+        )
+        .await;
+        (result, grants)
+    });
+    let result = match job.join_next().await.expect("one foreground dispatch") {
+        Ok((result, grants)) => {
+            *session_allowed_tools = grants;
+            result
+        }
+        Err(error) => Err(error.into()),
+    };
     let was_cancelled = run_cancellation.is_cancelled();
     let settled = if let Some(registration) = &registration {
         let run = &registration.run;
