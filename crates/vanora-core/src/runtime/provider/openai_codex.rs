@@ -395,6 +395,7 @@ impl OpenAiCodexResponsesProvider {
             .await?;
         }
 
+        super::cache_trace::request(options, &call_context, &request_body);
         let mut emit_stream_event = super::responses_websocket::start_once(on_stream_event);
         let session_id = options
             .session_id
@@ -597,6 +598,7 @@ impl OpenAiCodexResponsesProvider {
             .await?;
         }
 
+        super::cache_trace::request(options, &call_context, &request_body);
         // Compaction requests use the Responses stream and do not reuse a
         // generation WebSocket continuation.
         let stream = self

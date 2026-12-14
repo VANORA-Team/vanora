@@ -3,6 +3,7 @@
 mod anthropic;
 mod azure_responses;
 mod bedrock;
+mod cache_trace;
 pub(crate) mod callbacks;
 mod catalog;
 pub(crate) mod codex_tiers;
@@ -1724,6 +1725,9 @@ impl ProviderClient {
                 return Err(error);
             }
         };
+        if let Some(usage) = &completion.usage {
+            cache_trace::usage(options, usage);
+        }
         let fallback_cost = match self.adapter.as_ref() {
             ProviderAdapter::Anthropic(provider) => completion
                 .response_model

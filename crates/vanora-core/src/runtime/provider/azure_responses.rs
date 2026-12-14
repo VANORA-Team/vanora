@@ -256,6 +256,7 @@ impl AzureOpenAiResponsesProvider {
             &call_context,
         )
         .await?;
+        super::cache_trace::request(options, &call_context, &request_body);
         let defaults = azure_request_headers(&base_url, api_key, options.identity.as_ref())?;
         let body =
             serde_json::to_vec(&request_body).context("encode Azure OpenAI Responses request")?;

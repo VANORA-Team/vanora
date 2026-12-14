@@ -492,6 +492,7 @@ impl OpenAiProvider {
             &call_context,
         )
         .await?;
+        super::cache_trace::request(options, &call_context, &request_body);
         let headers = responses_headers(ResponsesHeadersParams {
             provider: &self.provider,
             base_url: &self.base_url,

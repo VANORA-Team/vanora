@@ -345,6 +345,12 @@ directory for configuration, credentials, and sessions.
   sends declarations in the conversation. Set `supportsToolRemoval` or
   `supportsToolRedefinition` to `false` on routes that only accept additions.
   Enable these flags only after checking every upstream route for the model.
+- **Cache diagnostics** are optional. Set `VANORA_CACHE_TRACE=1` to compare
+  successive OpenAI-compatible, Anthropic and Mistral requests in the same
+  process. Stderr reports which part changed, how many input items matched
+  (up to 4096), WebSocket continuation and provider-reported token counts.
+  The session label is local to the process. The trace omits prompt text,
+  credentials and cache keys. A matching prefix alone cannot confirm a hit.
 - **Responses Lite** is selected automatically for WebSocket requests to
   the official ChatGPT Codex endpoint when the model is marked for Lite in
   the [Codex 0.177.3 model catalog](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json).

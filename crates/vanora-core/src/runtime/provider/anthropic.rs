@@ -1171,6 +1171,7 @@ impl AnthropicProvider {
             &call_context,
         )
         .await?;
+        super::cache_trace::request(options, &call_context, &request_body);
         // Pi's Anthropic adapter always sends a streaming request, including when
         // an onPayload hook returns a replacement payload.
         request_body["stream"] = json!(true);

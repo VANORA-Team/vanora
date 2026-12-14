@@ -307,8 +307,9 @@ impl MistralProvider {
             options.headers.as_ref(),
             cache_key,
         )?;
-        let body = serde_json::to_vec(&mistral_wire_payload(request))
-            .context("encode Mistral Conversations request")?;
+        let wire = mistral_wire_payload(request);
+        super::cache_trace::request(options, &call_context, &wire);
+        let body = serde_json::to_vec(&wire).context("encode Mistral Conversations request")?;
         let timeout_ms = options.timeout_ms.unwrap_or(60_000);
         let response = if let Some(transport) = options.http_transport.as_ref() {
             let send = transport.send(ProviderHttpRequest {

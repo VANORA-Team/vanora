@@ -477,6 +477,12 @@ impl WebSocketRequest<'_> {
             let incremental = continuation
                 .filter(|_| cached_context)
                 .and_then(|previous| previous.incremental_body(self.body));
+            if super::cache_trace::enabled() {
+                log::info!(
+                    "vanora cache websocket continuation={}",
+                    incremental.is_some()
+                );
+            }
             let mut can_replay_delta = incremental.is_some();
             let frame = self.frame(incremental.unwrap_or_else(|| self.body.clone()));
             if let Err(error) = self

@@ -765,6 +765,7 @@ impl OpenAiCompletionsProvider {
             &call_context,
         )
         .await?;
+        super::cache_trace::request(options, &call_context, &request_body);
 
         let headers = completions_headers(CompletionsHeadersParams {
             provider: &self.provider,
