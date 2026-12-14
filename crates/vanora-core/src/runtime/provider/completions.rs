@@ -545,7 +545,7 @@ impl OpenAiCompletionsProvider {
                 let (parameters, strict) = super::openai::resolve_json_schema_tool_sampling(
                     tool,
                     supports_strict_mode,
-                    json!(false),
+                    supports_strict_mode.then_some(json!(false)),
                 )?;
                 let mut function = json!({
                     "name": tool.name,

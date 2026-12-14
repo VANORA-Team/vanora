@@ -325,7 +325,7 @@ impl OpenAiCodexResponsesProvider {
             options: super::openai::ResponsesToolOptions {
                 supports_strict_mode,
                 supports_openai_grammar_tools,
-                default_strict_marker: codex_default_strict_marker(),
+                default_strict_marker: supports_strict_mode.then(codex_default_strict_marker),
             },
         }
         .render(&mut input, 0, messages, tools, options.mid_convo.as_deref())?;
@@ -536,7 +536,7 @@ impl OpenAiCodexResponsesProvider {
             options: super::openai::ResponsesToolOptions {
                 supports_strict_mode,
                 supports_openai_grammar_tools,
-                default_strict_marker: codex_default_strict_marker(),
+                default_strict_marker: supports_strict_mode.then(codex_default_strict_marker),
             },
         }
         .render(&mut input, 0, messages, tools, options.mid_convo.as_deref())?;
@@ -2700,7 +2700,7 @@ mod tests {
             &builtins,
             true,
             true,
-            codex_default_strict_marker(),
+            Some(codex_default_strict_marker()),
         )
         .expect("built-in tools");
         let edit = definitions

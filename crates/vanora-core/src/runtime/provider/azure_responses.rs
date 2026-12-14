@@ -213,7 +213,7 @@ impl AzureOpenAiResponsesProvider {
             options: super::openai::ResponsesToolOptions {
                 supports_strict_mode,
                 supports_openai_grammar_tools,
-                default_strict_marker: json!(false),
+                default_strict_marker: supports_strict_mode.then_some(json!(false)),
             },
         }
         .render(&mut input, 0, messages, tools, options.mid_convo.as_deref())?;

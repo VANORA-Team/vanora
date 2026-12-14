@@ -2244,6 +2244,16 @@ mod tests {
         history: &[Message],
     ) -> (Value, BTreeMap<String, String>) {
         let (client, transport) = configured_client_with_compat(api, compat);
+        capture_client_history(&client, transport, tools, options, history).await
+    }
+
+    async fn capture_client_history(
+        client: &ProviderClient,
+        transport: Arc<CaptureTransport>,
+        tools: &[crate::runtime::model::ToolSpec],
+        options: ProviderRequestOptions,
+        history: &[Message],
+    ) -> (Value, BTreeMap<String, String>) {
         let options = ProviderRequestOptions {
             http_transport: Some(transport.clone()),
             ..options
@@ -2671,21 +2681,78 @@ mod tests {
         Ok(())
     }
 
+    fn search_history(name: &str) -> [Message; 4] {
+        let call = crate::runtime::model::ToolCall {
+            id: "call_lookup".into(),
+            name: "tool_search".into(),
+            input: json!({"query":name}),
+            arguments_error: None,
+        };
+        [Message::User("go".into()),
+            Message::Assistant { text: String::new(), tool_calls: vec![call], usage: None, stop_reason: Some("toolUse".into()), response_id: None, replay: None },
+            Message::ToolResult { id:"call_lookup".into(), content:"loaded".into(), is_error:false,
+                replay:Some(serde_json::from_value(json!({"toolCallId":"call_lookup","toolName":"tool_search","details":{"loaded":[name]},"content":[],"timestamp":1,"isError":false})).unwrap()) },
+            Message::User("continue".into())]
+    }
+
+    #[tokio::test]
+    async fn vanora_responses_preserves_optional_tool_parameters() -> Result<()> {
+        let update = crate::runtime::tools::definitions()
+            .into_iter()
+            .find(|tool| tool.name == "team_task_update")
+            .unwrap();
+        let history = search_history(&update.name);
+        let tools = [tool("tool_search", "Find tools"), update];
+        for (compat, expected) in [
+            (None, Some(json!(false))),
+            (
+                Some(json!({"supportsNativeToolSearch":true})),
+                Some(json!(false)),
+            ),
+            (Some(json!({"supportsToolSearch":true})), Some(json!(false))),
+            (Some(json!({"supportsStrictMode":false})), None),
+        ] {
+            let mut model = configured_model(ChatApi::OpenAiResponses);
+            model.provider = VANORA_PROVIDER_ID.into();
+            model.compat = compat.clone();
+            let client = ProviderClient::new_with_model_record(
+                ProviderKind {
+                    spec: get_provider(VANORA_PROVIDER_ID),
+                    configured: None,
+                },
+                None,
+                ("custom-model", Some(model)),
+                "test-key".into(),
+                None,
+                None,
+                None,
+            )?;
+            let (body, _) = capture_client_history(
+                &client,
+                Arc::default(),
+                &tools,
+                ProviderRequestOptions::default(),
+                &history,
+            )
+            .await;
+            let definition = body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == "tool_search_output")
+                .map_or(&body["tools"][1], |item| &item["tools"][0]);
+            assert_eq!(definition["name"], "team_task_update");
+            assert_eq!(definition["parameters"]["required"], json!(["id"]));
+            assert_eq!(definition.get("strict"), expected.as_ref(), "{compat:?}");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn responses_search_replays_at_discovery_after_the_delta_expires() {
         let search = tool("tool_search", "Find tools");
         let added = tool("inspect", "Inspect");
-        let call = crate::runtime::model::ToolCall {
-            id: "call_lookup".into(),
-            name: "tool_search".into(),
-            input: json!({"query":"inspect"}),
-            arguments_error: None,
-        };
-        let history = [Message::User("go".into()),
-            Message::Assistant { text: String::new(), tool_calls: vec![call], usage: None, stop_reason: Some("toolUse".into()), response_id: None, replay: None },
-            Message::ToolResult { id:"call_lookup".into(), content:"loaded".into(), is_error:false,
-                replay:Some(serde_json::from_value(json!({"toolCallId":"call_lookup","toolName":"tool_search","details":{"loaded":["inspect"]},"content":[],"timestamp":1,"isError":false})).unwrap()) },
-            Message::User("continue".into())];
+        let history = search_history("inspect");
         for compat in [
             json!({"supportsToolSearch":true}),
             json!({"supportsNativeToolSearch":true}),

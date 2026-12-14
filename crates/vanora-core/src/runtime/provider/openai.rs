@@ -412,17 +412,20 @@ impl OpenAiProvider {
             .compat
             .as_ref()
             .and_then(|compat| compat.get("supportsStrictMode"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .and_then(Value::as_bool);
+        // Vanora Responses can normalize omitted strictness into required parameters.
+        // Opt out without assuming support for tools that request strict sampling.
+        let send_strict_marker =
+            supports_strict_mode.unwrap_or(self.provider == super::VANORA_PROVIDER_ID);
         let tool_definitions = super::responses_tools::ToolReplay {
             provider: &self.provider,
             model: &self.model,
             compat: self.compat.as_ref(),
             instruction_role,
             options: super::openai::ResponsesToolOptions {
-                supports_strict_mode,
+                supports_strict_mode: supports_strict_mode.unwrap_or(false),
                 supports_openai_grammar_tools,
-                default_strict_marker: json!(false),
+                default_strict_marker: send_strict_marker.then_some(json!(false)),
             },
         }
         .render(
@@ -1442,7 +1445,7 @@ pub(super) fn split_response_replay_tool_call_id<'a>(
 pub(super) struct ResponsesToolOptions {
     pub(super) supports_strict_mode: bool,
     pub(super) supports_openai_grammar_tools: bool,
-    pub(super) default_strict_marker: Value,
+    pub(super) default_strict_marker: Option<Value>,
 }
 
 pub(crate) fn append_mid_convo_items(
@@ -1548,7 +1551,7 @@ fn responses_tool_declarations(
     defer_loading: bool,
     supports_strict_mode: bool,
     supports_openai_grammar_tools: bool,
-    default_strict_marker: Value,
+    default_strict_marker: Option<Value>,
 ) -> Result<Vec<Value>> {
     let tools = declarations
         .iter()
@@ -1570,14 +1573,12 @@ fn responses_tool_declarations(
     Ok(definitions)
 }
 
-/// Convert neutral tool specifications into the Responses tool shape. The
-/// default strict marker is provider-specific (`false` for OpenAI/Azure and
-/// `null` for Codex).
+/// Convert neutral tool specifications into the Responses tool shape.
 pub(super) fn responses_tool_definitions(
     tools: &[ToolSpec],
     supports_strict_mode: bool,
     supports_openai_grammar_tools: bool,
-    default_strict_marker: Value,
+    default_strict_marker: Option<Value>,
 ) -> Result<Vec<Value>> {
     tools
         .iter()
@@ -1832,10 +1833,8 @@ fn responses_tool_choice(choice: &ToolChoice) -> Value {
 }
 
 /// Resolve Pi's constrained JSON-schema sampling request for OpenAI-compatible
-/// tool definitions. `None` for `strict` means the provider must not receive
-/// the field, because the model does not support strict mode. Providers supply
-/// the marker a non-strict tool carries, `false` for every Responses and Chat
-/// Completions provider here.
+/// tool definitions. The provider can send an explicit non-strict marker
+/// independently of whether it supports strict sampling.
 ///
 /// A tool that prefers strict sampling but whose schema has no strict form
 /// (the `not` the edit tool uses to keep its two text forms apart) is sent as a
@@ -1845,13 +1844,12 @@ fn responses_tool_choice(choice: &ToolChoice) -> Value {
 pub(super) fn resolve_json_schema_tool_sampling(
     tool: &ToolSpec,
     supports_strict_mode: bool,
-    default_strict_marker: Value,
+    default_strict_marker: Option<Value>,
 ) -> Result<(Value, Option<Value>)> {
     match tool.constrained_sampling.as_ref() {
-        None | Some(ConstrainedSampling::Grammar { .. }) => Ok((
-            tool.input_schema.clone(),
-            supports_strict_mode.then_some(default_strict_marker),
-        )),
+        None | Some(ConstrainedSampling::Grammar { .. }) => {
+            Ok((tool.input_schema.clone(), default_strict_marker))
+        }
         Some(ConstrainedSampling::JsonSchema { strict }) => {
             if !supports_strict_mode {
                 if *strict == StrictSampling::Require {
@@ -1860,13 +1858,13 @@ pub(super) fn resolve_json_schema_tool_sampling(
                         tool.name
                     );
                 }
-                return Ok((tool.input_schema.clone(), None));
+                return Ok((tool.input_schema.clone(), default_strict_marker));
             }
 
             match make_strict_json_schema(&tool.input_schema) {
                 Ok(parameters) => Ok((parameters, Some(Value::Bool(true)))),
                 Err(_error) if *strict == StrictSampling::Prefer => {
-                    Ok((tool.input_schema.clone(), Some(default_strict_marker)))
+                    Ok((tool.input_schema.clone(), default_strict_marker))
                 }
                 Err(error) => bail!(
                     "Tool {:?} requires JSON-schema constrained sampling, but {error}",
