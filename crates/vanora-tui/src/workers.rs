@@ -3224,9 +3224,10 @@ pub(crate) fn remote_transcript_from_messages(messages: &[serde_json::Value]) ->
                             .get("name")
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("tool");
-                        tool_names.insert(id.to_owned(), name.to_owned());
                         let input = call.get("input").cloned().unwrap_or_else(|| json!({}));
-                        transcript.record_tool_start(id.to_owned(), name.to_owned(), input);
+                        let (name, input) = crate::session_transcript::displayed_tool(name, input);
+                        tool_names.insert(id.to_owned(), name.clone());
+                        transcript.record_tool_start(id.to_owned(), name, input);
                     }
                 }
                 if payload

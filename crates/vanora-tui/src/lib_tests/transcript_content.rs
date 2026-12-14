@@ -229,6 +229,26 @@ fn resumed_rpc_bash_message_replays_as_a_bash_block() {
     );
 }
 
+// Live events already have the target name. A saved provider call has only the
+// envelope, so restoring a transcript must recover the target and arguments.
+#[test]
+fn restored_deferred_calls_show_the_target_card() {
+    let input = json!({"query":"rust async"});
+    let entry = vanora_core::runtime::SessionEntry {
+        id: EntryId::new(),
+        parent_id: None,
+        created_at_ms: 1,
+        kind: "message".into(),
+        data: json!({"type":"assistant","payload":{"tool_calls":[
+            {"id":"call-1","name":"tool_call","input":{"name":"web_search","arguments":input.to_string()}}
+        ]}}),
+    };
+    let (transcript, _) = transcript_from_entries([&entry], None);
+    let card = &transcript.tool_details[&transcript.call_detail_ids["call-1"]];
+    assert_eq!(card.name, "web_search");
+    assert_eq!(card.input, input);
+}
+
 #[test]
 fn legacy_rpc_bash_text_still_replays_as_a_bash_block() {
     let text = "Ran `echo hi`\n```\nhi\n\n[Full output: /tmp/out]\n```";

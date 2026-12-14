@@ -1,5 +1,22 @@
 use super::*;
 
+/// Stored calls retain the provider's envelope. Rebuild the same card the
+/// scheduler emitted for the target, including JSON-encoded arguments.
+pub(crate) fn displayed_tool(name: &str, input: Value) -> (String, Value) {
+    if name == "tool_call"
+        && let Some(target) = input.get("name").and_then(Value::as_str)
+        && let Some(arguments) = input.get("arguments")
+        && let Some(arguments) = match arguments {
+            Value::String(raw) => serde_json::from_str::<Value>(raw).ok(),
+            value => Some(value.clone()),
+        }
+        .filter(Value::is_object)
+    {
+        return (target.to_owned(), arguments);
+    }
+    (name.to_owned(), input)
+}
+
 pub(crate) fn transcript_from_session(
     store: &vanora_core::runtime::SessionStore,
     id: vanora_core::runtime::SessionId,
@@ -152,9 +169,10 @@ pub(crate) fn transcript_from_entries<'a>(
                             .get("name")
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("tool");
-                        tool_names.insert(id.to_owned(), name.to_owned());
                         let input = call.get("input").cloned().unwrap_or_else(|| json!({}));
-                        transcript.record_tool_start(id.to_owned(), name.to_owned(), input);
+                        let (name, input) = crate::session_transcript::displayed_tool(name, input);
+                        tool_names.insert(id.to_owned(), name.clone());
+                        transcript.record_tool_start(id.to_owned(), name, input);
                     }
                 }
                 if payload

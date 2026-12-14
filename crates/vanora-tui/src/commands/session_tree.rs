@@ -788,13 +788,11 @@ fn collect_entry_tool_calls(entry: &Value, tool_calls: &mut HashMap<String, Tree
                 call.get("id").and_then(Value::as_str),
                 call.get("name").and_then(Value::as_str),
             ) {
-                tool_calls.insert(
-                    id.to_owned(),
-                    TreeToolCall {
-                        name: name.to_owned(),
-                        input: call.get("input").cloned().unwrap_or(Value::Null),
-                    },
+                let (name, input) = crate::session_transcript::displayed_tool(
+                    name,
+                    call.get("input").cloned().unwrap_or(Value::Null),
                 );
+                tool_calls.insert(id.to_owned(), TreeToolCall { name, input });
             }
         }
     }
@@ -806,13 +804,11 @@ fn collect_entry_tool_calls(entry: &Value, tool_calls: &mut HashMap<String, Tree
                     block.get("name").and_then(Value::as_str),
                 )
             {
-                tool_calls.insert(
-                    id.to_owned(),
-                    TreeToolCall {
-                        name: name.to_owned(),
-                        input: block.get("arguments").cloned().unwrap_or(Value::Null),
-                    },
+                let (name, input) = crate::session_transcript::displayed_tool(
+                    name,
+                    block.get("arguments").cloned().unwrap_or(Value::Null),
                 );
+                tool_calls.insert(id.to_owned(), TreeToolCall { name, input });
             }
         }
     }
