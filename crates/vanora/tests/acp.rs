@@ -567,6 +567,12 @@ async fn linux_editor_must_opt_in_to_review_additional_sandbox_permissions() {
                     .is_some_and(|options| options.iter().any(|option| option["type"] == "null"))
             );
         }
+        assert_eq!(
+            tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "request_permissions"),
+            enabled
+        );
         // A model can send a request even when the tool schema omits it.
         reply(
             &mut socket,

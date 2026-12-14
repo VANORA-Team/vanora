@@ -527,13 +527,15 @@ impl AgentSession {
         let SessionToolRuntime {
             workspace: tool_workspace,
             command_executor,
-            permissions: permission,
+            permissions: mut permission,
         } = SessionToolRuntime::new(
             &tool_dir,
             host_task_checkout.as_ref(),
             permission_axes_for_config(&config),
             config.workspace_trusted,
         )?;
+        // Reusable approvals belong only to this interactive root session.
+        permission.resources.enabled = host_task_checkout.is_none();
         let host_task_checkout = host_task_checkout.map(|checkout| checkout.path);
         let legacy_permission_mode = crate::runtime::tools::permission_mode_for(&permission);
         config.permission_mode = legacy_permission_mode;
@@ -1804,7 +1806,11 @@ impl AgentSession {
             .is_some_and(InteractionClient::supports_sandbox_review)
     }
 
-    fn publish_sandbox_capabilities(&self) {
+    pub(super) fn publish_sandbox_capabilities(&self) {
+        if let Some(control) = &self.live_permissions {
+            control.publish_if_current(&self.permission);
+            return;
+        }
         *self
             .sandbox_capabilities
             .write()
@@ -1817,6 +1823,10 @@ impl AgentSession {
     /// tool filesystem, and command executor.
     pub(crate) fn sync_multi_user_privacy(&mut self) {
         let enforced = self.multi_user.is_privacy_enforced();
+        if enforced != self.permission.multi_user_privacy {
+            self.permission
+                .revoke_session_grants(&mut self.session_allowed_tools);
+        }
         self.permission.multi_user_privacy = enforced;
         self.tool_workspace.set_privacy_filter(enforced);
         self.command_executor.set_strip_sensitive_env(enforced);
@@ -1905,6 +1915,12 @@ impl AgentSession {
 
     /// Limit model tool use to the named tools for this session. An empty list disables tools.
     pub fn set_tool_allowlist(&mut self, tools: std::collections::HashSet<String>) {
+        self.permission.resources.enabled = false;
+        if self.permission.resources.active() {
+            self.permission
+                .revoke_session_grants(&mut self.session_allowed_tools);
+            self.publish_sandbox_capabilities();
+        }
         self.tool_allowlist = Some(crate::runtime::tools::normalize_tool_names(tools));
         self.invalidate_context_usage();
     }

@@ -640,6 +640,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
 /// Tools only the top-level coordinator may call. Messaging and run inspection
 /// stay available to children so sibling agents can coordinate.
 pub(crate) const PARENT_ONLY_TOOL_NAMES: &[&str] = &[
+    "request_permissions",
     "agent",
     "task_stop",
     "agent_workspaces",
@@ -701,6 +702,7 @@ pub(crate) fn is_reserved_builtin_tool_name(name: &str) -> bool {
     let normalized = name.trim();
     let lower = normalized.to_ascii_lowercase();
     normalized.eq_ignore_ascii_case(SESSION_SEARCH_TOOL_NAME)
+        || normalized.eq_ignore_ascii_case("request_permissions")
         || normalized.eq_ignore_ascii_case(host_coordination::TOOL_NAME)
         || normalized.eq_ignore_ascii_case(crate::runtime::computer_use::TOOL_NAME)
         || crate::protocol::browser_use::canonical_tool_name(normalized)

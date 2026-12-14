@@ -84,6 +84,15 @@ fn capability_rows(capabilities: &Value) -> Vec<(&'static str, String)> {
         rows.push(("Active tool roots", count.to_string()));
     }
     for (field, label) in [
+        ("readRootCount", "Granted read roots"),
+        ("writeRootCount", "Granted write roots"),
+        ("domainCount", "Granted proxy destinations"),
+    ] {
+        if let Some(count) = effective[field].as_u64().filter(|count| *count > 0) {
+            rows.push((label, count.to_string()));
+        }
+    }
+    for (field, label) in [
         ("allowed", "Allowed by host"),
         ("requestable", "Requestable"),
     ] {

@@ -3133,6 +3133,171 @@ async fn sandbox_reports_host_support_separately_from_allowed_requests() -> anyh
     Ok(())
 }
 
+// A one-command grant cannot exercise the lifetime boundary between two
+// prompts, or independently approved and denied resources in a single request.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn rpc_resource_grants_follow_owner_decisions_across_turns() -> anyhow::Result<()> {
+    let tree = TestProject::new();
+    let project = TestProject(tree.0.join("workspace"), tree.1.clone());
+    fs::create_dir(&project.0)?;
+    let parent = tree.0.canonicalize()?;
+    let home = project.1.canonicalize()?;
+    let input = home.join("input");
+    let denied = home.join("other");
+    fs::create_dir(&input)?;
+    fs::create_dir(&denied)?;
+    fs::write(input.join("file"), "fixture")?;
+    let config = home.join(".vanora");
+    vanora::runtime::workspace_trust::WorkspaceTrustStore::new(&config).set(&project.0, true)?;
+    let policy = home.join(".config/vanora/sandbox");
+    fs::create_dir_all(&policy)?;
+    fs::write(
+        policy.join("linux-policy.json"),
+        r#"{"network":"proxy-only","proxyDomains":{"packages.example.org":"allow"}}"#,
+    )?;
+    let args = json!({"justification":"Read an input and write sibling output for this build",
+        "additionalPermissions":{"fileSystem":{"readRoots":[input,denied], "writeRoots":[parent]},
+            "network":{"domains":["Packages.Example.org"]}}});
+    let src = shell_words::quote(input.to_str().unwrap());
+    let hidden = shell_words::quote(denied.to_str().unwrap());
+    let first = json!({"command":format!("test ! -e {hidden} && test -n \"$HTTPS_PROXY\" && cat {src}/file > ../copy")});
+    let next =
+        json!({"command":format!("test ! -w .. && test -z \"$HTTPS_PROXY\" && cat {src}/file")});
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let models = project.write_model_config_at(&format!("http://{}/v1", listener.local_addr()?));
+    let mut child = project.spawn_rpc(
+        &[
+            "--provider",
+            PROVIDER,
+            "--model",
+            MODEL,
+            "--permissions",
+            "ask-for-approval",
+        ],
+        &models,
+    );
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let provider = async {
+        for step in [
+            Some(("resources", "request_permissions", args)),
+            Some(("copy", "bash", first)),
+            None,
+            Some(("read", "bash", next)),
+            None,
+        ] {
+            let mut socket = listener.accept().await?.0;
+            let request = read_fixture_request(&mut socket).await;
+            if let Some((id, name, input)) = step {
+                assert!(
+                    request["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["function"]["name"] == name),
+                    "missing {name}"
+                );
+                if name == "bash" {
+                    let (_, caps) = sandbox_prompt(&request);
+                    let copying = id == "copy";
+                    assert_eq!(
+                        caps["effective"]["network"],
+                        if copying { "proxy-only" } else { "offline" },
+                        "{caps}"
+                    );
+                    assert_eq!(caps["effective"]["readRootCount"], 1);
+                    assert_eq!(caps["effective"]["writeRootCount"], usize::from(copying));
+                    assert_eq!(caps["effective"]["domainCount"], usize::from(copying));
+                }
+                let call = json!({"index":0,"id":id,"type":"function","function":{"name":name,"arguments":input.to_string()}});
+                write_fixture_reply(&mut socket, json!({"tool_calls":[call]}), "tool_calls")
+                    .await?;
+            } else {
+                write_fixture_reply(&mut socket, json!({"content":"Done"}), "stop").await?;
+            }
+        }
+        anyhow::Ok(())
+    };
+    let client = async {
+        for id in ["copy", "read"] {
+            let prompt = json!({"type":"prompt","message":id});
+            stdin.write_all(format!("{prompt}\n").as_bytes()).await?;
+            let mut seen = false;
+            loop {
+                let line = stdout.next_line().await?.expect("RPC output");
+                let record: Value = serde_json::from_str(&line)?;
+                match record["type"].as_str() {
+                    Some("interaction_request") => {
+                        assert_eq!(id, "copy");
+                        let kind = &record["kind"];
+                        assert_eq!(kind["owner_only"], true);
+                        assert_eq!(kind["tool_name"], "request_permissions");
+                        let scope = &kind["input"]["additionalPermissions"];
+                        let fs = &scope["fileSystem"];
+                        let value = if fs["readRoots"] == json!([input]) {
+                            "allow_resources_session"
+                        } else if fs["readRoots"] == json!([denied]) {
+                            "deny"
+                        } else {
+                            assert!(
+                                fs["writeRoots"] == json!([parent])
+                                    || scope["network"]["domains"]
+                                        == json!(["packages.example.org:443"]),
+                                "{record}"
+                            );
+                            "allow_turn"
+                        };
+                        let reply = json!({"type":"interaction_response","id":record["id"],"response":{"type":"permission","value":value}});
+                        stdin.write_all(format!("{reply}\n").as_bytes()).await?;
+                    }
+                    Some("tool_execution_end") => {
+                        assert_eq!(record["isError"], false, "{record}");
+                        if record["toolCallId"] == "resources" {
+                            assert!(
+                                record["result"]["content"][0]["text"]
+                                    .as_str()
+                                    .unwrap()
+                                    .contains(denied.to_str().unwrap())
+                            );
+                            continue;
+                        }
+                        assert_eq!(record["toolCallId"], id);
+                        seen = true;
+                        let scope = &record["result"]["details"]["effectiveAdditionalPermissions"];
+                        assert_eq!(scope["fileSystem"]["readRoots"], json!([input]));
+                        if id == "copy" {
+                            assert_eq!(fs::read_to_string(parent.join("copy"))?, "fixture");
+                            assert_eq!(
+                                scope["network"]["domains"],
+                                json!(["packages.example.org:443"])
+                            );
+                        } else {
+                            assert_eq!(scope["network"]["domains"], json!([]));
+                            assert_eq!(scope["fileSystem"]["writeRoots"], json!([]));
+                            assert!(
+                                record["result"]["content"][0]["text"]
+                                    .as_str()
+                                    .unwrap()
+                                    .contains("fixture")
+                            );
+                        }
+                    }
+                    Some("agent_end") => break,
+                    Some("response") if record["success"] == false => panic!("{record}"),
+                    _ => {}
+                }
+            }
+            assert!(seen, "missing {id} result");
+        }
+        anyhow::Ok(())
+    };
+    tokio::try_join!(provider, client)?;
+    drop(stdin);
+    successful_stdout(child.wait_with_output().await?);
+    Ok(())
+}
+
 async fn write_fixture_reply(
     socket: &mut tokio::net::TcpStream,
     delta: Value,

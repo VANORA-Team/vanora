@@ -290,7 +290,7 @@ pub(super) async fn run_authorized_shell(
     let sandbox_permissions = match (args.permissions, scoped_grant) {
         (BashPermissionRequest::Default, None) => SandboxPermissions::UseDefault,
         (BashPermissionRequest::Escalated, None) => SandboxPermissions::RequireEscalated,
-        (BashPermissionRequest::Scoped(_), Some(grant)) => {
+        (BashPermissionRequest::Scoped(_) | BashPermissionRequest::Default, Some(grant)) => {
             SandboxPermissions::WithAdditionalPermissions(grant)
         }
         _ => bail!("grant_expired: sandbox permissions do not match the approved scope"),

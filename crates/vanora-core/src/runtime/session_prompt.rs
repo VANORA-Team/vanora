@@ -995,8 +995,10 @@ impl AgentSession {
             // Preserve pass-level counters when continuing the same pass after a
             // mid-run model or thinking switch.
             let mut continue_same_pass = false;
+            let mut resource_turn = None;
             loop {
                 if !continue_same_pass {
+                    resource_turn = Some(active_permission.resources.begin_turn());
                     pass_goal_id = goal.active().map(|goal| goal.id);
                     pass_turns.store(0, Ordering::Relaxed);
                     pass_trailing_empty.store(0, Ordering::Relaxed);
@@ -1039,6 +1041,7 @@ impl AgentSession {
                         command_executor,
                         permissions: active_permission,
                         session_permissions: Some(agent::SessionRunPermissions {
+                            resource_turn: &mut resource_turn,
                             executor_handle: &self.command_executor_handle,
                             capabilities: &self.sandbox_capabilities,
                             sandbox_review: interaction.as_ref().is_some_and(InteractionClient::supports_sandbox_review),
@@ -1133,6 +1136,9 @@ impl AgentSession {
                         continue;
                     }
                 };
+                // End resource access before announcing the end of the user
+                // request. A pending model switch above continues the same turn.
+                drop(resource_turn.take());
                 start_turn = 1;
                 start_with_follow_up = false;
                 if cancelled {
@@ -1251,6 +1257,7 @@ impl AgentSession {
         }
         .await;
 
+        self.publish_sandbox_capabilities();
         // Cancellation and errors retain queued input for the next prompt.
         // Deliver the terminal event before publishing idle so waiters cannot
         // observe a settled queue while its final lifecycle event is pending.

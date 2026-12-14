@@ -243,7 +243,7 @@ impl ModelToolCatalog {
         for tool in self.direct.iter().chain(&self.deferred) {
             let name = tool.name.as_str();
             if !COORDINATION_TOOLS.contains(&name)
-                && !matches!(name, "tool_search" | "send_message")
+                && !matches!(name, "tool_search" | "send_message" | "request_permissions")
             {
                 continue;
             }
@@ -271,6 +271,26 @@ impl ModelToolCatalog {
         permissions.apply_sandbox_tools(&mut self.direct, interactive);
         // CodeMode can inline the shell declaration even when bash is also a direct tool.
         permissions.apply_sandbox_tools(&mut self.codemode_tools, interactive);
+        self.direct
+            .retain(|tool| tool.name != "request_permissions");
+        if permissions.resources.enabled
+            && let Some(bash) = self.direct.iter().find(|tool| tool.name == "bash")
+            && let Some(scope) = bash.input_schema["properties"].get("additionalPermissions")
+        {
+            let mut scope = scope.clone();
+            scope["description"] = Value::from(
+                "One or more directories or proxy destinations. Each gets a separate owner decision.",
+            );
+            self.direct.push(ToolSpec {
+                name: "request_permissions".into(),
+                description: "Request resources for subsequent default sandboxed bash calls without running a command. The owner may grant each resource for this user turn or this session, or deny it. Check the returned scope before use.".into(),
+                input_schema: serde_json::json!({"type":"object","properties":{
+                    "justification":{"type":"string","minLength":1},"additionalPermissions":scope
+                },"required":["justification","additionalPermissions"],"additionalProperties":false}),
+                constrained_sampling: None,
+                execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
+            });
+        }
     }
 
     pub(super) fn exposes_shell(&self, visible: &[ToolSpec]) -> bool {

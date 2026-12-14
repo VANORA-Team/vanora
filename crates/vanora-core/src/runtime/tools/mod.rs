@@ -64,7 +64,7 @@ use crate::runtime::{
     plugins::{PluginActions, PluginManager},
     provider::ThinkingLevel,
     queue::SteeringSignal,
-    sandbox::resources::{AdditionalPermissions, SCOPED},
+    sandbox::resources::{AdditionalPermissions, REQUEST_PERMISSIONS, SCOPED},
     subagent_request::{SubagentInvocation, SubagentTask, parse_subagent_invocation},
     subagent_runtime::{
         BackgroundSubagentKind, BackgroundSubagentManager, BackgroundSubagentMessageOutcome,
@@ -344,7 +344,10 @@ where
 
     let interaction = interaction.map(|client| {
         let client = client.for_tool_call(&call.id);
-        if matches!(call.name.as_str(), "lsp" | "lsp_diagnostics" | "agent") {
+        if matches!(
+            call.name.as_str(),
+            "lsp" | "lsp_diagnostics" | "agent" | REQUEST_PERMISSIONS
+        ) {
             client.with_permission_steering(steering)
         } else {
             client
@@ -370,6 +373,9 @@ where
 
     let is_known_tool = (call.name == host_coordination::TOOL_NAME
         && interaction.is_some_and(InteractionClient::host_coordination_available))
+        || (call.name == REQUEST_PERMISSIONS
+            && allowed_tools.is_none()
+            && permissions.resources.enabled)
         || (call.name == SESSION_SEARCH_TOOL_NAME && session_search.is_some())
         || definitions()
             .iter()
@@ -497,6 +503,24 @@ where
     }
 
     let result = match call.name.as_str() {
+        REQUEST_PERMISSIONS => {
+            return match Box::pin(authorization::request_resources(
+                &call.input,
+                root,
+                permissions,
+                interaction,
+                cancellation,
+            ))
+            .await
+            {
+                Ok(summary) => {
+                    let mut result = ToolResult::text(summary.to_string(), false);
+                    result.details = Some(summary);
+                    finalize_tool_result(result)
+                }
+                Err(error) => error_result(format!("tool permission error: {error:#}")),
+            };
+        }
         host_coordination::TOOL_NAME => {
             return host_coordination::execute(
                 &call.input,
@@ -1362,7 +1386,7 @@ async fn dispatch_stateless(
                         if let Some(grant) = &authorized.scoped_grant {
                             let details = result.details.get_or_insert_with(|| json!({}));
                             details["effectiveAdditionalPermissions"] =
-                                grant.additional_permissions();
+                                grant.scope.additional_permissions();
                         }
                         authorized.record_bash_session(&result);
                         register_process_completion(&mut result, command_executor.as_ref(), queue)

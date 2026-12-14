@@ -767,7 +767,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
                 }
                 let cancelled = || {
                     aborted.load(Ordering::Acquire)
-                        || grant.as_ref().is_some_and(|g| g.lifetime.is_cancelled())
+                        || grant.as_ref().is_some_and(|g| g.expired())
                         || mode.is_more_permissive_than(
                             *active_mode.lock().unwrap_or_else(PoisonError::into_inner),
                         )
@@ -882,11 +882,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
         Box::pin(async move {
             let session = self.session(id)?;
             let current_mode = self.current_mode();
-            if session
-                .grant
-                .as_ref()
-                .is_some_and(|grant| grant.lifetime.is_cancelled())
-            {
+            if session.grant.as_ref().is_some_and(|grant| grant.expired()) {
                 session.cancel();
                 bail!("grant_expired: this command's scoped approval was revoked");
             }
@@ -1082,7 +1078,7 @@ fn build_sandbox(config: &SandboxAuthority, mode: SandboxMode) -> Result<Sandbox
 }
 
 fn effective_network(config: &SandboxAuthority, grant: Option<&ScopedGrant>) -> NetworkMode {
-    if grant.is_some_and(|grant| !grant.resources.domains.is_empty()) {
+    if grant.is_some_and(|grant| !grant.scope.resources.domains.is_empty()) {
         NetworkMode::ProxyOnly
     } else {
         config.settings.requested_network()
@@ -1094,7 +1090,7 @@ fn open_sandbox(
     mode: SandboxMode,
     grant: Option<&ScopedGrant>,
 ) -> Result<Sandbox> {
-    let resources = grant.map_or(&config.resources, |grant| &grant.resources);
+    let resources = grant.map_or(&config.resources, |grant| &grant.scope.resources);
     let sdk_config = config.sdk_config(mode, resources)?;
     Sandbox::open(sdk_config).map_err(|error| anyhow::Error::new(SandboxOpenError(error)))
 }
@@ -1208,7 +1204,7 @@ impl CommandSandbox {
     fn verify(&mut self, before_input: bool) -> Result<()> {
         if let Some(grant) = &self.grant
             && (before_input
-                || grant.lifetime.is_cancelled()
+                || grant.expired()
                 || self.checked_at.elapsed() >= Duration::from_secs(1))
         {
             grant.verify()?;
@@ -1558,9 +1554,7 @@ fn run_one_shot(
     } else {
         config.verify()?;
     }
-    let cancelled = || {
-        stop.load(Ordering::Relaxed) || grant.as_ref().is_some_and(|g| g.lifetime.is_cancelled())
-    };
+    let cancelled = || stop.load(Ordering::Relaxed) || grant.as_ref().is_some_and(|g| g.expired());
     let Some(mut sandbox) = CommandSandbox::acquire(config, pool, mode, grant.clone(), cancelled)?
     else {
         return Ok(OneShotOutput::cancelled(&capture));

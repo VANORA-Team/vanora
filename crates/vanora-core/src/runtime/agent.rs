@@ -307,6 +307,7 @@ pub(crate) struct SessionRunPermissions<'a> {
     pub(crate) executor_handle: &'a Mutex<Arc<dyn ToolCommandExecutor>>,
     pub(crate) capabilities: &'a std::sync::RwLock<Option<Value>>,
     pub(crate) sandbox_review: bool,
+    pub(crate) resource_turn: &'a mut Option<crate::runtime::sandbox::resources::ResourceTurn>,
     pub(crate) control: Option<&'a crate::runtime::SessionPermissionControl>,
     pub(crate) executor_mode: &'a mut crate::runtime::permissions::SandboxMode,
 }
@@ -930,6 +931,14 @@ async fn run_prompt_body(
             }
             if !queued_for_turn.is_empty() {
                 working_on_goal_alone = false;
+            }
+            if queued_for_turn
+                .iter()
+                .any(|input| input.kind == crate::runtime::model::UserInputKind::User)
+                && let Some(settings) = session_permissions.as_mut()
+            {
+                *settings.resource_turn = Some(permissions.resources.begin_turn());
+                settings.publish(permissions);
             }
             for message in queued_for_turn.drain(..) {
                 let room_class = (message.intent == crate::protocol::MessageIntent::ChatOnly)
@@ -3116,6 +3125,10 @@ async fn run_prompt_body(
                         command_executor,
                         true,
                     );
+                } else if call.name == crate::runtime::sandbox::resources::REQUEST_PERMISSIONS
+                    && let Some(settings) = session_permissions.as_ref()
+                {
+                    settings.publish(permissions);
                 }
                 if !committed_goal && !request_goal_changed() && tool_goal != previous_goal {
                     *goal = goal.reconcile_script_update(&previous_goal, tool_goal)?;

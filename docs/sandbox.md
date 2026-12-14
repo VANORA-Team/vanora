@@ -40,7 +40,7 @@ the following fields.
 | `supported` | Restrictions available on the execution host after probing the backend. |
 | `allowed` | Resource classes permitted by host policy and network settings. Individual paths and destinations still need validation. |
 | `requestable` | Additional permissions the agent can request in this session. |
-| `effective` | Current `mode`, `network`, and `toolRootCount`. |
+| `effective` | Current `mode`, `network`, and `toolRootCount`. `readRootCount`, `writeRootCount` and `domainCount` count active resource grants for default commands. |
 
 Unconfined sessions can omit `sandboxCapabilities` or return `null`. If
 the sandbox fails to start, the supported flags are false and
@@ -309,7 +309,7 @@ paths and destinations in `details.effectiveAdditionalPermissions`.
 
 | `sandboxPermissions` value | Effect |
 | --- | --- |
-| `use_default` or omitted | Uses the session's normal access |
+| `use_default` or omitted | Uses the session's normal access and any active turn or session resource grants |
 | `with_additional_permissions` | Requests additional access for this command |
 | `require_escalated` | Requests execution outside the sandbox under the escalation policy |
 
@@ -350,6 +350,37 @@ Use `deny` to reject the request. Ordinary `allow_once`, `allow_session`, and
 `allow_prefix` replies return `wrong_kind` and leave the request pending. A client unable to display
 the whole scope should decline it. Discard a pending prompt when it resolves
 or is cancelled.
+
+#### Approving resources across commands
+
+When several commands need the same access, the top-level agent can call
+`request_permissions` without running a command. For example, to read a
+shared library and write build output, the agent can request
+
+```json
+{
+  "justification": "Read the shared library and save the build output.",
+  "additionalPermissions": {
+    "fileSystem": {"readRoots": ["/srv/library"], "writeRoots": ["/srv/builds"]}
+  }
+}
+```
+
+The Host Owner reviews each new directory or proxy destination separately.
+Resources already approved for the session keep that approval. A parent
+grant includes its children. Declining a separate request for a child does
+not revoke an existing parent grant. For `kind.tool_name: "request_permissions"`, display the full
+`justification`, `additionalPermissions` and `approvalScope`. Each prompt
+accepts `allow_turn`, `allow_resources_session` or `deny`. The tool returns
+the decisions grouped under `turn`, `session` and `denied`.
+
+Turn grants last through the current user request, including subsequent model
+calls. They expire when the request ends or a new user message takes over.
+Session grants follow the [session approval lifetime](#interactive-approvals-and-rules).
+Commands using expired access are stopped. Grants apply to default sandboxed
+`bash` calls, including those in CodeMode. They do not authorize a command
+that otherwise needs confirmation, change a one-command request, or transfer
+to manual `!` commands, desktop launches, file tools or subagents.
 
 ## Settings
 

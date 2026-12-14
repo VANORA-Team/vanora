@@ -422,9 +422,11 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         | "list_mcp_resources"
         | "list_mcp_resource_templates"
         | "read_mcp_resource" => ToolCapability::ReadOnly,
-        "goal" | "todo" | "exit_plan_mode" | crate::runtime::html_preview::TOOL_NAME => {
-            ToolCapability::State
-        }
+        "goal"
+        | "todo"
+        | "exit_plan_mode"
+        | "request_permissions"
+        | crate::runtime::html_preview::TOOL_NAME => ToolCapability::State,
         "workflow_directory" if input_action(input) == Some("read") => ToolCapability::ReadOnly,
         "write" | "edit" | "workflow_directory" => ToolCapability::FileWrite,
         name if name == crate::runtime::tools::APPLY_PATCH_TOOL_NAME => ToolCapability::FileWrite,
@@ -1409,6 +1411,7 @@ pub struct SessionPermissions {
     pub(crate) sandbox_authority:
         Option<std::sync::Arc<super::sandbox::resources::SandboxAuthority>>,
     pub(crate) review_task: Option<Arc<str>>,
+    pub(crate) resources: super::sandbox::resources::ResourceGrants,
     /// Delegated tasks confine file tools to this checkout and require a shell sandbox.
     pub(crate) host_task_checkout: Option<PathBuf>,
     pub(crate) managed_host_checkout: bool,
@@ -1450,6 +1453,7 @@ impl SessionPermissions {
             sandbox_refusal: None,
             sandbox_authority: None,
             review_task: None,
+            resources: Default::default(),
             host_task_checkout: None,
             managed_host_checkout: false,
             additional_workspace_roots: std::sync::Arc::default(),
@@ -1473,6 +1477,7 @@ impl SessionPermissions {
             sandbox_refusal: None,
             sandbox_authority: None,
             review_task: None,
+            resources: Default::default(),
             host_task_checkout: None,
             managed_host_checkout: false,
             additional_workspace_roots: std::sync::Arc::default(),
@@ -1539,6 +1544,7 @@ impl SessionPermissions {
     /// Start a new approval lifetime and retire snapshots of the previous one.
     pub(crate) fn revoke_session_grants(&mut self, grants: &mut HashSet<String>) {
         std::mem::take(&mut self.approval_lifetime).cancel();
+        self.resources.clear();
         grants.clear();
     }
 

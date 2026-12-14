@@ -1,5 +1,6 @@
 //! The host resolves every requested resource before showing the approval.
-//! The resulting grant belongs to one executor and can only be consumed once.
+//! The owner can approve resources across commands. Each execution still
+//! receives a fresh, single-use grant bound to one executor and command.
 
 use super::*;
 use crate::runtime::{CancellationToken, permissions::SessionPermissions};
@@ -12,6 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 pub(crate) const SCOPED: &str = "with_additional_permissions";
+pub(crate) const REQUEST_PERMISSIONS: &str = "request_permissions";
 
 /// An omitted ceiling permits a human to authorize a directory. An empty
 /// ceiling forbids all additional directories of that class.
@@ -27,7 +29,7 @@ struct HostPolicy {
 }
 
 /// Parse resource names and types before policy lookup, without touching the host.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct AdditionalPermissions {
     read_roots: Vec<PathBuf>,
     write_roots: Vec<PathBuf>,
@@ -35,6 +37,13 @@ pub(crate) struct AdditionalPermissions {
 }
 
 impl AdditionalPermissions {
+    fn value(&self) -> Value {
+        json!({
+            "fileSystem":{"readRoots":self.read_roots,"writeRoots":self.write_roots},
+            "network":{"domains":self.domains.iter().map(|v| format!("{}:{}",v.host,v.port)).collect::<Vec<_>>()}
+        })
+    }
+
     pub(crate) fn parse(extra: &Value) -> Result<Option<Self>> {
         if extra.is_null() {
             return Ok(None);
@@ -626,10 +635,19 @@ impl SandboxAuthority {
     }
 
     pub(super) fn host_capabilities(&self) -> Value {
-        self.capabilities(self.settings.mode, Requestable::default())
+        self.capabilities(
+            self.settings.mode,
+            Requestable::default(),
+            &Default::default(),
+        )
     }
 
-    fn capabilities(&self, mode: SandboxMode, requestable: Requestable) -> Value {
+    fn capabilities(
+        &self,
+        mode: SandboxMode,
+        requestable: Requestable,
+        grants: &AdditionalPermissions,
+    ) -> Value {
         let mut limitations = Vec::new();
         let allowed = self.allowed();
         if !allowed.domains {
@@ -662,7 +680,13 @@ impl SandboxAuthority {
                           "unrestricted":self.supported.contains(&Capability::DirectNetwork), "privateTemp":true},
             "allowed":allowed,
             "requestable":requestable,
-            "effective":{"mode":mode, "network":self.settings.requested_network(), "toolRootCount":self.resources.tool_roots.len()},
+            "effective":{
+                "mode":mode,
+                "network":if grants.domains.is_empty() { self.settings.requested_network() } else { NetworkMode::ProxyOnly },
+                "toolRootCount":self.resources.tool_roots.len(),
+                "readRootCount":grants.read_roots.len(), "writeRootCount":grants.write_roots.len(),
+                "domainCount":grants.domains.len()
+            },
             "limitations":limitations
         })
     }
@@ -725,7 +749,12 @@ impl SessionPermissions {
         } else {
             Requestable::default()
         };
-        let mut snapshot = host.capabilities(mode, requestable);
+        let grants = if requestable.any() && !self.approval_lifetime.is_cancelled() {
+            self.resources.additional()
+        } else {
+            AdditionalPermissions::default()
+        };
+        let mut snapshot = host.capabilities(mode, requestable, &grants);
         let reason = if !interactive {
             Some("The client cannot review sandbox resource requests.")
         } else {
@@ -849,23 +878,126 @@ impl SessionPermissions {
     }
 }
 
-/// Constructed only by the approval gate. The handle never crosses the tool
-/// protocol or enters the reusable session approval cache.
-#[derive(Debug)]
-pub struct ScopedGrant {
-    authority: Arc<SandboxAuthority>,
-    pub(super) resources: ResourcePolicy,
-    directories: Vec<Directory>,
-    requested_domains: Vec<NetworkTarget>,
-    command: String,
-    mode: SandboxMode,
-    pub(super) lifetime: CancellationToken,
-    used: AtomicBool,
+/// A reusable approval retains the original directory handle. Resolving a
+/// path again after the owner answers could grant a replacement directory.
+#[derive(Clone, Debug)]
+enum Resource {
+    Read(Arc<Directory>),
+    Write(Arc<Directory>),
+    Domain(NetworkTarget),
 }
 
-impl ScopedGrant {
+impl Resource {
+    fn same_scope(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Read(a), Self::Read(b)) | (Self::Write(a), Self::Write(b)) => a.path == b.path,
+            (Self::Domain(a), Self::Domain(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn add_to(&self, extra: &mut AdditionalPermissions) {
+        match self {
+            Self::Read(dir) => extra.read_roots.push(dir.path.clone()),
+            Self::Write(dir) => extra.write_roots.push(dir.path.clone()),
+            Self::Domain(domain) => extra.domains.push(domain.clone()),
+        }
+    }
+
+    fn verify(&self) -> Result<()> {
+        match self {
+            Self::Read(dir) | Self::Write(dir) => dir
+                .check()
+                .context("grant_expired: approved directory changed"),
+            Self::Domain(_) => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ResourceGrants {
+    pub(crate) enabled: bool,
+    authority: Option<Arc<SandboxAuthority>>,
+    session: Vec<Resource>,
+    turn: Vec<Resource>,
+    turn_lifetime: CancellationToken,
+}
+
+/// Dropping the prompt future also revokes turn access for running shells.
+pub(crate) struct ResourceTurn(CancellationToken);
+
+impl Drop for ResourceTurn {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+impl ResourceGrants {
+    pub(crate) fn begin_turn(&mut self) -> ResourceTurn {
+        self.turn.clear();
+        std::mem::take(&mut self.turn_lifetime).cancel();
+        ResourceTurn(self.turn_lifetime.clone())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.turn.clear();
+        self.session.clear();
+        self.authority = None;
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        !self.session.is_empty() || (!self.turn.is_empty() && !self.turn_lifetime.is_cancelled())
+    }
+
+    fn active_resources(&self) -> impl Iterator<Item = &Resource> {
+        self.session.iter().chain(
+            self.turn
+                .iter()
+                .filter(|_| !self.turn_lifetime.is_cancelled()),
+        )
+    }
+
+    fn additional(&self) -> AdditionalPermissions {
+        let mut extra = AdditionalPermissions::default();
+        for item in self.active_resources() {
+            item.add_to(&mut extra);
+        }
+        extra.read_roots.sort();
+        extra.write_roots.sort();
+        extra.domains.sort();
+        extra
+    }
+
+    fn check(&self, permissions: &SessionPermissions) -> Result<()> {
+        if let Some(authority) = &self.authority {
+            ensure!(
+                permissions
+                    .sandbox_authority
+                    .as_ref()
+                    .is_some_and(|host| Arc::ptr_eq(host, authority)),
+                "grant_expired: sandbox authority changed"
+            );
+        }
+        for item in self.active_resources() {
+            item.verify()?;
+        }
+        Ok(())
+    }
+}
+
+/// The normalized scope can be presented as a single command request or as
+/// individual resources. It cannot itself start a command.
+#[derive(Debug)]
+pub(crate) struct PreparedResources {
+    authority: Arc<SandboxAuthority>,
+    pub(super) resources: ResourcePolicy,
+    items: Vec<Resource>,
+    requested_domains: Vec<NetworkTarget>,
+    mode: SandboxMode,
+}
+
+impl PreparedResources {
     pub(crate) fn prepare(
-        command: String,
         additional: AdditionalPermissions,
         root: &Path,
         permissions: &SessionPermissions,
@@ -929,11 +1061,14 @@ impl ScopedGrant {
                 "policy_denied: write root overlaps a read-only resource"
             );
         }
-        let directories = read
-            .iter()
-            .chain(&write)
-            .map(|path| Directory::open(path))
-            .collect::<Result<Vec<_>>>()?;
+        let mut items = Vec::new();
+        for path in &read {
+            items.push(Resource::Read(Arc::new(Directory::open(path)?)));
+        }
+        for path in &write {
+            items.push(Resource::Write(Arc::new(Directory::open(path)?)));
+        }
+        items.extend(domains.iter().cloned().map(Resource::Domain));
         resources.read_roots = read;
         resources.write_roots = write;
         if !domains.is_empty() {
@@ -952,12 +1087,9 @@ impl ScopedGrant {
         Ok(Self {
             authority,
             resources,
-            directories,
+            items,
             requested_domains: domains,
-            command,
             mode,
-            lifetime: permissions.approval_lifetime.clone(),
-            used: AtomicBool::new(false),
         })
     }
 
@@ -977,6 +1109,151 @@ impl ScopedGrant {
         input
     }
 
+    pub(crate) async fn request(
+        self,
+        input: &Value,
+        permissions: &mut SessionPermissions,
+        client: &crate::runtime::InteractionClient,
+        cancellation: &CancellationToken,
+    ) -> Result<Value> {
+        use crate::runtime::{InteractionKind, InteractionResponse, PermissionDecision};
+        let mut grants = permissions.resources.clone();
+        grants.check(permissions)?;
+        grants.authority = Some(self.authority.clone());
+        let mut turn = AdditionalPermissions::default();
+        let mut session = AdditionalPermissions::default();
+        let mut denied = AdditionalPermissions::default();
+        let mut approval = self.approval_input(input);
+        for item in self.items {
+            // Repeated requests must not accumulate directory handles or
+            // shorten an existing session grant to the remaining turn.
+            if grants.session.iter().any(|grant| grant.same_scope(&item)) {
+                item.add_to(&mut session);
+                continue;
+            }
+            let mut extra = AdditionalPermissions::default();
+            item.add_to(&mut extra);
+            approval["additionalPermissions"] = extra.value();
+            let kind = InteractionKind::Permission {
+                tool_name: REQUEST_PERMISSIONS.into(),
+                input: approval.clone(),
+                reason: Some(
+                    "Allow this resource for default sandboxed commands in this turn or session?"
+                        .into(),
+                ),
+                prefix_rule: None,
+                requested_by: None,
+                owner_only: true,
+                once_only: false,
+            };
+            let response = tokio::select! {
+                biased;
+                _ = permissions.approval_lifetime.cancelled() => bail!("grant_expired: session permissions changed"),
+                _ = cancellation.cancelled() => bail!("Operation aborted"),
+                result = client.request(kind) => result?,
+            };
+            match response {
+                InteractionResponse::Permission(PermissionDecision::AllowTurn) => {
+                    item.add_to(&mut turn);
+                    if !grants.turn.iter().any(|grant| grant.same_scope(&item)) {
+                        grants.turn.push(item);
+                    }
+                }
+                InteractionResponse::Permission(PermissionDecision::AllowResourcesSession) => {
+                    item.add_to(&mut session);
+                    grants.turn.retain(|grant| !grant.same_scope(&item));
+                    grants.session.push(item);
+                }
+                InteractionResponse::Permission(PermissionDecision::Deny) => {
+                    item.add_to(&mut denied)
+                }
+                _ => bail!("approval_denied: expected a sandbox resource decision"),
+            }
+        }
+        // Commit only after the approved subset and previous grants have
+        // passed the same backend admission checks as an inline command.
+        let snapshot = permissions.clone();
+        let grants = tokio::task::spawn_blocking(move || {
+            if grants.active() {
+                grants.check(&snapshot)?;
+                Self::prepare(
+                    grants.additional(),
+                    &self.authority.workspace_root,
+                    &snapshot,
+                )?;
+                grants.check(&snapshot)?;
+            }
+            anyhow::Ok(grants)
+        })
+        .await??;
+        ensure!(
+            !permissions.approval_lifetime.is_cancelled() && !cancellation.is_cancelled(),
+            "grant_expired: request cancelled"
+        );
+        permissions.resources = grants;
+        Ok(json!({"turn":turn.value(),"session":session.value(),"denied":denied.value()}))
+    }
+}
+
+/// Constructed only by the approval gate. The handle never crosses the tool
+/// protocol or enters the reusable session approval cache.
+#[derive(Debug)]
+pub struct ScopedGrant {
+    pub(crate) scope: PreparedResources,
+    command: String,
+    lifetime: CancellationToken,
+    turn: Option<CancellationToken>,
+    used: AtomicBool,
+}
+
+impl ScopedGrant {
+    pub(crate) fn prepare(
+        command: String,
+        additional: AdditionalPermissions,
+        root: &Path,
+        permissions: &SessionPermissions,
+    ) -> Result<Self> {
+        Ok(Self {
+            scope: PreparedResources::prepare(additional, root, permissions)?,
+            command,
+            lifetime: permissions.approval_lifetime.clone(),
+            turn: None,
+            used: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn for_default(
+        command: String,
+        root: &Path,
+        permissions: &SessionPermissions,
+    ) -> Result<Self> {
+        let grants = &permissions.resources;
+        let turn = (!grants.turn.is_empty() && !grants.turn_lifetime.is_cancelled())
+            .then(|| grants.turn_lifetime.clone());
+        grants.check(permissions)?;
+        let approved = grants.additional();
+        let mut grant = Self::prepare(command, approved.clone(), root, permissions)?;
+        // Admission normalizes paths again. Do not follow a newly introduced
+        // alias or replace the handles the owner actually approved.
+        ensure!(
+            grant.scope.resources.read_roots == approved.read_roots
+                && grant.scope.resources.write_roots == approved.write_roots,
+            "grant_expired: approved directory alias changed"
+        );
+        grant.scope.items = grants.active_resources().cloned().collect();
+        grant.turn = turn;
+        grant.verify()?;
+        Ok(grant)
+    }
+
+    pub(super) fn expired(&self) -> bool {
+        self.lifetime.is_cancelled()
+            || self
+                .turn
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+    }
+
     pub(super) fn consume(
         &self,
         authority: &SandboxAuthority,
@@ -985,11 +1262,11 @@ impl ScopedGrant {
         cwd: &ToolPath,
     ) -> Result<()> {
         ensure!(
-            std::ptr::eq(authority, &*self.authority)
+            std::ptr::eq(authority, &*self.scope.authority)
                 && self.command == command
-                && mode == self.mode
+                && mode == self.scope.mode
                 && dunce::canonicalize(cwd.as_str())? == authority.workspace_root
-                && !self.lifetime.is_cancelled()
+                && !self.expired()
                 && !self.used.swap(true, Ordering::AcqRel),
             "grant_expired: scoped authorization is stale or already consumed"
         );
@@ -997,13 +1274,13 @@ impl ScopedGrant {
     }
 
     pub(super) fn verify(&self) -> Result<()> {
-        self.authority.verify()?;
+        self.scope.authority.verify()?;
         ensure!(
-            !self.lifetime.is_cancelled(),
+            !self.expired(),
             "grant_expired: session permissions changed"
         );
-        for dir in &self.directories {
-            dir.check()?;
+        for item in &self.scope.items {
+            item.verify()?;
         }
         Ok(())
     }

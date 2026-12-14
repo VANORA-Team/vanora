@@ -1,7 +1,14 @@
 //! Tool authorization, approval routing, and protected paths.
 
 use super::*;
-use crate::runtime::sandbox::resources::ScopedGrant;
+use crate::runtime::sandbox::resources::{PreparedResources, REQUEST_PERMISSIONS, ScopedGrant};
+
+fn uses_resources(call: &ToolCall, permissions: &SessionPermissions) -> bool {
+    call.name == "bash"
+        && permissions.resources.active()
+        && call.input["desktopSessionId"].is_null()
+        && sandbox_permissions(&call.input).unwrap_or("use_default") == "use_default"
+}
 
 pub(super) fn valid_action_review_target(name: &str) -> bool {
     !name.is_empty()
@@ -44,8 +51,7 @@ pub(crate) fn authorize_without_wait(
         session_allowed_tools,
         Origin::Agent,
     )?;
-    Ok(pending
-        .is_none()
+    Ok((pending.is_none() && !uses_resources(call, permissions))
         .then(|| AuthorizedCall::new(call, permissions, boundary)))
 }
 
@@ -72,7 +78,21 @@ pub(crate) async fn authorize(
         ) => result?,
     };
     let mut authorized = AuthorizedCall::new(call, permissions, boundary);
-    authorized.scoped_grant = grant;
+    authorized.scoped_grant = if uses_resources(call, permissions)
+        && interaction.is_some_and(InteractionClient::supports_sandbox_review)
+    {
+        let snapshot = permissions.clone();
+        let root = root.to_owned();
+        let command = string_arg(&call.input, "command")?.to_owned();
+        Some(Arc::new(
+            tokio::task::spawn_blocking(move || {
+                ScopedGrant::for_default(command, &root, &snapshot)
+            })
+            .await??,
+        ))
+    } else {
+        grant
+    };
     Ok(authorized)
 }
 
@@ -111,7 +131,7 @@ async fn authorize_current(
         .context("sandbox resource preflight failed")??;
         let request = InteractionKind::Permission {
             tool_name: call.name.clone(),
-            input: grant.approval_input(&call.input),
+            input: grant.scope.approval_input(&call.input),
             reason: Some(pending.reason),
             prefix_rule: None,
             requested_by: None,
@@ -172,6 +192,40 @@ struct PendingAuthorization {
     review_boundary: Option<Boundary>,
 }
 
+pub(super) async fn request_resources(
+    input: &Value,
+    root: &Path,
+    permissions: &mut SessionPermissions,
+    interaction: Option<&InteractionClient>,
+    cancellation: &CancellationToken,
+) -> Result<Value> {
+    let client = interaction
+        .filter(|client| client.supports_sandbox_review())
+        .context("capability_unavailable: the client cannot review sandbox permissions")?;
+    if !input.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .all(|field| matches!(field.as_str(), "justification" | "additionalPermissions"))
+    }) || !input["justification"]
+        .as_str()
+        .is_some_and(|reason| !reason.trim().is_empty())
+    {
+        bail!("invalid_request: provide only a non-empty justification and additionalPermissions");
+    }
+    let additional = AdditionalPermissions::parse(&input["additionalPermissions"])
+        .context("invalid_request")?
+        .context("invalid_request: provide at least one sandbox resource")?;
+    let root = root.to_owned();
+    let snapshot = permissions.clone();
+    let scope = tokio::task::spawn_blocking(move || {
+        PreparedResources::prepare(additional, &root, &snapshot)
+    })
+    .await??;
+    scope
+        .request(input, permissions, client, cancellation)
+        .await
+}
+
 fn check_authorization(
     call: &ToolCall,
     root: &Path,
@@ -218,6 +272,22 @@ fn check_authorization(
         if !permissions.plan.is_active() {
             bail!("exit_plan_mode is only available while plan mode is active");
         }
+        return Ok((Boundary::InsideSandbox, None));
+    }
+    if call.name == REQUEST_PERMISSIONS {
+        let permission_call = PermissionCall::new(&call.name, &call.input);
+        let decision = decide(
+            &permission_call,
+            &permissions.context(Boundary::InsideSandbox),
+        );
+        if decision.action == DecisionAction::Deny {
+            bail!("policy_denied: {}", decision.reason);
+        }
+        if !permissions.requestable().any() {
+            bail!("policy_denied: this session cannot request additional resources");
+        }
+        // The resource-specific owner prompts are mandatory even when an
+        // ordinary allow rule matches. No command approval can replace them.
         return Ok((Boundary::InsideSandbox, None));
     }
     // CodeMode gates every nested tool, model call, and store write with this
