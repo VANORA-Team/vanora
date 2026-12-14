@@ -812,7 +812,7 @@ mod tests {
             None,
             serde_json::json!({"loaded":["team_task_create", "team_session_list", "team_task_update", "agent", "todo"]}),
         );
-        let mut active = catalog.visible(&[loaded], &mcp, None);
+        let mut active = catalog.project(&[loaded], &mcp, None, true);
         crate::runtime::agent::model_system_prompt("", &mut active, &provider);
         let names = active.specs.iter().map(|tool| tool.name.clone()).collect();
         let (matches, loaded) = search_and_load_tools(
