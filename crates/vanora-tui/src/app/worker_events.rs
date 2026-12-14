@@ -1562,6 +1562,7 @@ impl App {
                 }
             }
             UiEvent::RemoteHistoryLoaded { history, anchor_at } => {
+                self.processes_stale |= !history.process_commands.is_empty();
                 let insert_at = self.transcript.history_insert_offset();
                 let previous_len = self.transcript.text.len();
                 if anchor_at.is_some() {
@@ -1580,6 +1581,7 @@ impl App {
                 self.follow_stream_output();
             }
             UiEvent::RemoteHistoryReloaded(history) => {
+                self.processes_stale |= !history.process_commands.is_empty();
                 self.reset_transcript_stream();
                 let session_header = self
                     .transcript

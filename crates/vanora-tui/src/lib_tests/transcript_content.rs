@@ -1437,6 +1437,66 @@ fn replay_keeps_one_margin_and_one_spacer_between_message_and_tool_blocks() {
     }
 }
 
+// Reopening a session has no live executor for its old commands. The exit notice is the only
+// record that distinguishes their final state from the status at handoff.
+#[test]
+fn background_exit_notices_settle_the_matching_cards_on_resume() {
+    init_test_theme();
+    let entry = |kind: &str, data| vanora_core::runtime::SessionEntry {
+        id: EntryId::new(),
+        parent_id: None,
+        created_at_ms: 1,
+        kind: kind.to_owned(),
+        data,
+    };
+    let result = |id: &str, session: &str| {
+        entry(
+            "message",
+            json!({
+                "type":"tool_result", "payload": {"id": id, "content":"(no output yet)",
+                    "replay":{"details":{"sessionId":session, "status":"running"}}}
+            }),
+        )
+    };
+    let entries = [
+        entry(
+            "message",
+            json!({"type":"assistant","payload":{"tool_calls":[
+                {"id":"build","name":"bash","input":{"command":"make"}},
+                {"id":"serve","name":"bash","input":{"command":"serve"}}
+            ]}}),
+        ),
+        result("build", "cmd-1"),
+        result("serve", "cmd-2"),
+        entry(
+            "custom_message",
+            json!({
+                "customType":vanora_core::runtime::RUNTIME_NOTIFICATION_TYPE, "display":true,
+                "content":format!("Background process finished:\n{}", json!({
+                    "sessionId":"cmd-1", "status":"exited", "exitCode":7, "timedOut":false,
+                    "output":"build failed", "outputTruncated":false
+                }))
+            }),
+        ),
+    ];
+    let (transcript, _) = transcript_from_entries(&entries, None);
+    let (text, _, _) = transcript.render(
+        &HashSet::new(),
+        None,
+        80,
+        None,
+        false,
+        &HashSet::new(),
+        "Ctrl+O",
+    );
+    assert!(
+        text.contains("✗ $ make") && text.contains("build failed"),
+        "{text}"
+    );
+    assert!(text.contains("● $ serve"), "{text}");
+    assert!(!text.contains("cmd-1"), "{text}");
+}
+
 #[test]
 fn runtime_notifications_suppress_internal_wakeups_and_dedup_interrupted_notice() {
     let mut transcript = crate::Transcript::default();

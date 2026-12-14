@@ -1004,11 +1004,27 @@ pub(crate) fn append_authored_user_transcript_message(
     transcript.end_theme_style();
 }
 
+const PROCESS_FINISHED: &str = "Background process finished:";
+
+/// The original tool result records the handoff. When replaying a session, the subsequent
+/// completion notification may be the only record of the command's exit.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProcessExit {
+    session_id: String,
+    status: BackgroundProcessStatus,
+    exit_code: Option<i32>,
+    #[serde(default)]
+    timed_out: bool,
+    #[serde(default)]
+    output: String,
+}
+
 /// Whether `text` is an internal model-wakeup notification whose status is already reflected by
 /// background tool cards and `/sidebar`.
 pub(crate) fn is_internal_runtime_notification(text: &str) -> bool {
     let trimmed = text.trim_start();
-    trimmed.starts_with("Background process finished:")
+    trimmed.starts_with(PROCESS_FINISHED)
         || trimmed.starts_with("Background subagent task ")
         || trimmed.starts_with("Workflow ")
         || trimmed.starts_with("A user-approved Host task has finished")
@@ -1032,6 +1048,20 @@ fn clean_team_notification_header(header: &str) -> String {
 }
 
 pub(crate) fn append_runtime_notification(transcript: &mut Transcript, text: &str) -> bool {
+    if let Some(payload) = text.trim_start().strip_prefix(PROCESS_FINISHED) {
+        if let Ok(exit) = serde_json::from_str::<ProcessExit>(payload)
+            && exit.status == BackgroundProcessStatus::Exited
+        {
+            transcript.settle_bash_cards(
+                &exit.session_id,
+                exit.exit_code.map(i64::from),
+                exit.timed_out,
+                exit.timed_out || exit.exit_code != Some(0),
+                Some(&exit.output),
+            );
+        }
+        return false;
+    }
     if text.trim().is_empty() || is_internal_runtime_notification(text) {
         return false;
     }
