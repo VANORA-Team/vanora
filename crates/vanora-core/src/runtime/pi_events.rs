@@ -622,14 +622,21 @@ pub fn pi_usage(usage: &ProviderUsage) -> Value {
             })
         },
     );
-    json!({
+    let mut value = json!({
         "input": usage.input_tokens,
         "output": usage.output_tokens,
         "cacheRead": usage.cache_read_tokens,
         "cacheWrite": usage.cache_write_tokens,
         "totalTokens": usage.total_tokens,
         "cost": cost,
-    })
+    });
+    if usage.cache_read_unreported {
+        value["cacheReadUnreported"] = json!(true);
+    }
+    if usage.cache_write_unreported {
+        value["cacheWriteUnreported"] = json!(true);
+    }
+    value
 }
 
 #[cfg(test)]

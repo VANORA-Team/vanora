@@ -634,7 +634,7 @@ impl App {
                 if let Some(usage) = usage.as_ref() {
                     let prompt_tokens =
                         usage.input_tokens + usage.cache_read_tokens + usage.cache_write_tokens;
-                    if prompt_tokens > 0 {
+                    if prompt_tokens > 0 && !usage.cache_read_unreported {
                         self.last_cache_hit_rate =
                             Some(usage.cache_read_tokens as f64 / prompt_tokens as f64 * 100.0);
                         if self.notice_cache_misses

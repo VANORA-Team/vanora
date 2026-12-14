@@ -2679,6 +2679,8 @@ fn bedrock_usage(raw_usage: &TokenUsage) -> Result<ProviderUsage> {
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        cache_read_unreported: raw_usage.cache_read_input_tokens().is_none(),
+        cache_write_unreported: raw_usage.cache_write_input_tokens().is_none(),
         cost: None,
         cache_write_1h_tokens,
         reasoning_tokens: None,

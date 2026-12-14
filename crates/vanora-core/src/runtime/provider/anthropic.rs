@@ -1529,7 +1529,7 @@ impl AnthropicProvider {
             match event_type {
                 "message_start" => {
                     saw_message_start = true;
-                    usage = Some(ProviderUsage::default());
+                    usage = Some(ProviderUsage { cache_read_unreported:true, cache_write_unreported:true, ..Default::default() });
                     if let Some(message) = payload.get("message") {
                         response_id = message.get("id").and_then(Value::as_str).map(str::to_owned);
                         if let Some(transformations) =
@@ -3527,7 +3527,11 @@ fn local_tool_name(name: &str, tools: &[ToolSpec]) -> String {
 }
 
 fn update_usage(usage: &mut Option<ProviderUsage>, raw: &Value, is_openrouter: bool) {
-    let current = usage.get_or_insert_with(ProviderUsage::default);
+    let current = usage.get_or_insert_with(|| ProviderUsage {
+        cache_read_unreported: true,
+        cache_write_unreported: true,
+        ..Default::default()
+    });
     if current.cache_write_1h_tokens.is_none() {
         current.cache_write_1h_tokens = Some(0);
     }
@@ -3539,12 +3543,14 @@ fn update_usage(usage: &mut Option<ProviderUsage>, raw: &Value, is_openrouter: b
     }
     if let Some(count) = raw.get("cache_read_input_tokens").and_then(Value::as_u64) {
         current.cache_read_tokens = count;
+        current.cache_read_unreported = false;
     }
     if let Some(count) = raw
         .get("cache_creation_input_tokens")
         .and_then(Value::as_u64)
     {
         current.cache_write_tokens = count;
+        current.cache_write_unreported = false;
     }
     if let Some(count) = raw
         .get("cache_creation")

@@ -588,6 +588,11 @@ fn usage(value: &Value) -> Option<ProviderUsage> {
         input_tokens: count("total_input_tokens").saturating_sub(cached),
         output_tokens: count("total_output_tokens").saturating_add(thought),
         cache_read_tokens: cached,
+        cache_read_unreported: value
+            .get("total_cached_tokens")
+            .and_then(Value::as_u64)
+            .is_none(),
+        cache_write_unreported: true,
         reasoning_tokens: Some(thought),
         total_tokens: count("total_tokens"),
         ..ProviderUsage::default()

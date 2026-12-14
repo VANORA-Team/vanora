@@ -12,6 +12,11 @@ pub struct ProviderUsage {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_write_tokens: u64,
+    /// Missing counters are kept distinct from explicitly reported zeroes across replay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_read_unreported: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_write_unreported: bool,
     /// Estimated cost calculated from the selected model's catalog rates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<ProviderUsageCost>,

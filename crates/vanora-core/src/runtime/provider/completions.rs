@@ -3468,15 +3468,15 @@ fn parse_chat_usage(value: &Value, is_openrouter: bool) -> Option<ProviderUsage>
         .and_then(Value::as_u64)
         .unwrap_or_default();
     let details = value.get("prompt_tokens_details");
-    let cache_read_tokens = details
+    let read = details
         .and_then(|details| details.get("cached_tokens"))
         .and_then(Value::as_u64)
         .or_else(|| value.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
-        .or_else(|| value.get("cached_tokens").and_then(Value::as_u64))
-        .unwrap_or_default();
-    let cache_write_tokens = details
-        .and_then(|details| details.get("cache_write_tokens").and_then(Value::as_u64))
-        .unwrap_or_default();
+        .or_else(|| value.get("cached_tokens").and_then(Value::as_u64));
+    let write =
+        details.and_then(|details| details.get("cache_write_tokens").and_then(Value::as_u64));
+    let cache_read_tokens = read.unwrap_or_default();
+    let cache_write_tokens = write.unwrap_or_default();
     let input_tokens = prompt_tokens
         .saturating_sub(cache_read_tokens)
         .saturating_sub(cache_write_tokens);
@@ -3485,6 +3485,8 @@ fn parse_chat_usage(value: &Value, is_openrouter: bool) -> Option<ProviderUsage>
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        cache_read_unreported: read.is_none(),
+        cache_write_unreported: write.is_none(),
         cost: None,
         cache_write_1h_tokens: None,
         reasoning_tokens: Some(

@@ -163,6 +163,10 @@ fn provider_usage_from_value(value: &Value) -> Option<ProviderUsage> {
             total_from_provider: cost.get("totalFromProvider").and_then(Value::as_bool),
         }),
         cache_write_1h_tokens: usage_optional_u64(usage.get("cacheWrite1h")),
+        cache_read_unreported: usage["cacheReadUnreported"] == true
+            || !usage["cacheRead"].is_number(),
+        cache_write_unreported: usage["cacheWriteUnreported"] == true
+            || !usage["cacheWrite"].is_number(),
         reasoning_tokens: usage_optional_u64(usage.get("reasoning")),
         total_tokens: usage_u64(usage.get("totalTokens")),
     })
@@ -173,6 +177,8 @@ pub(super) fn merge_provider_usage(
     next: ProviderUsage,
 ) -> ProviderUsage {
     let mut current = current.unwrap_or_default();
+    current.cache_read_unreported |= next.cache_read_unreported;
+    current.cache_write_unreported |= next.cache_write_unreported;
     current.input_tokens = current.input_tokens.saturating_add(next.input_tokens);
     current.output_tokens = current.output_tokens.saturating_add(next.output_tokens);
     current.cache_read_tokens = current

@@ -2525,16 +2525,14 @@ pub(super) fn openai_responses_usage(value: &Value) -> Option<ProviderUsage> {
         .get("output_tokens")
         .and_then(Value::as_u64)
         .unwrap_or_default();
-    let cache_read_tokens = value
-        .get("input_tokens_details")
-        .and_then(|details| details.get("cached_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let cache_write_tokens = value
-        .get("input_tokens_details")
-        .and_then(|details| details.get("cache_write_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
+    let read = value
+        .pointer("/input_tokens_details/cached_tokens")
+        .and_then(Value::as_u64);
+    let write = value
+        .pointer("/input_tokens_details/cache_write_tokens")
+        .and_then(Value::as_u64);
+    let cache_read_tokens = read.unwrap_or_default();
+    let cache_write_tokens = write.unwrap_or_default();
     Some(ProviderUsage {
         input_tokens: reported_input_tokens
             .saturating_sub(cache_read_tokens)
@@ -2542,6 +2540,8 @@ pub(super) fn openai_responses_usage(value: &Value) -> Option<ProviderUsage> {
         output_tokens,
         cache_read_tokens,
         cache_write_tokens,
+        cache_read_unreported: read.is_none(),
+        cache_write_unreported: write.is_none(),
         cost: None,
         cache_write_1h_tokens: None,
         reasoning_tokens: Some(

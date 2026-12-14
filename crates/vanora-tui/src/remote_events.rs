@@ -232,6 +232,10 @@ fn pi_usage(value: &Value) -> Option<ProviderUsage> {
         output_tokens: count("output"),
         cache_read_tokens: count("cacheRead"),
         cache_write_tokens: count("cacheWrite"),
+        cache_read_unreported: value["cacheReadUnreported"] == true
+            || !value["cacheRead"].is_number(),
+        cache_write_unreported: value["cacheWriteUnreported"] == true
+            || !value["cacheWrite"].is_number(),
         total_tokens: count("totalTokens"),
         cost: serde_json::from_value(value["cost"].clone()).ok(),
         ..ProviderUsage::default()

@@ -2426,6 +2426,11 @@ pub(super) fn google_genai_usage(value: &Value) -> Option<ProviderUsage> {
         input_tokens: prompt_tokens.saturating_sub(cached_tokens),
         output_tokens: candidate_tokens.saturating_add(thought_tokens),
         cache_read_tokens: cached_tokens,
+        cache_read_unreported: value
+            .get("cachedContentTokenCount")
+            .and_then(Value::as_u64)
+            .is_none(),
+        cache_write_unreported: true,
         cache_write_tokens: 0,
         cost: None,
         cache_write_1h_tokens: None,

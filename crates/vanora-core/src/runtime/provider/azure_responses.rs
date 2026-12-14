@@ -32,7 +32,7 @@ use crate::runtime::tool_sampling::{
 use crate::runtime::{
     AssistantStreamEvent, ClientAttribution, ClientIdentity, ProviderCallContext,
     ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions,
-    ProviderResponse, ProviderUsage, StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
+    ProviderResponse, StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
     model::{
         Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, ToolCall,
         ToolSpec,
@@ -617,7 +617,7 @@ impl AzureOpenAiResponsesProvider {
                             response_model = Some(model.to_owned());
                         }
                         if let Some(raw_usage) = response.get("usage") {
-                            usage = Some(azure_responses_usage(raw_usage));
+                            usage = super::openai::openai_responses_usage(raw_usage);
                         }
                         let status = response.get("status").and_then(Value::as_str);
                         let incomplete_reason = response
@@ -1755,48 +1755,6 @@ fn response_message_text(item: &Value) -> String {
             _ => None,
         })
         .collect()
-}
-
-fn azure_responses_usage(value: &Value) -> ProviderUsage {
-    let reported_input_tokens = value
-        .get("input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let output_tokens = value
-        .get("output_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let cache_read_tokens = value
-        .get("input_tokens_details")
-        .and_then(|details| details.get("cached_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    let cache_write_tokens = value
-        .get("input_tokens_details")
-        .and_then(|details| details.get("cache_write_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or_default();
-    ProviderUsage {
-        input_tokens: reported_input_tokens
-            .saturating_sub(cache_read_tokens)
-            .saturating_sub(cache_write_tokens),
-        output_tokens,
-        cache_read_tokens,
-        cache_write_tokens,
-        cost: None,
-        cache_write_1h_tokens: None,
-        reasoning_tokens: Some(
-            value
-                .get("output_tokens_details")
-                .and_then(|details| details.get("reasoning_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or_default(),
-        ),
-        total_tokens: value
-            .get("total_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or_default(),
-    }
 }
 
 fn split_responses_tool_call_id(id: &str) -> (&str, Option<&str>) {

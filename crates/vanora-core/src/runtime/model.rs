@@ -893,6 +893,11 @@ pub(crate) struct PiUsage {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    /// Missing counters are kept distinct from explicitly reported zeroes across replay.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_read_unreported: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_write_unreported: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_1h: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -909,6 +914,8 @@ impl From<&crate::runtime::ProviderUsage> for PiUsage {
             output: usage.output_tokens,
             cache_read: usage.cache_read_tokens,
             cache_write: usage.cache_write_tokens,
+            cache_read_unreported: usage.cache_read_unreported,
+            cache_write_unreported: usage.cache_write_unreported,
             cache_write_1h: usage.cache_write_1h_tokens,
             reasoning: usage.reasoning_tokens,
             total_tokens: usage.total_tokens,
@@ -1720,6 +1727,8 @@ impl Completion {
                 output: usage.map_or(0, |usage| usage.output_tokens),
                 cache_read: usage.map_or(0, |usage| usage.cache_read_tokens),
                 cache_write: usage.map_or(0, |usage| usage.cache_write_tokens),
+                cache_read_unreported: usage.is_none_or(|u| u.cache_read_unreported),
+                cache_write_unreported: usage.is_none_or(|u| u.cache_write_unreported),
                 cache_write_1h: usage.and_then(|usage| usage.cache_write_1h_tokens),
                 reasoning: usage.and_then(|usage| usage.reasoning_tokens),
                 total_tokens: usage.map_or(0, |usage| {

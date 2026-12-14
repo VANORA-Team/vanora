@@ -1443,6 +1443,10 @@ fn pi_usage(value: &Value) -> Option<ProviderUsage> {
             .and_then(Value::as_u64)
             .unwrap_or_default(),
         cost: pi_usage_cost(value),
+        cache_read_unreported: value["cacheReadUnreported"] == true
+            || !value["cacheRead"].is_number(),
+        cache_write_unreported: value["cacheWriteUnreported"] == true
+            || !value["cacheWrite"].is_number(),
         cache_write_1h_tokens: value.get("cacheWrite1h").and_then(Value::as_u64),
         reasoning_tokens: value.get("reasoning").and_then(Value::as_u64),
         total_tokens: value

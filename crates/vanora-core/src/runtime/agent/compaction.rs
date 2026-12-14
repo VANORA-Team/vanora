@@ -1545,6 +1545,9 @@ fn combine_summary_usage(
             let reasoning_tokens =
                 combine_optional_tokens(history.reasoning_tokens, turn.reasoning_tokens);
             Some(ProviderUsage {
+                cache_read_unreported: history.cache_read_unreported || turn.cache_read_unreported,
+                cache_write_unreported: history.cache_write_unreported
+                    || turn.cache_write_unreported,
                 input_tokens: history.input_tokens.saturating_add(turn.input_tokens),
                 output_tokens: history.output_tokens.saturating_add(turn.output_tokens),
                 cache_read_tokens: history
