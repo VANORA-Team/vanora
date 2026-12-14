@@ -483,7 +483,6 @@ pub(crate) struct App {
     /// Workflow launch calls that may not have published a run yet.
     pub(crate) workflow_launches: HashSet<String>,
     pub(crate) unread_subagent_runs: HashSet<String>,
-    pub(crate) unread_processes: HashSet<String>,
     pub(crate) sidebar_dismissed: bool,
     /// Explicitly opened with /sidebar or Ctrl-B, so it stays open without an active run.
     pub(crate) sidebar_forced: bool,
@@ -865,7 +864,6 @@ impl App {
             background_processes: Vec::new(),
             workflow_launches: HashSet::new(),
             unread_subagent_runs: HashSet::new(),
-            unread_processes: HashSet::new(),
             sidebar_dismissed: false,
             sidebar_forced: false,
             sidebar_focused: false,

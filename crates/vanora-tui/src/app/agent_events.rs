@@ -527,15 +527,6 @@ impl App {
                     self.workflows_stale = true;
                 } else if matches!(name.as_str(), "bash" | "write_stdin") {
                     self.processes_stale = true;
-                    if name == "bash"
-                        && details
-                            .as_ref()
-                            .and_then(|value| value.get("status"))
-                            .and_then(Value::as_str)
-                            == Some("running")
-                    {
-                        self.sidebar_dismissed = false;
-                    }
                 } else if name == "agent"
                     && details
                         .as_ref()

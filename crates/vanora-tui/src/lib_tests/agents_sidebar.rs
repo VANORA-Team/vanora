@@ -1669,7 +1669,7 @@ fn workflow_and_subagent_labels_hide_internal_ids() {
 }
 
 #[test]
-fn background_processes_stay_out_of_the_sidebar_but_keep_their_page() {
+fn background_processes_stay_out_of_the_sidebar_and_respect_dismissal() {
     init_test_theme();
     let mut app = test_app();
     app.handle_worker_event(UiEvent::WorkflowRuns(vec![WorkflowRunSnapshot {
@@ -1697,6 +1697,19 @@ fn background_processes_stay_out_of_the_sidebar_but_keep_their_page() {
         },
     ]));
 
+    // A running workflow would normally open the sidebar. A shell handoff must respect a
+    // dismissal even when that workflow is still active.
+    app.sidebar_dismissed = true;
+    app.handle_agent_event(AgentEvent::ToolCallEnd {
+        id: "shell".to_owned(),
+        name: "bash".to_owned(),
+        content: String::new(),
+        is_error: false,
+        duration_ms: None,
+        details: Some(json!({"sessionId":"7", "status":"running"})),
+    });
+    assert!(!crate::subagent_sidebar_visible(&app, 120));
+
     // A background shell process is not an agent: the sidebar neither lists it nor counts it, and
     // the keys never stop on it.
     let title = crate::line_text(&crate::widgets::agents::sidebar_title(&app));
@@ -1714,39 +1727,13 @@ fn background_processes_stay_out_of_the_sidebar_but_keep_their_page() {
             .is_some_and(|row| row.trim_end().ends_with(" 1")),
         "only the workflow counts as running: {rows:#?}"
     );
-    assert!(
-        !crate::agent_keys(&app)
-            .iter()
-            .any(|key| matches!(key, AgentKey::Process(_))),
-        "the menu and its keys leave processes out"
-    );
-
     // Double-pressing `x` stops an active workflow.
     let wf_key = AgentKey::Workflow("wf-1".to_owned());
+    assert_eq!(crate::agent_keys(&app), std::slice::from_ref(&wf_key));
     assert!(app.request_subagent_stop(&wf_key).is_none());
     assert!(app.status.contains("Press x again"), "{}", app.status);
     assert!(matches!(
         app.request_subagent_stop(&wf_key),
         Some(Action::Subagent(SessionSettingRequest::StopWorkflow { ref run_id })) if run_id == "wf-1"
-    ));
-
-    // The process page is kept for other surfaces, though the sidebar no longer opens it.
-    let proc_key = AgentKey::Process("7".to_owned());
-    app.open_agent(proc_key.clone());
-    let page = crate::widgets::agent_page::agent_page(&app, &proc_key, 80, NOW)
-        .lines
-        .iter()
-        .map(crate::line_text)
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(page.contains("npm run dev -- --port 3000"), "{page}");
-    assert!(page.contains("in /workspace/app"), "{page}");
-    assert!(page.contains("Local: http://localhost:3000/"), "{page}");
-    assert!(page.contains("x stop process"), "{page}");
-
-    assert!(app.request_subagent_stop(&proc_key).is_none());
-    assert!(matches!(
-        app.request_subagent_stop(&proc_key),
-        Some(Action::Subagent(SessionSettingRequest::StopProcess { ref session_id })) if session_id == "7"
     ));
 }

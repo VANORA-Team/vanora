@@ -806,10 +806,6 @@ pub(crate) enum SessionSettingRequest {
     },
     /// Return the current background shell processes to the requesting tab.
     Processes,
-    /// Terminate a running background shell process.
-    StopProcess {
-        session_id: String,
-    },
     /// Steer a running subagent run, or queue a follow-up for it.
     SubagentMessage {
         task_id: String,

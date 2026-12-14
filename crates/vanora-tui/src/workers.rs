@@ -328,7 +328,6 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                         SessionSettingRequest::Workflows
                         | SessionSettingRequest::StopWorkflow { .. }
                         | SessionSettingRequest::Processes
-                        | SessionSettingRequest::StopProcess { .. }
                         | SessionSettingRequest::Team
                         | SessionSettingRequest::TeamJoin { .. }
                         | SessionSettingRequest::TeamLeave
@@ -645,10 +644,6 @@ fn remote_runtime_command(id: String, request: &SessionSettingRequest) -> Option
             run_id: run_id.clone(),
         },
         SessionSettingRequest::Processes => RpcCommand::GetProcesses { id },
-        SessionSettingRequest::StopProcess { session_id } => RpcCommand::StopProcess {
-            id,
-            session_id: session_id.clone(),
-        },
         SessionSettingRequest::TeamMessage {
             session,
             message,
@@ -713,8 +708,7 @@ fn remote_runtime_event(
         SessionSettingRequest::TeamMessage { .. }
         | SessionSettingRequest::SubagentMessage { .. }
         | SessionSettingRequest::StopSubagent { .. }
-        | SessionSettingRequest::StopWorkflow { .. }
-        | SessionSettingRequest::StopProcess { .. } => {
+        | SessionSettingRequest::StopWorkflow { .. } => {
             remote_response_data::<vanora_core::protocol::SessionMessageReply>(response)
                 .map(|reply| UiEvent::SessionMessageResult(reply.message))
         }
@@ -1154,7 +1148,6 @@ pub(crate) async fn run_remote_session_connection(
                         request @ (SessionSettingRequest::Workflows
                         | SessionSettingRequest::StopWorkflow { .. }
                         | SessionSettingRequest::Processes
-                        | SessionSettingRequest::StopProcess { .. }
                         | SessionSettingRequest::Team
                         | SessionSettingRequest::TeamJoin { .. }
                         | SessionSettingRequest::TeamLeave
@@ -3907,13 +3900,6 @@ pub(crate) fn local_subagent_request(
             Ok(false) => "The workflow has already finished.".to_owned(),
             Err(error) => format!("Stopping the workflow failed: {error:#}"),
         },
-        SessionSettingRequest::StopProcess { session_id } => {
-            match control.stop_process(&session_id) {
-                Ok(true) => format!("Background process {session_id} terminated."),
-                Ok(false) => format!("Background process {session_id} is no longer running."),
-                Err(error) => format!("Stopping the background process failed: {error:#}"),
-            }
-        }
         _ => return None,
     })
 }
@@ -4157,8 +4143,7 @@ async fn run_session_worker_loop(
                         }
                         request @ (SessionSettingRequest::SubagentMessage { .. }
                         | SessionSettingRequest::StopSubagent { .. }
-                        | SessionSettingRequest::StopWorkflow { .. }
-                        | SessionSettingRequest::StopProcess { .. }) => {
+                        | SessionSettingRequest::StopWorkflow { .. }) => {
                             if let Some(result) = local_subagent_request(&subagent_control, request) {
                                 event_tx
                                     .send((tab_id, UiEvent::SessionMessageResult(result)))

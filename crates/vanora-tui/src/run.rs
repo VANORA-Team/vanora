@@ -376,21 +376,14 @@ pub(crate) fn send_subagent_request(tab: &mut Tab, request: SessionSettingReques
             }
             request @ (SessionSettingRequest::SubagentMessage { .. }
             | SessionSettingRequest::StopSubagent { .. }
-            | SessionSettingRequest::StopWorkflow { .. }
-            | SessionSettingRequest::StopProcess { .. }) => {
+            | SessionSettingRequest::StopWorkflow { .. }) => {
                 let refresh_workflows =
                     matches!(request, SessionSettingRequest::StopWorkflow { .. });
-                let refresh_processes =
-                    matches!(request, SessionSettingRequest::StopProcess { .. });
                 if let Some(status) = crate::workers::local_subagent_request(&control, request) {
                     tab.app.status = status;
                 }
                 if refresh_workflows {
                     tab.app.apply_workflow_runs(control.workflow_runs());
-                }
-                if refresh_processes {
-                    tab.app
-                        .apply_background_processes(control.background_processes());
                 }
                 return;
             }
@@ -407,8 +400,8 @@ pub(crate) fn send_subagent_request(tab: &mut Tab, request: SessionSettingReques
     }
 }
 
-/// Ask for what the sidebar and the open agent page need: the history of the agent or the team
-/// session the page shows, as it works; the workflow cells while one runs or when the agent
+/// Refresh background shell status for the working row and tool cards, the agent or team
+/// history shown on the open page, the workflow cells while one runs or when the agent
 /// started one; and the team sessions when the sidebar asked for them. A local session answers
 /// at once, so a long history arrives in a few reads here. Returns whether there is something new
 /// to show.
@@ -4305,7 +4298,6 @@ async fn run_with_args(
                 || active_app.sidebar_focused
                 || active_app.show_team)
                 && (active_app.has_active_workflows()
-                    || active_app.has_active_processes()
                     || active_app.team_name.is_some()
                     || active_app
                         .subagent_runs

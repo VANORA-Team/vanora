@@ -254,10 +254,11 @@ or background workflow runs, closing once idle unless opened manually. On
 narrower terminals, the status band shows active counts and focusing opens a
 full page.
 
-Background shell commands have their own count on the status band, even with
-the sidebar open. `Bash ●2 ✓3 ✗1` means two commands are running and the
-recent results include three successes and one failure. Timeouts count as
-failures. The corresponding Bash cards show each command's result.
+The working row shows the number of background shell commands still running
+in the current session, even with the sidebar open. `Bash ●2` means two
+commands are running. Reading their output does not increase the count.
+The count disappears when the last command exits. Each Bash card shows
+its command's result.
 
 ```text
 ╭─ Agents · 3 working · 1 new ─────────╮
@@ -308,8 +309,8 @@ Sections (omitted when empty):
 | `[` / `]` | — | Previous / next agent in sidebar |
 | `s` | Steer selected run or team session | Same |
 | `f` | Queue follow-up | Same |
-| `x` `x` | Stop run, workflow, or background process (confirm within 3 s) | Same |
-| `r` | Refresh workflows, processes, and team | Reload workflow, process, or team session |
+| `x` `x` | Stop run or workflow (confirm within 3 s) | Same |
+| `r` | Refresh workflows and team | Reload workflow or team session |
 | `Alt+C` then `Ctrl+X` | — | Focus and copy full diagnostic text |
 | `Esc` | Return focus to prompt | Unfocus entry → parent page → sidebar |
 
@@ -335,7 +336,7 @@ Approval and `ask` prompts always receive keyboard focus first, then return it.
 Steering, stopping, and history reads execute immediately even during an active
 parent turn (remote tabs use `send_subagent_message`, `stop_subagent`,
 `get_subagent_history`, `get_workflows`, `stop_workflow`, `get_processes`,
-`stop_process`, `get_team`, and `get_team_session`).
+`get_team`, and `get_team_session`).
 
 ## Workflow and web tools
 
