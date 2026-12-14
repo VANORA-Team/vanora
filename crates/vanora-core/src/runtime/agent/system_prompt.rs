@@ -47,6 +47,7 @@ pub(crate) fn model_system_prompt(
     let workflow = visible_tools.offers_coordination("workflow");
     let board = visible_tools.offers_coordination("team_task_create");
     let link = visible_tools.offers_coordination("team_task_update");
+    let claim = visible_tools.offers_coordination("team_task_claim");
     let tools = &mut visible_tools.specs;
     let search = tools.iter().any(|tool| tool.name == "tool_search");
     let deferred = search && provider.supports_responses_search();
@@ -86,7 +87,10 @@ pub(crate) fn model_system_prompt(
                 );
             }
             if board && link && agent {
-                prompt.push_str(" Link delegated work to Team tasks.");
+                if claim {
+                    prompt.push_str(" Use team_task_claim for unowned tasks you take on.");
+                }
+                prompt.push_str(" Link delegated work to Team tasks you own.");
             }
             prompt.push_str(" Integrate and verify the user's full objective yourself.");
         }

@@ -41,6 +41,10 @@ pub(crate) const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
         "start a shared board to coordinate multiple repositories or workstreams, ownership, dependencies and integration checks",
     ),
     (
+        "team_task_claim",
+        "claim an unassigned Team task for this session before linking delegated work",
+    ),
+    (
         "team_session_list",
         "find independent teammates, workspaces, availability and how new sessions join",
     ),
@@ -544,7 +548,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             description: concat!(
                 "Start or extend the shared Team board, even alone. If unjoined, this registers you in the workspace Team. For independent sessions across repositories, users should first join the same named Team via /team join <name>.\n",
                 "Record interfaces, file boundaries and acceptance criteria in details. Create prerequisites first and pass their IDs in depends_on, including for integration and review. ",
-                "Tasks start pending and unowned. Claim or assign separately. Creation launches no work or isolated checkout.",
+                "Tasks start pending and unowned. Use team_task_claim to take one yourself. Creation launches no work or isolated checkout.",
             ).to_owned(),
             input_schema: json!({"type":"object","properties":{"title":{"type":"string","minLength":1},"details":{"type":"string"},"depends_on":{"type":"array","items":{"type":"string"}}},"required":["title"],"additionalProperties":false}),
             constrained_sampling: None,
@@ -553,8 +557,8 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         ToolSpec {
             name: "team_task_update".to_owned(),
             description: concat!(
-                "Assign owner by session ID or update progress. Assignment alone neither starts work nor checks dependencies. Message the owner separately.\n",
-                "Only the current task owner can link their own saved agent run via dispatch (taskId or individual child reference). This shares progress and results. Verify the deliverable before setting status to completed.",
+                "Send id and only the fields to change. Omit dispatch for ordinary updates. Use team_task_claim to take an unowned task yourself.\n",
+                "Assign owner by registered session ID. Check dependencies and message the owner separately. Only the existing owner can share their own saved agent run via dispatch (taskId or individual child reference). Verify the deliverable before marking completed.",
             ).to_owned(),
             input_schema: json!({"type":"object","properties":{"id":{"type":"string","minLength":1},"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]},"owner":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},"details":{"type":"string"},"dispatch":{"type":"string","minLength":1}},"required":["id"],"additionalProperties":false}),
             constrained_sampling: None,
@@ -562,7 +566,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "team_task_claim".to_owned(),
-            description: "Take ownership of a pending, unowned Team task once its dependencies are complete. Marks it in_progress for this session. Execute or delegate the work separately.".to_owned(),
+            description: "Claim a pending, unassigned Team task once its dependencies are complete. This session becomes the owner and the task moves to in_progress. Execute or delegate the work separately.".to_owned(),
             input_schema: json!({"type":"object","properties":{"id":{"type":"string","minLength":1}},"required":["id"],"additionalProperties":false}),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),

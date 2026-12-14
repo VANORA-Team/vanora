@@ -1854,7 +1854,14 @@ pub(crate) fn update_task(
         .with_context(|| format!("team task {id:?} was not found"))?;
     if let Some(dispatch) = dispatch {
         if task.owner.as_deref() != Some(dispatch.owner.as_str()) {
-            bail!("only the owner of team task {id:?} can link their delegated work");
+            if task.owner.is_none() {
+                bail!(
+                    "team task {id:?} is unowned. Use team_task_claim first, then link your work in a separate update"
+                );
+            }
+            bail!(
+                "only the current owner of team task {id:?} can link their delegated work. Check team_task_list before retrying"
+            );
         }
         if !task
             .dispatches

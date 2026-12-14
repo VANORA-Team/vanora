@@ -789,6 +789,42 @@ mod tests {
             )?;
             assert_eq!(loaded, [expected], "{query}");
         }
+
+        // Request-time guidance on the agent tool also competes for search results.
+        let provider = crate::runtime::provider::ProviderClient::new_with_model_record(
+            "openai".parse()?,
+            Some("openai-responses".parse()?),
+            ("gpt-6.3-astra", None),
+            "test-key".into(),
+            None,
+            None,
+            None,
+        )?;
+        let loaded = tool_result_message_with_details(
+            &ToolCall {
+                id: "find".into(),
+                name: "tool_search".into(),
+                input: Value::Null,
+                arguments_error: None,
+            },
+            String::new(),
+            false,
+            None,
+            serde_json::json!({"loaded":["team_task_create", "team_session_list", "team_task_update", "agent", "todo"]}),
+        );
+        let mut active = catalog.visible(&[loaded], &mcp, None);
+        crate::runtime::agent::model_system_prompt("", &mut active, &provider);
+        let names = active.specs.iter().map(|tool| tool.name.clone()).collect();
+        let (matches, loaded) = search_and_load_tools(
+            &serde_json::json!({"query":"team_task_update assign owner claim unassigned task","limit":3}),
+            &mut active.specs,
+            &names,
+            &catalog.deferred,
+        )?;
+        assert!(
+            loaded.iter().any(|name| name == "team_task_claim"),
+            "{matches}"
+        );
         Ok(())
     }
 }

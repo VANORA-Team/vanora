@@ -130,7 +130,8 @@ session reclamation.
   their next turn). User-sent messages via `/team message` or the sidebar write
   to Vanora's data directory directly.
 - A teammate who owns a board task can attach work it delegated with
-  `team_task_update({id, dispatch})`. Pass the reference of a whole dispatch or
+  `team_task_update({id, dispatch})`. Claim an unowned task first in a separate
+  call. Omit `dispatch` for ordinary updates. Pass the reference of a whole dispatch or
   one subagent. For workflows, link the child task ID reported by the
   workflow. The workflow's own `run_id` is not a dispatch reference.
   `team_task_list` shows linked subagents' progress, results and errors to

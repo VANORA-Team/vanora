@@ -2797,7 +2797,10 @@ fn run_team_task_tool(
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
             let task = team::create_task(&root, session_id, title, details, &depends_on)?;
-            Ok(format!("Created {}: {}", task.id, task.title))
+            Ok(format!(
+                "Created {}: {}. Use team_task_claim to take this task before linking your work.",
+                task.id, task.title
+            ))
         }
         "team_task_update" => {
             let id = field("id").context("team_task_update requires an id")?;
@@ -2815,7 +2818,8 @@ fn run_team_task_tool(
                         .context("this session has no subagent registry")?
                         .team_dispatch(reference, session_id)
                 })
-                .transpose()?;
+                .transpose()
+                .context("Omit dispatch for ordinary updates. To link work, verify the saved reference with task_get before retrying")?;
             let task = team::update_task(
                 &root,
                 id,
