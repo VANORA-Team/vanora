@@ -51,7 +51,7 @@ use crate::runtime::{
     model::{ToolCall, ToolSpec},
     permissions::{
         AutoReviewer, Boundary, DecisionAction, PermissionCall, ReviewDecision, ReviewRequest,
-        SessionPermissions, decide,
+        SandboxMode, SessionPermissions, decide,
     },
     tools::{self, ToolOutputEventEmitter, ToolResult},
 };
@@ -98,7 +98,6 @@ async fn authorize_action(
     input: Value,
     root: &std::path::Path,
     permissions: &SessionPermissions,
-    boundary: Boundary,
     interaction: Option<&InteractionClient>,
     session_allowed_tools: &mut HashSet<String>,
     cancellation: &CancellationToken,
@@ -107,6 +106,12 @@ async fn authorize_action(
     if permissions.approval_lifetime.is_cancelled() {
         bail!("the session's permission settings changed");
     }
+    if permissions.effective_sandbox_mode() == SandboxMode::ReadOnly {
+        bail!("the read-only session denies {tool_name}");
+    }
+    // Store updates persist beyond the script and model calls reach a provider.
+    // Both require authorization outside the script's sandbox.
+    let boundary = Boundary::OutsideSandbox;
     let permission_call = PermissionCall::new(tool_name, &input);
     let decision = decide(&permission_call, &permissions.context(boundary));
     match decision.action {
@@ -225,7 +230,6 @@ async fn authorize_model_call(
         input,
         root,
         permissions,
-        Boundary::OutsideSandbox,
         interaction,
         session_allowed_tools,
         cancellation,
@@ -253,12 +257,10 @@ async fn authorize_store_writes(
         input,
         root,
         permissions,
-        Boundary::InsideSandbox,
         interaction,
         session_allowed_tools,
         cancellation,
-        // Store writes stay inside the sandbox, so policy never turns them
-        // into review requests.
+        // Only the user can approve a pending store update.
         None,
     )
     .await

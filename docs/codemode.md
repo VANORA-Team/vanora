@@ -45,8 +45,9 @@ For multi-stage subagent orchestration (`agent`, `parallel`, `pipeline`,
   deletes a key; `load()` returns a deep copy). Limits are 256 Ki characters
   per serialized value and 1 Mi characters total. Writes from failed scripts
   are discarded. Persistent sessions save store state on the active branch for
-  resume and fork. Store writes are authorized separately (`read-only` rejects;
-  `ask` prompts once per session).
+  resume and fork. Store writes require separate authorization. Read-only and
+  Plan modes refuse updates. A session approval covers later updates unless
+  an explicit `ask` rule requires a new decision.
 
 ### Image generation
 

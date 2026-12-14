@@ -421,6 +421,66 @@ done
         assert!(!host.root.join("../blocked.txt").exists());
     }
 
+    // Store commits are independent of the nested file tool calls above.
+    #[tokio::test]
+    async fn store_updates_require_authorization_before_persisting() {
+        use crate::runtime::PermissionDecision;
+        let mut host = TestHost::new();
+        let mut session = TestSession::default();
+        let cancellation = CancellationToken::new();
+        let script = json!({"code":"store('counter', (load('counter') || 0) + 1)"});
+        for mode in [PermissionMode::ReadOnly, PermissionMode::Ask] {
+            let result = run_codemode(
+                &mut host,
+                &mut session,
+                script.clone(),
+                None,
+                mode,
+                &cancellation,
+            )
+            .await;
+            assert!(
+                result.is_error && session.store.is_empty(),
+                "{}",
+                result.content
+            );
+        }
+        let (client, mut receiver) = InteractionClient::channel();
+        let answer = async {
+            let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+                panic!("missing store request")
+            };
+            request
+                .respond(InteractionResponse::Permission(
+                    PermissionDecision::AllowSession,
+                ))
+                .unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            run_codemode(
+                &mut host,
+                &mut session,
+                script.clone(),
+                Some(&client),
+                PermissionMode::Ask,
+                &cancellation
+            ),
+            answer
+        );
+        assert!(!result.is_error, "{}", result.content);
+        let result = run_codemode(
+            &mut host,
+            &mut session,
+            script,
+            None,
+            PermissionMode::Ask,
+            &cancellation,
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(session.store["counter"], json!(2));
+    }
+
     #[tokio::test]
     async fn nested_tool_cancellation_stops_the_script() {
         set_codemode_worker_limit(16);
