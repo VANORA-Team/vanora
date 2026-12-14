@@ -30,6 +30,17 @@ pub(crate) fn lookup_names(call: &ToolCall) -> Vec<&str> {
     }
 }
 
+/// Providers can encode the forwarded object as JSON text inside the envelope.
+pub(crate) fn forwarded_arguments(input: &Value) -> Option<Value> {
+    match input.get("arguments")? {
+        Value::String(raw) => serde_json::from_str::<Value>(raw)
+            .ok()
+            .filter(Value::is_object),
+        object @ Value::Object(_) => Some(object.clone()),
+        _ => None,
+    }
+}
+
 /// Descriptions can vary without changing a tool's calling convention.
 fn fingerprint(tool: &ToolSpec, mcp: &McpClientManager) -> String {
     let mut schema = tool.input_schema.clone();
@@ -142,12 +153,8 @@ impl Discovery {
             self.0.get(name) == Some(&fingerprint(tool, mcp)),
             "No current schema for {name}. Run tool_search with select:{name} first"
         );
-        let input = match fields.get("arguments") {
-            Some(Value::String(raw)) => serde_json::from_str::<Value>(raw).ok(),
-            other => other.cloned(),
-        }
-        .filter(Value::is_object)
-        .context("Expected arguments to be a JSON object")?;
+        let input =
+            forwarded_arguments(&call.input).context("Expected arguments to be a JSON object")?;
         Ok(ToolCall {
             id: call.id.clone(),
             name: name.to_owned(),

@@ -1015,6 +1015,8 @@ async fn run_prompt_body(
                 queue,
                 cancellation,
                 steering: &steering,
+                via_tool_call: tool_specs.specs.iter().any(|tool| tool.name == "tool_call")
+                    && !tool_specs.specs.iter().any(|tool| tool.name == "agent"),
                 enabled,
             };
             if let Some(text) = Box::pin(recovery.run(messages)).await {

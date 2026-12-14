@@ -2761,14 +2761,14 @@ mod session_initialization_tests {
                 }
                 _ if last["tool_call_id"] == "search" => call_tool(
                     "batch",
-                    "agent",
-                    json!({
+                    "tool_call",
+                    json!({"name":"agent", "arguments":{
                         "tasks": [
                             {"agent":"explorer", "task":"finish lane", "isolation":"direct"},
                             {"agent":"explorer", "task":"stop lane", "isolation":"direct"},
                             {"agent":"worker", "task":"recover lane", "isolation":"direct"}
                         ]
-                    }),
+                    }}),
                 ),
                 _ => completion(json!({"content":"delegated"})),
             }

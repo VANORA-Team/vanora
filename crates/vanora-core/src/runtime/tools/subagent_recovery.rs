@@ -8,7 +8,7 @@ use crate::runtime::{
 
 // Foreground, workflow and background runs share a store. Only a successful
 // background delegation on this branch authorizes automatic continuation.
-fn background_assignment<'a>(messages: &'a [Message], reference: &str) -> Option<&'a Value> {
+fn background_assignment(messages: &[Message], reference: &str) -> Option<Value> {
     let (dispatch, _) = subagent_target(reference).ok()?;
     let mut assignment = None;
     let mut calls = &[][..];
@@ -20,7 +20,7 @@ fn background_assignment<'a>(messages: &'a [Message], reference: &str) -> Option
                 replay: Some(result),
                 is_error,
                 ..
-            } if result.tool_name == "agent" => {
+            } if matches!(result.tool_name.as_str(), "agent" | "tool_call") => {
                 let Some(target) = result.details.as_ref().and_then(|d| d["taskId"].as_str())
                 else {
                     continue;
@@ -28,13 +28,22 @@ fn background_assignment<'a>(messages: &'a [Message], reference: &str) -> Option
                 if target != reference && target != dispatch {
                     continue;
                 }
+                // The transcript pairs both sides under the provider's original name.
+                // Only an envelope targeting agent can establish a delegation.
                 let call = calls
                     .iter()
-                    .find(|call| call.id == *id && call.name == "agent")?;
-                if *is_error || call.input["background"] == false {
+                    .find(|call| call.id == *id && call.name == result.tool_name)?;
+                let input = match call.name.as_str() {
+                    "agent" => call.input.clone(),
+                    "tool_call" if call.input["name"] == "agent" => {
+                        crate::runtime::agent::deferred_tools::forwarded_arguments(&call.input)?
+                    }
+                    _ => continue,
+                };
+                if *is_error || input["background"] == false {
                     assignment = None;
-                } else if call.input.get("resume").is_none() {
-                    assignment = Some(&call.input);
+                } else if input.get("resume").is_none() {
+                    assignment = Some(input);
                 }
             }
             _ => {}
@@ -109,6 +118,7 @@ pub(crate) struct SubagentRecovery<'a> {
     pub cancellation: &'a CancellationToken,
     pub steering: &'a SteeringSignal,
     pub enabled: bool,
+    pub via_tool_call: bool,
 }
 
 impl SubagentRecovery<'_> {
@@ -143,6 +153,17 @@ impl SubagentRecovery<'_> {
             input: json!({"resume":reference,"background":true,"agentScope":input["agentScope"].as_str().unwrap_or("user")}),
             arguments_error: None,
         };
+        // Apply the current wrapper policy even if the original delegation was direct.
+        if self.via_tool_call {
+            let wrapper = ToolCall {
+                id: call.id.clone(),
+                name: "tool_call".into(),
+                input: json!({"name":"agent", "arguments":call.input}),
+                arguments_error: None,
+            };
+            authorize_without_wait(&wrapper, self.root, self.permissions, self.grants)?
+                .context("tool_call approval required")?;
+        }
         let authorized = authorize_without_wait(&call, self.root, self.permissions, self.grants)?
             .context("approval required")?;
         authorized
@@ -197,7 +218,7 @@ impl SubagentRecovery<'_> {
                 let Some(input) = background_assignment(messages, &reference) else {
                     continue;
                 };
-                let result = self.resume(&run, &reference, input).await;
+                let result = self.resume(&run, &reference, &input).await;
                 report.push(match result {
                 Ok(()) => format!("{reference} resumed. Do not duplicate its work."),
                 Err(error) => format!("{reference} deferred ({error}). Inspect with task_get before resuming or taking over."),
