@@ -1360,8 +1360,8 @@ mod desktop_tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn desktop_launch_rechecks_revocation_and_applies_only_the_granted_display() -> Result<()>
-    {
+    async fn linux_desktop_launch_rechecks_revocation_and_applies_only_the_granted_display()
+    -> Result<()> {
         let workspace = tempfile::tempdir()?;
         let executor = crate::runtime::LocalToolCommandExecutor::default();
         let lease = CancellationToken::new();
@@ -1413,7 +1413,7 @@ mod desktop_tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn desktop_takeover_terminates_only_a_launch_that_raced_pause() -> Result<()> {
+    async fn linux_desktop_takeover_terminates_only_a_launch_that_raced_pause() -> Result<()> {
         struct Executor {
             pause: CancellationToken,
             terminated: Mutex<Vec<String>>,

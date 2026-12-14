@@ -3,7 +3,7 @@
 use std::process::Command;
 
 #[test]
-fn reports_a_missing_wayland_session_bus() {
+fn linux_reports_a_missing_wayland_session_bus() {
     let directory = tempfile::tempdir().expect("create a test directory");
     let missing_bus = directory.path().join("missing-bus");
     let output = Command::new(env!("CARGO_BIN_EXE_vanora"))

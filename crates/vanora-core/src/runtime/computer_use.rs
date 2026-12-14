@@ -1384,7 +1384,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn windows_pipe_is_an_exclusive_test_desktop_endpoint() -> Result<()> {
+    fn windows_pipe_is_an_exclusive_test_desktop_endpoint_by_os() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let workspace = dunce::canonicalize(directory.path())?;
         let program = std::env::current_exe()?;

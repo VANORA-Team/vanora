@@ -493,7 +493,7 @@ async fn editor_approval_rejection_and_cancellation_leave_files_unchanged() {
 // against a trusted workspace so ordinary permission support cannot opt it in.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn editor_must_opt_in_to_review_additional_sandbox_permissions() {
+async fn linux_editor_must_opt_in_to_review_additional_sandbox_permissions() {
     let project = TempDir::new().unwrap();
     let home = TempDir::new().unwrap();
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

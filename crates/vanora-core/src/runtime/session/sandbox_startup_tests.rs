@@ -155,7 +155,7 @@ fn assert_refused_settings(workspace: &Path, path: &Path, cause: &str) {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn sandbox_opt_out_refuses_workspace_settings_and_aliases() -> anyhow::Result<()> {
+fn linux_sandbox_opt_out_refuses_workspace_settings_and_aliases() -> anyhow::Result<()> {
     use std::fs;
     use std::os::unix::fs::symlink;
 
@@ -188,7 +188,7 @@ fn sandbox_opt_out_refuses_workspace_settings_and_aliases() -> anyhow::Result<()
 
 #[cfg(target_os = "linux")]
 #[test]
-fn sandbox_opt_out_refuses_writable_or_hard_linked_settings() -> anyhow::Result<()> {
+fn linux_sandbox_opt_out_refuses_writable_or_hard_linked_settings() -> anyhow::Result<()> {
     use std::fs::{self, Permissions};
     use std::os::unix::fs::PermissionsExt;
 

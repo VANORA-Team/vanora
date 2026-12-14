@@ -336,7 +336,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn git_trust_is_scoped_to_the_named_root_or_parent() {
+    fn git_trust_is_scoped_to_the_named_root_or_parent_by_os() {
         let root = if cfg!(windows) {
             PathBuf::from(r"C:\Work\Repo")
         } else {

@@ -4,10 +4,31 @@ on:
   workflow_call:
 
 jobs:
-  workspace:
-    name: Workspace
-    runs-on: ubuntu-latest
+  tests:
+    name: ${{ matrix.suite }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        # Match OS modules and test names separately so ordinary words like
+        # "windows" in quota tests stay in Common. Tests with different
+        # assertions on each host use the _by_os suffix.
+        include:
+          - suite: Common
+            runner: ubuntu-latest
+            args: >-
+              -- --skip linux:: --skip linux_ --skip macos:: --skip macos_
+              --skip windows:: --skip windows_ --skip _by_os
+          - suite: Linux
+            runner: ubuntu-latest
+            args: '-- linux:: linux_ _by_os'
+          - suite: macOS
+            runner: macos-latest
+            args: '--lib -- macos:: macos_ _by_os'
+          - suite: Windows
+            runner: windows-latest
+            args: '--lib -- windows:: windows_ _by_os --test-threads=1'
     steps:
       - uses: actions/checkout@v7
         with:
@@ -16,34 +37,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install Bubblewrap
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap
-      - name: Test Vanora and the plugin SDK
-        run: cargo test --workspace --locked --no-fail-fast
-
-  platform:
-    name: ${{ matrix.platform }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macOS
-            runner: macos-latest
-          - platform: Windows
-            runner: windows-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: recursive
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Test macOS integration
-        if: runner.os == 'macOS'
-        run: cargo test --workspace --lib macos --locked
-      - name: Test Windows integration
-        if: runner.os == 'Windows'
-        run: cargo test --workspace --lib windows --locked -- --test-threads=1
+      - name: Run ${{ matrix.suite }} tests
+        run: cargo test --workspace --locked --no-fail-fast ${{ matrix.args }}

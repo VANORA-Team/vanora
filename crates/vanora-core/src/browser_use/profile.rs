@@ -471,7 +471,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn closing_waits_for_a_profile_file_to_unlock() {
+    fn windows_closing_waits_for_a_profile_file_to_unlock() {
         use std::{os::windows::fs::OpenOptionsExt, thread};
 
         let root = tempfile::tempdir().unwrap();

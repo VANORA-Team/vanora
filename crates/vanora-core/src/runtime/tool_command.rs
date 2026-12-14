@@ -2697,7 +2697,8 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn revoking_desktop_kills_the_process_group_after_the_launcher_exits() -> Result<()> {
+    async fn linux_revoking_desktop_kills_the_process_group_after_the_launcher_exits() -> Result<()>
+    {
         use std::os::unix::process::ExitStatusExt;
 
         let executor = LocalToolCommandExecutor::default();

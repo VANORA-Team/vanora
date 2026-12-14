@@ -2236,7 +2236,7 @@ mod tests {
     /// with a space names one file.
     #[cfg(windows)]
     #[tokio::test]
-    async fn cmd_command_values_keep_their_quotes() {
+    async fn windows_cmd_command_values_keep_their_quotes() {
         let directory = tempfile::tempdir().unwrap();
         let folder = directory.path().join("with space");
         std::fs::create_dir_all(&folder).unwrap();

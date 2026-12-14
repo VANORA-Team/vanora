@@ -2696,7 +2696,7 @@ async fn host_file_tools_enforce_sandbox_policy() -> anyhow::Result<()> {
 // leaking into the next command is observable.
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result<()> {
+async fn linux_rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::Result<()> {
     let project = TestProject::new();
     let home = project.1.canonicalize()?;
     let workspace = project.0.canonicalize()?;
