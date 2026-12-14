@@ -9,13 +9,12 @@ use ratatui::{
 use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(test)]
-use crate::widgets::ansi::SgrState;
-#[cfg(test)]
 use crate::wrap_text;
 use crate::{
     grapheme_width, parse_osc8_sequence, terminal_escape_sequence_len,
-    widgets::ansi::{link_parts, sgr_params},
+    widgets::ansi::{SgrState, link_parts, sgr_params},
 };
+use vanora_core::ansi::{sequence_len, unterminated_len};
 
 /// The row an empty transcript slot paints.
 pub(crate) static EMPTY_LINE: Line<'static> = Line {
@@ -446,11 +445,52 @@ fn row_line(mut glyphs: &[Glyph<'_>], links: &[Link<'_>], join: Option<bool>) ->
 ///
 /// The SGR state carries across the newlines: a styled segment can wrap a line break, the way the
 /// pickers and the login panel style their header together with the separator newline before it.
-#[cfg(test)] // The frozen ANSI oracle ingests its rows with it.
+///
+/// The frozen oracle compares cells, so its ingest fills the colours a sequence never set with
+/// `Color::Reset`; the transcript path leaves them unset and patches its row colour over them.
+#[cfg(test)]
 pub(crate) fn from_ansi(text: &str) -> Vec<Line<'static>> {
     let mut sgr = SgrState::default();
     text.split('\n')
-        .map(|row| line_from_ansi(row, &mut sgr))
+        .map(|row| {
+            let mut line = line_from_ansi(row, &mut sgr);
+            for span in &mut line.spans {
+                span.style.fg = span.style.fg.or(Some(Color::Reset));
+                span.style.bg = span.style.bg.or(Some(Color::Reset));
+            }
+            line
+        })
+        .collect()
+}
+
+/// One terminal row with the styles its escape sequences asked for, over `base`.
+///
+/// `base` is the colour the row would have with no sequence at all, so a child that colours
+/// nothing keeps the card's own token and a child that colours a diff shows its red and green.
+/// The style lands on the spans rather than on the line: a card frames its rows by copying their
+/// spans, and a line style would not survive that.
+pub(crate) fn ansi_line(text: &str, base: Style) -> Line<'static> {
+    let mut sgr = SgrState::default();
+    patch_row(line_from_ansi(text, &mut sgr), base)
+}
+
+/// `line` with `base` filling every style field its spans leave unset.
+///
+/// `Style::patch` lets its argument win, so the row's own colours stay on top of the base.
+pub(crate) fn patch_row(mut line: Line<'static>, base: Style) -> Line<'static> {
+    for span in &mut line.spans {
+        span.style = base.patch(span.style);
+    }
+    line
+}
+
+/// `text` split at every newline, with each row's escape sequences applied.
+///
+/// A row that ends in a carriage return came from a CRLF pair, so the carriage return is dropped
+/// rather than painted as the row's last cell.
+pub(crate) fn ansi_rows(text: &str, base: Style) -> Vec<Line<'static>> {
+    text.split('\n')
+        .map(|row| ansi_line(row.strip_suffix('\r').unwrap_or(row), base))
         .collect()
 }
 
@@ -491,10 +531,9 @@ pub(crate) fn to_ansi(lines: &[Line<'static>]) -> String {
     out
 }
 
-#[cfg(test)]
 fn has_osc8_close(mut rest: &str) -> bool {
     while !rest.is_empty() {
-        if let Some(len) = terminal_escape_sequence_len(rest) {
+        if let Some(len) = sequence_len(rest) {
             let (sequence, tail) = rest.split_at(len);
             if matches!(parse_osc8_sequence(sequence), Some(None)) {
                 return true;
@@ -508,15 +547,16 @@ fn has_osc8_close(mut rest: &str) -> bool {
     false
 }
 
-#[cfg(test)]
+/// The spans of one terminal row: SGR sequences style the runs, OSC 8 sequences open links, and
+/// every other sequence is zero-width.
 fn line_from_ansi(text: &str, sgr: &mut SgrState) -> Line<'static> {
     let mut spans = Vec::new();
     let mut run = String::new();
-    let mut run_style = sgr.style();
+    let mut run_style = sgr.patch();
     let mut open_link: Option<String> = None;
     let mut rest = text;
     while !rest.is_empty() {
-        if let Some(len) = terminal_escape_sequence_len(rest) {
+        if let Some(len) = sequence_len(rest) {
             let (sequence, tail) = rest.split_at(len);
             rest = tail;
             match parse_osc8_sequence(sequence) {
@@ -541,6 +581,12 @@ fn line_from_ansi(text: &str, sgr: &mut SgrState) -> Line<'static> {
             }
             continue;
         }
+        // An escape that opens no complete sequence is a chunk boundary, not text: drop what the
+        // unfinished sequence left behind instead of painting its parameter bytes.
+        if rest.starts_with('\x1b') {
+            rest = &rest[unterminated_len(rest)..];
+            continue;
+        }
 
         let grapheme = rest
             .graphemes(true)
@@ -559,20 +605,25 @@ fn line_from_ansi(text: &str, sgr: &mut SgrState) -> Line<'static> {
             ));
             continue;
         }
-        let current_style = sgr.style();
+        let current_style = sgr.patch();
         if run.is_empty() {
             run_style = current_style;
         } else if current_style != run_style {
             push_run(&mut spans, &mut run, run_style, open_link.as_deref());
             run_style = current_style;
         }
-        run.push_str(grapheme);
+        // A control character has no cell of its own: it becomes the replacement mark the other
+        // display paths use, so a caller can still see that something was there.
+        if grapheme.chars().any(char::is_control) {
+            run.push(char::REPLACEMENT_CHARACTER);
+        } else {
+            run.push_str(grapheme);
+        }
     }
     push_run(&mut spans, &mut run, run_style, open_link.as_deref());
     line(spans)
 }
 
-#[cfg(test)]
 fn push_run(
     spans: &mut Vec<Span<'static>>,
     run: &mut String,

@@ -1,8 +1,9 @@
-//! ANSI parsing for the hyperlink cells and the frozen oracle copies.
+//! ANSI parsing for the transcript rows, the hyperlink cells and the frozen oracle copies.
 //!
-//! `text::wrap_lines` reads a hyperlink cell back out of a span, and the oracle copies of the ANSI
-//! painter ingest whole rows with the SGR table below, so one escape parameter means the same style
-//! on either path.
+//! `text::ansi_line` reads a command's own SGR sequences out of its output, `text::wrap_lines`
+//! reads a hyperlink cell back out of a span, and the oracle copies of the ANSI painter ingest
+//! whole rows with the SGR table below, so one escape parameter means the same style on every
+//! path.
 
 use ratatui::style::{Color, Modifier, Style};
 /// The `\x1b[...m` parameters, or `None` for any other escape sequence.
@@ -64,6 +65,19 @@ impl SgrState {
             .fg(self.fg.unwrap_or(Color::Reset))
             .bg(self.bg.unwrap_or(Color::Reset))
             .add_modifier(self.modifiers)
+    }
+
+    /// The style the emitted sequences asked for, leaving every field they never set unset.
+    ///
+    /// [`Self::style`] materializes `Color::Reset` so the frozen oracle can compare cells. A
+    /// transcript span is patched over the colour of the row it sits on instead, so output nobody
+    /// coloured keeps that row's theme token rather than falling back to the terminal default.
+    pub(crate) fn patch(self) -> Style {
+        Style {
+            fg: self.fg,
+            bg: self.bg,
+            ..Style::new().add_modifier(self.modifiers)
+        }
     }
 
     pub(crate) fn apply(&mut self, params: &str) {

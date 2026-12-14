@@ -451,14 +451,8 @@ pub(super) fn collapsed_bash_preview(
         .rev()
         .flatten()
         .skip(omitted_lines - earlier_rows)
-        .map(|line| {
-            let text = line
-                .spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>();
-            styled_row(style, text)
-        })
+        // The row keeps the colours the command asked for; `style` is what it falls back to.
+        .map(|line| text::patch_row(line, style))
         .collect::<Vec<_>>();
     let notice = (omitted_lines > 0)
         .then(|| format!("... ({omitted_lines} earlier lines, {tool_details_key} to expand)"));
@@ -466,13 +460,16 @@ pub(super) fn collapsed_bash_preview(
 }
 
 /// One row of bash output as the collapsed preview wraps it.
+///
+/// The row keeps the SGR styles the command wrote, so a coloured diff previews as a diff; the
+/// escape sequences themselves never reach a span.
 fn bash_logical_row(row: &str) -> Line<'static> {
-    text::line(vec![text::span(Style::new(), sanitize_terminal_text(row))])
+    text::ansi_line(row, Style::new())
 }
 
 /// How many rows [`bash_logical_row`] of `row` wraps to at `width`.
 ///
-/// A printable ASCII row sanitizes to itself and is one column per byte, so a short one is a
+/// A printable ASCII row carries no sequence and is one column per byte, so a short one is a
 /// single row without building it.
 fn bash_visual_row_count(row: &str, width: usize) -> usize {
     if row.len() <= width.max(1) && row.bytes().all(|byte| (0x20..0x7f).contains(&byte)) {

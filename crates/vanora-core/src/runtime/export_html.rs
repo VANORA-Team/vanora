@@ -1393,40 +1393,20 @@ fn push_ansi_text(html: &mut String, text: &str) {
         match bytes[index] {
             0x1b => {
                 push_styled_text(html, &text[run_start..index], style);
-                index += 1;
-                match bytes.get(index) {
-                    Some(b'[') => {
-                        index += 1;
-                        let parameters_start = index;
-                        while index < bytes.len() && !(0x40..=0x7e).contains(&bytes[index]) {
-                            index += 1;
+                // Only SGR changes the exported style; every other sequence is zero-width.
+                match crate::ansi::sequence_len(&text[index..]) {
+                    Some(len) => {
+                        let sequence = &text[index..index + len];
+                        if let Some(parameters) = sequence
+                            .strip_prefix("\x1b[")
+                            .and_then(|body| body.strip_suffix('m'))
+                        {
+                            apply_sgr(parameters, &mut style);
                         }
-                        if index < bytes.len() {
-                            if bytes[index] == b'm' {
-                                apply_sgr(&text[parameters_start..index], &mut style);
-                            }
-                            index += 1;
-                        }
+                        index += len;
                     }
-                    Some(b']') => {
-                        index += 1;
-                        while index < bytes.len() {
-                            if bytes[index] == 0x07 {
-                                index += 1;
-                                break;
-                            }
-                            if bytes[index] == 0x1b && bytes.get(index + 1) == Some(&b'\\') {
-                                index += 2;
-                                break;
-                            }
-                            index += 1;
-                        }
-                    }
-                    Some(_) => {
-                        let rest = &text[index..];
-                        index += rest.chars().next().map_or(1, char::len_utf8);
-                    }
-                    None => {}
+                    // An unterminated sequence carries no text of its own: drop what is left.
+                    None => index += crate::ansi::unterminated_len(&text[index..]),
                 }
                 run_start = index;
             }
@@ -1891,7 +1871,7 @@ mod tests {
         let entry = tool_result_entry(
             None,
             "bash",
-            "\u{1b}[31mred\u{1b}[0m \u{1b}[1;32mbold green\u{1b}[0m \u{1b}]0;secret-title\u{7}plain",
+            "\u{1b}[31mred\u{1b}[0m \u{1b}[1;32mbold green\u{1b}(B\u{1b}[m\u{1b}]0;secret-title\u{7}\u{1b}Pq#0;2;0;0;0\u{1b}\\plain",
             Value::Null,
         );
         let html = render_snapshot(vec![entry]);
@@ -1902,6 +1882,10 @@ mod tests {
         assert!(html.contains("ansi-fg-green"));
         assert!(html.contains("plain"));
         assert!(!html.contains("secret-title"));
+        // A charset designer is one sequence: its final byte is not text, and a control string
+        // takes its payload with it.
+        assert!(!html.contains("Bplain"));
+        assert!(!html.contains("q#0;2;0;0;0"));
         assert!(html.contains("<pre class=\"tool-output shell-output\">"));
     }
 
@@ -1990,8 +1974,9 @@ mod tests {
             Value::Null,
         );
         let html = render_snapshot(vec![entry]);
+        // The escape before the wide character is not a sequence: only itself is dropped.
         assert!(!html.contains('\u{1b}'));
-        assert!(html.contains("beforeafter"));
+        assert!(html.contains("before中after"));
         assert!(html.contains("red"));
         assert!(html.contains("ok"));
     }

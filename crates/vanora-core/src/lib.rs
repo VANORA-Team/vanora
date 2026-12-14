@@ -1,5 +1,6 @@
 //! Vanora sessions, tools, plugins, and network services.
 
+pub mod ansi;
 pub mod browser_use;
 pub mod computer_use;
 pub mod im;
@@ -21,18 +22,11 @@ pub use computer_use as desktop;
 pub use remote as client;
 
 /// Replace terminal control characters in untrusted multiline text.
+///
+/// A terminal escape sequence is dropped whole: its parameter bytes are not text, so a child's
+/// colour codes never reach a grid as `[31m`. Everything else keeps the layout the callers need:
+/// tabs become three columns, a CRLF pair is one line feed, and any other control character is
+/// replaced so the caller can see that something was there.
 pub fn sanitize_terminal_text(text: &str) -> String {
-    let mut clean = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            // Expand tabs before wrapping so the displayed columns match Teahouse's layout.
-            '\t' => clean.push_str("   "),
-            '\r' if chars.as_str().starts_with('\n') => continue,
-            '\n' => clean.push('\n'),
-            ch if ch.is_control() => clean.push(char::REPLACEMENT_CHARACTER),
-            ch => clean.push(ch),
-        }
-    }
-    clean
+    ansi::strip(text).into_owned()
 }

@@ -182,6 +182,22 @@ fn finished_bash_block_paints_pis_box_and_status() {
         truncated_text.contains("Output truncated. Full output unavailable: disk full"),
         "{truncated_text}"
     );
+
+    // A command that colours a row keeps that colour, and the sequence itself stays out of the
+    // cells instead of leaving its parameter bytes behind.
+    let coloured = BashBlock {
+        output: "\u{1b}[32m+added\u{1b}[m plain\n".to_owned(),
+        ..truncated_without_file
+    };
+    let rows = bash_block_rows(&coloured, 40, false, "ctrl+o");
+    let painted = strip_ansi(&crate::widgets::text::to_ansi(&rows));
+    assert!(painted.contains("+added plain"), "{painted}");
+    assert!(
+        rows.iter().flat_map(|line| &line.spans).any(|span| {
+            span.content == "+added" && span.style.fg == Some(ratatui::style::Color::Indexed(2))
+        }),
+        "the row keeps the colour the command asked for"
+    );
 }
 
 #[test]

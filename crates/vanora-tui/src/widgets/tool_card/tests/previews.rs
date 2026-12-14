@@ -189,7 +189,7 @@ fn collapsed_bash_preview_matches_wrapping_every_row() {
     let wrap_every_row = |output: &str, width: usize| {
         let rows = output
             .lines()
-            .map(|row| text::line(vec![text::span(Style::new(), sanitize_terminal_text(row))]))
+            .map(|row| text::ansi_line(row, Style::new()))
             .collect::<Vec<_>>();
         let visual = text::wrap_lines(&rows, width);
         let omitted = visual.len().saturating_sub(5);
@@ -224,6 +224,50 @@ fn collapsed_bash_preview_matches_wrapping_every_row() {
             );
         }
     }
+}
+
+/// A command that colours its own output (`cargo fmt --check` paints its diff red and green) has
+/// to paint those rows in those colours, and the escape sequences that carry them are framing: a
+/// row must keep neither the sequence nor the parameter bytes a per-character reading leaves.
+#[test]
+fn bash_card_paints_a_coloured_diff_without_its_escape_codes() {
+    init_test_theme();
+    let output = "\u{1b}[31m-    }\n\u{1b}(B\u{1b}[m\u{1b}[32m+        \"symlink\" => std::os::unix::fs::symlink(\n\u{1b}(B\u{1b}[m\u{1b}[32m+            \"/etc/hostname\",\n";
+    let detail = with_output(
+        tool_detail("bash", json!({"command": "cargo fmt --all -- --check"})),
+        output,
+    );
+    let rows = render(&detail, false, false, 100, None, "Ctrl+O");
+    let added = "+        \"symlink\" => std::os::unix::fs::symlink(";
+
+    assert_eq!(
+        card_texts(&rows),
+        [
+            "$ cargo fmt --all -- --check",
+            "-    }",
+            added,
+            "+            \"/etc/hostname\",",
+            ""
+        ]
+    );
+    let colour_of = |row: &str| {
+        rows.iter()
+            .flat_map(|line| &line.spans)
+            .find(|span| span.content == row)
+            .expect("the row is painted")
+            .style
+            .fg
+    };
+    assert_eq!(
+        colour_of("-    }"),
+        Some(ratatui::style::Color::Indexed(1)),
+        "the removed row keeps the red the command asked for"
+    );
+    assert_eq!(
+        colour_of(added),
+        Some(ratatui::style::Color::Indexed(2)),
+        "the added row keeps the green the command asked for"
+    );
 }
 #[test]
 fn bash_card_ends_with_pis_timer_line() {

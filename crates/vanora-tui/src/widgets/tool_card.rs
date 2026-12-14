@@ -516,7 +516,7 @@ fn collapsed(
         output_lines
             .iter()
             .take(3)
-            .map(|line| styled_row(output_style, sanitize_terminal_text(line)))
+            .map(|line| text::ansi_line(line, output_style))
             .collect::<Vec<_>>()
     };
     let patch = patch_details(detail);
@@ -694,10 +694,7 @@ fn full_body(
                 &format!("[{label}: {}]", sanitize_single_line(&detail.name)),
             );
             rows.newline();
-            rows.push_styled(
-                theme::fg(output_color(detail)),
-                &sanitize_terminal_text(&cleaned),
-            );
+            rows.push_lines(text::ansi_rows(&cleaned, theme::fg(output_color(detail))));
             rows.newline();
         }
     }
@@ -1069,7 +1066,7 @@ fn push_expanded_result(detail: &ToolCallDetails, rows: &mut Rows) {
         if output.is_empty() {
             return;
         }
-        rows.push_styled(output_style, &sanitize_terminal_text(output));
+        rows.push_lines(text::ansi_rows(output, output_style));
         rows.newline();
     };
     match detail.name.as_str() {

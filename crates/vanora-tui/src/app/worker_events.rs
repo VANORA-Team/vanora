@@ -1975,6 +1975,7 @@ mod tests {
         let text = &app.transcript.text;
         assert!(!text.contains('\x1b'));
         assert!(!text.contains('\x07'));
-        assert!(text.contains("Keep\u{fffd}]52;c;AAAA\u{fffd} \u{fffd}[31mclean\nline 2"));
+        // A clipboard write and a colour are whole sequences: only their text survives.
+        assert!(text.contains("Keep clean\nline 2"));
     }
 }

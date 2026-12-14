@@ -58,8 +58,8 @@ pub(crate) fn bash_block_rows(
         format!("$ {}", sanitize_single_line(&block.command)),
     );
     let mut rows = Vec::new();
-    let output = sanitize_terminal_text(&block.output);
-    let lines = output.lines().collect::<Vec<_>>();
+    // The rows keep the colours the command asked for; every escape sequence stays out of them.
+    let lines = block.output.lines().collect::<Vec<_>>();
     let hidden = lines.len().saturating_sub(20);
     let visible = if expanded {
         lines.as_slice()
@@ -67,10 +67,7 @@ pub(crate) fn bash_block_rows(
         &lines[lines.len().saturating_sub(20)..]
     };
     for line in visible {
-        rows.push(text::line(vec![text::span(
-            theme::fg("muted"),
-            (*line).to_owned(),
-        )]));
+        rows.push(text::ansi_line(line, theme::fg("muted")));
     }
     if hidden > 0 {
         rows.push(text::line(vec![text::span(
