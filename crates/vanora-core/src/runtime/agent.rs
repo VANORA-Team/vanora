@@ -846,12 +846,7 @@ async fn run_prompt_body(
         // permission change and before rendering any nested declarations.
         let sandbox_review = interaction.is_some_and(InteractionClient::supports_sandbox_review);
         catalog.apply_sandbox_tools(permissions, sandbox_review);
-        let mut tool_specs = catalog.visible(
-            messages,
-            mcp,
-            subagent_config.codemode_inline_budget,
-            goal.active().is_some(),
-        );
+        let mut tool_specs = catalog.visible(messages, mcp, subagent_config.codemode_inline_budget);
         let mut turn_tool_mask = None;
         // The team is read at every turn: the agent may have joined one during the run.
         if let Some(queue) = queue
@@ -1060,12 +1055,7 @@ async fn run_prompt_body(
                 }
                 return Ok(RunPromptOutcome::NoResponse);
             }
-            tool_specs = catalog.visible(
-                messages,
-                mcp,
-                subagent_config.codemode_inline_budget,
-                goal.active().is_some(),
-            );
+            tool_specs = catalog.visible(messages, mcp, subagent_config.codemode_inline_budget);
             if let Some(mask) = &turn_tool_mask {
                 mask.apply(&mut tool_specs.specs);
             }

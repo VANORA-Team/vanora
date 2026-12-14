@@ -864,7 +864,6 @@ impl AgentSession {
             &self.messages,
             &self.mcp,
             self.subagent_config.codemode_inline_budget,
-            self.goal.active().is_some(),
         ))
     }
 
