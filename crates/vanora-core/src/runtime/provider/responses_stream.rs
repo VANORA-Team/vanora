@@ -11,7 +11,7 @@ use super::{
     },
     responses_common::{
         PartialToolCall, emit_tool_call_start, event_index, finish_partial_response_tool_calls,
-        merge_partial_tool_call, response_tool_call, set_final_text,
+        is_client_tool_call, merge_partial_tool_call, response_tool_call, set_final_text,
     },
 };
 use crate::runtime::{
@@ -151,10 +151,7 @@ impl ResponseStream {
                 let Some(item) = payload.get("item") else {
                     return Ok(());
                 };
-                if matches!(
-                    item.get("type").and_then(Value::as_str),
-                    Some("function_call" | "custom_tool_call")
-                ) {
+                if is_client_tool_call(item) {
                     let index = event_index(&payload, label)?;
                     let partial = self.partial_calls.entry(index).or_default();
                     merge_partial_tool_call(
@@ -359,7 +356,7 @@ impl ResponseStream {
                 self.completed_indexes.insert(index);
                 if let Some(item) = payload.get("item") {
                     match item.get("type").and_then(Value::as_str) {
-                        Some("function_call" | "custom_tool_call") => {
+                        _ if is_client_tool_call(item) => {
                             let partial = self.partial_calls.remove(&index);
                             let call = match response_tool_call(
                                 item,
@@ -636,5 +633,94 @@ fn normalized_codex_status(status: Option<&str>) -> Option<&str> {
             status
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn responses_stream_tool_search_call_becomes_a_tool_search_tool_call() {
+        let context = ProviderCallContext {
+            provider: "openai".into(),
+            api: "openai-responses".into(),
+            model: "gpt-5".into(),
+        };
+        let mut stream = ResponseStream::new(&BTreeMap::new(), &context, None);
+        let mut seen = Vec::new();
+        for event in [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "type": "tool_search_call",
+                    "call_id": "call_search",
+                    "execution": "client",
+                    "status": "in_progress"
+                }
+            }),
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "tool_search_call",
+                    "id": "tsc_1",
+                    "call_id": "call_search",
+                    "execution": "client",
+                    "status": "completed",
+                    "arguments": {"query": "browser navigate", "limit": 3}
+                }
+            }),
+            json!({
+                "type": "response.completed",
+                "response": {"id": "resp_1", "status": "completed", "output": [{}]}
+            }),
+        ] {
+            stream
+                .consume(
+                    event,
+                    &mut |_| panic!("tool search is not assistant text"),
+                    &mut |event| {
+                        seen.push(event);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        }
+        let completion = stream.finish().completion;
+        assert_eq!(completion.stop_reason.as_deref(), Some("toolUse"));
+        assert_eq!(completion.tool_calls.len(), 1);
+        let call = &completion.tool_calls[0];
+        assert_eq!(call.name, "tool_search");
+        assert_eq!(call.id, "call_search");
+        assert_eq!(call.input, json!({"query": "browser navigate", "limit": 3}));
+        assert!(call.arguments_error.is_none());
+        let start = seen
+            .iter()
+            .find_map(|event| match event {
+                AssistantStreamEvent::ToolCallStart { id, name, .. } => {
+                    Some((id.as_str(), name.as_str()))
+                }
+                _ => None,
+            })
+            .expect("tool search start event");
+        assert_eq!(start, ("call_search", "tool_search"));
+        let end = seen
+            .iter()
+            .find_map(|event| match event {
+                AssistantStreamEvent::ToolCallEnd {
+                    id,
+                    name,
+                    arguments,
+                    ..
+                } => Some((id, name, arguments)),
+                _ => None,
+            })
+            .expect("tool search end event");
+        assert_eq!(end.0, "call_search");
+        assert_eq!(end.1, "tool_search");
+        assert_eq!(end.2, &json!({"query": "browser navigate", "limit": 3}));
     }
 }

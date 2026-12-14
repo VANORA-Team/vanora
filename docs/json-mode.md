@@ -339,6 +339,12 @@ directory for configuration, credentials, and sessions.
   routing key across children of the same role in one parent session.
   `supportsForkPromptCache` allows branches with inherited history to reuse
   the parent's key. Each branch and child keeps its own conversation ID.
+- **Responses tool discovery** can use `supportsToolSearch` for deferred
+  declarations or `supportsNativeToolSearch` for client-executed native searches.
+  `supportsAdditionalTools` together with `supportsMidConvoSystemMessages`
+  sends declarations in the conversation. Set `supportsToolRemoval` or
+  `supportsToolRedefinition` to `false` on routes that only accept additions.
+  Enable these flags only after checking every upstream route for the model.
 - **Responses Lite** is selected automatically for WebSocket requests to
   the official ChatGPT Codex endpoint when the model is marked for Lite in
   the [Codex 0.177.3 model catalog](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json).

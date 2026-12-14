@@ -66,8 +66,7 @@ pub struct AgentSession {
     /// Runtime overrides are scoped by provider and never persisted to sessions.
     pub(crate) runtime_provider_overrides: HashMap<String, RuntimeProviderOverrides>,
     pub(crate) background_subagents: BackgroundSubagentManager,
-    /// Prompt and tool loadout declared on the previous turn, used to emit
-    /// mid-conversation updates when either changes.
+    /// The previous model and tool loadout, used to detect tool changes.
     pub(crate) mid_convo_state: agent::MidConvoState,
     configured_prompt_cache_key: Option<String>,
     pub(crate) request_options: ProviderRequestOptions,
@@ -1362,10 +1361,10 @@ impl AgentSession {
             .fetch_add(1, Ordering::Relaxed);
         let context =
             agent::context_projection(&self.messages, identity, &self.retry_excluded_messages);
-        let tool_specs = self.model_tool_specs().ok()?;
+        let mut tool_specs = self.model_tool_specs().ok()?;
         let system_prompt = agent::model_system_prompt(
             &self.system_prompt_with_skills(),
-            &tool_specs,
+            &mut tool_specs,
             &self.provider,
         );
         let tokens = provider::estimate::estimate_context_tokens(
@@ -1471,8 +1470,8 @@ impl AgentSession {
         } else {
             with_skills
         };
-        let tools = self.model_tool_specs()?;
-        let base = agent::model_system_prompt(&base, &tools, &self.provider);
+        let mut tools = self.model_tool_specs()?;
+        let base = agent::model_system_prompt(&base, &mut tools, &self.provider);
         let mut system_prompt = active_system_prompt(&base, &self.permission);
         agent::append_sandbox_capabilities(
             &mut system_prompt,

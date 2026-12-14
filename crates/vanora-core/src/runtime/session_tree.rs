@@ -615,6 +615,7 @@ impl AgentSession {
         self.queue.reset_background_input();
         self.queue.clear_queue();
         self.messages.clear();
+        self.mid_convo_state = agent::MidConvoState::default();
         self.retry_excluded_messages.clear();
         self.goal = GoalState::default();
         self.todos = TodoState::default();

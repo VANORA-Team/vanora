@@ -1494,10 +1494,10 @@ impl AgentSession {
             for message in self.mcp.take_diagnostics() {
                 sink(AgentEvent::Warning { message })?;
             }
-            let tool_specs = self.model_tool_specs()?;
+            let mut tool_specs = self.model_tool_specs()?;
             let system_prompt = agent::model_system_prompt(
                 &self.system_prompt_with_skills(),
-                &tool_specs,
+                &mut tool_specs,
                 &self.provider,
             );
             let persistence = self.persistence.as_ref();

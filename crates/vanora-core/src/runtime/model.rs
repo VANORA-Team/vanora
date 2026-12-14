@@ -389,6 +389,29 @@ pub(crate) fn developer_turn_text(text: &str) -> String {
 }
 
 impl Message {
+    /// A successful search stores the names it unlocked alongside its visible result.
+    pub(crate) fn loaded_tools(&self) -> Option<&[Value]> {
+        let Self::ToolResult {
+            is_error: false,
+            replay: Some(result),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if result.tool_name != "tool_search" || result.is_error {
+            return None;
+        }
+        Some(
+            result
+                .details
+                .as_ref()?
+                .get("loaded")?
+                .as_array()?
+                .as_slice(),
+        )
+    }
+
     /// Return the server-assigned author of a user turn, when recorded.
     pub(crate) fn author(&self) -> Option<&crate::protocol::MessageAuthor> {
         match self {

@@ -409,17 +409,26 @@ impl WebSocketRequest<'_> {
             0,
             None,
         );
-        let response_items = response_assistant_input_items(ResponseAssistantInputItemsParams {
-            provider,
-            api,
-            model,
-            message_index: self.message_index,
-            text: &completion.text,
-            tool_calls: &completion.tool_calls,
-            replay: Some(&replay),
-            grammar_tool_input_properties: self.grammar,
-        })
-        .ok()?;
+        let mut response_items =
+            response_assistant_input_items(ResponseAssistantInputItemsParams {
+                provider,
+                api,
+                model,
+                message_index: self.message_index,
+                text: &completion.text,
+                tool_calls: &completion.tool_calls,
+                replay: Some(&replay),
+                grammar_tool_input_properties: self.grammar,
+            })
+            .ok()?;
+        if self.body["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|t| t["type"] == "tool_search"))
+        {
+            for item in &mut response_items {
+                super::responses_tools::native_search_call(item);
+            }
+        }
         // Never elide a prefix when a server item has no transcript representation.
         (item_count == response_items.len()).then(|| Continuation {
             request_body: self.body.clone(),

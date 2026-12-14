@@ -370,7 +370,8 @@ impl Runtime {
             .tool_runtime
             .permissions
             .apply_sandbox_tools(&mut tool_specs.specs, false);
-        let base = agent::model_system_prompt(&self.system_prompt, &tool_specs, &state.provider);
+        let base =
+            agent::model_system_prompt(&self.system_prompt, &mut tool_specs, &state.provider);
         let mut system_prompt = active_system_prompt(&base, &state.tool_runtime.permissions);
         agent::append_sandbox_capabilities(
             &mut system_prompt,

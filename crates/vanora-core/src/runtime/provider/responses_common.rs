@@ -247,6 +247,14 @@ pub(super) fn event_index(payload: &Value, label: &str) -> Result<usize> {
         .with_context(|| format!("{label} event is missing a valid output_index"))
 }
 
+/// Server-executed searches are observations, never a request to invoke a local tool.
+pub(super) fn is_client_tool_call(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some("function_call" | "custom_tool_call")
+    ) || (item["type"] == "tool_search_call" && item["execution"] == "client")
+}
+
 pub(super) fn merge_partial_tool_call(
     partial: &mut PartialToolCall,
     item: &Value,
@@ -255,6 +263,10 @@ pub(super) fn merge_partial_tool_call(
 ) -> Result<()> {
     if let Some(value) = item.get("call_id").and_then(Value::as_str) {
         partial.call_id = value.to_owned();
+    }
+    if item["type"] == "tool_search_call" {
+        partial.name = "tool_search".to_owned();
+        return Ok(());
     }
     if let Some(value) = item.get("id").and_then(Value::as_str) {
         partial.item_id = value.to_owned();
@@ -323,6 +335,21 @@ pub(super) fn response_tool_call(
                 .filter(|id| !id.is_empty())
         })
         .with_context(|| format!("{label} {call_kind} is missing call_id"))?;
+    if item["type"] == "tool_search_call" {
+        // Tool search uses the call id alone and supplies structured arguments.
+        let arguments = item.get("arguments").filter(|args| !args.is_null());
+        let (input, arguments_error) = match arguments {
+            Some(Value::String(text)) => parse_tool_call_arguments(text),
+            Some(value) => normalize_tool_call_arguments(value.clone()),
+            None => parse_tool_call_arguments(partial.map_or("", |call| &call.arguments)),
+        };
+        return Ok(ToolCall {
+            id: call_id.to_owned(),
+            name: "tool_search".into(),
+            input,
+            arguments_error,
+        });
+    }
     let name = item
         .get("name")
         .and_then(Value::as_str)

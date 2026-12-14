@@ -331,23 +331,7 @@ fn restored_tool_search_names(messages: &[Message]) -> Vec<&str> {
     let mut names = Vec::new();
     let mut seen = HashSet::new();
     for message in messages {
-        let Message::ToolResult {
-            is_error: false,
-            replay: Some(replay),
-            ..
-        } = message
-        else {
-            continue;
-        };
-        if replay.tool_name != "tool_search" || replay.is_error {
-            continue;
-        }
-        let Some(loaded) = replay
-            .details
-            .as_ref()
-            .and_then(|details| details.get("loaded"))
-            .and_then(Value::as_array)
-        else {
+        let Some(loaded) = message.loaded_tools() else {
             continue;
         };
         for name in loaded

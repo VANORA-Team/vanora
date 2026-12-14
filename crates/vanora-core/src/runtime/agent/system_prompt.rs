@@ -40,27 +40,48 @@ pub(crate) fn append_model_identity(prompt: &mut String, provider: &ProviderClie
 
 pub(crate) fn model_system_prompt(
     base: &str,
-    visible_tools: &RequestTools,
+    visible_tools: &mut RequestTools,
     provider: &ProviderClient,
 ) -> String {
-    let has = |name| visible_tools.specs.iter().any(|tool| tool.name == name);
-    let delegation = has("agent") || has("workflow") || has("list_agents");
-    let mut prompt = if delegation {
-        base.to_owned()
-    } else {
-        crate::runtime::subagents::strip_subagent_catalog(base)
+    let tools = &mut visible_tools.specs;
+    let search = tools.iter().any(|tool| tool.name == "tool_search");
+    let deferred = search && provider.supports_responses_search();
+    // Tool-specific guidance belongs to the first declaration that can use it.
+    // Rebuilding it from the current catalog also respects revocation on resume.
+    let delegation = tools
+        .iter_mut()
+        .find(|t| matches!(t.name.as_str(), "agent" | "workflow" | "list_agents"));
+    let mut prompt = match delegation {
+        Some(_) if !deferred => base.to_owned(),
+        tool => {
+            if let Some(tool) = tool
+                && let Some((_, rest)) = base.split_once("<available_subagents>")
+                && let Some((catalog, _)) = rest.split_once("</available_subagents>")
+            {
+                tool.description.push_str("\n\n<available_subagents>");
+                tool.description.push_str(catalog);
+                tool.description.push_str("</available_subagents>");
+            }
+            crate::runtime::subagents::strip_subagent_catalog(base)
+        }
     };
-    if base.starts_with(default_system_prompt()) && has("tool_search") {
+    if base.starts_with(default_system_prompt()) && search {
         prompt.push_str("\n\nThe session catalog describes additional capabilities, including different ways to carry out parts of a request. Matching deferred tools become callable on the next model request.");
     }
-    if has("codemode") && !visible_tools.codemode_prompt.is_empty() {
-        prompt.push_str("\n\n<codemode>\n");
-        prompt.push_str(&visible_tools.codemode_prompt);
-        prompt.push_str("\n</codemode>");
-    }
-    if has(crate::runtime::html_preview::TOOL_NAME) {
-        prompt.push_str("\n\n");
-        prompt.push_str(crate::runtime::html_preview::VISUALIZE_SKILL);
+    for tool in tools {
+        let target = if deferred {
+            &mut tool.description
+        } else {
+            &mut prompt
+        };
+        if tool.name == "codemode" && !visible_tools.codemode_prompt.is_empty() {
+            target.push_str("\n\n<codemode>\n");
+            target.push_str(&visible_tools.codemode_prompt);
+            target.push_str("\n</codemode>");
+        } else if tool.name == crate::runtime::html_preview::TOOL_NAME {
+            target.push_str("\n\n");
+            target.push_str(crate::runtime::html_preview::VISUALIZE_SKILL);
+        }
     }
     prompt.push_str("\n\n");
     prompt.push_str(NO_IDLE_WAITING);

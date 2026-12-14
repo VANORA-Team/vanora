@@ -30,9 +30,7 @@ use super::responses_common::{
 };
 use super::responses_stream::{ResponseStream, StreamResult};
 use super::sse::{SseFramer, SseFraming, join_data_lines};
-use crate::runtime::tool_sampling::{
-    resolve_grammar_constrained_sampling, resolve_grammar_tool_input_properties,
-};
+use crate::runtime::tool_sampling::resolve_grammar_tool_input_properties;
 use crate::runtime::{
     AssistantStreamEvent, ClientIdentity, ProviderCallContext, ProviderHttpMethod,
     ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
@@ -319,47 +317,18 @@ impl OpenAiCodexResponsesProvider {
         let supports_strict_mode = model_compat
             .and_then(|compat| compat.get("supportsStrictMode").and_then(Value::as_bool))
             .unwrap_or(true);
-        let tool_support = super::openai::responses_tool_support(model_compat);
-        let initial_tools = super::initial_tool_loadout(tools, options.mid_convo.as_deref());
-        let request_tools = match tool_support {
-            super::openai::ResponsesToolSupport::Changes => &[][..],
-            super::openai::ResponsesToolSupport::Additions => initial_tools.as_slice(),
-            super::openai::ResponsesToolSupport::None => tools,
-        };
-        let tool_definitions = codex_tool_definitions(
-            request_tools,
-            supports_strict_mode,
-            supports_openai_grammar_tools,
-        )?;
-        if tool_support == super::openai::ResponsesToolSupport::Changes && !initial_tools.is_empty()
-        {
-            input.insert(
-                0,
-                json!({
-                    "type": "additional_tools",
-                    "role": "developer",
-                    "tools": codex_tool_definitions(
-                        &initial_tools,
-                        supports_strict_mode,
-                        supports_openai_grammar_tools,
-                    )?
-                }),
-            );
+        let tool_definitions = super::responses_tools::ToolReplay {
+            provider: "openai-codex",
+            model: &self.model,
+            compat: model_compat,
+            instruction_role,
+            options: super::openai::ResponsesToolOptions {
+                supports_strict_mode,
+                supports_openai_grammar_tools,
+                default_strict_marker: codex_default_strict_marker(),
+            },
         }
-        if let Some(updates) = options.mid_convo.as_ref() {
-            super::openai::append_mid_convo_items(
-                &mut input,
-                instruction_role,
-                &self.model,
-                model_compat,
-                updates,
-                super::openai::ResponsesToolOptions {
-                    supports_strict_mode,
-                    supports_openai_grammar_tools,
-                    default_strict_marker: codex_default_strict_marker(),
-                },
-            )?;
-        }
+        .render(&mut input, 0, messages, tools, options.mid_convo.as_deref())?;
         let request_effort_baseline =
             request_effort_baseline(&mut input, configuration_update_effort.as_deref());
 
@@ -558,47 +527,18 @@ impl OpenAiCodexResponsesProvider {
             .and_then(|compat| compat.get("supportsStrictMode"))
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let tool_support = super::openai::responses_tool_support(model_compat);
-        let initial_tools = super::initial_tool_loadout(tools, options.mid_convo.as_deref());
-        let request_tools = match tool_support {
-            super::openai::ResponsesToolSupport::Changes => &[][..],
-            super::openai::ResponsesToolSupport::Additions => initial_tools.as_slice(),
-            super::openai::ResponsesToolSupport::None => tools,
-        };
-        let tool_definitions = codex_tool_definitions(
-            request_tools,
-            supports_strict_mode,
-            supports_openai_grammar_tools,
-        )?;
-        if tool_support == super::openai::ResponsesToolSupport::Changes && !initial_tools.is_empty()
-        {
-            input.insert(
-                0,
-                json!({
-                    "type": "additional_tools",
-                    "role": "developer",
-                    "tools": codex_tool_definitions(
-                        &initial_tools,
-                        supports_strict_mode,
-                        supports_openai_grammar_tools,
-                    )?
-                }),
-            );
+        let tool_definitions = super::responses_tools::ToolReplay {
+            provider: "openai-codex",
+            model: &self.model,
+            compat: model_compat,
+            instruction_role,
+            options: super::openai::ResponsesToolOptions {
+                supports_strict_mode,
+                supports_openai_grammar_tools,
+                default_strict_marker: codex_default_strict_marker(),
+            },
         }
-        if let Some(updates) = options.mid_convo.as_ref() {
-            super::openai::append_mid_convo_items(
-                &mut input,
-                instruction_role,
-                &self.model,
-                model_compat,
-                updates,
-                super::openai::ResponsesToolOptions {
-                    supports_strict_mode,
-                    supports_openai_grammar_tools,
-                    default_strict_marker: codex_default_strict_marker(),
-                },
-            )?;
-        }
+        .render(&mut input, 0, messages, tools, options.mid_convo.as_deref())?;
         let request_effort_baseline =
             request_effort_baseline(&mut input, configuration_update_effort.as_deref());
         // This control is sent only with the compaction request; it is not
@@ -2015,47 +1955,6 @@ fn codex_default_strict_marker() -> Value {
     Value::Bool(false)
 }
 
-fn codex_tool_definitions(
-    tools: &[ToolSpec],
-    supports_strict_mode: bool,
-    supports_openai_grammar_tools: bool,
-) -> Result<Vec<Value>> {
-    tools
-        .iter()
-        .map(|tool| {
-            let (parameters, strict) = super::openai::resolve_json_schema_tool_sampling(
-                tool,
-                supports_strict_mode,
-                codex_default_strict_marker(),
-            )?;
-            if let Some(grammar) =
-                resolve_grammar_constrained_sampling(tool, supports_openai_grammar_tools)?
-            {
-                return Ok(json!({
-                    "type": "custom",
-                    "name": tool.name,
-                    "description": tool.description,
-                    "format": {
-                        "type": "grammar",
-                        "syntax": grammar.syntax,
-                        "definition": grammar.definition
-                    }
-                }));
-            }
-            let mut definition = json!({
-                "type": "function",
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": parameters
-            });
-            if let Some(strict) = strict {
-                definition["strict"] = strict;
-            }
-            Ok(definition)
-        })
-        .collect()
-}
-
 fn codex_grammar_call_ids<'a>(
     messages: impl IntoIterator<Item = &'a Message>,
     grammar_tool_input_properties: &BTreeMap<String, String>,
@@ -2795,7 +2694,13 @@ mod tests {
         }
 
         let builtins = crate::runtime::tools::definitions();
-        let definitions = codex_tool_definitions(&builtins, true, true).expect("built-in tools");
+        let definitions = super::super::openai::responses_tool_definitions(
+            &builtins,
+            true,
+            true,
+            codex_default_strict_marker(),
+        )
+        .expect("built-in tools");
         let edit = definitions
             .iter()
             .find(|definition| definition["name"] == "edit")

@@ -24,6 +24,7 @@ mod radius_config;
 pub mod request;
 mod responses_common;
 mod responses_stream;
+mod responses_tools;
 mod responses_websocket;
 pub(crate) mod retry;
 mod sse;
@@ -1250,6 +1251,17 @@ impl ProviderClient {
             )
     }
 
+    pub(crate) fn supports_responses_search(&self) -> bool {
+        matches!(
+            self.api,
+            ChatApi::OpenAiResponses
+                | ChatApi::AzureOpenAiResponses
+                | ChatApi::OpenAiCodexResponses
+        ) && openai::responses_tool_support(
+            self.model_record().and_then(|model| model.compat.as_ref()),
+        ) != openai::ResponsesToolSupport::None
+    }
+
     pub(crate) fn model_record(&self) -> Option<&ModelRecord> {
         self.model_record.as_deref()
     }
@@ -1523,8 +1535,19 @@ impl ProviderClient {
                 .as_ref()
                 .is_some_and(|updates| !updates.is_empty())
         {
-            let updates = effective_options.mid_convo.take().unwrap_or_default();
+            let mut updates = effective_options.mid_convo.take().unwrap_or_default();
             folded_system = fold_mid_convo(system, &updates);
+            // Client tool search uses a result item, independent of developer messages.
+            if self.supports_responses_search()
+                && updates.iter().all(|update| update.tools_removed.is_empty())
+            {
+                updates.retain(|update| !update.tools_added.is_empty());
+                for update in &mut updates {
+                    update.text.clear();
+                    update.sections.clear();
+                }
+                effective_options.mid_convo = (!updates.is_empty()).then_some(updates);
+            }
             folded_system.as_str()
         } else {
             system
@@ -2206,6 +2229,16 @@ mod tests {
         tools: &[crate::runtime::model::ToolSpec],
         options: ProviderRequestOptions,
     ) -> (Value, BTreeMap<String, String>) {
+        capture_history(api, compat, tools, options, &[Message::User("go".into())]).await
+    }
+
+    async fn capture_history(
+        api: ChatApi,
+        compat: Value,
+        tools: &[crate::runtime::model::ToolSpec],
+        options: ProviderRequestOptions,
+        history: &[Message],
+    ) -> (Value, BTreeMap<String, String>) {
         let (client, transport) = configured_client_with_compat(api, compat);
         let options = ProviderRequestOptions {
             http_transport: Some(transport.clone()),
@@ -2215,7 +2248,7 @@ mod tests {
         let mut on_event = |_: AssistantStreamEvent| Ok(());
         let _ = client
             .complete_with_stream_events(
-                &[Message::User("go".to_owned())],
+                history,
                 "base system",
                 tools,
                 &options,
@@ -2557,6 +2590,187 @@ mod tests {
         }
     }
 
+    // A replay made from a saved session has no in-memory tool delta. The request
+    // must still start with exactly the same system prompt and declarations.
+    #[tokio::test]
+    async fn search_guidance_preserves_the_request_prefix_across_resume_and_fork() -> Result<()> {
+        use crate::runtime::{
+            AgentSession, SessionForkPosition, SessionStore,
+            classifier::test_support::{MockResponse, MockTransport},
+            session_tree::branch_navigation_tests::run_config,
+        };
+        let dir = tempfile::tempdir()?;
+        let store = SessionStore::project(dir.path());
+        let mut config = run_config(dir.path());
+        let mut model = configured_model(ChatApi::OpenAiResponses);
+        model.id = config.model.clone();
+        model.provider = config.provider.id().into();
+        model.compat = Some(
+            json!({"supportsMidConvoSystemMessages":true,"supportsNativeToolSearch":true,"supportsForkPromptCache":true}),
+        );
+        config.provider = config.provider.with_discovered_models(vec![model]);
+        let response = |item: Value| {
+            MockResponse::new(
+                200,
+                format!(
+                    "data: {}\n\ndata: {}\n\n",
+                    json!({"type":"response.output_item.done","output_index":0,"item":item}),
+                    json!({"type":"response.completed","response":{"status":"completed","output":[item]}})
+                ),
+            )
+        };
+        let answer = || {
+            response(
+                json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}),
+            )
+        };
+        let transport = MockTransport::with_responses(vec![
+            response(
+                json!({"type":"tool_search_call","execution":"client","call_id":"search","arguments":{"query":"agent"}}),
+            ),
+            answer(),
+            answer(),
+            answer(),
+            answer(),
+        ]);
+        config.request_options.http_transport = Some(transport.clone());
+        let mut session = AgentSession::create(config.clone(), store.clone())?;
+        let id = session.session_id().unwrap();
+        session.prompt("find agent".into(), &mut |_| Ok(())).await?;
+        drop(session);
+        let mut session = AgentSession::resume(config.clone(), store, id)?;
+        session.prompt("continue".into(), &mut |_| Ok(())).await?;
+        let fork = session.fork_session(None, SessionForkPosition::At).await?;
+        session.prompt("branch".into(), &mut |_| Ok(())).await?;
+        session.new_session(Some(&fork.session_id.to_string()))?;
+        session.prompt("fresh".into(), &mut |_| Ok(())).await?;
+        let first = transport.request_body(0);
+        assert_eq!(first["prompt_cache_key"], id.to_string());
+        let mut previous = first["input"].as_array().unwrap().clone();
+        for turn in 1..=3 {
+            let body = transport.request_body(turn);
+            let input = body["input"].as_array().unwrap();
+            assert!(
+                input.starts_with(&previous),
+                "prefix changed on turn {turn}"
+            );
+            assert_eq!(body["tools"], first["tools"]);
+            assert_eq!(body.to_string().matches("<available_subagents>").count(), 1);
+            assert_eq!(body["prompt_cache_key"], id.to_string());
+            previous = input.clone();
+        }
+        assert_ne!(fork.session_id, id);
+        assert_eq!(
+            transport.request_body(4)["prompt_cache_key"],
+            session.session_id().unwrap().to_string()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn responses_search_replays_at_discovery_after_the_delta_expires() {
+        let search = tool("tool_search", "Find tools");
+        let added = tool("inspect", "Inspect");
+        let call = crate::runtime::model::ToolCall {
+            id: "call_lookup".into(),
+            name: "tool_search".into(),
+            input: json!({"query":"inspect"}),
+            arguments_error: None,
+        };
+        let history = [Message::User("go".into()),
+            Message::Assistant { text: String::new(), tool_calls: vec![call], usage: None, stop_reason: Some("toolUse".into()), response_id: None, replay: None },
+            Message::ToolResult { id:"call_lookup".into(), content:"loaded".into(), is_error:false,
+                replay:Some(serde_json::from_value(json!({"toolCallId":"call_lookup","toolName":"tool_search","details":{"loaded":["inspect"]},"content":[],"timestamp":1,"isError":false})).unwrap()) },
+            Message::User("continue".into())];
+        for compat in [
+            json!({"supportsToolSearch":true}),
+            json!({"supportsNativeToolSearch":true}),
+            json!({"supportsAdditionalTools":true,"supportsMidConvoSystemMessages":true}),
+        ] {
+            let native = compat["supportsNativeToolSearch"] == true;
+            let additional = compat["supportsAdditionalTools"] == true;
+            let mut previous = Vec::new();
+            let mut initial = None;
+            let tools = [search.clone(), added.clone()];
+            for n in [1, 3, 4] {
+                let options = ProviderRequestOptions {
+                    mid_convo: (n == 3).then(|| {
+                        vec![MidConvoUpdate {
+                            tools_added: vec![pi_tool_definition(&added)],
+                            ..Default::default()
+                        }]
+                    }),
+                    ..Default::default()
+                };
+                let (body, _) = capture_history(
+                    ChatApi::OpenAiResponses,
+                    compat.clone(),
+                    &tools[..if n == 1 { 1 } else { 2 }],
+                    options,
+                    &history[..n],
+                )
+                .await;
+                assert_eq!(
+                    &body["tools"],
+                    initial.get_or_insert_with(|| body["tools"].clone())
+                );
+                let input = body["input"].as_array().unwrap();
+                assert!(input.starts_with(&previous));
+                if n > 1 && additional {
+                    let batch = input
+                        .iter()
+                        .position(|v| {
+                            v["type"] == "additional_tools" && v["tools"][0]["name"] == "inspect"
+                        })
+                        .expect("discovery batch");
+                    assert_eq!(input[batch - 1]["role"], "developer");
+                    assert_eq!(
+                        input
+                            .iter()
+                            .filter(|v| v["type"] == "additional_tools")
+                            .count(),
+                        2
+                    );
+                } else if n > 1 {
+                    let outputs = input
+                        .iter()
+                        .filter(|v| v["type"] == "tool_search_output")
+                        .collect::<Vec<_>>();
+                    assert_eq!(outputs.len(), 1);
+                    assert_eq!(outputs[0]["tools"][0]["name"], "inspect");
+                    if native {
+                        assert_eq!(body["tools"][0]["type"], "tool_search");
+                        assert_eq!(outputs[0]["call_id"], "call_lookup");
+                        assert_eq!(input[2]["type"], "tool_search_call");
+                        assert_eq!(input[2]["arguments"], json!({"query":"inspect"}));
+                    }
+                }
+                previous = input.clone();
+            }
+            // Restoring a search result cannot restore a revoked tool.
+            let (body, _) = capture_history(
+                ChatApi::OpenAiResponses,
+                compat,
+                std::slice::from_ref(&search),
+                ProviderRequestOptions::default(),
+                &history,
+            )
+            .await;
+            assert!(!body.to_string().contains(r#""name":"inspect""#));
+            if native {
+                assert!(
+                    body["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|item| item["type"] == "tool_search_output"
+                            && item["call_id"] == "call_lookup"
+                            && item["tools"] == json!([]))
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn responses_models_with_native_tool_changes_declare_initial_tools_in_place() {
         let compat = json!({
@@ -2570,6 +2784,23 @@ mod tests {
             tools_added: vec![pi_tool_definition(&added)],
             ..Default::default()
         };
+        // Tool discovery can be supported independently of developer messages.
+        let (body, _) = capture_request(
+            ChatApi::OpenAiResponses,
+            json!({"supportsToolSearch": true}),
+            &[base.clone(), added.clone()],
+            ProviderRequestOptions {
+                mid_convo: Some(vec![update.clone()]),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(body["tools"][0]["name"], "base");
+        let output = body["input"].as_array().unwrap().last().unwrap();
+        assert_eq!(output["type"], "tool_search_output");
+        assert_eq!(output["tools"][0]["name"], "added");
+        assert_eq!(output["tools"][0]["defer_loading"], true);
         for api in [ChatApi::OpenAiResponses, ChatApi::AzureOpenAiResponses] {
             let (body, _) = capture_request(
                 api,
@@ -2608,6 +2839,55 @@ mod tests {
                 .get(batch.wrapping_sub(1))
                 .expect("incremental tools notice");
             assert_eq!(notice["role"], "developer");
+        }
+
+        // A replacement must have one effective schema, even on a full replay.
+        // Only a route accepting removals can receive an unavailability notice.
+        for (additional, changes) in [(true, true), (true, false), (false, false)] {
+            let mut replacement = tool("base", "New schema");
+            replacement.input_schema =
+                json!({"type":"object","properties":{"new_arg":{"type":"integer"}}});
+            let (body, _) = capture_request(
+                ChatApi::OpenAiResponses,
+                json!({"supportsMidConvoSystemMessages":true, "supportsAdditionalTools":additional,
+                    "supportsToolRemoval":changes, "supportsToolRedefinition":changes}),
+                &[added.clone(), replacement.clone()],
+                ProviderRequestOptions {
+                    mid_convo: Some(vec![MidConvoUpdate {
+                        tools_added: vec![pi_tool_definition(&replacement)],
+                        tools_removed: vec!["base".into(), "revoked".into()],
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let input = body["input"].as_array().unwrap();
+            let definitions = std::iter::once(&body)
+                .chain(input)
+                .filter_map(|item| item["tools"].as_array())
+                .flatten()
+                .collect::<Vec<_>>();
+            assert_eq!(definitions.len(), 2, "{body}");
+            let current = definitions.iter().find(|d| d["name"] == "base").unwrap();
+            assert_eq!(
+                current["parameters"]["properties"]["new_arg"]["type"],
+                "integer"
+            );
+            assert!(!definitions.iter().any(|d| d["name"] == "revoked"));
+            assert_eq!(
+                input.iter().any(|item| item["content"]
+                    .as_str()
+                    .is_some_and(|v| v.contains("revoked"))),
+                changes
+            );
+            assert_eq!(
+                input
+                    .iter()
+                    .filter(|item| item["type"] == "additional_tools")
+                    .count(),
+                usize::from(additional) + usize::from(changes)
+            );
         }
     }
 

@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 use super::callbacks::{StreamEventCallback, TextCallback};
 use super::responses_common::{
     PartialToolCall, emit_tool_call_start, event_index, finish_partial_response_tool_calls,
-    merge_partial_tool_call, prepare_responses_messages, response_tool_call, set_final_text,
+    is_client_tool_call, merge_partial_tool_call, prepare_responses_messages, response_tool_call,
+    set_final_text,
 };
 use super::retry;
 use super::sse::{SseFramer, SseFraming, data_line_values, join_data_lines};
@@ -115,27 +116,7 @@ impl AzureOpenAiResponsesProvider {
         let supports_strict_mode = model_compat
             .and_then(|compat| compat.get("supportsStrictMode").and_then(Value::as_bool))
             .unwrap_or(true);
-        let tool_support = super::openai::responses_tool_support(model_compat);
-        let initial_tools = super::initial_tool_loadout(tools, options.mid_convo.as_deref());
-        let request_tools = match tool_support {
-            super::openai::ResponsesToolSupport::Changes => &[][..],
-            super::openai::ResponsesToolSupport::Additions => initial_tools.as_slice(),
-            super::openai::ResponsesToolSupport::None => tools,
-        };
         let mut input = Vec::with_capacity(replay_messages.len() + 1);
-        if tool_support == super::openai::ResponsesToolSupport::Changes && !initial_tools.is_empty()
-        {
-            input.push(json!({
-                "type": "additional_tools",
-                "role": "developer",
-                "tools": super::openai::responses_tool_definitions(
-                    &initial_tools,
-                    supports_strict_mode,
-                    supports_openai_grammar_tools,
-                    json!(false),
-                )?
-            }));
-        }
         if !system.is_empty() {
             input.push(json!({"role": instruction_role, "content": system}));
         }
@@ -224,29 +205,20 @@ impl AzureOpenAiResponsesProvider {
             }
         }
 
-        let tool_definitions = super::openai::responses_tool_definitions(
-            request_tools,
-            supports_strict_mode,
-            supports_openai_grammar_tools,
-            json!(false),
-        )?;
-
+        let tool_definitions = super::responses_tools::ToolReplay {
+            provider: "azure",
+            model: &self.model,
+            compat: model_compat,
+            instruction_role,
+            options: super::openai::ResponsesToolOptions {
+                supports_strict_mode,
+                supports_openai_grammar_tools,
+                default_strict_marker: json!(false),
+            },
+        }
+        .render(&mut input, 0, messages, tools, options.mid_convo.as_deref())?;
         let (base_url, api_version) = azure_request_config(self, options)?;
         let deployment = azure_request_deployment(self, options);
-        if let Some(updates) = options.mid_convo.as_ref() {
-            super::openai::append_mid_convo_items(
-                &mut input,
-                instruction_role,
-                &self.model,
-                model_compat,
-                updates,
-                super::openai::ResponsesToolOptions {
-                    supports_strict_mode,
-                    supports_openai_grammar_tools,
-                    default_strict_marker: json!(false),
-                },
-            )?;
-        }
         let endpoint = responses_endpoint(&base_url, &api_version)?;
         let mut request_body = json!({
             "model": deployment,
@@ -366,10 +338,7 @@ impl AzureOpenAiResponsesProvider {
                                         text_signature: None,
                                     })
                                 });
-                            } else if matches!(
-                                output_type,
-                                Some("function_call" | "custom_tool_call")
-                            ) {
+                            } else if is_client_tool_call(item) {
                                 let index = event_index(&payload, RESPONSES_LABEL)?;
                                 let partial = partial_calls.entry(index).or_default();
                                 merge_partial_tool_call(
@@ -553,7 +522,7 @@ impl AzureOpenAiResponsesProvider {
                         let index = event_index(&payload, RESPONSES_LABEL)?;
                         if let Some(item) = payload.get("item") {
                             match item.get("type").and_then(Value::as_str) {
-                                Some("function_call" | "custom_tool_call") => {
+                                _ if is_client_tool_call(item) => {
                                     let partial = partial_calls.remove(&index);
                                     let call = match response_tool_call(
                                         item,

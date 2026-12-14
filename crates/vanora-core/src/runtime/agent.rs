@@ -79,33 +79,23 @@ use crate::runtime::{
     tools,
 };
 
-/// Prompt and tool loadout declared to the provider on the previous turn.
-///
-/// pi-ai derives this from the transcript's system messages; Vanora keeps it on the
-/// session instead, so a resumed session starts without a previous declaration and
-/// emits no update on its first turn.
+/// The last tool loadout belongs to one session and provider. System instructions
+/// already travel in full with each request and must never be repeated as a delta.
 #[derive(Default)]
 pub(crate) struct MidConvoState {
     identity: Option<(String, String, String)>,
-    pub(crate) system_prompt: Option<String>,
     pub(crate) tools: Vec<Value>,
 }
 
-/// Compare the current prompt and tool loadout with the previous declaration and
+/// Compare the current tool loadout with the previous declaration and
 /// return the update to send at this point in the conversation, if anything changed.
 fn mid_convo_updates(
     state: &mut MidConvoState,
     identity: (&str, &str, &str),
-    system_prompt: &str,
     tools: &[ToolSpec],
 ) -> Option<Vec<MidConvoUpdate>> {
     let declarations = tools.iter().map(pi_tool_definition).collect::<Vec<_>>();
-    let prompt_changed = state
-        .system_prompt
-        .as_ref()
-        .is_some_and(|previous| previous != system_prompt);
     let previous_tools = std::mem::replace(&mut state.tools, declarations.clone());
-    state.system_prompt = Some(system_prompt.to_owned());
 
     // A newly selected model receives a full declaration. Replaying the
     // previous model's delta would duplicate the prompt and could hide tools.
@@ -122,14 +112,11 @@ fn mid_convo_updates(
         ));
         return None;
     }
-    if !prompt_changed && previous_tools == declarations {
+    if previous_tools == declarations {
         return None;
     }
 
     let mut update = MidConvoUpdate::default();
-    if prompt_changed {
-        update.text = system_prompt.to_owned();
-    }
     let name_of = |declaration: &Value| {
         declaration
             .get("name")
@@ -945,7 +932,7 @@ async fn run_prompt_body(
                 turn_tool_mask = Some(mask);
             }
         }
-        let make_system_prompt = |tools: &RequestTools, goal: &GoalState| {
+        let make_system_prompt = |tools: &mut RequestTools, goal: &GoalState| {
             let mut prompt = model_system_prompt(base_system_prompt, tools, provider);
             if session_permissions.is_some() {
                 prompt = crate::runtime::session::active_system_prompt(&prompt, permissions);
@@ -974,7 +961,7 @@ async fn run_prompt_body(
             }
             prompt
         };
-        let mut system_prompt_buf = make_system_prompt(&tool_specs, goal);
+        let mut system_prompt_buf = make_system_prompt(&mut tool_specs, goal);
         let system_prompt = system_prompt_buf.as_str();
         if cancellation.is_cancelled() {
             return finish_cancelled(
@@ -1059,7 +1046,7 @@ async fn run_prompt_body(
             if let Some(mask) = &turn_tool_mask {
                 mask.apply(&mut tool_specs.specs);
             }
-            system_prompt_buf = make_system_prompt(&tool_specs, goal);
+            system_prompt_buf = make_system_prompt(&mut tool_specs, goal);
             control.begin_request(goal);
         }
         let mut tool_specs = tool_specs.specs;
@@ -1215,12 +1202,8 @@ async fn run_prompt_body(
         let retry_response = RetryResponseObserver::default();
         let mut private_tool_stream_blocks = HashSet::new();
         if pending_mid_convo.is_none() {
-            pending_mid_convo = mid_convo_updates(
-                mid_convo_state,
-                (provider_id, api, model_id),
-                effective_system_prompt.as_ref(),
-                &tool_specs,
-            );
+            pending_mid_convo =
+                mid_convo_updates(mid_convo_state, (provider_id, api, model_id), &tool_specs);
         }
         let mut observed_request_options =
             request_options_with_response_observer(request_options, retry_response.clone());

@@ -414,51 +414,24 @@ impl OpenAiProvider {
             .and_then(|compat| compat.get("supportsStrictMode"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let tool_support = responses_tool_support(self.compat.as_ref());
-        let initial_tools = super::initial_tool_loadout(tools, options.mid_convo.as_deref());
-        // Pi declares every tool in `additional_tools` items when the model accepts
-        // in-place tool changes, so the top-level list stays empty. Without native
-        // changes the initial loadout keeps its usual top-level position.
-        let request_tools = match tool_support {
-            ResponsesToolSupport::Changes => &[][..],
-            ResponsesToolSupport::Additions => initial_tools.as_slice(),
-            ResponsesToolSupport::None => tools,
-        };
-        let tool_definitions = responses_tool_definitions(
-            request_tools,
-            supports_strict_mode,
-            supports_openai_grammar_tools,
-            json!(false),
+        let tool_definitions = super::responses_tools::ToolReplay {
+            provider: &self.provider,
+            model: &self.model,
+            compat: self.compat.as_ref(),
+            instruction_role,
+            options: super::openai::ResponsesToolOptions {
+                supports_strict_mode,
+                supports_openai_grammar_tools,
+                default_strict_marker: json!(false),
+            },
+        }
+        .render(
+            &mut input,
+            initial_tools_index,
+            messages,
+            tools,
+            options.mid_convo.as_deref(),
         )?;
-        if tool_support == ResponsesToolSupport::Changes && !initial_tools.is_empty() {
-            input.insert(
-                initial_tools_index,
-                json!({
-                    "type": "additional_tools",
-                    "role": "developer",
-                    "tools": responses_tool_definitions(
-                        &initial_tools,
-                        supports_strict_mode,
-                        supports_openai_grammar_tools,
-                        json!(false),
-                    )?
-                }),
-            );
-        }
-        if let Some(updates) = options.mid_convo.as_ref() {
-            append_mid_convo_items(
-                &mut input,
-                instruction_role,
-                &self.model,
-                self.compat.as_ref(),
-                updates,
-                ResponsesToolOptions {
-                    supports_strict_mode,
-                    supports_openai_grammar_tools,
-                    default_strict_marker: json!(false),
-                },
-            )?;
-        }
         if options.responses_compaction == Some(ResponsesCompactionMode::Explicit) {
             input.push(json!({"type": "compaction_trigger"}));
         }
@@ -1448,7 +1421,7 @@ fn response_tool_input_item(params: ResponseToolInputItemParams<'_>) -> Result<V
     }
 }
 
-fn split_response_replay_tool_call_id<'a>(
+pub(super) fn split_response_replay_tool_call_id<'a>(
     provider: &str,
     id: &'a str,
 ) -> (&'a str, Option<&'a str>) {
@@ -1657,6 +1630,9 @@ pub(super) fn responses_tool_support(compat: Option<&Value>) -> ResponsesToolSup
             .and_then(Value::as_bool)
             .unwrap_or(false)
     };
+    if flag("supportsNativeToolSearch") {
+        return ResponsesToolSupport::Additions;
+    }
     if flag("supportsMidConvoSystemMessages") && flag("supportsAdditionalTools") {
         return ResponsesToolSupport::Changes;
     }
@@ -2506,7 +2482,7 @@ fn grammar_call_ids<'a>(
         .collect()
 }
 
-fn normalize_responses_id(id: &str) -> String {
+pub(super) fn normalize_responses_id(id: &str) -> String {
     id.encode_utf16()
         .map(|unit| match char::from_u32(u32::from(unit)) {
             Some(character)
