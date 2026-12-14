@@ -675,6 +675,7 @@ impl App {
         self.set_flash(
             match delivery {
                 ClipboardCopyDelivery::Copied => CLIPBOARD_COPIED_FLASH,
+                ClipboardCopyDelivery::X11Fallback => "Wayland copy failed. Copied to X11",
                 ClipboardCopyDelivery::Failed => CLIPBOARD_COPY_FAILED_FLASH,
             },
             CLIPBOARD_FLASH_DURATION,

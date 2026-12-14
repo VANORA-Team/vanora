@@ -1149,6 +1149,7 @@ enum ClipboardMode {
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum ClipboardCopyAttempt {
     SystemWritten,
+    X11Fallback,
     SendToTerminal { system_error: Option<String> },
     Failed(String),
 }
@@ -1156,6 +1157,7 @@ pub(crate) enum ClipboardCopyAttempt {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ClipboardCopyDelivery {
     Copied,
+    X11Fallback,
     Failed,
 }
 
@@ -1194,8 +1196,7 @@ struct ClipboardTool {
     args: &'static [&'static str],
 }
 
-/// The local helpers to try, in order, once arboard cannot reach the system
-/// clipboard.
+/// The local helpers available to the Linux session.
 #[cfg(target_os = "linux")]
 fn clipboard_fallback_tools() -> Vec<ClipboardTool> {
     let wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty());
@@ -1267,15 +1268,21 @@ fn clipboard_fallback_tools() -> Vec<ClipboardTool> {
 fn write_clipboard_with_tools(
     tools: &[ClipboardTool],
     text: &str,
-    mut write: impl FnMut(&ClipboardTool, &str) -> std::result::Result<(), String>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<ClipboardCopyAttempt, String> {
     if tools.is_empty() {
         return Err("no local clipboard helper is available on this platform".to_owned());
     }
     let mut failures = Vec::new();
     for tool in tools {
-        match write(tool, text) {
-            Ok(()) => return Ok(()),
+        match run_clipboard_tool(tool, text) {
+            // An X11 selection need not be mirrored to the Wayland compositor.
+            Ok(())
+                if matches!(tool.program, "xclip" | "xsel")
+                    && tools.iter().any(|tool| tool.program == "wl-copy") =>
+            {
+                return Ok(ClipboardCopyAttempt::X11Fallback);
+            }
+            Ok(()) => return Ok(ClipboardCopyAttempt::SystemWritten),
             Err(error) => failures.push(format!("{} ({error})", tool.program)),
         }
     }
@@ -1290,12 +1297,33 @@ fn write_clipboard_with_tools(
 fn run_clipboard_tool(tool: &ClipboardTool, text: &str) -> std::result::Result<(), String> {
     use std::process::{Command, Stdio};
 
-    let mut child = Command::new(tool.program)
+    let mut command = Command::new(tool.program);
+    command
         .env_remove(vanora_core::runtime::OSC7577_TOKEN_ENV)
         .args(tool.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    let result = write_clipboard_stdin(&mut command, text);
+    // wl-copy buffers piped input in TMPDIR. If that directory is full or unavailable,
+    // try the user's runtime directory before falling back to a different clipboard.
+    #[cfg(target_os = "linux")]
+    if result.is_err()
+        && tool.program == "wl-copy"
+        && let Some(runtime) = env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
+        && runtime.is_absolute()
+        && runtime != env::temp_dir()
+    {
+        return write_clipboard_stdin(command.env("TMPDIR", runtime), text);
+    }
+    result
+}
+
+fn write_clipboard_stdin(
+    command: &mut std::process::Command,
+    text: &str,
+) -> std::result::Result<(), String> {
+    let mut child = command
         .spawn()
         .map_err(|error| format!("could not start: {error}"))?;
     let written = match child.stdin.as_mut() {
@@ -1385,28 +1413,18 @@ impl ClipboardMode {
     }
 }
 
-fn try_system_clipboard_copy(
-    mode: ClipboardMode,
-    write: impl FnOnce() -> std::result::Result<(), String>,
-) -> ClipboardCopyAttempt {
-    match write() {
-        Ok(()) => ClipboardCopyAttempt::SystemWritten,
-        Err(error) => mode.system_write_failed(error),
-    }
-}
-
 #[cfg(target_os = "linux")]
 impl SystemClipboard {
-    fn write_text(&self, text: &str) -> std::result::Result<(), String> {
+    fn write_text(&self, text: &str) -> std::result::Result<ClipboardCopyAttempt, String> {
         // The helpers keep their clipboard ownership even after Vanora exits.
         let tools = clipboard_fallback_tools();
-        match write_clipboard_with_tools(&tools, text, run_clipboard_tool) {
-            Ok(()) => Ok(()),
+        match write_clipboard_with_tools(&tools, text) {
             Err(helper_error) if is_wsl_runtime() && !has_windows_terminal() => {
                 write_wsl_clipboard(text)
+                    .map(|()| ClipboardCopyAttempt::SystemWritten)
                     .map_err(|windows_error| format!("{helper_error}; {windows_error}"))
             }
-            Err(error) => Err(error),
+            result => result,
         }
     }
 }
@@ -1480,12 +1498,12 @@ fn write_wsl_clipboard(text: &str) -> std::result::Result<(), String> {
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 impl SystemClipboard {
-    fn write_text(&self, text: &str) -> std::result::Result<(), String> {
+    fn write_text(&self, text: &str) -> std::result::Result<ClipboardCopyAttempt, String> {
         match open_and_write_clipboard(text) {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(ClipboardCopyAttempt::SystemWritten),
             Err(arboard_error) => {
                 let tools = clipboard_fallback_tools();
-                write_clipboard_with_tools(&tools, text, run_clipboard_tool)
+                write_clipboard_with_tools(&tools, text)
                     .map_err(|fallback_error| format!("{arboard_error}; {fallback_error}"))
             }
         }
@@ -1498,7 +1516,7 @@ const TERMUX_CLIPBOARD_SETUP: &str =
 
 #[cfg(target_os = "android")]
 impl SystemClipboard {
-    fn write_text(&self, text: &str) -> std::result::Result<(), String> {
+    fn write_text(&self, text: &str) -> std::result::Result<ClipboardCopyAttempt, String> {
         if !vanora_core::runtime::is_termux() {
             return Err(TERMUX_CLIPBOARD_SETUP.to_owned());
         }
@@ -1506,7 +1524,7 @@ impl SystemClipboard {
             program: "termux-clipboard-set",
             args: &[],
         };
-        write_clipboard_with_tools(&[tool], text, run_clipboard_tool)
+        write_clipboard_with_tools(&[tool], text)
             .map_err(|error| format!("{error}. {TERMUX_CLIPBOARD_SETUP}"))
     }
 }
@@ -2177,6 +2195,15 @@ fn finish_clipboard_copy(
                 ClipboardCopyDelivery::Copied,
             );
         }
+        ClipboardCopyAttempt::X11Fallback => {
+            return (
+                format!(
+                    "Wayland copy failed. Copied {subject} to X11{}",
+                    truncation(false)
+                ),
+                ClipboardCopyDelivery::X11Fallback,
+            );
+        }
         ClipboardCopyAttempt::SendToTerminal { system_error } => match write_terminal(text) {
             Ok(clipped) => {
                 return (
@@ -2203,11 +2230,11 @@ pub(crate) fn copy_text_to_clipboard_with_delivery(
     subject: &str,
     text: &str,
 ) -> (String, ClipboardCopyDelivery) {
-    let text = text.to_owned();
-    let truncated = false;
     let mode = clipboard_mode(|name| env::var_os(name));
-    let attempt = try_system_clipboard_copy(mode, || SystemClipboard::acquire().write_text(&text));
-    clipboard_copy_outcome(subject, &text, truncated, attempt)
+    let attempt = SystemClipboard::acquire()
+        .write_text(text)
+        .unwrap_or_else(|error| mode.system_write_failed(error));
+    clipboard_copy_outcome(subject, text, false, attempt)
 }
 
 pub(crate) fn spawn_clipboard_copy(
@@ -2222,13 +2249,10 @@ pub(crate) fn spawn_clipboard_copy(
     let clipboard = SystemClipboard::acquire();
     tokio::spawn(async move {
         let write_text = text.clone();
-        let attempt = tokio::task::spawn_blocking(move || {
-            try_system_clipboard_copy(mode, || clipboard.write_text(&write_text))
-        })
-        .await
-        .unwrap_or_else(|error| {
-            mode.system_write_failed(format!("Clipboard write task failed: {error}"))
-        });
+        let attempt = tokio::task::spawn_blocking(move || clipboard.write_text(&write_text))
+            .await
+            .unwrap_or_else(|error| Err(format!("Clipboard write task failed: {error}")))
+            .unwrap_or_else(|error| mode.system_write_failed(error));
         let _ = event_tx.send((
             tab_id,
             UiEvent::ClipboardCopyFinished {
@@ -5517,6 +5541,53 @@ pub(crate) fn queue_steer_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_copy_reaches_wayland_when_the_temporary_directory_is_unusable() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        // Run the real copy path with private helpers so no test reads or changes the desktop
+        // clipboard. The two displays can have independent selections even under XWayland.
+        if env::var_os("VANORA_TEST_CLIPBOARDS").is_some() {
+            let (_, delivery) = copy_text_to_clipboard_with_delivery("reply", "new reply");
+            assert_eq!(delivery, ClipboardCopyDelivery::Copied);
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::write(root.join("wayland"), "old reply").unwrap();
+        for (name, script) in [
+            // Like wl-copy, buffer stdin in a temporary file before taking the selection.
+            (
+                "wl-copy",
+                "file=$(/usr/bin/mktemp)\n/bin/cat > \"$file\"\n/bin/mv \"$file\" wayland",
+            ),
+            ("xclip", "/bin/cat > x11"),
+        ] {
+            let path = root.join(name);
+            fs::write(&path, format!("#!/bin/sh\nset -e\n{script}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let status = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "commands::tests::linux_copy_reaches_wayland_when_the_temporary_directory_is_unusable"])
+            .current_dir(root)
+            .env_clear()
+            .env("VANORA_TEST_CLIPBOARDS", "1")
+            .env("PATH", root)
+            .env("WAYLAND_DISPLAY", "wayland-test")
+            .env("DISPLAY", ":1")
+            .env("XDG_RUNTIME_DIR", root)
+            .env("TMPDIR", root.join("unavailable"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            fs::read_to_string(root.join("wayland")).unwrap(),
+            "new reply"
+        );
+    }
 
     /// Records the bytes a clipboard sequence performs.
     #[derive(Default)]
