@@ -861,11 +861,17 @@ impl AgentSession {
         if !self.permission.web_search.enabled() {
             catalog.disable_web_search();
         }
-        Ok(catalog.visible(
-            &self.messages,
-            &self.mcp,
-            self.subagent_config.codemode_inline_budget,
-        ))
+        Ok(catalog
+            .for_turn(
+                &self.tool_dir,
+                &self.permission,
+                self.subagent_config.team.available(),
+            )
+            .visible(
+                &self.messages,
+                &self.mcp,
+                self.subagent_config.codemode_inline_budget,
+            ))
     }
 
     pub(crate) fn plugin_actions(

@@ -394,6 +394,11 @@ impl TeamMembership {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Team tools require a data directory, even before the first registration.
+    pub(crate) fn available(&self) -> bool {
+        self.0.base.is_some()
+    }
+
     /// Whether this session is currently joined to any team.
     pub(crate) fn is_joined(&self) -> bool {
         self.member().is_some()

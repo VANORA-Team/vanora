@@ -833,6 +833,11 @@ async fn run_prompt_body(
         // permission change and before rendering any nested declarations.
         let sandbox_review = interaction.is_some_and(InteractionClient::supports_sandbox_review);
         catalog.apply_sandbox_tools(permissions, sandbox_review);
+        let mut catalog = catalog.for_turn(
+            tool_dir,
+            permissions,
+            !session_id.is_empty() && subagent_config.team.available(),
+        );
         let mut tool_specs = catalog.visible(messages, mcp, subagent_config.codemode_inline_budget);
         let mut turn_tool_mask = None;
         // The team is read at every turn: the agent may have joined one during the run.
@@ -928,6 +933,9 @@ async fn run_prompt_body(
                 .before_turn(turn, &available_names, tool_dir, session_id)
                 .await;
             if !mask.is_noop() {
+                // Discovery and execution must agree about the capabilities of this turn.
+                mask.apply(&mut catalog.to_mut().deferred);
+                tool_specs = catalog.visible(messages, mcp, subagent_config.codemode_inline_budget);
                 mask.apply(&mut tool_specs.specs);
                 turn_tool_mask = Some(mask);
             }

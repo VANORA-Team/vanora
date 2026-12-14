@@ -59,6 +59,36 @@ pub(crate) const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
     ("host_tasks", "coordinate with the connected Host"),
 ];
 
+pub(crate) fn send_message_spec(team: bool) -> ToolSpec {
+    let mut description = String::from(
+        "Message a child run by taskId. The default steer mode redirects at a turn boundary. follow_up can start another turn. A tasks batch shares an inbox. Use a child reference to target one recipient.",
+    );
+    let mut input_schema = json!({
+        "type":"object",
+        "properties":{
+            "taskId":{"type":"string","minLength":1},
+            "message":{"type":"string","minLength":1},
+            "mode":{"type":"string","enum":["steer","follow_up"],"default":"steer"}
+        },
+        "required":["message"],
+        "additionalProperties":false
+    });
+    if team {
+        description.push_str(" For a Team member, use session (ID or unique name) instead. This registers the sender in the workspace Team if unjoined. Idle members wake when background delivery is enabled or read mail on their next run.");
+        input_schema["properties"]["session"] = json!({"type":"string","minLength":1});
+        input_schema["oneOf"] = json!([{"required":["taskId"]},{"required":["session"]}]);
+    } else {
+        input_schema["required"] = json!(["message", "taskId"]);
+    }
+    ToolSpec {
+        name: "send_message".to_owned(),
+        description,
+        input_schema,
+        constrained_sampling: None,
+        execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
+    }
+}
+
 pub(crate) fn definitions() -> Vec<ToolSpec> {
     let shell = crate::runtime::tool_shell::tool_shell();
     let subagent_task = json!({
@@ -459,13 +489,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
         },
-        ToolSpec {
-            name: "send_message".to_owned(),
-            description: "Delivers input to a child run by taskId or to an existing Team session by session ID. The default steer mode redirects at a turn boundary. follow_up can start another turn. A tasks batch shares an inbox: the next child to reach a turn boundary consumes the message. Separately started runs have individually addressable IDs. An idle Team session wakes on delivery, or reads queued messages on its next run when background delivery is unavailable.".to_owned(),
-            input_schema: json!({"type":"object","properties":{"taskId":{"type":"string","minLength":1},"session":{"type":"string","minLength":1},"message":{"type":"string","minLength":1},"mode":{"type":"string","enum":["steer","follow_up"],"default":"steer"}},"required":["message"],"oneOf":[{"required":["taskId"]},{"required":["session"]}],"additionalProperties":false}),
-            constrained_sampling: None,
-            execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
-        },
+        send_message_spec(true),
         ToolSpec {
             name: "list_agents".to_owned(),
             description: "Lists the roles configured for this session and their descriptions.".to_owned(),

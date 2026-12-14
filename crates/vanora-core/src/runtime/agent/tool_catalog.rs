@@ -1,6 +1,6 @@
 //! Request-visible tool definitions and deferred tool discovery.
 
-use std::collections::HashSet;
+use std::{borrow::Cow, collections::HashSet, path::Path};
 
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -8,7 +8,7 @@ use serde_json::Value;
 use crate::runtime::{
     CodeModeMode, ToolWorkspace,
     mcp::McpClientManager,
-    model::{Message, ToolSpec},
+    model::{Message, ToolCall, ToolSpec},
     permissions::SessionPermissions,
     plugins::PluginManager,
     tools,
@@ -84,6 +84,16 @@ fn patch_trained_family(id: &str) -> bool {
     })
 }
 
+const COORDINATION_TOOLS: &[&str] = &[
+    "agent",
+    "workflow",
+    "team_session_list",
+    "team_task_create",
+    "team_task_update",
+    "team_task_claim",
+    "team_task_list",
+];
+
 /// The two parts of a request's tool catalog are built from the same visibility rules.
 pub(crate) struct RequestTools {
     pub(crate) specs: Vec<ToolSpec>,
@@ -91,6 +101,7 @@ pub(crate) struct RequestTools {
 }
 
 /// Exposure changes the request only. Dispatch still enforces the advertised set and permissions.
+#[derive(Clone)]
 pub(crate) struct ModelToolCatalog {
     pub(super) direct: Vec<crate::runtime::model::ToolSpec>,
     pub(super) deferred: Vec<crate::runtime::model::ToolSpec>,
@@ -197,6 +208,49 @@ impl ModelToolCatalog {
 
     pub(crate) fn disable_web_search(&mut self) {
         self.remove("web_search");
+    }
+
+    /// Plan mode and permission rules can change during a run. Keep denied actions
+    /// out of both the discovery hints and results without losing them on exit.
+    pub(crate) fn for_turn(
+        &self,
+        root: &Path,
+        permissions: &SessionPermissions,
+        team_available: bool,
+    ) -> Cow<'_, Self> {
+        // These actions have a fixed permission boundary. Keep calls that can
+        // request approval. Dispatch still authorizes the actual arguments.
+        let available = |name: &str, input| {
+            let call = ToolCall {
+                id: String::new(),
+                name: name.to_owned(),
+                input,
+                arguments_error: None,
+            };
+            tools::authorize_without_wait(&call, root, permissions, &HashSet::new()).is_ok()
+        };
+        let mut catalog = Cow::Borrowed(self);
+        for tool in self.direct.iter().chain(&self.deferred) {
+            let name = tool.name.as_str();
+            if !COORDINATION_TOOLS.contains(&name)
+                && !matches!(name, "tool_search" | "send_message")
+            {
+                continue;
+            }
+            if (!team_available && name.starts_with("team_")) || !available(name, Value::Null) {
+                catalog.to_mut().remove(name);
+            } else if name == "send_message"
+                && (!team_available || !available(name, serde_json::json!({"session":true})))
+            {
+                let filtered = catalog.to_mut();
+                for spec in filtered.direct.iter_mut().chain(&mut filtered.deferred) {
+                    if spec.name == name {
+                        *spec = tools::send_message_spec(false);
+                    }
+                }
+            }
+        }
+        catalog
     }
 
     pub(crate) fn apply_sandbox_tools(
@@ -427,7 +481,6 @@ pub(super) fn search_and_load_tools(
 mod tests {
     use super::*;
     use crate::runtime::agent::tool_result_message_with_details;
-    use crate::runtime::model::ToolCall;
 
     #[test]
     fn compact_tools_keep_shell_and_plan_declarations_stable() -> Result<()> {

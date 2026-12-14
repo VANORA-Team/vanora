@@ -347,6 +347,49 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    // Revocation must also narrow previously loaded tools, including only the
+    // Team route of a messaging tool that can still reach child runs.
+    #[tokio::test]
+    async fn collaboration_discovery_respects_permission_changes() -> Result<()> {
+        use crate::runtime::permissions::{ApprovalPolicy, PermissionAxes, SandboxMode};
+
+        let directory = tempfile::tempdir()?;
+        let (mut session, transport) = tool_session(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            vec![
+                call_tool("load", "tool_search", json!({"query":"team"})),
+                completion(json!({"content":"Ready"})),
+                completion(json!({"content":"Reviewed"})),
+            ],
+        )?;
+        session
+            .prompt("Find team tools".into(), &mut |_| Ok(()))
+            .await?;
+        session.set_permission_axes(PermissionAxes::new(
+            SandboxMode::WorkspaceWrite,
+            ApprovalPolicy::Never,
+        ))?;
+        session
+            .prompt("Review only".into(), &mut |_| Ok(()))
+            .await?;
+        for (index, writable) in [(1, true), (2, false)] {
+            let body = transport.request_body(index);
+            let tools = body["tools"].as_array().unwrap();
+            let find = |name| tools.iter().find(|t| t["function"]["name"] == name);
+            assert!(find("team_session_list").is_some());
+            assert_eq!(find("team_task_create").is_some(), writable);
+            let search = &find("tool_search").unwrap()["function"]["description"];
+            if !writable {
+                assert!(!search.as_str().unwrap().contains("team_task_create"));
+            }
+            let channels = &find("send_message").unwrap()["function"]["parameters"]["properties"];
+            assert!(channels.get("taskId").is_some());
+            assert_eq!(channels.get("session").is_some(), writable);
+        }
+        Ok(())
+    }
+
     // A script-only session must expose the allowed signatures to the model
     // even at zero inline budget, without changing the cached tool definition.
     #[tokio::test]

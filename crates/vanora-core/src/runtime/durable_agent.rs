@@ -360,8 +360,8 @@ impl Runtime {
         let mut tool_specs = model_tool_specs(
             &messages,
             &state.mcp,
-            state.tool_runtime.permissions.web_search.enabled(),
-            state.tool_runtime.permissions.action_review.enabled(),
+            &self.tool_dir,
+            &state.tool_runtime.permissions,
             state.provider.history_identity().2,
         )?;
 
@@ -648,8 +648,8 @@ impl DurableToolExecutor for Tools {
 fn model_tool_specs(
     messages: &[model::Message],
     mcp: &mcp::McpClientManager,
-    web_search_enabled: bool,
-    action_review_enabled: bool,
+    root: &std::path::Path,
+    permissions: &crate::runtime::permissions::SessionPermissions,
     model: &str,
 ) -> Result<agent::RequestTools> {
     let mut catalog = agent::ModelToolCatalog::new(
@@ -661,13 +661,17 @@ fn model_tool_specs(
         false,
         agent::EditToolPreference::for_model(model),
     )?;
-    if !web_search_enabled {
+    if !permissions.web_search.enabled() {
         catalog.disable_web_search();
     }
-    if !action_review_enabled {
+    if !permissions.action_review.enabled() {
         catalog.remove(crate::runtime::action_review::TOOL_NAME);
     }
-    Ok(catalog.visible(messages, mcp, None))
+    // Durable conversations have neither a Team session ID nor a child run inbox.
+    catalog.remove("send_message");
+    Ok(catalog
+        .for_turn(root, permissions, false)
+        .visible(messages, mcp, None))
 }
 
 /// Rebuild the provider transcript from committed Durable entries.
@@ -762,22 +766,28 @@ mod tests {
     }
 
     #[test]
-    fn durable_model_tools_respect_web_search_availability() -> Result<()> {
+    fn durable_model_tools_respect_session_capabilities() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mcp = mcp::McpClientManager::empty(root.path().to_owned());
-        let defaults = model_tool_specs(
-            &[],
-            &mcp,
-            VanoraSettings::default().web_search_enabled,
+        let permissions = crate::runtime::permissions::SessionPermissions::new(
+            crate::runtime::PermissionPreset::FullAccess,
+            Default::default(),
             false,
-            "claude-sonnet-4",
-        )?;
+        );
+        let defaults = model_tool_specs(&[], &mcp, root.path(), &permissions, "claude-sonnet-4")?;
         assert_eq!(
             defaults.specs.iter().any(|tool| tool.name == "web_search"),
             !tools::search_disabled_by_env()
         );
 
-        let disabled = model_tool_specs(&[], &mcp, false, false, "claude-sonnet-4")?;
+        assert!(
+            defaults
+                .specs
+                .iter()
+                .all(|tool| !tool.name.starts_with("team_") && tool.name != "send_message")
+        );
+        permissions.web_search.set_enabled(false);
+        let disabled = model_tool_specs(&[], &mcp, root.path(), &permissions, "claude-sonnet-4")?;
         assert!(disabled.specs.iter().any(|tool| tool.name == "web_fetch"));
         assert!(disabled.specs.iter().any(|tool| tool.name == "codemode"));
         assert!(disabled.specs.iter().all(|tool| tool.name != "web_search"));
