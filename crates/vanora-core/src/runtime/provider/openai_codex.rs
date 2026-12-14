@@ -446,6 +446,9 @@ impl OpenAiCodexResponsesProvider {
                 endpoint: endpoint.as_str(),
                 headers,
                 body: &request_body,
+                allow_continuation: model_compat
+                    .and_then(|c| c["supportsWebSocketContinuation"].as_bool())
+                    .unwrap_or(true),
                 session_id: options
                     .session_id
                     .as_deref()

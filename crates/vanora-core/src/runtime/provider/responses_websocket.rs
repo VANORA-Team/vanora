@@ -272,6 +272,7 @@ pub(super) struct WebSocketRequest<'a> {
     pub headers: HeaderMap,
     pub body: &'a Value,
     pub session_id: Option<&'a str>,
+    pub allow_continuation: bool,
     pub options: &'a ProviderRequestOptions,
     pub context: &'a ProviderCallContext,
     pub interrupt: &'a ResponseInterrupt,
@@ -439,7 +440,9 @@ impl WebSocketRequest<'_> {
         else {
             return Ok(None);
         };
-        let cached_context = reservation.key.is_some()
+        let cached_context = self.allow_continuation
+            && self.options.disable_continuation != Some(true)
+            && reservation.key.is_some()
             && self.options.transport != Some(PreferredTransport::Websocket);
         let mut retried_limit = false;
         'attempt: loop {

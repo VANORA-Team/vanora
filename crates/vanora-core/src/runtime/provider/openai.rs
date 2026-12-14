@@ -539,10 +539,11 @@ impl OpenAiProvider {
         let official = self.provider == "openai" && self.base_url == "https://api.openai.com/v1";
         // The WebSocket client connects directly. Keep automatic requests on
         // reqwest when it needs to resolve the user's HTTPS proxy settings.
+        let capability = |name: &str| self.compat.as_ref()?.get(name)?.as_bool();
         let websocket = match options.transport.unwrap_or(super::PreferredTransport::Auto) {
             super::PreferredTransport::Sse => false,
             super::PreferredTransport::Auto => {
-                official
+                capability("supportsWebSocketResponses").unwrap_or(official)
                     && !["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
                         .iter()
                         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
@@ -564,6 +565,11 @@ impl OpenAiProvider {
                 endpoint: &endpoint,
                 headers: handshake,
                 body: &request_body,
+                // Custom endpoints can support the transport without retaining response IDs.
+                allow_continuation: capability("supportsWebSocketContinuation").unwrap_or(
+                    official
+                        || options.transport == Some(super::PreferredTransport::WebsocketCached),
+                ),
                 session_id: options
                     .session_id
                     .as_deref()

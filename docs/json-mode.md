@@ -321,7 +321,9 @@ directory for configuration, credentials, and sessions.
 - **Provider transport** applies to OpenAI Responses (`openai-responses`)
   and Codex (`openai-codex-responses`). The default `auto` tries WebSocket
   for Codex and for OpenAI API keys at `https://api.openai.com/v1`.
-  Custom OpenAI Responses gateways and OpenAI clients with `HTTPS_PROXY`
+  A custom Responses gateway can advertise `supportsWebSocketResponses`
+  in the model's `compat` object. Automatic continuation on that gateway also
+  requires `supportsWebSocketContinuation`. OpenAI clients with `HTTPS_PROXY`
   or `ALL_PROXY` configured default to HTTP. Set `transport` to
   `websocket-cached` or `websocket` to request a direct WebSocket connection.
   With `auto` or `websocket-cached`, a matching history lets Vanora send

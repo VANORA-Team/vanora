@@ -874,6 +874,7 @@ impl ProviderClient {
                 "transport",
                 "reasoning_summary",
                 "cache_retention",
+                "disable_continuation",
                 "session_id",
             ],
             ProviderAdapter::OpenAiCompletions(_) => &[
@@ -1017,6 +1018,7 @@ impl ProviderClient {
                 "text_verbosity",
                 "transport",
                 "cache_retention",
+                "disable_continuation",
                 "session_id",
             ],
             ProviderAdapter::AzureResponses(_) => &[
@@ -2386,10 +2388,7 @@ mod tests {
             assert_eq!(request.transport, Some(PreferredTransport::Sse));
             assert_eq!(request.max_retries, conversation.max_retries);
             assert_eq!(request.session_id, conversation.session_id);
-            assert_eq!(
-                request.disable_continuation,
-                (api == ChatApi::AnthropicMessages).then_some(true)
-            );
+            assert_eq!(request.disable_continuation, Some(true));
             client.ensure_supported_request_options(&request).unwrap();
         }
         assert_eq!(
@@ -3023,48 +3022,59 @@ mod tests {
     // A terminal-only output is invisible to the transcript. Even a matching
     // visible prefix must not inherit that hidden server-side context.
     #[tokio::test]
-    async fn openai_websocket_omits_continuation_after_unobserved_output() -> Result<()> {
+    async fn openai_websocket_omits_unsafe_or_disabled_continuation() -> Result<()> {
         use crate::runtime::{AgentSession, session_tree::branch_navigation_tests::run_config};
 
-        let directory = tempfile::tempdir()?;
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
-        let mut config = run_config(directory.path());
-        config.model = "gpt-fixture".into();
-        config.base_url = Some(format!("http://{}/v1", listener.local_addr()?));
-        config.api_key_override = Some(config.api_key.clone());
-        config.request_options.transport = Some(PreferredTransport::WebsocketCached);
-        let mut session = AgentSession::new(config)?;
-        let server = async {
-            let mut ws = tokio_tungstenite::accept_async(listener.accept().await?.0).await?;
-            let first = receive(&mut ws).await?;
-            send(
+        for disabled in [false, true] {
+            let directory = tempfile::tempdir()?;
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+            let mut config = run_config(directory.path());
+            config.model = "gpt-fixture".into();
+            config.base_url = Some(format!("http://{}/v1", listener.local_addr()?));
+            config.api_key_override = Some(config.api_key.clone());
+            config.request_options.transport = Some(PreferredTransport::WebsocketCached);
+            if disabled {
+                let mut model = configured_model(ChatApi::OpenAiResponses);
+                model.id = config.model.clone();
+                model.provider = config.provider.id().into();
+                model.compat = Some(
+                    json!({"supportsWebSocketResponses":true,"supportsWebSocketContinuation":false}),
+                );
+                config.provider = config.provider.with_discovered_models(vec![model]);
+            }
+            let mut session = AgentSession::new(config)?;
+            let server = async {
+                let mut ws = tokio_tungstenite::accept_async(listener.accept().await?.0).await?;
+                let first = receive(&mut ws).await?;
+                send(
                 &mut ws,
                 json!({"type":"response.completed","response":{
                     "id":"resp_hidden","status":"completed",
-                    "output":[{"type":"function_call","id":"missing","name":"hidden"}]
+                    "output":if disabled { json!([]) } else {json!([{"type":"function_call","id":"missing","name":"hidden"}])}
                 }}),
             )
             .await?;
-            let next = receive(&mut ws).await?;
-            assert!(next.get("previous_response_id").is_none());
-            assert!(
-                next["input"]
-                    .as_array()
-                    .unwrap()
-                    .starts_with(first["input"].as_array().unwrap())
-            );
-            send(
+                let next = receive(&mut ws).await?;
+                assert!(next.get("previous_response_id").is_none());
+                assert!(
+                    next["input"]
+                        .as_array()
+                        .unwrap()
+                        .starts_with(first["input"].as_array().unwrap())
+                );
+                send(
                 &mut ws,
                 json!({"type":"response.completed","response":{"id":"done","status":"completed"}}),
             )
             .await
-        };
-        let conversation = async {
-            session.prompt("first".into(), &mut |_| Ok(())).await?;
-            session.prompt("next".into(), &mut |_| Ok(())).await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        tokio::try_join!(server, Box::pin(conversation))?;
+            };
+            let conversation = async {
+                session.prompt("first".into(), &mut |_| Ok(())).await?;
+                session.prompt("next".into(), &mut |_| Ok(())).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::try_join!(server, Box::pin(conversation))?;
+        }
         Ok(())
     }
 

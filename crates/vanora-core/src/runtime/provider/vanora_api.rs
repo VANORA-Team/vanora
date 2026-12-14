@@ -908,6 +908,7 @@ mod tests {
                 },
                 {
                     "id": "gpt-new", "api": "openai-responses", "supportsFast": true,
+                    "compat": {"supportsNativeToolSearch":true, "supportsWebSocketContinuation":false, "promptCacheKeyMode":"enabled"},
                     "reasoning": true, "thinkingLevelMap": { "persistent": "persistent" }
                 },
                 {
@@ -926,6 +927,11 @@ mod tests {
             panic!("expected four chat models");
         };
         assert!(fast.supports_fast());
+        let compat = fast.compat.as_ref().unwrap();
+        assert_eq!(compat["supportsNativeToolSearch"], true);
+        assert_eq!(compat["supportsWebSocketContinuation"], false);
+        assert_eq!(compat["promptCacheKeyMode"], "enabled");
+        assert!(standard.compat.is_none());
         assert!(!standard.supports_fast());
         assert_eq!(
             fast.thinking_level_map.as_ref().unwrap()["persistent"].as_deref(),
