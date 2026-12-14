@@ -672,22 +672,25 @@ fn the_patch_tool_offers_grammar_and_function_calling() -> Result<()> {
 }
 
 #[test]
-fn absolute_workspace_writes_and_edits_keep_path_rules() -> Result<()> {
+fn absolute_workspace_file_calls_keep_path_rules() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let base = directory.path().canonicalize()?;
     let root = base.join("workspace");
     let rules = PermissionRules::from_value(&json!({
-        "ask": ["Write(notes.txt)", "Edit(notes.txt)"],
-        "deny": ["Write(private/**)", "Edit(private/**)"]
+        "ask": ["Write(notes.txt)", "Edit(notes.txt)", "Read(notes.txt)"],
+        "deny": ["Write(private/**)", "Edit(private/**)", "Read(private/**)"]
     }))?;
     let permissions = SessionPermissions::new(PermissionPreset::AskForApproval, rules, true);
     let grants = HashSet::new();
-    for name in ["write", "edit"] {
-        for path in [
-            root.join("notes.txt"),
-            root.join("nested/../../outside.txt"),
-            base.join("workspace-other/notes.txt"),
-        ] {
+    for name in ["write", "edit", "read"] {
+        let mut paths = vec![root.join("notes.txt")];
+        if name != "read" {
+            paths.extend([
+                root.join("nested/../../outside.txt"),
+                base.join("workspace-other/notes.txt"),
+            ]);
+        }
+        for path in paths {
             let call = tool_call(name, json!({"path": path}));
             assert!(
                 authorize_without_wait(&call, &root, &permissions, &grants)?.is_none(),
