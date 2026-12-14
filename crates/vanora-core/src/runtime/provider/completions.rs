@@ -631,7 +631,9 @@ impl OpenAiCompletionsProvider {
             Some(_) => false,
         };
         if cache_retention != CacheRetention::None {
-            if supports_prompt_cache_key && let Some(session_id) = options.session_id.as_deref() {
+            if supports_prompt_cache_key
+                && let Some(session_id) = options.cache_key(self.compat.as_ref())
+            {
                 request_body["prompt_cache_key"] = json!(clamp_prompt_cache_key(session_id));
             }
             if cache_retention == CacheRetention::Long && supports_long_cache_retention {

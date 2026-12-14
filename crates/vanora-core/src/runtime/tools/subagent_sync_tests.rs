@@ -89,6 +89,73 @@ pub(super) fn sync_test_config(
     }
 }
 
+// A prompt-cache route may be shared by peers. Provider conversation state
+// (including a live socket) must always belong to just one child.
+#[tokio::test]
+async fn sibling_cache_routes_do_not_share_conversation_ids() -> Result<()> {
+    use crate::runtime::provider::{ConfiguredProviderRuntime, ProviderKind};
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let workspace = ToolWorkspace::local(root)?;
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+    let transport = MockTransport::with_handler(|_| {
+        let chunk = json!({"id":"answer","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]});
+        MockResponse::new(200, format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+    });
+    let mut config = sync_test_config(root, transport.clone());
+    let models = crate::runtime::model_catalog::parse_provider_catalog(
+        "fixture",
+        json!({"models":[{
+            "id":"test-model","api":"openai-completions","compat":{"promptCacheKeyMode":"enabled","sendSessionAffinityHeaders":true,"supportsTaskSiblingPromptCache":true}
+        }]}),
+    )?;
+    config.provider = ProviderKind::with_runtime(
+        None,
+        ConfiguredProviderRuntime {
+            id: "fixture".into(),
+            name: None,
+            base_url: Some("https://example.test/v1".into()),
+            api_key: None,
+            api: None,
+            headers: Default::default(),
+            auth_header: false,
+            models,
+        },
+    );
+    config.request_options.session_id = Some("parent".into());
+    let permissions = SessionPermissions::from_axes(
+        crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
+        PermissionRules::empty(),
+        false,
+    );
+    for agent in ["explorer", "explorer", "reviewer"] {
+        let (_, failed) = super::run_subagents(
+            &json!({"agent":agent,"task":"inspect","background":false,"isolation":"direct"}),
+            root,
+            &workspace,
+            &executor,
+            ChildPermission::inherit(&permissions),
+            None,
+            &mut HashSet::new(),
+            &config,
+            None,
+            None,
+            &CancellationToken::new(),
+            &mut SubagentToolMetadata::default(),
+        )
+        .await?;
+        assert!(!failed);
+    }
+    let key = |n| transport.request_body(n)["prompt_cache_key"].clone();
+    assert_ne!(key(0), "parent");
+    assert_eq!(key(0), key(1));
+    assert_ne!(key(0), key(2));
+    let session = |n| transport.request(n).headers["x-client-request-id"].clone();
+    assert_ne!(session(0), session(1));
+    assert_ne!(session(0), "parent");
+    Ok(())
+}
+
 #[tokio::test]
 async fn sync_agent_returns_the_child_output() {
     let transport = MockTransport::with_responses(vec![agent_response(

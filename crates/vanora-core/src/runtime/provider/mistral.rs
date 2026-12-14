@@ -14,10 +14,9 @@ use reqwest::{
 use serde_json::{Value, json};
 
 use crate::runtime::{
-    AssistantStreamEvent, CacheRetention, ClientAttribution, ClientIdentity, ProviderCallContext,
-    ProviderHeaders, ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse,
-    ProviderRequestOptions, ProviderResponse, ProviderUsage, StandardUserAgent, ThinkingLevel,
-    UserAgentMode,
+    AssistantStreamEvent, ClientAttribution, ClientIdentity, ProviderCallContext, ProviderHeaders,
+    ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions,
+    ProviderResponse, ProviderUsage, StandardUserAgent, ThinkingLevel, UserAgentMode,
     model::{
         Completion, Message, PiAssistantContent, PiTextContent, PiThinkingContent, PiToolCall,
         ToolCall, ToolSpec, parse_tool_call_arguments,
@@ -287,10 +286,9 @@ impl MistralProvider {
         }
 
         apply_mistral_reasoning(&mut request, model_record.as_ref(), options)?;
-        if options.cache_retention != Some(CacheRetention::None)
-            && let Some(session_id) = options.session_id.as_deref().filter(|id| !id.is_empty())
-        {
-            request["promptCacheKey"] = json!(session_id);
+        let cache_key = options.cache_key(self.compat.as_ref());
+        if let Some(key) = cache_key {
+            request["promptCacheKey"] = json!(key);
         }
 
         let call_context = ProviderCallContext {
@@ -307,11 +305,7 @@ impl MistralProvider {
             api_key,
             options.identity.as_ref(),
             options.headers.as_ref(),
-            options
-                .session_id
-                .as_deref()
-                .filter(|id| !id.is_empty())
-                .filter(|_| options.cache_retention != Some(CacheRetention::None)),
+            cache_key,
         )?;
         let body = serde_json::to_vec(&mistral_wire_payload(request))
             .context("encode Mistral Conversations request")?;
@@ -2017,7 +2011,7 @@ mod tests {
             ProviderRequestOptions {
                 max_retries: Some(3),
                 timeout_ms: Some(1_234),
-                cache_retention: Some(CacheRetention::Long),
+                cache_retention: Some(crate::runtime::CacheRetention::Long),
                 session_id: Some("session-1".to_owned()),
                 ..Default::default()
             },

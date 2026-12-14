@@ -2048,6 +2048,10 @@ impl Drop for SubagentExecution {
 }
 
 impl StepProgress {
+    pub(crate) fn conversation_id(&self) -> String {
+        format!("{}/{}", self.run.task_id(), self.index + 1)
+    }
+
     pub(crate) fn execution(
         &self,
         dispatch_inbox: Option<&AgentQueueHandle>,

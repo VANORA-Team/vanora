@@ -34,7 +34,7 @@ use crate::runtime::tool_sampling::{
     resolve_grammar_constrained_sampling, resolve_grammar_tool_input_properties,
 };
 use crate::runtime::{
-    AssistantStreamEvent, CacheRetention, ClientIdentity, ProviderCallContext, ProviderHttpMethod,
+    AssistantStreamEvent, ClientIdentity, ProviderCallContext, ProviderHttpMethod,
     ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions, ProviderResponse,
     StandardUserAgent, ThinkingLevel, ToolChoice, UserAgentMode,
     model::{Completion, Message, ToolSpec},
@@ -364,7 +364,7 @@ impl OpenAiCodexResponsesProvider {
             request_effort_baseline(&mut input, configuration_update_effort.as_deref());
 
         let endpoint = codex_endpoint(self.base_url.as_deref())?;
-        let prompt_cache_key = codex_prompt_cache_key(options);
+        let prompt_cache_key = codex_prompt_cache_key(options, model_compat);
         let mut request_body = json!({
             "model": self.model,
             "store": false,
@@ -427,7 +427,10 @@ impl OpenAiCodexResponsesProvider {
         }
 
         let mut emit_stream_event = super::responses_websocket::start_once(on_stream_event);
-        let session_id = prompt_cache_key.as_deref();
+        let session_id = options
+            .session_id
+            .as_deref()
+            .filter(|_| options.cache_retention != Some(super::CacheRetention::None));
         if options.transport != Some(super::PreferredTransport::Sse) && request_body.is_object() {
             let request_id = session_id
                 .map(str::to_owned)
@@ -449,10 +452,7 @@ impl OpenAiCodexResponsesProvider {
                 allow_continuation: model_compat
                     .and_then(|c| c["supportsWebSocketContinuation"].as_bool())
                     .unwrap_or(true),
-                session_id: options
-                    .session_id
-                    .as_deref()
-                    .filter(|_| session_id.is_some()),
+                session_id,
                 options,
                 context: &call_context,
                 interrupt,
@@ -604,7 +604,7 @@ impl OpenAiCodexResponsesProvider {
         // This control is sent only with the compaction request; it is not
         // persisted as part of the compacted transcript.
         input.push(json!({"type": "compaction_trigger"}));
-        let prompt_cache_key = codex_prompt_cache_key(options);
+        let prompt_cache_key = codex_prompt_cache_key(options, model_compat);
         let mut request_body = json!({
             "model": self.model,
             "store": false,
@@ -667,7 +667,10 @@ impl OpenAiCodexResponsesProvider {
                     api_key,
                     account_id: &account_id,
                     grammar_tool_input_properties: &grammar_tool_input_properties,
-                    session_id: prompt_cache_key.as_deref(),
+                    session_id: options
+                        .session_id
+                        .as_deref()
+                        .filter(|_| options.cache_retention != Some(super::CacheRetention::None)),
                     model_headers: &self.model_headers,
                     options,
                     call_context: &call_context,
@@ -1638,14 +1641,12 @@ fn codex_model_uses_responses_lite(model: &str) -> bool {
     )
 }
 
-fn codex_prompt_cache_key(options: &ProviderRequestOptions) -> Option<String> {
-    if options.cache_retention == Some(CacheRetention::None) {
-        return None;
-    }
+fn codex_prompt_cache_key(
+    options: &ProviderRequestOptions,
+    compat: Option<&Value>,
+) -> Option<String> {
     options
-        .session_id
-        .as_deref()
-        .filter(|session_id| !session_id.is_empty())
+        .cache_key(compat)
         .map(|session_id| session_id.chars().take(64).collect())
 }
 
@@ -2593,7 +2594,7 @@ mod tests {
             transport: Some(super::super::PreferredTransport::Sse),
             session_id: Some("codex-session".to_owned()),
             model_speed: Some(ModelSpeed::Fast),
-            cache_retention: Some(CacheRetention::Short),
+            cache_retention: Some(crate::runtime::CacheRetention::Short),
             mid_convo: Some(vec![crate::runtime::provider::MidConvoUpdate {
                 tools_added: vec![crate::runtime::provider::pi_tool_definition(&added)],
                 ..Default::default()
@@ -2661,8 +2662,16 @@ mod tests {
             (None, Some("flex"), "flex"),
         ] {
             let transport = Arc::new(CaptureTransport::default());
-            let provider = make_provider();
+            let mut provider = make_provider();
+            provider
+                .model_record
+                .as_mut()
+                .unwrap()
+                .compat
+                .as_mut()
+                .unwrap()["promptCacheKeyMode"] = json!("disabled");
             let options = ProviderRequestOptions {
+                session_id: Some("codex-session".into()),
                 http_transport: Some(transport.clone()),
                 transport: Some(super::super::PreferredTransport::Sse),
                 service_tier: service_tier.map(str::to_owned),
@@ -2685,7 +2694,10 @@ mod tests {
             {
                 let requests = transport.requests.lock().unwrap();
                 let request = requests.first().expect("captured Codex request");
-                assert_eq!(request_json(request)["service_tier"], expected);
+                let body = request_json(request);
+                assert_eq!(body["service_tier"], expected);
+                assert!(body.get("prompt_cache_key").is_none());
+                assert_eq!(request.headers["session-id"], "codex-session");
             }
         }
     }

@@ -330,6 +330,15 @@ directory for configuration, credentials, and sessions.
   only new input after the previous response ends. `websocket` sends the
   full input even on a reused connection. `sse` forces HTTP. OpenAI Responses
   also uses HTTP for ChatGPT sign-in, injected HTTP transports and side requests.
+- **Prompt caching** uses the active session ID by default on compatible routes.
+  A model's `compat.promptCacheKeyMode` can be `auto`, `enabled`, or `disabled`.
+  For Vanora Responses, `supportsLongCacheRetention` enables the `24h` request
+  when long retention is selected. An API-key route through sub2api must also
+  enable `supports_long_cache_retention` on the upstream account for Responses.
+  `supportsTaskSiblingPromptCache` shares a
+  routing key across children of the same role in one parent session.
+  `supportsForkPromptCache` allows branches with inherited history to reuse
+  the parent's key. Each branch and child keeps its own conversation ID.
 - **Responses Lite** is selected automatically for WebSocket requests to
   the official ChatGPT Codex endpoint when the model is marked for Lite in
   the [Codex 0.177.3 model catalog](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json).

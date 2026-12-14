@@ -656,12 +656,6 @@ impl ProviderClient {
                     supports_reasoning: model_record
                         .as_ref()
                         .is_some_and(|record| record.capabilities.reasoning),
-                    supports_prompt_cache_key: model_record
-                        .as_ref()
-                        .and_then(|record| record.compat.as_ref())
-                        .and_then(|compat| compat.get("promptCacheKeyMode"))
-                        .and_then(serde_json::Value::as_str)
-                        != Some("disabled"),
                     thinking_level_map: model_record
                         .as_ref()
                         .and_then(|record| record.thinking_level_map.clone()),
@@ -1238,6 +1232,22 @@ impl ProviderClient {
     /// signatures and replay metadata can be sent back on a later turn.
     pub(crate) fn history_identity(&self) -> (&str, &str, &str) {
         (&self.provider_id, self.api.as_str(), &self.model)
+    }
+
+    pub(crate) fn compat_flag(&self, name: &str) -> bool {
+        self.model_record()
+            .and_then(|record| record.compat.as_ref())
+            .is_some_and(|c| c[name] == true)
+    }
+
+    pub(crate) fn supports_inline_instructions(&self) -> bool {
+        self.supports_mid_convo_system_messages
+            && matches!(
+                self.api,
+                ChatApi::OpenAiResponses
+                    | ChatApi::AzureOpenAiResponses
+                    | ChatApi::OpenAiCodexResponses
+            )
     }
 
     pub(crate) fn model_record(&self) -> Option<&ModelRecord> {
@@ -2469,6 +2479,33 @@ mod tests {
         assert_eq!(responses_headers["session-id"], session_id);
         assert_eq!(responses_headers["x-client-request-id"], session_id);
 
+        for api in [
+            ChatApi::OpenAiCompletions,
+            ChatApi::OpenAiResponses,
+            ChatApi::AzureOpenAiResponses,
+            ChatApi::MistralConversations,
+        ] {
+            for retention in [CacheRetention::Short, CacheRetention::None] {
+                let (body, headers) = capture_request(
+                    api,
+                    compat.clone(),
+                    &[],
+                    ProviderRequestOptions {
+                        session_id: Some(session_id.into()),
+                        prompt_cache_key: Some("shared-prefix".into()),
+                        cache_retention: Some(retention),
+                        ..Default::default()
+                    },
+                )
+                .await;
+                let expected = (retention == CacheRetention::Short).then_some("shared-prefix");
+                assert_eq!(body["prompt_cache_key"].as_str(), expected, "{api:?}");
+                if api == ChatApi::OpenAiResponses && expected.is_some() {
+                    assert_eq!(headers["session-id"], session_id);
+                }
+            }
+        }
+
         let (anthropic, anthropic_headers) = capture_request(
             ChatApi::AnthropicMessages,
             json!({
@@ -2499,6 +2536,25 @@ mod tests {
         .await;
         assert_eq!(mistral["prompt_cache_key"], session_id);
         assert_eq!(mistral_headers["x-affinity"], session_id);
+        for api in [
+            ChatApi::OpenAiResponses,
+            ChatApi::OpenAiCompletions,
+            ChatApi::AzureOpenAiResponses,
+            ChatApi::MistralConversations,
+        ] {
+            let (body, _) = capture_request(
+                api,
+                json!({"promptCacheKeyMode":"disabled"}),
+                &[],
+                ProviderRequestOptions {
+                    session_id: Some(session_id.into()),
+                    prompt_cache_key: Some("shared-prefix".into()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(body.get("prompt_cache_key").is_none(), "{api:?}");
+        }
     }
 
     #[tokio::test]

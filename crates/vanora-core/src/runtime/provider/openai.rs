@@ -1926,13 +1926,8 @@ fn apply_responses_options(params: ApplyResponsesOptionsParams<'_>) -> Result<()
         request_body["service_tier"] = json!(service_tier);
     }
     let retention = resolve_responses_cache_retention(options);
-    let prompt_cache_key_mode = compat
-        .and_then(|compat| compat.get("promptCacheKeyMode"))
-        .and_then(Value::as_str)
-        .unwrap_or("auto");
     if retention != CacheRetention::None
-        && prompt_cache_key_mode != "disabled"
-        && let Some(session_id) = options.session_id.as_deref()
+        && let Some(session_id) = options.cache_key(compat)
     {
         request_body["prompt_cache_key"] = json!(clamp_responses_prompt_cache_key(session_id));
     }
@@ -1941,7 +1936,7 @@ fn apply_responses_options(params: ApplyResponsesOptionsParams<'_>) -> Result<()
         let supports_long_retention = compat
             .and_then(|compat| compat.get("supportsLongCacheRetention"))
             .and_then(Value::as_bool)
-            .unwrap_or(true);
+            .unwrap_or(provider != super::VANORA_PROVIDER_ID);
         let supports_explicit_cache_mode = compat
             .and_then(|compat| compat.get("supportsExplicitPromptCacheMode"))
             .and_then(Value::as_bool)

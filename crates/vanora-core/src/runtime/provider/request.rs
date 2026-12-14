@@ -554,6 +554,9 @@ pub struct ProviderRequestOptions {
     pub cache_retention: Option<CacheRetention>,
     /// Stable conversation identifier for provider-side cache or routing support.
     pub session_id: Option<String>,
+    /// Optional routing hint for shared prompt prefixes. Conversation and socket state
+    /// remain scoped to `session_id` even when multiple requests share this key.
+    pub prompt_cache_key: Option<String>,
     /// Ask the Pi Messages backend to include debug response metadata.
     pub debug: Option<bool>,
     /// Avoid creating or updating provider-side continuation state for this call.
@@ -656,6 +659,7 @@ impl fmt::Debug for ProviderRequestOptions {
             .field("thinking_budgets", &self.thinking_budgets)
             .field("cache_retention", &self.cache_retention)
             .field("session_id", &self.session_id)
+            .field("has_prompt_cache_key", &self.prompt_cache_key.is_some())
             .field("debug", &self.debug)
             .field("disable_continuation", &self.disable_continuation)
             .field("deferred", &self.deferred)
@@ -701,6 +705,19 @@ pub struct DeferredFetchOptions {
 }
 
 impl ProviderRequestOptions {
+    pub(crate) fn cache_key(&self, compat: Option<&Value>) -> Option<&str> {
+        if self.cache_retention == Some(CacheRetention::None)
+            || compat.is_some_and(|c| c["promptCacheKeyMode"] == "disabled")
+        {
+            return None;
+        }
+        self.prompt_cache_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+            .or(self.session_id.as_deref())
+            .filter(|key| !key.trim().is_empty())
+    }
+
     /// Names of options set to meaningful non-default values. This allows each
     /// adapter to fail clearly for fields it does not yet implement.
     pub(crate) fn non_default_option_names(&self) -> Vec<&'static str> {

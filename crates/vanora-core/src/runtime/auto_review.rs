@@ -73,6 +73,7 @@ impl AutoReviewer for ProviderAutoReviewer<'_> {
             // for the user's next turn.
             let mut options = self.options.clone();
             options.session_id = None;
+            options.prompt_cache_key = None;
             let response = async {
                 let mut on_text = |_text: &str| Ok(());
                 let completion = self

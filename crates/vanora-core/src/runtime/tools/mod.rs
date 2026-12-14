@@ -3855,6 +3855,34 @@ async fn run_child_agent(
     };
     let child_config = child_config.as_deref().unwrap_or(config);
     let mut child_request_options = child_config.request_options.clone();
+    // Peers can share a cache route without inheriting the parent's continuation,
+    // strict-tool state or identity. A resumed step keeps its own conversation ID.
+    child_request_options.session_id = config
+        .request_options
+        .session_id
+        .as_ref()
+        .filter(|id| !id.is_empty())
+        .map(|_| {
+            step.map_or_else(
+                || uuid::Uuid::new_v4().to_string(),
+                StepProgress::conversation_id,
+            )
+        });
+    child_request_options.prompt_cache_key = config
+        .request_options
+        .session_id
+        .as_deref()
+        .filter(|id| !id.is_empty() && provider.compat_flag("supportsTaskSiblingPromptCache"))
+        .map(|parent| {
+            use sha2::{Digest, Sha256};
+            use std::fmt::Write as _;
+            let route = format!("vanora:child:{parent}:{}", definition.id);
+            let mut key = String::with_capacity(64);
+            for byte in Sha256::digest(route.as_bytes()) {
+                write!(&mut key, "{byte:02x}").expect("writing into String");
+            }
+            key
+        });
     if let Some(level) = definition_thinking_level(&definition)? {
         child_request_options.reasoning = Some(level);
     }
@@ -3909,8 +3937,8 @@ async fn run_child_agent(
         ),
     };
     let system_prompt = format!(
-        "{}\n\nYou are subagent {:?}. {}\n{}\nOnly use tools from your definition's allowed tool set. Child agents cannot start subagents.",
-        parent_system_prompt, definition.name, definition.description, isolation,
+        "{}\n\nYou are subagent {:?}. {}\nOnly use tools from your definition's allowed tool set. Child agents cannot start subagents.",
+        parent_system_prompt, definition.name, definition.description,
     );
     let system_prompt = if definition.instructions.is_empty() {
         system_prompt
@@ -3920,6 +3948,7 @@ async fn run_child_agent(
             definition.instructions
         )
     };
+    let system_prompt = format!("{system_prompt}\n\n{isolation}");
     // The child keeps the session's axes and rules, but its own executor
     // decides whether commands are really confined: a sandboxed parent hands
     // the child an isolated sandbox, while an unconfined parent does not.
@@ -3986,13 +4015,6 @@ async fn run_child_agent(
             None => system_prompt,
         };
 
-    let system_prompt = background_subagents
-        .map(|manager| sibling_roster(manager, config.request_options.session_id.as_deref()))
-        .filter(|roster| !roster.is_empty())
-        .map_or(system_prompt.clone(), |roster| {
-            format!("{system_prompt}\n\n{roster}")
-        });
-
     let mut messages = if let Some(saved) = prior_messages.filter(|saved| !saved.is_empty()) {
         let mut restored = saved.to_vec();
         let before = restored.len();
@@ -4024,6 +4046,38 @@ async fn run_child_agent(
     } else {
         Vec::new()
     };
+    // Keep operational instructions in the trusted role. Some APIs render
+    // developer turns as user text, so those keep the roster in the system prompt.
+    let mut system_prompt = system_prompt;
+    if let Some(manager) = background_subagents {
+        let roster = sibling_roster(manager, config.request_options.session_id.as_deref());
+        if provider.supports_inline_instructions() {
+            let previous = messages.iter().rev().find_map(|message| match message {
+                crate::runtime::model::Message::Developer { text, .. }
+                    if text.starts_with("<sibling_agents>") =>
+                {
+                    Some(text.as_str())
+                }
+                _ => None,
+            });
+            let roster = if roster.is_empty() && previous.is_some() {
+                "<sibling_agents>No other runs.</sibling_agents>".to_owned()
+            } else {
+                roster
+            };
+            if !roster.is_empty() && previous != Some(roster.as_str()) {
+                let message = crate::runtime::model::UserInput::developer(roster)
+                    .into_message_with_class(None);
+                if let Some(step) = step {
+                    step.record_message(&message);
+                }
+                messages.push(message);
+            }
+        } else if !roster.is_empty() {
+            system_prompt.push_str("\n\n");
+            system_prompt.push_str(&roster);
+        }
+    }
     let mut child_goal = GoalState::default();
     let mut child_todos = TodoState::default();
     let mut session_allowed_tools = HashSet::new();

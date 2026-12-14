@@ -61,7 +61,6 @@ pub(crate) struct AzureOpenAiResponsesProvider {
     pub api_version: String,
     pub api_key: String,
     pub supports_reasoning: bool,
-    pub supports_prompt_cache_key: bool,
     pub thinking_level_map: Option<BTreeMap<String, Option<String>>>,
     pub model_record: Option<crate::runtime::model_catalog::ModelRecord>,
 }
@@ -261,7 +260,7 @@ impl AzureOpenAiResponsesProvider {
         apply_azure_generation_options(
             &mut request_body,
             self.supports_reasoning,
-            self.supports_prompt_cache_key,
+            model_compat,
             self.thinking_level_map.as_ref(),
             options,
         )?;
@@ -1531,7 +1530,7 @@ fn azure_user_agent(identity: Option<&ClientIdentity>) -> String {
 fn apply_azure_generation_options(
     request_body: &mut Value,
     supports_reasoning: bool,
-    supports_prompt_cache_key: bool,
+    compat: Option<&Value>,
     thinking_level_map: Option<&BTreeMap<String, Option<String>>>,
     options: &ProviderRequestOptions,
 ) -> Result<()> {
@@ -1552,7 +1551,7 @@ fn apply_azure_generation_options(
             ToolChoice::Function { name } => json!({"type": "function", "name": name}),
         };
     }
-    if supports_prompt_cache_key && let Some(session_id) = options.session_id.as_deref() {
+    if let Some(session_id) = options.cache_key(compat) {
         request_body["prompt_cache_key"] = json!(clamp_prompt_cache_key(session_id));
     }
 

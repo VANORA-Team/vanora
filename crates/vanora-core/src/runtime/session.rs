@@ -69,6 +69,7 @@ pub struct AgentSession {
     /// Prompt and tool loadout declared on the previous turn, used to emit
     /// mid-conversation updates when either changes.
     pub(crate) mid_convo_state: agent::MidConvoState,
+    configured_prompt_cache_key: Option<String>,
     pub(crate) request_options: ProviderRequestOptions,
     pub(crate) configured_reasoning: Option<ThinkingLevel>,
     pub(crate) thinking_selection: session_model::LiveSelection,
@@ -686,6 +687,7 @@ impl AgentSession {
                 background_task_store,
             ),
             mid_convo_state: agent::MidConvoState::default(),
+            configured_prompt_cache_key: config.request_options.prompt_cache_key.clone(),
             request_options: config.request_options,
             configured_reasoning,
             thinking_selection,
@@ -919,6 +921,7 @@ impl AgentSession {
             let cancel = sample_cancel.clone();
             Box::pin(async move {
                 options.session_id = None;
+                options.prompt_cache_key = None;
                 let max_tokens = req
                     .get("maxTokens")
                     .or_else(|| req.get("max_tokens"))
@@ -1110,16 +1113,31 @@ impl AgentSession {
     /// continuation state, and strict-tool session memory. Persisted sessions use
     /// their durable ID; in-memory sessions keep the snapshot's generated ID.
     pub(crate) fn refresh_request_session_id(&mut self) {
+        let snapshot = self
+            .read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let session_id = self
             .persistence
             .as_ref()
-            .map(|persistence| persistence.id.to_string())
-            .unwrap_or_else(|| {
-                self.read_snapshot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .id
-                    .to_string()
+            .map_or(snapshot.id, |saved| saved.id)
+            .to_string();
+        // A fresh session may have a parent too. Only a branch with inherited
+        // entries can reuse the parent's prefix. Resume reads this same metadata.
+        self.request_options.prompt_cache_key =
+            self.configured_prompt_cache_key.clone().or_else(|| {
+                if !self.provider.compat_flag("supportsForkPromptCache")
+                    || !snapshot.metadata.0["forkedFromEntry"].is_string()
+                {
+                    return None;
+                }
+                Some(
+                    snapshot
+                        .parent_session()?
+                        .parse::<SessionId>()
+                        .ok()?
+                        .to_string(),
+                )
             });
         self.request_options.session_id = Some(session_id.clone());
         self.subagent_config.request_options.session_id = Some(session_id);
