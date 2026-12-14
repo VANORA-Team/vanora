@@ -1069,7 +1069,7 @@ fn check_target_directory_path(text: &str) -> Result<&Path> {
             Component::ParentDir | Component::CurDir => true,
             Component::Normal(name) => {
                 let name = name.to_string_lossy();
-                [".git", ".vanora", ".env"]
+                [".git", ".vanora"]
                     .iter()
                     .any(|part| name.eq_ignore_ascii_case(part))
                     || (cfg!(windows) && name.contains(':'))

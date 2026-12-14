@@ -345,9 +345,9 @@ fn check_cancelled(cancellation: &CancellationToken) -> Result<()> {
 
 async fn prepare_file(workspace: &ToolWorkspace, input: &str) -> Result<(PathBuf, String)> {
     let tool_path = workspace.resolve_for_read(input).await?;
-    // A symlink or aliased path can resolve inside the workspace to a
-    // protected `.env` or `.git` target; the request string alone cannot show
-    // that, so the resolved path is checked before the file is read.
+    // A symlink or aliased path can resolve inside the workspace to protected
+    // `.git` metadata; the request string alone cannot show that, so the
+    // resolved path is checked before the file is read.
     ensure_target_not_protected(&tool_path)?;
     let Some(path) = workspace.file_system.local_path(&tool_path) else {
         bail!("the lsp tools require a local workspace");
@@ -893,7 +893,10 @@ mod tests {
         fs::write(root.path().join(".env"), "SECRET=1\n").unwrap();
         fs::write(root.path().join(".git/config"), "[core]\n").unwrap();
         fs::write(root.path().join("notes.txt"), "hello\n").unwrap();
-        assert_eq!(read_text_for_positions(&root.path().join(".env")), None);
+        assert_eq!(
+            read_text_for_positions(&root.path().join(".env")),
+            Some("SECRET=1\n".to_owned())
+        );
         assert_eq!(
             read_text_for_positions(&root.path().join(".git/config")),
             None
@@ -905,7 +908,7 @@ mod tests {
         #[cfg(unix)]
         {
             let alias = root.path().join("public.rs");
-            std::os::unix::fs::symlink(root.path().join(".env"), &alias).unwrap();
+            std::os::unix::fs::symlink(root.path().join(".git/config"), &alias).unwrap();
             assert_eq!(read_text_for_positions(&alias), None);
         }
     }

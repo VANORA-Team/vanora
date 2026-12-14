@@ -78,7 +78,8 @@ host user and request approval before starting in sandboxed sessions (see
 ### Protected paths
 
 - Sandboxed commands and the host-side `write`, `edit`, and `apply_patch` tools
-  cannot write to `.git` or `.env`.
+  cannot write to `.git`. Other dotfiles, including `.env`, stay writable in a
+  writable workspace; protect them with `denyWrite` when a project needs that.
 - `<workspace>/.vanora` is write-protected by default so sandboxed
   commands cannot alter project configuration.
   Explicit `write`, `edit`, or `apply_patch` calls to `.vanora` require

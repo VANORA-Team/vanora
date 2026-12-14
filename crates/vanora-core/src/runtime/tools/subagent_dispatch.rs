@@ -482,14 +482,14 @@ fn workflow_step_scope(
     executor: &dyn ToolCommandExecutor,
 ) -> Result<WorkflowStepScope> {
     if is_protected_path(directory) {
-        bail!("path is protected by permission policy (.git or .env)");
+        bail!("path is protected by permission policy (.git)");
     }
     let path = directory
         .canonicalize()
         .with_context(|| format!("resolve target directory {}", directory.display()))?;
     if is_protected_path(&path) {
         bail!(
-            "resolved path {} is protected by permission policy (.git or .env)",
+            "resolved path {} is protected by permission policy (.git)",
             path.display()
         );
     }

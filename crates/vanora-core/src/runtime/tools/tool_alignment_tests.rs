@@ -567,7 +567,7 @@ fn apply_patch_obeys_the_rules_that_guard_edit_and_write() -> Result<()> {
     let mixed = patch(
         "*** Begin Patch\n\
          *** Add File: src/ok.rs\n+x\n\
-         *** Delete File: .env\n\
+         *** Delete File: .git/config\n\
          *** End Patch\n",
     );
     let error = match authorize_without_wait(&mixed, root, &permissions, &HashSet::new()) {
@@ -764,13 +764,13 @@ fn tilde_prefixed_writes_report_an_outside_boundary() -> Result<()> {
     );
     assert!(
         authorize_without_wait(
-            &tool_call("write", json!({ "path": "@.env", "content": "x" })),
+            &tool_call("write", json!({ "path": "@.git/config", "content": "x" })),
             Path::new("."),
             &permissions,
             &grants,
         )
         .is_err(),
-        "the file layer strips one leading `@`, so `@.env` is the protected `.env`"
+        "the file layer strips one leading `@`, so `@.git/config` is protected metadata"
     );
 
     permissions.set_axes(PermissionAxes::new(
@@ -938,9 +938,10 @@ async fn symlinked_targets_cannot_reach_protected_paths() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let root = directory.path().canonicalize()?.join("workspace");
     fs::create_dir(&root)?;
-    fs::write(root.join(".env"), "SECRET=1\n")?;
+    fs::create_dir(root.join(".git"))?;
+    fs::write(root.join(".git/config"), "SECRET=1\n")?;
     fs::write(root.join("notes.txt"), "inside\n")?;
-    symlink(".env", root.join("evil"))?;
+    symlink(".git/config", root.join("evil"))?;
     symlink("notes.txt", root.join("good"))?;
 
     let workspace = ToolWorkspace::local(&root)?;
@@ -952,7 +953,7 @@ async fn symlinked_targets_cannot_reach_protected_paths() -> Result<()> {
 
     let Err(_error) = read_file(&json!({ "path": "evil" }), &workspace, None, &cancellation).await
     else {
-        panic!("reading through a symlink to .env must be refused");
+        panic!("reading through a symlink to .git/config must be refused");
     };
     let Err(_error) = write_file(
         &json!({ "path": "evil", "content": "overwritten\n" }),
@@ -961,7 +962,7 @@ async fn symlinked_targets_cannot_reach_protected_paths() -> Result<()> {
     )
     .await
     else {
-        panic!("writing through a symlink to .env must be refused");
+        panic!("writing through a symlink to .git/config must be refused");
     };
     let Err(_error) = edit_file(
         &json!({
@@ -975,39 +976,45 @@ async fn symlinked_targets_cannot_reach_protected_paths() -> Result<()> {
     )
     .await
     else {
-        panic!("editing through a symlink to .env must be refused");
+        panic!("editing through a symlink to .git/config must be refused");
     };
-    assert_eq!(fs::read_to_string(root.join(".env"))?, "SECRET=1\n");
+    assert_eq!(fs::read_to_string(root.join(".git/config"))?, "SECRET=1\n");
 
     // The protected path itself is refused, not only the symlinked alias.
-    let Err(_error) = read_file(&json!({ "path": ".env" }), &workspace, None, &cancellation).await
+    let Err(_error) = read_file(
+        &json!({ "path": ".git/config" }),
+        &workspace,
+        None,
+        &cancellation,
+    )
+    .await
     else {
-        panic!("reading .env must be refused");
+        panic!("reading .git/config must be refused");
     };
     let Err(_error) = write_file(
-        &json!({ "path": ".env", "content": "overwritten\n" }),
+        &json!({ "path": ".git/config", "content": "overwritten\n" }),
         &workspace,
         &cancellation,
     )
     .await
     else {
-        panic!("writing .env must be refused");
+        panic!("writing .git/config must be refused");
     };
     let Err(_error) = edit_file(
         &json!({
-            "path": ".env",
+            "path": ".git/config",
             "edits": [{ "oldText": "SECRET", "newText": "public" }],
         }),
-        "call-edit-protected-env",
+        "call-edit-protected-git",
         &workspace,
         &cancellation,
         &mut emit,
     )
     .await
     else {
-        panic!("editing .env must be refused");
+        panic!("editing .git/config must be refused");
     };
-    assert_eq!(fs::read_to_string(root.join(".env"))?, "SECRET=1\n");
+    assert_eq!(fs::read_to_string(root.join(".git/config"))?, "SECRET=1\n");
 
     // A symlink to an unprotected workspace file still works.
     let read = read_file(&json!({ "path": "good" }), &workspace, None, &cancellation).await?;
@@ -1050,11 +1057,10 @@ async fn searches_skip_protected_targets_reached_through_symlinks() -> Result<()
     fs::create_dir(&root)?;
     fs::create_dir(root.join(".git"))?;
     fs::create_dir(root.join("dir"))?;
-    fs::write(root.join(".env"), "SECRET=1\n")?;
     fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n")?;
     fs::write(root.join("notes.txt"), "visible needle\n")?;
-    fs::write(root.join("dir/.env"), "SECRET=2\n")?;
-    symlink(".env", root.join("evil"))?;
+    fs::write(root.join("dir/notes.txt"), "visible needle\n")?;
+    symlink(".git/HEAD", root.join("evil"))?;
     symlink(".git", root.join("gitsym"))?;
     symlink("dir", root.join("dirlink"))?;
 
@@ -1067,26 +1073,25 @@ async fn searches_skip_protected_targets_reached_through_symlinks() -> Result<()
     // The pattern matches both protected files, so any leak shows up.
     for path in ["evil", "dirlink", "gitsym", "gitsym/HEAD"] {
         let (content, _) = grep_files(
-            &json!({ "pattern": "SECRET|refs", "path": path }),
+            &json!({ "pattern": "refs", "path": path }),
             &workspace,
             &cancellation,
         )
         .await?;
         assert!(
-            !content.contains("SECRET") && !content.contains("refs"),
+            !content.contains("refs"),
             "grep({path}) read a target: {content}"
         );
     }
     // An ordinary directory search still works and still skips the
     // protected files it walks past.
     let (content, _) = grep_files(
-        &json!({ "pattern": "SECRET|needle", "path": "." }),
+        &json!({ "pattern": "needle", "path": "." }),
         &workspace,
         &cancellation,
     )
     .await?;
     assert!(content.contains("visible needle"), "{content}");
-    assert!(!content.contains("SECRET"), "{content}");
     Ok(())
 }
 

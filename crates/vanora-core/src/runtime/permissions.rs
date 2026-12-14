@@ -489,7 +489,7 @@ pub enum Boundary {
     InsideSandbox,
     /// Outside that sandbox; only an approval or a full-access policy can allow it.
     OutsideSandbox,
-    /// A path that policy never lets a tool touch (for example `.git` or `.env`).
+    /// A path that policy never lets a tool touch (for example `.git`).
     ProtectedPath,
     /// The sandbox could not be established, so nothing is confined.
     SandboxUnavailable,
@@ -1095,17 +1095,13 @@ pub fn is_protected_path(path: &Path) -> bool {
     // must judge the same path the file layer will open.
     let text = path.to_string_lossy();
     let text = text.strip_prefix('@').unwrap_or(&text);
-    let components = Path::new(text)
+    Path::new(text)
         .components()
         .filter_map(|component| match component {
             Component::Normal(value) => Some(value.to_string_lossy().to_ascii_lowercase()),
             _ => None,
         })
-        .collect::<Vec<_>>();
-    components.iter().any(|component| component == ".git")
-        || components
-            .last()
-            .is_some_and(|component| component == ".env")
+        .any(|component| component == ".git")
 }
 
 /// Configured rules, split by the action they assign.
@@ -1743,7 +1739,7 @@ pub fn render_permissions_instructions(context: &PermissionContext<'_>) -> Strin
         SandboxMode::WorkspaceWrite => "\nFile tools can write in the workspace. Outside writes and changes to project `.vanora` settings follow the approval policy. ",
         SandboxMode::DangerFullAccess => "\nFile tools can write outside the workspace. ",
     });
-    text.push_str("File tools run on the host. They protect `.git` and `.env` and honor host denials. Shell grants do not change file tools, MCP or subagent permissions. CodeMode checks each nested action.\n");
+    text.push_str("File tools run on the host. They protect `.git` and honor host denials. Shell grants do not change file tools, MCP or subagent permissions. CodeMode checks each nested action.\n");
     text
 }
 
@@ -1874,7 +1870,7 @@ pub(crate) fn decide_with_approval_kind(
         .find(|path| is_protected_path(Path::new(path)))
     {
         return Decision::deny(format!(
-            "path {path:?} is protected by permission policy (.git or .env)"
+            "path {path:?} is protected by permission policy (.git)"
         ));
     }
     if context.multi_user_privacy
@@ -2677,9 +2673,10 @@ mod tests {
             &rules,
         );
 
+        // `.env` is an ordinary dotfile: only `.git` is protected by policy.
         assert_eq!(
             decide_for("read", &json!({"path": ".env"}), &ctx).action,
-            DecisionAction::Deny
+            DecisionAction::Allow
         );
         assert_eq!(
             decide_for("write", &write_call(".git/config"), &ctx).action,
@@ -2687,11 +2684,11 @@ mod tests {
         );
         assert_eq!(
             decide_for("edit", &write_call("nested/.env"), &ctx).action,
-            DecisionAction::Deny
+            DecisionAction::Allow
         );
         assert!(
             decide_for("read", &json!({"path": "src/.envrc"}), &ctx).is_allowed(),
-            "only .env itself is protected"
+            "dotfiles other than .git stay readable"
         );
 
         let protected_boundary = context(
@@ -2704,20 +2701,19 @@ mod tests {
             DecisionAction::Deny
         );
         assert!(is_protected_path(Path::new("/repo/.git/HEAD")));
-        assert!(is_protected_path(Path::new(".env")));
+        assert!(!is_protected_path(Path::new(".env")));
         assert!(!is_protected_path(Path::new("src/env.rs")));
 
-        // `@.env` and `@.git/config` reach the same files: the file layer
-        // strips one leading `@`, so the policy and path rules must too.
-        assert!(is_protected_path(Path::new("@.env")));
+        // `@.git/config` reaches the same file: the file layer strips one
+        // leading `@`, so the policy and path rules must too.
+        assert!(!is_protected_path(Path::new("@.env")));
         assert!(is_protected_path(Path::new("@.git/config")));
-        // Exactly one `@` is stripped, matching the file layer: `@@.env` is a
-        // file named `@.env`, not the protected `.env`.
-        assert!(!is_protected_path(Path::new("@@.env")));
+        // Exactly one `@` is stripped, matching the file layer: `@@.git/config`
+        // names a file beginning with `@`, not platform metadata.
         assert!(!is_protected_path(Path::new("@@.git/config")));
         assert_eq!(
             decide_for("write", &write_call("@.env"), &ctx).action,
-            DecisionAction::Deny
+            DecisionAction::Allow
         );
         assert_eq!(
             decide_for("edit", &write_call("@.git/config"), &ctx).action,

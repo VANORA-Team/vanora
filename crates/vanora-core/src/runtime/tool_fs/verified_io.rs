@@ -81,7 +81,7 @@ pub(super) fn read_text_nofollow(
     )?;
     let verified_target = canonical_parent.join(&file_name);
     if crate::runtime::permissions::is_protected_path(&verified_target) {
-        bail!("path is protected by permission policy (.git or .env)");
+        bail!("path is protected by permission policy (.git)");
     }
     if let Some(checkout) = host_task_checkout {
         ensure_inside_task(&canonical_parent, checkout)?;
@@ -140,7 +140,7 @@ pub(super) fn write_file_nofollow(
     )?;
     let verified_target = canonical_parent.join(&file_name);
     if crate::runtime::permissions::is_protected_path(&verified_target) {
-        bail!("path is protected by permission policy (.git or .env)");
+        bail!("path is protected by permission policy (.git)");
     }
 
     if let Some(checkout) = host_task_checkout {

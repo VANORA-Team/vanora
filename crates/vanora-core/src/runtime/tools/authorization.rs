@@ -822,11 +822,11 @@ fn names_project_config(path: &Path) -> bool {
 /// Refuse a file-tool target that policy protects after path resolution.
 ///
 /// The policy sees only the request string, so an in-workspace symlink such as
-/// `evil -> .env` passes the request check and resolves to a protected path.
+/// `evil -> .git/config` passes the request check and resolves to a protected path.
 /// File tools call this with their resolved target before touching the file.
 pub(crate) fn ensure_target_not_protected(path: &crate::runtime::tool_fs::ToolPath) -> Result<()> {
     if is_protected_path(Path::new(path.as_str())) {
-        bail!("path is protected by permission policy (.git or .env)");
+        bail!("path is protected by permission policy (.git)");
     }
     Ok(())
 }
