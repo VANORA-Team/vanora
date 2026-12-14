@@ -81,45 +81,38 @@ fn a_drawn_link_reports_the_screen_columns_of_its_label() {
 fn a_drag_selection_keeps_its_highlight_across_frames() {
     init_test_theme();
     let mut app = test_app();
-    let selection = drag_selection((0, 1), (1, 4));
-    app.transcript_selection = Some(selection);
-
-    let (first, hits) = draw_transcript_window_with(
-        &app,
-        &text::raw_rows("one\ntwo\nthree\n"),
-        20,
-        6,
-        6,
-        1,
-        true,
-        ImageProtocol::Off,
+    app.quiet_startup = true;
+    app.copy_on_select = true;
+    app.frame_margins_draft = Some(preferences::FrameMargins { size: 2 });
+    app.transcript.push_str("one\ntwo\nthree\n");
+    let tabs = [test_tab(1)];
+    let (rows, hits) = draw_rows(&app, &tabs, 80, 24);
+    let row = rows.iter().position(|line| line.contains("one")).unwrap() as u16;
+    let column = rows[usize::from(row)].find("one").unwrap() as u16;
+    let now = Instant::now();
+    conversation::press(
+        &mut app,
+        &hits,
+        mouse_event(MouseEventKind::Down(MouseButton::Left), row, column + 1),
+        now,
     );
-    let (second, _) = draw_transcript_window_with(
-        &app,
-        &text::raw_rows("one\ntwo\nthree\n"),
-        20,
-        6,
-        6,
-        1,
-        true,
-        ImageProtocol::Off,
-    );
-
-    assert!(!hits.selection_expired);
+    conversation::drag(&mut app, &hits, left_drag(row + 1, column + 1), now);
+    let first = draw_frame_buffer(&app, &tabs, 80, 24);
+    let (_, hits) = draw_rows(&app, &tabs, 80, 24);
     assert_eq!(
-        hits.transcript.rows.len(),
-        4,
-        "three rows plus the phantom tail"
+        conversation::release(&mut app, &hits, now)
+            .map(|(text, _)| text)
+            .as_deref(),
+        Some("ne\ntw")
     );
-    assert_eq!(
-        hits.transcript.selected_text(&selection).as_deref(),
-        Some("one\ntwo")
-    );
+    let second = draw_frame_buffer(&app, &tabs, 80, 24);
     let selected = theme::bg("selectedBg")
         .bg
         .expect("the selectedBg token has a background");
-    assert_eq!(first[(1, 0)].bg, selected);
-    assert_ne!(first[(0, 0)].bg, selected);
+    assert_ne!(first[(column, row)].bg, selected);
+    assert_eq!(first[(column + 1, row)].bg, selected);
+    assert_eq!(first[(column + 1, row + 1)].bg, selected);
+    assert_ne!(first[(column + 2, row + 1)].bg, selected);
     assert_eq!(first, second, "the highlight survives the next frame");
 }
 

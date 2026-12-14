@@ -524,7 +524,16 @@ pub(crate) fn draw_transcript_lines(
         revealed_scroll,
         ..TranscriptHitRows::default()
     };
-    let selection = app.transcript_selection.filter(|_| selectable);
+    let selection = app
+        .transcript_selection
+        .filter(|_| selectable)
+        .map(|mut selection| {
+            // Mouse hits use screen columns, but the highlight is painted inside the viewport.
+            for cell in [&mut selection.anchor, &mut selection.cursor] {
+                cell.column = cell.column.saturating_sub(window.viewport_offset.0);
+            }
+            selection
+        });
     hits.selection_expired = app.transcript_selection.is_some() && selection.is_none();
     hits.document_rows = total;
     // Only an open search and a live selection read the document text. The cached rows already
