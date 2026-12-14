@@ -848,26 +848,36 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
                     theme::fg("text"),
                 ));
             }
-            let scoped = kind.is_scoped_permission();
-            if scoped {
+            let resource = kind.is_resource_request();
+            if resource || kind.is_scoped_permission() {
                 body.extend(panel_text(
-                    "Additional access for this sandboxed command only",
+                    if resource {
+                        "Additional sandbox access for this turn or session"
+                    } else {
+                        "Additional access for this sandboxed command only"
+                    },
                     theme::fg("warning"),
                 ));
-                for field in ["approvalScope", "additionalPermissions"] {
+                for (label, field) in [
+                    ("Requested access", "additionalPermissions"),
+                    ("Approval scope", "approvalScope"),
+                ] {
                     body.extend(panel_text(
-                        &serde_json::to_string_pretty(&input[field])
-                            .expect("JSON approval details"),
+                        &format!("{label}: {:#}", input[field]),
                         theme::fg("text"),
                     ));
                 }
             }
             let mut options = vec![PanelOption {
                 key: "a",
-                label: "Allow once",
+                label: if resource {
+                    "Allow for this turn"
+                } else {
+                    "Allow once"
+                },
                 token: "success",
             }];
-            if !scoped {
+            if resource || kind.allows_session() {
                 options.push(PanelOption {
                     key: "s",
                     label: "Allow for this session",
@@ -880,7 +890,7 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
                 token: "error",
             });
             if let Some(prefix) = prefix_rule
-                && !scoped
+                && kind.allows_session()
             {
                 body.extend(panel_text(
                     &format!("Command prefix: {}", prefix.join(" ")),
@@ -1061,6 +1071,21 @@ fn compact_interaction_banner(app: &App, kind: &InteractionKind) -> Vec<Line<'st
             });
             ("?", prompt, keys)
         }
+        InteractionKind::Permission { .. } if !app.can_answer_interaction(kind) => (
+            "!",
+            "Waiting for Host Owner approval…".to_owned(),
+            Vec::new(),
+        ),
+        InteractionKind::Permission { .. } if kind.is_resource_request() => (
+            "!",
+            "Allow the additional sandbox access shown above?".to_owned(),
+            vec![
+                ("a", "Allow turn"),
+                ("s", "Allow session"),
+                ("d", "Deny"),
+                ("Esc", "cancel"),
+            ],
+        ),
         InteractionKind::Permission { .. } if kind.is_scoped_permission() => (
             "!",
             "Allow the additional sandbox permissions shown above?".to_owned(),
@@ -1073,8 +1098,14 @@ fn compact_interaction_banner(app: &App, kind: &InteractionKind) -> Vec<Line<'st
             ..
         } => {
             let mut summary = format!("Allow tool {}?", sanitize_single_line(tool_name));
-            let mut keys = vec![("a", "Allow once"), ("s", "Allow session"), ("d", "Deny")];
-            if let Some(prefix) = prefix_rule {
+            let mut keys = vec![("a", "Allow once")];
+            if kind.allows_session() {
+                keys.push(("s", "Allow session"));
+            }
+            keys.push(("d", "Deny"));
+            if let Some(prefix) = prefix_rule
+                && kind.allows_session()
+            {
                 summary.push_str(&format!(
                     " Prefix {}",
                     sanitize_single_line(&prefix.join(" "))
@@ -1753,6 +1784,7 @@ mod tests {
             }),
             requested_by: None,
             owner_only: false,
+            once_only: false,
         });
         let (controls, details) = interaction_layout(&app, 32, 2);
         assert_eq!(controls.len(), 2);
@@ -1765,6 +1797,40 @@ mod tests {
             "prefix-end",
         ] {
             assert!(output.contains(end), "{end} is missing from {output}");
+        }
+    }
+
+    #[test]
+    fn a_short_resource_approval_exposes_the_target_and_scope_without_a_command() {
+        init_test_theme();
+        let app = waiting_on(InteractionKind::Permission {
+            tool_name: "request_permissions".to_owned(),
+            input: json!({
+                "justification": "Check dependencies",
+                "additionalPermissions": {"network": {"domains": ["registry.example:443"]}},
+                "approvalScope": {
+                    "workspace": "/project", "host": "linux", "mode": "workspace-write",
+                    "backend": "landlock", "policyVersion": 1842
+                }
+            }),
+            reason: None,
+            prefix_rule: None,
+            requested_by: None,
+            owner_only: true,
+            once_only: false,
+        });
+        let (_, details) = interaction_layout(&app, 80, 2);
+        let output = panel_texts(&details).join("\n");
+        for field in [
+            "Check dependencies",
+            "registry.example:443",
+            "/project",
+            "linux",
+            "workspace-write",
+            "landlock",
+            "1842",
+        ] {
+            assert!(output.contains(field), "{field} is missing from {output}");
         }
     }
 
@@ -1834,6 +1900,7 @@ mod tests {
                 vanora_core::protocol::ParticipantRole::Message,
             )),
             owner_only: true,
+            once_only: false,
         });
         collab_perm.remote_access = Some(alice_access.clone());
         let collab_text = panel_texts(&interaction_banner(&collab_perm, 90, 40)).join("\n");

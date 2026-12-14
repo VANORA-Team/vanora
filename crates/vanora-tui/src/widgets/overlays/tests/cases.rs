@@ -465,6 +465,7 @@ pub(super) fn overlay_cases() -> Vec<(String, App)> {
                         }),
                         requested_by: None,
                         owner_only: false,
+                        once_only: false,
                     },
                 });
         }),
@@ -555,6 +556,7 @@ pub(super) fn overlay_cases() -> Vec<(String, App)> {
                         input: serde_json::json!({ "command": "cargo test" }),
                         requested_by: None,
                         owner_only: false,
+                        once_only: false,
                     },
                 });
             app.settings_picker = Some(SettingsPicker::new(

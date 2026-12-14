@@ -1872,6 +1872,9 @@ pub enum InteractionKind {
         /// When true, only the host owner may approve or deny this request.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         owner_only: bool,
+        /// A standing ask rule requires a fresh decision for every invocation.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        once_only: bool,
     },
     PlanApproval {
         plan: String,
@@ -1926,7 +1929,9 @@ impl InteractionKind {
     /// Whether this interaction is strictly restricted to the host owner.
     pub fn is_owner_only(&self) -> bool {
         match self {
-            Self::Permission { owner_only, .. } => *owner_only || self.is_scoped_permission(),
+            Self::Permission { owner_only, .. } => {
+                *owner_only || self.is_scoped_permission() || self.is_resource_request()
+            }
             Self::HostCoordination { .. } => true,
             _ => false,
         }
@@ -1936,6 +1941,23 @@ impl InteractionKind {
     pub fn is_scoped_permission(&self) -> bool {
         matches!(self, Self::Permission { tool_name, input, .. }
             if tool_name == "bash" && input["sandboxPermissions"] == "with_additional_permissions")
+    }
+
+    /// The owner is reviewing a resource independently of a command.
+    pub fn is_resource_request(&self) -> bool {
+        matches!(self, Self::Permission { tool_name, .. } if tool_name == "request_permissions")
+    }
+
+    /// Whether this interaction accepts an ordinary session approval.
+    pub fn allows_session(&self) -> bool {
+        matches!(
+            self,
+            Self::Permission {
+                once_only: false,
+                ..
+            }
+        ) && !self.is_scoped_permission()
+            && !self.is_resource_request()
     }
 
     /// Whether this is a question from a sender that predates forms, which
@@ -2023,6 +2045,10 @@ pub enum PermissionDecision {
     /// The client presented the complete sandbox resource request. An older
     /// client's ordinary approval cannot stand in for this decision.
     AllowScopedOnce,
+    /// Grant the presented resource through the current user turn.
+    AllowTurn,
+    /// Grant the presented resource until the session or its policy changes.
+    AllowResourcesSession,
     AllowSession,
     AllowPrefix,
     Deny,

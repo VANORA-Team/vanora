@@ -392,6 +392,7 @@ async fn idle_background_approval_survives_turn_end_and_returns_to_editing() {
                 prefix_rule: None,
                 requested_by: None,
                 owner_only: false,
+                once_only: false,
             })
             .await
     });

@@ -5058,40 +5058,34 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     handle_question_key(app, key, &keymap, input_width)
                 }
                 Some(request @ InteractionKind::Permission { prefix_rule, .. }) => {
-                    let scoped = request.is_scoped_permission();
-                    let choices: &[PermissionDecision] = if scoped {
-                        &[
-                            PermissionDecision::AllowScopedOnce,
-                            PermissionDecision::Deny,
-                        ]
-                    } else {
-                        &[
-                            PermissionDecision::AllowOnce,
-                            PermissionDecision::AllowSession,
-                            PermissionDecision::Deny,
-                            PermissionDecision::AllowPrefix,
-                        ]
-                    };
-                    let last_choice = if scoped {
-                        1
+                    use PermissionDecision::*;
+                    let choices: &[PermissionDecision] = if request.is_resource_request() {
+                        &[AllowTurn, AllowResourcesSession, Deny]
+                    } else if request.is_scoped_permission() {
+                        &[AllowScopedOnce, Deny]
+                    } else if !request.allows_session() {
+                        &[AllowOnce, Deny]
                     } else if prefix_rule.is_some() {
-                        3
+                        &[AllowOnce, AllowSession, Deny, AllowPrefix]
                     } else {
-                        2
+                        &[AllowOnce, AllowSession, Deny]
                     };
+                    let last_choice = choices.len() - 1;
                     let unmodified = !key
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
                     let selected = match key.code {
-                        KeyCode::Char('p') | KeyCode::Char('4')
-                            if unmodified && !scoped && prefix_rule.is_some() =>
-                        {
-                            Some(3)
+                        KeyCode::Char('p') | KeyCode::Char('4') if unmodified => {
+                            choices.iter().position(|choice| *choice == AllowPrefix)
                         }
                         KeyCode::Char('a') | KeyCode::Char('1') if unmodified => Some(0),
-                        KeyCode::Char('s') | KeyCode::Char('2') if unmodified && !scoped => Some(1),
+                        KeyCode::Char('s') | KeyCode::Char('2') if unmodified => {
+                            choices.iter().position(|choice| {
+                                matches!(choice, AllowSession | AllowResourcesSession)
+                            })
+                        }
                         KeyCode::Char('d') | KeyCode::Char('3') if unmodified => {
-                            Some(if scoped { 1 } else { 2 })
+                            choices.iter().position(|choice| *choice == Deny)
                         }
                         KeyCode::Up => Some(app.interaction_choice.saturating_sub(1)),
                         KeyCode::Down => Some((app.interaction_choice + 1).min(last_choice)),
@@ -5435,25 +5429,22 @@ mod search_corpus_tests {
 mod authorization_key_tests {
     use super::*;
 
-    fn app_with_permission_prompt(scoped: bool) -> App {
+    fn app_with_permission_prompt(
+        tool_name: &str,
+        input: serde_json::Value,
+        once_only: bool,
+    ) -> App {
         let mut app = App::new("test-provider", None, "test-model", String::new(), None);
         app.handle_worker_event(UiEvent::Interaction(UiInteractionRequest::Remote {
             id: 1,
             kind: InteractionKind::Permission {
-                tool_name: "bash".to_owned(),
-                input: if scoped {
-                    serde_json::json!({
-                        "command": "echo hi",
-                        "sandboxPermissions": "with_additional_permissions",
-                        "additionalPermissions": {"fileSystem":{"readRoots":["/sdk"]}}
-                    })
-                } else {
-                    serde_json::json!({"command": "echo hi"})
-                },
+                tool_name: tool_name.to_owned(),
+                input,
                 reason: None,
-                prefix_rule: Some(vec!["echo".to_owned()]),
+                prefix_rule: (!once_only && tool_name == "bash").then(|| vec!["echo".to_owned()]),
                 requested_by: None,
                 owner_only: false,
+                once_only,
             },
             deferred: false,
         }));
@@ -5476,9 +5467,11 @@ mod authorization_key_tests {
 
     #[test]
     fn modified_keys_do_not_auto_approve_permission_prompts() {
+        let ordinary =
+            || app_with_permission_prompt("bash", serde_json::json!({"command": "echo hi"}), false);
         for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
             for ch in ['a', 's', 'd', 'p', '1', '2', '3', '4'] {
-                let mut app = app_with_permission_prompt(false);
+                let mut app = ordinary();
                 let action = handle_key(&mut app, KeyEvent::new(KeyCode::Char(ch), modifiers), 80);
                 assert!(
                     matches!(action, Action::None),
@@ -5487,7 +5480,7 @@ mod authorization_key_tests {
             }
         }
 
-        let mut app = app_with_permission_prompt(false);
+        let mut app = ordinary();
         assert!(matches!(
             handle_key(
                 &mut app,
@@ -5509,7 +5502,15 @@ mod authorization_key_tests {
             ))
         ));
 
-        let mut scoped = app_with_permission_prompt(true);
+        let mut scoped = app_with_permission_prompt(
+            "bash",
+            serde_json::json!({
+                "command": "echo hi",
+                "sandboxPermissions": "with_additional_permissions",
+                "additionalPermissions": {"fileSystem":{"readRoots":["/sdk"]}}
+            }),
+            false,
+        );
         for key in ['s', 'p', '2', '4'] {
             assert!(matches!(
                 handle_key(
@@ -5530,6 +5531,42 @@ mod authorization_key_tests {
                 PermissionDecision::AllowScopedOnce
             ))
         ));
+    }
+
+    #[test]
+    fn permission_shortcuts_and_selection_honor_the_offered_duration() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut once =
+            app_with_permission_prompt("bash", serde_json::json!({"command":"echo hi"}), true);
+        for ch in ['s', '2'] {
+            assert!(matches!(
+                handle_key(&mut once, key(KeyCode::Char(ch)), 80),
+                Action::None
+            ));
+        }
+        handle_key(&mut once, key(KeyCode::Down), 80);
+        assert!(matches!(
+            handle_key(&mut once, key(KeyCode::Enter), 80),
+            Action::Respond(InteractionResponse::Permission(PermissionDecision::Deny))
+        ));
+
+        let mut resources = app_with_permission_prompt(
+            "request_permissions",
+            serde_json::json!({
+                "additionalPermissions":{"fileSystem":{"readRoots":["/sdk"]}}
+            }),
+            false,
+        );
+        for (ch, expected) in [
+            ('a', PermissionDecision::AllowTurn),
+            ('s', PermissionDecision::AllowResourcesSession),
+            ('d', PermissionDecision::Deny),
+        ] {
+            let action = handle_key(&mut resources, key(KeyCode::Char(ch)), 80);
+            assert!(
+                matches!(action, Action::Respond(InteractionResponse::Permission(got)) if got == expected)
+            );
+        }
     }
 
     #[test]

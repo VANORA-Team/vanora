@@ -1156,6 +1156,7 @@ fn an_approval_takes_the_keys_from_an_open_page_and_gives_them_back() {
                 input: serde_json::json!({ "command": "cargo test" }),
                 requested_by: None,
                 owner_only: false,
+                once_only: false,
             },
         });
     // `a` allows once: the approval answers, though the page has the keys.

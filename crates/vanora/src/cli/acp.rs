@@ -100,7 +100,6 @@ enum Incoming {
 struct ClientFeatures {
     events: events::ClientFeatures,
     read_text_file: bool,
-    sandbox_review: bool,
 }
 
 struct Opened {
@@ -212,9 +211,9 @@ fn initialize(client: &mut Option<ClientFeatures>, params: Value) -> RpcResult<V
     let offered = &params["clientCapabilities"];
     let features = ClientFeatures {
         read_text_file: request.client_capabilities.fs.read_text_file,
-        // An ACP client can select any allow_once option without showing its resource details.
-        sandbox_review: offered["_meta"]["com.vanora/additionalSandboxPermissions"] == true,
         events: events::ClientFeatures {
+            // An ACP client can select any allow_once option without showing its resource details.
+            sandbox_review: offered["_meta"]["com.vanora/additionalSandboxPermissions"] == true,
             notices: capability(offered, "/session/notices"),
             compaction: capability(offered, "/session/compaction"),
             elicitation_form: capability(offered, "/elicitation/form"),
@@ -462,7 +461,7 @@ async fn open(
             params.additional_directories,
             params.mcp_servers,
             previous_id,
-            interaction.with_sandbox_review(client.sandbox_review),
+            interaction.with_sandbox_review(client.events.sandbox_review),
         )
         .await
         .map_err(open_error)?;

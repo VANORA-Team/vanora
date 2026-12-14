@@ -2059,6 +2059,37 @@ async fn approved_exec_prefix_is_limited_to_literal_commands_and_its_scope() {
     }
 
     permissions.rules = PermissionRules::from_json(r#"{"ask":["Bash(cargo test:*)"]}"#).unwrap();
+    let (client, mut receiver) = InteractionClient::channel();
+    let approve = async {
+        let Some(InteractionEvent::Request(request)) = receiver.recv().await else {
+            panic!("expected an explicit rule approval");
+        };
+        assert!(
+            request
+                .validate_response(&InteractionResponse::Permission(
+                    PermissionDecision::AllowSession
+                ))
+                .is_err()
+        );
+        request
+            .respond(InteractionResponse::Permission(
+                PermissionDecision::AllowOnce,
+            ))
+            .unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        authorize(
+            &similar,
+            Path::new("."),
+            &mut permissions,
+            Some(&client),
+            &mut allowed,
+            &cancellation,
+            None
+        ),
+        approve
+    );
+    result.unwrap();
     assert!(
         authorize(
             &similar,

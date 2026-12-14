@@ -4044,6 +4044,7 @@ mod tests {
             prefix_rule: None,
             requested_by: None,
             owner_only: false,
+            once_only: false,
         };
         let kind_b = InteractionKind::Permission {
             tool_name: "bash".to_owned(),
@@ -4052,6 +4053,7 @@ mod tests {
             prefix_rule: None,
             requested_by: None,
             owner_only: false,
+            once_only: false,
         };
         let req_a = InteractionRequestMessage {
             message_type: crate::protocol::InteractionRequestType::Request,
@@ -4257,6 +4259,7 @@ mod tests {
                 prefix_rule: None,
                 requested_by: None,
                 owner_only: false,
+                once_only: false,
             },
             deferred: false,
         };

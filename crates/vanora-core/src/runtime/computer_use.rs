@@ -878,6 +878,7 @@ async fn confirm_desktop_permission(
         prefix_rule: None,
         requested_by: None,
         owner_only: false,
+        once_only: false,
     });
     tokio::select! {
         biased;

@@ -1961,11 +1961,21 @@ fn print_interaction_prompt(kind: &InteractionKind, step: usize) -> bool {
             if let Some(reason) = reason {
                 eprintln!("Reason: {}", sanitize_terminal_text(reason));
             }
-            eprintln!("Input: {input}");
-            if kind.is_scoped_permission() {
+            if kind.is_resource_request() || kind.is_scoped_permission() {
+                eprintln!("Input: {input:#}");
+            } else {
+                eprintln!("Input: {input}");
+            }
+            if kind.is_resource_request() {
+                eprint!(
+                    "Additional sandbox access. [a]llow for this turn, allow for this [s]ession, [d]eny: "
+                );
+            } else if kind.is_scoped_permission() {
                 eprint!(
                     "Extra access applies to this sandboxed command only. [a]llow once or [d]eny? "
                 );
+            } else if !kind.allows_session() {
+                eprint!("[a]llow once or [d]eny? ");
             } else if let Some(prefix) = prefix_rule {
                 eprintln!(
                     "Command prefix: {}",
@@ -2008,12 +2018,22 @@ fn build_interaction_response(kind: &InteractionKind, lines: &[String]) -> Inter
         }
         InteractionKind::Permission { prefix_rule, .. } => {
             let decision = match input.trim().to_ascii_lowercase().as_str() {
+                "a" | "allow" | "turn" | "allow-turn" | "allow_turn" | "1"
+                    if kind.is_resource_request() =>
+                {
+                    PermissionDecision::AllowTurn
+                }
+                "s" | "session" | "allow_resources_session" | "2" if kind.is_resource_request() => {
+                    PermissionDecision::AllowResourcesSession
+                }
+                _ if kind.is_resource_request() => PermissionDecision::Deny,
                 "a" | "allow" | "allow-once" | "once" | "1" if kind.is_scoped_permission() => {
                     PermissionDecision::AllowScopedOnce
                 }
                 _ if kind.is_scoped_permission() => PermissionDecision::Deny,
-                "p" | "prefix" | "4" if prefix_rule.is_some() => PermissionDecision::AllowPrefix,
                 "a" | "allow" | "allow-once" | "once" | "1" => PermissionDecision::AllowOnce,
+                _ if !kind.allows_session() => PermissionDecision::Deny,
+                "p" | "prefix" | "4" if prefix_rule.is_some() => PermissionDecision::AllowPrefix,
                 "s" | "session" | "allow-session" | "2" => PermissionDecision::AllowSession,
                 _ => PermissionDecision::Deny,
             };
@@ -2481,18 +2501,30 @@ mod tests {
             );
         }
 
-        let permission = InteractionKind::Permission {
-            reason: None,
-            prefix_rule: None,
-            tool_name: "bash".to_owned(),
-            input: serde_json::json!({ "command": "ls" }),
-            requested_by: None,
-            owner_only: false,
-        };
-        assert_eq!(
-            build_interaction_response(&permission, &["s".to_owned()]),
-            InteractionResponse::Permission(PermissionDecision::AllowSession)
-        );
+        use PermissionDecision::*;
+        for (tool, once_only, input, decision) in [
+            ("bash", false, "s", AllowSession),
+            ("bash", true, "session", Deny),
+            ("bash", true, "a", AllowOnce),
+            ("request_permissions", false, "a", AllowTurn),
+            ("request_permissions", false, "s", AllowResourcesSession),
+            ("request_permissions", false, "once", Deny),
+        ] {
+            let permission = InteractionKind::Permission {
+                reason: None,
+                prefix_rule: None,
+                tool_name: tool.to_owned(),
+                input: serde_json::json!({}),
+                requested_by: None,
+                owner_only: tool == "request_permissions",
+                once_only,
+            };
+            assert_eq!(
+                build_interaction_response(&permission, &[input.to_owned()]),
+                InteractionResponse::Permission(decision),
+                "{tool} once_only={once_only}, input {input:?}"
+            );
+        }
     }
 
     #[test]

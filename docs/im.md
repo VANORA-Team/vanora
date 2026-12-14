@@ -242,7 +242,7 @@ replied to, or sent a command (`/command@BotName` is supported).
 | `/status` | Show bound session state. |
 | `/abort` | Cancel the active run. |
 | `/model` | List models; `/model <provider>/<model>` switches. |
-| `/allow <n> [once\|session]` | Approve a permission request or plan (owner-only in multi-user groups). Only the Host Owner can approve [additional sandbox permissions](sandbox.md#additional-sandbox-permissions). Use the number shown for that command with `once`. |
+| `/allow <n> [once\|session]` | Approve a permission request or plan (owner-only in multi-user groups). Only the Host Owner can approve [additional sandbox permissions](sandbox.md#additional-sandbox-permissions). For a single command use `once`. For a separate resource request use `/allow <n>` for this turn or `/allow <n> session` for this session. |
 | `/deny <n>` | Deny a permission request or keep planning (owner-only in multi-user groups). |
 | `/answer <n> <text>` | Answer an `ask` question (number, comma-separated numbers, label, or free text; one line per question for multi-question forms). |
 | `/chat <message>` | Record side chat in a multi-user group without triggering a reply. |

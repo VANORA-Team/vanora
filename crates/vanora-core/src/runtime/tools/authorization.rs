@@ -116,6 +116,7 @@ async fn authorize_current(
             prefix_rule: None,
             requested_by: None,
             owner_only: true,
+            once_only: true,
         };
         let client = interaction.for_tool_call(&call.id);
         let response = tokio::select! {
@@ -154,17 +155,16 @@ async fn authorize_current(
     request_permission(
         call,
         interaction,
-        &pending.permission_key,
+        pending,
         session_allowed_tools,
         cancellation,
-        &pending.reason,
-        pending.prefix,
     )
     .await?;
     Ok((boundary, None))
 }
 
 struct PendingAuthorization {
+    once_only: bool,
     scoped: Option<(String, AdditionalPermissions)>,
     permission_key: String,
     reason: String,
@@ -239,6 +239,7 @@ fn check_authorization(
             return Ok((
                 Boundary::InsideSandbox,
                 Some(PendingAuthorization {
+                    once_only: true,
                     scoped: None,
                     permission_key: session_permission_key(
                         call,
@@ -375,6 +376,7 @@ fn check_authorization(
         return Ok((
             boundary,
             Some(PendingAuthorization {
+                once_only: true,
                 scoped,
                 permission_key: String::new(),
                 reason:
@@ -395,7 +397,8 @@ fn check_authorization(
     // rule: rules are the user's standing policy for this exact call.
     let permission_key = session_permission_key(call, root, permissions, boundary);
     let mut prefix = None;
-    if permissions.rules.ask_match(&permission_call).is_none() {
+    let once_only = permissions.rules.ask_match(&permission_call).is_some();
+    if !once_only {
         let scope = ExecApprovalScope::for_call(call, root, permissions, boundary);
         if session_allowed_tools.contains(&permission_key)
             || scope
@@ -410,6 +413,7 @@ fn check_authorization(
     Ok((
         boundary,
         Some(PendingAuthorization {
+            once_only,
             scoped: None,
             permission_key,
             reason: decision.reason,
@@ -491,12 +495,17 @@ impl<'a> ExecApprovalScope<'a> {
 async fn request_permission(
     call: &ToolCall,
     interaction: Option<&InteractionClient>,
-    permission_key: &str,
+    pending: PendingAuthorization,
     session_allowed_tools: &mut HashSet<String>,
     cancellation: &CancellationToken,
-    reason: &str,
-    prefix: Option<ProposedExecGrant>,
 ) -> Result<()> {
+    let PendingAuthorization {
+        permission_key,
+        reason,
+        prefix,
+        once_only,
+        ..
+    } = pending;
     let interaction = interaction.ok_or_else(|| {
         let category = if call.name == "bash" { "capability_unavailable: " } else { "" };
         anyhow::anyhow!(
@@ -508,8 +517,9 @@ async fn request_permission(
     let permission_request = interaction.request(InteractionKind::Permission {
         tool_name: call.name.clone(),
         input: crate::runtime::browser_use::approval_input(call),
-        reason: Some(reason.to_owned()),
+        reason: Some(reason),
         prefix_rule: prefix.as_ref().map(|grant| grant.prefix.clone()),
+        once_only,
         requested_by: None,
         owner_only: false,
     });
@@ -525,11 +535,15 @@ async fn request_permission(
 
     match response {
         InteractionResponse::Permission(PermissionDecision::AllowOnce) => Ok(()),
-        InteractionResponse::Permission(PermissionDecision::AllowScopedOnce) => {
+        InteractionResponse::Permission(
+            PermissionDecision::AllowScopedOnce
+            | PermissionDecision::AllowTurn
+            | PermissionDecision::AllowResourcesSession,
+        ) => {
             bail!("ordinary permissions cannot consume a scoped grant")
         }
         InteractionResponse::Permission(PermissionDecision::AllowSession) => {
-            session_allowed_tools.insert(permission_key.to_owned());
+            session_allowed_tools.insert(permission_key);
             Ok(())
         }
         InteractionResponse::Permission(PermissionDecision::AllowPrefix) => {

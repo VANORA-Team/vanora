@@ -323,7 +323,7 @@ impl InteractionClient {
         &self,
         mut kind: InteractionKind,
     ) -> Result<(InteractionResponse, Option<crate::protocol::MessageAuthor>)> {
-        let scoped = kind.is_scoped_permission();
+        let scoped = kind.is_scoped_permission() || kind.is_resource_request();
         if let InteractionKind::Permission {
             ref mut input,
             ref mut requested_by,
@@ -535,27 +535,28 @@ fn ensure_response_matches(
     kind: &InteractionKind,
     response: &InteractionResponse,
 ) -> Result<()> {
-    if let InteractionResponse::Permission(decision) = response
-        && *decision != PermissionDecision::Deny
-        && kind.is_scoped_permission() != (*decision == PermissionDecision::AllowScopedOnce)
+    if let (
+        InteractionKind::Permission { prefix_rule, .. },
+        InteractionResponse::Permission(decision),
+    ) = (kind, response)
     {
-        return Err(anyhow!(
-            "interaction request {id} requires an approval matching its resource scope"
-        ));
-    }
-    if matches!(
-        response,
-        InteractionResponse::Permission(PermissionDecision::AllowPrefix)
-    ) && !matches!(
-        kind,
-        InteractionKind::Permission {
-            prefix_rule: Some(_),
-            ..
+        let accepted = match decision {
+            PermissionDecision::Deny => true,
+            PermissionDecision::AllowScopedOnce => kind.is_scoped_permission(),
+            PermissionDecision::AllowTurn | PermissionDecision::AllowResourcesSession => {
+                kind.is_resource_request()
+            }
+            PermissionDecision::AllowOnce => {
+                !kind.is_scoped_permission() && !kind.is_resource_request()
+            }
+            PermissionDecision::AllowSession => kind.allows_session(),
+            PermissionDecision::AllowPrefix => kind.allows_session() && prefix_rule.is_some(),
+        };
+        if !accepted {
+            return Err(anyhow!(
+                "interaction request {id} requires an approval matching its resource scope"
+            ));
         }
-    ) {
-        return Err(anyhow!(
-            "interaction request {id} did not offer a command prefix"
-        ));
     }
     if let Some(questions) = kind.questions()
         && matches!(
@@ -631,6 +632,7 @@ mod tests {
             input: serde_json::Value::Null,
             requested_by: None,
             owner_only: false,
+            once_only: false,
         };
         assert!(
             ensure_response_matches(

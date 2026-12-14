@@ -3646,6 +3646,7 @@ async fn confirm_project_agents(
         prefix_rule: None,
         requested_by: None,
         owner_only: false,
+        once_only: false,
     });
     let response = tokio::select! {
         biased;
@@ -3667,7 +3668,10 @@ async fn confirm_project_agents(
             Ok(())
         }
         InteractionResponse::Permission(
-            PermissionDecision::AllowPrefix | PermissionDecision::AllowScopedOnce,
+            PermissionDecision::AllowPrefix
+            | PermissionDecision::AllowScopedOnce
+            | PermissionDecision::AllowTurn
+            | PermissionDecision::AllowResourcesSession,
         ) => {
             bail!("a shell-specific grant cannot approve project-defined agents")
         }

@@ -205,7 +205,9 @@ In `--mode rpc`:
   for unacknowledged replies.
 - For `bash` calls requesting [additional sandbox permissions](sandbox.md#additional-sandbox-permissions),
   reply with `allow_scoped_once` or `deny`. An `allow_once` reply returns
-  `wrong_kind` and leaves the request pending. `get_state` reports the
+  `wrong_kind` and leaves the request pending. For `request_permissions`,
+  reply to each resource with `allow_turn`, `allow_resources_session` or
+  `deny`. `get_state` reports the
   session's [`sandboxCapabilities`](sandbox.md#sandbox-status).
 - Long-running interactive `bash` calls return a session ID for `write_stdin`
   (collect output, send input, or stop the process group). Exit status arrives

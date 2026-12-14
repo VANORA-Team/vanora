@@ -119,9 +119,8 @@ async fn authorize_action(
         DecisionAction::Deny => bail!("{}", decision.reason),
         DecisionAction::Ask | DecisionAction::Review => {}
     }
-    if permissions.rules.ask_match(&permission_call).is_none()
-        && session_allowed_tools.contains(permission_key)
-    {
+    let once_only = permissions.rules.ask_match(&permission_call).is_some();
+    if !once_only && session_allowed_tools.contains(permission_key) {
         return Ok(());
     }
     if decision.action == DecisionAction::Review
@@ -160,6 +159,7 @@ async fn authorize_action(
             input,
             reason: Some(decision.reason),
             prefix_rule: None,
+            once_only,
             requested_by: None,
             owner_only: false,
         }) => response,
@@ -168,11 +168,17 @@ async fn authorize_action(
     match response {
         InteractionResponse::Permission(PermissionDecision::AllowOnce) => Ok(()),
         InteractionResponse::Permission(PermissionDecision::AllowSession) => {
+            if once_only {
+                bail!("this action requires one-time approval");
+            }
             session_allowed_tools.insert(permission_key.to_owned());
             Ok(())
         }
         InteractionResponse::Permission(
-            PermissionDecision::AllowPrefix | PermissionDecision::AllowScopedOnce,
+            PermissionDecision::AllowPrefix
+            | PermissionDecision::AllowScopedOnce
+            | PermissionDecision::AllowTurn
+            | PermissionDecision::AllowResourcesSession,
         ) => {
             bail!("this action does not accept a shell-specific grant")
         }

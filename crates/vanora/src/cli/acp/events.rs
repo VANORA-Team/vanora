@@ -18,6 +18,7 @@ pub(super) use prompt::{Prompt, parse_prompt};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct ClientFeatures {
+    pub(super) sandbox_review: bool,
     pub(super) notices: bool,
     pub(super) compaction: bool,
     pub(super) elicitation_form: bool,
@@ -265,7 +266,35 @@ impl TurnEvents {
                 prefix_rule,
                 ..
             } => {
-                if request.kind().is_scoped_permission() {
+                let kind = request.kind();
+                if !self.client.sandbox_review
+                    && (kind.is_resource_request() || kind.is_scoped_permission())
+                {
+                    return Interaction {
+                        updates: Vec::new(),
+                        call: None,
+                    };
+                }
+                if kind.is_resource_request() {
+                    return self.permission_interaction(
+                        session_id,
+                        id,
+                        tool_name,
+                        "Review additional sandbox access for this turn or session",
+                        input,
+                        vec![
+                            permission_option("allow_turn", "Allow for this turn", "allow_once"),
+                            permission_option(
+                                "allow_resources_session",
+                                "Allow for this session",
+                                "allow_always",
+                            ),
+                            permission_option("deny", "Deny", "reject_once"),
+                        ],
+                        ReplyKind::ResourcePermission,
+                    );
+                }
+                if kind.is_scoped_permission() {
                     return self.permission_interaction(
                         session_id,
                         id,
@@ -279,21 +308,24 @@ impl TurnEvents {
                         ReplyKind::ScopedPermission,
                     );
                 }
-                let mut options = vec![
-                    permission_option("once", "Allow once", "allow_once"),
-                    permission_option("session", "Allow for this session", "allow_always"),
-                    permission_option("deny", "Reject", "reject_once"),
-                ];
-                if let Some(prefix) = prefix_rule {
-                    options.insert(
-                        2,
-                        permission_option(
-                            "prefix",
-                            &format!("Allow prefix for this session: {}", prefix.join(" ")),
-                            "allow_always",
-                        ),
-                    );
+                let session = kind.allows_session();
+                let prefix = prefix_rule.as_ref().filter(|_| session);
+                let mut options = vec![permission_option("once", "Allow once", "allow_once")];
+                if session {
+                    options.push(permission_option(
+                        "session",
+                        "Allow for this session",
+                        "allow_always",
+                    ));
                 }
+                if let Some(prefix) = prefix {
+                    options.push(permission_option(
+                        "prefix",
+                        &format!("Allow prefix for this session: {}", prefix.join(" ")),
+                        "allow_always",
+                    ));
+                }
+                options.push(permission_option("deny", "Reject", "reject_once"));
                 let title = reason.as_deref().unwrap_or(tool_name);
                 self.permission_interaction(
                     session_id,
@@ -303,7 +335,8 @@ impl TurnEvents {
                     input,
                     options,
                     ReplyKind::Permission {
-                        prefix: prefix_rule.is_some(),
+                        session,
+                        prefix: prefix.is_some(),
                     },
                 )
             }
@@ -397,7 +430,11 @@ impl TurnEvents {
         let mut declaration = tool_call(&self.cwd, &id, tool, input);
         let description = if title.is_empty() { tool } else { title };
         let mut summary = description.to_owned();
-        if matches!(reply, ReplyKind::ScopedPermission) {
+        let sandbox_review = matches!(
+            reply,
+            ReplyKind::ScopedPermission | ReplyKind::ResourcePermission
+        );
+        if sandbox_review {
             declaration["rawInput"] = input.clone();
             declaration["title"] = json!(description);
             summary.push_str("\n\n");
@@ -413,7 +450,7 @@ impl TurnEvents {
             summary.push_str("\n\n");
             summary.push_str(&servers);
         }
-        if !matches!(reply, ReplyKind::ScopedPermission) {
+        if !sandbox_review {
             trim_output(&mut summary);
         }
         declaration["content"] = json!([tool_text(&summary)]);
@@ -454,8 +491,9 @@ pub(super) struct InteractionCall {
 }
 
 enum ReplyKind {
-    Permission { prefix: bool },
+    Permission { session: bool, prefix: bool },
     ScopedPermission,
+    ResourcePermission,
     Plan,
     Question(Vec<bool>),
 }
@@ -472,12 +510,19 @@ impl InteractionCall {
                 Some("scoped-once") => PermissionDecision::AllowScopedOnce,
                 _ => PermissionDecision::Deny,
             }),
-            ReplyKind::Permission { prefix } => InteractionResponse::Permission(match selected {
-                Some("once") => PermissionDecision::AllowOnce,
-                Some("session") => PermissionDecision::AllowSession,
-                Some("prefix") if *prefix => PermissionDecision::AllowPrefix,
+            ReplyKind::ResourcePermission => InteractionResponse::Permission(match selected {
+                Some("allow_turn") => PermissionDecision::AllowTurn,
+                Some("allow_resources_session") => PermissionDecision::AllowResourcesSession,
                 _ => PermissionDecision::Deny,
             }),
+            ReplyKind::Permission { session, prefix } => {
+                InteractionResponse::Permission(match selected {
+                    Some("once") => PermissionDecision::AllowOnce,
+                    Some("session") if *session => PermissionDecision::AllowSession,
+                    Some("prefix") if *prefix => PermissionDecision::AllowPrefix,
+                    _ => PermissionDecision::Deny,
+                })
+            }
             ReplyKind::Plan => InteractionResponse::Plan(match selected {
                 Some("execute") => PlanDecision::Execute,
                 Some("continue") => PlanDecision::KeepPlanning,
@@ -760,6 +805,90 @@ fn text_block(text: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn permission_replies_are_limited_to_the_options_for_the_request() {
+        use crate::runtime::{InteractionClient, InteractionEvent};
+
+        for (tool, once_only, options) in [
+            ("bash", true, vec!["once", "deny"]),
+            (
+                "request_permissions",
+                false,
+                vec!["allow_turn", "allow_resources_session", "deny"],
+            ),
+        ] {
+            let input = if once_only {
+                json!({"command":"echo hi"})
+            } else {
+                json!({
+                    "justification": "Read SDK metadata",
+                    "additionalPermissions":{"fileSystem":{"readRoots":["/sdk"]}},
+                    "approvalScope":{"workspace":"/project"}
+                })
+            };
+            let kind = InteractionKind::Permission {
+                tool_name: tool.to_owned(),
+                input: input.clone(),
+                reason: None,
+                prefix_rule: None,
+                requested_by: None,
+                owner_only: !once_only,
+                once_only,
+            };
+            let mut events = TurnEvents::new(PathBuf::from("/project"), ClientFeatures::default());
+            let (client, mut incoming) = InteractionClient::channel();
+            let (response, ()) = tokio::try_join!(client.request(kind), async {
+                let Some(InteractionEvent::Request(request)) = incoming.recv().await else {
+                    panic!("missing permission request");
+                };
+                if tool == "request_permissions" {
+                    assert!(events.interaction("session", &request).call.is_none());
+                    events.client.sandbox_review = true;
+                }
+                let call = events.interaction("session", &request).call.unwrap();
+                assert_eq!(
+                    call.params["options"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|option| option["optionId"].as_str().unwrap())
+                        .collect::<Vec<_>>(),
+                    options
+                );
+                let select = |id| {
+                    call.resolve(Some(
+                        &json!({"outcome":{"outcome":"selected", "optionId":id}}),
+                    ))
+                    .unwrap()
+                };
+                if tool == "request_permissions" {
+                    let tool_call = &call.params["toolCall"];
+                    assert_eq!(tool_call["rawInput"], input);
+                    assert!(
+                        tool_call["content"][0]["content"]["text"]
+                            .as_str()
+                            .unwrap()
+                            .contains("/sdk")
+                    );
+                    assert_eq!(
+                        select("allow_turn"),
+                        InteractionResponse::Permission(PermissionDecision::AllowTurn)
+                    );
+                    assert_eq!(
+                        select("allow_resources_session"),
+                        InteractionResponse::Permission(PermissionDecision::AllowResourcesSession)
+                    );
+                }
+                request.respond(select("session"))
+            })
+            .unwrap();
+            assert_eq!(
+                response,
+                InteractionResponse::Permission(PermissionDecision::Deny)
+            );
+        }
+    }
 
     #[test]
     fn a_patch_result_becomes_one_diff_block_per_file() {

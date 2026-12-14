@@ -699,7 +699,10 @@ invalid fields return an uncorrelated `command: "parse"` failure.
 
   A `bash` permission prompt with
   `kind.input.sandboxPermissions: "with_additional_permissions"` requires
-  the Host Owner to reply with `allow_scoped_once` or `deny`. See
+  the Host Owner to reply with `allow_scoped_once` or `deny`.
+  A `request_permissions` prompt accepts `allow_turn`, `allow_resources_session`
+  or `deny` for the displayed resource. Ordinary `once_only` prompts accept
+  only `allow_once` or `deny`. See
   [Additional sandbox permissions](sandbox.md#additional-sandbox-permissions).
 
   An `interaction_request` raised by an idempotently submitted prompt carries

@@ -75,6 +75,7 @@ impl<'a> StartGate<'a> {
     ) -> Result<StartApproval> {
         let input = start_request(server, root);
         let call = PermissionCall::new("lsp", &input);
+        let once_only = self.permissions.rules.ask_match(&call).is_some();
         let boundary = if self.permissions.sandbox_active {
             Boundary::OutsideSandbox
         } else {
@@ -106,6 +107,7 @@ impl<'a> StartGate<'a> {
             prefix_rule: None,
             requested_by: None,
             owner_only: false,
+            once_only,
         });
         let response = tokio::select! {
             biased;
@@ -123,7 +125,10 @@ impl<'a> StartGate<'a> {
                 bail!("the user declined to start language server `{}`", server.id)
             }
             InteractionResponse::Permission(
-                PermissionDecision::AllowPrefix | PermissionDecision::AllowScopedOnce,
+                PermissionDecision::AllowPrefix
+                | PermissionDecision::AllowScopedOnce
+                | PermissionDecision::AllowTurn
+                | PermissionDecision::AllowResourcesSession,
             ) => {
                 bail!("a shell-specific grant cannot approve a language server")
             }

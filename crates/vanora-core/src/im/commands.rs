@@ -17,7 +17,7 @@ pub const HELP: &str = "\
 - `/abort` — cancel the active run
 - `/model` — list models
 - `/model <provider>/<model>` — switch model
-- `/allow <request> [once|session|prefix]` — approve a permission or run a plan
+- `/allow <request> [once|session|prefix]` — approve a permission or run a plan. For `request_permissions`, omit the mode for this turn or use `session`
 - `/deny <request>` — refuse a permission or keep planning
 - `/answer <request> <text>` — answer a question
 - `/chat <message>` — human-only side chat in multi-user groups (silent)
@@ -125,14 +125,17 @@ fn parse_allow(arguments: &str) -> ChatCommand {
         return ChatCommand::Invalid("/allow <request> [once|session|prefix]".to_owned());
     };
     match mode {
-        "" | "once" | "allow_once" => ChatCommand::Interaction(InteractionCommand::Allow {
+        "" | "session" => ChatCommand::Interaction(InteractionCommand::Allow {
             index,
-            session: false,
+            session: mode == "session",
         }),
-        "session" | "allow_session" => ChatCommand::Interaction(InteractionCommand::Allow {
-            index,
-            session: true,
-        }),
+        // Keep explicit tool approvals distinct so `once` never grants a whole turn.
+        "once" | "allow_once" | "allow_session" => {
+            ChatCommand::Interaction(InteractionCommand::AllowTool {
+                index,
+                session: mode == "allow_session",
+            })
+        }
         "prefix" => ChatCommand::Interaction(InteractionCommand::AllowPrefix { index }),
         other => ChatCommand::Invalid(format!(
             "unknown approval {other:?}; use `/allow {index}`, `/allow {index} session`, or `/allow {index} prefix` if offered"

@@ -174,6 +174,7 @@ fn a_blocking_prompt_does_not_lose_a_waiting_answer_draft() {
             prefix_rule: None,
             requested_by: None,
             owner_only: false,
+            once_only: false,
         },
         false,
     );

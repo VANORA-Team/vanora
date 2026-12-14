@@ -204,6 +204,8 @@ pub struct PendingEntry {
     pub legacy_question: bool,
     pub prefix_offered: bool,
     pub scoped_permission: bool,
+    pub resource_request: bool,
+    pub session_offered: bool,
 }
 
 /// Interactions this chat still has to answer, in arrival order.
@@ -230,7 +232,8 @@ impl PendingInteractions {
             .unwrap_or_default();
         let legacy_question = kind.is_legacy_question();
         let scoped_permission = kind.is_scoped_permission();
-        let prefix_offered = !scoped_permission
+        let resource_request = kind.is_resource_request();
+        let prefix_offered = kind.allows_session()
             && matches!(
                 kind,
                 InteractionKind::Permission {
@@ -242,12 +245,15 @@ impl PendingInteractions {
             .entries
             .iter_mut()
             .find(|entry| entry.interaction_id == interaction_id);
-        let index = if scoped_permission {
+        let index = if scoped_permission || resource_request {
             // Ordinary chat numbers restart at one when the queue drains.
             // Use the server's session-unique request ID in a disjoint range
-            // so a delayed approval cannot authorize another command.
+            // so a delayed approval cannot authorize another resource or command.
             (1u64 << 32).checked_add(interaction_id)?
-        } else if let Some(entry) = existing.as_ref().filter(|entry| !entry.scoped_permission) {
+        } else if let Some(entry) = existing
+            .as_ref()
+            .filter(|entry| !entry.scoped_permission && !entry.resource_request)
+        {
             entry.index
         } else {
             self.next_index = self.next_index.checked_add(1)?;
@@ -261,6 +267,8 @@ impl PendingInteractions {
             legacy_question,
             prefix_offered,
             scoped_permission,
+            resource_request,
+            session_offered: kind.allows_session() || resource_request,
         };
         if let Some(existing) = existing {
             *existing = entry;
@@ -315,6 +323,7 @@ impl PendingInteractions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InteractionCommand {
     Allow { index: u64, session: bool },
+    AllowTool { index: u64, session: bool },
     AllowPrefix { index: u64 },
     Deny { index: u64 },
     Answer { index: u64, text: String },
@@ -327,6 +336,7 @@ pub fn resolve_command(
 ) -> Result<(u64, InteractionResponse), String> {
     let index = match command {
         InteractionCommand::Allow { index, .. }
+        | InteractionCommand::AllowTool { index, .. }
         | InteractionCommand::AllowPrefix { index }
         | InteractionCommand::Deny { index }
         | InteractionCommand::Answer { index, .. } => *index,
@@ -338,22 +348,36 @@ pub fn resolve_command(
         ));
     };
     match (command, entry.kind) {
-        (InteractionCommand::Allow { session: true, .. }, PendingKind::Permission)
-            if entry.scoped_permission =>
+        (InteractionCommand::AllowTool { .. }, PendingKind::Permission)
+            if entry.resource_request =>
         {
-            Err(format!("request {index} can only be approved once"))
+            Err(format!(
+                "use `/allow {index}` for this turn or `/allow {index} session` for this session"
+            ))
         }
-        (InteractionCommand::Allow { session, .. }, PendingKind::Permission) => Ok((
-            entry.interaction_id,
-            InteractionResponse::Permission(if entry.scoped_permission {
-                PermissionDecision::AllowScopedOnce
-            } else if *session {
-                PermissionDecision::AllowSession
-            } else {
-                PermissionDecision::AllowOnce
-            }),
-        )),
-        (InteractionCommand::Allow { .. }, PendingKind::Plan) => Ok((
+        (
+            InteractionCommand::Allow { session, .. }
+            | InteractionCommand::AllowTool { session, .. },
+            PendingKind::Permission,
+        ) => {
+            use PermissionDecision::*;
+            let decision = match (*session, entry.resource_request) {
+                (true, true) => AllowResourcesSession,
+                (false, true) => AllowTurn,
+                (true, false) if entry.session_offered => AllowSession,
+                (true, false) => return Err(format!("request {index} can only be approved once")),
+                (false, false) if entry.scoped_permission => AllowScopedOnce,
+                (false, false) => AllowOnce,
+            };
+            Ok((
+                entry.interaction_id,
+                InteractionResponse::Permission(decision),
+            ))
+        }
+        (
+            InteractionCommand::Allow { .. } | InteractionCommand::AllowTool { .. },
+            PendingKind::Plan,
+        ) => Ok((
             entry.interaction_id,
             InteractionResponse::Plan(PlanDecision::Execute),
         )),
@@ -390,9 +414,10 @@ pub fn resolve_command(
             };
             Ok((entry.interaction_id, response))
         }
-        (InteractionCommand::Allow { .. }, PendingKind::Question) => {
-            Err("use `/answer <request> <text>` for a question".to_owned())
-        }
+        (
+            InteractionCommand::Allow { .. } | InteractionCommand::AllowTool { .. },
+            PendingKind::Question,
+        ) => Err("use `/answer <request> <text>` for a question".to_owned()),
         (InteractionCommand::Deny { .. }, PendingKind::Question) => {
             Err("use `/answer <request> <text>` for a question".to_owned())
         }
@@ -494,7 +519,7 @@ pub fn describe(kind: &InteractionKind) -> String {
             reason,
             prefix_rule,
             requested_by,
-            owner_only,
+            ..
         } => {
             let mut heading = if let Some(reason) = reason {
                 format!("**Permission required: {tool_name}**\n\n{reason}")
@@ -507,12 +532,16 @@ pub fn describe(kind: &InteractionKind) -> String {
                     author.name, author.role
                 ));
             }
-            if *owner_only {
+            if kind.is_owner_only() {
                 heading.push_str("\n\n_Host Owner approval required._");
             }
-            if kind.is_scoped_permission() {
+            if kind.is_resource_request() {
+                heading.push_str("\n\nAdditional sandbox access for this turn or session.");
+            } else if kind.is_scoped_permission() {
                 heading.push_str("\n\nAdditional access applies to this sandboxed command only.");
-            } else if let Some(prefix) = prefix_rule {
+            } else if let Some(prefix) = prefix_rule
+                && kind.allows_session()
+            {
                 let joined = prefix.join(" ");
                 heading.push_str(&format!(
                     "\n\nCommand prefix for this session: {}",
@@ -521,7 +550,10 @@ pub fn describe(kind: &InteractionKind) -> String {
             }
             let full = serde_json::to_string_pretty(input).unwrap_or_default();
             let length = measure_text(&full, crate::im::channel::LengthUnit::Chars);
-            if kind.is_scoped_permission() || length <= INPUT_PREVIEW_CHARS {
+            if kind.is_scoped_permission()
+                || kind.is_resource_request()
+                || length <= INPUT_PREVIEW_CHARS
+            {
                 let fence = backtick_fence(&full);
                 return format!("{heading}\n\n{fence}json\n{full}\n{fence}");
             }
@@ -559,7 +591,10 @@ pub fn numbered_fallback(index: u64, kind: &InteractionKind) -> String {
                 ),
             }
         }
-        InteractionKind::Permission { .. } if kind.is_scoped_permission() => {
+        InteractionKind::Permission { .. } if kind.is_resource_request() => format!(
+            "Request {index}. Reply `/allow {index}` for this turn, `/allow {index} session` for this session, or `/deny {index}`."
+        ),
+        InteractionKind::Permission { .. } if !kind.allows_session() => {
             format!("Request {index}. Reply `/allow {index}` once or `/deny {index}`.")
         }
         InteractionKind::Permission { prefix_rule, .. } => {
@@ -595,10 +630,30 @@ fn button_rows(kind: &InteractionKind) -> Vec<Vec<(String, InteractionResponse)>
                 .collect(),
             _ => Vec::new(),
         },
-        InteractionKind::Permission { .. } if kind.is_scoped_permission() => vec![vec![
+        InteractionKind::Permission { .. } if kind.is_resource_request() => vec![
+            vec![
+                (
+                    "Allow for this turn".to_owned(),
+                    InteractionResponse::Permission(PermissionDecision::AllowTurn),
+                ),
+                (
+                    "Allow for this session".to_owned(),
+                    InteractionResponse::Permission(PermissionDecision::AllowResourcesSession),
+                ),
+            ],
+            vec![(
+                "Deny".to_owned(),
+                InteractionResponse::Permission(PermissionDecision::Deny),
+            )],
+        ],
+        InteractionKind::Permission { .. } if !kind.allows_session() => vec![vec![
             (
                 "Allow once".to_owned(),
-                InteractionResponse::Permission(PermissionDecision::AllowScopedOnce),
+                InteractionResponse::Permission(if kind.is_scoped_permission() {
+                    PermissionDecision::AllowScopedOnce
+                } else {
+                    PermissionDecision::AllowOnce
+                }),
             ),
             (
                 "Deny".to_owned(),
@@ -716,6 +771,7 @@ mod tests {
             input: serde_json::json!({"path": "a.txt"}),
             requested_by: None,
             owner_only: false,
+            once_only: false,
         }
     }
 
@@ -728,6 +784,7 @@ mod tests {
             input: serde_json::json!({"content": "```rust\nfn main() {}\n```"}),
             requested_by: None,
             owner_only: false,
+            once_only: false,
         };
         let body = describe(&triple);
         assert!(body.contains("\n````json\n"), "{body}");
@@ -874,6 +931,16 @@ mod tests {
             .is_err()
         );
         assert!(resolve_command(&pending, &InteractionCommand::Deny { index: 2 }).is_err());
+        let mut explicit = permission();
+        if let InteractionKind::Permission { once_only, .. } = &mut explicit {
+            *once_only = true;
+        }
+        let index = pending.push(10, &explicit).unwrap();
+        let session = InteractionCommand::Allow {
+            index,
+            session: true,
+        };
+        assert!(resolve_command(&pending, &session).is_err());
         let scoped = InteractionKind::Permission {
             tool_name: "bash".into(),
             input: serde_json::json!({
@@ -882,6 +949,7 @@ mod tests {
                 "additionalPermissions":{"fileSystem":{"readRoots":["/sdk"]}}
             }),
             owner_only: true,
+            once_only: false,
             requested_by: None,
             reason: None,
             prefix_rule: None,
@@ -929,6 +997,50 @@ mod tests {
                 InteractionResponse::Permission(PermissionDecision::AllowScopedOnce)
             ))
         );
+    }
+
+    #[test]
+    fn resource_approvals_are_bound_to_the_number_and_duration_offered() {
+        let resource = InteractionKind::Permission {
+            tool_name: "request_permissions".into(),
+            input: serde_json::json!({
+                "additionalPermissions":{"fileSystem":{"readRoots":["/sdk"]}},
+                "approvalScope":{"workspace":"/project"},
+                "justification":"Read SDK metadata"
+            }),
+            owner_only: true,
+            once_only: false,
+            requested_by: None,
+            reason: None,
+            prefix_rule: None,
+        };
+        let mut pending = PendingInteractions::new();
+        let old = pending.push(15, &resource).unwrap();
+        pending.remove(15);
+        let index = pending.push(16, &resource).unwrap();
+        let reply = |text: &str| {
+            let Some(crate::im::commands::ChatCommand::Interaction(command)) =
+                crate::im::commands::parse(text)
+            else {
+                panic!("unrecognized command {text}");
+            };
+            resolve_command(&pending, &command)
+        };
+        assert!(reply(&format!("/allow {old}")).is_err());
+        assert!(reply(&format!("/allow {index} once")).is_err());
+        for (command, decision) in [
+            (format!("/allow {index}"), PermissionDecision::AllowTurn),
+            (
+                format!("/allow {index} session"),
+                PermissionDecision::AllowResourcesSession,
+            ),
+            (format!("/deny {index}"), PermissionDecision::Deny),
+        ] {
+            assert_eq!(
+                reply(&command),
+                Ok((16, InteractionResponse::Permission(decision)))
+            );
+        }
     }
 
     #[test]

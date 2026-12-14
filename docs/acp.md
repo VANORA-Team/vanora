@@ -51,7 +51,8 @@ settings.
   When `bash` requests extra access, `session/request_permission` includes the
   command, reason, host, workspace, and requested directories or network targets
   in `toolCall.rawInput` and `toolCall.content`. The option IDs are `scoped-once`
-  and `deny`.
+  and `deny`. For `request_permissions` the editor receives one request per
+  resource with option IDs `allow_turn`, `allow_resources_session` and `deny`.
 - **[Files and diffs](https://agentclientprotocol.com/protocol/v1/file-system):**
   Replies, tool output, and file locations stream live.
   When the client supports editor-buffer reads, Vanora reads unsaved text and

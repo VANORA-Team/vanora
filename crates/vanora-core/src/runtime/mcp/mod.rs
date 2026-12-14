@@ -1206,6 +1206,7 @@ impl McpClientManager {
             },
         });
         let call = PermissionCall::new("project_mcp_configuration", &input);
+        let once_only = permissions.rules.ask_match(&call).is_some();
         let decision = crate::runtime::permissions::decide_with_approval_kind(
             &call,
             &permissions.context(Boundary::OutsideSandbox),
@@ -1247,6 +1248,7 @@ impl McpClientManager {
                 input,
                 requested_by: None,
                 owner_only: false,
+                once_only,
             })
             .await
             .with_context(|| {
@@ -1263,7 +1265,10 @@ impl McpClientManager {
                 project.path.display()
             ),
             InteractionResponse::Permission(
-                PermissionDecision::AllowPrefix | PermissionDecision::AllowScopedOnce,
+                PermissionDecision::AllowPrefix
+                | PermissionDecision::AllowScopedOnce
+                | PermissionDecision::AllowTurn
+                | PermissionDecision::AllowResourcesSession,
             ) => {
                 bail!("a shell-specific grant cannot approve project MCP configuration")
             }

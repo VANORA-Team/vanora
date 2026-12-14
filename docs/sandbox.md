@@ -230,6 +230,9 @@ and options:
   directory, permission settings, confinement, and escalation scope; compound
   commands and explicit `ask` rules prompt normally).
 
+An explicit `ask` rule requires a fresh decision every time. For an ordinary
+permission prompt with `kind.once_only: true`, use `allow_once` or `deny`.
+
 Scroll long approval details in the TUI with `PageUp`/`PageDown`. In parallel
 tool batches, already-authorized calls keep running while one approval prompt
 is open; prompts are resolved sequentially so a new session or prefix grant can
