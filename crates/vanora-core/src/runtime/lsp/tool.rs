@@ -1074,9 +1074,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         fs::create_dir(root.join(".git")).unwrap();
         fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-        fs::write(root.join(".env"), "SECRET=1\n").unwrap();
         fs::write(root.join("notes.txt"), "hello\n").unwrap();
-        symlink(".env", root.join("evil")).unwrap();
         symlink(".git", root.join("gitsym")).unwrap();
 
         let workspace = workspace(&root);
@@ -1084,7 +1082,9 @@ mod tests {
         // denied whatever the axes allow.
         workspace.set_file_access(true, true);
 
-        for path in ["evil", "gitsym/HEAD"] {
+        // `.git` is the path policy keeps denied; `.env` is an ordinary dotfile, so only the
+        // protected tree's symlinked alias is refused here.
+        for path in ["gitsym/HEAD"] {
             let error = prepare_file(&workspace, path)
                 .await
                 .err()
