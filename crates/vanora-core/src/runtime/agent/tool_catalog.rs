@@ -119,6 +119,8 @@ pub(crate) struct ModelToolCatalog {
     codemode_mode: CodeModeMode,
     codemode_tools: Vec<ToolSpec>,
     pending_namespaces: Vec<String>,
+    pending_search: bool,
+    search_snapshot_len: usize,
 }
 
 impl ModelToolCatalog {
@@ -156,8 +158,11 @@ impl ModelToolCatalog {
             codemode_mode,
             codemode_tools,
             pending_namespaces: mcp.pending_namespaces(allowed_tools),
+            pending_search: !scripts_only && allowed_tools.is_none() && mcp.pending_deferred(),
+            search_snapshot_len: mcp.definitions().len(),
         };
         let mut search = None;
+        let mut bridge = None;
         // The model's preference decides the default, and an explicit tool list
         // decides for itself: a session that names the patch tool gets it.
         let patch_tool = edit_tool == EditToolPreference::ApplyPatch
@@ -165,6 +170,7 @@ impl ModelToolCatalog {
         for tool in definitions {
             match tool.name.as_str() {
                 "tool_search" => search = Some(tool),
+                "tool_call" => bridge = Some(tool),
                 crate::runtime::html_preview::TOOL_NAME => {}
                 // Keep the prefix stable. Dispatch checks the shell session and plan state.
                 "write_stdin" | "exit_plan_mode" | "goal" => catalog.direct.push(tool),
@@ -205,10 +211,13 @@ impl ModelToolCatalog {
             catalog.deferred.extend(searchable_mcp);
         }
         if !scripts_only
-            && (compact || mcp_search_enabled)
+            && (compact || mcp_search_enabled || catalog.pending_search)
             && let Some(search) = search
         {
             catalog.direct.push(search);
+            if let Some(bridge) = bridge {
+                catalog.direct.push(bridge);
+            }
         }
         if tools::search_disabled_by_env() {
             catalog.disable_web_search();
@@ -218,6 +227,29 @@ impl ModelToolCatalog {
 
     pub(crate) fn disable_web_search(&mut self) {
         self.remove("web_search");
+    }
+
+    /// Keep the advertised sources and direct tools at their prompt snapshot.
+    /// A background connection can only contribute searchable definitions.
+    pub(super) fn collect_search_tools(&mut self, mcp: &McpClientManager) {
+        if self.search_snapshot_len == mcp.definitions().len()
+            || self.pending_namespaces.is_empty()
+            || !self.direct.iter().any(|tool| tool.name == "tool_search")
+            || !mcp.has_deferred_tools()
+        {
+            return;
+        }
+        self.search_snapshot_len = mcp.definitions().len();
+        let known = self
+            .deferred
+            .iter()
+            .map(|tool| tool.name.clone())
+            .collect::<HashSet<_>>();
+        self.deferred.extend(
+            mcp.searchable_definitions()
+                .into_iter()
+                .filter(|tool| !known.contains(&tool.name)),
+        );
     }
 
     /// Plan mode and permission rules can change during a run. Keep denied actions
@@ -243,7 +275,10 @@ impl ModelToolCatalog {
         for tool in self.direct.iter().chain(&self.deferred) {
             let name = tool.name.as_str();
             if !COORDINATION_TOOLS.contains(&name)
-                && !matches!(name, "tool_search" | "send_message" | "request_permissions")
+                && !matches!(
+                    name,
+                    "tool_search" | "tool_call" | "send_message" | "request_permissions"
+                )
             {
                 continue;
             }
@@ -323,6 +358,7 @@ impl ModelToolCatalog {
         }
         self.codemode_tools.clear();
         self.pending_namespaces.clear();
+        self.pending_search = false;
         self.compact = false;
     }
 
@@ -343,6 +379,19 @@ impl ModelToolCatalog {
         }
     }
 
+    pub(crate) fn deferred_codemode_prompt(
+        &self,
+        mcp: &McpClientManager,
+        budget: Option<usize>,
+    ) -> String {
+        crate::runtime::codemode::deferred_catalog_prompt(
+            &self.codemode_tools,
+            &self.pending_namespaces,
+            mcp,
+            budget,
+        )
+    }
+
     fn describe_search(&self, search: &mut ToolSpec) {
         use std::fmt::Write as _;
 
@@ -357,7 +406,7 @@ impl ModelToolCatalog {
                 let _ = write!(search.description, "\n- {name} — {use_case}.");
             }
         }
-        let mcp_sources = self
+        let mut mcp_sources = self
             .deferred
             .iter()
             .filter_map(|tool| {
@@ -365,10 +414,13 @@ impl ModelToolCatalog {
                 Some(server)
             })
             .collect::<std::collections::BTreeSet<_>>();
+        if self.pending_search || !mcp_sources.is_empty() {
+            mcp_sources.extend(self.pending_namespaces.iter().map(String::as_str));
+        }
         if !mcp_sources.is_empty() {
-            search.description.push_str(
-                "\n\nConnected MCP tools are searchable by server and action. Sources include ",
-            );
+            search
+                .description
+                .push_str("\n\nSearch MCP tools by server and action. Sources include ");
             for (index, source) in mcp_sources.iter().take(8).enumerate() {
                 if index > 0 {
                     search.description.push_str(", ");
@@ -379,24 +431,48 @@ impl ModelToolCatalog {
         }
     }
 
+    pub(crate) fn for_provider(
+        &self,
+        messages: &[Message],
+        mcp: &McpClientManager,
+        budget: Option<usize>,
+        provider: &crate::runtime::provider::ProviderClient,
+    ) -> RequestTools {
+        self.project(messages, mcp, budget, provider.supports_responses_search())
+    }
+
     pub(crate) fn visible(
         &self,
         messages: &[Message],
         mcp: &McpClientManager,
+        budget: Option<usize>,
+    ) -> RequestTools {
+        self.project(messages, mcp, budget, false)
+    }
+
+    fn project(
+        &self,
+        messages: &[Message],
+        mcp: &McpClientManager,
         codemode_inline_budget: Option<usize>,
+        native: bool,
     ) -> RequestTools {
         let mut visible = self.direct.clone();
+        let search_enabled = (!self.deferred.is_empty() || self.pending_search)
+            && visible.iter().any(|t| t.name == "tool_search");
+        let bridge = search_enabled && !native && visible.iter().any(|t| t.name == "tool_call");
+        visible.retain(|tool| match tool.name.as_str() {
+            "tool_call" => bridge,
+            "tool_search" => search_enabled && (native || bridge),
+            _ => true,
+        });
         if let Some(search) = visible.iter_mut().find(|tool| tool.name == "tool_search") {
+            if bridge {
+                search.description = "Find deferred tools by exact name, select:name1,name2, or short English keywords. Use tool_call with returned schemas starting on the next request.".to_owned();
+            }
             self.describe_search(search);
         }
-        for name in restored_tool_search_names(messages) {
-            if let Some(tool) = self.deferred.iter().find(|tool| tool.name == name)
-                && !visible.iter().any(|active| active.name == name)
-            {
-                visible.push(tool.clone());
-            }
-        }
-        let codemode_prompt = crate::runtime::codemode::prepare_model_tools(
+        let mut codemode_prompt = crate::runtime::codemode::prepare_model_tools(
             &mut visible,
             &self.codemode_tools,
             &self.pending_namespaces,
@@ -404,6 +480,21 @@ impl ModelToolCatalog {
             self.codemode_mode,
             codemode_inline_budget,
         );
+        // Only native providers can put declarations at the original search result.
+        // A local discovery must never change this list or the Code Mode prompt.
+        if native && search_enabled {
+            for name in restored_tool_search_names(messages) {
+                if let Some(tool) = self.deferred.iter().find(|tool| tool.name == name)
+                    && !visible.iter().any(|active| active.name == name)
+                {
+                    if tool.name == "codemode" {
+                        codemode_prompt =
+                            self.deferred_codemode_prompt(mcp, codemode_inline_budget);
+                    }
+                    visible.push(tool.clone());
+                }
+            }
+        }
         RequestTools {
             specs: visible,
             codemode_prompt,
@@ -436,14 +527,11 @@ fn restored_tool_search_names(messages: &[Message]) -> Vec<&str> {
     names
 }
 
-pub(super) fn search_and_load_tools(
+pub(super) fn search_matches<'a>(
     input: &Value,
-    active_tools: &mut Vec<crate::runtime::model::ToolSpec>,
-    request_tool_names: &HashSet<String>,
-    deferred: &[crate::runtime::model::ToolSpec],
-) -> Result<(String, Vec<String>)> {
-    use std::fmt::Write as _;
-
+    active_tools: &'a [ToolSpec],
+    deferred: &'a [ToolSpec],
+) -> Result<Vec<&'a ToolSpec>> {
     const DEFAULT_LIMIT: usize = 8;
 
     let query = input
@@ -469,19 +557,44 @@ pub(super) fn search_and_load_tools(
     let candidates = active_tools
         .iter()
         // The search description contains other tools' names and use cases.
-        .filter(|tool| tool.name != "tool_search" || tool.name == query)
+        .filter(|tool| {
+            !matches!(tool.name.as_str(), "tool_search" | "tool_call") || tool.name == query
+        })
         .chain(
             deferred
                 .iter()
                 .filter(|tool| !active_names.contains(tool.name.as_str())),
         )
         .collect::<Vec<_>>();
+    if let Some(list) = query.strip_prefix("select:") {
+        let mut seen = HashSet::new();
+        return Ok(list
+            .split(',')
+            .map(str::trim)
+            .map(crate::protocol::browser_use::canonical_tool_name)
+            .filter(|name| seen.insert(*name))
+            .filter_map(|name| candidates.iter().copied().find(|tool| tool.name == name))
+            .take(limit)
+            .collect());
+    }
     let exact = crate::protocol::browser_use::canonical_tool_name(query);
     let matches = if let Some(index) = candidates.iter().position(|tool| tool.name == exact) {
         vec![index]
     } else {
         crate::runtime::codemode::search_tool_specs(query, limit, &candidates)
     };
+    Ok(matches.into_iter().map(|index| candidates[index]).collect())
+}
+
+pub(super) fn search_and_load_tools(
+    input: &Value,
+    active_tools: &mut Vec<crate::runtime::model::ToolSpec>,
+    request_tool_names: &HashSet<String>,
+    deferred: &[crate::runtime::model::ToolSpec],
+) -> Result<(String, Vec<String>)> {
+    use std::fmt::Write as _;
+
+    let matches = search_matches(input, active_tools, deferred)?;
     if matches.is_empty() {
         return Ok((
             "No matching tools in this session's tool catalog.".to_owned(),
@@ -491,8 +604,7 @@ pub(super) fn search_and_load_tools(
 
     let mut text = String::from("Matching tools:");
     let mut loaded = Vec::new();
-    for index in matches {
-        let tool = candidates[index];
+    for tool in matches {
         let availability = if request_tool_names.contains(&tool.name) {
             "already available"
         } else {
@@ -500,7 +612,7 @@ pub(super) fn search_and_load_tools(
         };
         let description = tool.description.trim().lines().next().unwrap_or_default();
         let _ = write!(text, "\n- {} ({availability}): {description}", tool.name);
-        if !active_names.contains(tool.name.as_str()) {
+        if !active_tools.iter().any(|active| active.name == tool.name) {
             loaded.push(tool.clone());
         }
     }

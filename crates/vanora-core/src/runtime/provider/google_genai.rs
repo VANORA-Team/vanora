@@ -1518,6 +1518,13 @@ pub(super) fn google_tool_schema(
         ConstrainedSampling, StrictSampling, make_strict_json_schema,
     };
 
+    if tool.name == "tool_call" {
+        // A validated Gemini function call cannot express arbitrary target keys
+        // as a closed object. Only the bridge accepts JSON-encoded arguments.
+        let mut schema = tool.input_schema.clone();
+        schema["properties"]["arguments"] = json!({"type":"string", "description":"Arguments for the target tool as a JSON object string."});
+        return Ok((schema, false));
+    }
     let strict = match tool.constrained_sampling.as_ref() {
         Some(ConstrainedSampling::JsonSchema { strict }) => strict,
         _ => return Ok((rewrite_const_as_enum(&tool.input_schema), false)),
@@ -2901,7 +2908,7 @@ mod tests {
     #[tokio::test]
     async fn google_tool_replay_preserves_url_safe_signatures() -> Result<()> {
         let turn = sse(json!({"candidates":[{
-            "content":{"parts":[{"functionCall":{"name":"read","id":"t1","args":{}},"thoughtSignature":"a-_b"}]},
+            "content":{"parts":[{"functionCall":{"name":"tool_call","id":"t1","args":{"name":"todo","arguments":"{}"}},"thoughtSignature":"a-_b"}]},
             "finishReason":"STOP"
         }]}));
         let transport = Arc::new(ScriptedTransport::with_responses(vec![
@@ -2939,7 +2946,10 @@ mod tests {
             .complete_with_stream_events(
                 &messages,
                 "system",
-                &[],
+                &[crate::runtime::tools::definitions()
+                    .into_iter()
+                    .find(|t| t.name == "tool_call")
+                    .unwrap()],
                 &ProviderRequestOptions {
                     http_transport: Some(transport.clone()),
                     ..Default::default()
@@ -2952,6 +2962,19 @@ mod tests {
         let body: Value =
             serde_json::from_slice(requests.last().unwrap().body.as_deref().unwrap())?;
         assert_eq!(body["contents"][0]["parts"][0]["thoughtSignature"], "a-_b");
+        assert_eq!(
+            body["tools"][0]["functionDeclarations"][0]["parametersJsonSchema"]["properties"]["arguments"]
+                ["type"],
+            "string"
+        );
+        assert_eq!(
+            body["contents"][0]["parts"][0]["functionCall"]["args"]["arguments"],
+            "{}"
+        );
+        assert_eq!(
+            body["contents"][1]["parts"][0]["functionResponse"]["name"],
+            "tool_call"
+        );
         Ok(())
     }
 

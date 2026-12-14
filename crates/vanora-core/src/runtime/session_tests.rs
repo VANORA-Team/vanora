@@ -289,15 +289,23 @@ mod session_initialization_tests {
             response(
                 &[
                     json!({"type":"tool_use","id":"search","name":"tool_search","input":{"query":"todo"}}),
-                    json!({"type":"tool_use","id":"early","name":"todo","input":{"todos":[]}}),
+                    json!({"type":"tool_use","id":"early","name":"tool_call","input":{"name":"todo","arguments":{"todos":[]}}}),
                 ],
                 "tool_use",
             ),
             response(
-                &[json!({"type":"tool_use","id":"checklist","name":"todo","input":{"todos":[]}})],
+                &[
+                    json!({"type":"tool_use","id":"checklist","name":"tool_call","input":{"name":"todo","arguments":{"todos":[]}}}),
+                ],
                 "tool_use",
             ),
             response(&[json!({"type":"text","text":"Done."})], "end_turn"),
+            response(
+                &[
+                    json!({"type":"tool_use","id":"again","name":"tool_call","input":{"name":"todo","arguments":{"todos":[]}}}),
+                ],
+                "tool_use",
+            ),
             response(&[json!({"type":"text","text":"Found it."})], "end_turn"),
         ]);
         let mut config = run_config(directory.path());
@@ -319,7 +327,7 @@ mod session_initialization_tests {
                 } = event
                 {
                     match id.as_str() {
-                        "early" => early_rejected = is_error && content.contains("not found"),
+                        "early" => early_rejected = is_error && content.contains("tool_search"),
                         "checklist" => checklist_executed = !is_error,
                         _ => {}
                     }
@@ -331,19 +339,31 @@ mod session_initialization_tests {
         // turn that searched for it.
         assert!(early_rejected);
         assert!(checklist_executed);
-        let tool_names = |request: &Value| {
-            request["tools"]
+        let initial = answers.request_body(0);
+        assert!(
+            initial["tools"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
-                .collect::<std::collections::BTreeSet<_>>()
-        };
-        assert!(tool_names(&answers.request_body(1)).contains("todo"));
-
+                .any(|t| t["name"] == "tool_call")
+        );
+        assert_eq!(answers.request_body(1)["tools"], initial["tools"]);
         let mut resumed = AgentSession::resume(config, store, id)?;
-        resumed.prompt("Continue.".into(), &mut |_| Ok(())).await?;
-        assert!(tool_names(&answers.request_body(3)).contains("todo"));
+        let mut repeated = false;
+        resumed
+            .prompt("Continue.".into(), &mut |event| {
+                if let AgentEvent::ToolCallEnd {
+                    id, name, is_error, ..
+                } = event
+                    && id == "again"
+                {
+                    repeated = name == "todo" && !is_error;
+                }
+                Ok(())
+            })
+            .await?;
+        assert!(repeated);
+        assert_eq!(answers.request_body(3)["tools"], initial["tools"]);
         Ok(())
     }
 
@@ -359,11 +379,15 @@ mod session_initialization_tests {
                 call_tool("board", "tool_search", json!({"query":"team_task_create"})),
                 call_tool(
                     "contract",
-                    "team_task_create",
-                    json!({"title":"Agree on the API"}),
+                    "tool_call",
+                    json!({"name":"team_task_create","arguments":{"title":"Agree on the API"}}),
                 ),
                 call_tool("stages", "tool_search", json!({"query":"workflow"})),
-                call_tool("workers", "tool_search", json!({"query":"agent"})),
+                call_tool(
+                    "workers",
+                    "tool_search",
+                    json!({"query":"select:agent,codemode"}),
+                ),
                 completion(json!({"content":"Ready"})),
             ],
         )?;
@@ -373,7 +397,6 @@ mod session_initialization_tests {
                 &mut |_| Ok(()),
             )
             .await?;
-        assert!(session.team_membership().is_joined());
         let first = transport.request_body(0);
         let tools = first["tools"].as_array().unwrap();
         let search = tools
@@ -391,10 +414,30 @@ mod session_initialization_tests {
         for (index, name) in [(1, "team_task_create"), (3, "workflow"), (4, "agent")] {
             let body = transport.request_body(index);
             let loaded = body["tools"].as_array().unwrap();
-            assert!(loaded.iter().any(|t| t["function"]["name"] == name));
-            assert!(loaded.starts_with(tools));
-            assert_eq!(body["messages"][0], first["messages"][0], "{name}");
+            assert_eq!(
+                loaded, tools,
+                "{name} changed the initial tool declarations"
+            );
+            let previous = transport.request_body(index - 1);
+            let messages = body["messages"].as_array().unwrap();
+            assert!(
+                messages.starts_with(previous["messages"].as_array().unwrap()),
+                "{name}"
+            );
+            let result: Value =
+                serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap())?;
+            let matches = result["tools"].as_array().unwrap();
+            assert!(
+                matches
+                    .iter()
+                    .any(|tool| tool["name"] == name && tool["parameters"].is_object())
+            );
+            if name == "agent" {
+                assert!(matches.iter().any(|tool| tool["name"] == "codemode"
+                    && tool["description"].as_str().unwrap().contains("<codemode>")));
+            }
         }
+        assert!(session.team_membership().is_joined());
         Ok(())
     }
 
@@ -409,8 +452,22 @@ mod session_initialization_tests {
             directory.path(),
             ToolExecutionMode::Sequential,
             vec![
-                call_tool("load", "tool_search", json!({"query":"team"})),
+                call_tool(
+                    "load",
+                    "tool_search",
+                    json!({"query":"select:team_session_list,team_task_create,send_message"}),
+                ),
                 completion(json!({"content":"Ready"})),
+                call_tool(
+                    "denied",
+                    "tool_call",
+                    json!({"name":"team_task_create","arguments":{"title":"Denied"}}),
+                ),
+                call_tool(
+                    "reload",
+                    "tool_search",
+                    json!({"query":"select:team_session_list,team_task_create,send_message"}),
+                ),
                 completion(json!({"content":"Reviewed"})),
             ],
         )?;
@@ -421,20 +478,38 @@ mod session_initialization_tests {
             SandboxMode::WorkspaceWrite,
             ApprovalPolicy::Never,
         ))?;
+        let mut rejected = false;
         session
-            .prompt("Review only".into(), &mut |_| Ok(()))
+            .prompt("Review only".into(), &mut |event| {
+                if let AgentEvent::ToolCallEnd { id, is_error, .. } = event
+                    && id == "denied"
+                {
+                    rejected = is_error;
+                }
+                Ok(())
+            })
             .await?;
-        for (index, writable) in [(1, true), (2, false)] {
+        assert!(rejected && !session.team_membership().is_joined());
+        for (index, writable) in [(1, true), (4, false)] {
             let body = transport.request_body(index);
-            let tools = body["tools"].as_array().unwrap();
-            let find = |name| tools.iter().find(|t| t["function"]["name"] == name);
+            let result: Value = serde_json::from_str(
+                body["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap(),
+            )?;
+            let find = |name| {
+                result["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|t| t["name"] == name)
+            };
             assert!(find("team_session_list").is_some());
             assert_eq!(find("team_task_create").is_some(), writable);
-            let search = &find("tool_search").unwrap()["function"]["description"];
             if !writable {
-                assert!(!search.as_str().unwrap().contains("team_task_create"));
+                assert!(!body["tools"].to_string().contains("team_task_create"));
             }
-            let channels = &find("send_message").unwrap()["function"]["parameters"]["properties"];
+            let channels = &find("send_message").unwrap()["parameters"]["properties"];
             assert!(channels.get("taskId").is_some());
             assert_eq!(channels.get("session").is_some(), writable);
         }
@@ -2677,8 +2752,8 @@ mod session_initialization_tests {
             call_tool("search", "tool_search", json!({"query":"agent"})),
             call_tool(
                 "delegate",
-                "agent",
-                json!({"agent":"explorer", "task":"report", "isolation":"direct", "background":false}),
+                "tool_call",
+                json!({"name":"agent","arguments":{"agent":"explorer", "task":"report", "isolation":"direct", "background":false}}),
             ),
             MockResponse::new(200, format!("data: {reply}\n\ndata: [DONE]\n\n")),
             completion(json!({"content":"done"})),

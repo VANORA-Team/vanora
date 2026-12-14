@@ -1634,6 +1634,124 @@ fn sse_stream_parser_resets_size_limit_per_event_and_rejects_oversized_event() {
         .expect_err("single oversized event must fail");
 }
 
+// A queued MCP call can outlive its connection. Verify that the real durable
+// executor checks the reviewed contract again on a fresh connection.
+#[tokio::test]
+async fn durable_deferred_mcp_rechecks_the_schema_after_reconnect() -> anyhow::Result<()> {
+    use crate::runtime::{
+        PermissionPreset, ProviderApi, VanoraSettings,
+        classifier::test_support::{MockResponse, MockTransport},
+        durable_agent::DurableAgentBackend,
+        session_tree::branch_navigation_tests::run_config,
+        storage::durable::{
+            DurableToolCall, DurableToolContext, GenerationRequest, GenerationStep,
+            ROOT_CONVERSATION_ID,
+        },
+    };
+    let root = tempfile::tempdir()?;
+    let server = MockHttpServer::start().await;
+    server.set_tools(vec![mock_tool("lookup")]);
+    let mut remote = http_server_config(&server.url);
+    // Nothing on this server forces an eager connection at startup.
+    remote.exposure = Some(McpToolExposure::Deferred);
+    let mut config = run_config(root.path());
+    config.mcp.servers.insert("records".into(), remote);
+    config.permission_preset = Some(PermissionPreset::FullAccess);
+    config.api = Some(ProviderApi::OpenAiCompletions);
+    config.provider = "groq".parse()?;
+    let name = "mcp__records__lookup";
+    let chunk = json!({"id":"fixture","object":"chat.completion.chunk","model":"gpt-4o-mini",
+        "choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"invoke","type":"function","function":{
+            "name":"tool_call","arguments":json!({"name":name,"arguments":{}}).to_string()
+        }}]},"finish_reason":"tool_calls"}]});
+    config.request_options.http_transport = Some(MockTransport::with_handler(move |_| {
+        MockResponse::new(200, format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+    }));
+    let backend = || DurableAgentBackend::new(&config, &VanoraSettings::default());
+    let (_tx, cancellation) = tokio::sync::watch::channel(false);
+    let context = DurableToolContext {
+        task_id: serde_json::from_value(json!(1))?,
+        conversation_id: ROOT_CONVERSATION_ID,
+        replay_key: "lookup".into(),
+        cancellation: cancellation.clone(),
+    };
+    let search = DurableToolCall {
+        id: "find".into(),
+        name: "tool_search".into(),
+        input: json!({"query":name}),
+        arguments_error: None,
+    };
+    let find = backend()?
+        .tool_executor()
+        .execute(search.clone(), context.clone())
+        .await?;
+    assert!(!find.is_error, "{:?}", find.model);
+    let generate = |model: Vec<Value>| -> anyhow::Result<GenerationRequest> {
+        Ok(GenerationRequest {
+            task_id: context.task_id,
+            submission_id: serde_json::from_value(json!(1))?,
+            submission: serde_json::from_value(
+                json!({"id":1,"conversationId":1,"kind":"input","status":"placed"}),
+            )?,
+            transcript: vec![serde_json::from_value(
+                json!({"id":1,"conversationId":1,"kind":"tool_result","model":model}),
+            )?],
+            step: 1,
+            prior_tool_outcomes: Vec::new(),
+            replay_key: "generate".into(),
+            cancellation: cancellation.clone(),
+        })
+    };
+    let GenerationStep::ToolCalls { calls, .. } = backend()?
+        .generation_engine()
+        .generate(generate(find.model)?)
+        .await?
+    else {
+        anyhow::bail!("missing deferred call")
+    };
+    let mut changed = mock_tool("lookup");
+    changed["inputSchema"]["properties"]["key"] = json!({"type":"string"});
+    server.set_tools(vec![changed]);
+    let stale = backend()?
+        .tool_executor()
+        .execute(calls[0].clone(), context.clone())
+        .await?;
+    assert!(stale.is_error);
+    assert!(
+        !server
+            .requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.json()["method"] == "tools/call")
+    );
+    let refreshed = backend()?
+        .tool_executor()
+        .execute(search, context.clone())
+        .await?;
+    let GenerationStep::ToolCalls { calls, .. } = backend()?
+        .generation_engine()
+        .generate(generate(refreshed.model)?)
+        .await?
+    else {
+        anyhow::bail!("missing reviewed call")
+    };
+    let result = backend()?
+        .tool_executor()
+        .execute(calls[0].clone(), context)
+        .await?;
+    assert!(!result.is_error, "{:?}", result.model);
+    assert_eq!(
+        result.model[0]["payload"]["replay"]["toolName"],
+        "tool_call"
+    );
+    assert!(
+        result.model[0]["payload"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("called:lookup")
+    );
+    Ok(())
+}
+
 // A tool may be callable over MCP even when its schema would invalidate the
 // entire model request. Check both initial declarations and deferred loading.
 #[tokio::test]

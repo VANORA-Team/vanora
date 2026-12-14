@@ -5,8 +5,11 @@ tools inside QuickJS. It accepts `{ code }` and waits for completion. Nested
 tool results stay inside the script; only emitted output and the return value
 become the outer tool result.
 
-In a compact session, load `codemode` with `tool_search` first, or expose it
-immediately via `"toolExposure": "full"` or `codemode.mode: "only"`.
+In a compact session, discover `codemode` with `tool_search` first. The
+[tool search result](mcp.md#tool-exposure) includes the script instructions
+and available tools. Use `tool_call` with `name` set to `codemode` and
+`arguments` set to `{ code }` when using standard function calling. To expose
+`codemode` immediately, use `"toolExposure": "full"` or `codemode.mode: "only"`.
 
 ```js
 const source = await tools.read({ path: "Cargo.toml" });
@@ -29,7 +32,7 @@ For multi-stage subagent orchestration (`agent`, `parallel`, `pipeline`,
   The same permissions and tool visibility apply to every spelling.
 - `ALL_TOOLS`, `searchTools()`, `describeTool()`, `describeNamespace()`:
   inspect callable tools and descriptions. Each `ALL_TOOLS` entry includes
-  its `outputSchema`. The `codemode` section of the system prompt lists
+  its `outputSchema`. The `codemode` section lists
   callable tools and MCP namespaces. The tool description stays stable when
   the catalog changes. `codemode.inlineBudget` caps the estimated tokens for
   optional declarations and defaults to zero. In `only` mode, declarations

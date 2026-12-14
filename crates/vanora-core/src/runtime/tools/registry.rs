@@ -633,6 +633,21 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
         },
+        ToolSpec {
+            name: "tool_call".to_owned(),
+            description: "Call a deferred tool by its exact name and the arguments from tool_search. Call tools already declared at the top level directly.".to_owned(),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "name":{"type":"string","minLength":1},
+                    "arguments":{"type":"object","additionalProperties":true}
+                },
+                "required":["name","arguments"],
+                "additionalProperties":false
+            }),
+            constrained_sampling: None,
+            execution_mode: None,
+        },
         html_preview::tool_spec(),
     ]
 }

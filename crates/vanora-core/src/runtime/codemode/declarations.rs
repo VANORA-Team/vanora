@@ -356,6 +356,22 @@ fn select_catalog(groups: impl Iterator<Item = Vec<CatalogEntry>>, budget: usize
     shown
 }
 
+/// A discovered Code Mode tool carries its index in the search result.
+pub(crate) fn deferred_catalog_prompt(
+    listed: &[ToolSpec],
+    pending: &[String],
+    mcp: &McpClientManager,
+    budget: Option<usize>,
+) -> String {
+    catalog_prompt(
+        listed,
+        pending,
+        mcp,
+        budget.unwrap_or_default(),
+        &HashSet::new(),
+    )
+}
+
 /// Keep the provider's tool definition stable when the active MCP catalog changes.
 /// The caller adds the returned index to the prompt if CodeMode survives the turn mask.
 pub(crate) fn prepare_model_tools(

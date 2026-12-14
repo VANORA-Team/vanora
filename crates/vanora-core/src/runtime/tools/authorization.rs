@@ -290,10 +290,9 @@ fn check_authorization(
         // ordinary allow rule matches. No command approval can replace them.
         return Ok((Boundary::InsideSandbox, None));
     }
-    // CodeMode gates every nested tool, model call, and store write with this
-    // same permission state, so the outer script container itself is not a
-    // side effect. Deny and ask rules still apply to the container.
-    if matches!(call.name.as_str(), "codemode" | "tool_search") {
+    // Discovery and invocation wrappers have no side effects of their own.
+    // Deny and ask rules still apply to them, in addition to the target's checks.
+    if matches!(call.name.as_str(), "codemode" | "tool_search" | "tool_call") {
         let permission_call = PermissionCall::new(&call.name, &call.input);
         if let Some(rule) = permissions.rules.deny_match(&permission_call) {
             bail!("denied by permission rule {rule}");

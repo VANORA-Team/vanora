@@ -37,6 +37,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::runtime::agent::deferred_tools::{Discovery, SearchScope, lookup_names};
 use crate::runtime::storage::durable::{
     ConversationId, DurableToolCall, DurableToolContext, DurableToolExecutor, DurableToolFuture,
     DurableToolResult, EntryDraft, EntryHead, EntryRecord, GenerationEngine, GenerationFuture,
@@ -357,14 +358,24 @@ impl Runtime {
             .mcp
             .connect(&state.tool_runtime.permissions, None)
             .await;
-        let mut tool_specs = model_tool_specs(
-            &messages,
+        let discovery = Discovery::from_messages(&messages);
+        let mut cancellation = request.cancellation.clone();
+        let names = discovery.names();
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancellation) => return Ok(GenerationStep::Aborted {
+                reason: Some("generation aborted".to_owned()),
+            }),
+            _ = state.mcp.prepare_discovery(&names) => {}
+        }
+        let catalog = model_catalog(
             &state.mcp,
             &self.tool_dir,
             &state.tool_runtime.permissions,
             state.provider.history_identity().2,
         )?;
 
+        let mut tool_specs = catalog.visible(&messages, &state.mcp, None);
         // Durable executions have no interactive approval channel.
         state.tool_runtime.permissions.update_review_task(&messages);
         state
@@ -379,7 +390,6 @@ impl Runtime {
             &state.tool_runtime.permissions,
             false,
         );
-        let mut cancellation = request.cancellation.clone();
         let started = Instant::now();
         let mut streamed_text = String::new();
         let mut aborted = false;
@@ -469,6 +479,8 @@ impl Runtime {
                 }),
             });
         }
+        // A tool task can restart without its generation's in-memory transcript.
+        // Save the reviewed contract with the task, never in the provider message.
         let mut fork_messages = messages;
         fork_messages.push(message);
         state.last_messages = fork_messages;
@@ -476,11 +488,19 @@ impl Runtime {
             entry,
             calls: tool_calls
                 .into_iter()
-                .map(|call| DurableToolCall {
-                    id: call.id,
-                    name: call.name,
-                    input: call.input,
-                    arguments_error: call.arguments_error,
+                .map(|mut call| {
+                    if call.name == "tool_call"
+                        && let Err(error) = discovery.seal(&mut call, &catalog, &state.mcp)
+                    {
+                        call.input = serde_json::Value::Null;
+                        call.arguments_error = Some(error.to_string());
+                    }
+                    DurableToolCall {
+                        id: call.id,
+                        name: call.name,
+                        input: call.input,
+                        arguments_error: call.arguments_error,
+                    }
                 })
                 .collect(),
         })
@@ -500,7 +520,7 @@ impl Runtime {
             .mcp
             .connect(&state.tool_runtime.permissions, None)
             .await;
-        let tool_call = model::ToolCall {
+        let original = model::ToolCall {
             id: call.id,
             name: call.name,
             input: call.input,
@@ -515,6 +535,81 @@ impl Runtime {
             &state.provider,
             &self.request_options,
         );
+        let mut target = None;
+        let mut immediate = None;
+        if matches!(original.name.as_str(), "tool_search" | "tool_call") {
+            let names = lookup_names(&original);
+            tokio::select! {
+                biased;
+                _ = wait_for_cancel(&mut abort) => bail!("Tool execution aborted"),
+                _ = state.mcp.prepare_discovery(&names) => {}
+            }
+            let catalog = model_catalog(
+                &state.mcp,
+                &self.tool_dir,
+                &state.tool_runtime.permissions,
+                state.provider.history_identity().2,
+            )?;
+            let visible = catalog.visible(&[], &state.mcp, None);
+            let prepared: Result<()> = async {
+                anyhow::ensure!(
+                    visible.specs.iter().any(|tool| tool.name == original.name),
+                    "Tool not available"
+                );
+                if let Some(error) = original.arguments_error_message() {
+                    bail!("{error}");
+                }
+                tools::authorize(
+                    &original,
+                    &self.tool_dir,
+                    &mut state.tool_runtime.permissions,
+                    None,
+                    &mut state.session_allowed_tools,
+                    &cancellation,
+                    Some(&reviewer),
+                )
+                .await?;
+                if original.name == "tool_search" {
+                    let (content, details) = Discovery::from_messages(&state.last_messages)
+                        .search(
+                            &original.input,
+                            SearchScope {
+                                catalog: &catalog,
+                                direct: &visible.specs,
+                                mcp: &state.mcp,
+                                base_prompt: &self.system_prompt,
+                                inline_budget: None,
+                                budget: match state.provider.context_window() {
+                                    0 => 8192,
+                                    window => window.saturating_sub(
+                                        provider::estimate::estimate_context_tokens(
+                                            &state.last_messages,
+                                            &self.system_prompt,
+                                            &visible.specs,
+                                        ),
+                                    ),
+                                },
+                            },
+                        )?;
+                    let mut result = tools::ToolResult::text(content, false);
+                    result.details = Some(details);
+                    immediate = Some(result);
+                } else {
+                    target = Some(Discovery::unseal(&original, &catalog, &state.mcp)?);
+                }
+                Ok(())
+            }
+            .await;
+            if let Err(error) = prepared {
+                immediate = Some(tools::ToolResult::text(error.to_string(), true));
+            }
+        } else if state.mcp.is_indirect(&original.name) {
+            immediate = Some(tools::ToolResult::text(
+                "Use tool_search and tool_call for deferred MCP tools".into(),
+                true,
+            ));
+        }
+        let tool_call = target.as_ref().unwrap_or(&original);
         let mut emit_event = |_event: AgentEvent| Ok(());
         let mut persist_goal = |_goal: &GoalState| Ok(());
         let mut persist_todos = |_todos: &TodoState| Ok(());
@@ -523,13 +618,14 @@ impl Runtime {
         let mut execution_started_at = None;
         let mut subagent_config = self.subagent_config.clone();
         subagent_config.fork_messages = Arc::new(std::sync::Mutex::new(
-            agent::tool_call_requests_subagent_fork(&tool_call)
-                .then(|| state.last_messages.clone()),
+            agent::tool_call_requests_subagent_fork(tool_call).then(|| state.last_messages.clone()),
         ));
-        let (result, aborted) = {
+        let (result, aborted) = if let Some(result) = immediate {
+            (result, false)
+        } else {
             let steering = Default::default();
             let execution = tools::execute(tools::ToolExecuteContext {
-                call: &tool_call,
+                call: tool_call,
                 root: &self.tool_dir,
                 workspace: &state.tool_runtime.workspace,
                 command_executor: &state.tool_runtime.command_executor,
@@ -588,7 +684,7 @@ impl Runtime {
         let duration_ms = execution_started_at
             .map(|started| started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
         let message = agent::tool_result_message_with_blocks_and_details(
-            &tool_call,
+            &original,
             result.content,
             result.is_error,
             duration_ms,
@@ -646,13 +742,12 @@ impl DurableToolExecutor for Tools {
     }
 }
 
-fn model_tool_specs(
-    messages: &[model::Message],
+fn model_catalog(
     mcp: &mcp::McpClientManager,
     root: &std::path::Path,
     permissions: &crate::runtime::permissions::SessionPermissions,
     model: &str,
-) -> Result<agent::RequestTools> {
+) -> Result<agent::ModelToolCatalog> {
     let mut catalog = agent::ModelToolCatalog::new(
         mcp,
         None,
@@ -670,9 +765,7 @@ fn model_tool_specs(
     }
     // Durable conversations have neither a Team session ID nor a child run inbox.
     catalog.remove("send_message");
-    Ok(catalog
-        .for_turn(root, permissions, false)
-        .visible(messages, mcp, None))
+    Ok(catalog.for_turn(root, permissions, false).into_owned())
 }
 
 /// Rebuild the provider transcript from committed Durable entries.
@@ -775,7 +868,11 @@ mod tests {
             Default::default(),
             false,
         );
-        let defaults = model_tool_specs(&[], &mcp, root.path(), &permissions, "claude-sonnet-4")?;
+        let defaults = model_catalog(&mcp, root.path(), &permissions, "claude-sonnet-4")?.visible(
+            &[],
+            &mcp,
+            None,
+        );
         assert_eq!(
             defaults.specs.iter().any(|tool| tool.name == "web_search"),
             !tools::search_disabled_by_env()
@@ -788,7 +885,11 @@ mod tests {
                 .all(|tool| !tool.name.starts_with("team_") && tool.name != "send_message")
         );
         permissions.web_search.set_enabled(false);
-        let disabled = model_tool_specs(&[], &mcp, root.path(), &permissions, "claude-sonnet-4")?;
+        let disabled = model_catalog(&mcp, root.path(), &permissions, "claude-sonnet-4")?.visible(
+            &[],
+            &mcp,
+            None,
+        );
         assert!(disabled.specs.iter().any(|tool| tool.name == "web_fetch"));
         assert!(disabled.specs.iter().any(|tool| tool.name == "codemode"));
         assert!(disabled.specs.iter().all(|tool| tool.name != "web_search"));

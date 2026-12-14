@@ -1001,6 +1001,40 @@ impl McpClientManager {
             .collect()
     }
 
+    /// Only servers that passed project approval can enable discovery while connecting.
+    pub(crate) fn pending_deferred(&self) -> bool {
+        self.background_connects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|item| self.config.servers.get(&item.name))
+            .any(|config| {
+                config.exposure == Some(McpToolExposure::Deferred)
+                    || config
+                        .tool_exposure
+                        .values()
+                        .any(|e| *e == McpToolExposure::Deferred)
+            })
+    }
+
+    /// A broad search only collects ready servers. Exact lookups share the
+    /// namespace wait used by Code Mode, including on a restarted durable task.
+    pub(crate) async fn prepare_discovery(&mut self, names: &[&str]) {
+        let pending = self.pending_namespaces(None);
+        if pending.is_empty() {
+            return;
+        }
+        let waits = pending.iter().filter_map(|namespace| {
+            let prefix = format!("mcp__{namespace}__");
+            names
+                .iter()
+                .any(|name| name.starts_with(&prefix))
+                .then(|| self.wait_for_namespace(namespace))
+        });
+        futures_util::future::join_all(waits).await;
+        self.finish_background_servers().await;
+    }
+
     /// A broad search passes an empty name and only collects ready servers.
     pub(crate) fn wait_for_namespace(&self, namespace: &str) -> impl Future<Output = ()> + use<> {
         let signal = self
@@ -1668,6 +1702,13 @@ impl McpClientManager {
         unreachable!("resource retry loop always returns or retries once")
     }
 
+    /// Exposed names can collide after sanitizing server and tool names. Bind a
+    /// discovery to the original route as well as the visible declaration.
+    pub(crate) fn tool_origin(&self, name: &str) -> Option<(&str, &str)> {
+        let (index, original) = self.routes.get(name)?;
+        Some((&self.client_configs.get(*index)?.0, original))
+    }
+
     /// Resolve the advertised result schema using the same exposed name as
     /// execution, including any suffix added to disambiguate a collision.
     pub(crate) fn output_schema(&self, name: &str) -> Option<&Value> {
@@ -1693,6 +1734,13 @@ impl McpClientManager {
             .map(String::as_str)
     }
 
+    pub(crate) fn is_indirect(&self, name: &str) -> bool {
+        matches!(
+            self.exposures.get(name),
+            Some(McpToolExposure::Codemode | McpToolExposure::Deferred)
+        )
+    }
+
     /// MCP tools declared immediately to the model.
     pub(crate) fn direct_definitions(&self) -> Vec<ToolSpec> {
         self.definitions
@@ -1708,12 +1756,7 @@ impl McpClientManager {
         self.definitions
             .iter()
             .filter(|tool| !self.script_only.contains(&tool.name))
-            .filter(|tool| {
-                matches!(
-                    self.exposures.get(&tool.name),
-                    Some(McpToolExposure::Codemode | McpToolExposure::Deferred)
-                )
-            })
+            .filter(|tool| self.is_indirect(&tool.name))
             .cloned()
             .collect()
     }

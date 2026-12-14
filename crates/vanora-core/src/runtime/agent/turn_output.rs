@@ -39,17 +39,16 @@ pub(crate) fn assistant_message_from_completion(
     );
     let text = replay.text_projection();
     let tool_calls = replay.tool_call_projection();
-    (
-        Message::Assistant {
-            text,
-            tool_calls: tool_calls.clone(),
-            usage: completion.usage.clone(),
-            stop_reason: completion.stop_reason.clone(),
-            response_id: completion.response_id.clone(),
-            replay: Some(replay),
-        },
-        tool_calls,
-    )
+    let mut message = Message::Assistant {
+        text,
+        tool_calls: tool_calls.clone(),
+        usage: completion.usage.clone(),
+        stop_reason: completion.stop_reason.clone(),
+        response_id: completion.response_id.clone(),
+        replay: Some(replay),
+    };
+    super::bridge_privacy::redact_message(&mut message);
+    (message, tool_calls)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -262,6 +261,24 @@ where
     P: FnMut(&Message) -> Result<()> + ?Sized,
     F: FnMut(AgentEvent) -> Result<()> + ?Sized,
 {
+    let mut message = message;
+    // The scheduler operates on the target, but a provider pairs the result
+    // with the original call by name as well as ID, including on cancellation.
+    if let Message::ToolResult {
+        id,
+        replay: Some(result),
+        ..
+    } = &mut message
+        && let Some(Message::Assistant { tool_calls, .. }) = messages
+            .iter()
+            .rev()
+            .find(|m| matches!(m, Message::Assistant { .. }))
+        && tool_calls
+            .iter()
+            .any(|call| call.id == *id && call.name == "tool_call")
+    {
+        result.tool_name = "tool_call".to_owned();
+    }
     let event_value = message.pi_event_value(unix_timestamp_ms())?;
     append_message(messages, message, persist)?;
     emit_message_start_end_value(event_value.clone(), sink)?;

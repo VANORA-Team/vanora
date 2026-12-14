@@ -58,19 +58,16 @@ pub(crate) fn model_system_prompt(
     let mut prompt = match delegation {
         Some(_) if !search => base.to_owned(),
         tool => {
-            if let Some(tool) = tool
-                && let Some((_, rest)) = base.split_once("<available_subagents>")
-                && let Some((catalog, _)) = rest.split_once("</available_subagents>")
-            {
-                tool.description.push_str("\n\n<available_subagents>");
-                tool.description.push_str(catalog);
-                tool.description.push_str("</available_subagents>");
+            if let Some(tool) = tool {
+                append_roles(&mut tool.description, base);
             }
             crate::runtime::subagents::strip_subagent_catalog(base)
         }
     };
     if base.starts_with(default_system_prompt()) {
-        if search {
+        if tools.iter().any(|tool| tool.name == "tool_call") {
+            prompt.push_str("\n\nUse tool_search to get deferred tool schemas, then tool_call with name and arguments. Reuse schemas already in context.");
+        } else if search {
             prompt.push_str("\n\nUse tool_search to discover capabilities. Matches become callable on the next request.");
         }
         if board || agent || workflow {
@@ -95,37 +92,56 @@ pub(crate) fn model_system_prompt(
         }
     }
     for tool in tools {
-        if board {
-            match tool.name.as_str() {
-                "agent" => {
-                    tool.description.push_str("\nFor shared ownership across workstreams or repositories, organize Team tasks first. Children do not become Team members.");
-                    if link {
-                        tool.description.push_str(" Owners can link runs with team_task_update.dispatch.");
-                    }
-                }
-                "workflow" if link => tool.description.push_str("\nUpdate Team tasks outside the script. Link saved child references from workflow results via team_task_update.dispatch. A workflow run_id is ineligible."),
-                "team_session_list" => tool.description.push_str("\nEven with no peers, team_task_create starts a shared board and registers this session."),
-                _ => {}
-            }
-        }
+        append_coordination(tool, board, link);
         let target = if deferred {
             &mut tool.description
         } else {
             &mut prompt
         };
-        if tool.name == "codemode" && !visible_tools.codemode_prompt.is_empty() {
-            target.push_str("\n\n<codemode>\n");
-            target.push_str(&visible_tools.codemode_prompt);
-            target.push_str("\n</codemode>");
-        } else if tool.name == crate::runtime::html_preview::TOOL_NAME {
-            target.push_str("\n\n");
-            target.push_str(crate::runtime::html_preview::VISUALIZE_SKILL);
-        }
+        append_tool_guidance(&tool.name, target, &visible_tools.codemode_prompt);
     }
     prompt.push_str("\n\n");
     prompt.push_str(NO_IDLE_WAITING);
     append_model_identity(&mut prompt, provider);
     prompt
+}
+
+pub(super) fn append_roles(description: &mut String, base: &str) {
+    if let Some((_, rest)) = base.split_once("<available_subagents>")
+        && let Some((catalog, _)) = rest.split_once("</available_subagents>")
+    {
+        description.push_str("\n\n<available_subagents>");
+        description.push_str(catalog);
+        description.push_str("</available_subagents>");
+    }
+}
+
+pub(super) fn append_coordination(tool: &mut super::ToolSpec, board: bool, link: bool) {
+    if !board {
+        return;
+    }
+    match tool.name.as_str() {
+        "agent" => {
+            tool.description.push_str("\nFor shared ownership across workstreams or repositories, organize Team tasks first. Children do not become Team members.");
+            if link {
+                tool.description.push_str(" Owners can link runs with team_task_update.dispatch.");
+            }
+        }
+        "workflow" if link => tool.description.push_str("\nUpdate Team tasks outside the script. Link saved child references from workflow results via team_task_update.dispatch. A workflow run_id is ineligible."),
+        "team_session_list" => tool.description.push_str("\nEven with no peers, team_task_create starts a shared board and registers this session."),
+        _ => {}
+    }
+}
+
+pub(super) fn append_tool_guidance(name: &str, target: &mut String, codemode_prompt: &str) {
+    if name == "codemode" && !codemode_prompt.is_empty() {
+        target.push_str("\n\n<codemode>\n");
+        target.push_str(codemode_prompt);
+        target.push_str("\n</codemode>");
+    } else if name == crate::runtime::html_preview::TOOL_NAME {
+        target.push_str("\n\n");
+        target.push_str(crate::runtime::html_preview::VISUALIZE_SKILL);
+    }
 }
 
 /// Keep the model's permissions in sync with the shell schema. The snapshot

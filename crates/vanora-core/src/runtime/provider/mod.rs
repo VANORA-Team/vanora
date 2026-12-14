@@ -2773,6 +2773,21 @@ mod tests {
                 );
             }
         }
+        // A durable run can choose local dispatch even on a native-capable connection.
+        // Replacing its search output with a native batch would lose the schema text.
+        let (body, _) = capture_history(
+            ChatApi::OpenAiResponses,
+            json!({"supportsNativeToolSearch":true}),
+            &[search, tool("tool_call", "Call a discovered tool")],
+            ProviderRequestOptions::default(),
+            &history,
+        )
+        .await;
+        assert_eq!(body["tools"][0]["type"], "function");
+        assert_eq!(body["tools"][0]["name"], "tool_search");
+        assert!(body["input"].as_array().unwrap().iter().any(|item| {
+            item["type"] == "function_call_output" && item["call_id"] == "call_lookup"
+        }));
     }
 
     #[tokio::test]

@@ -45,12 +45,14 @@ async fn desktop_frame_reaches_next_provider_request_without_entering_transcript
     let root = dunce::canonicalize(directory.path())?;
     let png = screenshot_png()?;
     let desktop_config = desktop_helper(&root, &png)?;
-    let transport = Arc::new(DesktopProvider::default());
+    let transport = Arc::new(DesktopProvider {
+        deferred: true,
+        ..Default::default()
+    });
     let store = SessionStore::from_data_dir(root.join("sessions"));
     let mut config = run_config(&root);
     config.request_options.http_transport = Some(transport.clone());
     let mut session = AgentSession::create(config, store.clone())?;
-    expose_desktop_for_fixture(&mut session);
     session
         .computer_use_control()
         .install_test_config(desktop_config);
@@ -63,15 +65,13 @@ async fn desktop_frame_reaches_next_provider_request_without_entering_transcript
         .await?;
 
     let requests = transport.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert!(
-        requests[0]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| { tool["type"] == "function" && tool["name"] == "computer_use" })
-    );
-    let output = requests[1]["input"]
+    assert_eq!(requests.len(), 3);
+    for next in &requests[1..] {
+        assert_eq!(next["tools"], requests[0]["tools"]);
+        assert_eq!(next["instructions"], requests[0]["instructions"]);
+        assert!(!next.to_string().contains(PRIVATE_PURPOSE));
+    }
+    let output = requests[2]["input"]
         .as_array()
         .unwrap()
         .iter()
@@ -607,6 +607,7 @@ struct DesktopProvider {
     requests: Mutex<Vec<Value>>,
     source: Option<Value>,
     capture_recovery: bool,
+    deferred: bool,
 }
 
 impl ProviderTransport for DesktopProvider {
@@ -623,6 +624,17 @@ impl ProviderTransport for DesktopProvider {
                 requests.len()
             };
             let reply = match turn {
+                1 if self.deferred => function_call(
+                    "call_search",
+                    "tool_search",
+                    json!({"query":"computer_use"}),
+                ),
+                2 if self.deferred => function_call(
+                    TOOL_CALL_ID,
+                    "tool_call",
+                    json!({"name":"computer_use","arguments":desktop_input(None).to_string()}),
+                ),
+                3 if self.deferred => desktop_reviewed(),
                 1 => desktop_call(self.source.as_ref()),
                 2..=6 if self.capture_recovery => capture_recovery_call(turn, &request)?,
                 7 if self.capture_recovery => desktop_reviewed(),
@@ -687,14 +699,17 @@ async fn desktop_response(status: u16, reply: Vec<u8>) -> Result<ProviderHttpRes
 }
 
 fn desktop_call(source: Option<&Value>) -> Vec<u8> {
+    desktop_tool_call(TOOL_CALL_ID, desktop_input(source))
+}
+
+fn desktop_input(source: Option<&Value>) -> Value {
     let default_source = json!({"kind": "test_desktop", "environmentId": "fixture"});
-    let arguments = json!({
+    json!({
         "action": "open",
         "source": source.unwrap_or(&default_source),
         "access": "observe",
         "purpose": PRIVATE_PURPOSE,
-    });
-    desktop_tool_call(TOOL_CALL_ID, arguments)
+    })
 }
 
 fn capture_recovery_call(turn: usize, request: &Value) -> Result<Vec<u8>> {
@@ -734,13 +749,17 @@ fn capture_recovery_call(turn: usize, request: &Value) -> Result<Vec<u8>> {
 }
 
 fn desktop_tool_call(call_id: &str, arguments: Value) -> Vec<u8> {
+    function_call(call_id, "computer_use", arguments)
+}
+
+fn function_call(call_id: &str, name: &str, arguments: Value) -> Vec<u8> {
     let arguments = arguments.to_string();
     let response_id = format!("resp_{call_id}");
     let item = json!({
         "type": "function_call",
         "id": format!("fc_{call_id}"),
         "call_id": call_id,
-        "name": "computer_use",
+        "name": name,
         "arguments": arguments,
     });
     let mut started = item.clone();

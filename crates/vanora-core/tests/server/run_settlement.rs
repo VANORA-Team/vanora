@@ -204,8 +204,8 @@ async fn published_html_preview_updates_and_survives_restart() {
         function_completion(
             "Here's a preview.",
             call_id,
-            "create_preview",
-            json!({"id": "settings-layout", "title": "Settings layout", "html": html}),
+            "tool_call",
+            json!({"name":"create_preview","arguments":{"id": "settings-layout", "title": "Settings layout", "html": html}}),
         )
     };
     let replies = Arc::new(Mutex::new(VecDeque::from([
@@ -331,25 +331,13 @@ async fn published_html_preview_updates_and_survives_restart() {
             .contains("create_preview — publish")
     );
     let request = model_requests.try_recv().unwrap();
-    assert!(
-        request["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|message| {
-                message["role"] == "system"
-                    && message["content"].as_str().is_some_and(|content| {
-                        content.contains("# Visualize") && content.contains("narrow-width behavior")
-                    })
-            })
-    );
-    assert!(
-        request["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|tool| { tool["function"]["name"] == "create_preview" })
-    );
+    assert_eq!(request["tools"], first_request["tools"]);
+    let messages = request["messages"].as_array().unwrap();
+    assert_eq!(messages[0], first_request["messages"][0]);
+    let discovery = messages.last().unwrap();
+    assert_eq!(discovery["role"], "tool");
+    let content = discovery["content"].as_str().unwrap();
+    assert!(content.contains("# Visualize") && content.contains("narrow-width behavior"));
     let error = viewer
         .download_html_preview(&other, "settings-layout")
         .await

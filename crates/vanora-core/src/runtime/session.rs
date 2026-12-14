@@ -880,10 +880,11 @@ impl AgentSession {
                 &self.permission,
                 self.subagent_config.team.available(),
             )
-            .visible(
+            .for_provider(
                 &self.messages,
                 &self.mcp,
                 self.subagent_config.codemode_inline_budget,
+                &self.provider,
             ))
     }
 

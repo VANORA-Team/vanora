@@ -48,14 +48,18 @@ impl ToolReplay<'_> {
         updates: Option<&[MidConvoUpdate]>,
     ) -> Result<Vec<Value>> {
         let support = responses_tool_support(self.compat);
-        let native = self
-            .compat
-            .is_some_and(|c| c["supportsNativeToolSearch"] == true)
+        // The agent can select local dispatch even when the connection supports
+        // native search. Its ordinary function result carries the complete schemas.
+        let local = tools.iter().any(|tool| tool.name == "tool_call");
+        let native = !local
+            && self
+                .compat
+                .is_some_and(|c| c["supportsNativeToolSearch"] == true)
             && tools.iter().any(|tool| tool.name == "tool_search");
         let mut updates = updates.unwrap_or_default().to_vec();
         let mut discovered = BTreeSet::new();
         let mut batches = BTreeMap::new();
-        if support != ResponsesToolSupport::None {
+        if !local && support != ResponsesToolSupport::None {
             // Correlate with the repaired wire history. A pruned search or a revoked
             // tool must never reintroduce a declaration from the saved transcript.
             let results = messages

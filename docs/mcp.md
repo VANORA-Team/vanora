@@ -195,23 +195,31 @@ rules cannot override a plan-mode refusal.
 
 ## Tool exposure
 
-Sessions default to `"toolExposure": "compact"`, exposing direct built-in
-tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `tool_search`, plus
-`apply_patch` for models that edit with patches)
-and loading others via `tool_search` (by exact name or BM25 query over names,
-descriptions, parameter schemas, built-in capability summaries, and search aliases). `write_stdin` (active `bash` session),
-`exit_plan_mode` (plan mode), and `goal` (active goal) appear automatically.
-The `tool_search` description summarizes available deferred capabilities and
-connected MCP servers; LSP tools appear in trusted local workspaces with LSP
-enabled. Vanora-authored discovery hints, schemas, contextual descriptions and results
-describe capabilities, benefits, costs and boundaries. The model selects an
-approach from the user’s request and the facts available in that session.
+Sessions default to `"toolExposure": "compact"`. Core tools such as `read`,
+`bash`, `edit`, `write`, `grep` and `find` are available directly. Other
+capabilities are discovered on demand. `tool_search` includes short capability
+hints and connected MCP sources. LSP tools require a trusted local workspace
+with LSP enabled.
 
-Loaded tools become callable starting on the next model request (not in the
-same tool-call batch) and persist in the `tool_search` result details across
-resume, fork, and compaction. Set `"toolExposure": "full"` in user or project
-settings to expose all built-in tools immediately (explicit allowlists and
-`codemode.mode: "only"` still apply).
+Search by exact name, by keywords, or by a list such as
+`select:agent,send_message,task_get`. Keyword search ranks names, descriptions,
+parameter schemas, capability summaries and aliases. When the results would
+use too much context, search for an omitted tool by its exact name.
+
+On the standard function-calling path, `tool_search` returns complete schemas
+in the conversation without changing the initial tool list. From the next
+model request, `tool_call` accepts a discovered name and its arguments. For
+example, after finding `mcp__github__search_code`, the agent can pass
+`{"name":"mcp__github__search_code","arguments":{"query":"ToolCatalog"}}`.
+Providers with native Responses tool discovery can declare matches at the
+search result instead and call them directly.
+
+A search grants no permissions. The target still follows its usual approval
+rules and the current session's tool restrictions. A resumed or forked session
+can reuse schemas retained in its context. Search again if compaction removed
+a schema or the tool's parameters or MCP source changed. Set
+`"toolExposure": "full"` in user or project settings to expose built-in tools
+immediately. Explicit allowlists and `codemode.mode: "only"` still apply.
 
 For MCP servers, `exposure` sets the server default (default `codemode`), and
 `toolExposure` overrides individual tools by exact name first, then first
@@ -235,7 +243,7 @@ matching `*` wildcard in declaration order:
 | Mode | Behavior |
 | --- | --- |
 | `codemode` (default) | Callable inside CodeMode (`searchTools()`, `describeTool()`, `tools.<name>()`); schemas omitted from direct model requests. Also discoverable via `tool_search` when any connected MCP tool uses `deferred`. |
-| `deferred` | Omitted until loaded via `tool_search`, then kept on the active branch. |
+| `deferred` | Discovered via `tool_search` and callable while its schema is in context. |
 | `direct` | Declared in every model request. |
 | `hidden` | Excluded from model requests, discovery, CodeMode, and call routing. |
 
@@ -250,6 +258,11 @@ Start a new session after editing exposure settings.
 ### Calling a server while it connects
 
 The first prompt waits up to ten seconds for servers with direct tools.
+When a server with deferred tools is still connecting, `tool_search` can
+wait up to one minute for a fully qualified name such as
+`mcp__github__search_code`. A `select:` list waits for the named servers
+concurrently. Keyword searches use the tools already available.
+
 CodeMode lists connecting namespaces that may expose `codemode` or `deferred`
 tools. A named lookup such as `await api("github")` or a call such as
 `await tools.github__list_issues({})` waits up to one minute for that server,

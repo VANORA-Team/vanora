@@ -1,10 +1,12 @@
 //! Headless agent loop shared by every frontend.
 
 pub(crate) mod branch_summary;
+mod bridge_privacy;
 mod compaction;
 #[cfg(all(test, unix))]
 mod computer_use_context_tests;
 mod context;
+pub(crate) mod deferred_tools;
 mod parallel_tools;
 mod retry;
 mod system_prompt;
@@ -858,12 +860,20 @@ async fn run_prompt_body(
         // The catalog outlives a turn. Rebuild the shell schema after a
         // permission change and before rendering any nested declarations.
         catalog.apply_sandbox_tools(permissions, sandbox_review);
+        if catalog_allowlist.is_none() {
+            catalog.collect_search_tools(mcp);
+        }
         let mut catalog = catalog.for_turn(
             tool_dir,
             permissions,
             !session_id.is_empty() && subagent_config.team.available(),
         );
-        let mut tool_specs = catalog.visible(messages, mcp, subagent_config.codemode_inline_budget);
+        let mut tool_specs = catalog.for_provider(
+            messages,
+            mcp,
+            subagent_config.codemode_inline_budget,
+            provider,
+        );
         let mut turn_tool_mask = None;
         // The team is read at every turn: the agent may have joined one during the run.
         if let Some(queue) = queue
@@ -969,7 +979,13 @@ async fn run_prompt_body(
             if !mask.is_noop() {
                 // Discovery and execution must agree about the capabilities of this turn.
                 mask.apply(&mut catalog.to_mut().deferred);
-                tool_specs = catalog.visible(messages, mcp, subagent_config.codemode_inline_budget);
+                mask.apply(&mut catalog.to_mut().direct);
+                tool_specs = catalog.for_provider(
+                    messages,
+                    mcp,
+                    subagent_config.codemode_inline_budget,
+                    provider,
+                );
                 mask.apply(&mut tool_specs.specs);
                 turn_tool_mask = Some(mask);
             }
@@ -1084,7 +1100,12 @@ async fn run_prompt_body(
                 }
                 return Ok(RunPromptOutcome::NoResponse);
             }
-            tool_specs = catalog.visible(messages, mcp, subagent_config.codemode_inline_budget);
+            tool_specs = catalog.for_provider(
+                messages,
+                mcp,
+                subagent_config.codemode_inline_budget,
+                provider,
+            );
             if let Some(mask) = &turn_tool_mask {
                 mask.apply(&mut tool_specs.specs);
             }
@@ -1193,6 +1214,9 @@ async fn run_prompt_body(
             .iter()
             .map(|tool| tool.name.clone())
             .collect::<HashSet<_>>();
+        let local_discovery = request_tool_names
+            .contains("tool_call")
+            .then(|| deferred_tools::Discovery::from_messages(&context_messages));
         // The request's context is complete here: the frontends show it before the response
         // starts, and the response streams onto it.
         let context_window = provider.context_window();
@@ -1470,7 +1494,7 @@ async fn run_prompt_body(
                         id,
                         name,
                         ..
-                    } if is_private_tool(&name) => {
+                    } if is_private_tool(&name) || name == "tool_call" => {
                         private_tool_stream_blocks.insert(content_index);
                         AssistantStreamEvent::ToolCallStart {
                             content_index,
@@ -1491,11 +1515,12 @@ async fn run_prompt_body(
                         name,
                         arguments,
                         ..
-                    } if is_private_tool(&name) => {
+                    } if is_private_tool(&name) || name == "tool_call" => {
                         let canonical_name =
                             crate::protocol::browser_use::canonical_tool_name(&name);
-                        let arguments = if canonical_name == crate::protocol::browser_use::TOOL_NAME
-                        {
+                        let arguments = if canonical_name == "tool_call" {
+                            bridge_privacy::redact_arguments(&arguments)
+                        } else if canonical_name == crate::protocol::browser_use::TOOL_NAME {
                             crate::runtime::browser_use::redact_input(&arguments)
                         } else {
                             crate::runtime::computer_use::redact_input(&arguments)
@@ -2364,6 +2389,57 @@ async fn run_prompt_body(
             });
         }
 
+        // The persisted assistant response retains the provider's original calls. Resolve
+        // only the execution projection, before fork selection and batch scheduling.
+        let mut executable = std::borrow::Cow::Borrowed(&request_tool_names);
+        for call in &mut tool_calls {
+            if call.name != "tool_call" {
+                // A valid wrapper in the same batch must not authorize a sibling
+                // that tried to call its hidden target directly.
+                if local_discovery.is_some() && !request_tool_names.contains(&call.name) {
+                    call.arguments_error =
+                        Some("Use tool_search and tool_call for deferred tools".into());
+                }
+                continue;
+            }
+            let mut resolved = match &local_discovery {
+                Some(discovery) => discovery.resolve(call, &catalog, mcp),
+                None => Err(anyhow::anyhow!("tool_call is unavailable")),
+            };
+            if resolved.is_ok()
+                && stop_reason.as_deref() != Some("length")
+                && !steering.is_steered()
+                && !cancellation.is_cancelled()
+            {
+                // An explicit rule on the bridge can only narrow access. The
+                // target still passes its own authorization in the scheduler.
+                let mut wrapper = call.clone();
+                wrapper.input = bridge_privacy::redact_arguments(&wrapper.input);
+                if let Some(Err(error)) = Box::pin(steering.before_dispatch(tools::authorize(
+                    &wrapper,
+                    tool_dir,
+                    permissions,
+                    interaction,
+                    session_allowed_tools,
+                    cancellation,
+                    reviewer,
+                )))
+                .await
+                {
+                    resolved = Err(error);
+                }
+            }
+            match resolved {
+                Ok(target) => {
+                    executable.to_mut().insert(target.name.clone());
+                    *call = target;
+                }
+                Err(error) => {
+                    call.input = Value::Null;
+                    call.arguments_error = Some(error.to_string());
+                }
+            }
+        }
         *subagent_config
             .fork_messages
             .lock()
@@ -2380,7 +2456,7 @@ async fn run_prompt_body(
             Vec::new()
         };
         let has_sequential_tool = tool_calls.iter().any(|call| {
-            tool_specs.iter().any(|tool| {
+            tool_specs.iter().chain(&catalog.deferred).any(|tool| {
                 tool.name == call.name && tool.execution_mode == Some(ToolExecutionMode::Sequential)
             })
         });
@@ -2488,7 +2564,7 @@ async fn run_prompt_body(
             let mut batch_emit = emit;
             let batch = execute_parallel_tool_batch(
                 &tool_calls,
-                &request_tool_names,
+                &executable,
                 tool_dir,
                 tool_workspace,
                 command_executor,
@@ -2612,7 +2688,7 @@ async fn run_prompt_body(
                     tool_result_values.push(value);
                     continue;
                 }
-                if !request_tool_names.contains(&call.name) {
+                if !executable.contains(&call.name) {
                     let content = format!("Tool \"{}\" not found", call.name);
                     sink(AgentEvent::ToolCallEnd {
                         id: call.id.clone(),
@@ -2943,15 +3019,31 @@ async fn run_prompt_body(
                 if call.name == "tool_search" {
                     let started_at = Instant::now();
                     let mut tool_clock = GoalWorkClock::new(request_goal_id, started_at);
-                    let authorization = tools::authorize(
-                        call,
-                        tool_dir,
-                        permissions,
-                        interaction,
-                        session_allowed_tools,
-                        cancellation,
-                        reviewer,
-                    );
+                    let authorization = async {
+                        let authorized = tools::authorize(
+                            call,
+                            tool_dir,
+                            permissions,
+                            interaction,
+                            session_allowed_tools,
+                            cancellation,
+                            reviewer,
+                        )
+                        .await?;
+                        if catalog_allowlist.is_none() && !mcp.pending_namespaces(None).is_empty() {
+                            let names = deferred_tools::lookup_names(authorized.call());
+                            tokio::select! {
+                                biased;
+                                _ = cancellation.cancelled() => anyhow::bail!("Search cancelled"),
+                                _ = mcp.prepare_discovery(&names) => {}
+                            }
+                            catalog.to_mut().collect_search_tools(mcp);
+                            if let Some(mask) = &turn_tool_mask {
+                                mask.apply(&mut catalog.to_mut().deferred);
+                            }
+                        }
+                        Ok::<_, anyhow::Error>(authorized)
+                    };
                     let search = match crate::runtime::SessionGoalControl::while_running(
                         live_goals,
                         Box::pin(steering.before_dispatch(authorization)),
@@ -2968,22 +3060,40 @@ async fn run_prompt_body(
                             )?);
                             continue;
                         }
-                        Some(Ok(authorized)) => search_and_load_tools(
-                            &authorized.call().input,
-                            &mut tool_specs,
-                            &request_tool_names,
-                            &catalog.deferred,
-                        ),
+                        Some(Ok(authorized)) => match &local_discovery {
+                            Some(discovery) => discovery.search(
+                                &authorized.call().input,
+                                deferred_tools::SearchScope {
+                                    catalog: &catalog,
+                                    direct: &tool_specs,
+                                    mcp,
+                                    base_prompt: base_system_prompt,
+                                    inline_budget: subagent_config.codemode_inline_budget,
+                                    budget: request_tokens
+                                        .map_or(8192, |used| context_window.saturating_sub(used)),
+                                },
+                            ),
+                            None => search_and_load_tools(
+                                &authorized.call().input,
+                                &mut tool_specs,
+                                &request_tool_names,
+                                &catalog.deferred,
+                            )
+                            .map(|(text, loaded)| (text, serde_json::json!({"loaded": loaded}))),
+                        },
                         Some(Err(error)) => Err(error.context("tool permission error")),
                     };
-                    let (content, loaded, is_error) = match search {
-                        Ok((content, loaded)) => (content, loaded, false),
-                        Err(error) => (format!("tool error: {error:#}"), Vec::new(), true),
+                    let (content, details, is_error) = match search {
+                        Ok((content, details)) => (content, details, false),
+                        Err(error) => (
+                            format!("tool error: {error:#}"),
+                            serde_json::json!({"loaded": []}),
+                            true,
+                        ),
                     };
                     let duration_ms =
                         Some(started_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
                     tool_clock.account(goal, Instant::now(), 0);
-                    let details = serde_json::json!({"loaded": loaded});
                     sink(AgentEvent::ToolCallEnd {
                         id: call.id.clone(),
                         name: call.name.clone(),
