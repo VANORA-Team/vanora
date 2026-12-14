@@ -533,6 +533,9 @@ impl AgentSession {
         }
         let selection_changed = requested_selection != ThinkingSelection::Unspecified
             && session.thinking_selection.requested() != persisted_selection;
+        session
+            .background_subagents
+            .prepare_recovery(snapshot.id.to_string());
         session.messages = messages;
         session.retry_excluded_messages = retry_excluded_messages;
         session.goal = goal;

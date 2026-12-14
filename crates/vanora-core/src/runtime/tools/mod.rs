@@ -14,6 +14,7 @@ mod registry;
 mod schema_coerce;
 mod session_search;
 mod subagent_dispatch;
+mod subagent_recovery;
 mod web;
 
 use authorization::valid_action_review_target;
@@ -31,6 +32,7 @@ pub(crate) use registry::{
     definitions_for_with_plugins, is_reserved_builtin_tool_name, normalize_tool_names,
     send_message_spec,
 };
+pub(crate) use subagent_recovery::SubagentRecovery;
 pub(crate) use web::{SearchSession, search_disabled_by_env};
 
 #[cfg(test)]
@@ -2300,7 +2302,7 @@ async fn run_subagents(
             metadata.snapshot = Some(snapshot);
             return Ok((content, is_error));
         }
-        Some("start") | None => {}
+        Some("start" | "recover") | None => {}
         Some(other) => bail!("unknown subagent action {other:?}"),
     }
 
@@ -2395,7 +2397,11 @@ async fn run_subagents(
         .filter(|task| project_agent_names.contains(&task.agent))
         .map(|task| task.agent.clone())
         .collect::<std::collections::BTreeSet<_>>();
+    let recovering = action == Some("recover");
     if !requested_project_agents.is_empty() {
+        if recovering {
+            bail!("project role requires confirmation");
+        }
         confirm_project_agents(
             &requested_project_agents,
             &definitions,
@@ -2421,10 +2427,19 @@ async fn run_subagents(
         excluded_task_id,
     );
     let task_count = executable.len();
-    if action == Some("start") && background {
+    if recovering && owns_warning.is_some() {
+        bail!("check overlapping paths");
+    }
+    if (action == Some("start") || recovering) && background {
         let manager = background_subagents
             .context("background subagent lifecycle is unavailable in this agent")?;
         let interaction = interaction.map(InteractionClient::for_background);
+        let exclusive = recovering
+            && executable.iter().any(|task| {
+                task.isolation
+                    == Some(crate::runtime::subagent_request::SubagentExecutionMode::Direct)
+                    && definitions[&task.agent].isolation != crate::runtime::SubagentIsolation::None
+            });
         let invocation = parsed.invocation;
         let config_for_job = config.clone();
         let root = root.to_path_buf();
@@ -2439,6 +2454,7 @@ async fn run_subagents(
                 let task_id = manager.resume_owned(
                     &resume_task_id,
                     reopen_completed,
+                    exclusive,
                     workflow.as_ref(),
                     move |context, checkpoint| async move {
                         let (task_cancellation, inbox, run) = context.into_parts();

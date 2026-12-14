@@ -990,6 +990,42 @@ async fn run_prompt_body(
                 turn_tool_mask = Some(mask);
             }
         }
+        if session_permissions.is_some()
+            && !cancellation.is_cancelled()
+            && let (Some(manager), Some(queue)) = (background_subagents, queue)
+            && manager.take_recovery(session_id)
+        {
+            let enabled = tool_workspace.workspace_trusted
+                && !host_task
+                && !permissions.plan.is_active()
+                && multi_user_mode == crate::runtime::multi_user::SuperAgentTurnMode::SingleUser
+                && tool_specs.offers_coordination("agent")
+                && !plugins.is_some_and(|plugins| {
+                    plugins.subscribes(crate::runtime::plugins::PluginEventName::ToolCall)
+                });
+            let mut recovery = tools::SubagentRecovery {
+                manager,
+                root: tool_dir,
+                workspace: tool_workspace,
+                executor: command_executor,
+                permissions,
+                grants: session_allowed_tools,
+                interaction,
+                config: subagent_config,
+                queue,
+                cancellation,
+                steering: &steering,
+                enabled,
+            };
+            if let Some(text) = Box::pin(recovery.run(messages)).await {
+                let message = Message::Notification {
+                    text,
+                    timestamp: unix_timestamp_ms(),
+                };
+                append_message(messages, message.clone(), persist)?;
+                emit_message_start_end(&message, sink)?;
+            }
+        }
         let make_system_prompt = |tools: &mut RequestTools, goal: &GoalState| {
             let mut prompt = model_system_prompt(base_system_prompt, tools, provider);
             if session_permissions.is_some() {

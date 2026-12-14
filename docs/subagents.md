@@ -170,7 +170,20 @@ that finishes after a fork still reports to the session that launched it.
 Reading a task result again does not add usage. Older runs without saved
 usage records cannot be included retroactively.
 
-On restart, tasks persisted as `running` or `cancelling` load as `interrupted`.
+Closing a local session interrupts unfinished background work. An explicit
+stop leaves the selected agents `cancelled`, even if the session closes
+before they finish stopping. Disconnecting from a running server leaves its
+agents running.
+
+On the first turn after reopening a trusted session, Vanora tries to resume
+interrupted background `agent` tasks from the current branch under their
+original IDs. Opening history alone starts no work. Completed, cancelled and
+failed children stay stopped. Vanora reports resumed and deferred tasks to
+the parent. Check deferred tasks for conflicts, missing checkpoints or
+unfinished tool calls before proceeding. A tool may have changed files even
+if its result was never recorded.
+
+Use `task_list` to find run IDs and `task_get` to check individual children.
 Use the subagent reference from `task_get` in `agent`'s `resume` field to
 continue a failed, cancelled, or interrupted child. The child keeps its
 original assignment, saved conversation, and worktree. Parallel siblings can

@@ -2735,6 +2735,122 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    // Unlike an explicit retry, reopening must recover only the interrupted
+    // lane of a mixed batch and tell the parent before it can take over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reopening_recovers_only_interrupted_background_subagents() -> Result<()> {
+        use crate::runtime::subagent_runtime::BackgroundSubagentStatus as Status;
+        let dir = tempfile::tempdir()?;
+        let store = SessionStore::project(dir.path());
+        let mut config = run_config(dir.path());
+        config.provider = "groq".parse()?;
+        config.api = Some(ProviderApi::OpenAiCompletions);
+        config.permission_preset = Some(PermissionPreset::FullAccess);
+        let ready = Arc::new(tokio::sync::Notify::new());
+        let signal = ready.clone();
+        config.request_options.http_transport = Some(MockTransport::with_handler(move |request| {
+            let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            let last = body["messages"].as_array().unwrap().last().unwrap();
+            match last["content"].as_str().unwrap_or_default() {
+                "delegate" => call_tool("search", "tool_search", json!({"query":"agent"})),
+                "finish lane" => completion(json!({"content":"finished"})),
+                "stop lane" => MockResponse::stalled(200),
+                "recover lane" => {
+                    signal.notify_one();
+                    MockResponse::stalled(200)
+                }
+                _ if last["tool_call_id"] == "search" => call_tool(
+                    "batch",
+                    "agent",
+                    json!({
+                        "tasks": [
+                            {"agent":"explorer", "task":"finish lane", "isolation":"direct"},
+                            {"agent":"explorer", "task":"stop lane", "isolation":"direct"},
+                            {"agent":"worker", "task":"recover lane", "isolation":"direct"}
+                        ]
+                    }),
+                ),
+                _ => completion(json!({"content":"delegated"})),
+            }
+        }));
+        let mut session = AgentSession::create(config.clone(), store.clone())?;
+        let id = session.session_id().unwrap();
+        session.queue_handle().enable_background_input();
+        session.prompt("delegate".into(), &mut |_| Ok(())).await?;
+        let manager = session.background_subagents.clone();
+        let batch = manager.runs().pop().expect("background batch").task_id;
+        let token = CancellationToken::new();
+        ready.notified().await;
+        manager.wait(&format!("{batch}/1"), &token, None).await?;
+        manager.cancel(&format!("{batch}/2"))?;
+        drop(session);
+        let stopped = manager.wait(&batch, &token, None).await?.unwrap();
+        assert_eq!(stopped.status, Status::Interrupted);
+        let transport = MockTransport::with_handler(|_| completion(json!({"content":"recovered"})));
+        config.request_options.http_transport = Some(transport.clone());
+        let child = format!("{batch}/3");
+        // Another session claims the shared checkout after this window opens.
+        let mut busy = AgentSession::resume(config.clone(), store.clone(), id)?;
+        busy.queue_handle().enable_background_input();
+        let other = AgentSession::create(config.clone(), store.clone())?;
+        let assignment = crate::runtime::subagent_request::parse_subagent_invocation(&json!({
+            "agent":"worker", "task":"other writer", "isolation":"direct"
+        }))?;
+        let writer = other.background_subagents.begin_run(
+            crate::runtime::subagent_runtime::BackgroundSubagentStart::from_invocation(
+                &assignment.invocation,
+                Some(other.session_id().unwrap().to_string()),
+            ),
+            true,
+        )?;
+        busy.prompt("check status".into(), &mut |_| Ok(())).await?;
+        assert_eq!(
+            busy.subagent_control().snapshot(&child)?.status,
+            Status::Interrupted
+        );
+        assert!(
+            transport.request_body(0)["messages"]
+                .to_string()
+                .contains(&child)
+        );
+        writer.run.settle(Status::Completed, None, None);
+        drop(busy);
+        let mut reopened = AgentSession::resume(config.clone(), store.clone(), id)?;
+        let stale = AgentSession::resume(config, store, id)?;
+        reopened.queue_handle().enable_background_input();
+        reopened.prompt("continue".into(), &mut |_| Ok(())).await?;
+        let control = reopened.subagent_control();
+        assert_eq!(
+            control.snapshot(&format!("{batch}/1"))?.output.as_deref(),
+            Some("finished")
+        );
+        assert_eq!(
+            control.snapshot(&format!("{batch}/2"))?.status,
+            Status::Cancelled
+        );
+        let result = reopened
+            .background_subagents
+            .wait(&child, &token, None)
+            .await?
+            .unwrap();
+        assert_eq!(result.status, Status::Completed);
+        assert!(transport.requests().iter().any(|request| {
+            let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            let messages = body["messages"].as_array().unwrap();
+            messages
+                .iter()
+                .skip_while(|m| m["content"] != "continue")
+                .any(|m| m.to_string().contains(&child))
+        }));
+        assert!(
+            stale
+                .background_subagents
+                .begin_resumed_foreground_run(&child, false, &token)
+                .is_err()
+        );
+        Ok(())
+    }
+
     // Reading a completed run can happen any number of times. Only its original
     // generation belongs in the parent session's usage, including after resume.
     #[tokio::test]
