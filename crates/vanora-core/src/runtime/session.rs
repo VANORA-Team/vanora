@@ -1140,6 +1140,28 @@ impl AgentSession {
             });
         self.request_options.session_id = Some(session_id.clone());
         self.subagent_config.request_options.session_id = Some(session_id);
+
+        let origin = snapshot.id;
+        let saved = self.persistence.clone();
+        let memory = Arc::downgrade(&self.read_snapshot);
+        self.background_subagents.record_usage = Some(Arc::new(move |provider, model, usage| {
+            let data = serde_json::json!({"provider":provider, "modelId":model, "reason":"subagent", "usage":usage});
+            let kind = crate::runtime::session_read::MODEL_USAGE_ENTRY_KIND;
+            // A background run can finish after a fork. Write to its original
+            // store, never into a live snapshot that may now belong to the fork.
+            if let Some(saved) = &saved {
+                let _writer = saved.acquire_writer()?;
+                saved.store.append(origin, kind, data)?;
+            } else if let Some(memory) = memory.upgrade() {
+                let mut snapshot = memory
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if snapshot.id == origin {
+                    crate::runtime::persistence::push_session_entry(&mut snapshot, kind, data);
+                }
+            }
+            Ok(())
+        }));
     }
 
     pub(crate) fn apply_thinking_selection(&mut self, selection: ThinkingSelection) {

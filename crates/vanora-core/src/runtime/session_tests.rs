@@ -2446,6 +2446,55 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    // Reading a completed run can happen any number of times. Only its original
+    // generation belongs in the parent session's usage, including after resume.
+    #[tokio::test]
+    async fn delegated_usage_is_recorded_once_in_the_parent_session() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = SessionStore::project(dir.path());
+        let mut config = run_config(dir.path());
+        config.provider = "groq".parse()?;
+        config.api = Some(ProviderApi::OpenAiCompletions);
+        config.permission_preset = Some(PermissionPreset::FullAccess);
+        let reply = json!({"id":"child","object":"chat.completion.chunk","model":"gpt-4o-mini",
+            "choices":[{"index":0,"delta":{"content":"result"},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":80,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":60}}});
+        config.request_options.http_transport = Some(MockTransport::with_responses(vec![
+            call_tool("search", "tool_search", json!({"query":"agent"})),
+            call_tool(
+                "delegate",
+                "agent",
+                json!({"agent":"explorer", "task":"report", "isolation":"direct", "background":false}),
+            ),
+            MockResponse::new(200, format!("data: {reply}\n\ndata: [DONE]\n\n")),
+            completion(json!({"content":"done"})),
+        ]));
+        let mut session = AgentSession::create(config.clone(), store.clone())?;
+        let id = session.session_id().unwrap();
+        session
+            .prompt("delegate".into(), &mut |event| {
+                if let AgentEvent::ToolCallEnd {
+                    is_error, content, ..
+                } = event
+                {
+                    assert!(!is_error, "{content}");
+                }
+                Ok(())
+            })
+            .await?;
+        let task = session.subagent_runs().pop().expect("delegated run");
+        assert_eq!(task.steps[0].output.as_deref(), Some("result"));
+        let stats = session.session_stats();
+        assert_eq!(stats.tokens.total, 87);
+        assert_eq!(stats.cache_by_source["subagent"].read, 60);
+        assert_eq!(stats.cache_by_model["groq/gpt-4o-mini"].prompt, 80);
+        assert_eq!(stats.last_cache_hit_rate, None);
+        drop(session);
+        let resumed = AgentSession::resume(config, store, id)?;
+        assert_eq!(resumed.session_stats().tokens, stats.tokens);
+        Ok(())
+    }
+
     #[test]
     fn cache_totals_separate_a_reported_zero_from_an_unreported_count() {
         for (usages, expected, covered) in [

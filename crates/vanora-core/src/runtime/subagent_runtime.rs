@@ -2339,10 +2339,15 @@ pub(crate) struct RunRegistration {
     pub inbox: AgentQueueHandle,
 }
 
+/// Each dispatch keeps the usage destination of its originating session.
+pub(crate) type RecordChildUsage =
+    std::sync::Arc<dyn Fn(&str, &str, &crate::runtime::ProviderUsage) -> Result<()> + Send + Sync>;
+
 /// Session-local task registry. Spawned tasks own only their cancellation and
 /// state handles, so dropping the session can request cancellation for every
 /// outstanding job.
 pub(crate) struct BackgroundSubagentManager {
+    pub(crate) record_usage: Option<RecordChildUsage>,
     tasks: std::sync::Arc<Mutex<BTreeMap<String, BackgroundSubagentTask>>>,
     /// Number of child agents reserved by live runs in this session.
     active_threads: std::sync::Arc<Mutex<usize>>,
@@ -2360,6 +2365,7 @@ pub(crate) struct BackgroundSubagentManager {
 impl Clone for BackgroundSubagentManager {
     fn clone(&self) -> Self {
         Self {
+            record_usage: self.record_usage.clone(),
             tasks: self.tasks.clone(),
             active_threads: self.active_threads.clone(),
             runs: self.runs.clone(),
@@ -2422,6 +2428,7 @@ impl BackgroundSubagentManager {
             }
         }
         let manager = Self {
+            record_usage: None,
             tasks: std::sync::Arc::new(Mutex::new(tasks)),
             active_threads: std::sync::Arc::new(Mutex::new(0)),
             runs: watch::channel(Vec::new()).0,

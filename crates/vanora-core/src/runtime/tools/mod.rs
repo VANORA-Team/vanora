@@ -4115,6 +4115,24 @@ async fn run_child_agent(
         if let Some(progress) = step {
             progress.observe(&event);
         }
+        // Observe the child itself. Background launches have no result yet,
+        // and a completed task can be read or resumed many times.
+        if let Some(record) = background_subagents.and_then(|m| m.record_usage.as_ref()) {
+            let usage = match &event {
+                AgentEvent::TurnEnd { usage, .. } => usage.as_ref(),
+                AgentEvent::CompactionEnd {
+                    result: Some(result),
+                    ..
+                } => result.usage.as_ref(),
+                _ => None,
+            };
+            if let Some(usage) = usage {
+                let (provider, _, model) = provider.history_identity();
+                if let Err(error) = record(provider, model, usage) {
+                    log::warn!("vanora: could not record subagent usage: {error}");
+                }
+            }
+        }
         if let AgentEvent::TurnStart { turn } = event
             && turn_limit_exceeded(turn, max_turns)
         {

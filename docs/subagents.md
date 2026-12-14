@@ -143,6 +143,12 @@ that could not be recovered is reported as a failure with a reason.
 Worktree branch/path metadata lives in the `subagent-worktrees` delivery
 manifest.
 
+Reported usage from child model turns and compactions appears under
+`subagent` in the originating session's `/session` cache breakdown. A child
+that finishes after a fork still reports to the session that launched it.
+Reading a task result again does not add usage. Older runs without saved
+usage records cannot be included retroactively.
+
 On restart, tasks persisted as `running` or `cancelling` load as `interrupted`.
 Use the subagent reference from `task_get` in `agent`'s `resume` field to
 continue a failed, cancelled, or interrupted child. The child keeps its
