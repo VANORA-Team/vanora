@@ -2589,9 +2589,17 @@ async fn host_file_tools_enforce_sandbox_policy() -> anyhow::Result<()> {
     fs::write(&locked, "marker public")?;
     #[cfg(unix)]
     std::os::unix::fs::symlink(hidden.join("record.txt"), root.join("alias.txt"))?;
-    fs::write(
-        config.join("sandbox-policy.json"),
-        json!({"denyRead":[hidden],"denyWrite":[locked]}).to_string(),
+    // The host rejects group-writable policies, even when the test runner's umask allows them.
+    let mut policy = File::options();
+    policy.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        policy.mode(0o600);
+    }
+    serde_json::to_writer(
+        policy.open(config.join("sandbox-policy.json"))?,
+        &json!({"denyRead":[hidden],"denyWrite":[locked]}),
     )?;
 
     let cases = [
