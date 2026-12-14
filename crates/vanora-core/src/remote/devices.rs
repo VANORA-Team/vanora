@@ -14,7 +14,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    RemotePeer, http_client_builder, read_json_with_limit,
+    RemotePeer, RemoteServerHttpError, http_client_builder, read_json_with_limit,
     relay::{RelayHostIdentity, RelaySettings},
 };
 
@@ -228,6 +228,26 @@ pub(crate) async fn authenticate(
 }
 
 impl RemotePeer {
+    /// Check whether a failed switch update reached a Core predating the Remote API.
+    pub async fn legacy_remote_settings(&self, error: &anyhow::Error) -> bool {
+        let not_found = |error: &anyhow::Error| {
+            error
+                .downcast_ref::<RemoteServerHttpError>()
+                .is_some_and(|http| http.status() == 404)
+        };
+        // Current Cores also hide settings from non-local callers. Verify owner-only
+        // LAN administration works and the authenticated device route is missing too.
+        if !not_found(error) || self.list_lan_devices().await.is_err() {
+            return false;
+        }
+        let Ok(url) = self.endpoint(&["v2", "remote", "device"]) else {
+            return false;
+        };
+        self.send_request(self.http.get(url))
+            .await
+            .is_err_and(|error| not_found(&error))
+    }
+
     pub async fn set_remote_switches(
         &self,
         switches: RemoteSwitches,

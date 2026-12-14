@@ -31,9 +31,29 @@ pub type StartHost = fn(
     Option<PathBuf>,
 ) -> Pin<Box<dyn Future<Output = Result<PairingInvite>> + Send>>;
 
-/// Stores the `/remote` switches and restarts the local Core to match them.
-pub type SetRemoteSwitches =
-    fn(RemoteSwitches, Option<PathBuf>) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+/// Stores the `/remote` switches, requesting confirmation if Core must restart.
+pub type SetRemoteSwitches = fn(
+    RemoteSwitches,
+    Option<PathBuf>,
+    CoreRestartPrompt,
+) -> Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+/// Ask the tab that initiated a settings change before interrupting the local Core.
+pub struct CoreRestartPrompt {
+    tab: usize,
+    events: mpsc::UnboundedSender<(usize, UiEvent)>,
+}
+
+impl CoreRestartPrompt {
+    pub async fn confirm(self, active_tasks: Option<usize>) -> bool {
+        let (answer, response) = tokio::sync::oneshot::channel();
+        let event = UiEvent::ConfirmCoreRestart {
+            active_tasks,
+            answer,
+        };
+        self.events.send((self.tab, event)).is_ok() && response.await.unwrap_or(false)
+    }
+}
 
 /// Client for the local Core that lists and revokes the devices allowed to reach it.
 pub type LocalPairingAdmin = fn() -> Result<RemotePeer>;
@@ -66,6 +86,11 @@ pub(crate) enum HostPicker {
     },
     Switching {
         selected: usize,
+    },
+    ConfirmRestart {
+        selected: usize,
+        active_tasks: Option<usize>,
+        answer: tokio::sync::oneshot::Sender<bool>,
     },
     PairedDevices(Box<devices::DeviceList>),
     Advanced(Box<Advanced>),
@@ -142,7 +167,11 @@ pub(crate) fn set_switches(
                 saved.enabled == current.enabled && saved.relay == current.relay,
                 "Remote settings changed. Review the current settings and try again."
             );
-            set_switches(switches, directory).await
+            let prompt = CoreRestartPrompt {
+                tab: id,
+                events: events.clone(),
+            };
+            set_switches(switches, directory, prompt).await
         }
         .await
         .map_err(|error| format!("{error:#}"));
@@ -174,6 +203,26 @@ pub(crate) enum HostWorkspaceAction {
 
 pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> {
     let picker = app.host_picker.as_mut()?;
+    if let HostPicker::ConfirmRestart { selected, .. } = picker {
+        let confirmed = match key.code {
+            KeyCode::Char('y' | 'Y')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                true
+            }
+            KeyCode::Esc | KeyCode::Char('n' | 'N') => false,
+            _ => return Some(Action::None),
+        };
+        let pending = HostPicker::Switching {
+            selected: *selected,
+        };
+        if let HostPicker::ConfirmRestart { answer, .. } = std::mem::replace(picker, pending) {
+            let _ = answer.send(confirmed);
+        }
+        return Some(Action::None);
+    }
     if key.code == KeyCode::Esc && !matches!(picker, HostPicker::WorkspaceTrust { .. }) {
         if let HostPicker::PairedDevices(list) = picker {
             if !list.can_select() {
@@ -349,7 +398,10 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
             return Some(Action::StartHost(*transport));
         }
         HostPicker::HostError(..) => {}
-        HostPicker::Pairing | HostPicker::Switching { .. } | HostPicker::StartingHost(_) => {}
+        HostPicker::Pairing
+        | HostPicker::Switching { .. }
+        | HostPicker::ConfirmRestart { .. }
+        | HostPicker::StartingHost(_) => {}
         HostPicker::WorkspaceLoading { .. } | HostPicker::WorkspaceTrustLoading { .. } => {}
         HostPicker::WorkspaceBrowser {
             host,
@@ -603,6 +655,21 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
             rows.push(row("dim", hint));
         }
         HostPicker::Switching { .. } => rows.push(row("text", "Applying Remote settings…")),
+        HostPicker::ConfirmRestart { active_tasks, .. } => {
+            rows[1] = row("accent", "── Restart the local Core? ──");
+            rows.push(row(
+                "text",
+                "This Core is too old to change Remote settings.",
+            ));
+            if let Some(count) = active_tasks.filter(|count| *count > 0) {
+                rows.push(row("warning", &format!("Unfinished Host tasks: {count}")));
+            }
+            rows.push(row(
+                "warning",
+                "Restarting disconnects clients and cancels active runs.",
+            ));
+            rows.push(row("dim", "Y restart and retry · N/Esc cancel"));
+        }
         HostPicker::PairedDevices(list) => return list.render(width, max_rows),
         HostPicker::Advanced(form) if let Some(picker) = &form.interface_picker => {
             rows[1] = row("accent", "── Listen interface ──");

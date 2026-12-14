@@ -27,6 +27,12 @@ This starts Core with HTTPS and LAN discovery. **Relay** is optional. Both
 switches start off and are saved on this computer across sign-ins. With
 Relay off, discovery stays on the local network. A phone acts as a controller.
 
+After an upgrade, `/remote` and interactive `vanora remote-control` commands
+may ask to restart an older Core when you change a switch. Restarting
+disconnects clients and cancels active runs. Press **Y** to restart and
+retry the change, or **N** to keep the current Core and switch settings.
+Non-interactive commands never restart a running Core automatically.
+
 1. Sign in with `/login vanora` on both devices for automatic owner access.
    Once both have obtained their account keys, this works on an offline LAN.
    Signing out removes automatic trust and leaves manual pairings intact.

@@ -66,6 +66,10 @@ pub(crate) enum UiEvent {
         result: std::result::Result<vanora_core::protocol::workspace::WorkspaceTrustStatus, String>,
     },
     HostDirectory(Box<hosts::directory::Update>),
+    ConfirmCoreRestart {
+        active_tasks: Option<usize>,
+        answer: tokio::sync::oneshot::Sender<bool>,
+    },
     RemoteSwitchesChanged(std::result::Result<(), String>),
     PairedDevices(uuid::Uuid, Box<hosts::devices::DeviceUpdate>),
     HostInvitationCreated(

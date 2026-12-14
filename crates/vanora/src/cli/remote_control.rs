@@ -79,7 +79,7 @@ enum Command {
     Stop,
 }
 
-#[derive(Debug, Default, Args)]
+#[derive(Clone, Debug, Default, Args)]
 struct StartArgs {
     /// Use managed pairing with automatic TLS on all active LAN interfaces by default.
     #[arg(long, conflicts_with_all = ["tls_cert", "tls_key", "url"])]
@@ -140,9 +140,9 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
                     enabled: true,
                     relay: args.relay,
                 };
-                configure_remote(&path, switches, *args).await?;
+                configure_remote(&path, switches, *args, Restart::Cli).await?;
             } else {
-                start(&path, *args).await?;
+                start(&path, *args, None).await?;
             }
             daemon_status(&path)
         }
@@ -153,7 +153,7 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
             daemon_status(&path)
         }
         Command::Stop => {
-            set_remote_switches(RemoteSwitches::default(), None).await?;
+            set_remote_switches(RemoteSwitches::default(), None, Restart::Cli).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Pair { relay, name } => {
@@ -227,7 +227,13 @@ pub(super) fn tui_callbacks() -> crate::tui::RemoteCallbacks {
             )
         },
         restore: |tool_dir| Box::pin(restore_if_enabled(tool_dir)),
-        set_switches: |switches, tool_dir| Box::pin(set_remote_switches(switches, tool_dir)),
+        set_switches: |switches, tool_dir, prompt| {
+            Box::pin(set_remote_switches(
+                switches,
+                tool_dir,
+                Restart::Tui(prompt),
+            ))
+        },
         pairing_admin: local_pairing_admin,
         owner: local_owner_client,
     }
@@ -250,14 +256,26 @@ async fn restore_if_enabled(tool_dir: Option<PathBuf>) -> Result<()> {
             relay: switches.relay,
             ..StartArgs::default()
         };
-        ensure_managed_core(&path, args, &options).await?;
+        ensure_managed_core(&path, &args, &options).await?;
     }
     if switches.relay {
         match RelaySettings::from_configured_url(options.relay_url.as_deref()) {
             Ok(settings)
                 if !settings.uses_vanora_account() && RemoteSwitches::load()? == switches =>
             {
-                apply_switches(&path, switches, options.hostname, Some(settings)).await?;
+                let (endpoint, _, client) = pairing_admin(&path)?;
+                let name = pairing_name(options.hostname, &endpoint.url)?;
+                if let Err(error) = client
+                    .set_remote_switches(switches, name, Some(settings))
+                    .await
+                {
+                    if client.legacy_remote_settings(&error).await {
+                        anyhow::bail!(
+                            "Open /remote to restart the outdated local Core and restore Relay."
+                        );
+                    }
+                    return Err(error).context("update Remote access on the local Core");
+                }
             }
             Err(error) if !running => {
                 eprintln!("vanora: LAN is enabled, but Relay could not be restored: {error:#}");
@@ -268,20 +286,78 @@ async fn restore_if_enabled(tool_dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn set_remote_switches(
+enum Restart {
+    Cli,
+    #[cfg(feature = "tui")]
+    Tui(crate::tui::CoreRestartPrompt),
+}
+
+impl Restart {
+    async fn confirm(self, client: &RemoteServerClient) -> Result<bool> {
+        let active_tasks = client.host_tasks(None).await.ok().map(|tasks| {
+            tasks
+                .iter()
+                .filter(|task| !task.status.is_terminal())
+                .count()
+        });
+        #[cfg(feature = "tui")]
+        if let Self::Tui(prompt) = self {
+            return Ok(prompt.confirm(active_tasks).await);
+        }
+        ensure!(
+            io::stdin().is_terminal() && io::stderr().is_terminal(),
+            "The local Core is too old to change Remote settings. After active tasks finish, run `vanora daemon stop` and retry."
+        );
+        eprintln!("This Core is too old to change Remote settings.");
+        if let Some(count) = active_tasks.filter(|count| *count > 0) {
+            eprintln!("Unfinished Host tasks: {count}");
+        }
+        eprintln!("Restarting disconnects clients and cancels active runs.");
+        eprint!("Restart the local Core and retry? [y/N]: ");
+        io::stderr().flush()?;
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        ensure!(
+            matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+            "Core restart cancelled"
+        );
+        Ok(true)
+    }
+}
+
+async fn set_remote_switches(
     switches: RemoteSwitches,
     tool_dir: Option<PathBuf>,
+    restart: Restart,
 ) -> Result<()> {
     let args = StartArgs {
         tool_dir,
         relay: switches.relay,
         ..StartArgs::default()
     };
-    configure_remote(&daemon_file_path()?, switches, args).await
+    configure_remote(&daemon_file_path()?, switches, args, restart).await
 }
 
-async fn configure_remote(path: &Path, switches: RemoteSwitches, args: StartArgs) -> Result<()> {
-    if !switches.enabled {
+async fn configure_remote(
+    path: &Path,
+    switches: RemoteSwitches,
+    mut args: StartArgs,
+    restart: Restart,
+) -> Result<()> {
+    let (endpoint, client, name, settings) = if switches.enabled {
+        let options = RemoteOptions::load()?;
+        let settings = switches
+            .relay
+            .then(|| RelaySettings::from_configured_url(options.relay_url.as_deref()))
+            .transpose()?;
+        if let Some(name) = options.hostname.as_deref() {
+            validate_pairing_name(name)?;
+        }
+        ensure_managed_core(path, &args, &options).await?;
+        let (endpoint, _, client) = pairing_admin(path)?;
+        let name = pairing_name(options.hostname, &endpoint.url)?;
+        (endpoint, client, name, settings)
+    } else {
         let Some(endpoint) = live_daemon_endpoint(path)? else {
             return switches.save();
         };
@@ -291,41 +367,41 @@ async fn configure_remote(path: &Path, switches: RemoteSwitches, args: StartArgs
             return Ok(());
         };
         let name = default_pair_name(host_ip(&Url::parse(&endpoint.url)?)?);
-        return managed_client(&endpoint, &certificate)?
-            .set_remote_switches(switches, name, None)
-            .await;
+        let client = managed_client(&endpoint, &certificate)?;
+        (endpoint, client, name, None)
+    };
+    let Err(error) = client
+        .set_remote_switches(switches, name.clone(), settings.clone())
+        .await
+    else {
+        return Ok(());
+    };
+    if !client.legacy_remote_settings(&error).await {
+        return Err(error).context("update Remote access on the local Core");
     }
-    let options = RemoteOptions::load()?;
-    let settings = switches
-        .relay
-        .then(|| RelaySettings::from_configured_url(options.relay_url.as_deref()))
-        .transpose()?;
-    if let Some(name) = options.hostname.as_deref() {
-        validate_pairing_name(name)?;
+    let saved = RemoteSwitches::load()?;
+    if !restart.confirm(&client).await? {
+        return Ok(());
     }
-    ensure_managed_core(path, args, &options).await?;
-    apply_switches(path, switches, options.hostname, settings).await
-}
-
-async fn apply_switches(
-    path: &Path,
-    switches: RemoteSwitches,
-    hostname: Option<String>,
-    settings: Option<RelaySettings>,
-) -> Result<()> {
-    let (endpoint, _, client) = pairing_admin(path)?;
-    let name = pairing_name(hostname, &endpoint.url)?;
+    ensure!(
+        RemoteSwitches::load()? == saved,
+        "Remote settings changed. Review them and try again."
+    );
+    drop(client);
+    args.lan = true;
+    start(path, args, Some(&endpoint))
+        .await
+        .context("restart the local Core")?;
+    // The replacement has a new owner credential. Only retry this update once.
+    let (_, _, client) = pairing_admin(path)?;
     client
         .set_remote_switches(switches, name, settings)
         .await
-        .context("update Remote access on the local Core")
+        .context("update Remote access after restarting the local Core")
 }
 
-async fn ensure_managed_core(
-    path: &Path,
-    mut args: StartArgs,
-    options: &RemoteOptions,
-) -> Result<()> {
+async fn ensure_managed_core(path: &Path, args: &StartArgs, options: &RemoteOptions) -> Result<()> {
+    let mut args = args.clone();
     if args.listen.is_none() {
         args.listen = options.listen_address()?;
     }
@@ -349,7 +425,7 @@ async fn ensure_managed_core(
         return Ok(());
     }
     args.lan = true;
-    start(path, args).await
+    start(path, args, None).await
 }
 
 async fn create_invitation(
@@ -384,7 +460,7 @@ async fn create_invitation(
     if enable_relay && (!switches.enabled || !switches.relay) {
         switches.enabled = true;
         switches.relay = true;
-        set_remote_switches(switches, tool_dir).await?;
+        set_remote_switches(switches, tool_dir, Restart::Cli).await?;
     } else if live_daemon_endpoint(path)?.is_none() {
         restore_if_enabled(tool_dir).await?;
     }
@@ -423,19 +499,34 @@ async fn create_invitation(
         .map(PairingInvite::Lan)
 }
 
-async fn start(path: &Path, mut args: StartArgs) -> Result<()> {
-    let (listen, additional_ips) = match args.listen {
-        Some(listen) => (listen, Vec::new()),
-        None if args.lan => match default_lan_listeners() {
-            Err(_) if args.relay => (SocketAddr::from(([127, 0, 0, 1], 0)), Vec::new()),
-            result => result?,
-        },
-        None => (SocketAddr::from(([127, 0, 0, 1], 7717)), Vec::new()),
+async fn start(path: &Path, mut args: StartArgs, replace: Option<&DaemonEndpoint>) -> Result<()> {
+    let (listen, additional_ips) = if let Some(endpoint) = replace {
+        // An upgrade must not expose a previously restricted Core on new interfaces.
+        let url = Url::parse(&endpoint.url)?;
+        let port = url.port_or_known_default().context("missing Core port")?;
+        (
+            SocketAddr::new(host_ip(&url)?, port),
+            endpoint
+                .additional_lan_addresses
+                .iter()
+                .map(SocketAddr::ip)
+                .collect(),
+        )
+    } else {
+        match args.listen {
+            Some(listen) => (listen, Vec::new()),
+            None if args.lan => match default_lan_listeners() {
+                Err(_) if args.relay => (SocketAddr::from(([127, 0, 0, 1], 0)), Vec::new()),
+                result => result?,
+            },
+            None => (SocketAddr::from(([127, 0, 0, 1], 7717)), Vec::new()),
+        }
     };
     if args.lan {
         ensure!(
             is_direct_ip(listen.ip())
-                || (args.relay && listen.ip() == IpAddr::from([127, 0, 0, 1])),
+                || ((args.relay || replace.is_some())
+                    && listen.ip() == IpAddr::from([127, 0, 0, 1])),
             "LAN hosting needs a private IP address in --listen"
         );
         let identity = lan_identity(path, listen.ip())?;
@@ -487,7 +578,7 @@ async fn start(path: &Path, mut args: StartArgs) -> Result<()> {
             forwarded.extend([flag.into(), value]);
         }
     }
-    start_daemon(path, &forwarded, Some(&expected)).await
+    start_daemon(path, &forwarded, Some(&expected), replace).await
 }
 
 fn pairing_name(name: Option<String>, url: &str) -> Result<String> {

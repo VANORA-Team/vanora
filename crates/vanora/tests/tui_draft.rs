@@ -50,6 +50,9 @@ impl Terminal {
         command.env("HOME", home);
         command.env("USERPROFILE", home);
         command.env("VANORA_AGENT_DIR", home.join(".vanora"));
+        command.env_remove("VANORA_DAEMON_FILE");
+        command.env_remove("VANORA_RELAY_URL");
+        command.env_remove("VANORA_RELAY_ACCESS_TOKEN");
         command.env("TERM", "xterm-256color");
         command.env("VANORA_MODELS_PATH", models);
         command.env("AWS_EC2_METADATA_DISABLED", "true");
@@ -273,6 +276,110 @@ fn fixture_terminal(directory: &Path, base: &str, settings: Option<Value>) -> Te
     );
     terminal.wait_for(MODEL);
     terminal
+}
+
+// The old Core had owner-only LAN administration but no Remote settings route.
+// Run it in a separate process so the real launcher can stop it and reuse its socket.
+#[cfg(unix)]
+async fn serve_legacy_core(directory: &Path) -> anyhow::Result<()> {
+    use axum::{Json, Router, routing::get};
+    use vanora::runtime::daemon;
+
+    let mut stop = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let keys = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()])?;
+    let cert = keys.cert.pem();
+    let key = keys.signing_key.serialize_pem();
+    fs::create_dir_all(directory.join("identity"))?;
+    fs::write(directory.join("identity/lan.pem"), cert.clone() + &key)?;
+    let tls = axum_server::tls_rustls::RustlsConfig::from_pem(cert.into(), key.into()).await?;
+    let app = Router::new().route("/v2/lan/devices", get(|| async { Json(json!([])) }));
+    let path = daemon::default_daemon_path(directory);
+    let pid = std::process::id();
+    daemon::write_daemon_endpoint(
+        &path,
+        &daemon::DaemonEndpoint {
+            url: format!("https://{}", listener.local_addr()?),
+            additional_lan_addresses: vec![],
+            token: "legacy-owner".into(),
+            pid,
+            pid_start_ticks: daemon::process_start_ticks(pid),
+        },
+    )?;
+    println!("\nready");
+    let server = axum_server::from_tcp_rustls(listener.into_std()?, tls)?;
+    tokio::select! {
+        result = server.serve(app.into_make_service()) => result?,
+        _ = stop.recv() => daemon::remove_daemon_endpoint(&path)?,
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn relay_switch_replaces_legacy_core_only_after_confirmation() -> anyhow::Result<()> {
+    use std::process::{Command, Stdio};
+    use vanora::runtime::daemon;
+
+    if let Some(directory) = std::env::var_os("VANORA_TEST_LEGACY_CORE_DIR") {
+        return serve_legacy_core(Path::new(&directory)).await;
+    }
+    let temp = tempfile::tempdir()?;
+    let mut terminal = fixture_terminal(temp.path(), "http://127.0.0.1:1/v1", None);
+    let directory = temp.path().join("home/.vanora");
+    let path = daemon::default_daemon_path(&directory);
+    let switches = directory.join("remote-switches.json");
+    fs::write(&switches, r#"{"enabled":true,"relay":false}"#)?;
+    let mut legacy = tokio::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "relay_switch_replaces_legacy_core_only_after_confirmation",
+            "--nocapture",
+        ])
+        .env("VANORA_TEST_LEGACY_CORE_DIR", &directory)
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(legacy.stdout.take().unwrap()).lines();
+    while lines.next_line().await?.as_deref() != Some("ready") {
+        anyhow::ensure!(legacy.try_wait()?.is_none(), "legacy Core failed to start");
+    }
+    let old = daemon::read_daemon_endpoint(&path)?.unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = Command::new(env!("CARGO_BIN_EXE_vanora"))
+                .env("VANORA_DAEMON_FILE", &self.0)
+                .args(["daemon", "stop"])
+                .output();
+        }
+    }
+    let _cleanup = Cleanup(path.clone());
+    terminal.type_text("/remote");
+    terminal.press_enter();
+    terminal.wait_for("Relay");
+    terminal.writer.write_all(b"\x1b[B\r")?;
+    terminal.wait_for("Restart");
+    terminal.writer.write_all(b"n")?;
+    terminal.wait_for("Relay");
+    assert!(daemon::read_daemon_endpoint(&path)?.as_ref() == Some(&old));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&switches)?)?["relay"],
+        false
+    );
+
+    terminal.press_enter();
+    terminal.wait_for("Restart");
+    terminal.writer.write_all(b"y")?;
+    terminal.wait_for("Relay");
+    let new = daemon::read_daemon_endpoint(&path)?.unwrap();
+    assert_ne!(new.pid, old.pid);
+    assert!(legacy.wait().await?.success());
+    assert_eq!(new.url, old.url);
+    let saved: Value = serde_json::from_slice(&fs::read(switches)?)?;
+    assert_eq!(saved["enabled"], true);
+    assert_eq!(saved["relay"], true);
+    Ok(())
 }
 
 #[test]

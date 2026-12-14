@@ -105,6 +105,18 @@ impl App {
             | UiEvent::HostTabOpened { .. }
             | UiEvent::HostTask(_)
             | UiEvent::HostDirectory(_) => {}
+            UiEvent::ConfirmCoreRestart {
+                active_tasks,
+                answer,
+            } => {
+                if let Some(hosts::HostPicker::Switching { selected }) = self.host_picker {
+                    self.host_picker = Some(hosts::HostPicker::ConfirmRestart {
+                        selected,
+                        active_tasks,
+                        answer,
+                    });
+                }
+            }
             UiEvent::RemoteSwitchesChanged(result) => {
                 if let Some(hosts::HostPicker::Switching { selected }) = self.host_picker {
                     hosts::open_remote(self, selected);

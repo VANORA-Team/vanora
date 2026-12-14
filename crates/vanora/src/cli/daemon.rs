@@ -12,6 +12,8 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
+use crate::runtime::daemon::DaemonEndpoint;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "vanora daemon",
@@ -50,7 +52,13 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<Exit
             crate::runtime::storage::migration::migrate_if_needed(
                 &crate::runtime::resolve_agent_dir()?,
             )?;
-            start_daemon(&path, &["--listen".into(), "127.0.0.1:0".into()], None).await?;
+            start_daemon(
+                &path,
+                &["--listen".into(), "127.0.0.1:0".into()],
+                None,
+                None,
+            )
+            .await?;
             Ok(ExitCode::SUCCESS)
         }
         DaemonCommand::Stop => stop_daemon(&path).await,
@@ -66,9 +74,19 @@ pub(crate) async fn start_daemon(
     path: &Path,
     args: &[OsString],
     expected: Option<&str>,
+    replace: Option<&DaemonEndpoint>,
 ) -> Result<()> {
     let _lifecycle = lock_daemon_lifecycle(path).await?;
-    if let Some(endpoint) = live_daemon_endpoint(path)? {
+    let running = live_daemon_endpoint(path)?;
+    if let Some(previous) = replace {
+        // A confirmation applies only to the Core we probed. Keep the lifecycle
+        // lock until the replacement publishes its own credentials.
+        anyhow::ensure!(
+            running.as_ref() == Some(previous) && previous.pid != std::process::id(),
+            "The local Core changed. Review Remote settings and try again."
+        );
+        stop_running_daemon(path, previous).await?;
+    } else if let Some(endpoint) = running {
         if let Some(expected) = expected {
             let actual = url::Url::parse(&endpoint.url)?;
             let requested = url::Url::parse(expected)?;
@@ -156,9 +174,23 @@ pub(crate) async fn stop_daemon(path: &Path) -> Result<ExitCode> {
         eprintln!("Vanora daemon is not running");
         return Ok(ExitCode::SUCCESS);
     };
+    stop_running_daemon(path, &endpoint).await?;
+    crate::runtime::daemon::remove_daemon_endpoint(path)?;
+    eprintln!("Stopped the Vanora daemon (pid {})", endpoint.pid);
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn stop_running_daemon(path: &Path, endpoint: &DaemonEndpoint) -> Result<()> {
     crate::runtime::daemon::terminate_process(endpoint.pid)?;
     let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
-    while crate::runtime::daemon::endpoint_owner_is_live(&endpoint) && path.try_exists()? {
+    while let Some(published) = crate::runtime::daemon::read_daemon_endpoint(path)? {
+        anyhow::ensure!(
+            published == *endpoint,
+            "The local Core changed during shutdown"
+        );
+        if !crate::runtime::daemon::endpoint_owner_is_live(endpoint) {
+            break;
+        }
         if Instant::now() >= deadline {
             bail!(
                 "the Vanora daemon (pid {}) did not exit within {}s of the stop request",
@@ -168,9 +200,7 @@ pub(crate) async fn stop_daemon(path: &Path) -> Result<ExitCode> {
         }
         tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
     }
-    crate::runtime::daemon::remove_daemon_endpoint(path)?;
-    eprintln!("Stopped the Vanora daemon (pid {})", endpoint.pid);
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 async fn lock_daemon_lifecycle(path: &Path) -> Result<File> {
