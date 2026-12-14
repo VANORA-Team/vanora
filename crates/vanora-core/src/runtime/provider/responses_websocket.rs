@@ -328,9 +328,12 @@ impl WebSocketRequest<'_> {
         let mut request = url.as_str().into_client_request()?;
         // Keep the upgrade headers and fresh key generated for each handshake.
         request.headers_mut().extend(self.headers.clone());
+        // Keep the large handshake future out of the nested timeout and cancellation
+        // futures. The agent already polls them deep on the worker's stack.
+        let handshake = Box::pin(async { Ok(connect_async(request).await?) });
         let (socket, response) = self
             .wait(
-                async { Ok(connect_async(request).await?) },
+                handshake,
                 Some(
                     self.options
                         .websocket_connect_timeout_ms
