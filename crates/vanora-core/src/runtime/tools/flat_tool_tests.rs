@@ -94,8 +94,25 @@ async fn a_team_task_owner_can_share_subagent_outcomes() -> anyhow::Result<()> {
     .await;
     assert!(!created.is_error, "{}", created.content);
     let link = json!({"id":"team-1", "dispatch":dispatch});
-    let unclaimed = team_call("team_task_update", link.clone(), &mate, "mate").await;
-    assert!(unclaimed.is_error, "{}", unclaimed.content);
+    let update = team_call(
+        "team_task_update",
+        json!({"id":"team-1", "title":"Review runtime"}),
+        &lead,
+        "lead",
+    )
+    .await;
+    assert!(!update.is_error, "{}", update.content);
+    for invalid in [
+        json!({"dispatch":","}),
+        json!({"dispatch":dispatch, "owner":"mate"}),
+        json!({"owner":"self"}),
+    ] {
+        let mut input = invalid.clone();
+        input["id"] = json!("team-1");
+        input["title"] = json!("Rejected update");
+        let rejected = team_call("team_task_update", input, &mate, "mate").await;
+        assert!(rejected.is_error, "{invalid}: {}", rejected.content);
+    }
     let claimed = team_call("team_task_claim", json!({"id":"team-1"}), &mate, "mate").await;
     assert!(!claimed.is_error, "{}", claimed.content);
     let foreign = team_call("team_task_update", link.clone(), &lead, "lead").await;
@@ -125,9 +142,19 @@ async fn a_team_task_owner_can_share_subagent_outcomes() -> anyhow::Result<()> {
             shared.content
         );
     }
+    let assigned = team_call(
+        "team_task_update",
+        json!({"id":"team-1","owner":"lead"}),
+        &mate,
+        "mate",
+    )
+    .await;
+    assert!(!assigned.is_error, "{}", assigned.content);
     let unshared = team_call("team_task_list", json!({}), &outsider, "outsider").await;
     assert!(
-        unshared.content.contains("Audit Vanora") && !unshared.content.contains(dispatch),
+        unshared.content.contains("Review runtime")
+            && unshared.content.contains("owner=lead")
+            && !unshared.content.contains(dispatch),
         "{}",
         unshared.content
     );

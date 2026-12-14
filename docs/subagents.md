@@ -121,7 +121,7 @@ session reclamation.
   implementations and the test environment.
 - `team_task_claim` takes an unowned pending task for the current session
   once its dependencies are complete. `team_task_update` can assign `owner`
-  by session ID directly. Check dependencies before assigning and message
+  by registered session ID from `team_session_list`. Check dependencies and message
   the owner to start work. The board does not schedule execution.
 - `send_message` with `session` sends a message (`steer` default, or
   `follow_up`), prefixed with `[Team message from <label> (<id>)]:`. Working

@@ -1871,6 +1871,11 @@ pub(crate) fn update_task(
         }
     }
     if let Some(owner) = owner {
+        if member_registration(&transaction, team, owner)?.is_none() {
+            bail!(
+                "team session {owner:?} is not registered. Use team_task_claim for yourself or team_session_list to find a teammate's ID"
+            );
+        }
         task.owner = Some(owner.to_owned());
     }
     if let Some(title) = title {
