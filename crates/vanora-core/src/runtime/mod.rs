@@ -265,9 +265,9 @@ pub(crate) use session_prompt::goal_turn_has_activity;
 pub use session_prompt::{PromptRunResult, run};
 pub(crate) use session_read::{CompactionActivityGuard, SessionReadSource};
 pub use session_read::{
-    ImageAutoResizeHandle, SessionNameHandle, SessionReadHandle, SessionReadSnapshot,
-    SessionStatsSnapshot, SessionStatsTokens, SessionTokenSpeed, SessionTreeOrder,
-    session_message_event_value,
+    ImageAutoResizeHandle, SessionCacheUsage, SessionNameHandle, SessionReadHandle,
+    SessionReadSnapshot, SessionStatsSnapshot, SessionStatsTokens, SessionTokenSpeed,
+    SessionTreeOrder, session_message_event_value,
 };
 pub use session_search::{
     DEFAULT_SESSION_SEARCH_LIMIT, SessionSearchCache, SessionSearchContext, SessionSearchEntry,

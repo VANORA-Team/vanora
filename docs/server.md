@@ -567,6 +567,17 @@ Read-only RPCs allowed for all grant levels: `get_state`, `get_messages`,
 `get_fork_messages`, `get_entries`, `get_tree`, `get_last_assistant_text`,
 `get_session_stats`, and `get_commands`.
 
+`get_session_stats` reports `tokens` with `cacheRead` and `cacheWrite` counts,
+plus `cacheReadKnown` and `cacheWriteKnown`. Each flag is true if any request
+with prompt usage reported that counter, including a measured zero. A count of
+zero with a false flag means the counter was unavailable.
+`tokens.total` counts every prompt token either way, cache-read included.
+`cacheByModel` reports the same cache counts under each `provider/model` label,
+with `knownRead` and `knownWrite` per label. `cacheBySource` groups the same
+usage by request purpose, including assistant turns, compaction, and recorded
+side requests. Each row includes all prompt tokens in `prompt` and those from
+requests reporting a cache read count in `reportedPrompt`.
+
 ### Multi-user shared sessions
 
 Minting a `message` grant (`POST …/grants` or `m` in `/access`) enables

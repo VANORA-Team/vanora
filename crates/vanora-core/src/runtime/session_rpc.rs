@@ -550,6 +550,8 @@ fn stats(
     format: SessionHistoryFormat,
 ) -> Result<Value> {
     let stats = reader.load_stats()?;
+    let cache_read_known = stats.cache_read_known();
+    let cache_write_known = stats.cache_write_known();
     let result = GetSessionStatsResult {
         session_file: stats.session_file,
         session_id: stats.session_id,
@@ -563,9 +565,14 @@ fn stats(
             output: stats.tokens.output,
             cache_read: stats.tokens.cache_read,
             cache_write: stats.tokens.cache_write,
+            cache_read_known,
+            cache_write_known,
             total: stats.tokens.total,
         },
         cost: stats.cost,
+        cost_by_model: stats.cost_by_model,
+        cache_by_model: stats.cache_by_model,
+        cache_by_source: stats.cache_by_source,
         context_usage: context_usage.or(stats.context_usage),
     };
     let mut data = serde_json::to_value(result)?;

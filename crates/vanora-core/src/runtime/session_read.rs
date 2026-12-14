@@ -245,11 +245,19 @@ pub struct SessionStatsSnapshot {
     pub cost: f64,
     /// Cost grouped by the `provider/model` label in effect when each usage was
     /// recorded. Usage with no identifiable label is grouped under `unknown`.
+    #[serde(default)]
     pub cost_by_model: BTreeMap<String, f64>,
     /// Extra dollars paid to re-bill prompt tokens a cache hit would have served.
     /// Persisted usage carries no such field, so this stays 0 and the session
     /// info omits the row.
+    #[serde(default)]
     pub cache_rebilled: f64,
+    /// Prompt cache usage grouped by the `provider/model` label in effect when
+    /// each usage was recorded, with the labels of [`Self::cost_by_model`].
+    #[serde(default)]
+    pub cache_by_model: BTreeMap<String, SessionCacheUsage>,
+    #[serde(default)]
+    pub cache_by_source: BTreeMap<String, SessionCacheUsage>,
     pub context_usage: Option<Value>,
     /// The share of the last response's prompt read from the cache, 0 to 100, from the last
     /// response that reported its usage.
@@ -296,26 +304,26 @@ impl SessionTokenSpeed {
     }
 }
 
-/// The cache hit rate and output tokens of one saved usage, which a message keeps either in the
-/// provider's own keys or in Pi's.
-fn usage_cache_and_output(usage: &Value) -> (Option<f64>, u64) {
-    let count = |snake_case: &str, camel_case: &str| {
-        usage
-            .get(snake_case)
-            .or_else(|| usage.get(camel_case))
-            .and_then(Value::as_u64)
-            .unwrap_or_default()
-    };
-    let cache_read = count("cache_read_tokens", "cacheRead");
-    let prompt = count("input_tokens", "input")
-        .saturating_add(cache_read)
-        .saturating_add(count("cache_write_tokens", "cacheWrite"));
-    let rate = (prompt > 0).then(|| cache_read as f64 / prompt as f64 * 100.0);
-    (rate, count("output_tokens", "output"))
+pub use crate::protocol::SessionCacheUsage;
+
+impl SessionStatsSnapshot {
+    pub fn cache_read_known(&self) -> bool {
+        self.tokens.cache_read > 0 || self.cache_by_model.values().any(|usage| usage.known_read)
+    }
+
+    pub fn cache_write_known(&self) -> bool {
+        self.tokens.cache_write > 0 || self.cache_by_model.values().any(|usage| usage.known_write)
+    }
+
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        let prompt = self.tokens.prompt();
+        (self.cache_read_known() && prompt > 0)
+            .then(|| self.tokens.cache_read as f64 / prompt as f64 * 100.0)
+    }
 }
 
 /// Token totals included in [`SessionStatsSnapshot`].
-#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStatsTokens {
     pub input: u64,
@@ -323,6 +331,29 @@ pub struct SessionStatsTokens {
     pub cache_read: u64,
     pub cache_write: u64,
     pub total: u64,
+}
+
+impl SessionStatsTokens {
+    pub fn prompt(&self) -> u64 {
+        self.input
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+}
+
+impl SessionCacheUsage {
+    fn add(&mut self, prompt: u64, read: Option<u64>, write: Option<u64>) {
+        self.prompt = self.prompt.saturating_add(prompt);
+        if let Some(read) = read {
+            self.reported_prompt = self.reported_prompt.saturating_add(prompt);
+            self.read = self.read.saturating_add(read);
+            self.known_read = true;
+        }
+        if let Some(write) = write {
+            self.write = self.write.saturating_add(write);
+            self.known_write = true;
+        }
+    }
 }
 
 pub(crate) const MODEL_USAGE_ENTRY_KIND: &str = "model_usage";
@@ -360,6 +391,7 @@ pub(crate) fn compute_session_stats(
                     &mut stats,
                     usage,
                     explicit_label.as_deref().or(model_label.as_deref()),
+                    entry.data["reason"].as_str().unwrap_or("auxiliary"),
                 );
             }
             continue;
@@ -368,7 +400,7 @@ pub(crate) fn compute_session_stats(
             if let Some(summary) = BranchSummaryData::from_entry(entry)
                 && let Some(usage) = summary.usage.as_ref()
             {
-                add_session_usage(&mut stats, usage, model_label.as_deref());
+                add_session_usage(&mut stats, usage, model_label.as_deref(), "branch_summary");
             }
             continue;
         }
@@ -377,7 +409,7 @@ pub(crate) fn compute_session_stats(
             // conversation message. Read usage only from the Pi-shaped field so
             // the copy embedded in `details` cannot be counted twice.
             if let Some(usage) = entry.data.get("usage").filter(|usage| usage.is_object()) {
-                add_session_usage(&mut stats, usage, model_label.as_deref());
+                add_session_usage(&mut stats, usage, model_label.as_deref(), "compaction");
             }
             continue;
         }
@@ -405,7 +437,7 @@ pub(crate) fn compute_session_stats(
                     .cloned()
                     .or_else(|| compaction_checkpoint_usage(Some(payload)));
                 if let Some(usage) = usage {
-                    add_session_usage(&mut stats, &usage, model_label.as_deref());
+                    add_session_usage(&mut stats, &usage, model_label.as_deref(), "compaction");
                 }
             }
             continue;
@@ -456,13 +488,12 @@ pub(crate) fn compute_session_stats(
                         &mut stats,
                         usage,
                         replay_label.as_deref().or(model_label.as_deref()),
+                        "assistant",
                     );
                     // The last response that reported its usage sets the cache rate and speed a
                     // resumed session opens with.
-                    let (rate, output_tokens) = usage_cache_and_output(usage);
-                    if let Some(rate) = rate {
-                        stats.last_cache_hit_rate = Some(rate);
-                    }
+                    let output_tokens =
+                        usage_count(usage, "output_tokens", "output").unwrap_or_default();
                     let replay = payload.and_then(|payload| payload.get("replay"));
                     let timing = |key: &str| {
                         replay
@@ -482,18 +513,20 @@ pub(crate) fn compute_session_stats(
                     .and_then(|payload| payload.get("replay"))
                     .and_then(|replay| replay.get("usage"))
                 {
-                    add_session_usage(&mut stats, usage, model_label.as_deref());
+                    let tool = payload
+                        .and_then(|p| p.pointer("/replay/toolName"))
+                        .and_then(Value::as_str);
+                    let source = if matches!(tool, Some("agent" | "workflow")) {
+                        "subagent"
+                    } else {
+                        "tool"
+                    };
+                    add_session_usage(&mut stats, usage, model_label.as_deref(), source);
                 }
             }
             _ => {}
         }
     }
-    stats.tokens.total = stats
-        .tokens
-        .input
-        .saturating_add(stats.tokens.output)
-        .saturating_add(stats.tokens.cache_read)
-        .saturating_add(stats.tokens.cache_write);
     stats
 }
 
@@ -541,40 +574,70 @@ fn compaction_checkpoint_usage(payload: Option<&Value>) -> Option<Value> {
 /// Label for usage no header or `model_change` entry attributes to a model.
 const UNKNOWN_MODEL_LABEL: &str = "unknown";
 
-fn add_session_usage(stats: &mut SessionStatsSnapshot, usage: &Value, model_label: Option<&str>) {
-    let bucket = |snake_case: &str, camel_case: &str| {
-        usage
-            .get(snake_case)
-            .or_else(|| usage.get(camel_case))
-            .and_then(Value::as_u64)
-            .unwrap_or_default()
-    };
-    stats.tokens.input = stats
-        .tokens
-        .input
-        .saturating_add(bucket("input_tokens", "input"));
-    stats.tokens.output = stats
-        .tokens
-        .output
-        .saturating_add(bucket("output_tokens", "output"));
-    stats.tokens.cache_read = stats
-        .tokens
-        .cache_read
-        .saturating_add(bucket("cache_read_tokens", "cacheRead"));
-    stats.tokens.cache_write = stats
-        .tokens
-        .cache_write
-        .saturating_add(bucket("cache_write_tokens", "cacheWrite"));
+/// Reads one token count of a usage record, which a response keeps either in Vanora's snake_case
+/// keys or in Pi's camelCase ones.
+///
+/// `None` means the usage did not report that count, which is not the same as reporting zero: a
+/// provider that looked and found no cache tokens reports zero, while a response from a provider
+/// that does not count the cache leaves the field out.
+fn usage_count(usage: &Value, snake_case: &str, camel_case: &str) -> Option<u64> {
+    usage
+        .get(snake_case)
+        .or_else(|| usage.get(camel_case))
+        .and_then(Value::as_u64)
+}
+
+fn add_session_usage(
+    stats: &mut SessionStatsSnapshot,
+    usage: &Value,
+    model_label: Option<&str>,
+    source: &str,
+) {
+    let input = usage_count(usage, "input_tokens", "input").unwrap_or_default();
+    let output = usage_count(usage, "output_tokens", "output").unwrap_or_default();
+    let read = usage_count(usage, "cache_read_tokens", "cacheRead").filter(|count| {
+        *count > 0
+            || (usage["cache_read_unreported"] != true && usage["cacheReadUnreported"] != true)
+    });
+    let write = usage_count(usage, "cache_write_tokens", "cacheWrite").filter(|count| {
+        *count > 0
+            || (usage["cache_write_unreported"] != true && usage["cacheWriteUnreported"] != true)
+    });
+    let prompt = input
+        .saturating_add(read.unwrap_or_default())
+        .saturating_add(write.unwrap_or_default());
+    let tokens = &mut stats.tokens;
+    tokens.input = tokens.input.saturating_add(input);
+    tokens.output = tokens.output.saturating_add(output);
+    tokens.cache_read = tokens.cache_read.saturating_add(read.unwrap_or_default());
+    tokens.cache_write = tokens.cache_write.saturating_add(write.unwrap_or_default());
+    tokens.total = tokens.prompt().saturating_add(tokens.output);
+    if source == "assistant"
+        && prompt > 0
+        && let Some(count) = read
+    {
+        stats.last_cache_hit_rate = Some(count as f64 / prompt as f64 * 100.0);
+    }
+    let label = model_label.unwrap_or(UNKNOWN_MODEL_LABEL);
+    if prompt > 0 {
+        stats
+            .cache_by_model
+            .entry(label.to_owned())
+            .or_default()
+            .add(prompt, read, write);
+        stats
+            .cache_by_source
+            .entry(source.to_owned())
+            .or_default()
+            .add(prompt, read, write);
+    }
     if let Some(cost) = usage
         .get("cost")
         .and_then(|cost| cost.get("total"))
         .and_then(Value::as_f64)
     {
         stats.cost += cost;
-        let bucket = stats
-            .cost_by_model
-            .entry(model_label.unwrap_or(UNKNOWN_MODEL_LABEL).to_owned())
-            .or_insert(0.0);
+        let bucket = stats.cost_by_model.entry(label.to_owned()).or_insert(0.0);
         *bucket += cost;
     }
 }

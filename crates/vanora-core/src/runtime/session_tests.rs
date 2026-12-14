@@ -2349,7 +2349,12 @@ mod session_initialization_tests {
         assert_eq!(stats.total_messages, 4);
         assert_eq!(stats.tokens.input, 110);
         assert_eq!(stats.tokens.output, 25);
+        // The response and the checkpoint each reported no cache count; the tool result's replay
+        // usage read three tokens from it and wrote none.
         assert_eq!(stats.tokens.cache_read, 3);
+        assert!(!stats.cache_write_known());
+        assert_eq!(stats.cache_by_source["tool"].read, 3);
+        assert_eq!(stats.cache_by_source["compaction"].prompt, 100);
         assert_eq!(stats.tokens.total, 138);
 
         // A compaction entry's own usage is the one that counts; the checkpoint
@@ -2400,7 +2405,167 @@ mod session_initialization_tests {
         assert_eq!(stats.total_messages, 1);
         assert_eq!(stats.tokens.input, 100);
         assert_eq!(stats.tokens.output, 20);
+        assert!(!stats.cache_read_known());
         assert_eq!(stats.tokens.total, 120);
+    }
+
+    #[tokio::test]
+    async fn cache_coverage_follows_provider_usage_through_session_history() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let replies = [json!({}), json!({"cached_tokens":0}), json!({"cached_tokens":30})].map(|details| {
+            let chunk = json!({"id":"usage-test","object":"chat.completion.chunk","model":"gpt-4o-mini",
+              "choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],
+              "usage":{"prompt_tokens":40,"completion_tokens":1,"prompt_tokens_details":details}});
+            MockResponse::new(200, format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+        });
+        let (mut session, _) =
+            tool_session(dir.path(), ToolExecutionMode::Sequential, replies.into())?;
+        for (rate, reported) in [(None, 0), (Some(0.0), 40), (Some(75.0), 80)] {
+            session.prompt("check".into(), &mut |_| Ok(())).await?;
+            let stats = session.session_stats();
+            assert_eq!(stats.last_cache_hit_rate, rate);
+            assert_eq!(stats.cache_by_source["assistant"].reported_prompt, reported);
+        }
+        let stats = session.session_stats();
+        assert_eq!(stats.tokens.prompt(), 120);
+        assert_eq!(stats.cache_hit_rate(), Some(25.0));
+        // The remote session page consumes the same snapshot shape as the local page.
+        let response = crate::runtime::session_rpc::session_history_response(
+            &crate::protocol::RpcCommand::GetSessionStats { id: None },
+            session.session_read_handle().as_ref(),
+            None,
+            crate::runtime::session_rpc::SessionHistoryFormat::VanoraWebSocket,
+        )
+        .unwrap();
+        let data = response.data.expect("session statistics");
+        assert_eq!(data["tokens"]["cacheReadKnown"], true);
+        assert_eq!(data["tokens"]["cacheWriteKnown"], false);
+        let remote: crate::runtime::SessionStatsSnapshot = serde_json::from_value(data)?;
+        assert_eq!(remote.cache_by_source, stats.cache_by_source);
+        assert_eq!(remote.cache_hit_rate(), stats.cache_hit_rate());
+        Ok(())
+    }
+
+    #[test]
+    fn cache_totals_separate_a_reported_zero_from_an_unreported_count() {
+        for (usages, expected, covered) in [
+            (vec![json!({"input": 100, "cacheRead": 0})], Some(0), 100),
+            (
+                vec![json!({"input": 100, "cacheRead": 0, "cacheReadUnreported": true})],
+                None,
+                0,
+            ),
+            (
+                vec![
+                    json!({"input": 100}),
+                    json!({"input_tokens": 10, "cache_read_tokens": 30}),
+                ],
+                Some(30),
+                40,
+            ),
+        ] {
+            let entries = usages
+                .into_iter()
+                .map(|usage| SessionEntry {
+                    id: EntryId::new(),
+                    parent_id: None,
+                    created_at_ms: 0,
+                    kind: "message".to_owned(),
+                    data: json!({
+                        "type": "assistant",
+                        "payload": {"text": "", "tool_calls": [], "usage": usage}
+                    }),
+                })
+                .collect::<Vec<_>>();
+            let stats = compute_session_stats(
+                &SessionSnapshot {
+                    id: SessionId::new(),
+                    created_at_ms: 0,
+                    metadata: SessionMetadata::empty(),
+                    entries,
+                    active_leaf: None,
+                },
+                None,
+            );
+            assert_eq!(
+                stats.cache_read_known().then_some(stats.tokens.cache_read),
+                expected
+            );
+            assert_eq!(stats.cache_by_source["assistant"].reported_prompt, covered);
+            // Every prompt token counts whether the cache served it or the input paid for it.
+            assert_eq!(
+                stats.tokens.total,
+                stats.tokens.output + stats.tokens.prompt(),
+                "{stats:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_usage_is_grouped_per_model_while_the_session_totals_stay_flat() {
+        let assistant = |parent_id: Option<EntryId>, usage: serde_json::Value| SessionEntry {
+            id: EntryId::new(),
+            parent_id,
+            created_at_ms: 0,
+            kind: "message".to_owned(),
+            data: json!({
+                "type": "assistant",
+                "payload": {"text": "", "tool_calls": [], "usage": usage}
+            }),
+        };
+        let first = assistant(
+            None,
+            json!({"input_tokens": 100, "cache_read_tokens": 300, "cache_write_tokens": 50}),
+        );
+        let switch = SessionEntry {
+            id: EntryId::new(),
+            parent_id: Some(first.id),
+            created_at_ms: 0,
+            kind: "model_change".to_owned(),
+            data: json!({"provider": "openai", "modelId": "gpt-5"}),
+        };
+        let switch_id = Some(switch.id);
+        let stats = compute_session_stats(
+            &SessionSnapshot {
+                id: SessionId::new(),
+                created_at_ms: 0,
+                metadata: SessionMetadata::new(
+                    json!({"provider": "anthropic", "model": "claude-x"}),
+                ),
+                entries: vec![
+                    first,
+                    switch,
+                    // A counted miss under the model the change switched to.
+                    assistant(
+                        switch_id,
+                        json!({"input_tokens": 200, "cacheRead": 0, "cacheWrite": 700}),
+                    ),
+                ],
+                active_leaf: None,
+            },
+            None,
+        );
+
+        let claude = stats.cache_by_model.get("anthropic/claude-x").unwrap();
+        assert_eq!(
+            (
+                claude.read,
+                claude.write,
+                claude.known_read,
+                claude.known_write
+            ),
+            (300, 50, true, true)
+        );
+        let gpt = stats.cache_by_model.get("openai/gpt-5").unwrap();
+        assert_eq!(
+            (gpt.read, gpt.write, gpt.known_read, gpt.known_write),
+            (0, 700, true, true)
+        );
+        // The session's own totals stay flat across the labels.
+        assert_eq!(
+            (stats.tokens.cache_read, stats.tokens.cache_write),
+            (300, 750)
+        );
     }
 
     #[test]

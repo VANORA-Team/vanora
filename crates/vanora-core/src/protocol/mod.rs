@@ -28,6 +28,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io;
 
 pub mod ask;
@@ -1438,10 +1439,43 @@ pub struct GetSessionStatsResult {
     pub total_messages: usize,
     pub tokens: SessionStatsTokens,
     pub cost: f64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cost_by_model: BTreeMap<String, f64>,
+    /// Cache counters and reporting coverage for models with prompt usage.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cache_by_model: BTreeMap<String, SessionCacheUsage>,
+    /// Usage attributed to each kind of model request in the session.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cache_by_source: BTreeMap<String, SessionCacheUsage>,
     pub context_usage: Option<Value>,
 }
 
+/// Prompt cache usage grouped by model or request purpose.
+/// `knownRead` and `knownWrite` say whether the counted usage reported the cache at all, so a
+/// label whose provider never counts cached prompt tokens reads as unknown, not as a measured
+/// zero.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCacheUsage {
+    /// All input tokens, including cache reads and writes.
+    #[serde(default)]
+    pub prompt: u64,
+    /// Input tokens in requests whose provider reported a cache read count.
+    #[serde(default)]
+    pub reported_prompt: u64,
+    pub read: u64,
+    pub write: u64,
+    #[serde(default)]
+    pub known_read: bool,
+    #[serde(default)]
+    pub known_write: bool,
+}
+
 /// Token buckets reported by `get_session_stats`.
+///
+/// `cacheRead` and `cacheWrite` keep their count type and stay zero when nothing was counted.
+/// `cacheReadKnown` and `cacheWriteKnown` then say whether those zeros were counted or merely
+/// unreported, respectively.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionStatsTokens {
@@ -1449,6 +1483,10 @@ pub struct SessionStatsTokens {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    #[serde(default)]
+    pub cache_read_known: bool,
+    #[serde(default)]
+    pub cache_write_known: bool,
     pub total: u64,
 }
 

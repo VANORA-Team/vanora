@@ -275,13 +275,35 @@ details{margin:8px 0}summary{cursor:pointer;color:var(--summary)}.images{display
     );
     // The export covers the whole tree, including model calls outside assistant replies.
     let stats = crate::runtime::session_read::compute_session_stats(snapshot, Some(snapshot.id));
-    let tokens = stats.tokens;
+    let tokens = &stats.tokens;
     if tokens.total > 0 {
         let _ = write!(
             html,
-            "<p>{} tokens · {} input · {} output · {} cache read · {} cache write</p>",
-            tokens.total, tokens.input, tokens.output, tokens.cache_read, tokens.cache_write
+            "<p>{} tokens · {} input · {} output</p>",
+            tokens.total, tokens.input, tokens.output
         );
+        // A provider that does not count the cache leaves it unreported, which is not a cache
+        // that missed, so the export names which of the two the session recorded.
+        for (what, count) in [
+            (
+                "cache read",
+                stats.cache_read_known().then_some(tokens.cache_read),
+            ),
+            (
+                "cache write",
+                stats.cache_write_known().then_some(tokens.cache_write),
+            ),
+        ] {
+            html.push_str("<p>");
+            match count {
+                Some(count) => {
+                    let _ = write!(html, "{count} ");
+                }
+                None => html.push_str("unreported "),
+            }
+            push_escaped(&mut html, what);
+            html.push_str("</p>");
+        }
     }
     if stats.cost.is_finite() && stats.cost > 0.0 {
         let _ = write!(html, "<p>Cost: ${:.3}</p>", stats.cost);

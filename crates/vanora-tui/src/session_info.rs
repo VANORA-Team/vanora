@@ -331,13 +331,9 @@ pub(crate) fn render_session_panel(app: &App, width: usize) -> Vec<Line<'static>
     lines.push(text::line(Vec::new()));
     lines.push(heading("Tokens", None));
     let tokens = &stats.tokens;
-    let prompt = tokens
-        .input
-        .saturating_add(tokens.cache_read)
-        .saturating_add(tokens.cache_write);
+    let prompt = tokens.prompt();
     let mut prompt_spans = vec![value("text", format_session_tokens(prompt))];
-    if prompt > 0 && tokens.cache_read > 0 {
-        let rate = tokens.cache_read as f64 / prompt as f64 * 100.0;
+    if let Some(rate) = stats.cache_hit_rate() {
         prompt_spans.push(value(
             "muted",
             format!(
@@ -346,6 +342,17 @@ pub(crate) fn render_session_panel(app: &App, width: usize) -> Vec<Line<'static>
                 crate::format_cache_rate(rate)
             ),
         ));
+        let covered = stats.cache_by_model.values().fold(0_u64, |sum, usage| {
+            sum.saturating_add(usage.reported_prompt)
+        });
+        if covered > 0 && covered < prompt {
+            prompt_spans.push(value(
+                "muted",
+                format!(" · {} reported", format_session_tokens(covered)),
+            ));
+        }
+    } else if !stats.cache_by_model.is_empty() {
+        prompt_spans.push(value("muted", " · cache use not reported"));
     }
     lines.push(row(true, "Prompt", prompt_spans));
     if tokens.cache_write > 0 {
@@ -366,6 +373,30 @@ pub(crate) fn render_session_panel(app: &App, width: usize) -> Vec<Line<'static>
         vec![value("text", format_session_tokens(tokens.total))],
     ));
 
+    for (title, group) in [
+        ("Cache by model", &stats.cache_by_model),
+        ("Cache by source", &stats.cache_by_source),
+    ] {
+        if group.len() <= 1 {
+            continue;
+        }
+        lines.push(text::line(Vec::new()));
+        lines.push(heading(title, Some(value("muted", "read / prompt"))));
+        for (label, usage) in group {
+            let read = if usage.known_read {
+                format_session_tokens(usage.read)
+            } else {
+                "?".into()
+            };
+            lines.push(text::line(vec![
+                value("dim", format!("  {}  ", sanitize_single_line(label))),
+                value(
+                    "text",
+                    format!("{read} / {}", format_session_tokens(usage.prompt)),
+                ),
+            ]));
+        }
+    }
     // The spend, by model in ascending `provider/model` order so it reads the same every time.
     if stats.cost.is_finite() && stats.cost > 0.0 {
         lines.push(text::line(Vec::new()));

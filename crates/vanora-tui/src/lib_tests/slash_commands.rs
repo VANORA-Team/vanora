@@ -430,6 +430,37 @@ fn session_page_reads_the_prompt_with_its_cache_share_and_the_spend() {
         !rows.iter().any(|row| row.contains("Cache write")),
         "{rows:?}"
     );
+    let mut measured = vanora_core::runtime::SessionStatsSnapshot::default();
+    measured.tokens.input = 40;
+    measured.cache_by_model.insert(
+        "provider/model".into(),
+        vanora_core::runtime::SessionCacheUsage {
+            known_read: true,
+            prompt: 40,
+            reported_prompt: 40,
+            ..Default::default()
+        },
+    );
+    measured.cache_by_source.insert(
+        "assistant".into(),
+        measured.cache_by_model["provider/model"].clone(),
+    );
+    measured.tokens.input += 60;
+    let unknown = vanora_core::runtime::SessionCacheUsage {
+        prompt: 60,
+        ..Default::default()
+    };
+    measured
+        .cache_by_model
+        .insert("other/model".into(), unknown.clone());
+    measured
+        .cache_by_source
+        .insert("compaction".into(), unknown);
+    let rows = session_page_rows(&mut app, None, measured, 100);
+    assert!(row_with(&rows, "Prompt").contains("0.0%"));
+    assert!(row_with(&rows, "Prompt").contains("40 reported"));
+    assert!(row_with(&rows, "provider/model").contains("0 / 40"));
+    assert!(row_with(&rows, "compaction").contains("? / 60"));
 }
 
 #[test]

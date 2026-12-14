@@ -10,6 +10,15 @@ path to open it. The export includes the full session tree. Its header uses
 the same token and cost totals as `/session`, including reported usage for
 tools, compactions, branch summaries and other model calls.
 
+`/session` shows the share of all recorded prompt tokens served from the
+cache. It includes cache reads and writes in the prompt total and excludes
+output. When only some requests report cache reads, the page also shows
+how many prompt tokens those requests cover. The percentage is then a
+lower bound. In the model and source breakdowns, `?` means unreported
+and `0` means a measured miss. Older transcripts that stored an unreported
+count as zero cannot distinguish the two. The status bar shows the last
+assistant response with a reported cache read count.
+
 `/share` uploads up to 4 MiB to `https://vanora.dev` using your Vanora sign-in
 or `VANORA_API_KEY`. It works in local sessions and remote sessions with Core
 owner access. Snapshots exclude other branches, internal instructions, tool
