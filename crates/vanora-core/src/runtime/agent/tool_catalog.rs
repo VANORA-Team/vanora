@@ -770,11 +770,14 @@ mod tests {
             EditToolPreference::Replacements,
         )?;
         for (query, expected) in [
+            ("delegate work", "agent"),
             ("parallel investigations", "agent"),
+            ("parallel assignments in one session", "agent"),
             ("dependent implementation stages", "workflow"),
             ("join a team", "team_session_list"),
             ("spawn teammates", "team_session_list"),
             ("create a team", "team_task_create"),
+            ("handoffs between independent sessions", "team_task_create"),
             ("coordinate multiple repositories", "team_task_create"),
             ("shared ownership", "team_task_create"),
         ] {

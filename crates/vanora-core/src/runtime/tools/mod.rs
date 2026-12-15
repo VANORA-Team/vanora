@@ -2804,7 +2804,7 @@ fn run_team_task_tool(
                 .collect::<Vec<_>>();
             let task = team::create_task(&root, session_id, title, details, &depends_on)?;
             Ok(format!(
-                "Created {}: {}. Use team_task_claim to take this task before linking your work.",
+                "Created {}: {} (pending, unowned). team_task_claim establishes ownership for this session once dependencies are complete.",
                 task.id, task.title
             ))
         }
@@ -2825,7 +2825,7 @@ fn run_team_task_tool(
                         .team_dispatch(reference, session_id)
                 })
                 .transpose()
-                .context("Omit dispatch for ordinary updates. To link work, verify the saved reference with task_get before retrying")?;
+                .context("dispatch is optional and only accepts a saved run or child reference from this session. task_get shows these references")?;
             let task = team::update_task(
                 &root,
                 id,

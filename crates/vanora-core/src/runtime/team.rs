@@ -1856,11 +1856,11 @@ pub(crate) fn update_task(
         if task.owner.as_deref() != Some(dispatch.owner.as_str()) {
             if task.owner.is_none() {
                 bail!(
-                    "team task {id:?} is unowned. Use team_task_claim first, then link your work in a separate update"
+                    "team task {id:?} is unowned. Linking requires prior ownership. team_task_claim takes an available task in a separate call"
                 );
             }
             bail!(
-                "only the current owner of team task {id:?} can link their delegated work. Check team_task_list before retrying"
+                "only the current owner of team task {id:?} can link their delegated work. team_task_list shows the owner"
             );
         }
         if !task
@@ -1880,7 +1880,7 @@ pub(crate) fn update_task(
     if let Some(owner) = owner {
         if member_registration(&transaction, team, owner)?.is_none() {
             bail!(
-                "team session {owner:?} is not registered. Use team_task_claim for yourself or team_session_list to find a teammate's ID"
+                "team session {owner:?} is not registered. team_session_list shows other members' IDs. team_task_claim takes an available task for this session"
             );
         }
         task.owner = Some(owner.to_owned());

@@ -55,7 +55,6 @@ pub(crate) fn model_system_prompt(
     let workflow = visible_tools.offers_coordination("workflow");
     let board = visible_tools.offers_coordination("team_task_create");
     let link = visible_tools.offers_coordination("team_task_update");
-    let claim = visible_tools.offers_coordination("team_task_claim");
     let tools = &mut visible_tools.specs;
     let search = tools.iter().any(|tool| tool.name == "tool_search");
     let deferred = search && provider.supports_responses_search();
@@ -79,28 +78,24 @@ pub(crate) fn model_system_prompt(
         } else if search {
             prompt.push_str("\n\nUse tool_search to discover capabilities. Matches become callable on the next request.");
         }
-        if board || agent || workflow {
-            prompt.push_str("\n\nWork directly on focused tasks.");
-            if board {
-                prompt.push_str(" For substantial cross-repository work or shared ownership, prefer Team. Set up the board, interfaces, owners, dependencies and acceptance checks before dispatch, even without peers.");
-            }
+        if agent || workflow || board {
+            prompt.push_str("\n\nDirect work avoids handoff costs.");
             if agent {
                 prompt.push_str(
-                    " Delegate bounded, independent work to agents, in parallel when useful.",
+                    " This session can coordinate parallel subagents through their assignments and results.",
                 );
             }
             if workflow {
+                prompt.push_str(" Workflows automate dependencies and branching between steps.");
+            }
+            if board {
                 prompt.push_str(
-                    " Use workflow for dependent stages, branches and shared verification.",
+                    " A Team board tracks ownership and handoffs between independent sessions, including across repositories. Board status is maintained separately from execution.",
                 );
             }
-            if board && link && agent {
-                if claim {
-                    prompt.push_str(" Use team_task_claim for unowned tasks you take on.");
-                }
-                prompt.push_str(" Link delegated work to Team tasks you own.");
-            }
-            prompt.push_str(" Integrate and verify the user's full objective yourself.");
+            prompt.push_str(
+                " You remain responsible for integration and verification of the full request.",
+            );
         }
     }
     for tool in tools {
@@ -134,13 +129,13 @@ pub(super) fn append_coordination(tool: &mut super::ToolSpec, board: bool, link:
     }
     match tool.name.as_str() {
         "agent" => {
-            tool.description.push_str("\nFor shared ownership across workstreams or repositories, organize Team tasks first. Children do not become Team members.");
+            tool.description.push_str("\nChildren are not Team members. Board details are not passed to them automatically.");
             if link {
-                tool.description.push_str(" Owners can link runs with team_task_update.dispatch.");
+                tool.description.push_str(" A Team task owner can share a saved run through team_task_update.dispatch.");
             }
         }
-        "workflow" if link => tool.description.push_str("\nUpdate Team tasks outside the script. Link saved child references from workflow results via team_task_update.dispatch. A workflow run_id is ineligible."),
-        "team_session_list" => tool.description.push_str("\nEven with no peers, team_task_create starts a shared board and registers this session."),
+        "workflow" if link => tool.description.push_str("\nTeam updates happen outside the script. team_task_update.dispatch accepts saved child references from workflow results, not the workflow run_id."),
+        "team_session_list" => tool.description.push_str("\nteam_task_create can register this session as the first member."),
         _ => {}
     }
 }
