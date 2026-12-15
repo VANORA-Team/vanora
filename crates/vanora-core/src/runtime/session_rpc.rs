@@ -192,6 +192,10 @@ pub async fn session_tree_mutation_response(
                 }),
             Err(error) => Err(error),
         },
+        RpcCommand::Checkpoint { options, .. } => session
+            .checkpoint(options.clone())
+            .await
+            .and_then(|reply| Ok(serde_json::to_value(reply)?)),
         _ => return None,
     };
     let id = command.id().map(str::to_owned);
@@ -436,6 +440,11 @@ pub fn session_tree_change_event(response: &RpcResponse) -> Option<Value> {
             "entryLabel": data,
         })),
         crate::protocol::COMMAND_NAVIGATE_TREE if data["changed"] == true => Some(json!({
+            "type": crate::protocol::EVENT_SESSION_HISTORY_CHANGED,
+        })),
+        // A restore that applied rewrote the active branch. The conflict,
+        // confirmation and unavailable outcomes left it as it was.
+        crate::protocol::COMMAND_CHECKPOINT if data["status"] == "applied" => Some(json!({
             "type": crate::protocol::EVENT_SESSION_HISTORY_CHANGED,
         })),
         _ => None,

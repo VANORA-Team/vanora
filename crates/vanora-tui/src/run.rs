@@ -2781,6 +2781,18 @@ async fn run_with_args(
                                 };
                             }
                         }
+                        Action::Checkpoint(request) => {
+                            let tab = &mut tabs[active_tab];
+                            if tab
+                                .setting_tx
+                                .send(SessionSettingRequest::Checkpoint(request))
+                                .is_err()
+                            {
+                                tab.app.status =
+                                    "Session unavailable · checkpoint request was not sent"
+                                        .to_owned();
+                            }
+                        }
                         Action::OpenTree => {
                             let session_id = tabs[active_tab].session_id;
                             let tab_id = tabs[active_tab].id;

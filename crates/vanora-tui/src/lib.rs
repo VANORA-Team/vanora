@@ -8,6 +8,7 @@
 
 mod app;
 mod bug_report;
+mod checkpoint;
 mod commands;
 mod conversation;
 mod draw;

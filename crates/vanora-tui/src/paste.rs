@@ -138,6 +138,8 @@ pub(crate) fn bracketed_paste_target(app: &App) -> BracketedPasteTarget {
         || app.compact_confirm.is_some()
         || app.bug_report_prompt.is_some()
         || app.branch_picker.is_some()
+        || app.checkpoint_picker.is_some()
+        || app.checkpoint_dialog.is_some()
         || app.branch_summary_picker.is_some()
         || app.durable_panel.is_some()
         || app.tool_detail_focus.is_some()

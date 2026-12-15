@@ -472,6 +472,10 @@ pub(crate) struct App {
     pub(crate) durable_panel: Option<DurablePanel>,
     pub(crate) pending_resume_session: Option<SessionResumeTarget>,
     pub(crate) branch_picker: Option<BranchPicker>,
+    /// The `/checkpoint` picker: the restore points, then the scope of the chosen one.
+    pub(crate) checkpoint_picker: Option<crate::checkpoint::CheckpointPicker>,
+    /// The `/checkpoint` preview or conflict, which the dock draws in place of the picker.
+    pub(crate) checkpoint_dialog: Option<crate::checkpoint::CheckpointDialog>,
     pub(crate) branch_summary_picker: Option<BranchSummaryPicker>,
     /// The custom instructions editor reached from the summary selector.
     pub(crate) branch_summary_editor: Option<BranchSummaryEditor>,
@@ -856,6 +860,8 @@ impl App {
             durable_panel: None,
             pending_resume_session: None,
             branch_picker: None,
+            checkpoint_picker: None,
+            checkpoint_dialog: None,
             branch_summary_picker: None,
             branch_summary_editor: None,
             branch_summary_skip_prompt: false,
@@ -1024,6 +1030,8 @@ impl App {
             || self.bug_report_prompt.is_some()
             || self.scoped_models_editor.is_some()
             || self.branch_picker.is_some()
+            || self.checkpoint_picker.is_some()
+            || self.checkpoint_dialog.is_some()
     }
 
     pub(crate) fn signed_out_status(&self) -> &'static str {

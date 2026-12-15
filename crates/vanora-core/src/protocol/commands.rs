@@ -52,6 +52,7 @@ rpc_command_names! {
     SetSessionName => COMMAND_SET_SESSION_NAME,
     SetEntryLabel => COMMAND_SET_ENTRY_LABEL,
     NavigateTree => COMMAND_NAVIGATE_TREE,
+    Checkpoint => COMMAND_CHECKPOINT,
     GetTeam => COMMAND_GET_TEAM,
     JoinTeam => COMMAND_JOIN_TEAM,
     LeaveTeam => COMMAND_LEAVE_TEAM,

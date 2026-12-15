@@ -971,6 +971,35 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         AppHandler(handle_tui_todos_command),
     )
     .view_only(),
+    // A restore rewinds the conversation and its tracked files, so it waits for the run to end
+    // and only offers what the finished turns recorded.
+    Command::new(
+        "checkpoint",
+        "Restore a checkpoint's conversation, files, or both",
+        "",
+        Session(|ctx, prompt, _| {
+            let tab = &mut ctx.tabs[ctx.active_tab];
+            match tab
+                .setting_tx
+                .send(SessionSettingRequest::Checkpoint(CheckpointRequest::List))
+            {
+                Ok(()) => {
+                    clear_submitted_command(&mut tab.app, prompt);
+                    // The picker opens empty so its panel holds the keys while the list loads.
+                    tab.app.checkpoint_picker =
+                        Some(crate::checkpoint::CheckpointPicker::new(Vec::new()));
+                    tab.app.checkpoint_dialog = None;
+                    tab.app.status = "Loading checkpoints…".to_owned();
+                }
+                Err(_) => {
+                    tab.app.status =
+                        "Session unavailable · checkpoints were not requested".to_owned();
+                }
+            }
+            true
+        }),
+    )
+    .requires_settled_session(),
     Command::new(
         "tree",
         "Open the indented session tree",

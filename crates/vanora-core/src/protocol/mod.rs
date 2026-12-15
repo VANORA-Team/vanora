@@ -132,6 +132,8 @@ pub const COMMAND_SET_SESSION_NAME: &str = "set_session_name";
 pub const COMMAND_SET_ENTRY_LABEL: &str = "set_entry_label";
 /// Move the active session to another entry without creating a new session.
 pub const COMMAND_NAVIGATE_TREE: &str = "navigate_tree";
+/// List the session's checkpoints, or restore one after a confirmation.
+pub const COMMAND_CHECKPOINT: &str = "checkpoint";
 /// Read the team the session joined: its other members and its shared tasks.
 pub const COMMAND_GET_TEAM: &str = "get_team";
 /// Join a team: the workspace's, or one named across workspaces.
@@ -437,6 +439,13 @@ pub enum RpcCommand {
         #[serde(default)]
         options: NavigateTreeOptions,
     },
+    /// List the session's checkpoints, or restore one: its conversation, its
+    /// files, or both.
+    Checkpoint {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        options: CheckpointOptions,
+    },
     GetTeam {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -704,6 +713,7 @@ impl RpcCommand {
             | Self::SetSessionName { id, .. }
             | Self::SetEntryLabel { id, .. }
             | Self::NavigateTree { id, .. }
+            | Self::Checkpoint { id, .. }
             | Self::GetTeam { id }
             | Self::JoinTeam { id, .. }
             | Self::LeaveTeam { id }
@@ -1110,6 +1120,109 @@ pub struct EntryLabelResult {
     pub entry_id: String,
     pub label: Option<String>,
     pub label_timestamp: Option<String>,
+}
+
+/// Which part of a checkpoint a restore applies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckpointScope {
+    /// Restore the tracked files only, leaving the conversation where it is.
+    Files,
+    /// Move the conversation back to the checkpoint without touching files.
+    Conversation,
+    /// Restore the conversation and the tracked files together.
+    #[default]
+    Both,
+}
+
+/// A request to list the session's checkpoints or restore one of them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "action",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum CheckpointOptions {
+    /// List the checkpoints a restore can target, newest first.
+    List,
+    /// Restore the checkpoint recorded for `target_id`.
+    Restore {
+        target_id: String,
+        #[serde(default)]
+        scope: CheckpointScope,
+        /// Echo of the confirmation token from the preview, when a restore
+        /// needs one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation: Option<String>,
+    },
+}
+
+/// One checkpoint a session can restore.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointPoint {
+    /// The entry ID a restore targets.
+    pub id: String,
+    pub label: String,
+    /// Whether the checkpoint recorded files; `false` is conversation only.
+    pub files: bool,
+}
+
+/// One file a restore would change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointFilePreview {
+    pub path: String,
+    /// The operation the restore performs, for example `restore` or `delete`.
+    pub action: String,
+    /// The change the restore applies to the file.
+    pub patch: String,
+}
+
+/// The prompt restored into the editor alongside a checkpoint.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckpointPrompt {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Value>,
+}
+
+/// Result of a `checkpoint` command, tagged by the state it reports.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(
+    tag = "status",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum CheckpointReply {
+    /// The checkpoints a restore can target.
+    List {
+        #[serde(default)]
+        points: Vec<CheckpointPoint>,
+    },
+    /// The restore needs the confirmation token echoed back before it runs.
+    Confirm {
+        confirmation: String,
+        message: String,
+        #[serde(default)]
+        files: Vec<CheckpointFilePreview>,
+    },
+    /// The restore finished. Only the files shown by the restore plan were affected.
+    Applied {
+        files: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<CheckpointPrompt>,
+    },
+    /// The restore could not run because the files changed since the
+    /// checkpoint was recorded.
+    Conflict {
+        message: String,
+        #[serde(default)]
+        paths: Vec<String>,
+    },
+    /// Nothing in this session can be restored.
+    Unavailable { message: String },
 }
 
 /// Receipt for dispatching a team or subagent message.

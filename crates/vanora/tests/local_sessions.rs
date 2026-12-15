@@ -1703,6 +1703,58 @@ async fn rpc_get_messages_returns_pi_agent_messages() {
 }
 
 #[tokio::test]
+async fn rpc_checkpoint_restores_conversation_only_after_confirmation() {
+    let project = TestProject::new();
+    let store = project.store();
+    let session = create_session(&store, None);
+    let prompt = store
+        .append(
+            session.id,
+            "message",
+            json!({"type":"user","payload":"Try another approach"}),
+        )
+        .unwrap();
+    let id = session.id.to_string();
+    let args = ["--session", id.as_str()];
+    let list = project
+        .rpc_response(
+            &args,
+            b"{\"type\":\"checkpoint\",\"options\":{\"action\":\"list\"}}\n",
+        )
+        .await;
+    let point = &list["data"]["points"][0];
+    assert_eq!(point["id"], prompt.id.to_string(), "{list}");
+    assert_eq!(point["files"], false);
+    let mut restore = json!({"type":"checkpoint","id":"restore","options":{"action":"restore","targetId":point["id"],"scope":"conversation"}});
+    let preview = project
+        .rpc_response(&args, format!("{restore}\n").as_bytes())
+        .await;
+    assert_eq!(preview["data"]["status"], "confirm", "{preview}");
+    assert_eq!(store.load(session.id).unwrap().active_leaf, Some(prompt.id));
+    restore["options"]["confirmation"] = preview["data"]["confirmation"].clone();
+    let records = project
+        .rpc_records(&args, format!("{restore}\n").as_bytes())
+        .await;
+    let reply = rpc_response_with_id(&records, "restore");
+    assert_eq!(reply["data"]["status"], "applied", "{reply}");
+    assert_eq!(reply["data"]["prompt"]["text"], "Try another approach");
+    assert!(
+        records
+            .iter()
+            .any(|r| r["type"] == "session_history_changed")
+    );
+    let restored = store.load(session.id).unwrap();
+    assert!(restored.entry(prompt.id).is_some());
+    assert!(
+        restored
+            .active_branch()
+            .unwrap()
+            .iter()
+            .all(|e| e.id != prompt.id)
+    );
+}
+
+#[tokio::test]
 async fn rpc_unknown_commands_return_the_request_id_and_command_name() {
     let project = TestProject::new();
     let response = project

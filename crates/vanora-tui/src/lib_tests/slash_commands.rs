@@ -1280,6 +1280,57 @@ fn goal_summary_is_visible_in_chat_while_idle_and_streaming() {
 }
 
 #[test]
+fn checkpoint_picker_previews_the_selected_scope_before_confirming() {
+    use vanora_core::protocol::{CheckpointPoint, CheckpointReply, CheckpointScope};
+    let mut tab = test_tab(1);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    tab.setting_tx = tx;
+    assert_eq!(
+        test_slash_dispatcher()(std::slice::from_mut(&mut tab), "/checkpoint"),
+        SubmissionOutcome::Handled
+    );
+    let Ok(SessionSettingRequest::Checkpoint(request)) = rx.try_recv() else {
+        panic!("list request missing")
+    };
+    assert_eq!(request, CheckpointRequest::List);
+    let app = &mut tab.app;
+    app.checkpoint_finished(
+        request,
+        Ok(CheckpointReply::List {
+            points: vec![CheckpointPoint {
+                id: "first".into(),
+                label: "Create".into(),
+                files: true,
+            }],
+        }),
+    );
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    for code in [KeyCode::Enter, KeyCode::Down, KeyCode::Down] {
+        assert!(matches!(handle_key(app, key(code), 80), Action::None));
+    }
+    let Action::Checkpoint(request) = handle_key(app, key(KeyCode::Enter), 80) else {
+        panic!("preview request missing")
+    };
+    let restore = |confirmation| CheckpointRequest::Restore {
+        target_id: "first".into(),
+        scope: CheckpointScope::Files,
+        confirmation,
+    };
+    assert_eq!(request, restore(None));
+    app.checkpoint_finished(
+        request,
+        Ok(CheckpointReply::Confirm {
+            confirmation: "token".into(),
+            message: "Review".into(),
+            files: Vec::new(),
+        }),
+    );
+    assert!(
+        matches!(handle_key(app,key(KeyCode::Enter),80),Action::Checkpoint(request) if request==restore(Some("token".into())))
+    );
+}
+
+#[test]
 fn plan_command_requests_plan_actions() {
     let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
     let mut app = test_app();

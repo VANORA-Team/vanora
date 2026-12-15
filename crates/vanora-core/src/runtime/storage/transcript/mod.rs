@@ -1866,6 +1866,27 @@ impl SessionStore {
         Ok(appended)
     }
 
+    /// Commit the return point and branch change together, provided the session
+    /// still matches the preview used to prepare the workspace transaction.
+    pub(crate) fn commit_checkpoint(
+        &self,
+        expected: &SessionSnapshot,
+        leaf: Option<EntryId>,
+        data: Value,
+    ) -> Result<bool, SessionError> {
+        let _lock = self.lock(expected.id, LockKind::Exclusive)?;
+        let mut snapshot = self.load_unlocked(expected.id)?;
+        if snapshot.active_leaf != expected.active_leaf
+            || snapshot.entries.len() != expected.entries.len()
+        {
+            return Ok(false);
+        }
+        let on_disk = OnDiskSessionState::capture(&snapshot);
+        snapshot.apply_branch_navigation(leaf, [("workspace_checkpoint".into(), data)])?;
+        self.persist_with_on_disk(&snapshot, Some(&on_disk))?;
+        Ok(true)
+    }
+
     /// Append a label change at the active leaf, targeting any existing entry.
     ///
     /// The target does not have to be on the active branch; this mirrors Pi's

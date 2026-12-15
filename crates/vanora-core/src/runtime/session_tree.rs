@@ -566,6 +566,7 @@ impl AgentSession {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
         session.persistence = Some(persistence);
+        session.recover_checkpoint()?;
         session.restore_workflow_history();
         session.sync_session_name_state(session_name);
         if selection_changed {

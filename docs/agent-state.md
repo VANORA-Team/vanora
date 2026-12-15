@@ -122,6 +122,16 @@ width in terminal columns for new images.
   remaining time when the current run has a deadline. Use `/goal` separately
   if you want work to continue across turns.
 
+`/checkpoint` lists requests and return points, newest first. Select a request
+for the state just before it, choose **Conversation only**, **Files only**, or
+**Conversation and files**, then review the changes and confirm. Restoring a
+conversation puts the selected request back in the editor. Each restore adds
+a **Before restore** point so you can return to the previous state even after
+you resume the session. Earlier branches remain available in `/tree`.
+
+File restore needs a saved session in a trusted, writable local Git workspace.
+See [Checkpoints](json-mode.md#checkpoints) for coverage and limits.
+
 `/tree` can be browsed mid-stream. Confirming a jump interrupts the active run,
 returns queued messages to the editor, and switches to the selected entry.
 Selecting a user message restores its text to the editor and moves the

@@ -635,6 +635,9 @@ impl App {
                     self.update_entry_label(target, label.label, label.label_timestamp);
                 }
             }
+            UiEvent::CheckpointFinished { request, result } => {
+                self.checkpoint_finished(request, result)
+            }
             UiEvent::TreeNavigationFinished { editor_text, error } => {
                 if let Some(error) = error {
                     self.status = format!(

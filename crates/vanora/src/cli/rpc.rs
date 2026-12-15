@@ -1230,7 +1230,9 @@ async fn handle_idle_command(
             output,
             session_runtime_response(&command, agent).expect("matched session runtime command"),
         ),
-        command @ (RpcCommand::SetEntryLabel { .. } | RpcCommand::NavigateTree { .. }) => {
+        command @ (RpcCommand::SetEntryLabel { .. }
+        | RpcCommand::NavigateTree { .. }
+        | RpcCommand::Checkpoint { .. }) => {
             let previous_thinking = effective_thinking_level(agent);
             let response = session_tree_mutation_response(&command, agent)
                 .await
@@ -1974,14 +1976,14 @@ async fn handle_running_command(params: CliHandleRunningCommandParams<'_>) -> Re
             command.command_name(),
             "finish the current turn before requesting session runtime data",
         ),
-        command @ (RpcCommand::SetEntryLabel { .. } | RpcCommand::NavigateTree { .. }) => {
-            write_failure(
-                output,
-                command.id().map(str::to_owned),
-                command.command_name(),
-                "session tree changes require an idle session",
-            )
-        }
+        command @ (RpcCommand::SetEntryLabel { .. }
+        | RpcCommand::NavigateTree { .. }
+        | RpcCommand::Checkpoint { .. }) => write_failure(
+            output,
+            command.id().map(str::to_owned),
+            command.command_name(),
+            "session tree changes require an idle session",
+        ),
         RpcCommand::SetGoal { id, input } => {
             let output = Arc::clone(output);
             goal_control.submit(input, move |result| match result {

@@ -510,7 +510,7 @@ pub(crate) async fn run_prompt(
         persist_review_usage: &mut |_, _, _| Ok(()),
         sink,
     };
-    run_prompt_inner(context, callbacks).await
+    run_prompt_inner(context, callbacks, None).await
 }
 
 pub(crate) fn subagent_requests_fork(input: &Value) -> bool {
@@ -536,8 +536,14 @@ pub(crate) fn tool_call_requests_subagent_fork(call: &ToolCall) -> bool {
 pub(crate) async fn run_prompt_with_queue(
     context: PromptRunContext<'_>,
     callbacks: PromptRunCallbacks<'_>,
+    mut recorder: Option<&mut super::session_checkpoint::Recorder>,
 ) -> Result<RunPromptOutcome> {
-    run_prompt_inner(context, callbacks).await
+    let outcome = run_prompt_inner(context, callbacks, recorder.as_deref_mut()).await;
+    // Cancellation and tool errors can leave real edits behind, too.
+    if let Some(recorder) = recorder {
+        recorder.finish().await;
+    }
+    outcome
 }
 
 /// Bill only the portions of in-flight work owned by its original goal.
@@ -579,13 +585,15 @@ impl GoalWorkClock {
 fn run_prompt_inner<'run, 'ctx: 'run, 'cb: 'run>(
     context: PromptRunContext<'ctx>,
     callbacks: PromptRunCallbacks<'cb>,
+    recorder: Option<&'run mut super::session_checkpoint::Recorder>,
 ) -> futures_util::future::BoxFuture<'run, Result<RunPromptOutcome>> {
-    Box::pin(run_prompt_body(context, callbacks))
+    Box::pin(run_prompt_body(context, callbacks, recorder))
 }
 
 async fn run_prompt_body(
     context: PromptRunContext<'_>,
     callbacks: PromptRunCallbacks<'_>,
+    mut recorder: Option<&mut super::session_checkpoint::Recorder>,
 ) -> Result<RunPromptOutcome> {
     let PromptRunContext {
         computer_use,
@@ -2456,6 +2464,15 @@ async fn run_prompt_body(
             });
         }
 
+        // Use the persisted call names, including deferred-tool wrappers, to
+        // identify the same batches when reconstructing a checkpoint on resume.
+        if let Some(recorder) = recorder.as_deref_mut()
+            && tool_calls
+                .iter()
+                .any(|call| super::session_checkpoint::may_write(&call.name, &call.input))
+        {
+            recorder.begin().await?;
+        }
         // The persisted assistant response retains the provider's original calls. Resolve
         // only the execution projection, before fork selection and batch scheduling.
         let mut executable = std::borrow::Cow::Borrowed(&request_tool_names);
@@ -3461,6 +3478,9 @@ async fn run_prompt_body(
             }
         }
 
+        if let Some(recorder) = recorder.as_deref_mut() {
+            recorder.finish().await;
+        }
         if goal.current().is_some_and(|current| {
             Some(current.id) == limited_goal
                 && current.status == crate::runtime::goal::GoalStatus::BudgetLimited

@@ -246,6 +246,11 @@ pub(crate) enum UiEvent {
         error: Option<String>,
     },
     EntryLabelObserved(vanora_core::protocol::EntryLabelResult),
+    /// A `/checkpoint` list, preview, or restore came back.
+    CheckpointFinished {
+        request: CheckpointRequest,
+        result: std::result::Result<vanora_core::protocol::CheckpointReply, String>,
+    },
     TreeNavigationFinished {
         editor_text: Option<String>,
         error: Option<String>,
@@ -724,6 +729,8 @@ pub(crate) struct SessionInfoRequest {
     pub(crate) session_name: Option<String>,
 }
 
+pub(crate) use vanora_core::protocol::CheckpointOptions as CheckpointRequest;
+
 #[derive(Clone)]
 pub(crate) enum SessionSettingRequest {
     /// A prompt the user submitted. Prompts share this channel with the settings so the
@@ -752,6 +759,7 @@ pub(crate) enum SessionSettingRequest {
         interrupt_running: bool,
     },
     LoadTree,
+    Checkpoint(CheckpointRequest),
     CopyLastAssistant,
     LoadForkTargets(SessionId),
     ReloadWorkspaceResources,
@@ -909,6 +917,8 @@ pub(crate) enum Action {
         summarize: bool,
         custom_instructions: Option<String>,
     },
+    /// A `/checkpoint` list or restore the session worker runs.
+    Checkpoint(CheckpointRequest),
     Suspend,
     CloseTab,
     /// Close a tab the history search opened and go back to the search's tab.

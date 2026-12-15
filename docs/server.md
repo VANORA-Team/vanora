@@ -685,7 +685,9 @@ invalid fields return an uncorrelated `command: "parse"` failure.
 - **History & branching:** `new_session` (aborts work, optional `parentSession`,
   rebinds WS), `fork`, `clone` (both rebind WS), `set_entry_label` (emits
   `session_entry_label_changed`), `navigate_tree` (optional `summarize`,
-  `customInstructions`; emits `session_history_changed`), `export_html` (optional
+  `customInstructions`; emits `session_history_changed`), `checkpoint`
+  ([list, preview and restore](json-mode.md#checkpoints), owner-only in idle,
+  writable non-task sessions), `export_html` (optional
   `outputPath` ending in `.html`/`.htm`; parent directory must exist; writes on
   Core host; owner-only in writable non-task sessions).
 - **Reads & resources:** `get_state`, `get_messages` (optional `limit` `1–200`,

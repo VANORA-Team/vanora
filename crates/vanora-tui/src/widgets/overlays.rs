@@ -8,6 +8,7 @@ use block::{block, push_block};
 use branch::branch_picker_block;
 use branch_summary::{branch_summary_editor_block, branch_summary_picker_block};
 use bug_report::bug_report_block;
+use checkpoint::checkpoint_block;
 use confirm::compact_confirm_block;
 use goal::{goal_confirmation_block, goal_editor_block};
 use models::model_picker_block;
@@ -28,6 +29,7 @@ mod block;
 mod branch;
 mod branch_summary;
 mod bug_report;
+mod checkpoint;
 mod confirm;
 mod document;
 mod fork;
@@ -344,6 +346,16 @@ fn push_dock_blocks(
         PickerMouseTarget::ScopedModels,
         PickerMouseActivate::Toggle,
         scoped_models_editor_block(app, width),
+        width,
+        max_rows,
+    );
+    // The preview replaces the picker it was opened from, so only one of the two is docked.
+    push_picker_block(
+        lines,
+        &mut rows,
+        PickerMouseTarget::Checkpoint,
+        PickerMouseActivate::Select,
+        checkpoint_block(app, width),
         width,
         max_rows,
     );

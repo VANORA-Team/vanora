@@ -1434,6 +1434,7 @@ fn can_influence_prompt(record: &RpcInputRecord) -> bool {
                     | RpcCommand::SetPlan { .. }
                     | RpcCommand::Bash { .. }
                     | RpcCommand::NavigateTree { .. }
+                    | RpcCommand::Checkpoint { .. }
                     | RpcCommand::Compact { .. }
                     | RpcCommand::SendSubagentMessage { .. }
                     | RpcCommand::JoinTeam { .. }

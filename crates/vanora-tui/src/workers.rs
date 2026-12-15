@@ -533,6 +533,15 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                                 ),
                             }));
                         }
+                        SessionSettingRequest::Checkpoint(request) => {
+                            let _ = event_tx.send((tab_id, UiEvent::CheckpointFinished {
+                                request,
+                                result: Err(
+                                    "connection was lost before the Core replied; reopen /checkpoint to see the current state"
+                                        .to_owned(),
+                                ),
+                            }));
+                        }
                         SessionSettingRequest::LoadTree => {
                             let _ = event_tx.send((tab_id, UiEvent::RemoteTreeLoaded {
                                 tree: Vec::new(),
@@ -1234,6 +1243,15 @@ pub(crate) async fn run_remote_session_connection(
                                 interrupt_running: false,
                             });
                             writer.send_record(RpcInputRecord::Command(command)).await?;
+                        }
+                        SessionSettingRequest::Checkpoint(request) => {
+                            pending_settings.insert(id.clone(), SessionSettingRequest::Checkpoint(request.clone()));
+                            writer
+                                .send_record(RpcInputRecord::Command(RpcCommand::Checkpoint {
+                                    id: Some(id),
+                                    options: request,
+                                }))
+                                .await?;
                         }
                         SessionSettingRequest::LoadTree => {
                             pending_settings
@@ -2795,6 +2813,18 @@ pub(crate) async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
+                        if response.command == vanora_core::protocol::COMMAND_CHECKPOINT =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::Checkpoint(request)) =
+                                pending_settings.remove(id)
+                        {
+                            let result = remote_response_data::<vanora_core::protocol::CheckpointReply>(response);
+                            event_tx.send((tab_id, UiEvent::CheckpointFinished { request, result }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
                         if response.command == "get_tree" =>
                     {
                         let requested = response.id.as_deref().is_some_and(|id| {
@@ -4276,6 +4306,13 @@ async fn run_session_worker_loop(
                         SessionSettingRequest::LoadTree
                         | SessionSettingRequest::LoadForkTargets(_)
                         | SessionSettingRequest::CopyLastAssistant => {}
+                        SessionSettingRequest::Checkpoint(request) => {
+                            let result = session.checkpoint(request.clone()).await
+                                .map_err(|error| format!("{error:#}"));
+                            event_tx
+                                .send((tab_id, UiEvent::CheckpointFinished { request, result }))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
                         SessionSettingRequest::SessionInfo(_request) => {
                             let reader = session.session_read_handle();
                             let session_file = reader
@@ -4686,6 +4723,12 @@ async fn run_session_worker_loop(
                                 let event = kind.local(result);
                                 event_tx.send((tab_id, event)).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
                             });
+                        }
+                        Some(SessionSettingRequest::Checkpoint(request)) => {
+                            event_tx.send((tab_id, UiEvent::CheckpointFinished {
+                                request,
+                                result: Err("Wait for the current turn to finish before using checkpoints".into()),
+                            })).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                         }
                         Some(request @ SessionSettingRequest::NavigateTree { .. }) => {
                             deferred_settings.push_back(request);

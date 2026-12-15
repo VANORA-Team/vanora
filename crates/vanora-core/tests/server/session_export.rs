@@ -262,6 +262,32 @@ async fn export_html_rpc_requires_owner_writable_permissions_and_html_extension(
             "{reply:?}"
         );
         assert!(!target.exists());
+        // A checkpoint preview can disclose the host's local file contents.
+        writer
+            .send_record(RpcInputRecord::Command(RpcCommand::Checkpoint {
+                id: Some("preview".to_owned()),
+                options: vanora_core::protocol::CheckpointOptions::Restore {
+                    target_id: store
+                        .load(session_id)
+                        .unwrap()
+                        .active_leaf
+                        .unwrap()
+                        .to_string(),
+                    scope: vanora_core::protocol::CheckpointScope::Files,
+                    confirmation: None,
+                },
+            }))
+            .await
+            .expect("send checkpoint preview");
+        let reply = next_response_with_id(&mut reader, "preview").await;
+        assert!(
+            !reply.success
+                && reply
+                    .error
+                    .as_deref()
+                    .is_some_and(|err| err.contains("permission denied")),
+            "{label}: {reply:?}"
+        );
         writer.close().await.expect("close grant socket");
     }
 

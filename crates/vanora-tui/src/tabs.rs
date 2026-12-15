@@ -474,7 +474,14 @@ fn dispatch_worker_event(
         _ => None,
     };
 
-    let history_changed = matches!(&event, UiEvent::TreeNavigationFinished { error: None, .. });
+    let history_changed = matches!(
+        &event,
+        UiEvent::TreeNavigationFinished { error: None, .. }
+            | UiEvent::CheckpointFinished {
+                result: Ok(vanora_core::protocol::CheckpointReply::Applied { .. }),
+                ..
+            }
+    );
 
     if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
         if matches!(&event, UiEvent::ModelSpeedsRefreshed {provider,..} | UiEvent::ModelCatalogRefreshed {provider,..} if provider=="vanora")

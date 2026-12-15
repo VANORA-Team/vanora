@@ -118,6 +118,39 @@ offline without provider credentials.
   entry IDs. Remote TUIs offer interactive history search to owners and paired
   devices only.
 
+## Checkpoints
+
+Use `checkpoint` on an idle session. List the points, then preview a restore
+with a returned `id` as `targetId`. The scope is `conversation`, `files`, or
+`both` (default). To apply the preview, repeat the request with its
+`confirmation` token.
+
+```json
+{"type":"checkpoint","id":"c1","options":{"action":"list"}}
+{"type":"checkpoint","id":"c2","options":{"action":"restore","targetId":"<point-id>","scope":"both"}}
+{"type":"checkpoint","id":"c3","options":{"action":"restore","targetId":"<point-id>","scope":"both","confirmation":"<token>"}}
+```
+
+`data.status` is `list`, `confirm`, `applied`, `conflict`, or `unavailable`.
+Only `applied` changes the session and emits `session_history_changed`.
+A point with `files: false` offers conversation recovery only. Choosing a
+request restores the state before that request. Each restore adds a return
+point for the previous state.
+
+In trusted, writable local Git workspaces, saved sessions use a private Git
+object store under the session directory. This requires Git with SHA-256
+support. Vanora compares eligible tracked and non-ignored untracked files
+before and after tool batches that may write, including Bash. Concurrent edits
+during a batch can be included. Review the diff before confirming. Background
+work after a batch, other worktrees, submodules, ignored untracked files,
+protected paths and external effects such as pushes are outside this coverage.
+The project index, branches and commits stay unchanged.
+
+A branch change, conflicting staged changes or unexpected edits to affected
+files stop the restore. Unsupported changes such as symlinks, oversized files
+or missing snapshots can leave only conversation recovery available. The
+private store limits retained snapshots by age, count and size.
+
 ## Event format
 
 `--mode json` and `--mode rpc` share the same lifecycle event stream:

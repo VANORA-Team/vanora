@@ -318,11 +318,10 @@ pub(crate) fn authorize_rpc_input(
     }
     if matches!(
         record,
-        RpcInputRecord::Command(RpcCommand::ExportHtml { .. })
+        RpcInputRecord::Command(RpcCommand::ExportHtml { .. } | RpcCommand::Checkpoint { .. })
     ) {
-        // ExportHtml writes directly to the Core host filesystem and is
-        // strictly Owner-only. Still detect revoked credentials so the socket
-        // is terminated cleanly when a paired device or grant was revoked.
+        // Both commands can write files on the Core host. Only the owner may
+        // use them. Still disconnect paired devices and grants on revocation.
         return match principal {
             AuthenticatedPrincipal::Owner => unreachable!(),
             AuthenticatedPrincipal::Paired(device_id) => {
@@ -482,7 +481,9 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::NewSession { .. }
             | RpcCommand::Fork { .. }
             | RpcCommand::Clone { .. }
-            | RpcCommand::SwitchSession { .. } => RpcAccess::Forbidden,
+            | RpcCommand::SwitchSession { .. }
+            // Owner-only above; listed here so the grant arms stay exhaustive.
+            | RpcCommand::Checkpoint { .. } => RpcAccess::Forbidden,
         },
     })
 }

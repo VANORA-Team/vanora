@@ -36,6 +36,8 @@ fn prompt_overlay_open(app: &App) -> bool {
         || app.compact_confirm.is_some()
         || app.bug_report_prompt.is_some()
         || app.branch_picker.is_some()
+        || app.checkpoint_picker.is_some()
+        || app.checkpoint_dialog.is_some()
         || app.branch_summary_picker.is_some()
         || app.branch_summary_editor.is_some()
         || app.tree_label_edit.is_some()
@@ -2221,6 +2223,9 @@ fn active_picker(app: &App, hits: &PickerMouseHits) -> Option<PickerMouseTarget>
     if app.branch_summary_picker.is_some() {
         return Some(PickerMouseTarget::BranchSummary);
     }
+    if app.checkpoint_picker.is_some() {
+        return Some(PickerMouseTarget::Checkpoint);
+    }
     if let Some(picker) = &app.mcp_picker {
         return matches!(picker.page, mcp_picker::Page::List).then_some(PickerMouseTarget::Mcp);
     }
@@ -2371,6 +2376,7 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
             .branch_summary_picker
             .as_mut()
             .map(|picker| &mut picker.selected),
+        PickerMouseTarget::Checkpoint => Some(app.checkpoint_picker.as_mut()?.selection()),
     }
 }
 
@@ -2455,6 +2461,7 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
             .branch_summary_picker
             .as_ref()
             .map(|_| BRANCH_SUMMARY_OPTIONS.len()),
+        PickerMouseTarget::Checkpoint => Some(app.checkpoint_picker.as_ref()?.rows()),
     }
 }
 
@@ -2572,6 +2579,8 @@ pub(crate) fn search_owns_input(app: &App) -> bool {
         && app.compact_confirm.is_none()
         && app.bug_report_prompt.is_none()
         && app.branch_picker.is_none()
+        && app.checkpoint_picker.is_none()
+        && app.checkpoint_dialog.is_none()
         && app.branch_summary_picker.is_none()
         && app.branch_summary_editor.is_none()
         && app.tree_label_edit.is_none()
@@ -2836,6 +2845,80 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         }
         return Action::None;
     }
+    // The preview sits above the picker: it either confirms the restore it describes or, for a
+    // conflict, closes back to the list with nothing to run.
+    if let Some(mut dialog) = app.checkpoint_dialog.take() {
+        let key = remap_selection_key(&keymap, &key);
+        let unmodified = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => {
+                app.status = "Checkpoint restore cancelled".to_owned();
+                return Action::None;
+            }
+            KeyCode::Enter => {
+                if let Some(token) = dialog.confirmation
+                    && let CheckpointRequest::Restore { confirmation, .. } = &mut dialog.request
+                {
+                    *confirmation = Some(token);
+                    app.status = "Restoring checkpoint…".to_owned();
+                    return Action::Checkpoint(dialog.request);
+                }
+                app.status = "Checkpoint restore closed".to_owned();
+                return Action::None;
+            }
+            KeyCode::Up | KeyCode::Char('k') if unmodified => dialog.scroll_by(-1),
+            KeyCode::Down | KeyCode::Char('j') if unmodified => dialog.scroll_by(1),
+            KeyCode::PageUp => dialog.scroll_by(-(crate::checkpoint::PREVIEW_ROWS as isize)),
+            KeyCode::PageDown => dialog.scroll_by(crate::checkpoint::PREVIEW_ROWS as isize),
+            _ => {}
+        }
+        app.checkpoint_dialog = Some(dialog);
+        return Action::None;
+    }
+
+    if let Some(mut picker) = app.checkpoint_picker.take() {
+        let key = remap_selection_key(&keymap, &key);
+        let unmodified = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Esc => {
+                // The scope rows step back to the point list before the picker closes.
+                if picker.scope.take().is_none() {
+                    app.status = "Checkpoint restore closed".to_owned();
+                    return Action::None;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') if unmodified => {
+                let selected = picker.selection();
+                *selected = selected.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') if unmodified => {
+                let max = picker.rows().saturating_sub(1);
+                let selected = picker.selection();
+                *selected = (*selected + 1).min(max);
+            }
+            KeyCode::Enter => {
+                if let Some(point) = picker.point() {
+                    if let Some(row) = picker.scope {
+                        app.status = "Previewing checkpoint…".to_owned();
+                        return Action::Checkpoint(CheckpointRequest::Restore {
+                            target_id: point.id.clone(),
+                            scope: picker.choices()[row],
+                            confirmation: None,
+                        });
+                    }
+                    picker.scope = Some(0);
+                }
+            }
+            _ => {}
+        }
+        app.checkpoint_picker = Some(picker);
+        return Action::None;
+    }
+
     if let Some(mut picker) = app.branch_summary_picker.take() {
         let key = remap_selection_key(&keymap, &key);
         let unmodified = !key

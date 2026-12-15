@@ -76,6 +76,109 @@ mod session_initialization_tests {
         )
     }
 
+    // Exercise real tool dispatch, including recovery of the previous branch after reopening.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn checkpoint_restore_protects_external_edits_and_preserves_return_points() -> Result<()>
+    {
+        use crate::protocol::{CheckpointOptions, CheckpointReply, CheckpointScope};
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root)
+                .status()?
+                .success()
+        );
+        let mut config = run_config(root);
+        config.provider = "groq".parse()?;
+        config.api = Some(ProviderApi::OpenAiCompletions);
+        config.permission_preset = Some(PermissionPreset::FullAccess);
+        config.request_options.http_transport = Some(MockTransport::with_responses(vec![
+            call_tool("create", "write", json!({"path":"a.txt","content":"first"})),
+            completion(json!({"content":"Created"})),
+            call_tool("rename", "bash", json!({"command":"mv a.txt b.txt"})),
+            completion(json!({"content":"Moved"})),
+        ]));
+        let store = SessionStore::project(root);
+        let mut session = AgentSession::create(config.clone(), store.clone())?;
+        let id = session.session_id().context("missing session")?;
+        session.prompt("Create".into(), &mut |_| Ok(())).await?;
+        session.prompt("Move".into(), &mut |_| Ok(())).await?;
+        let a = root.join("a.txt");
+        let b = root.join("b.txt");
+        assert_eq!(std::fs::read_to_string(&b)?, "first");
+        let CheckpointReply::List { points } = session.checkpoint(CheckpointOptions::List).await?
+        else {
+            panic!("no points")
+        };
+        assert_eq!(
+            points.iter().map(|p| p.label.as_str()).collect::<Vec<_>>(),
+            ["Move", "Create"]
+        );
+        assert!(points.iter().all(|p| p.files), "{points:?}");
+        let restore = |target_id: &str, scope, confirmation| CheckpointOptions::Restore {
+            target_id: target_id.into(),
+            scope,
+            confirmation,
+        };
+        let request = |confirmation| restore(&points[0].id, CheckpointScope::Both, confirmation);
+        let preview = session.checkpoint(request(None)).await?;
+        let CheckpointReply::Confirm {
+            confirmation,
+            files,
+            ..
+        } = preview
+        else {
+            panic!("{preview:?}")
+        };
+        assert_eq!(files.len(), 2);
+        std::fs::write(&b, "external")?;
+        assert!(
+            matches!(session.checkpoint(request(Some(confirmation.clone()))).await?,CheckpointReply::Conflict{paths,..} if paths==["b.txt"])
+        );
+        assert!(!a.exists());
+        assert_eq!(std::fs::read_to_string(&b)?, "external");
+        std::fs::write(&b, "first")?;
+        std::fs::write(root.join("unrelated"), "keep")?;
+        assert!(
+            matches!(session.checkpoint(request(Some(confirmation))).await?,CheckpointReply::Applied{files:2,prompt:Some(prompt)} if prompt.text=="Move")
+        );
+        assert_eq!(std::fs::read_to_string(&a)?, "first");
+        assert!(!b.exists());
+        drop(session);
+        let mut session = AgentSession::resume(config, store, id)?;
+        let CheckpointReply::List { points: restored } =
+            session.checkpoint(CheckpointOptions::List).await?
+        else {
+            panic!("no return point")
+        };
+        let prior = &restored[0].id;
+        assert_eq!(session.messages.len(), 4);
+        for (target, scope, files) in [
+            (prior, CheckpointScope::Both, 2),
+            (&points[1].id, CheckpointScope::Files, 1),
+        ] {
+            let preview = session.checkpoint(restore(target, scope, None)).await?;
+            let CheckpointReply::Confirm { confirmation, .. } = preview else {
+                panic!("{preview:?}")
+            };
+            let reply = session
+                .checkpoint(restore(target, scope, Some(confirmation)))
+                .await?;
+            assert!(
+                matches!(reply,CheckpointReply::Applied{files:n,prompt:None} if n==files),
+                "{reply:?}"
+            );
+            assert_eq!(session.messages.len(), 8);
+            assert_eq!(b.exists(), scope == CheckpointScope::Both);
+            assert!(!a.exists());
+        }
+        assert_eq!(std::fs::read_to_string(root.join("unrelated"))?, "keep");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn steering_after_generation_skips_serial_mutations() -> Result<()> {
         let directory = tempfile::tempdir()?;

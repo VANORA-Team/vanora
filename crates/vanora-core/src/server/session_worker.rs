@@ -1207,7 +1207,9 @@ async fn handle_idle_command(
         command if is_session_runtime_request(&command) => Ok(Some(RpcOutputRecord::Response(
             session_runtime_response(&command, agent).expect("matched session runtime command"),
         ))),
-        command @ (RpcCommand::SetEntryLabel { .. } | RpcCommand::NavigateTree { .. }) => {
+        command @ (RpcCommand::SetEntryLabel { .. }
+        | RpcCommand::NavigateTree { .. }
+        | RpcCommand::Checkpoint { .. }) => {
             let response = session_tree_mutation_response(&command, agent)
                 .await
                 .expect("matched session tree mutation");
@@ -1911,14 +1913,14 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             }
             Err(error) => send_failure(response, id, "set_session_name", format!("{error:#}")),
         },
-        command @ (RpcCommand::SetEntryLabel { .. } | RpcCommand::NavigateTree { .. }) => {
-            send_failure(
-                response,
-                command.id().map(str::to_owned),
-                command.command_name(),
-                "session tree changes require an idle session",
-            )
-        }
+        command @ (RpcCommand::SetEntryLabel { .. }
+        | RpcCommand::NavigateTree { .. }
+        | RpcCommand::Checkpoint { .. }) => send_failure(
+            response,
+            command.id().map(str::to_owned),
+            command.command_name(),
+            "session tree changes require an idle session",
+        ),
         RpcCommand::SetGoal { id, input } => {
             goal_control.submit(input, move |result| {
                 match result {

@@ -554,6 +554,8 @@ pub(crate) enum PickerMouseTarget {
     Warnings,
     ModelThinking,
     BranchSummary,
+    /// The `/checkpoint` restore points, then the scope rows of the chosen one.
+    Checkpoint,
 }
 
 /// What a press on a picker's already-selected row does, which is what its confirm key does.
