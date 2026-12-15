@@ -6,6 +6,10 @@
 //!
 //! The Vanora CLI hands interactive invocations to [`run`].
 
+// Production paths must surface recoverable failures instead of panicking on them; the test
+// suites still use `unwrap` for fixtures and assertions.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 mod app;
 mod bug_report;
 mod checkpoint;

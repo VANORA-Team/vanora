@@ -77,8 +77,11 @@ pub(super) fn request(
     let mut history = PREVIOUS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (change, common) = if let Some(index) = history.iter().position(|(key, _)| *key == id) {
-        let (_, prior) = history.remove(index).unwrap();
+    let (change, common) = if let Some((_, prior)) = history
+        .iter()
+        .position(|(key, _)| *key == id)
+        .and_then(|index| history.remove(index))
+    {
         let common = prior
             .input
             .iter()

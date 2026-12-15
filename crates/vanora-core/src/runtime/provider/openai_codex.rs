@@ -637,15 +637,18 @@ impl OpenAiCodexResponsesProvider {
         let response_id = completion
             .response_id
             .context("OpenAI Codex compaction response is missing its response ID")?;
-        if stream.compaction_items.len() != 1 {
-            bail!(
-                "OpenAI Codex server compaction expected exactly one compaction output item, got {} from {} output items",
-                stream.compaction_items.len(),
-                stream.output_item_count
-            );
-        }
+        let mut compaction_items = stream.compaction_items;
+        let compaction_item = match (compaction_items.len(), compaction_items.pop()) {
+            (1, Some(item)) => item,
+            (count, _) => {
+                bail!(
+                    "OpenAI Codex server compaction expected exactly one compaction output item, got {count} from {} output items",
+                    stream.output_item_count
+                );
+            }
+        };
         Ok(ServerCompaction {
-            compaction_item: stream.compaction_items.into_iter().next().unwrap(),
+            compaction_item,
             response_id,
             usage: completion.usage,
         })

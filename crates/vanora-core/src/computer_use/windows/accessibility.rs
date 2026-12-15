@@ -179,10 +179,13 @@ impl Snapshot {
         // index or label after another application's structure has changed.
         for observed_parent in node.ancestors.iter().rev() {
             check_read(desktop, cancelled, deadline)?;
+            let Some(previous) = path.last() else {
+                return Err(target_changed());
+            };
             let parent = unsafe {
                 self.client
                     .walker
-                    .GetParentElementBuildCache(path.last().unwrap(), &self.client.metadata)
+                    .GetParentElementBuildCache(previous, &self.client.metadata)
             }
             .map_err(provider_failure)?;
             if !self.client.same_element(&parent, observed_parent)? {
@@ -190,7 +193,10 @@ impl Snapshot {
             }
             path.push(parent);
         }
-        if !self.client.same_element(path.last().unwrap(), &root)? {
+        let Some(previous) = path.last() else {
+            return Err(target_changed());
+        };
+        if !self.client.same_element(previous, &root)? {
             return Err(target_changed());
         }
         let mut clip = self.window.bounds;

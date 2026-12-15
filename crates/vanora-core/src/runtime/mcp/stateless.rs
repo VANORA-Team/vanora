@@ -142,14 +142,16 @@ pub(super) fn bindings(schema: &Value) -> Result<Vec<Binding>> {
         for (key, nested) in schema {
             match key.as_str() {
                 "const" | "default" | "enum" | "examples" | "x-mcp-header" => {}
-                "properties" if path.is_some() && nested.is_object() => {
-                    let path = path.as_deref_mut().unwrap();
-                    for (key, property) in nested.as_object().unwrap() {
-                        path.push(key.clone());
-                        visit(property, Some(path), seen, bindings)?;
-                        path.pop();
+                "properties" => match (path.as_deref_mut(), nested.as_object()) {
+                    (Some(path), Some(properties)) => {
+                        for (key, property) in properties {
+                            path.push(key.clone());
+                            visit(property, Some(path), seen, bindings)?;
+                            path.pop();
+                        }
                     }
-                }
+                    _ => visit(nested, None, seen, bindings)?,
+                },
                 _ => visit(nested, None, seen, bindings)?,
             }
         }

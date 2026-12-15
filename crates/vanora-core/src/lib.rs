@@ -1,5 +1,9 @@
 //! Vanora sessions, tools, plugins, and network services.
 
+// Production paths must surface recoverable failures instead of panicking on them; the test
+// suites still use `unwrap` for fixtures and assertions.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod ansi;
 pub mod browser_use;
 pub mod computer_use;

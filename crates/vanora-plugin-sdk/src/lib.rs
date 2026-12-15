@@ -14,6 +14,10 @@
 //! the existing wire protocol, JSON-lines codec, and adapter loop. The feature
 //! is off by default and does not affect the Wasm plugin API.
 
+// Production paths must surface recoverable failures instead of panicking on them; the test
+// suites still use `unwrap` for fixtures and assertions.
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 

@@ -1018,7 +1018,7 @@ impl ServerHandle {
         let previous = self
             .pulled
             .lock()
-            .unwrap()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(uri)
             .and_then(|report| report.result_id.clone());
         let mut params = json!({"textDocument": {"uri": uri}});
@@ -1033,7 +1033,7 @@ impl ServerHandle {
             return Ok(self
                 .pulled
                 .lock()
-                .unwrap()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get(uri)
                 .map(|report| report.items.clone())
                 .unwrap_or_default());

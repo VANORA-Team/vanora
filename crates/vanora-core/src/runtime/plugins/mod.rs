@@ -902,6 +902,8 @@ struct ArenaState {
 // contents (`PluginToolSpec` and `PluginCommandSpec`) are `Send + Sync`, and frees them solely
 // in `Drop::drop(&mut self)`.
 unsafe impl Send for SnapshotSliceArena {}
+// SAFETY: The `Mutex` serializes every access to `ArenaState`; the retained slices are immutable
+// and only freed on drop, so sharing the arena across threads cannot race or free live data.
 unsafe impl Sync for SnapshotSliceArena {}
 
 impl Default for SnapshotSliceArena {

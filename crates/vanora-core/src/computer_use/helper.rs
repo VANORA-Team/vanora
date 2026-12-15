@@ -441,21 +441,24 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
         }
     }
 
-    fn prepare_candidate(&mut self) -> Result<()> {
+    fn prepare_candidate(&mut self) -> Result<&mut Box<dyn Backend>> {
         if self.candidate.is_none() {
             self.candidate = Some((self.connect)()?);
         }
-        Ok(())
+        self.candidate
+            .as_mut()
+            .context("desktop helper candidate was not initialized")
     }
 
     fn available_targets(&mut self) -> HelperReply {
         if self.has_active_session() {
             return busy();
         }
-        if let Err(error) = self.prepare_candidate() {
-            return backend_error(error);
-        }
-        match self.candidate.as_mut().unwrap().targets() {
+        let targets = match self.prepare_candidate() {
+            Ok(candidate) => candidate.targets(),
+            Err(error) => return backend_error(error),
+        };
+        match targets {
             Ok(targets) => HelperReply::Targets { targets },
             Err(error) => {
                 self.candidate = None;
@@ -474,15 +477,11 @@ impl<F: FnMut() -> Result<Box<dyn Backend>>> Worker<F> {
         if self.has_active_session() {
             return busy();
         }
-        if let Err(error) = self.prepare_candidate() {
-            return backend_error(error);
-        }
-        HelperReply::NativeSelectionAvailability {
-            available: self
-                .candidate
-                .as_ref()
-                .unwrap()
-                .supports_native_selection(access),
+        match self.prepare_candidate() {
+            Ok(candidate) => HelperReply::NativeSelectionAvailability {
+                available: candidate.supports_native_selection(access),
+            },
+            Err(error) => backend_error(error),
         }
     }
 
