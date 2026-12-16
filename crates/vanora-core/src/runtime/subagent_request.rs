@@ -420,61 +420,8 @@ pub(crate) fn collect_step_owns(
 /// the `schema` task option.
 pub(crate) fn validate_structured_output(text: &str, schema: &Value) -> Result<()> {
     let value: Value = serde_json::from_str(text).context("subagent output is not valid JSON")?;
-    validate_schema_value(&value, schema)
+    crate::runtime::schema::validate(&value, schema, "output")
         .context("subagent output does not match the requested schema")
-}
-
-fn validate_schema_value(value: &Value, schema: &Value) -> Result<()> {
-    if let Some(types) = schema.get("type") {
-        let matches = |kind: &str| match kind {
-            "object" => value.is_object(),
-            "array" => value.is_array(),
-            "string" => value.is_string(),
-            "number" => value.is_number(),
-            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
-            "boolean" => value.is_boolean(),
-            "null" => value.is_null(),
-            _ => false,
-        };
-        let accepted = match types {
-            Value::String(kind) => matches(kind),
-            Value::Array(kinds) => kinds.iter().filter_map(Value::as_str).any(matches),
-            _ => true,
-        };
-        if !accepted {
-            bail!("expected type {types}");
-        }
-    }
-    if let Some(options) = schema.get("enum").and_then(Value::as_array)
-        && !options.contains(value)
-    {
-        bail!("value is not one of the allowed enum values");
-    }
-    if let Some(required) = schema.get("required").and_then(Value::as_array)
-        && let Some(object) = value.as_object()
-    {
-        for key in required.iter().filter_map(Value::as_str) {
-            if !object.contains_key(key) {
-                bail!("missing required property {key:?}");
-            }
-        }
-    }
-    if let (Some(properties), Some(object)) = (
-        schema.get("properties").and_then(Value::as_object),
-        value.as_object(),
-    ) {
-        for (key, child) in properties {
-            if let Some(value) = object.get(key) {
-                validate_schema_value(value, child)?;
-            }
-        }
-    }
-    if let (Some(items), Some(array)) = (schema.get("items"), value.as_array()) {
-        for item in array {
-            validate_schema_value(item, items)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -2476,7 +2476,8 @@ async fn run_prompt_body(
         // The persisted assistant response retains the provider's original calls. Resolve
         // only the execution projection, before fork selection and batch scheduling.
         let mut executable = std::borrow::Cow::Borrowed(&request_tool_names);
-        for call in &mut tool_calls {
+        let mut rejections = std::collections::HashMap::new();
+        for (index, call) in tool_calls.iter_mut().enumerate() {
             if call.name != "tool_call" {
                 // A valid wrapper in the same batch must not authorize a sibling
                 // that tried to call its hidden target directly.
@@ -2487,7 +2488,10 @@ async fn run_prompt_body(
                 continue;
             }
             let mut resolved = match &local_discovery {
-                Some(discovery) => discovery.resolve(call, &catalog, mcp),
+                Some(discovery) => discovery.resolve(call, &catalog, mcp).map_err(|error| {
+                    rejections.insert(index, error.details());
+                    anyhow::Error::new(error)
+                }),
                 None => Err(anyhow::anyhow!("tool_call is unavailable")),
             };
             if resolved.is_ok()
@@ -2798,20 +2802,22 @@ async fn run_prompt_body(
                     } else {
                         content
                     };
+                    let details = rejections.remove(&index);
                     sink(AgentEvent::ToolCallEnd {
                         id: call.id.clone(),
                         name: call.name.clone(),
                         content: content.clone(),
                         is_error: true,
-                        details: None,
+                        details: details.clone(),
                         duration_ms: None,
                     })?;
-                    let value = append_tool_result_message(
-                        messages,
-                        tool_result_message(call, content, true, None),
-                        persist,
-                        sink,
-                    )?;
+                    let message = match details {
+                        Some(details) => {
+                            tool_result_message_with_details(call, content, true, None, details)
+                        }
+                        None => tool_result_message(call, content, true, None),
+                    };
+                    let value = append_tool_result_message(messages, message, persist, sink)?;
                     tool_result_values.push(value);
                     continue;
                 }

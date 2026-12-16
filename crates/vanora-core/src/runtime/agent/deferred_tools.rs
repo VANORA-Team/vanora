@@ -1,8 +1,8 @@
 //! Local discovery for providers that cannot append declarations to conversation history.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
 use super::ModelToolCatalog;
@@ -49,14 +49,97 @@ fn fingerprint(tool: &ToolSpec, mcp: &McpClientManager) -> String {
     crate::runtime::sha256_hex(contract.to_string().as_bytes())
 }
 
+/// Show the argument shape without repeating descriptions or inventing executable values.
+fn call_signature(tool: &ToolSpec) -> String {
+    let schema = &tool.input_schema;
+    let mut fields = Vec::new();
+    if let Some(properties) = schema["properties"].as_object() {
+        for (name, property) in properties {
+            let required = schema["required"]
+                .as_array()
+                .is_some_and(|keys| keys.iter().any(|key| key == name));
+            let optional = if required { "" } else { "?" };
+            let kind = property["type"].as_str().unwrap_or("value");
+            fields.push(format!("{}{optional}: {kind}", json!(name)));
+        }
+    }
+    let shape = if fields.is_empty()
+        && schema["additionalProperties"] == false
+        && schema["properties"].is_object()
+    {
+        "{}".to_owned()
+    } else if fields.is_empty()
+        || schema.get("oneOf").is_some()
+        || schema.get("anyOf").is_some()
+        || fields.iter().map(String::len).sum::<usize>() > 180
+    {
+        "<see parameters>".to_owned()
+    } else {
+        format!("{{{}}}", fields.join(", "))
+    };
+    format!(
+        "tool_call({{\"name\": {}, \"arguments\": {shape}}})",
+        json!(tool.name)
+    )
+}
+
+/// A bridge rejection happens before the target is authorized or scheduled. Only
+/// catalog names and schema paths may be carried into events and durable results.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}. Target not executed.{guidance}")]
+pub(crate) struct Rejection {
+    code: &'static str,
+    message: String,
+    target: Option<String>,
+    guidance: String,
+    repeated: bool,
+}
+
+impl Rejection {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            target: None,
+            guidance: String::new(),
+            repeated: false,
+        }
+    }
+
+    fn for_tool(mut self, tool: &ToolSpec) -> Self {
+        self.target = Some(tool.name.clone());
+        self.guidance = format!(" Expected {}", call_signature(tool));
+        self
+    }
+
+    // Compare the diagnosis, never the model's potentially sensitive argument text.
+    fn key(&self) -> String {
+        crate::runtime::sha256_hex(
+            json!([self.code, self.target, self.message])
+                .to_string()
+                .as_bytes(),
+        )
+    }
+
+    pub(crate) fn details(&self) -> Value {
+        json!({
+            "errorCode": self.code, "execution": "not_started", "target": self.target,
+            "stage": "validation", "failureKey": self.key(), "repeated": self.repeated,
+        })
+    }
+}
+
 /// Only successful search results in the projected request count. A subsequent
 /// search in the same response cannot extend this snapshot.
 #[derive(Default)]
-pub(crate) struct Discovery(HashMap<String, String>);
+pub(crate) struct Discovery {
+    reviewed: HashMap<String, String>,
+    last_failures: HashSet<String>,
+}
 
 impl Discovery {
     pub(crate) fn names(&self) -> Vec<&str> {
-        self.0.keys().map(String::as_str).collect()
+        self.reviewed.keys().map(String::as_str).collect()
     }
 
     pub(crate) fn from_messages(messages: &[Message]) -> Self {
@@ -85,7 +168,33 @@ impl Discovery {
                 }
             }
         }
-        Self(reviewed)
+        // A model can only act on feedback from a previous request. A new user
+        // message or an intervening successful turn ends the run of failures.
+        let last_failures = messages
+            .iter()
+            .rev()
+            .take_while(|message| matches!(message, Message::ToolResult { .. }))
+            .filter_map(|message| {
+                let Message::ToolResult {
+                    replay: Some(result),
+                    is_error: true,
+                    ..
+                } = message
+                else {
+                    return None;
+                };
+                if result.tool_name != "tool_call" {
+                    return None;
+                }
+                result.details.as_ref()?["failureKey"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect();
+        Self {
+            reviewed,
+            last_failures,
+        }
     }
 
     /// Bind the task to the declaration the model saw. The model cannot supply
@@ -95,9 +204,9 @@ impl Discovery {
         call: &mut ToolCall,
         catalog: &ModelToolCatalog,
         mcp: &McpClientManager,
-    ) -> Result<()> {
+    ) -> Result<(), Rejection> {
         let target = self.resolve(call, catalog, mcp)?;
-        call.input["reviewed"] = json!(self.0[&target.name]);
+        call.input["reviewed"] = json!(self.reviewed[&target.name]);
         Ok(())
     }
 
@@ -114,7 +223,12 @@ impl Discovery {
             .context("Missing reviewed declaration")?;
         let name = call.input["name"].as_str().context("Missing tool name")?;
         let hash = hash.as_str().context("Invalid reviewed declaration")?;
-        Self(HashMap::from([(name.to_owned(), hash.to_owned())])).resolve(&call, catalog, mcp)
+        Self {
+            reviewed: HashMap::from([(name.to_owned(), hash.to_owned())]),
+            ..Self::default()
+        }
+        .resolve(&call, catalog, mcp)
+        .map_err(Into::into)
     }
 
     pub(crate) fn resolve(
@@ -122,48 +236,131 @@ impl Discovery {
         call: &ToolCall,
         catalog: &ModelToolCatalog,
         mcp: &McpClientManager,
-    ) -> Result<ToolCall> {
-        ensure!(
-            call.arguments_error.is_none(),
-            "Invalid tool_call arguments"
-        );
-        let fields = call
+    ) -> Result<ToolCall, Rejection> {
+        self.resolve_once(call, catalog, mcp).map_err(|mut error| {
+            if self.last_failures.contains(&error.key()) {
+                error.repeated = true;
+                error.guidance = match &error.target {
+                    Some(name) => format!(" Repeated error. Refresh the schema with tool_search select:{name} before correcting the call."),
+                    None => " Repeated error. Use tool_search to check the target and its parameters before trying again.".into(),
+                };
+            }
+            error
+        })
+    }
+
+    fn resolve_once(
+        &self,
+        call: &ToolCall,
+        catalog: &ModelToolCatalog,
+        mcp: &McpClientManager,
+    ) -> Result<ToolCall, Rejection> {
+        let name = call
             .input
-            .as_object()
-            .context("tool_call expects a JSON object with name and arguments")?;
-        // Name what the call left out. A model that sent an empty or partial envelope can fix it
-        // on the next attempt, while "expected only name and arguments" reads as a surplus.
-        let missing: Vec<&str> = ["name", "arguments"]
-            .into_iter()
-            .filter(|field| !fields.contains_key(*field))
-            .collect();
-        if !missing.is_empty() {
-            bail!("tool_call needs {}", missing.join(" and "));
-        }
-        ensure!(fields.len() == 2, "tool_call takes only name and arguments");
-        let name = fields
             .get("name")
             .and_then(Value::as_str)
-            .context("Expected an exact tool name")?;
-        let name = crate::protocol::browser_use::canonical_tool_name(name);
-        ensure!(
-            !matches!(name, "tool_search" | "tool_call"),
-            "Cannot nest discovery tools"
-        );
+            .map(crate::protocol::browser_use::canonical_tool_name);
+        let reviewed = |tool: &ToolSpec| {
+            self.reviewed
+                .get(&tool.name)
+                .is_some_and(|hash| *hash == fingerprint(tool, mcp))
+        };
+        // Do not guess a missing name or suggest a stale or revoked capability.
+        let envelope_error = |code, reason: String| {
+            let mut error = Rejection::new(code, reason);
+            let hints = catalog
+                .deferred
+                .iter()
+                .filter(|tool| name.is_none_or(|n| tool.name == n) && reviewed(tool))
+                .take(3)
+                .collect::<Vec<_>>();
+            if let (Some(_), [tool]) = (name, hints.as_slice()) {
+                return error.for_tool(tool);
+            }
+            error.guidance = if hints.is_empty() {
+                " Run tool_search for the target's call signature.".into()
+            } else {
+                let signatures = hints.into_iter().map(call_signature).collect::<Vec<_>>();
+                format!(" Available signatures: {}", signatures.join(" or "))
+            };
+            error
+        };
+        if let Some(error) = &call.arguments_error {
+            // Provider parse errors can contain the full, unredacted input.
+            return Err(
+                if error == crate::runtime::model::MISSING_BRIDGE_ARGUMENTS {
+                    envelope_error("missing_arguments", error.clone())
+                } else {
+                    envelope_error(
+                        "invalid_arguments",
+                        "Send a complete tool_call JSON object with name and arguments".into(),
+                    )
+                },
+            );
+        }
+        let fields = call.input.as_object().ok_or_else(|| {
+            envelope_error(
+                "invalid_envelope",
+                "tool_call expects an object with name and arguments".into(),
+            )
+        })?;
+        let missing = ["name", "arguments"]
+            .into_iter()
+            .filter(|key| !fields.contains_key(*key))
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            return Err(envelope_error(
+                "invalid_envelope",
+                format!("tool_call needs {}", missing.join(" and ")),
+            ));
+        }
+        if fields.len() != 2 {
+            return Err(envelope_error(
+                "invalid_envelope",
+                "tool_call takes only name and arguments. Put target fields inside arguments"
+                    .into(),
+            ));
+        }
+        let name = name.filter(|n| !n.trim().is_empty()).ok_or_else(|| {
+            envelope_error("invalid_envelope", "Expected an exact tool name".into())
+        })?;
+        if matches!(name, "tool_search" | "tool_call") {
+            return Err(Rejection::new(
+                "nested_discovery",
+                "Cannot nest discovery tools",
+            ));
+        }
         if catalog.direct.iter().any(|tool| tool.name == name) {
-            bail!("Call this directly declared tool by its own name");
+            return Err(Rejection::new(
+                "direct_tool",
+                "Call this directly declared tool by its own name",
+            ));
         }
         let tool = catalog
             .deferred
             .iter()
             .find(|tool| tool.name == name)
-            .context("Tool not found in this request's deferred catalog")?;
-        ensure!(
-            self.0.get(name) == Some(&fingerprint(tool, mcp)),
-            "No current schema for {name}. Run tool_search with select:{name} first"
-        );
-        let input =
-            forwarded_arguments(&call.input).context("Expected arguments to be a JSON object")?;
+            .ok_or_else(|| {
+                Rejection::new(
+                    "unavailable_tool",
+                    "Tool unavailable. Use tool_search to find a current tool",
+                )
+            })?;
+        if !reviewed(tool) {
+            return Err(Rejection::new(
+                "discovery_required",
+                format!("No current schema for {name}. Run tool_search with select:{name} first"),
+            ));
+        }
+        let input = forwarded_arguments(&call.input).ok_or_else(|| {
+            Rejection::new(
+                "invalid_arguments",
+                "Expected arguments to be a complete JSON object",
+            )
+            .for_tool(tool)
+        })?;
+        crate::runtime::schema::validate(&input, &tool.input_schema, "arguments")
+            .map_err(|err| Rejection::new("schema_mismatch", err.to_string()).for_tool(tool))?;
         Ok(ToolCall {
             id: call.id.clone(),
             name: name.to_owned(),
@@ -235,7 +432,7 @@ impl Discovery {
             }
             let hash = fingerprint(tool, mcp);
             let mut schema = json!({"name":spec.name, "description":spec.description, "parameters":spec.input_schema});
-            if self.0.get(&spec.name) == Some(&hash) {
+            if self.reviewed.get(&spec.name) == Some(&hash) {
                 schema["alreadyAvailable"] = json!(true);
             }
             let cost = estimate_text_tokens(&schema.to_string());
@@ -247,8 +444,22 @@ impl Discovery {
             remaining -= cost;
             loaded.push(&tool.name);
             hashes.insert(tool.name.clone(), Value::String(hash));
-            schemas.push(schema);
+            schemas.push((schema, call_signature(tool)));
         }
+        // Prioritize complete schemas across the entire batch. Optional signatures
+        // must never crowd a later match out of a bounded search result.
+        let schemas = schemas
+            .into_iter()
+            .map(|(mut schema, signature)| {
+                let hint = json!({"callSignature":signature});
+                let cost = estimate_text_tokens(&hint.to_string());
+                if cost <= remaining {
+                    remaining -= cost;
+                    schema["callSignature"] = json!(signature);
+                }
+                schema
+            })
+            .collect::<Vec<_>>();
         let mut content = json!({"tools":schemas});
         if !available.is_empty() {
             content["callDirectly"] = json!(available);

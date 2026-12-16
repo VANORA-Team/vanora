@@ -644,12 +644,12 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "tool_call".to_owned(),
-            description: "Call a deferred tool by its exact name and the arguments from tool_search. Call tools already declared at the top level directly.".to_owned(),
+            description: "Call a tool returned by an earlier tool_search. Supply both name and arguments, even for a tool with no parameters. Call top-level tools directly.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
-                    "name":{"type":"string","minLength":1},
-                    "arguments":{"type":"object","additionalProperties":true}
+                    "name":{"type":"string","minLength":1,"description":"Exact tool name from tool_search."},
+                    "arguments":{"type":"object","additionalProperties":true,"description":r#"Nest target fields here, e.g. {"name":"web_search","arguments":{"query":"Rust"}}. Use an empty object for no parameters."#}
                 },
                 "required":["name","arguments"],
                 "additionalProperties":false

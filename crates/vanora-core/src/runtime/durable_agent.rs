@@ -511,7 +511,8 @@ impl Runtime {
                     if call.name == "tool_call"
                         && let Err(error) = discovery.seal(&mut call, &catalog, &state.mcp)
                     {
-                        call.input = serde_json::Value::Null;
+                        // Only carry safe rejection metadata across a restart, never the invalid input.
+                        call.input = json!({"rejection": error.details()});
                         call.arguments_error = Some(error.to_string());
                     }
                     DurableToolCall {
@@ -620,7 +621,15 @@ impl Runtime {
             }
             .await;
             if let Err(error) = prepared {
-                immediate = Some(tools::ToolResult::text(error.to_string(), true));
+                let mut result = tools::ToolResult::text(error.to_string(), true);
+                if original.name == "tool_call" && original.arguments_error.is_some() {
+                    result.details = original.input.get("rejection").cloned();
+                } else if let Some(rejection) =
+                    error.downcast_ref::<agent::deferred_tools::Rejection>()
+                {
+                    result.details = Some(rejection.details());
+                }
+                immediate = Some(result);
             }
         } else if state.mcp.is_indirect(&original.name) {
             immediate = Some(tools::ToolResult::text(

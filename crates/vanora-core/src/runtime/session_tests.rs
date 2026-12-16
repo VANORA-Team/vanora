@@ -399,6 +399,8 @@ mod session_initialization_tests {
             response(
                 &[
                     json!({"type":"tool_use","id":"malformed","name":"tool_call","input":{}}),
+                    json!({"type":"tool_use","id":"incomplete","name":"tool_call","input":{"name":"todo","arguments":{}}}),
+                    json!({"type":"tool_use","id":"nested","name":"tool_call","input":{"name":"todo","arguments":{"todos":[{"title":"Step","status":"bad-status"}]}}}),
                     json!({"type":"tool_use","id":"checklist","name":"tool_call","input":{"name":"todo","arguments":{"todos":[]}}}),
                 ],
                 "tool_use",
@@ -420,24 +422,25 @@ mod session_initialization_tests {
         let mut session = AgentSession::create(config.clone(), store.clone())?;
         let id = session.session_id().context("saved session ID")?;
         let mut early_rejected = false;
-        let mut malformed_rejected = false;
+        let mut rejected = Vec::new();
         let mut checklist_executed = false;
         session
             .prompt("Find the checklist tool.".into(), &mut |event| {
                 if let AgentEvent::ToolCallEnd {
                     id,
+                    name,
                     is_error,
                     content,
+                    details,
                     ..
                 } = event
                 {
                     match id.as_str() {
                         "early" => early_rejected = is_error && content.contains("tool_search"),
-                        // An empty envelope names what the call left out, so the model can
-                        // correct it on the next attempt.
-                        "malformed" => {
-                            malformed_rejected =
-                                is_error && content.contains("tool_call needs name and arguments")
+                        "malformed" | "incomplete" | "nested"
+                            if is_error && name == "tool_call" =>
+                        {
+                            rejected.push((id, content, details.unwrap_or_default()));
                         }
                         "checklist" => checklist_executed = !is_error,
                         _ => {}
@@ -449,7 +452,25 @@ mod session_initialization_tests {
         // The tool a search found is offered from the next request on, not in the
         // turn that searched for it.
         assert!(early_rejected);
-        assert!(malformed_rejected);
+        // Recovery guidance must reach the model, and the caller must be able to
+        // distinguish rejected arguments from an error inside the target tool.
+        for (id, code, field) in [
+            ("malformed", "invalid_envelope", "name and arguments"),
+            ("incomplete", "schema_mismatch", "arguments.todos"),
+            ("nested", "schema_mismatch", "arguments.todos[0].status"),
+        ] {
+            let (_, content, details) = rejected
+                .iter()
+                .find(|(key, ..)| key == id)
+                .with_context(|| format!("{id} was not rejected before dispatch"))?;
+            assert!(
+                content.contains(field) && content.contains("todos"),
+                "{content}"
+            );
+            assert!(!content.contains("bad-status"));
+            assert_eq!(details["errorCode"], code);
+            assert_eq!(details["execution"], "not_started");
+        }
         assert!(checklist_executed);
         let initial = answers.request_body(0);
         assert!(
@@ -476,6 +497,72 @@ mod session_initialization_tests {
             .await?;
         assert!(repeated);
         assert_eq!(answers.request_body(3)["tools"], initial["tools"]);
+        Ok(())
+    }
+
+    // A repeated rejection spans model requests. Calls in the same batch cannot
+    // have seen one another's feedback, and a corrected call must still run.
+    #[tokio::test]
+    async fn repeated_deferred_argument_errors_guide_a_correction() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (mut session, transport) = tool_session(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            vec![
+                call_tool("find", "tool_search", json!({"query":"todo"})),
+                call_tool(
+                    "first",
+                    "tool_call",
+                    json!({"name":"todo", "arguments":{"todos":true}}),
+                ),
+                call_tool(
+                    "repeat",
+                    "tool_call",
+                    json!({"name":"todo", "arguments":{"todos":true}}),
+                ),
+                call_tool(
+                    "corrected",
+                    "tool_call",
+                    json!({"name":"todo", "arguments":"{\"todos\":[]}"}),
+                ),
+                completion(json!({"content":"Done"})),
+            ],
+        )?;
+        let mut corrected = false;
+        let mut repeated = Vec::new();
+        session
+            .prompt("Update the checklist.".into(), &mut |event| {
+                if let AgentEvent::ToolCallEnd {
+                    id,
+                    name,
+                    is_error,
+                    details,
+                    ..
+                } = event
+                {
+                    if is_error
+                        && let Some(details) = details
+                        && details["repeated"] == true
+                    {
+                        repeated.push(id.clone());
+                    }
+                    if id == "corrected" {
+                        corrected = !is_error && name == "todo";
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        assert_eq!(repeated, ["repeat"]);
+        assert!(corrected);
+        let request = transport.request_body(3);
+        let feedback = request["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            feedback.contains("arguments.todos") && feedback.contains("select:todo"),
+            "{feedback}"
+        );
         Ok(())
     }
 
@@ -539,6 +626,14 @@ mod session_initialization_tests {
             let result: Value =
                 serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap())?;
             let matches = result["tools"].as_array().unwrap();
+            if name == "team_task_create" {
+                let signature = matches[0]["callSignature"]
+                    .as_str()
+                    .context("missing call signature")?;
+                for field in ["tool_call", "team_task_create", "arguments", "title"] {
+                    assert!(signature.contains(field), "{signature}");
+                }
+            }
             assert!(
                 matches
                     .iter()
