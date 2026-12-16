@@ -88,7 +88,11 @@ impl StartupDraft {
                 &io,
                 size,
                 |_| Vec::new(),
-                |frame| draw(&app, &[], 0, frame, images),
+                |frame| {
+                    let rows = draw(&app, &[], 0, frame, images);
+                    set_main_screen_caret(frame, self.options, &rows);
+                    rows
+                },
                 |rows| park_cursor(rows.caret),
             )?;
             tokio::select! {
@@ -122,7 +126,11 @@ impl StartupDraft {
             &io,
             size,
             |_| Vec::new(),
-            |frame| draw(app, &[], 0, frame, images),
+            |frame| {
+                let rows = draw(app, &[], 0, frame, images);
+                set_main_screen_caret(frame, self.options, &rows);
+                rows
+            },
             |rows| park_cursor(rows.caret),
         )?;
         Ok(())
@@ -483,6 +491,16 @@ pub(crate) fn sync_agent_requests(tab: &mut Tab) -> bool {
         send_subagent_request(tab, SessionSettingRequest::Team);
     }
     workflows_moved || processes_moved || read(&tab.app) != before
+}
+
+/// Regular mode uses the offscreen frame cursor to position the input method. Setting
+/// this on the fullscreen backend would make the terminal's hardware cursor visible.
+fn set_main_screen_caret(frame: &mut Frame, options: TerminalOptions, rows: &DrawnRows) {
+    if options.mode == vanora_tui_sdk::ScreenMode::Regular
+        && let Some(caret) = rows.caret
+    {
+        frame.set_cursor_position(caret);
+    }
 }
 
 /// The bytes that move the terminal's hidden cursor onto the editor's caret before the frame ends.
@@ -4259,6 +4277,7 @@ async fn run_with_args(
                             &rows.images,
                         );
                     }
+                    set_main_screen_caret(frame, terminal_options, &rows);
                     rows
                 },
                 |rows| {
