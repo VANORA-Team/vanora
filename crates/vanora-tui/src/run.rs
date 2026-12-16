@@ -3948,6 +3948,18 @@ async fn run_with_args(
                                 Instant::now(),
                             );
                             changed = true;
+                        } else if last_rows.goal_rule == Some(mouse.row) {
+                            // The pinned goal's rule opens the goal details, as `/goal` does.
+                            let mode = hosts.mode_mut(&tabs[active_tab]);
+                            PromptSubmission::new("/goal".to_owned()).dispatch(CommandContext {
+                                tabs: &mut tabs,
+                                active_tab,
+                                mode,
+                                event_tx: &event_tx,
+                                next_tab_id: &mut next_tab_id,
+                                next_agent_setting_sync_id: &mut next_agent_setting_sync_id,
+                            });
+                            changed = true;
                         } else if last_rows.plan_rule == Some(mouse.row) {
                             // The pinned plan's rule folds or unfolds its steps, the way a card's
                             // top border expands the card.

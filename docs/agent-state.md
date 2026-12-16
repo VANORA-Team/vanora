@@ -82,9 +82,11 @@ Each item has a session-local ID, optional details, and status `pending`,
 `todos`. TODO items are session metadata only and do not schedule or execute
 work.
 
-In the TUI, `Alt+O` toggles the detailed goal and plan view, and `/todos` opens
-the read-only checklist panel (`↑/↓`, `PgUp`/`PgDn` to scroll; `Esc` or
-`Ctrl+C` to close).
+In the TUI, the goal's status and the plan's steps stay pinned between the
+conversation and the input while a goal or a plan exists, so they stay in view
+while the history scrolls; a press on the goal's rule opens `/goal`, and `Alt+O`
+folds the plan's steps to their rule. `/todos` opens the read-only checklist
+panel (`↑/↓`, `PgUp`/`PgDn` to scroll; `Esc` or `Ctrl+C` to close).
 
 While a run is active, the working row displays the cumulative model turns
 since your last message (spanning automatic goal continuations), and the

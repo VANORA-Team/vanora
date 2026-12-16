@@ -1,11 +1,15 @@
-//! The progress summary row under the welcome block, the goal summary, and the `/todos` step rows.
+//! The progress summary row under the welcome block, the pinned goal rule, the goal summary, and
+//! the `/todos` step rows.
 
 use ratatui::{
     style::Modifier,
     text::{Line, Span},
 };
 
-use crate::{App, GoalStatus, TodoItem, TodoStatus, sanitize_single_line, theme, widgets::text};
+use crate::{
+    App, Goal, GoalStatus, TodoItem, TodoStatus, display_width, sanitize_single_line, theme,
+    widgets::text,
+};
 
 /// The token a goal status is painted in, wherever the goal shows.
 fn goal_status_token(status: GoalStatus) -> &'static str {
@@ -15,6 +19,97 @@ fn goal_status_token(status: GoalStatus) -> &'static str {
         GoalStatus::Completed => "success",
         GoalStatus::UsageLimited | GoalStatus::BudgetLimited => "error",
     }
+}
+
+/// The goal's identity and lifecycle state.
+fn goal_identity_spans(goal: &Goal) -> Vec<Span<'static>> {
+    let token = goal_status_token(goal.status);
+    vec![
+        text::span(theme::fg(token), "◎"),
+        text::span(
+            theme::fg("text").add_modifier(Modifier::BOLD),
+            format!(" Goal #{}", goal.id),
+        ),
+        text::span(theme::fg(token), format!(" {}", goal.status.label())),
+    ]
+}
+
+/// The objective, as wide rows read it after the state.
+fn goal_title_span(goal: &Goal) -> Span<'static> {
+    text::span(
+        theme::fg("muted"),
+        format!("  {}", sanitize_single_line(&goal.title)),
+    )
+}
+
+/// The usage accounted to the goal, when it tracked any.
+fn goal_usage_span(goal: &Goal) -> Option<Span<'static>> {
+    let usage = match goal.token_budget {
+        Some(budget) => Some(format!(" · {}/{} tokens", goal.tokens_used, budget)),
+        None if goal.tokens_used > 0 => Some(format!(" · {} tokens", goal.tokens_used)),
+        None => None,
+    };
+    usage.map(|usage| text::span(theme::fg("dim"), usage))
+}
+
+/// The objective and the usage accounted to the goal, both as one phrase.
+fn goal_context_spans(goal: &Goal) -> Vec<Span<'static>> {
+    let mut spans = vec![goal_title_span(goal)];
+    spans.extend(goal_usage_span(goal));
+    spans
+}
+
+/// What a goal reads as, wherever it shows: its identity, its lifecycle state, its objective and
+/// the usage accounted to it.
+fn goal_spans(goal: &Goal) -> Vec<Span<'static>> {
+    let mut spans = goal_identity_spans(goal);
+    spans.extend(goal_context_spans(goal));
+    spans
+}
+
+/// The goal's rule pinned between the transcript and the plan.
+///
+/// The welcome block's progress summary scrolls away with the history, so a goal that keeps the
+/// runtime working across turns would otherwise leave its lifecycle state off screen. The rule
+/// names the goal the way the summary does and ends with the command that opens the rest of the
+/// contract. The state comes first: a narrow rule drops the command, then the usage, then the
+/// objective, so what the goal is doing stays on screen after everything that only describes it.
+pub(crate) fn goal_dock(app: &App, width: usize) -> Option<Line<'static>> {
+    let goal = app.goal_state.current()?;
+    if width == 0 {
+        return None;
+    }
+    let width_of = |spans: &[Span<'static>]| text::line_width(&text::line(spans.to_vec()));
+    let rule = theme::fg("border");
+    let mut identity = vec![text::span(rule, "── ")];
+    identity.extend(goal_identity_spans(goal));
+    let mut with_title = identity.clone();
+    with_title.push(goal_title_span(goal));
+    let mut with_usage = with_title.clone();
+    with_usage.extend(goal_usage_span(goal));
+    let mut spans = if width_of(&with_usage) <= width {
+        with_usage
+    } else if width_of(&with_title) <= width {
+        with_title
+    } else {
+        identity
+    };
+    spans.push(text::plain(" "));
+    // The command that opens the goal's details is the key at the end of the rule, as the plan's
+    // rule names the key that folds it.
+    let used = width_of(&spans);
+    let hint = " /goal ";
+    let hint_width = display_width(hint);
+    let (fill, hint) = match width.checked_sub(used + hint_width + 1) {
+        Some(fill) => (fill, hint),
+        None => (width.saturating_sub(used), ""),
+    };
+    spans.push(text::span(rule, "─".repeat(fill)));
+    if !hint.is_empty() {
+        spans.push(text::span(theme::fg("dim"), hint));
+        spans.push(text::span(rule, "─"));
+    }
+    Some(text::line(spans))
 }
 
 /// A plan's completion as an eight-cell meter: `▰` for the share done, `▱` for the rest.
@@ -46,28 +141,7 @@ pub(crate) fn progress_summary(app: &App) -> Option<Line<'static>> {
     let separator = || text::span(theme::fg("dim"), "  ·  ");
     let mut spans = vec![text::plain(" ")];
     if let Some(goal) = goal {
-        let token = goal_status_token(goal.status);
-        spans.push(text::span(theme::fg(token), "◎"));
-        spans.push(text::span(
-            theme::fg("text").add_modifier(Modifier::BOLD),
-            format!(" Goal #{}", goal.id),
-        ));
-        spans.push(text::span(
-            theme::fg(token),
-            format!(" {}", goal.status.label()),
-        ));
-        spans.push(text::span(
-            theme::fg("muted"),
-            format!("  {}", sanitize_single_line(&goal.title)),
-        ));
-        let usage = match goal.token_budget {
-            Some(budget) => Some(format!(" · {}/{} tokens", goal.tokens_used, budget)),
-            None if goal.tokens_used > 0 => Some(format!(" · {} tokens", goal.tokens_used)),
-            None => None,
-        };
-        if let Some(usage) = usage {
-            spans.push(text::span(theme::fg("dim"), usage));
-        }
+        spans.extend(goal_spans(goal));
     }
     if !items.is_empty() {
         if goal.is_some() {

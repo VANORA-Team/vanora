@@ -871,6 +871,75 @@ fn the_plan_is_pinned_between_the_transcript_and_the_working_row() {
 }
 
 #[test]
+fn the_goal_state_is_pinned_above_the_plan_out_of_the_scrolling_document() {
+    init_test_theme();
+    let tabs = vec![crate::widgets::equivalence::test_tab(
+        1,
+        "Session 1",
+        RunState::Running,
+    )];
+    let mut app = scrollable_app();
+    app.state = RunState::Running;
+    let (_, plain) = draw_rows(&app, &tabs, 80, 24);
+    assert_eq!(plain.goal_rule, None, "no goal, no pinned row");
+
+    app.goal_state = test_app_with_active_goal().goal_state;
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+    let rule = usize::from(drawn.goal_rule.expect("the goal shows without asking"));
+    assert_eq!(
+        rule,
+        usize::from(drawn.tab_strip_row) + drawn.painted_rows + 1,
+        "the goal rule opens on the row under the transcript: {rows:?}"
+    );
+    assert_eq!(
+        drawn.painted_rows + 1,
+        plain.painted_rows,
+        "the rule comes out of the transcript"
+    );
+    for expected in ["Goal #1", "active", "Ship /goal"] {
+        assert!(rows[rule].contains(expected), "{:?}", rows[rule]);
+    }
+
+    // The rule stays while the history scrolls and follows the goal's state.
+    app.scroll_from_bottom = 6;
+    let (scrolled, drawn) = draw_rows(&app, &tabs, 80, 24);
+    assert_eq!(drawn.goal_rule, Some(rule as u16));
+    assert_eq!(scrolled[rule], rows[rule]);
+    app.scroll_from_bottom = 0;
+    app.goal_state.goal.as_mut().expect("goal set").status = GoalStatus::Blocked;
+    let (blocked, _) = draw_rows(&app, &tabs, 80, 24);
+    assert!(blocked[rule].contains("blocked"), "{:?}", blocked[rule]);
+
+    // The plan's steps stay under the goal's rule.
+    app.goal_state.goal.as_mut().expect("goal set").status = GoalStatus::Active;
+    app.todo_state
+        .execute(&json!({"todos": [
+            {"title": "read the loader", "status": "in_progress"},
+            {"title": "update the tests", "status": "pending"},
+        ]}))
+        .expect("the plan steps");
+    let (rows, drawn) = draw_rows(&app, &tabs, 80, 24);
+    let goal = usize::from(drawn.goal_rule.expect("the goal stays pinned"));
+    let plan = usize::from(drawn.plan_rule.expect("the plan stays pinned"));
+    assert!(goal < plan, "the goal rule sits above the plan: {rows:?}");
+
+    // A narrow terminal drops what only describes the goal before its state.
+    let (narrow, drawn) = draw_rows(&app, &tabs, 24, 24);
+    let rule = usize::from(drawn.goal_rule.expect("the goal stays pinned"));
+    assert!(narrow[rule].contains("active"), "{:?}", narrow[rule]);
+    assert!(
+        !narrow[rule].contains("Ship /goal"),
+        "the objective gives way before the state: {:?}",
+        narrow[rule]
+    );
+
+    // A docked picker takes the dock's rows while it is open.
+    app.model_picker = Some(model_picker_state(0));
+    let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
+    assert_eq!(drawn.goal_rule, None, "the open picker has the goal's row");
+}
+
+#[test]
 fn a_side_question_docks_under_the_plan_above_the_editor() {
     init_test_theme();
     let tabs = vec![crate::widgets::equivalence::test_tab(

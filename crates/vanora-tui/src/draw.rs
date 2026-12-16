@@ -296,9 +296,9 @@ fn search_button_columns(
 /// The bar a user message carries in the transcript's left margin.
 pub(crate) const USER_MESSAGE_BAR: &str = "▌";
 
-/// The transcript rows the pinned plan always leaves above it; on a terminal with fewer to spare
-/// the plan folds, then gives way.
-const MIN_TRANSCRIPT_ROWS_UNDER_PLAN: usize = 4;
+/// The transcript rows the pinned progress dock always leaves above it; on a terminal with fewer
+/// to spare the dock folds, then gives way.
+const MIN_TRANSCRIPT_ROWS_UNDER_PROGRESS: usize = 4;
 
 /// Wrapped transcript rows for the chat area: the rows that open the document (the header line and
 /// the progress summary), the cached transcript lines, and the text appended after them (streamed
@@ -1296,16 +1296,16 @@ fn draw_inner(
                 Vec::new(),
             )
         };
-    // The agent's plan is pinned under the transcript while the conversation shows, so its steps
-    // stay in view instead of scrolling away with the history. A docked picker takes its rows
-    // while it is open, and the plan keeps the transcript a few rows, folding to its one-row rule
-    // when it has no room for steps.
+    // The agent's goal and plan are pinned under the transcript while the conversation shows, so
+    // the goal's lifecycle state and the plan's steps stay in view instead of scrolling away with
+    // the history. A docked picker takes their rows while it is open, and they keep the transcript
+    // a few rows, folding or giving way when the terminal has no room for them.
     let transcript_body = base_lines.is_none() && !todos_body && !info_body && !team_body;
     // A `/btw` card sits closest to the editor it was asked from, under the plan, and leaves the
     // transcript the same few rows; an answer taller than two fifths of the screen scrolls.
     let side_question_lines = if transcript_body && dock_overlay.is_empty() {
         let room =
-            pending_start_row.saturating_sub(transcript_start + MIN_TRANSCRIPT_ROWS_UNDER_PLAN);
+            pending_start_row.saturating_sub(transcript_start + MIN_TRANSCRIPT_ROWS_UNDER_PROGRESS);
         let cap = (usize::from(safe_height) * 2 / 5).max(2);
         widgets::side_question::side_question_dock(app, output_width, room.min(cap))
     } else {
@@ -1313,9 +1313,17 @@ fn draw_inner(
     };
     let side_question_rows = side_question_lines.len();
     let side_question_start_row = pending_start_row.saturating_sub(side_question_rows);
+    // The goal's rule opens the dock: its lifecycle state decides whether the runtime keeps
+    // working on its own, so it keeps its row before the plan's steps get theirs.
+    let goal_line = (transcript_body
+        && dock_overlay.is_empty()
+        && side_question_start_row > transcript_start + MIN_TRANSCRIPT_ROWS_UNDER_PROGRESS)
+        .then(|| widgets::progress::goal_dock(app, output_width))
+        .flatten();
+    let goal_rows = usize::from(goal_line.is_some());
     let plan_lines = if transcript_body && dock_overlay.is_empty() {
         let room = side_question_start_row
-            .saturating_sub(transcript_start + MIN_TRANSCRIPT_ROWS_UNDER_PLAN);
+            .saturating_sub(goal_rows + transcript_start + MIN_TRANSCRIPT_ROWS_UNDER_PROGRESS);
         let cap = (usize::from(safe_height) / 4).max(1);
         widgets::plan::plan_dock(app, output_width, room.min(cap))
     } else {
@@ -1323,10 +1331,11 @@ fn draw_inner(
     };
     let plan_rows = plan_lines.len();
     let plan_start_row = side_question_start_row.saturating_sub(plan_rows);
+    let goal_start_row = plan_start_row.saturating_sub(goal_rows);
     let dock_overlay_rows = dock_overlay
         .len()
-        .min(plan_start_row.saturating_sub(transcript_start + 1));
-    let dock_overlay_start_row = plan_start_row.saturating_sub(dock_overlay_rows);
+        .min(goal_start_row.saturating_sub(transcript_start + 1));
+    let dock_overlay_start_row = goal_start_row.saturating_sub(dock_overlay_rows);
     // The picker rows are the rows this frame paints, so a press only hits a row that is on
     // screen and a closed picker leaves no hits behind.
     let picker_hits = dock_picker_rows.screen_hits(dock_overlay_start_row, dock_overlay_rows);
@@ -1504,6 +1513,14 @@ fn draw_inner(
             &mut conversation.hyperlinks,
         );
         paint_line(frame, row, line);
+    }
+    for (offset, line) in goal_line.into_iter().enumerate() {
+        let mut line = line;
+        if output_padding > 0 {
+            line.spans
+                .insert(0, text::span(Style::default(), " ".repeat(output_padding)));
+        }
+        paint_line(frame, goal_start_row.saturating_add(offset), line);
     }
     for (offset, line) in plan_lines.into_iter().enumerate() {
         let mut line = line;
@@ -1735,6 +1752,7 @@ fn draw_inner(
         caret,
         autocomplete: autocomplete_hits,
         plan_rule: (plan_rows > 0).then(|| plan_start_row.min(usize::from(u16::MAX)) as u16),
+        goal_rule: (goal_rows > 0).then(|| goal_start_row.min(usize::from(u16::MAX)) as u16),
         side_question: (side_question_rows > 0).then(|| {
             let first = side_question_start_row.min(usize::from(u16::MAX)) as u16;
             (first, first.saturating_add(side_question_rows as u16 - 1))

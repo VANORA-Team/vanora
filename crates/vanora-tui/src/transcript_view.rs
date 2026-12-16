@@ -55,6 +55,8 @@ pub(crate) struct DrawnRows {
     pub(crate) tool_cards: Vec<ToolCardHit>,
     /// The screen row of every autocomplete candidate the frame painted, with its index.
     pub(crate) autocomplete: Vec<(u16, usize)>,
+    /// The screen row of the pinned goal's rule, which a click opens as `/goal` does.
+    pub(crate) goal_rule: Option<u16>,
     /// The screen row of the pinned plan's rule, which a click folds or unfolds.
     pub(crate) plan_rule: Option<u16>,
     /// The first and last screen row of the `/btw` card: a click on its rule closes it, and the
@@ -181,6 +183,9 @@ impl DrawnRows {
             *row = row.saturating_add(dy);
         }
         if let Some(row) = &mut self.plan_rule {
+            *row = row.saturating_add(dy);
+        }
+        if let Some(row) = &mut self.goal_rule {
             *row = row.saturating_add(dy);
         }
         if let Some((first, last)) = &mut self.side_question {
