@@ -6,7 +6,7 @@ submodule (`agent_sandbox::Sandbox`) and embedded in the `vanora` executable.
 
 | Platform | Confinement | Setup |
 | --- | --- | --- |
-| Windows | Microsoft MXC ProcessContainer. | [Supported Windows 11 build](#windows-installation) on x64 or ARM64. |
+| Windows | Microsoft MXC ProcessContainer. | [Native ProcessContainer with denied paths](#windows-installation) on x64 or ARM64. |
 | Linux | Fresh namespaces per command via Bubblewrap and seccomp. | System `bubblewrap` package and unprivileged user namespaces. |
 | macOS | Seatbelt profile per command. | System `/usr/bin/sandbox-exec` and process inspection. |
 | [Android (Termux)](termux.md) | Commands run as the Termux app. New sessions default to `full-access`. | None. |
@@ -131,20 +131,28 @@ The x64 and ARM64 builds of `vanora.exe` link the official
 The usual Cargo build produces the complete executable. Install it in a
 trusted location outside writable workspaces.
 
-Run `winver` to check the build. The [Microsoft ProcessContainer support
+Run `vanora sandbox status --workspace <DIR>` to check the host. Vanora asks
+MXC whether native ProcessContainer can enforce the requested policy with
+denied paths and without changing host ACLs. Each command still gets a fresh
+container and an SDK check of its actual request.
+
+On first use, Vanora runs Windows PowerShell in temporary containers to verify
+file access and network restrictions. New sessions and `/sandbox` reuse successful
+checks for the same Windows user and machine. Windows build or patch changes,
+architecture changes and updates to the sandbox, MXC or probe version trigger
+new checks. Nested write grants under read-only directories need their own
+check. Failed checks are never persisted.
+
+Vanora stores the successful version markers under
+`HKCU\Software\Classes\Local Settings\Software\Vanora\AgentSandbox\MXC`.
+If Windows version information or the cache is unavailable, Vanora runs
+the checks again. A required check that fails blocks sandboxed commands.
+
+Vanora performs the same checks on unlisted builds, including Insider previews.
+Keep Windows security updates current. The [Microsoft ProcessContainer support
 matrix](https://github.com/microsoft/mxc/blob/v1.2.0/docs/backends/process-container/os-version-support.md)
-lists the minimum revisions for each Windows 11 branch.
-
-| Release | Minimum build on that branch |
-| --- | --- |
-| 24H2 | 26100.9278 |
-| 25H2 | 26200.9278 |
-| 26H1 | 28000.2804 |
-| 26H2 | 26300.9550 |
-
-Windows Server and unrecognized builds fail the platform check. Vanora
-probes the requested ProcessContainer configuration and checks protected paths in a
-disposable workspace. It refuses launches that require changing host ACLs.
+lists the releases and updates Microsoft supports. A successful probe cannot
+verify that every security update is installed.
 
 **Diagnostic data.** On supported Windows builds with Microsoft telemetry
 routing, MXC collects required diagnostic data about lifecycle events,

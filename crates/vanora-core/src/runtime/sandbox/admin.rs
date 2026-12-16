@@ -419,14 +419,8 @@ mod tests {
                 error.stage,
                 agent_sandbox::HostErrorStage::BackendUnavailable
             );
-            assert!(
-                error
-                    .message
-                    .contains("MXC v1.2.0 requires a supported Windows 11 client"),
-                "{error}"
-            );
             assert!(!status.is_ready());
-            let problem = status.problem.context("expected Windows platform error")?;
+            let problem = status.problem.context("expected MXC probe error")?;
             assert!(problem.reason.contains(&error.message), "{problem:?}");
             return Ok(());
         }

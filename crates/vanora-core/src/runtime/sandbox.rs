@@ -2249,14 +2249,8 @@ mod tests {
         };
         if let Err(reason) = Sandbox::probe(&SandboxConfig::new(path)) {
             assert_eq!(reason.stage, HostErrorStage::BackendUnavailable);
-            assert!(
-                reason
-                    .message
-                    .contains("requires a supported Windows 11 client"),
-                "{reason}"
-            );
             let error = SandboxCommandExecutor::with_config(config)
-                .expect_err("unsupported Windows release must refuse restricted execution");
+                .expect_err("failed MXC probe must prevent restricted execution");
             assert_eq!(error.downcast_ref::<SandboxOpenError>().unwrap().0, reason);
             return Ok(());
         }

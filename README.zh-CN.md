@@ -35,7 +35,7 @@ cargo build --release --locked -p vanora --bin vanora
 
 只构建无头 CLI 和服务端可运行 `cargo build --locked -p vanora --no-default-features`。单独构建核心库可运行 `cargo build --locked -p vanora-core`。
 
-Linux 需要安装系统的 `bubblewrap` 包。macOS 使用系统自带的 Seatbelt。[受支持的 Windows 11](docs/sandbox.md#windows-installation) 上，`vanora.exe` 已集成 Microsoft MXC。详见[沙箱构建说明](docs/sandbox.md#building-from-source)。
+Linux 需要安装系统的 `bubblewrap` 包。macOS 使用系统自带的 Seatbelt。Windows 版 `vanora.exe` 已集成 Microsoft MXC，并在运行时[检测系统的隔离能力](docs/sandbox.md#windows-installation)。详见[沙箱构建说明](docs/sandbox.md#building-from-source)。
 
 Android 设备可下载 [Termux 的 ARM64、x86-64 或通用包](docs/termux.md)，也可从源码编译。
 

@@ -36,7 +36,7 @@ cargo build --release --locked -p vanora --bin vanora
 
 Use `cargo build --locked -p vanora --no-default-features` for the headless CLI and server, or `cargo build --locked -p vanora-core` for the core library alone.
 
-Linux requires the system `bubblewrap` package. The `vanora` executable uses Seatbelt on macOS and includes Microsoft MXC on [supported Windows 11 builds](docs/sandbox.md#windows-installation). See [Building from source](docs/sandbox.md#building-from-source).
+Linux requires the system `bubblewrap` package. The `vanora` executable uses Seatbelt on macOS. On Windows it includes Microsoft MXC and [checks isolation capabilities at runtime](docs/sandbox.md#windows-installation). See [Building from source](docs/sandbox.md#building-from-source).
 
 For Android, see the [Termux builds for ARM64, x86-64 and both architectures in one package](docs/termux.md).
 

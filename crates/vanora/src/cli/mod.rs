@@ -397,7 +397,7 @@ struct ChannelArgs {
     about = "Inspect the OS sandbox that confines shell commands",
     long_about = "Inspect the OS sandbox that confines shell commands. \
                   Linux uses Bubblewrap and seccomp. macOS uses Seatbelt. \
-                  Supported Windows 11 hosts use Microsoft MXC ProcessContainer. \
+                  Windows checks Microsoft MXC ProcessContainer capabilities at runtime. \
                   Settings live in ~/.vanora/sandbox.json."
 )]
 struct SandboxArgs {
