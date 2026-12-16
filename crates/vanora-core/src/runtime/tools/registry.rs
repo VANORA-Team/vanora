@@ -61,7 +61,10 @@ pub(crate) const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
     ),
     ("web_search", "find current public information"),
     ("web_fetch", "read a known URL"),
-    ("create_preview", "publish an interactive HTML preview"),
+    (
+        "create_preview",
+        "interactive HTML previews for comparing UI designs, layouts, and before/after changes",
+    ),
     (
         crate::protocol::browser_use::TOOL_NAME,
         "test or inspect a live web UI",
