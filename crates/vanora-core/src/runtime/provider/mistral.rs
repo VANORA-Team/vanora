@@ -1756,7 +1756,7 @@ struct StreamedToolCall {
 
 impl StreamedToolCall {
     fn finish(self) -> Result<ToolCall> {
-        let (input, arguments_error) = parse_tool_call_arguments(&self.arguments);
+        let (input, arguments_error) = parse_tool_call_arguments(&self.name, &self.arguments);
         Ok(ToolCall {
             id: self.id,
             name: self.name,
@@ -1797,6 +1797,10 @@ fn merge_tool_delta(calls: &mut Vec<StreamedToolCall>, delta: &Value) -> Result<
         Some(value) if mistral_js_truthy(value) => serde_json::to_string(
             &crate::runtime::classifier::js_order_classifier_value(value.clone()),
         )?,
+        // An absent bridge fragment must not inject `{}` before the target arguments.
+        _ if name == "tool_call" || position.is_some_and(|i| calls[i].name == "tool_call") => {
+            String::new()
+        }
         // Pi uses `JSON.stringify(arguments || {})`, so falsy or absent chunks append `{}`.
         _ => "{}".to_owned(),
     };

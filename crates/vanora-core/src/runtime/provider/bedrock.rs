@@ -2901,7 +2901,7 @@ struct PartialToolCall {
 impl PartialToolCall {
     fn finish(self) -> Result<ToolCall> {
         let (input, arguments_error) = if self.complete {
-            self.arguments.finish()
+            self.arguments.finish(&self.name)
         } else {
             (self.arguments.partial(), None)
         };

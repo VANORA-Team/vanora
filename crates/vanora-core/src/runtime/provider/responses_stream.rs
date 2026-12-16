@@ -272,8 +272,10 @@ impl ResponseStream {
                     .and_then(Value::as_str)
                     .context("Responses completed tool arguments are missing")?;
                 if let Some(partial) = self.partial_calls.get_mut(&index)
+                    && !arguments.trim().is_empty()
                     && !partial.is_custom
                 {
+                    // A blank completion marker carries no replacement for streamed arguments.
                     // Pi forwards the not-yet-streamed tail as a delta so the
                     // accumulated tool arguments stay contiguous.
                     if let Some(tail) = arguments.strip_prefix(partial.arguments.as_str())
@@ -678,6 +680,48 @@ fn normalized_codex_status(status: Option<&str>) -> Option<&str> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // Some Responses routes send the arguments only in deltas. A blank completion
+    // marker must not discard them, and an explicit final object still takes priority.
+    #[test]
+    fn responses_stream_preserves_deferred_arguments() -> Result<()> {
+        let context = ProviderCallContext {
+            provider: "openai".into(),
+            api: "openai-responses".into(),
+            model: "gpt-5".into(),
+        };
+        let mut stream = ResponseStream::new(&BTreeMap::new(), &context, None);
+        let input = json!({"name":"todo","arguments":{"todos":[]}});
+        for (index, (delta, done)) in [
+            (input.to_string(), ""),
+            (input.to_string(), "{}"),
+            (String::new(), ""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let item = json!({"type":"function_call","name":"tool_call","call_id":format!("call_{index}"),"arguments":""});
+            for event in [
+                json!({"type":"response.output_item.added","output_index":index,"item":item}),
+                json!({"type":"response.function_call_arguments.delta","output_index":index,"delta":delta}),
+                json!({"type":"response.function_call_arguments.done","output_index":index,"arguments":done}),
+                json!({"type":"response.output_item.done","output_index":index,"item":item}),
+            ] {
+                stream.consume(event, &mut |_| Ok(()), &mut |_| Ok(()))?;
+            }
+        }
+        stream.consume(
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+            &mut |_| Ok(()),
+            &mut |_| Ok(()),
+        )?;
+        let calls = stream.finish().completion.tool_calls;
+        assert_eq!(calls[0].input, input);
+        assert_eq!(calls[1].input, json!({}));
+        assert!(calls[1].arguments_error.is_none());
+        assert!(calls[2].arguments_error.is_some());
+        Ok(())
+    }
 
     #[test]
     fn responses_stream_tool_search_call_becomes_a_tool_search_tool_call() {

@@ -448,6 +448,7 @@ impl AzureOpenAiResponsesProvider {
                             .and_then(Value::as_str)
                             .context("Azure Responses completed tool arguments are missing")?;
                         if let Some(partial) = partial_calls.get_mut(&index)
+                            && !arguments.trim().is_empty()
                             && !partial.is_custom
                         {
                             partial.arguments = arguments.to_owned();

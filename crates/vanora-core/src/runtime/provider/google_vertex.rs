@@ -444,12 +444,12 @@ impl GoogleVertexProvider {
                                 _ => fresh_tool_call_id(name),
                             };
                             seen_ids.insert(id.clone(), ());
-                            let value = function_call
-                                .get("args")
-                                .filter(|args| !args.is_null())
-                                .cloned()
-                                .unwrap_or_else(|| json!({}));
-                            let (input, arguments_error) = normalize_tool_call_arguments(value);
+                            let (input, arguments_error) = match function_call.get("args") {
+                                None | Some(Value::Null) => {
+                                    crate::runtime::model::missing_tool_arguments(name)
+                                }
+                                Some(value) => normalize_tool_call_arguments(value.clone()),
+                            };
                             let arguments = input.as_object().cloned().unwrap_or_default();
                             let content_index = content.len();
                             content.push(PiAssistantContent::ToolCall(PiToolCall {

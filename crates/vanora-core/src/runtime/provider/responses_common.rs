@@ -353,9 +353,11 @@ pub(super) fn response_tool_call(
         // Tool search uses the call id alone and supplies structured arguments.
         let arguments = item.get("arguments").filter(|args| !args.is_null());
         let (input, arguments_error) = match arguments {
-            Some(Value::String(text)) => parse_tool_call_arguments(text),
+            Some(Value::String(text)) => parse_tool_call_arguments("tool_search", text),
             Some(value) => normalize_tool_call_arguments(value.clone()),
-            None => parse_tool_call_arguments(partial.map_or("", |call| &call.arguments)),
+            None => {
+                parse_tool_call_arguments("tool_search", partial.map_or("", |call| &call.arguments))
+            }
         };
         return Ok(ToolCall {
             id: call_id.to_owned(),
@@ -400,7 +402,7 @@ pub(super) fn response_tool_call(
         let (input, arguments_error) = if serialized_arguments.is_empty() {
             (json!({(input_property): buffer.input()}), None)
         } else {
-            parse_tool_call_arguments(&serialized_arguments)
+            parse_tool_call_arguments(name, &serialized_arguments)
         };
         let item_id = item
             .get("id")
@@ -427,7 +429,7 @@ pub(super) fn response_tool_call(
         .filter(|arguments| !arguments.is_null());
     let (input, arguments_error) = match arguments {
         Some(Value::String(arguments)) if !arguments.trim().is_empty() => {
-            parse_tool_call_arguments(arguments)
+            parse_tool_call_arguments(name, arguments)
         }
         Some(Value::Object(_) | Value::Array(_))
         | Some(Value::Bool(_))
@@ -435,13 +437,7 @@ pub(super) fn response_tool_call(
             normalize_tool_call_arguments(arguments.expect("matched Some").clone())
         }
         Some(Value::String(_)) | Some(Value::Null) | None => {
-            if let Some(arguments) = partial.map(|call| call.arguments.as_str())
-                && !arguments.trim().is_empty()
-            {
-                parse_tool_call_arguments(arguments)
-            } else {
-                (json!({}), None)
-            }
+            parse_tool_call_arguments(name, partial.map_or("", |call| &call.arguments))
         }
     };
     let item_id = item

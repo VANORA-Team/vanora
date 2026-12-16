@@ -3323,12 +3323,7 @@ fn finish_tool_call_partial(mut call: StreamedToolCall) -> (ToolCall, Option<Str
             "finish OpenAI Chat Completions custom tool call {call_index}: {error:#}"
         ));
     }
-    let arguments = if call.arguments.is_empty() {
-        "{}"
-    } else {
-        &call.arguments
-    };
-    let (input, arguments_error) = parse_tool_call_arguments(arguments);
+    let (input, arguments_error) = parse_tool_call_arguments(&call.name, &call.arguments);
     if let StreamedToolInput::Custom { property, buffer } = &call.input
         && arguments_error.is_none()
         && input.get(property).and_then(Value::as_str) != Some(buffer.input.as_str())

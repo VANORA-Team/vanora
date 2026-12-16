@@ -460,6 +460,11 @@ impl Interaction {
                     name: name.clone(),
                     arguments: String::new(),
                 })?;
+                let arguments_error = if step["arguments"].is_null() {
+                    crate::runtime::model::missing_tool_arguments(&name).1
+                } else {
+                    None
+                };
                 let arguments = step["arguments"].as_object().cloned().unwrap_or_default();
                 PiAssistantContent::ToolCall(PiToolCall {
                     id,
@@ -467,7 +472,7 @@ impl Interaction {
                     arguments,
                     thought_signature: None,
                     namespace: None,
-                    arguments_error: None,
+                    arguments_error,
                 })
             }
             _ => return Ok(()),
@@ -554,7 +559,7 @@ impl Interaction {
             }),
             PiAssistantContent::ToolCall(call) => {
                 let input = if let Some(arguments) = self.arguments.remove(&index) {
-                    let (value, error) = arguments.finish();
+                    let (value, error) = arguments.finish(&call.name);
                     call.arguments = value.as_object().cloned().unwrap_or_default();
                     call.arguments_error = error;
                     value

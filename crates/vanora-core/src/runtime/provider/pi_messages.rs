@@ -675,7 +675,7 @@ fn finish_partial_tool_calls(
     rich_content: &mut BTreeMap<usize, PiAssistantContent>,
 ) {
     for (index, partial) in std::mem::take(partial_tools) {
-        let (input, arguments_error) = parse_tool_call_arguments(&partial.arguments);
+        let (input, arguments_error) = parse_tool_call_arguments(&partial.name, &partial.arguments);
         let arguments = input.as_object().cloned().unwrap_or_default();
         let id = partial.id;
         let name = partial.name;
@@ -1537,8 +1537,8 @@ fn parse_tool_call(value: &Value, partial: Option<&PartialToolCall>) -> Result<T
         None => partial
             .map(|call| call.arguments.as_str())
             .filter(|arguments| !arguments.trim_matches(is_ecmascript_whitespace).is_empty())
-            .map(parse_tool_call_arguments)
-            .unwrap_or_else(|| (json!({}), None)),
+            .map(|raw| parse_tool_call_arguments(name, raw))
+            .unwrap_or_else(|| crate::runtime::model::missing_tool_arguments(name)),
     };
     Ok(ToolCall {
         id: id.to_owned(),

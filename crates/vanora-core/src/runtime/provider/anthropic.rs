@@ -1610,6 +1610,7 @@ impl AnthropicProvider {
                                         name.to_owned()
                                     },
                                     arguments: ToolCallArgumentsStream::default(),
+                                    has_initial_input: block["input"].is_object(),
                                     initial_arguments: initial_arguments.clone(),
                                     complete: false,
                                 });
@@ -3704,6 +3705,7 @@ struct PartialToolCall {
     arguments: ToolCallArgumentsStream,
     /// Input supplied on `content_block_start`, before any JSON deltas.
     initial_arguments: serde_json::Map<String, Value>,
+    has_initial_input: bool,
     complete: bool,
 }
 
@@ -3714,7 +3716,12 @@ impl PartialToolCall {
     /// the streamed deltas.
     fn finalized_arguments(&self) -> (Value, Option<String>) {
         let (value, arguments_error) = if self.complete {
-            self.arguments.finish()
+            // An initial input object, even `{}`, is a payload without any deltas.
+            self.arguments.finish(if self.has_initial_input {
+                ""
+            } else {
+                &self.name
+            })
         } else {
             (self.arguments.partial(), None)
         };

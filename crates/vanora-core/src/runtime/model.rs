@@ -1039,12 +1039,23 @@ impl ToolCall {
     }
 }
 
+/// A missing payload is legal for argument-free tools. Keep it distinct from an
+/// explicit `{}` for the bridge, which always needs a target and its arguments.
+pub(crate) const MISSING_BRIDGE_ARGUMENTS: &str = "No tool_call argument payload received";
+
+pub(crate) fn missing_tool_arguments(name: &str) -> (Value, Option<String>) {
+    (
+        Value::Object(Map::new()),
+        (name == "tool_call").then(|| MISSING_BRIDGE_ARGUMENTS.to_owned()),
+    )
+}
+
 /// Parse a finished provider tool-call argument string using Pi's complete
 /// argument semantics: repair malformed JSON string escapes, require an object,
 /// and retain diagnostics instead of discarding the call.
-pub(crate) fn parse_tool_call_arguments(raw: &str) -> (Value, Option<String>) {
+pub(crate) fn parse_tool_call_arguments(name: &str, raw: &str) -> (Value, Option<String>) {
     if raw.trim().is_empty() {
-        return (Value::Object(Map::new()), None);
+        return missing_tool_arguments(name);
     }
 
     let parsed = match serde_json::from_str::<Value>(raw) {
@@ -1091,8 +1102,8 @@ impl ToolCallArgumentsStream {
         }
     }
 
-    pub(crate) fn finish(&self) -> (Value, Option<String>) {
-        parse_tool_call_arguments(&self.text)
+    pub(crate) fn finish(&self, name: &str) -> (Value, Option<String>) {
+        parse_tool_call_arguments(name, &self.text)
     }
 }
 
