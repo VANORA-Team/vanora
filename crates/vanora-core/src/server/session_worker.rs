@@ -1447,6 +1447,13 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         .await
         .expect("operation gate is never closed");
     let isolated = matches!(&run, RunInput::Prompt { isolated: true, .. });
+    let retrying = matches!(
+        &run,
+        RunInput::Prompt {
+            intent: Some(MessageIntent::Retry(_)),
+            ..
+        }
+    );
     let _input_drain = isolated.then(|| queue.suspend_input_drain());
     let (prompt, id, mut response, submission_ref) = match run {
         RunInput::Prompt {
@@ -1514,6 +1521,11 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
             _ => {}
         }
         if response.is_some() && matches!(&event, AgentEvent::AgentStart) {
+            if retrying {
+                let _ = events.publish(RpcOutputRecord::Event(json!({
+                    "type": crate::protocol::EVENT_SESSION_HISTORY_CHANGED,
+                })));
+            }
             send_response(
                 response.take().expect("response checked as present"),
                 RpcResponse::success(
@@ -1750,6 +1762,15 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             streaming_behavior,
             intent,
         } => {
+            if matches!(intent, Some(MessageIntent::Retry(_))) {
+                send_failure(
+                    response,
+                    id,
+                    "prompt",
+                    "cannot retry while a run is active".to_owned(),
+                );
+                return;
+            }
             let images = match parse_image_contents(&images) {
                 Ok(images) => images,
                 Err(error) => {

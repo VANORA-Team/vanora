@@ -79,6 +79,10 @@ impl std::str::FromStr for SessionId {
 pub struct EntryId(Uuid);
 
 impl EntryId {
+    pub(crate) fn from_uuid(id: Uuid) -> Self {
+        Self(id)
+    }
+
     /// Generate a new random entry identifier.
     pub fn new() -> Self {
         Self(Uuid::new_v4())
@@ -1586,6 +1590,75 @@ impl SessionStore {
         Ok(true)
     }
 
+    /// Remove a retried failure under the caller's session writer. Keep the node
+    /// ID stable for labels, pagination and other entries referencing this node.
+    pub(crate) fn clear_retry_error(
+        &self,
+        id: SessionId,
+        target: EntryId,
+    ) -> anyhow::Result<SessionSnapshot> {
+        let _lock = self.lock(id, LockKind::Exclusive)?;
+        let mut snapshot = self.load_unlocked(id)?;
+        let branch = snapshot.active_branch()?;
+        let index = branch.iter().rposition(|entry| entry.kind == "message");
+        let Some(index) = index.filter(|&i| branch[i].id == target) else {
+            anyhow::bail!("the failed turn is no longer current");
+        };
+        let tail: HashSet<_> = branch[index..].iter().map(|entry| entry.id).collect();
+        anyhow::ensure!(
+            !snapshot.entries.iter().any(|entry| {
+                entry.parent_id.is_some_and(|id| tail.contains(&id)) && !tail.contains(&entry.id)
+            }),
+            "the failed turn is shared with another branch"
+        );
+        for entry in &branch[index + 1..] {
+            if entry.kind == "context_edit"
+                && entry.data["excludeEntryIds"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&serde_json::json!(target)))
+            {
+                anyhow::bail!("the failed turn is already being retried");
+            }
+        }
+        let entry = snapshot
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == target)
+            .expect("checked active entry");
+        anyhow::ensure!(
+            entry.data["type"] == "assistant" && entry.data["payload"]["stop_reason"] == "error",
+            "only a failed assistant entry can be retried"
+        );
+        let payload = &mut entry.data["payload"];
+        if payload["text"].is_string() && payload["text"] == payload["replay"]["errorMessage"] {
+            payload["text"] = Value::from("");
+        }
+        let has_output = payload["text"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+            || payload["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| !calls.is_empty())
+            || payload["replay"]["content"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty());
+        if has_output {
+            payload["stop_reason"] = Value::from("stop");
+            if let Some(replay) = payload["replay"].as_object_mut() {
+                replay.remove("errorMessage");
+                replay.insert("stopReason".into(), Value::from("stop"));
+            }
+            if let Some(data) = entry.data.as_object_mut() {
+                data.remove("vanoraRetry");
+            }
+        } else {
+            entry.kind = "retry_marker".into();
+            entry.data = serde_json::json!({});
+        }
+        self.persist(&snapshot)?;
+        Ok(snapshot)
+    }
+
     /// Append an entry to the active branch and atomically persist the updated
     /// session. The returned entry's parent is the prior active leaf.
     pub fn append(
@@ -2557,6 +2630,50 @@ mod tests {
             .unwrap()
             .set_times(fs::FileTimes::new().set_modified(time))
             .unwrap();
+    }
+
+    #[test]
+    fn manual_retry_removes_only_the_target_failure_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(dir.path());
+        let id = store.create(SessionMetadata::empty()).unwrap().id;
+        let prompt = store
+            .append(id, "message", json!({"type":"user","payload":"go"}))
+            .unwrap();
+        let failure = |text: &str| {
+            json!({"type":"assistant","payload":{
+                "stop_reason":"error","text":text,"tool_calls":[],"replay":{"stopReason":"error","errorMessage":"disconnected","content":[]}
+            }})
+        };
+        let first = store.append(id, "message", failure("")).unwrap();
+        let note = store
+            .append(
+                id,
+                "context_edit",
+                json!({"reason":"auto_retry","excludeEntryIds":[first.id]}),
+            )
+            .unwrap();
+        let last = store.append(id, "message", failure("")).unwrap();
+        assert!(store.clear_retry_error(id, first.id).is_err());
+        store.clear_retry_error(id, last.id).unwrap();
+        let reloaded = SessionStore::project(dir.path()).load(id).unwrap();
+        assert_eq!(reloaded.entries[..3], [prompt, first, note]);
+        assert!(
+            !reloaded
+                .entries
+                .iter()
+                .any(|e| e.id == last.id && e.kind == "message")
+        );
+        assert!(store.clear_retry_error(id, last.id).is_err());
+        let partial = store
+            .append(id, "message", failure("partial answer"))
+            .unwrap();
+        store.clear_retry_error(id, partial.id).unwrap();
+        let saved = store.load(id).unwrap();
+        let payload = &saved.entries.last().unwrap().data["payload"];
+        assert_eq!(payload["text"], "partial answer");
+        assert!(payload["replay"].get("errorMessage").is_none());
+        assert_ne!(payload["stop_reason"], "error");
     }
 
     #[test]

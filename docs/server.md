@@ -631,6 +631,11 @@ invalid fields return an uncorrelated `command: "parse"` failure.
 
 - **Run control:** `prompt` (responds on acceptance), `steer`, `follow_up`,
   `abort` (works from attachment preparation through generation), `clear_queue`.
+  For a manual retry, an owner or paired client can resubmit the prompt and
+  images with `"intent":{"retry":"<failed-entry-uuid>"}` on an idle session.
+  Use the latest failed entry marked `canRetry`. Core clears that failure
+  from the saved conversation while retaining partial output and prior
+  automatic retry records. It rejects stale or shared branch targets.
 - **Direct shell:** `bash` (`command`, optional `excludeFromContext`, no default
   timeout), `abort_bash`. Emits `bash_execution_start` / `update` (`delta`) /
   `end` with `executionId`. Response returns `output`, `cancelled`, `truncated`,

@@ -495,7 +495,34 @@ impl AgentSession {
 
         let collaborator_turn = author.as_ref().is_some_and(|a| !a.role.is_owner());
         let multi_user_active = self.multi_user.is_active(&self.messages);
-        let explicit_intent = intent.unwrap_or_default();
+        let explicit_intent = if let Some(crate::protocol::MessageIntent::Retry(target)) = intent {
+            anyhow::ensure!(
+                author.as_ref().is_some_and(|a| matches!(
+                    a.role,
+                    crate::protocol::ParticipantRole::Owner
+                        | crate::protocol::ParticipantRole::Paired
+                )),
+                "retry requires session control"
+            );
+            let persistence = self
+                .persistence
+                .as_ref()
+                .context("retry requires a saved session")?;
+            let snapshot = persistence
+                .store
+                .clear_retry_error(persistence.id, EntryId::from_uuid(target))?;
+            let (messages, exclusions, ..) = decode_persisted_session(&snapshot)?;
+            self.messages = messages;
+            self.retry_excluded_messages = exclusions;
+            self.invalidate_context_usage();
+            *self
+                .read_snapshot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
+            crate::protocol::MessageIntent::Auto
+        } else {
+            intent.unwrap_or_default()
+        };
         let mut initial_input = Some(model::UserInput {
             text: prompt,
             images,
@@ -683,6 +710,7 @@ impl AgentSession {
         let assistant_message_open = AtomicBool::new(false);
         let assistant_text = Mutex::new(String::new());
         let current_turn = AtomicUsize::new(1);
+        let retry_number = AtomicUsize::new(0);
         let notification_plugins = Arc::clone(&self.plugins);
         let notification_actions = Arc::clone(&plugin_actions);
         let notification_cwd = self.tool_dir.clone();
@@ -712,6 +740,12 @@ impl AgentSession {
                 });
             }
             match &event {
+                AgentEvent::AutoRetryStart { attempt, .. } => {
+                    retry_number.store(*attempt as usize, Ordering::Relaxed);
+                }
+                AgentEvent::AutoRetryEnd { .. } => {
+                    retry_number.store(0, Ordering::Relaxed);
+                }
                 AgentEvent::GoalTodoStateChanged { goal, .. } => {
                     let active_id = goal.active().map(|goal| goal.id);
                     if active_id != audited_goal || !current_goal_request() {
@@ -885,12 +919,16 @@ impl AgentSession {
                 let mut entry_ids = session_message_entry_ids
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let entry = append_conversation_message(
-                    persistence,
-                    read_snapshot,
-                    message,
-                    &entry_ids,
-                )?;
+                let entry = if matches!(message, model::Message::Assistant { stop_reason: Some(reason), .. } if reason == "error") {
+                    let mut data = serde_json::to_value(message)?;
+                    data["vanoraRetry"] = serde_json::json!({
+                        "attempt": retry_number.load(Ordering::Relaxed),
+                        "maxAttempts": retry_policy.max_retries,
+                    });
+                    append_session_entry_with_trigger(persistence, read_snapshot, "message", data, true)?
+                } else {
+                    append_conversation_message(persistence, read_snapshot, message, &entry_ids)?
+                };
                 entry_ids.push(entry.id);
                 Ok(())
             };
@@ -913,6 +951,8 @@ impl AgentSession {
                     serde_json::json!({
                         "excludeEntryIds": [entry_id.to_string()],
                         "reason": reason,
+                        "attempt": retry_number.load(Ordering::Relaxed) + 1,
+                        "maxAttempts": retry_policy.max_retries,
                     }),
                 )?;
                 Ok(())

@@ -49,6 +49,7 @@ async fn run_outcomes_are_visible_to_other_peers_and_survive_restart() {
             "data: {}\n\n",
             json!({ "error": { "type": "invalid_request_error", "message": MODEL_ERROR } })
         )),
+        completion("Retried answer.", None),
         completion(PARTIAL_TEXT, Some(pause_aborted)),
         completion(FINAL_TEXT, None),
     ])));
@@ -115,6 +116,40 @@ async fn run_outcomes_are_visible_to_other_peers_and_survive_restart() {
         );
         assert_eq!(last_assistant(&failed_snapshot)["stop_reason"], "error");
 
+        let entry = failed_snapshot
+            .entries
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e["canRetry"] == true)
+            .expect("failed entry ID");
+        let command = serde_json::from_value(json!({
+            "type": "prompt", "id": "manual", "message": "Exercise the reject scenario.",
+            "intent": {"retry": entry["id"]}
+        }))
+        .unwrap();
+        writer
+            .send_record(RpcInputRecord::Command(command))
+            .await
+            .unwrap();
+        let accepted = assert_success(&mut reader, "manual").await;
+        settlement(
+            &mut view_reader,
+            "manual",
+            accepted["runId"].as_str().unwrap(),
+            SessionRunOutcome::Completed,
+        )
+        .await;
+        let retried = snapshot(&viewer, &session_id).await;
+        assert_eq!(last_assistant(&retried)["text"], "Retried answer.");
+        assert!(
+            !retried
+                .entries
+                .entries
+                .iter()
+                .any(|e| e["kind"] == "message" && e["id"] == entry["id"])
+        );
+
         let aborted = prompt(&mut writer, &mut reader, "cancel").await;
         assert_ne!(aborted, failed);
         let partial = next_text_delta(&mut view_reader).await;
@@ -127,7 +162,7 @@ async fn run_outcomes_are_visible_to_other_peers_and_survive_restart() {
         assert!(running.cursor >= partial.cursor);
         assert_eq!(running.state.is_busy, Some(true));
         assert_eq!(running.active_run.expect("active run").run_id, aborted);
-        assert_eq!(running.last_run, failed_snapshot.last_run);
+        assert_eq!(running.last_run, retried.last_run);
 
         writer
             .send_record(RpcInputRecord::Command(RpcCommand::Abort {

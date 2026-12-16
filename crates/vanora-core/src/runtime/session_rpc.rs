@@ -593,6 +593,13 @@ fn stats(
 /// Retain the Vanora record envelope while exposing Pi's projected fields
 /// for compatible entries.
 fn vanora_websocket_entry(mut entry: Value) -> Value {
+    // A new host can accept an explicit retry even for a pre-upgrade session.
+    if entry["kind"] == "message"
+        && entry["data"]["type"] == "assistant"
+        && entry["data"]["payload"]["stop_reason"] == "error"
+    {
+        entry["canRetry"] = Value::Bool(true);
+    }
     // Only label, branch-summary, and compaction entries have Pi fields, and
     // every check happens before the entry is changed.
     let Some((entry_type, fields)) = SessionReadSnapshot::pi_entry_fields(&entry) else {

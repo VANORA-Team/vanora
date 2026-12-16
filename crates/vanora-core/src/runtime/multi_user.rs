@@ -604,7 +604,7 @@ pub(crate) async fn classify_room_message(
         MessageIntent::ChatOnly => return RoomMessageClass::Chitchat,
         MessageIntent::Advise => return RoomMessageClass::Advise,
         MessageIntent::Command => return RoomMessageClass::Command,
-        MessageIntent::Auto => {}
+        MessageIntent::Auto | MessageIntent::Retry(_) => {}
     }
 
     if mentions_assistant(latest_text) {

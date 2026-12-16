@@ -134,6 +134,8 @@ pub enum MessageIntent {
     Advise,
     /// Explicitly address an executable instruction to the agent.
     Command,
+    /// Retry the latest failed assistant entry, identified by its journal ID.
+    Retry(uuid::Uuid),
 }
 
 /// Classification assigned to a multi-user room message.
