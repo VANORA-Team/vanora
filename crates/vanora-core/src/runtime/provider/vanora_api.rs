@@ -17,7 +17,10 @@ use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use crate::runtime::{
-    ModelRecord, PlanQuota, PlanQuotaWindow, model_catalog::parse_provider_catalog, storage::cache,
+    ModelRecord, PlanQuota, PlanQuotaWindow,
+    images::{ImageModality, ImageModelCost, ImagesInputModality, ImagesModel, OPENAI_IMAGES_API},
+    model_catalog::parse_provider_catalog,
+    storage::cache,
 };
 
 pub(crate) const ID: &str = "vanora";
@@ -41,6 +44,42 @@ type Catalog = Arc<[ModelRecord]>;
 struct CatalogEntry {
     credential: [u8; 32],
     models: Catalog,
+    images: Vec<ImagesModel>,
+}
+
+impl CatalogEntry {
+    fn new(credential: [u8; 32], records: Vec<ModelRecord>) -> Self {
+        // The gateway labels image-only models as chat. Split both fresh and persisted
+        // records here so an existing account cache needs no migration or new login.
+        let (images, chat): (Vec<_>, Vec<_>) = records
+            .into_iter()
+            .partition(|model| model.capabilities.output_modalities == ["image"]);
+        let images = images
+            .into_iter()
+            .map(|model| ImagesModel {
+                provider: ID.to_owned(),
+                id: model.id,
+                name: model.name,
+                api: OPENAI_IMAGES_API.to_owned(),
+                base_url: model.base_url.unwrap_or_else(|| BASE_URL.to_owned()),
+                input: vec![ImagesInputModality::Text],
+                output: vec![ImageModality::Image],
+                headers: Default::default(),
+                cost: ImageModelCost {
+                    input: model.cost.input.unwrap_or_default(),
+                    output: model.cost.output.unwrap_or_default(),
+                    cache_read: model.cost.cache_read.unwrap_or_default(),
+                    cache_write: model.cost.cache_write.unwrap_or_default(),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        Self {
+            credential,
+            models: chat.into(),
+            images,
+        }
+    }
 }
 
 struct CatalogStore {
@@ -121,6 +160,25 @@ impl CatalogStore {
             .map(|entry| Arc::clone(&entry.models))
     }
 
+    fn images(&mut self, path: Option<&Path>, credential: Option<&str>) -> Vec<ImagesModel> {
+        self.ensure_loaded(path);
+        let account = credential.map(credential_fingerprint);
+        let Some(entry) = self
+            .entries
+            .iter()
+            .find(|entry| account.is_none_or(|key| entry.credential == key))
+        else {
+            return Vec::new();
+        };
+        let mut images = entry.images.clone();
+        if account.is_none() {
+            for image in &mut images {
+                image.cost = ImageModelCost::default();
+            }
+        }
+        images
+    }
+
     fn remember(&mut self, path: Option<&Path>, credential: &str, models: Vec<ModelRecord>) {
         self.ensure_loaded(path);
         let fingerprint = credential_fingerprint(credential);
@@ -143,10 +201,8 @@ impl CatalogStore {
             }
         }
         self.entries.retain(|entry| entry.credential != fingerprint);
-        self.entries.push_front(CatalogEntry {
-            credential: fingerprint,
-            models: models.into(),
-        });
+        self.entries
+            .push_front(CatalogEntry::new(fingerprint, models));
         self.entries.truncate(MAX_CATALOGS);
     }
 
@@ -233,10 +289,7 @@ fn read_catalogs(connection: &rusqlite::Connection) -> Result<VecDeque<CatalogEn
             log::warn!("vanora: ignoring a malformed account model catalog");
             continue;
         };
-        entries.push_back(CatalogEntry {
-            credential,
-            models: models.into(),
-        });
+        entries.push_back(CatalogEntry::new(credential, models));
     }
     Ok(entries)
 }
@@ -257,6 +310,13 @@ pub(crate) fn catalog_for_credential(credential: &str) -> Option<Catalog> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .catalog_for_credential(path.as_deref(), credential)
+}
+
+pub(crate) fn image_models(credential: Option<&str>) -> Vec<ImagesModel> {
+    CATALOGS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .images(cache_path().as_deref(), credential)
 }
 
 pub(crate) fn account_model(account: [u8; 32], model: &str) -> Option<ModelRecord> {
@@ -985,7 +1045,10 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let cache_file = cache::path(directory.path());
         let models = parse_models(json!({
-            "models": [{ "id": "cached-vanora-model", "api": "openai-responses" }]
+            "models": [
+                { "id": "cached-vanora-model", "api": "openai-responses" },
+                { "id": "art", "type": "chat", "api": "openai-completions", "output": ["image"] }
+            ]
         }))
         .unwrap();
 
@@ -1032,6 +1095,13 @@ mod tests {
             .expect("rotated OAuth token with same session ID hits persisted cache");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, "cached-vanora-model");
+        let images = reader.images(Some(&cache_file), Some(&oauth_v2));
+        assert_eq!(images[0].id, "art");
+        assert!(
+            reader
+                .images(Some(&cache_file), Some("another-account"))
+                .is_empty()
+        );
         assert!(
             reader
                 .catalog_for_credential(Some(&cache_file), "sk-different-api-key")

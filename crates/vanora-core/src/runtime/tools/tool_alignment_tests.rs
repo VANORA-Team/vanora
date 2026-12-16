@@ -677,17 +677,17 @@ fn absolute_workspace_file_calls_keep_path_rules() -> Result<()> {
     let base = directory.path().canonicalize()?;
     let root = base.join("workspace");
     let rules = PermissionRules::from_value(&json!({
-        "ask": ["Write(notes.txt)", "Edit(notes.txt)", "Read(notes.txt)"],
+        "ask": ["Write(notes.png)", "Edit(notes.png)", "Read(notes.png)"],
         "deny": ["Write(private/**)", "Edit(private/**)", "Read(private/**)"]
     }))?;
     let permissions = SessionPermissions::new(PermissionPreset::AskForApproval, rules, true);
     let grants = HashSet::new();
-    for name in ["write", "edit", "read"] {
-        let mut paths = vec![root.join("notes.txt")];
+    for name in ["write", "edit", "read", "image_generate"] {
+        let mut paths = vec![root.join("notes.png")];
         if name != "read" {
             paths.extend([
                 root.join("nested/../../outside.txt"),
-                base.join("workspace-other/notes.txt"),
+                base.join("workspace-other/notes.png"),
             ]);
         }
         for path in paths {
@@ -697,10 +697,10 @@ fn absolute_workspace_file_calls_keep_path_rules() -> Result<()> {
                 "{name} {path:?} should require approval"
             );
         }
-        let call = tool_call(name, json!({"path": root.join("private/notes.txt")}));
+        let call = tool_call(name, json!({"path": root.join("private/notes.png")}));
         assert!(
             authorize_without_wait(&call, &root, &permissions, &grants).is_err(),
-            "{name} private/notes.txt should be denied"
+            "{name} private/notes.png should be denied"
         );
     }
     Ok(())

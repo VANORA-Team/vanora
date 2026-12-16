@@ -3591,7 +3591,7 @@ async fn run_prompt_body(
 /// and process termination must not leave a process group running.
 fn settles_before_cancel(call: &ToolCall) -> bool {
     match call.name.as_str() {
-        "bash" | "write" | "edit" | "agent" => true,
+        "bash" | "write" | "edit" | "image_generate" | "agent" => true,
         // A patch holds every affected path's lock and may already have written
         // part of the patch; dropping it would leave the writes unaccounted for.
         name if name == crate::runtime::tools::APPLY_PATCH_TOOL_NAME => true,

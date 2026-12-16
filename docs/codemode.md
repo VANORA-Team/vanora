@@ -59,6 +59,24 @@ account. OpenRouter models select either the chat or dedicated image endpoint
 from the catalog. Radius models use the account's gateway. Pass image blocks
 as input only when the model lists `"image"` in `input`.
 
+Vanora API uses text prompts and returns PNG images. Sign in with `/login vanora`
+or set `VANORA_DEV_API_KEY`. To generate an image in CodeMode, select an available
+model and request a size in pixels. The returned dimensions may differ.
+
+```js
+const [model] = await models.getAvailableOfType("image", "vanora");
+if (!model) throw Error("No Vanora image model available");
+const result = await models.generateImages(model, {
+  input: [{ type: "text", text: "Draw a red canoe on a quiet lake" }],
+}, { size: "1536x1024", quality: "high" });
+if (result.stopReason !== "stop") throw Error(result.errorMessage);
+for (const block of result.output) image(block);
+```
+
+For a permanent workspace file, ask the agent to use
+[`image_generate`](subagents.md#image_generate). OpenRouter also accepts an
+aspect ratio in CodeMode.
+
 ```js
 const [model] = await models.getAvailableOfType("image", "openrouter");
 if (!model) throw Error("No OpenRouter image model available");

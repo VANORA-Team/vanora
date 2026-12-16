@@ -376,6 +376,23 @@ on line 1 via `// @options: {"timeout_ms": 120000}`.
 - Live sessions receive the workflow's completed text or error automatically.
   Use `result` to retrieve images from a completed run.
 
+### `image_generate`
+
+Sign in with `/login vanora` or set `VANORA_DEV_API_KEY`. Ask the agent to
+“generate a landscape illustration of a quiet lake and save it to `assets/lake.png`”.
+The tool sends the prompt to Vanora API and may incur charges. Keep private
+information out of the prompt.
+
+`prompt` and `path` are required. `model` defaults to `gpt-image-2`. You can
+request a pixel `size` such as `1536x1024` and a `quality` of `auto`, `low`,
+`medium`, or `high`. Each call creates one new PNG in a local workspace and
+reports its actual dimensions. Existing files are never overwritten.
+
+`Write` and `image_generate` permission rules apply to the destination.
+Plan and read-only modes block the tool. CodeMode's
+[image model calls](codemode.md#image-generation) are separate and return
+image blocks to the script.
+
 ### `web_fetch` and `web_search`
 
 `web_fetch` fetches an HTTP(S) URL without a system proxy, validates resolved

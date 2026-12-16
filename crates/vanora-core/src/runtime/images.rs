@@ -1,4 +1,4 @@
-//! Non-streaming image generation for OpenRouter and Radius.
+//! Non-streaming image generation for OpenRouter, Radius and OpenAI-compatible gateways.
 
 use std::{
     collections::BTreeMap,
@@ -22,6 +22,7 @@ use tokio::time::sleep;
 
 use crate::runtime::{CancellationToken, ProviderEnv, classifier::ClassifierClientIdentity};
 
+pub(super) const OPENAI_IMAGES_API: &str = "openai-images";
 pub(super) const OPENROUTER_IMAGES_API: &str = "openrouter-images";
 pub(super) const OPENROUTER_CHAT_IMAGES_API: &str = "openrouter-chat-images";
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
@@ -135,6 +136,8 @@ pub struct ImagesOptions {
     pub aspect_ratio: Option<String>,
     /// Optional target resolution, such as `2K`.
     pub size: Option<String>,
+    /// Optional image quality for the OpenAI Images endpoint.
+    pub quality: Option<String>,
     /// Optional session identifier for Radius requests.
     pub session_id: Option<String>,
     /// Additional request metadata accepted by the Radius gateway.
@@ -319,6 +322,7 @@ pub async fn generate_images(
     }
 
     let api = match model.api.as_str() {
+        OPENAI_IMAGES_API => ImageApi::OpenAi,
         "pi-image" => ImageApi::Radius,
         OPENROUTER_CHAT_IMAGES_API => ImageApi::Chat,
         // Older Radius gateways may still publish chat image models under the original API name.
@@ -348,7 +352,15 @@ pub async fn generate_images(
     } else {
         // Share the runtime's default client so repeated image requests reuse
         // warm connections instead of paying a TLS handshake each time.
-        match crate::runtime::provider::http_client::shared_default_client() {
+        let client = if matches!(api, ImageApi::OpenAi) {
+            Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .build()
+        } else {
+            crate::runtime::provider::http_client::shared_default_client()
+        };
+        match client {
             Ok(client) => client,
             Err(error) => {
                 fail_or_abort(
@@ -461,6 +473,7 @@ pub async fn generate_images(
 
 #[derive(Clone, Copy)]
 enum ImageApi {
+    OpenAi,
     Chat,
     Direct,
     Radius,
@@ -501,7 +514,7 @@ impl ImageApi {
                 }
                 Ok(("chat/completions", body))
             }
-            Self::Direct => {
+            Self::Direct | Self::OpenAi => {
                 let mut text = Vec::new();
                 let mut references = Vec::new();
                 for item in &context.input {
@@ -516,6 +529,24 @@ impl ImageApi {
                 let prompt = prompt.trim();
                 if prompt.is_empty() {
                     return Err("Image generation requires a text prompt".to_owned());
+                }
+                if matches!(self, Self::OpenAi) {
+                    if !references.is_empty() {
+                        return Err("Image generation accepts text only. Reference images require the edits endpoint.".to_owned());
+                    }
+                    if aspect_ratio.is_some() {
+                        return Err(
+                            "Use size in pixels (e.g. 1536x1024) instead of aspectRatio".to_owned()
+                        );
+                    }
+                    let mut body = json!({"model": model.id, "prompt": prompt, "n": 1, "output_format": "png"});
+                    if let Some(size) = size {
+                        body["size"] = json!(size);
+                    }
+                    if let Some(quality) = &options.quality {
+                        body["quality"] = json!(quality);
+                    }
+                    return Ok(("images/generations", body));
                 }
                 let mut body =
                     json!({"model": model.id, "prompt":prompt, "response_format":"b64_json"});
@@ -573,7 +604,9 @@ impl ImageApi {
                 .filter(|u| u.is_object())
                 .and_then(|usage| match self {
                     Self::Radius => parse_radius_usage(usage, &model.cost),
-                    Self::Chat | Self::Direct => Some(parse_usage(usage, &model.cost, self)),
+                    Self::Chat | Self::Direct | Self::OpenAi => {
+                        Some(parse_usage(usage, &model.cost, self))
+                    }
                 });
         match self {
             Self::Chat => {
@@ -583,7 +616,13 @@ impl ImageApi {
                     .map(str::to_owned);
                 parse_chat_images(response)
             }
-            Self::Direct => parse_direct_images(response),
+            Self::OpenAi => {
+                if let Some(model) = response["model"].as_str().filter(|id| !id.is_empty()) {
+                    result.model = model.to_owned();
+                }
+                parse_direct_images(response, Some("image/png"))
+            }
+            Self::Direct => parse_direct_images(response, None),
             Self::Radius => {
                 result.response_id = response["responseId"]
                     .as_str()
@@ -685,7 +724,10 @@ fn parse_chat_images(response: &Value) -> Result<Vec<ImagesOutputContent>, Strin
     Ok(output)
 }
 
-fn parse_direct_images(response: &Value) -> Result<Vec<ImagesOutputContent>, String> {
+fn parse_direct_images(
+    response: &Value,
+    default_mime: Option<&str>,
+) -> Result<Vec<ImagesOutputContent>, String> {
     if let Some(error) = openrouter_error(&response["error"]) {
         return Err(error);
     }
@@ -701,6 +743,7 @@ fn parse_direct_images(response: &Value) -> Result<Vec<ImagesOutputContent>, Str
                     .as_str()
                     .map(str::trim)
                     .filter(|m| !m.is_empty())
+                    .or(default_mime)
                     .ok_or_else(|| "Provider returned an image without a media type".to_owned())?;
                 (mime_type, encoded)
             }
@@ -914,7 +957,7 @@ async fn send_with_retry(
 ) -> Result<ImageHttpResponse, ImageRequestError> {
     let max_retries = options.max_retries.unwrap_or(match api {
         ImageApi::Radius => 2,
-        ImageApi::Chat | ImageApi::Direct => 0,
+        ImageApi::Chat | ImageApi::Direct | ImageApi::OpenAi => 0,
     });
     let mut retry_index = 0;
 
@@ -1407,12 +1450,21 @@ fn parse_base64_data_url(url: &str) -> Option<(&str, &str)> {
 }
 
 fn parse_usage(raw: &Value, cost: &ImageModelCost, api: ImageApi) -> ImagesUsage {
+    let openai = matches!(api, ImageApi::OpenAi);
     let prompt_tokens = raw
-        .get("prompt_tokens")
+        .get(if openai {
+            "input_tokens"
+        } else {
+            "prompt_tokens"
+        })
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let cached_tokens = raw
-        .pointer("/prompt_tokens_details/cached_tokens")
+        .pointer(if openai {
+            "/input_tokens_details/cached_tokens"
+        } else {
+            "/prompt_tokens_details/cached_tokens"
+        })
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let cache_write_tokens = raw
@@ -1426,7 +1478,11 @@ fn parse_usage(raw: &Value, cost: &ImageModelCost, api: ImageApi) -> ImagesUsage
     };
     let input = prompt_tokens.saturating_sub(cache_read_tokens.saturating_add(cache_write_tokens));
     let output = raw
-        .get("completion_tokens")
+        .get(if openai {
+            "output_tokens"
+        } else {
+            "completion_tokens"
+        })
         .and_then(Value::as_u64)
         .unwrap_or(0);
     let mut usage = ImagesUsage {
@@ -1438,7 +1494,11 @@ fn parse_usage(raw: &Value, cost: &ImageModelCost, api: ImageApi) -> ImagesUsage
             .pointer("/completion_tokens_details/reasoning_tokens")
             .and_then(Value::as_u64),
         image_output: raw
-            .pointer("/completion_tokens_details/image_tokens")
+            .pointer(if openai {
+                "/output_tokens_details/image_tokens"
+            } else {
+                "/completion_tokens_details/image_tokens"
+            })
             .and_then(Value::as_u64),
         total_tokens: raw["total_tokens"].as_u64().unwrap_or_default().max(
             input
@@ -2094,6 +2154,46 @@ mod tests {
             body["image_config"],
             json!({"aspect_ratio": "16:9", "image_size": "2K"})
         );
+    }
+
+    #[tokio::test]
+    async fn vanora_images_request_png_and_accept_inline_output_without_media_type() {
+        let server = TestHttpServer::start(vec![TestResponse::json(&json!({
+            "model": "gpt-image-2-codex", "data": [{"b64_json":"QUJD"}],
+            "usage": {"input_tokens": 12, "output_tokens": 500, "input_tokens_details":{"cached_tokens": 2}}
+        }))]).await;
+        let mut model = model(&server.url);
+        model.provider = "vanora".into();
+        model.api = OPENAI_IMAGES_API.into();
+        let opts = ImagesOptions {
+            size: Some("1536x1024".into()),
+            quality: Some("high".into()),
+            ..options()
+        };
+        let result = generate_images_with_pi_credentials(&model, &context(), &opts).await;
+        assert_eq!(
+            result.stop_reason,
+            ImagesStopReason::Stop,
+            "{:?}",
+            result.error_message
+        );
+        let request = server.request(0);
+        assert_eq!(request.path, "/v1/images/generations");
+        assert_eq!(request.header("authorization"), Some("Bearer secret"));
+        assert_eq!(
+            request.body_json(),
+            json!({"model":"image-test","prompt":"draw a cat","size":"1536x1024","quality":"high","n":1,"output_format":"png"})
+        );
+        assert_eq!(result.model, "gpt-image-2-codex");
+        assert_eq!(
+            result.output,
+            vec![ImagesOutputContent::Image {
+                mime_type: "image/png".into(),
+                data: "QUJD".into()
+            }]
+        );
+        let usage = result.usage.unwrap();
+        assert_eq!((usage.input, usage.cache_read, usage.output), (10, 2, 500));
     }
 
     #[tokio::test]

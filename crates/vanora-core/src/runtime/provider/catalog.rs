@@ -489,7 +489,7 @@ const PROVIDER_LIST: &[ProviderSpec] = &[
         ],
         api_key_env: &["VANORA_DEV_API_KEY"],
         classifier_apis: &[],
-        image_apis: &[],
+        image_apis: &[crate::runtime::images::OPENAI_IMAGES_API],
     },
     ProviderSpec {
         id: "vercel-ai-gateway",

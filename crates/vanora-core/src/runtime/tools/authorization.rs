@@ -345,7 +345,10 @@ fn check_authorization(
         .collect::<Vec<_>>();
     let workspace_path = if patch_paths.is_some() {
         None
-    } else if matches!(call.name.as_str(), "read" | "write" | "edit") {
+    } else if matches!(
+        call.name.as_str(),
+        "read" | "write" | "edit" | "image_generate"
+    ) {
         call.input["path"]
             .as_str()
             .and_then(|path| workspace_relative(root, permissions, path))

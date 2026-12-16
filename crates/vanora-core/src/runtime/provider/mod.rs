@@ -111,7 +111,10 @@ pub use request::{
 pub(crate) use responses_websocket::ResponseInterrupt;
 pub(crate) use vanora_api::oauth_session_id as vanora_oauth_session_id;
 pub(crate) use vanora_api::refresh_catalog as refresh_vanora_catalog;
-pub(crate) use vanora_api::{ID as VANORA_PROVIDER_ID, account_model as vanora_account_model};
+pub(crate) use vanora_api::{
+    ID as VANORA_PROVIDER_ID, account_model as vanora_account_model,
+    image_models as vanora_image_models,
+};
 
 static HTTP_IDLE_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DEFAULT_HTTP_IDLE_TIMEOUT_MS);
 

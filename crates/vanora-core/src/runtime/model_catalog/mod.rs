@@ -392,6 +392,12 @@ pub fn static_image_models() -> &'static [ImagesModel] {
 /// Dynamic entries replace bundled entries with the same provider and ID in place;
 /// new dynamic entries are appended in stable provider and model ID order.
 pub fn image_models(provider: Option<&str>) -> Vec<ImagesModel> {
+    let mut vanora = if provider.is_none_or(|id| id == crate::runtime::provider::VANORA_PROVIDER_ID)
+    {
+        crate::runtime::provider::vanora_image_models(None)
+    } else {
+        Vec::new()
+    };
     let snapshots = dynamic_provider_snapshots()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -405,6 +411,7 @@ pub fn image_models(provider: Option<&str>) -> Vec<ImagesModel> {
         })
         .cloned()
         .collect::<Vec<_>>();
+    models.append(&mut vanora);
     let mut positions = models
         .iter()
         .enumerate()
@@ -511,6 +518,11 @@ pub fn replace_dynamic_provider_image_models(provider: &str, models: Vec<ImagesM
 
 /// Find an image model by exact provider and ID, preferring a dynamic entry.
 pub fn find_image_model(provider: &str, id: &str) -> Option<ImagesModel> {
+    if provider == crate::runtime::provider::VANORA_PROVIDER_ID {
+        return image_models(Some(provider))
+            .into_iter()
+            .find(|model| model.id == id);
+    }
     let snapshots = dynamic_provider_snapshots()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

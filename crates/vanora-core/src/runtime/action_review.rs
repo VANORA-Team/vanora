@@ -376,6 +376,7 @@ fn automatic_tool(name: &str) -> bool {
             | "write"
             | "edit"
             | crate::runtime::tools::APPLY_PATCH_TOOL_NAME
+            | "image_generate"
             | "web_search"
             | "web_fetch"
             | "agent"
@@ -390,7 +391,7 @@ impl Snapshot {
         // Only the following action-specific projections may reach a classifier.
         let details = match call.name.as_str() {
             "bash" => json!({"cargoWorkspaceTest": cargo_workspace_test(input).is_some()}),
-            "read" | "write" | "edit" | "grep" | "find" | "ls" => {
+            "read" | "write" | "edit" | "image_generate" | "grep" | "find" | "ls" => {
                 json!({"targetExtension": input["path"].as_str().and_then(safe_extension)})
             }
             "agent" | "workflow" => json!({

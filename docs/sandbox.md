@@ -73,11 +73,11 @@ exit status and retained output automatically.
 Only shell commands run inside the OS sandbox. Language servers run as the
 host user and request approval before starting in sandboxed sessions (see
 [lsp.md](lsp.md)). Shell network restrictions do not apply to `web_search`,
-`web_fetch`, MCP, or model requests.
+`web_fetch`, `image_generate`, MCP, or model requests.
 
 ### Protected paths
 
-- Sandboxed commands and the host-side `write`, `edit`, and `apply_patch` tools
+- Sandboxed commands and the host-side `write`, `edit`, `image_generate`, and `apply_patch` tools
   cannot write to `.git`. Other dotfiles, including `.env`, stay writable in a
   writable workspace; protect them with `denyWrite` when a project needs that.
 - `<workspace>/.vanora` is write-protected by default so sandboxed

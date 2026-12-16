@@ -8,6 +8,7 @@ mod edit;
 mod find;
 mod grep;
 pub(crate) mod host_coordination;
+mod image_generate;
 mod ls;
 mod read;
 mod registry;
@@ -738,6 +739,20 @@ where
                 reviewer,
             ))
             .await;
+        }
+        "image_generate" => {
+            return match Box::pin(image_generate::run(
+                &authorized,
+                root,
+                workspace,
+                subagent_config,
+                cancellation,
+            ))
+            .await
+            {
+                Ok(result) => finalize_tool_result(result),
+                Err(error) => error_result(format!("tool error: {error:#}")),
+            };
         }
         "web_fetch" => {
             return match Box::pin(web::fetch(&call.input, cancellation)).await {

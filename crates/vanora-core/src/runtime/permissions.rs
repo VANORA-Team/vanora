@@ -429,7 +429,7 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         | "request_permissions"
         | crate::runtime::html_preview::TOOL_NAME => ToolCapability::State,
         "workflow_directory" if input_action(input) == Some("read") => ToolCapability::ReadOnly,
-        "write" | "edit" | "workflow_directory" => ToolCapability::FileWrite,
+        "write" | "edit" | "image_generate" | "workflow_directory" => ToolCapability::FileWrite,
         name if name == crate::runtime::tools::APPLY_PATCH_TOOL_NAME => ToolCapability::FileWrite,
         "bash" => ToolCapability::Shell,
         "write_stdin" => {
@@ -695,7 +695,7 @@ impl RuleMatcher {
             "processstart" => parse_exec_prefix(argument)
                 .map(Self::ProcessStartPrefix)
                 .with_context(|| format!("permission rule {text:?}")),
-            "read" | "write" | "edit" => {
+            "read" | "write" | "edit" | "image_generate" => {
                 parse_path_rule(&tool.to_ascii_lowercase(), argument, text)
             }
             "applypatch" | "apply_patch" => {
@@ -723,7 +723,7 @@ impl RuleMatcher {
             }
             "mcp" => parse_mcp_rule(argument).with_context(|| format!("permission rule {text:?}")),
             _ => bail!(
-                "permission rule {text:?} names unsupported tool {tool:?}; expected Bash, ProcessStart, Read, Write, Edit, WebSearch, or Mcp"
+                "permission rule {text:?} names unsupported tool {tool:?}; expected Bash, ProcessStart, Read, Write, Edit, image_generate, WebSearch, or Mcp"
             ),
         }
     }
@@ -740,6 +740,7 @@ impl RuleMatcher {
                     || (tool == "process"
                         && (call.name.eq_ignore_ascii_case("bash")
                             || call.name.eq_ignore_ascii_case("write_stdin")))
+                    || (tool == "write" && call.name.eq_ignore_ascii_case("image_generate"))
                     // A multi-file patch is the same file-write capability as
                     // `write` and `edit`, so a rule naming either selects it
                     // instead of leaving a deny or ask rule blind to patches.
@@ -769,6 +770,7 @@ impl RuleMatcher {
             }
             Self::Path { tool, glob, .. } => {
                 let tool_matches = call.name.eq_ignore_ascii_case(tool)
+                    || (tool == "write" && call.name.eq_ignore_ascii_case("image_generate"))
                     || (matches!(tool.as_str(), "write" | "edit")
                         && call
                             .name
@@ -2296,7 +2298,7 @@ mod tests {
                 "{name}"
             );
         }
-        for name in ["write", "edit"] {
+        for name in ["write", "edit", "image_generate"] {
             assert_eq!(
                 classify_tool(name, &json!({})),
                 ToolCapability::FileWrite,

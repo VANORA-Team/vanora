@@ -19,7 +19,8 @@ use crate::runtime::{
     js_sandbox::output::BridgeReply,
     model_catalog::{classifier_models, image_models},
     provider::{
-        all_providers, configured_chat_models_with_config, provider_spec, resolve_provider_auth,
+        VANORA_PROVIDER_ID, all_providers, configured_chat_models_with_config, provider_spec,
+        resolve_provider_auth, vanora_image_models,
     },
 };
 
@@ -533,7 +534,12 @@ impl CodeModeModelRuntime {
                             }
                         }
                     } else {
-                        for model in image_models(Some(&provider)) {
+                        let images = if provider == VANORA_PROVIDER_ID {
+                            vanora_image_models(Some(&auth.api_key))
+                        } else {
+                            image_models(Some(&provider))
+                        };
+                        for model in images {
                             if apis.contains(&model.api.as_str()) {
                                 models.push(Self::model_json(
                                     serde_json::to_value(model)
@@ -789,7 +795,21 @@ impl CodeModeModelRuntime {
         options: Option<&Value>,
     ) -> Result<Value, String> {
         let (provider, id) = Self::model_ref(model)?;
-        let model = image_models(Some(provider))
+        let kind = self
+            .config
+            .provider_kind(provider)
+            .map_err(|error| format!("{error:#}"))?
+            .ok_or_else(|| format!("Unknown provider: {provider}"))?;
+        let auth = self.resolve_auth(provider, kind).await?;
+        if !auth.configured {
+            return Err(format!("Provider is not configured: {provider}"));
+        }
+        let images = if provider == VANORA_PROVIDER_ID {
+            vanora_image_models(Some(&auth.api_key))
+        } else {
+            image_models(Some(provider))
+        };
+        let model = images
             .into_iter()
             .find(|model| model.id == id)
             .ok_or_else(|| {
@@ -822,17 +842,11 @@ impl CodeModeModelRuntime {
                 "Provider {provider} does not support image model {id}"
             ));
         }
-        let kind = self
-            .config
-            .provider_kind(provider)
-            .map_err(|error| format!("{error:#}"))?
-            .ok_or_else(|| format!("Unknown provider: {provider}"))?;
-        let auth = self.resolve_auth(provider, kind).await?;
-        if !auth.configured {
-            return Err(format!("Provider is not configured: {provider}"));
-        }
         Self::validate_images_context(context)?;
         let (aspect_ratio, size) = Self::parse_generate_images_options(options)?;
+        let quality = options
+            .and_then(|opts| opts["quality"].as_str())
+            .map(str::to_owned);
         let context: ImagesContext = serde_json::from_value(context.clone())
             .map_err(|error| format!("models.generateImages() invalid context: {error}"))?;
         let options = ImagesOptions {
@@ -848,6 +862,7 @@ impl CodeModeModelRuntime {
                 .map(Duration::from_millis),
             aspect_ratio,
             size,
+            quality,
             cancellation: Some(self.cancellation.clone()),
             ..ImagesOptions::default()
         };
