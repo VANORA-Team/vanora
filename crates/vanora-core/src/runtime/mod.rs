@@ -183,8 +183,8 @@ pub use model_scope::{
     ModelScopeDiagnostic, ModelScopeDiagnosticCode, ResolvedModelScope, ScopedModel,
     ScopedModelDefaults, resolve_model_scope, scoped_model_patterns,
 };
-pub(crate) use model_selection::apply_thinking_selection;
 pub use model_selection::{PersistedModelSelection, persisted_model_selection};
+pub(crate) use model_selection::{UnavailableModel, apply_thinking_selection};
 pub use notification::{
     TaskCompletionNotification, TaskCompletionNotificationMode, TaskCompletionOutcome,
     notify_task_completion, task_completion_notification,
@@ -254,6 +254,7 @@ pub(crate) use session_config::{
     DEFAULT_RETRY_BASE_DELAY_MS, DEFAULT_RETRY_MAX_AGENT_DELAY_MS, DEFAULT_RETRY_MAX_RETRIES,
     RuntimeProviderOverrides, SubagentConfig, permission_axes_for_config,
 };
+pub(crate) use session_history::project_history_page;
 pub use session_history::{SessionHistoryPage, session_history_page};
 pub use session_model::{
     ModelCycleDirection, ModelSpeed, PendingSwitchHandle, SessionModelCatalog, ThinkingSelection,
@@ -276,6 +277,7 @@ pub use session_search::{
     search_session_history_cached, search_session_history_filtered, validate_session_search_query,
 };
 pub use session_title::{PendingSessionTitleUsage, SessionTitle, SessionTitleSource};
+pub(crate) use session_tree::run_config_for_selection;
 pub use session_tree::{
     NavigateTreeOptions, NavigateTreeResult, SessionForkPosition, SessionForkResult,
     SessionForkSelectionError, SessionForkTarget, prepare_session_fork,

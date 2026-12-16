@@ -423,6 +423,7 @@ pub async fn serve_inner(
             "/v2/sessions/{session_id}",
             patch(rename_saved_session).delete(delete_saved_session),
         )
+        .route("/v2/sessions/{session_id}/model", put(change_saved_model))
         .route(
             "/v2/sessions/{session_id}/archive",
             put(archive_session).delete(restore_session),
@@ -828,6 +829,46 @@ struct RenameSavedSessionRequest {
     name: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SavedModelRequest {
+    provider: String,
+    model_id: String,
+    expected_leaf: Option<EntryId>,
+}
+
+async fn change_saved_model(
+    State(state): State<ServerState>,
+    Path(raw_id): Path<String>,
+    headers: HeaderMap,
+    Json(request): Json<SavedModelRequest>,
+) -> Result<StatusCode, SessionHttpError> {
+    let principal = authenticate_host(&headers, &state)?;
+    let id = authorize_http_session_id(&principal, &raw_id)?;
+    if authorized_task_session(&state, &principal, id)
+        .await?
+        .is_some()
+    {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    if request.provider.trim().is_empty() || request.model_id.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+    state
+        .sessions
+        .change_saved_model(
+            id,
+            request.expected_leaf,
+            request.provider,
+            request.model_id,
+            Arc::clone(&state.grants),
+            &principal,
+        )
+        .await?;
+    mutex_lock(&state.saved_sessions).invalidate(id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn rename_saved_session(
     State(state): State<ServerState>,
     Path(raw_id): Path<String>,
@@ -1185,7 +1226,26 @@ pub(crate) async fn read_http_session_snapshot(
     recent_limit: Option<NonZeroUsize>,
 ) -> Result<Response, SessionHttpError> {
     let principal = authenticate(&headers, &state)?;
-    let session = attach_http_session(&state, &principal, &raw_session_id).await?;
+    let session = match attach_http_session(&state, &principal, &raw_session_id).await {
+        Ok(session) => session,
+        Err(SessionHttpError::Access(SessionAccessError::Failed(error))) => {
+            if let Some(limit) = recent_limit
+                && let Some(model) = error.downcast_ref::<crate::runtime::UnavailableModel>()
+                && !matches!(principal, AuthenticatedPrincipal::Grant { .. })
+            {
+                let id = authorize_http_session_id(&principal, &raw_session_id)?;
+                if authorized_task_session(&state, &principal, id)
+                    .await?
+                    .is_none()
+                {
+                    return session_history::model_recovery(&state, &principal, id, limit, model)
+                        .await;
+                }
+            }
+            return Err(SessionHttpError::Access(SessionAccessError::Failed(error)));
+        }
+        Err(error) => return Err(error),
+    };
     let snapshot = session.snapshot_with_history_limit(recent_limit).await;
     // A grant can expire or be revoked while the worker is producing data.
     recheck_session_grant(&principal, session.session_id(), &state.grants)?;

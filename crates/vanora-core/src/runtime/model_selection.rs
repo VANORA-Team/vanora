@@ -381,6 +381,16 @@ pub(crate) fn merge_provider_request_options(
     merged
 }
 
+/// A missing provider, credential or catalog entry can be repaired by choosing
+/// another model. Network and storage failures must retain their own errors.
+#[derive(Debug, thiserror::Error)]
+#[error("{reason} {provider}/{model_id}")]
+pub(crate) struct UnavailableModel {
+    reason: &'static str,
+    pub provider: String,
+    pub model_id: String,
+}
+
 pub(crate) async fn configured_model_for_selection(
     model_config: &ModelConfig,
     provider_id: &str,
@@ -389,9 +399,14 @@ pub(crate) async fn configured_model_for_selection(
     base_url: Option<&str>,
     allow_generic_api_key: bool,
 ) -> Result<(ProviderKind, ModelRecord, ResolvedProviderAuth)> {
+    let unavailable = |reason| UnavailableModel {
+        reason,
+        provider: provider_id.to_owned(),
+        model_id: model_id.to_owned(),
+    };
     let provider = model_config
         .provider_kind(provider_id)?
-        .with_context(|| format!("unknown Vanora provider {provider_id:?}"))?;
+        .ok_or_else(|| unavailable("Unknown provider for"))?;
     // Account-specific models may only be present in the authenticated catalog.
     let configured = provider::configured_chat_models_with_auth_policy(
         Some(provider),
@@ -406,12 +421,12 @@ pub(crate) async fn configured_model_for_selection(
     let available = configured
         .into_iter()
         .next()
-        .with_context(|| format!("No API key for {provider_id}/{model_id}"))?;
+        .ok_or_else(|| unavailable("No API key for"))?;
     let model = available
         .models
         .into_iter()
         .find(|candidate| candidate.id == model_id)
-        .with_context(|| format!("Model not found: {provider_id}/{model_id}"))?;
+        .ok_or_else(|| unavailable("Model not found:"))?;
     let api = model.api.parse::<ProviderApi>()?;
     if !available.provider.chat_apis().contains(&api) {
         anyhow::bail!("provider {provider_id} does not use chat API {api}");

@@ -138,6 +138,14 @@ pub async fn restore_session_run_config_with_auth(
     let Some(selection) = persisted_model_selection(snapshot)? else {
         return inherited_run_config(base, refresh_inherited_auth).await;
     };
+    run_config_for_selection(base, selection, refresh_inherited_auth).await
+}
+
+pub(crate) async fn run_config_for_selection(
+    base: &RunConfig,
+    selection: PersistedModelSelection,
+    refresh_inherited_auth: bool,
+) -> Result<RunConfig> {
     let same_provider = base.provider.id() == selection.provider;
     // The session header records the effective API. A startup model outside
     // the catalog can infer that API from the provider default.

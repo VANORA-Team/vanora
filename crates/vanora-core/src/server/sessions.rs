@@ -1841,6 +1841,61 @@ impl SessionManager {
         .map_err(SessionAccessError::Failed)?
     }
 
+    /// Validate the replacement with the same provider credentials used by
+    /// cold attachment. A running session must use the live set_model RPC.
+    pub(crate) async fn change_saved_model(
+        &self,
+        id: SessionId,
+        expected_leaf: Option<EntryId>,
+        provider: String,
+        model_id: String,
+        grants: Arc<SessionGrantStore>,
+        principal: &crate::server::access::AuthenticatedPrincipal,
+    ) -> std::result::Result<(), super::SessionHttpError> {
+        use super::SessionHttpError;
+        use axum::http::StatusCode;
+
+        let selection = crate::runtime::PersistedModelSelection {
+            provider: provider.clone(),
+            model_id: model_id.clone(),
+            api: None,
+            from_model_change: true,
+        };
+        crate::runtime::run_config_for_selection(
+            &self.base_run_config(),
+            selection,
+            self.refresh_provider_auth,
+        )
+        .await
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        let gate = self.supervisor.attach_gate(id).lock_owned().await;
+        super::http::recheck_session_grant(principal, id, &grants)?;
+        super::http::ensure_active_saved_session(self, id)?;
+        if self.supervisor.get(id).is_some() {
+            return Err(SessionHttpError::Access(SessionAccessError::InUse(id)));
+        }
+        let store = self.store.clone();
+        // Keep the attachment gate until the write finishes even if the phone disconnects.
+        let changed = tokio::task::spawn_blocking(move || {
+            let _gate = gate;
+            store.change_saved_model(
+                id,
+                expected_leaf,
+                json!({"provider": provider, "modelId": model_id}),
+            )
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|error| match error {
+            SessionError::WriterBusy(_) => SessionHttpError::Access(SessionAccessError::InUse(id)),
+            other => super::http::saved_session_access_error(other.into()),
+        })?;
+        if !changed {
+            return Err(StatusCode::CONFLICT.into());
+        }
+        Ok(())
+    }
+
     /// Rename a saved session without starting a worker for a closed conversation.
     pub(crate) async fn rename_saved_session(
         &self,

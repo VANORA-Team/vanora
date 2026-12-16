@@ -27,7 +27,7 @@ pub fn session_history_page(
     project_history_page(&branch, max_entries, max_entry_bytes)
 }
 
-pub(super) fn project_history_page(
+pub(crate) fn project_history_page(
     branch: &[&SessionEntry],
     max_entries: NonZeroUsize,
     max_entry_bytes: usize,

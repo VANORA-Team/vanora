@@ -20,6 +20,39 @@ use super::{
 
 pub(super) use crate::protocol::TARGET_SESSION_HISTORY_PAGE_BYTES as TARGET_PAGE_BYTES;
 
+/// Keep the authorized recent branch visible without starting a worker or
+/// sending inactive branches to the client. The leaf guards the subsequent PUT.
+pub(super) async fn model_recovery(
+    state: &ServerState,
+    principal: &super::access::AuthenticatedPrincipal,
+    id: crate::runtime::SessionId,
+    limit: NonZeroUsize,
+    model: &crate::runtime::UnavailableModel,
+) -> Result<Response, SessionHttpError> {
+    let recovery = read_saved_http_session(state, principal, id, move |snapshot| {
+        let branch = snapshot
+            .active_branch()
+            .map_err(|error| saved_session_access_error(error.into()))?;
+        let page = crate::runtime::project_history_page(&branch, limit, TARGET_PAGE_BYTES)
+            .map_err(|error| saved_session_access_error(SessionAccessError::Failed(error)))?;
+        Ok((snapshot.active_leaf, page))
+    })
+    .await?;
+    let code = "session_model_unavailable";
+    Ok((
+        StatusCode::CONFLICT,
+        [(header::CACHE_CONTROL, "no-store"), (axum::http::HeaderName::from_static(super::http::SESSION_ERROR_CODE_HEADER), code)],
+        Json(serde_json::json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "error": {"code": code, "message": "Choose another model to resume this session", "retryable": false},
+            "recovery": {
+                "sessionId": id, "leaf": recovery.0, "entries": recovery.1.entries,
+                "model": {"provider": model.provider, "id": model.model_id},
+            }
+        })),
+    ).into_response())
+}
+
 #[derive(Deserialize)]
 pub(super) struct RecentHistoryQuery {
     limit: Option<usize>,

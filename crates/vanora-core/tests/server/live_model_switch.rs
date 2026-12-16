@@ -36,6 +36,81 @@ const CYCLE_SECOND_MODEL: &str = "openai/gpt-6-astra";
 const WAIT: Duration = Duration::from_secs(10);
 
 #[tokio::test]
+async fn recover_unavailable_saved_model_before_attaching() {
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let model = ModelStub::start([completion("Continued.")]).await;
+    let store = SessionStore::project(directory.path());
+    let id = common::saved_session(&store, directory.path(), "removed-model");
+    let leaf = store.load(id).unwrap().active_leaf.unwrap();
+    let server = TestServer::start(directory.path(), model.config(directory.path())).await;
+    let client = reqwest::Client::new();
+    let url = format!("{}/v2/sessions/{id}", server.url);
+    let recover = |model_id: &str| {
+        client
+            .put(format!("{url}/model"))
+            .bearer_auth(OWNER_TOKEN)
+            .json(&json!({
+                "provider": PROVIDER, "modelId": model_id, "expectedLeaf": leaf,
+            }))
+            .send()
+    };
+    let snapshot = || {
+        client
+            .get(format!("{url}/snapshot/recent"))
+            .bearer_auth(OWNER_TOKEN)
+            .send()
+    };
+    let cold = snapshot().await.unwrap();
+    assert_eq!(cold.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        cold.headers()["x-vanora-error-code"],
+        "session_model_unavailable"
+    );
+    let body: Value = cold.json().await.unwrap();
+    assert_eq!(body["recovery"]["model"]["id"], "removed-model");
+    assert_eq!(body["recovery"]["leaf"], leaf.to_string());
+    assert_eq!(body["recovery"]["entries"][0]["id"], leaf.to_string());
+    assert!(!recover("missing").await.unwrap().status().is_success());
+    assert_eq!(store.load(id).unwrap().active_leaf, Some(leaf));
+    assert_eq!(
+        recover(SECOND_MODEL).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        recover(FIRST_MODEL).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    let restored: Value = snapshot().await.unwrap().json().await.unwrap();
+    assert_eq!(restored["state"]["model"]["id"], SECOND_MODEL);
+    assert_eq!(restored["entries"][0]["id"], leaf.to_string());
+    let (mut writer, mut reader) = server
+        .peer()
+        .connect_session(&id.to_string())
+        .await
+        .unwrap()
+        .into_parts();
+    prompt(&mut writer, &mut reader, "next", "Continue").await;
+    let settled = receive(&mut reader, "continued run", |record| match record {
+        RpcOutputRecord::SessionEvent(event) if event.event["type"] == "session_settled" => {
+            Some(event)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(settled.event["success"], true, "{}", settled.event);
+    let requests = model.take_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["model"], SECOND_MODEL);
+    assert!(
+        requests[0]["messages"]
+            .to_string()
+            .contains("Saved test history")
+    );
+    drop((writer, reader));
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn switching_models_during_a_run_uses_the_new_model_and_persists_the_change() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
     let model = ModelStub::start([completion("First answer."), completion("Second answer.")]).await;

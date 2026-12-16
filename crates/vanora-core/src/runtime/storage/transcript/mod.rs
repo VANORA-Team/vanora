@@ -1659,6 +1659,25 @@ impl SessionStore {
         Ok(snapshot)
     }
 
+    /// Commit a model change only if the branch the user reviewed is still active.
+    pub(crate) fn change_saved_model(
+        &self,
+        id: SessionId,
+        expected_leaf: Option<EntryId>,
+        data: Value,
+    ) -> Result<bool, SessionError> {
+        let _writer = self.try_session_writer(id)?;
+        let _lock = self.lock(id, LockKind::Exclusive)?;
+        let mut snapshot = self.load_unlocked(id)?;
+        if snapshot.active_leaf != expected_leaf {
+            return Ok(false);
+        }
+        let on_disk = OnDiskSessionState::capture(&snapshot);
+        snapshot.push_entry("model_change".into(), data);
+        self.persist_with_on_disk(&snapshot, Some(&on_disk))?;
+        Ok(true)
+    }
+
     /// Append an entry to the active branch and atomically persist the updated
     /// session. The returned entry's parent is the prior active leaf.
     pub fn append(
