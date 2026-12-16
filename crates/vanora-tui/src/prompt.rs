@@ -330,16 +330,14 @@ pub(crate) fn prompt_selection_columns(
     line_index: usize,
 ) -> Option<(usize, usize)> {
     let graphemes = prompt.graphemes(true).collect::<Vec<_>>();
-    let (first, last) = selection.ordered();
-    let last = last.min(graphemes.len());
-    let first = first.min(last);
     let mut start: Option<usize> = None;
     let mut end = 0usize;
-    for (index, grapheme) in graphemes.iter().enumerate().take(last).skip(first) {
+    for index in selection.range(&graphemes) {
+        let grapheme = graphemes[index];
         let Some(&(row, column)) = layout.cursor_positions.get(index) else {
             continue;
         };
-        if row != line_index {
+        if row != line_index || grapheme == "\n" {
             continue;
         }
         let width = prompt_grapheme_width(grapheme);

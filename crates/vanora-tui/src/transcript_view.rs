@@ -538,13 +538,19 @@ pub(crate) struct PromptSelection {
 }
 
 impl PromptSelection {
-    /// The two ends ordered low-to-high.
-    pub(crate) fn ordered(&self) -> (usize, usize) {
-        if self.anchor <= self.cursor {
-            (self.anchor, self.cursor)
+    /// A drag includes the grapheme under each endpoint. A point past the last cell of a
+    /// line lands on its newline or the end of the prompt and adds no character.
+    pub(crate) fn range(&self, graphemes: &[&str]) -> std::ops::Range<usize> {
+        let start = self.anchor.min(self.cursor).min(graphemes.len());
+        let last = self.anchor.max(self.cursor).min(graphemes.len());
+        let end = if !self.dragged {
+            start
+        } else if last < graphemes.len() && graphemes[last] != "\n" {
+            last + 1
         } else {
-            (self.cursor, self.anchor)
-        }
+            last
+        };
+        start..end
     }
 }
 

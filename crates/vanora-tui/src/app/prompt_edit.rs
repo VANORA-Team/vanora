@@ -366,7 +366,7 @@ impl App {
             .prompt_selection
             .as_mut()
             .expect("the prompt selection was checked above");
-        let changed = selection.cursor != index;
+        let changed = !selection.dragged || selection.cursor != index;
         selection.cursor = index;
         selection.dragged = true;
         changed
@@ -394,10 +394,8 @@ impl App {
     pub(crate) fn selected_prompt_text(&self) -> Option<String> {
         let selection = self.prompt_selection?;
         let graphemes = self.prompt.graphemes(true).collect::<Vec<_>>();
-        let (first, last) = selection.ordered();
-        let first = first.min(graphemes.len());
-        let last = last.min(graphemes.len());
-        (first < last).then(|| graphemes[first..last].concat())
+        let range = selection.range(&graphemes);
+        (!range.is_empty()).then(|| graphemes[range].concat())
     }
 
     pub(crate) fn move_prompt_cursor_to_line_start(&mut self) {

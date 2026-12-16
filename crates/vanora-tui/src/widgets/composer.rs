@@ -1429,14 +1429,18 @@ fn input_rows(
         let label = label(line_index, visible_row, scroll);
         let line = sanitize_single_line(line);
         let line_width = display_width(&line);
-        let (spans, cursor_width) = if line_index == layout.cursor_row {
+        let selected = selection.and_then(|(prompt, selection)| {
+            prompt_selection_columns(prompt, layout, selection, line_index)
+        });
+        // Reverse video would swap the selection background out of the pressed cell.
+        let cursor_selected =
+            selected.is_some_and(|(start, end)| (start..=end).contains(&layout.cursor_column));
+        let (spans, cursor_width) = if line_index == layout.cursor_row && !cursor_selected {
             render_prompt_line_with_fake_cursor(&line, layout.cursor_column, style)
         } else {
             (vec![text::span(style, line)], 0)
         };
-        let spans = match selection.and_then(|(prompt, selection)| {
-            prompt_selection_columns(prompt, layout, selection, line_index)
-        }) {
+        let spans = match selected {
             Some((start, end)) => highlight_selection_columns(text::line(spans), start, end).spans,
             None => spans,
         };

@@ -1052,56 +1052,36 @@ fn editor_mouse_press_and_drag_selects_prompt_text() {
     let mut app = test_app();
     app.state = RunState::Editing;
     app.copy_on_select = true;
-    app.set_prompt("hello world".to_owned());
+    app.set_prompt("0123456789\n甲乙丙丁".to_owned());
     let (_, drawn) = draw_rows(&app, &tabs, 80, 24);
     let editor = drawn
         .editor_input
-        .expect("the editing frame reports its input rows");
+        .expect("the editing frame has input rows");
+    let left = u16::try_from(editor.padding).unwrap();
+    let selected = theme::bg("selectedBg").bg.unwrap();
 
-    let press = mouse_event(
-        MouseEventKind::Down(MouseButton::Left),
-        editor.first_row,
-        u16::try_from(editor.padding).expect("the padding fits a column"),
-    );
-    app.begin_prompt_selection(editor, press);
-    assert_eq!(app.cursor, 0, "the press places the cursor at its cell");
-    assert_eq!(
-        app.prompt_selection,
-        Some(PromptSelection {
-            anchor: 0,
-            cursor: 0,
-            dragged: false,
-        })
-    );
-
-    let drag = mouse_event(
-        MouseEventKind::Drag(MouseButton::Left),
-        editor.first_row,
-        u16::try_from(editor.padding + 5).expect("the column fits"),
-    );
-    assert!(app.apply_prompt_selection_drag(editor, drag));
-    assert_eq!(
-        app.prompt_selection,
-        Some(PromptSelection {
-            anchor: 0,
-            cursor: 5,
-            dragged: true,
-        })
-    );
-    assert_eq!(app.selected_prompt_text().as_deref(), Some("hello"));
-    assert_eq!(
-        app.apply_prompt_selection_release().as_deref(),
-        Some("hello")
-    );
-    assert_eq!(
-        app.prompt_selection,
-        Some(PromptSelection {
-            anchor: 0,
-            cursor: 5,
-            dragged: true,
-        }),
-        "the copy leaves the selection highlighted"
-    );
+    for (line, from, to, expected) in [
+        (0, 2, 6, "23456"),
+        // Drag backwards from the second cell of 丙 to the first cell of 乙.
+        (1, 5, 2, "乙丙"),
+        (0, 8, 12, "89"),
+    ] {
+        let row = editor.first_row + line;
+        let press = mouse_event(MouseEventKind::Down(MouseButton::Left), row, left + from);
+        app.begin_prompt_selection(editor, press);
+        assert!(app.apply_prompt_selection_drag(editor, left_drag(row, left + to)));
+        assert_eq!(
+            app.apply_prompt_selection_release().as_deref(),
+            Some(expected)
+        );
+        let frame = draw_frame_buffer(&app, &tabs, 80, 24);
+        let highlighted: String = (0..80)
+            .map(|column| &frame[(column, row)])
+            .filter(|cell| cell.bg == selected && !cell.modifier.contains(Modifier::REVERSED))
+            .map(|cell| cell.symbol())
+            .collect();
+        assert_eq!(highlighted, expected);
+    }
 }
 
 #[test]
@@ -1162,7 +1142,7 @@ fn prompt_selection_stays_highlighted_when_copy_on_select_is_off() {
     app.set_prompt("hello world".to_owned());
     let selection = PromptSelection {
         anchor: 0,
-        cursor: 5,
+        cursor: 4,
         dragged: true,
     };
     app.prompt_selection = Some(selection);
@@ -1186,7 +1166,7 @@ fn ctrl_x_copies_the_prompt_selection_only_when_copy_on_select_is_off() {
     app.set_prompt("hello world".to_owned());
     let selection = PromptSelection {
         anchor: 0,
-        cursor: 5,
+        cursor: 4,
         dragged: true,
     };
     let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
