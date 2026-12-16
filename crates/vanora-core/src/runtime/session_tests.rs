@@ -398,6 +398,7 @@ mod session_initialization_tests {
             ),
             response(
                 &[
+                    json!({"type":"tool_use","id":"malformed","name":"tool_call","input":{}}),
                     json!({"type":"tool_use","id":"checklist","name":"tool_call","input":{"name":"todo","arguments":{"todos":[]}}}),
                 ],
                 "tool_use",
@@ -419,6 +420,7 @@ mod session_initialization_tests {
         let mut session = AgentSession::create(config.clone(), store.clone())?;
         let id = session.session_id().context("saved session ID")?;
         let mut early_rejected = false;
+        let mut malformed_rejected = false;
         let mut checklist_executed = false;
         session
             .prompt("Find the checklist tool.".into(), &mut |event| {
@@ -431,6 +433,12 @@ mod session_initialization_tests {
                 {
                     match id.as_str() {
                         "early" => early_rejected = is_error && content.contains("tool_search"),
+                        // An empty envelope names what the call left out, so the model can
+                        // correct it on the next attempt.
+                        "malformed" => {
+                            malformed_rejected =
+                                is_error && content.contains("tool_call needs name and arguments")
+                        }
                         "checklist" => checklist_executed = !is_error,
                         _ => {}
                     }
@@ -441,6 +449,7 @@ mod session_initialization_tests {
         // The tool a search found is offered from the next request on, not in the
         // turn that searched for it.
         assert!(early_rejected);
+        assert!(malformed_rejected);
         assert!(checklist_executed);
         let initial = answers.request_body(0);
         assert!(

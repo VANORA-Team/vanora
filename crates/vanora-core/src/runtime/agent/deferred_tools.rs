@@ -130,8 +130,17 @@ impl Discovery {
         let fields = call
             .input
             .as_object()
-            .context("Expected name and arguments")?;
-        ensure!(fields.len() == 2, "Expected only name and arguments");
+            .context("tool_call expects a JSON object with name and arguments")?;
+        // Name what the call left out. A model that sent an empty or partial envelope can fix it
+        // on the next attempt, while "expected only name and arguments" reads as a surplus.
+        let missing: Vec<&str> = ["name", "arguments"]
+            .into_iter()
+            .filter(|field| !fields.contains_key(*field))
+            .collect();
+        if !missing.is_empty() {
+            bail!("tool_call needs {}", missing.join(" and "));
+        }
+        ensure!(fields.len() == 2, "tool_call takes only name and arguments");
         let name = fields
             .get("name")
             .and_then(Value::as_str)
