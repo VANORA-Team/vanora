@@ -4723,11 +4723,7 @@ pub(crate) fn open_model_picker(app: &mut App) {
         app.current_model_value.as_deref(),
         app.default_model_value.as_deref(),
     );
-    picker.selected = app
-        .current_model_value
-        .as_deref()
-        .and_then(|current| picker.filtered_position(current))
-        .unwrap_or(0);
+    picker.focus_preferred_model(app);
     app.model_picker_scope = scope;
     app.model_picker = Some(picker);
     app.cancel_prompt_autocomplete();
@@ -4738,11 +4734,13 @@ pub(crate) fn open_model_picker(app: &mut App) {
 
 /// Save the picker's selected `provider/model` as the user's `defaultModel` setting.
 pub(crate) fn save_default_model_value(app: &mut App, settings_path: &Path, value: &str) {
-    app.default_model_value = Some(value.to_owned());
     let saved = preferences::persist_nested_value(settings_path, &["defaultModel"], json!(value));
     let label = model_value_label(value);
     app.status = match saved {
-        Ok(()) => format!("Default model: {label}"),
+        Ok(()) => {
+            app.default_model_value = Some(value.to_owned());
+            format!("Default model: {label}")
+        }
         Err(error) => format!(
             "Default model: {label} · settings save failed: {}",
             sanitize_terminal_text(&format!("{error:#}"))

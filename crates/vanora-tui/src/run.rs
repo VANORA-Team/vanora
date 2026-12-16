@@ -965,6 +965,9 @@ async fn run_with_args(
         let mut store = vanora_settings
             .session_store()
             .context("locate the session store")?;
+        // A resumed model belongs to the restored tab. Only launch options constrain new tabs.
+        let explicit_model = args.model.is_some();
+        let explicit_provider = args.provider.is_some() || env::var_os("VANORA_PROVIDER").is_some();
         let mut resumed_snapshot = None;
         if let Some(id) = args.resume {
             // One read serves the working directory, the model selection, and the transcript the
@@ -1072,16 +1075,6 @@ async fn run_with_args(
                 }
             }
         }
-        // The saved default only applies to the automatic selection; an explicit --provider,
-        // --model, VANORA_PROVIDER, or a resumed session's model wins over it.
-        let configured_default_model = if args.provider.is_none()
-            && args.model.is_none()
-            && env::var_os("VANORA_PROVIDER").is_none()
-        {
-            vanora_settings.default_model.clone()
-        } else {
-            None
-        };
         let provider_name = args
             .provider
             .clone()
@@ -1172,7 +1165,8 @@ async fn run_with_args(
                 )
                 .await?;
                 if requested_provider.is_none()
-                    && configured_default_model
+                    && vanora_settings
+                        .default_model
                         .as_deref()
                         .is_some_and(|default| default.starts_with("vanora/"))
                     && !candidates
@@ -1200,11 +1194,8 @@ async fn run_with_args(
                     .iter()
                     .flat_map(|provider| provider.models.iter().cloned())
                     .collect::<Vec<_>>();
-                let selected = select_configured_default_model(
-                    &candidates,
-                    configured_default_model.as_deref(),
-                )
-                .or_else(|| vanora_core::runtime::select_configured_chat_model(&candidates));
+                let selected =
+                    vanora_core::runtime::select_host_chat_model(&candidates, &vanora_settings);
                 match selected {
                     Some((selected_provider, selected_model)) => {
                         let auth = vanora_core::runtime::apply_configured_model_auth(
@@ -1362,7 +1353,6 @@ async fn run_with_args(
                 }
             });
         }
-        let session_defaults = vanora_settings.session_defaults_for_model(provider.id(), &model);
         let project_agent_dir = tool_dir.join(".vanora").join("agents");
         let agent_user_dir = user_agent_dir()?;
         let mut plugin_manager = PluginManager::empty();
@@ -1504,7 +1494,6 @@ async fn run_with_args(
             prompt_templates,
             skills,
             scoped_models,
-            session_defaults,
             task_completion_notification_mode: vanora_settings.task_completion_notification_mode,
             settings: Arc::new(vanora_settings.clone()),
         };
@@ -1536,7 +1525,11 @@ async fn run_with_args(
                 };
                 (session, Some(transcript), prompts)
             }
-            None => (settings.create_session()?, None, Vec::new()),
+            None => (
+                settings.create_session(settings.run_config())?,
+                None,
+                Vec::new(),
+            ),
         };
         session.set_plugins(Arc::clone(&settings.plugins));
         let tab = Tab::new(NewTabParams {
@@ -1563,6 +1556,8 @@ async fn run_with_args(
                 scoped_model_options,
                 keymap,
                 signed_out,
+                explicit_provider,
+                explicit_model,
                 cli_plugins: (!args.no_plugins).then(|| args.plugins.clone()),
                 closing_sessions: Arc::default(),
                 pending_sessions: Arc::default(),

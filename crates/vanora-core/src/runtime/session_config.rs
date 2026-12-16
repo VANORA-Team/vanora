@@ -349,21 +349,53 @@ pub fn select_host_chat_model<'a>(
     &'a crate::runtime::ConfiguredProviderModels,
     &'a crate::runtime::ModelRecord,
 )> {
-    let preferred = settings
-        .default_provider
-        .as_deref()
-        .zip(settings.default_model.as_deref())
-        .and_then(|(provider_id, model_id)| {
-            let provider = providers
-                .iter()
-                .find(|entry| entry.provider.id() == provider_id)?;
-            let model = provider.models.iter().find(|model| model.id == model_id)?;
-            Some((provider, model))
-        });
+    let find = |provider_id: &str, model_id: &str| {
+        let provider = providers
+            .iter()
+            .find(|entry| entry.provider.id() == provider_id)?;
+        let model = provider.models.iter().find(|model| model.id == model_id)?;
+        Some((provider, model))
+    };
+    let preferred = settings.default_model.as_deref().and_then(|value| {
+        // The picker saves a qualified value. Separate settings can also name a model
+        // whose own ID contains slashes, so keep the original ID for that lookup.
+        if let Some((provider, model)) = value.split_once('/')
+            && let Some(selected) = find(provider, model)
+        {
+            return Some(selected);
+        }
+        if let Some(provider) = settings.default_provider.as_deref() {
+            return find(provider, value);
+        }
+        let (provider, _) = crate::runtime::select_configured_chat_model(providers)?;
+        find(provider.provider.id(), value)
+    });
     preferred.or_else(|| crate::runtime::select_configured_chat_model(providers))
 }
 
 impl RunConfig {
+    /// Resolve a saved preference for a new session, retaining the startup configuration
+    /// if the preferred model is no longer available or does not match the requested API.
+    pub async fn with_preferred_model(self, provider: &str, model: &str) -> anyhow::Result<Self> {
+        if self.provider.id() == provider && self.model == model {
+            return Ok(self);
+        }
+        let selection = crate::runtime::PersistedModelSelection {
+            provider: provider.to_owned(),
+            model_id: model.to_owned(),
+            api: None,
+            from_model_change: false,
+        };
+        match crate::runtime::run_config_for_selection(&self, selection, false).await {
+            Ok(config) if self.api.is_none() || self.api == config.api => Ok(config),
+            Ok(_) => Ok(self),
+            Err(error) if error.is::<crate::runtime::model_selection::UnavailableModel>() => {
+                Ok(self)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Resolve an authenticated startup model for a host originally started without credentials.
     /// A host that still has no usable provider can continue accepting credential administration.
     pub async fn select_model_after_sign_in(

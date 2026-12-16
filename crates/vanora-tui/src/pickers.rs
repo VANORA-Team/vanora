@@ -139,6 +139,17 @@ impl ModelPicker {
             .iter()
             .position(|index| self.items[*index].value == value)
     }
+
+    pub(crate) fn focus_preferred_model(&mut self, app: &App) {
+        self.selected = [
+            app.default_model_value.as_deref(),
+            app.current_model_value.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|value| self.filtered_position(value))
+        .unwrap_or(0);
+    }
 }
 
 /// The model picker's list scope: every authenticated model, or only the session's scoped models.

@@ -65,7 +65,6 @@ pub(crate) struct SessionSettings {
     pub(crate) prompt_templates: Arc<PromptTemplates>,
     pub(crate) skills: Arc<SkillCatalog>,
     pub(crate) scoped_models: Vec<vanora_core::runtime::ScopedModel>,
-    pub(crate) session_defaults: SessionDefaults,
     pub(crate) task_completion_notification_mode: TaskCompletionNotificationMode,
     pub(crate) settings: Arc<VanoraSettings>,
 }
@@ -116,8 +115,7 @@ impl SessionSettings {
         }
     }
 
-    pub(crate) fn create_session(&self) -> Result<AgentSession> {
-        let mut config = self.run_config();
+    pub(crate) fn create_session(&self, mut config: RunConfig) -> Result<AgentSession> {
         if config.thinking_selection == ThinkingSelection::Unspecified
             && let Some(level) = self
                 .settings
@@ -125,10 +123,11 @@ impl SessionSettings {
         {
             config.thinking_selection = level;
         }
-        let mut session = AgentSession::create(
-            config.with_session_defaults(self.session_defaults),
-            self.store.clone(),
-        )?;
+        let defaults = self
+            .settings
+            .session_defaults_for_model(config.provider.id(), &config.model);
+        let mut session =
+            AgentSession::create(config.with_session_defaults(defaults), self.store.clone())?;
         session.set_settings(Arc::clone(&self.settings));
         session.set_plugins(Arc::clone(&self.plugins));
         session.set_prompt_templates(Arc::clone(&self.prompt_templates));
@@ -155,6 +154,8 @@ pub(crate) struct LocalSessionMode {
     pub(crate) keymap: keymap::KeymapCell,
     /// Whether `settings` holds the signed-out placeholder from startup.
     pub(crate) signed_out: bool,
+    pub(crate) explicit_model: bool,
+    pub(crate) explicit_provider: bool,
     pub(crate) cli_plugins: Option<Vec<PathBuf>>,
     pub(crate) closing_sessions: Arc<ClosingLocalSessions>,
     pub(crate) pending_sessions: Arc<PendingLocalSessions>,
@@ -604,6 +605,8 @@ impl LocalSessionMode {
                 VanoraSettings::read_for_user(config_dir)
             };
             let defaults = Arc::make_mut(&mut settings.settings);
+            defaults.default_provider = current.default_provider;
+            defaults.default_model = current.default_model;
             defaults.default_thinking_level = current.default_thinking_level;
             defaults.model_thinking_levels = current.model_thinking_levels;
             settings.mcp = load_local_mcp_config(&settings.tool_dir, trusted, &settings.plugins)?;
@@ -723,13 +726,31 @@ impl SessionMode {
             Self::Local(local) => {
                 let workspace = local_workspace.unwrap_or(&local.settings.tool_dir);
                 let settings = local.settings_for_workspace(workspace).await?;
+                let mut config = settings.run_config();
+                if !local.signed_out
+                    && !local.explicit_model
+                    && let Some((provider, model)) = settings
+                        .settings
+                        .default_model
+                        .as_deref()
+                        .and_then(default_model_identity)
+                {
+                    let provider = provider
+                        .or(settings.settings.default_provider.as_deref())
+                        .unwrap_or(local.provider.id());
+                    if !local.explicit_provider || provider == local.provider.id() {
+                        config = config.with_preferred_model(provider, model).await?;
+                    }
+                }
+                let changed =
+                    config.provider.id() != local.provider.id() || config.model != local.model;
                 let mut params = NewTabParams {
                     id,
-                    session: settings.create_session()?,
+                    provider: config.provider.clone(),
+                    api: if changed { config.api } else { local.api },
+                    model: config.model.clone(),
+                    session: settings.create_session(config)?,
                     settings,
-                    provider: local.provider.clone(),
-                    api: local.api,
-                    model: local.model.clone(),
                     model_autocomplete_items: local.model_autocomplete_items.clone(),
                     thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
                     scoped_model_options: local.scoped_model_options.clone(),
@@ -737,7 +758,12 @@ impl SessionMode {
                     event_tx,
                 };
                 if !local.signed_out {
-                    return Ok(Tab::new(params));
+                    let info = changed.then(|| params.session.model_info()).transpose()?;
+                    let mut tab = Tab::new(params);
+                    if let Some(info) = info {
+                        tab.app.update_model_info(&info);
+                    }
+                    return Ok(tab);
                 }
 
                 // A login in another tab or process may have updated the credential store.
@@ -751,13 +777,11 @@ impl SessionMode {
                     |warning| warnings.push(warning),
                 )
                 .await?;
-                let default_model = preferences::default_model(&theme::settings_path());
-                let selected =
-                    select_configured_default_model(&providers, default_model.as_deref())
-                        .or_else(|| vanora_core::runtime::select_configured_chat_model(&providers))
-                        .map(|(provider, model)| {
-                            format!("{}/{}", provider.provider.id(), model.id)
-                        });
+                let selected = vanora_core::runtime::select_host_chat_model(
+                    &providers,
+                    &params.settings.settings,
+                )
+                .map(|(provider, model)| format!("{}/{}", provider.provider.id(), model.id));
                 for record in providers.into_iter().flat_map(|provider| provider.models) {
                     params
                         .model_autocomplete_items
@@ -1171,36 +1195,6 @@ pub(crate) const SIGNED_OUT_MODEL_LABEL: &str = vanora_core::runtime::SIGNED_OUT
 /// What a signed-out tab says when it opens and when it holds a prompt back.
 pub(crate) const SIGNED_OUT_STATUS: &str =
     "Not signed in · run /login to sign in to a provider, or set a provider API key and restart";
-
-/// Prefer the configured `defaultModel` over Pi's initial-model pick when it names an
-/// authenticated model. A bare model ID keeps the provider Pi's resolver selected.
-pub(crate) fn select_configured_default_model<'a>(
-    providers: &'a [ConfiguredProviderModels],
-    default_model: Option<&str>,
-) -> Option<(&'a ConfiguredProviderModels, &'a ModelRecord)> {
-    let (provider_filter, model_id) = default_model_identity(default_model?)?;
-    match provider_filter {
-        Some(provider_id) => providers.iter().find_map(|provider| {
-            (provider.provider.id() == provider_id)
-                .then(|| {
-                    provider
-                        .models
-                        .iter()
-                        .find(|model| model.id == model_id)
-                        .map(|model| (provider, model))
-                })
-                .flatten()
-        }),
-        None => {
-            let (provider, _) = vanora_core::runtime::select_configured_chat_model(providers)?;
-            provider
-                .models
-                .iter()
-                .find(|model| model.id == model_id)
-                .map(|model| (provider, model))
-        }
-    }
-}
 
 pub(crate) fn restore_session_model_selection(
     args: &mut Args,

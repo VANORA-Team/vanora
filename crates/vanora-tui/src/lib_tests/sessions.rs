@@ -1515,6 +1515,8 @@ fn local_session_mode(workspace: &Path, store: &SessionStore, model: &str) -> Se
         scoped_model_options: Vec::new(),
         keymap: keymap::KeymapCell::new(None),
         signed_out: false,
+        explicit_provider: false,
+        explicit_model: false,
         cli_plugins: None,
         closing_sessions: Arc::default(),
         pending_sessions: Arc::default(),
@@ -1547,11 +1549,44 @@ fn local_session_mode(workspace: &Path, store: &SessionStore, model: &str) -> Se
             prompt_templates: Arc::new(PromptTemplates::default()),
             skills: Arc::new(SkillCatalog::default()),
             scoped_models: Vec::new(),
-            session_defaults: SessionDefaults::default(),
             task_completion_notification_mode: TaskCompletionNotificationMode::default(),
             settings: Arc::new(VanoraSettings::default()),
         },
     }))
+}
+
+// The picker write alone cannot tell whether a running TUI uses it for the next session.
+#[tokio::test]
+async fn saved_model_applies_to_new_tabs_without_changing_resumed_sessions() -> Result<()> {
+    widgets::init_test_theme();
+    let workspace = tempfile::tempdir()?;
+    let root = workspace.path();
+    let store = SessionStore::project(root);
+    let mode = local_session_mode(root, &store, "gpt-6.3-astra");
+    let mut app = test_app();
+    save_default_model_value(&mut app, &root.join("settings.json"), "openai/gpt-4o-mini");
+
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    let tab = mode.create_tab(1, None, events).await?;
+    let (model, _) = tab
+        .session_reader
+        .as_ref()
+        .unwrap()
+        .active_model_selection()?
+        .unwrap();
+    let displayed = tab.app.current_model_value.clone();
+    shutdown_tab(tab, &mut receiver, &mut VecDeque::new()).await;
+    assert_eq!(model["id"], "gpt-4o-mini");
+    assert_eq!(displayed.as_deref(), Some("openai/gpt-4o-mini"));
+
+    let original = store.create(vanora_core::runtime::SessionMetadata::new(json!({
+        "provider": "openai", "api": "openai-responses", "model": "gpt-6.3-astra", "cwd": root,
+    })))?;
+    let resumed = mode
+        .load_resumed_session(SessionResumeTarget::Id(original.id), None)
+        .await?;
+    assert_eq!(resumed.session.model_info()?["id"], "gpt-6.3-astra");
+    Ok(())
 }
 
 #[tokio::test]

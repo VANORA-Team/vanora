@@ -3501,11 +3501,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     app.current_model_value.as_deref(),
                     app.default_model_value.as_deref(),
                 );
-                picker.selected = app
-                    .current_model_value
-                    .as_deref()
-                    .and_then(|current| picker.filtered_position(current))
-                    .unwrap_or(0);
+                picker.focus_preferred_model(app);
             }
             app.model_picker = Some(picker);
             return Action::None;

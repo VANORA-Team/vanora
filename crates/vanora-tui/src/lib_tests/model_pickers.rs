@@ -845,15 +845,29 @@ fn saving_the_model_picker_default_writes_default_model() {
     std::fs::write(&path, r#"{"theme":"light"}"#).unwrap();
 
     let mut app = test_app();
-    save_default_model_value(&mut app, &path, "test-provider/model-1");
+    save_default_model_value(&mut app, &path, "openai/team/model-1");
     assert_eq!(
         app.default_model_value.as_deref(),
-        Some("test-provider/model-1")
+        Some("openai/team/model-1")
     );
 
     let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(value["defaultModel"], "test-provider/model-1");
+    assert_eq!(value["defaultModel"], "openai/team/model-1");
     assert_eq!(value["theme"], "light");
+
+    let providers = [vanora_core::runtime::ConfiguredProviderModels {
+        provider: "openai".parse().unwrap(),
+        models: vanora_core::runtime::model_catalog::parse_provider_catalog(
+            "openai",
+            json!([{"id":"other", "api":"openai-responses"}, {"id":"team/model-1", "api":"openai-responses"}]),
+        )
+        .unwrap(),
+        auth: Default::default(),
+    }];
+    let settings = VanoraSettings::read_for_user(directory.path());
+    let (_, selected) =
+        vanora_core::runtime::select_host_chat_model(&providers, &settings).unwrap();
+    assert_eq!(selected.id, "team/model-1");
 }
 
 #[test]
@@ -923,9 +937,16 @@ fn model_picker_tab_toggles_scope_when_scoped_models_exist() {
     };
     assert_eq!(selected(&app).as_deref(), Some("anthropic/claude"));
 
+    // The default is outside the scope. It should gain focus only when visible.
+    let directory = tempfile::tempdir().unwrap();
+    save_default_model_value(
+        &mut app,
+        &directory.path().join("settings.json"),
+        "google/gemini",
+    );
     handle_key(&mut app, key(KeyCode::Tab), 80);
     assert_eq!(app.model_picker_scope, ModelScope::All);
-    assert_eq!(selected(&app).as_deref(), Some("anthropic/claude"));
+    assert_eq!(selected(&app).as_deref(), Some("google/gemini"));
 
     handle_key(&mut app, key(KeyCode::Tab), 80);
     assert_eq!(app.model_picker_scope, ModelScope::Scoped);
