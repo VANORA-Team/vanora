@@ -2317,6 +2317,18 @@ pub(crate) mod branch_navigation_tests {
             session.goal_state().current().unwrap().status,
             GoalStatus::Active
         );
+        session
+            .apply_goal_action(&json!({"action":"pause"}))
+            .unwrap();
+        assert!(
+            session
+                .apply_goal_action(&json!({"action":"resume"}))
+                .is_err()
+        );
+        assert_eq!(
+            session.goal_state().current().unwrap().status,
+            GoalStatus::Paused
+        );
     }
 
     #[tokio::test]

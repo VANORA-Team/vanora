@@ -21,6 +21,7 @@ impl App {
             self.goal_confirmation = None;
         }
         if snapshot
+            && !self.plan_active
             && !self.goal_state_received
             && !self.is_view_only()
             && let Some(goal) = goal.filter(|goal| goal.status.resumable())
@@ -334,11 +335,11 @@ impl App {
                 permission_preset,
                 permission,
             } => {
+                self.plan_active = plan_active;
                 if let Some((goal, todos)) = goal_and_todos {
                     self.update_goal_state(goal, true);
                     self.todo_state = todos;
                 }
-                self.plan_active = plan_active;
                 if permission_preset.is_some() {
                     self.permission_preset = permission_preset;
                 }

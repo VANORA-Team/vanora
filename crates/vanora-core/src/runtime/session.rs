@@ -2286,8 +2286,11 @@ impl AgentSession {
             .tool_workspace
             .local_root()
             .map(crate::runtime::goal_files::GoalFiles::new);
-        self.goal
-            .apply_user_action(input, files.as_ref(), &mut |state| {
+        self.goal.apply_session_action(
+            input,
+            files.as_ref(),
+            self.permission.plan.is_active(),
+            &mut |state| {
                 append_session_entry_with_trigger(
                     self.persistence.as_ref(),
                     &self.read_snapshot,
@@ -2296,7 +2299,8 @@ impl AgentSession {
                     true,
                 )?;
                 Ok(())
-            })
+            },
+        )
     }
 
     /// Return this conversation's serializable TODO list.

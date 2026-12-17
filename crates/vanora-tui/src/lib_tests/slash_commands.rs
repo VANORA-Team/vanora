@@ -1535,6 +1535,14 @@ fn restored_goal_offers_resume_once_and_dismisses_an_outdated_confirmation() {
         permission_preset: None,
         permission: None,
     };
+    let mut planning = test_app_with_active_goal();
+    planning.handle_worker_event(UiEvent::AgentState {
+        goal_and_todos: Some((app.goal_state.clone(), TodoState::default())),
+        plan_active: true,
+        permission_preset: None,
+        permission: None,
+    });
+    assert!(planning.goal_confirmation.is_none());
     for status in [
         GoalStatus::Active,
         GoalStatus::Completed,

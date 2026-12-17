@@ -21,8 +21,8 @@ Lifecycle states are `active`, `paused`, `blocked`, `usage_limited`,
 `budget_limited`, and `completed`. When a run settles with an `active` goal and
 no queued user input, the runtime starts another turn via a hidden developer
 message containing the objective, audit counters, and remaining token budget.
-Plan mode suppresses automatic continuation, and interrupting a run pauses the
-goal.
+Plan mode suppresses automatic continuation. Exit with `/plan off` before
+running `/goal resume`.
 
 A paused goal waits for `/goal resume` before continuing automatically. New
 user requests follow the session's current tool permissions during the pause.
@@ -175,8 +175,8 @@ Concurrent updates that race with an open edit or confirmation are rejected.
 Editing keeps the goal ID, token usage, and elapsed time. A completed goal reopens
 and clears its completion evidence, while editing a `paused`, `blocked`, or
 `usage_limited` goal keeps that state until resumed. Reopening a session in one
-of those states offers to resume it. An exhausted token budget persists across
-edits and resumes. If the budget is exhausted when a
+of those states offers to resume it outside plan mode. An exhausted token
+budget persists across edits and resumes. If the budget is exhausted when a
 goal is complete, raise it before reopening the goal. A failed resume keeps
 the completion evidence.
 

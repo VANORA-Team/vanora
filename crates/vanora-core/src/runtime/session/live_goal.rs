@@ -43,12 +43,32 @@ pub fn goal_action_starts_run(input: &Value) -> bool {
     )
 }
 
+impl GoalState {
+    pub(super) fn apply_session_action(
+        &mut self,
+        input: &Value,
+        files: Option<&crate::runtime::goal_files::GoalFiles>,
+        plan_active: bool,
+        persist: &mut dyn FnMut(&GoalState) -> Result<()>,
+    ) -> Result<GoalActionResult> {
+        if plan_active && input["action"] == "resume" {
+            anyhow::bail!("Exit plan mode with /plan off before resuming the goal.");
+        }
+        let mut result = self.apply_user_action(input, files, persist)?;
+        if plan_active && goal_action_starts_run(input) && self.active().is_some() {
+            result.message.push_str(" Automatic work waits for plan mode to end. Run /plan off and /goal resume to continue.");
+        }
+        Ok(result)
+    }
+}
+
 type GoalReply = Box<dyn FnOnce(Result<GoalActionResult>) -> Result<()> + Send>;
 
 /// Goal commands serviced by the foreground run while it waits for model or tool work.
 #[derive(Default)]
 pub struct SessionGoalControl {
     files: Option<crate::runtime::goal_files::GoalFiles>,
+    plan_active: bool,
     pending: Mutex<std::collections::VecDeque<(Value, GoalReply)>>,
     ready: tokio::sync::Notify,
     revision: std::sync::atomic::AtomicU64,
@@ -151,7 +171,8 @@ impl SessionGoalControl {
                 return Ok(());
             };
             let previous = goal.current().cloned();
-            let mut result = goal.apply_user_action(&input, self.files.as_ref(), persist);
+            let mut result =
+                goal.apply_session_action(&input, self.files.as_ref(), self.plan_active, persist);
             // An active goal can be waiting for a retry. Resume wakes that request
             // even when there is no goal state change to persist.
             if let Some((id, wake)) = pending_retry
@@ -213,6 +234,7 @@ impl AgentSession {
     /// Accept goal commands for the lifetime of this foreground run.
     pub fn begin_live_goals(&mut self) -> Arc<SessionGoalControl> {
         let control = Arc::new(SessionGoalControl {
+            plan_active: self.permission.plan.is_active(),
             files: self
                 .tool_workspace
                 .local_root()
