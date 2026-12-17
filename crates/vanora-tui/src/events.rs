@@ -77,6 +77,10 @@ pub(crate) enum UiEvent {
         std::result::Result<hosts::PairingInvite, String>,
         Option<tokio::sync::watch::Sender<()>>,
     ),
+    HostInvitationEnded {
+        code: String,
+        result: std::result::Result<(), String>,
+    },
     RelayPairingPending {
         invitation_id: String,
         device: Option<vanora_core::remote::relay::RelayPendingDevice>,

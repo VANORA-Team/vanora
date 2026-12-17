@@ -68,6 +68,7 @@ pub(crate) struct HostInvitation {
     code: String,
     qr: Option<PairingQr>,
     relay: Option<Box<RelayApproval>>,
+    monitor: Option<tokio::sync::watch::Sender<()>>,
 }
 
 struct RelayApproval {
@@ -75,7 +76,6 @@ struct RelayApproval {
     admin: RemotePeer,
     pending: Option<RelayPendingDevice>,
     responding: bool,
-    _monitor: Option<tokio::sync::watch::Sender<()>>,
 }
 
 pub(crate) enum HostPicker {
@@ -102,6 +102,7 @@ pub(crate) enum HostPicker {
     StartingHost(HostTransport),
     HostError(HostTransport, String),
     ShowInvitation(HostInvitation),
+    InvitationEnded(HostTransport),
     WorkspaceLoading {
         host: Arc<str>,
     },
@@ -237,6 +238,7 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
         } else if matches!(
             picker,
             HostPicker::ShowInvitation(_)
+                | HostPicker::InvitationEnded(_)
                 | HostPicker::Invitation { .. }
                 | HostPicker::HostError(..)
         ) {
@@ -377,11 +379,21 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
             _ => {}
         },
         HostPicker::ShowInvitation(invitation) => match key.code {
-            KeyCode::Char('c' | 'C') => {
+            KeyCode::Char('c' | 'C')
+                if invitation
+                    .relay
+                    .as_ref()
+                    .is_none_or(|relay| relay.pending.is_none()) =>
+            {
                 return Some(Action::CopyPairingInvitation(
                     invitation.transport,
                     invitation.code.clone(),
                 ));
+            }
+            KeyCode::Char('d' | 'D') => {
+                if let Some(monitor) = &invitation.monitor {
+                    let _ = monitor.send(());
+                }
             }
             KeyCode::Char('r' | 'R') => return Some(Action::StartHost(invitation.transport)),
             KeyCode::Enter | KeyCode::Backspace
@@ -394,10 +406,12 @@ pub(crate) fn handle_picker_key(app: &mut App, key: KeyEvent) -> Option<Action> 
             }
             _ => {}
         },
-        HostPicker::HostError(transport, _) if matches!(key.code, KeyCode::Char('r' | 'R')) => {
+        HostPicker::InvitationEnded(transport) | HostPicker::HostError(transport, _)
+            if matches!(key.code, KeyCode::Char('r' | 'R')) =>
+        {
             return Some(Action::StartHost(*transport));
         }
-        HostPicker::HostError(..) => {}
+        HostPicker::InvitationEnded(_) | HostPicker::HostError(..) => {}
         HostPicker::Pairing
         | HostPicker::Switching { .. }
         | HostPicker::ConfirmRestart { .. }
@@ -836,6 +850,10 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
             "text",
             &format!("Creating pairing code · {}…", transport.name()),
         )),
+        HostPicker::InvitationEnded(_) => {
+            rows.push(row("text", "This pairing code is no longer active."));
+            rows.push(row("dim", "R generate a new code · Esc back"));
+        }
         HostPicker::HostError(transport, error) => {
             rows.push(row(
                 "accent",
@@ -954,6 +972,7 @@ pub(crate) fn review_pending_workspace(app: &mut App, pending: Box<session::Pend
 
 pub(crate) fn begin_hosting(
     start_host: StartHost,
+    local_pairing_admin: LocalPairingAdmin,
     transport: HostTransport,
     requester: &mut Tab,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
@@ -969,59 +988,110 @@ pub(crate) fn begin_hosting(
         let result = start_host(transport, directory)
             .await
             .map_err(|error| format!("{error:#}"));
-        let relay = match &result {
-            Ok(PairingInvite::Relay { invitation, admin }) => {
-                Some((invitation.id.clone(), admin.clone()))
+        let (code, admin, relay_id) = match &result {
+            Ok(PairingInvite::Lan(pairing)) => (
+                pairing.pairing_code.to_string(),
+                local_pairing_admin(),
+                None,
+            ),
+            Ok(PairingInvite::Relay { invitation, admin }) => (
+                invitation.code.clone(),
+                Ok(admin.clone()),
+                Some(invitation.id.clone()),
+            ),
+            Err(_) => {
+                let _ =
+                    event_tx.send((id, UiEvent::HostInvitationCreated(transport, result, None)));
+                return;
             }
-            _ => None,
         };
-        let (monitor, watcher) = match &relay {
-            Some(_) => {
-                let (monitor, watcher) = tokio::sync::watch::channel(());
-                (Some(monitor), Some(watcher))
-            }
-            None => (None, None),
-        };
+        let (monitor, mut watcher) = tokio::sync::watch::channel(());
         if event_tx
             .send((
                 id,
-                UiEvent::HostInvitationCreated(transport, result, monitor),
+                UiEvent::HostInvitationCreated(transport, result, Some(monitor)),
             ))
             .is_err()
         {
             return;
         }
-        if let Some(((invitation_id, admin), mut watcher)) = relay.zip(watcher) {
-            let poll = async {
-                let mut previous = None;
-                let mut interval = tokio::time::interval(Duration::from_secs(1));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    interval.tick().await;
-                    if let Ok(device) = admin.pending_relay_pairing(Some(&invitation_id)).await
-                        && device != previous
+        let ended = |result| {
+            let _ = event_tx.send((
+                id,
+                UiEvent::HostInvitationEnded {
+                    code: code.clone(),
+                    result,
+                },
+            ));
+        };
+        let (Ok(admin), Ok(pairing_code)) =
+            (admin, vanora_core::remote::LanPairingCode::parse(&code))
+        else {
+            ended(Err("Could not monitor the pairing code".into()));
+            return;
+        };
+        let mut previous = None;
+        let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let poll = async {
+            loop {
+                interval.tick().await;
+                let active = admin.pairing_code_active(&pairing_code).await;
+                let Some(invitation_id) = &relay_id else {
+                    if matches!(active, Ok(false)) {
+                        break;
+                    }
+                    continue;
+                };
+                // Relay withdraws the code before asking for approval. Keep the
+                // decision controls until Core has resolved that request.
+                let Ok(device) = admin.pending_relay_pairing(Some(invitation_id)).await else {
+                    continue;
+                };
+                if device.is_none() && (previous.is_some() || matches!(active, Ok(false))) {
+                    break;
+                }
+                if device != previous {
+                    previous = device.clone();
+                    if event_tx
+                        .send((
+                            id,
+                            UiEvent::RelayPairingPending {
+                                invitation_id: invitation_id.clone(),
+                                device,
+                            },
+                        ))
+                        .is_err()
                     {
-                        previous = device.clone();
-                        if event_tx
-                            .send((
-                                id,
-                                UiEvent::RelayPairingPending {
-                                    invitation_id: invitation_id.clone(),
-                                    device,
-                                },
-                            ))
-                            .is_err()
-                        {
-                            break;
-                        }
+                        break;
                     }
                 }
-            };
-            tokio::select! {
-                _ = watcher.changed() => {}
-                _ = tokio::time::timeout(Duration::from_secs(INVITE_TTL_SECONDS), poll) => {}
             }
+        };
+        tokio::select! {
+            changed = watcher.changed() => {
+                // Leaving the panel stops monitoring. Only an explicit revoke cancels the code.
+                if changed.is_ok() {
+                    ended(admin.revoke_pairing_code(&pairing_code).await
+                        .map_err(|error| format!("Could not revoke pairing code: {error:#}")));
+                }
+            }
+            _ = tokio::time::timeout(Duration::from_secs(INVITE_TTL_SECONDS), poll) => ended(Ok(())),
         }
+    });
+}
+
+pub(crate) fn finish_invitation(app: &mut App, code: String, result: Result<(), String>) {
+    let Some(HostPicker::ShowInvitation(invite)) = &app.host_picker else {
+        return;
+    };
+    if invite.code != code {
+        return;
+    }
+    let transport = invite.transport;
+    app.host_picker = Some(match result {
+        Ok(()) => HostPicker::InvitationEnded(transport),
+        Err(error) => HostPicker::HostError(transport, sanitize_terminal_text(&error)),
     });
 }
 
@@ -1039,6 +1109,7 @@ pub(crate) fn finish_hosting(
                 name: pairing.invitation.name,
                 qr: PairingQr::new(&code),
                 code,
+                monitor,
                 relay: None,
             }
         }
@@ -1047,12 +1118,12 @@ pub(crate) fn finish_hosting(
             name: invitation.name,
             qr: PairingQr::new(&invitation.code),
             code: invitation.code,
+            monitor,
             relay: Some(Box::new(RelayApproval {
                 id: invitation.id,
                 admin,
                 pending: None,
                 responding: false,
-                _monitor: monitor,
             })),
         },
     });
@@ -1135,7 +1206,7 @@ pub(crate) fn finish_relay_decision(
     if let Some(relay) = relay_approval(app).filter(|relay| relay.id == invitation_id) {
         relay.responding = false;
         if result.is_ok() {
-            relay.pending = None;
+            app.host_picker = Some(HostPicker::InvitationEnded(HostTransport::Relay));
         }
         let status = match result {
             Ok(true) => "Relay device approved".to_owned(),
@@ -1163,30 +1234,10 @@ pub(crate) fn draw_invitation(app: &App, frame: &mut Frame) -> bool {
             theme::fg("accent"),
         ),
     );
-    paint_line(
-        frame,
-        1,
-        Line::raw(format!(
-            "Single use · Expires after {} minutes",
-            INVITE_TTL_SECONDS / 60
-        )),
-    );
-    paint_line(
-        frame,
-        2,
-        Line::styled(
-            format!("Pairing code  {}", invite.code),
-            theme::fg("accent"),
-        ),
-    );
-    paint_line(
-        frame,
-        3,
-        Line::styled("C copy code · R regenerate · Esc back", theme::fg("dim")),
-    );
     if let Some(relay) = &invite.relay
         && let Some(device) = &relay.pending
     {
+        paint_line(frame, 1, Line::raw("Code claimed · Awaiting approval"));
         // Keep the device and its controls visible even in a short terminal.
         let prompt_row = usize::from(area.height.saturating_sub(2).min(5));
         let name = sanitize_terminal_text(&device.name);
@@ -1209,6 +1260,30 @@ pub(crate) fn draw_invitation(app: &App, frame: &mut Frame) -> bool {
         paint_flash(frame, app);
         return true;
     }
+    paint_line(
+        frame,
+        1,
+        Line::raw(format!(
+            "Single use · Expires after {} minutes",
+            INVITE_TTL_SECONDS / 60
+        )),
+    );
+    paint_line(
+        frame,
+        2,
+        Line::styled(
+            format!("Pairing code  {}", invite.code),
+            theme::fg("accent"),
+        ),
+    );
+    paint_line(
+        frame,
+        3,
+        Line::styled(
+            "C copy · D revoke · R regenerate · Esc back",
+            theme::fg("dim"),
+        ),
+    );
     let qr_row = 5;
     let qr = invite
         .qr
@@ -2074,6 +2149,20 @@ mod tests {
         assert!(
             matches!(action, Some(Action::CopyPairingInvitation(HostTransport::Lan, copied)) if copied == code)
         );
+        finish_invitation(&mut app, "replaced code".into(), Ok(()));
+        assert_pairing_qr(&app, code);
+        finish_invitation(&mut app, code.into(), Ok(()));
+        assert!(matches!(
+            app.host_picker,
+            Some(HostPicker::InvitationEnded(_))
+        ));
+        assert!(matches!(
+            handle_picker_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE)
+            ),
+            Some(Action::StartHost(HostTransport::Lan))
+        ));
     }
 
     #[test]
@@ -2114,10 +2203,17 @@ mod tests {
                 .chunks(80)
                 .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
                 .collect::<Vec<_>>();
-            assert!(rows.iter().any(|row| row.contains(code)));
+            assert!(!rows.iter().any(|row| row.contains(code)));
             assert!(rows.iter().any(|row| row.contains("fixture-device")));
             assert!(rows.iter().any(|row| row.contains("Backspace decline")));
         }
+        assert!(matches!(
+            handle_picker_key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE)
+            ),
+            Some(Action::None)
+        ));
         for (key, approve) in [(KeyCode::Enter, true), (KeyCode::Backspace, false)] {
             assert!(matches!(
                 handle_picker_key(&mut app, KeyEvent::new(key, KeyModifiers::NONE)),

@@ -151,6 +151,9 @@ impl App {
                     list.update(*update);
                 }
             }
+            UiEvent::HostInvitationEnded { code, result } => {
+                hosts::finish_invitation(self, code, result);
+            }
             UiEvent::RelayPairingPending {
                 invitation_id,
                 device,

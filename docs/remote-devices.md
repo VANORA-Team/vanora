@@ -86,8 +86,11 @@ both paths.
 The host shows one 96-bit base32 code (20 characters without padding, often
 grouped 4-4-4-4-4) and a QR encoding `VANORA-LAN:<IP>:<port>:<code>` or
 the code itself. Split IP and port from the right for IPv6. The code lasts
-five minutes. Issuing a replacement or successful redemption invalidates
-it on both routes.
+five minutes. Issuing a replacement, revoking the code or accepting a
+pairing request invalidates it on both routes, including while a Relay
+request awaits approval. The owner can revoke the advertised code with
+`DELETE /v2/lan/advertised-invitations/{locator}`. A stale locator leaves
+any newer invitation intact.
 
 - For a typed code, find `<locator>._vanora-pair._tcp.local.`. `locator` is
   lowercase unpadded base32 of the first ten bytes of

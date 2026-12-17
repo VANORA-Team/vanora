@@ -170,10 +170,6 @@ async fn decide(
         };
         let pending = invite.pending.take().expect("matching pending device");
         if !decision.approve {
-            state
-                .grants
-                .connection()?
-                .execute("DELETE FROM lan_invitation", [])?;
             advertised.clear();
             *active = None;
         }
@@ -205,19 +201,32 @@ async fn pair(
     }
     let digest = token_digest(challenge);
     let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
-    let (deadline, approval, fingerprint) = {
-        let mut active = mutex_lock(&discovery.relay.active);
-        let invite = active
-            .as_mut()
-            .filter(|invite| {
-                !invite.started
-                    && invite.deadline > Instant::now()
-                    && fixed_digest_equal(&invite.challenge, &digest)
-            })
-            .ok_or(StatusCode::UNAUTHORIZED)?;
-        let fingerprint = request
-            .verify(challenge)
-            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let grants = Arc::clone(&state.grants);
+    let claim = Arc::clone(&discovery);
+    let challenge = challenge.to_owned();
+    let (deadline, approval, fingerprint) = blocking(move || {
+        let mut advertised = mutex_lock(&claim.state);
+        let mut active = mutex_lock(&claim.relay.active);
+        let Some(invite) = active.as_mut().filter(|invite| {
+            !invite.started
+                && invite.deadline > Instant::now()
+                && fixed_digest_equal(&invite.challenge, &digest)
+        }) else {
+            return Ok(None);
+        };
+        let Ok(fingerprint) = request.verify(&challenge) else {
+            return Ok(None);
+        };
+        // Consume the shared credential before prompting. Another controller may
+        // already have downloaded the LAN invitation and can still submit it.
+        if grants.connection()?.execute(
+            "DELETE FROM lan_invitation WHERE slot = 1 AND expires_ms > ?1",
+            [super::now_ms()?],
+        )? != 1
+        {
+            return Ok(None);
+        }
+        advertised.withdraw();
         invite.started = true;
         let mut approval = None;
         if !invite.auto_approve {
@@ -225,15 +234,17 @@ async fn pair(
             invite.pending = Some(PendingApproval {
                 device: RelayPendingDevice {
                     id: Uuid::new_v4().to_string(),
-                    name: name.clone(),
+                    name: request.device_name.trim().to_owned(),
                     fingerprint: fingerprint.clone(),
                 },
                 reply,
             });
             approval = Some(receiver);
         }
-        (invite.deadline, approval, fingerprint)
-    };
+        Ok(Some((invite.deadline, approval, fingerprint)))
+    })
+    .await?
+    .ok_or(StatusCode::UNAUTHORIZED)?;
     if let Some(approval) = approval {
         let allowed = tokio::time::timeout_at(deadline, approval)
             .await
@@ -255,13 +266,6 @@ async fn pair(
         };
         let mut connection = state.grants.connection()?;
         let transaction = connection.transaction()?;
-        if transaction.execute(
-            "DELETE FROM lan_invitation WHERE slot = 1 AND expires_ms > ?1",
-            [super::now_ms()?],
-        )? != 1
-        {
-            return Ok(None);
-        }
         let device = insert_device(&transaction, name)?;
         transaction.execute(
             "INSERT INTO relay_paired_devices VALUES (?1, ?2)",

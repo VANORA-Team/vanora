@@ -38,10 +38,12 @@ settings API may still require confirmation when you change a switch.
    Signing out removes automatic trust and leaves manual pairings intact.
 2. For manual pairing, choose **Pair a device…**. Leave the input empty and
    press Enter to display this computer's code and QR. Enter the code on the
-   controller or scan the QR. The same code works once, expires after five
-   minutes and is replaced when you press **R**. Approve a pending Relay
-   request with Enter or decline it with Backspace. The controller saves
-   this pairing locally. Other devices must pair separately.
+   controller or scan the QR. The code expires after five minutes. Press **D**
+   to revoke it or **R** to generate a new one. Once Core accepts a pairing
+   request, the code disappears and cannot be used again on either route.
+   Approve a pending Relay request with Enter or decline it with Backspace.
+   If you decline, generate a new code to try again. The controller saves
+   the pairing locally. Other devices must pair separately.
 3. Open `/host` and select the computer and workspace. Pairing or discovering
    another computer leaves the selected target unchanged. Vanora tries LAN
    first, then an enabled Relay for that same computer. Session reconnects

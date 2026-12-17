@@ -2262,6 +2262,7 @@ async fn run_with_args(
                     if let Action::StartHost(transport) = action {
                         hosts::begin_hosting(
                             start_host,
+                            local_pairing_admin,
                             transport,
                             &mut tabs[active_tab],
                             &event_tx,

@@ -65,7 +65,7 @@ pub(crate) fn routes(router: Router<ServerState>) -> Router<ServerState> {
             .route("/v2/lan/advertised-invitations", post(advertise_invite))
             .route(
                 "/v2/lan/advertised-invitations/{locator}",
-                get(sealed_invitation),
+                get(sealed_invitation).delete(revoke_invitation),
             )
             .route("/v2/lan/pair", post(pair))
             .route("/v2/lan/devices", get(list))
@@ -244,12 +244,20 @@ struct Advertisement {
 }
 
 impl DiscoveryState {
-    fn clear(&mut self) {
-        if let Some(active) = self.active.take() {
-            active.expires.abort();
-            if let (Some(daemon), Some(fullname)) = (&self.daemon, active.fullname) {
+    // Keep the locator during Relay approval so the owner can still revoke the request.
+    fn withdraw(&mut self) {
+        if let Some(active) = &mut self.active {
+            active.invitations.clear();
+            if let (Some(daemon), Some(fullname)) = (&self.daemon, active.fullname.take()) {
                 let _ = daemon.unregister(&fullname);
             }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.withdraw();
+        if let Some(active) = self.active.take() {
+            active.expires.abort();
         }
     }
 }
@@ -444,6 +452,34 @@ async fn sealed_invitation(
         .and_then(|active| active.invitations.get(&local))
         .ok_or(StatusCode::NOT_FOUND)?;
     Ok(([(header::CACHE_CONTROL, "no-store")], sealed.clone()))
+}
+
+async fn revoke_invitation(
+    State(state): State<ServerState>,
+    Path(locator): Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
+    blocking(move || {
+        // A delayed revoke from another tab must leave a replacement invitation intact.
+        let mut advertised = mutex_lock(&discovery.state);
+        if advertised
+            .active
+            .as_ref()
+            .is_some_and(|active| active.locator == locator)
+        {
+            state
+                .grants
+                .connection()?
+                .execute("DELETE FROM lan_invitation", [])?;
+            discovery.relay.clear_invite();
+            advertised.clear();
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(serde::Deserialize)]

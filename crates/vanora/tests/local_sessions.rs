@@ -587,6 +587,13 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
                     Ok(Paired::Direct(invite.pair(device.into()).await?))
                 }
                 Self::Relay => {
+                    let endpoint = vanora::runtime::daemon::read_daemon_endpoint(
+                        &core.0.0.join("daemon.json"),
+                    )?
+                    .context("missing Core endpoint")?;
+                    let address = reqwest::Url::parse(&endpoint.url)?.socket_addrs(|| None)?[0];
+                    let qr = format!("VANORA-LAN:{}:{}:{link}", address.ip(), address.port());
+                    let cached = LanInvitation::from_pairing_input(&qr).await;
                     let pairing =
                         RelayPairingCode::parse(link)?.pair(settings, device.into(), || {
                             Box::pin(async {
@@ -596,7 +603,7 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
                     tokio::pin!(pairing);
                     let (name, paired) = tokio::select! {
                         result = &mut pairing => result?,
-                        decision = Self::answer_request(core, device, approve) => {
+                        decision = Self::answer_request(core, device, approve, &qr, cached) => {
                             decision?;
                             pairing.await?
                         }
@@ -611,6 +618,8 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
             core: &Core<'_>,
             device: &str,
             approve: bool,
+            qr: &str,
+            cached: anyhow::Result<LanInvitation>,
         ) -> anyhow::Result<()> {
             let id = tokio::time::timeout(Duration::from_secs(12), async {
                 loop {
@@ -646,6 +655,20 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
             })
             .await
             .context("wait for host-local approval request")??;
+            // A second phone may already have downloaded the LAN invitation when
+            // the first phone reaches the approval prompt through Relay.
+            assert!(LanInvitation::from_pairing_input(qr).await.is_err());
+            let error = cached?
+                .pair("second phone".into())
+                .await
+                .err()
+                .context("LAN paired a second phone while Relay approval was pending")?;
+            assert_eq!(
+                error
+                    .downcast_ref::<RemoteServerHttpError>()
+                    .map(RemoteServerHttpError::status),
+                Some(401)
+            );
             let command = if approve { "approve" } else { "decline" };
             let output = core
                 .command()

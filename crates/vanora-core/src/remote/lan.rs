@@ -275,6 +275,24 @@ impl RemotePeer {
         })
     }
 
+    /// Both routes advertise the same single-use code until it is consumed or withdrawn.
+    pub async fn pairing_code_active(&self, code: &LanPairingCode) -> Result<bool> {
+        let url = self.endpoint(&["v2", "lan", "advertised-invitations", &code.locator()])?;
+        self.request_with(self.http.head(url), async |response| {
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(false);
+            }
+            Self::check_response(response).map(|_| true)
+        })
+        .await
+    }
+
+    pub async fn revoke_pairing_code(&self, code: &LanPairingCode) -> Result<()> {
+        let url = self.endpoint(&["v2", "lan", "advertised-invitations", &code.locator()])?;
+        self.send_request(self.http.delete(url)).await?;
+        Ok(())
+    }
+
     pub async fn list_lan_devices(&self) -> Result<Vec<PairedDevice>> {
         let url = self.endpoint(&["v2", "lan", "devices"])?;
         self.get_json(self.http.get(url)).await
