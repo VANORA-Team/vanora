@@ -201,6 +201,28 @@ impl RuntimeHost {
             .await
     }
 
+    /// Channel events have no session actions or workspace authority. Only
+    /// declared storage and HTTP capabilities are available to the service.
+    pub(crate) async fn handle_channel_event(
+        &self,
+        service: &str,
+        method: &str,
+        payload_json: &str,
+    ) -> PluginResult<String> {
+        let runtime = &self.runtime;
+        let declared = &runtime.default_permissions;
+        let permissions = PluginPermissions {
+            storage: declared.storage,
+            net: declared.net.clone(),
+            secret_envs: declared.secret_envs.clone(),
+            ..Default::default()
+        };
+        let bridge = runtime.build_call_bridge(Path::new(""), "", true, None, permissions);
+        runtime
+            .call_service(service, method, payload_json, bridge)
+            .await
+    }
+
     /// Best-effort, session-free service dispatch for optional text projections.
     pub(crate) async fn try_handle_service(
         &self,
@@ -701,6 +723,17 @@ impl WasmRuntimeHost {
             actions,
             self.default_permissions.clone(),
         );
+        self.call_service(service, method, payload_json, bridge)
+            .await
+    }
+
+    async fn call_service(
+        &self,
+        service: &str,
+        method: &str,
+        payload_json: &str,
+        bridge: Arc<dyn HostBridge>,
+    ) -> PluginResult<String> {
         let guard = self.instance.read().await;
         let Some(host) = guard.as_ref() else {
             return Err(PluginError::for_plugin(

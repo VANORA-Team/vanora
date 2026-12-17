@@ -2479,7 +2479,7 @@ mod manager_tests {
 
         let appended = manager
             .bus_with_actions(None)
-            .before_agent_start("prompt", "system", root, "s1")
+            .before_agent_start("prompt", "system", None, false, root, "s1")
             .await
             .expect("before_agent_start hook");
         assert_eq!(appended, "extra instructions");

@@ -32,6 +32,7 @@ fn config(command: &[&str]) -> ImConfig {
             adapter: None,
             presentation_service: None,
             behavior_service: None,
+            agent_service: None,
             command: command.iter().map(|arg| (*arg).to_owned()).collect(),
             env: BTreeMap::new(),
             enabled: true,

@@ -232,12 +232,16 @@ impl<'a> HookBus<'a> {
         &self,
         prompt: &str,
         system_prompt: &str,
+        submission_ref: Option<&str>,
+        notification: bool,
         cwd: &Path,
         session_id: &str,
     ) -> PluginResult<String> {
         let payload = json!({
             "prompt": prompt,
             "systemPrompt": system_prompt,
+            "submissionRef": submission_ref,
+            "notification": notification,
         });
         let mut appended = String::new();
         let snapshot = self.manager.snapshot();

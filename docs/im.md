@@ -172,6 +172,7 @@ Channel entry fields:
 | `adapter` | Use `telegram`, `discord`, `feishu` (also for Lark), or `wecom` for built-in chat. Any other ID runs an external `vanora-channel-<id>` program. |
 | `command` | Alternative to `adapter`: explicit executable and arguments, used for [standalone channel adapters](#standalone-channel-adapters). |
 | `presentationService` | Optional service from an enabled Vanora plugin to replace this instance's final reply markdown. Omit it for native rendering. |
+| `agentService` | Optional Wasm service for incoming messages and scheduled events. See [Routing messages to a plugin](#routing-messages-to-a-plugin). |
 | `behaviorService` | Optional service from an enabled Vanora plugin to customize live replies, prefer numbered interactions, add command aliases, or narrow group input to side chat. |
 | `env` | Platform credentials and settings for this account. |
 | `enabled` | Default `true`. Set to `false` to disconnect while keeping the account. |
@@ -237,6 +238,40 @@ before downloading attachments and log with `vanora channel:`. Override the
 instance name with `*_INSTANCE` to run multiple bots
 of the same platform in one bridge. Each connected adapter must report a unique
 instance ID, even when its configured `name` already differs.
+
+### Routing messages to a plugin
+
+Set `agentService` on the channel to a service name from an enabled plugin's
+`provides` list. The bridge checks the service at startup. A missing provider
+prevents startup, and a failed service call does not forward the message to the
+model. Leave the field unset for the normal channel behavior.
+
+The bridge handles authentication, mentions, native commands, approvals and
+side chat first. It calls `handle_service` with `message` for remaining messages
+and unrecognized slash commands. The SDK's `im::AgentEvent` carries the text,
+opaque binding and event IDs, session ID, submission reference, timestamp and
+sender flags. The service can use declared storage and HTTP access. It cannot
+choose another destination or change the sender's authority.
+
+Return an `im::AgentDecision` with `action` set to `pass` (original prompt),
+`prompt` (replace text), `reply` (direct answer) or `ignore`. Supply `text` for
+`prompt` and `reply` only, up to 64 KiB. Attachments stay with forwarded prompts.
+For example, `{"action":"reply","text":"Scheduled","wakeAfterMs":60000}`
+sends a reply and requests a `wake` call in one minute.
+
+Only owner messages can set a timer. Each binding and service has one timer.
+A new delay replaces it, with a range of one second to 30 days. Zero cancels
+it. The timer survives a bridge restart. Changing the bound session discards
+it. A `wake` call accepts `reply`, `ignore` or `prompt` and consumes the timer
+unless the response sets another delay.
+
+For plugins combining service calls with agent hooks, use `vanora serve --im`
+with a trusted workspace. Restricted workspaces do not load agent hooks. A
+separate bridge and server must share plugin installation and storage if the
+plugin uses global KV to correlate calls. Match `submissionRef` in
+`before_agent_start` to the original event. An isolated worker completion
+keeps the reference and gets a fresh prompt ID. The hook's `notification`
+flag distinguishes runtime notices from user text.
 
 ### Customizing replies on one instance
 

@@ -7,7 +7,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use crate::im::{binding::BindingKey, channel::BridgeRecord};
+use crate::im::{
+    binding::BindingKey,
+    channel::{BridgeRecord, ChatKind},
+};
 use crate::protocol::{RpcCommand, request_submission_ref};
 use anyhow::{Context, Result, anyhow};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -56,6 +59,18 @@ CREATE TABLE IF NOT EXISTS outbox (
     payload TEXT NOT NULL,
     created_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS service_wakes (
+    instance TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    service TEXT NOT NULL,
+    chat_kind TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    due_ms INTEGER NOT NULL,
+    id TEXT NOT NULL,
+    PRIMARY KEY (instance, chat_id, thread_id, service)
+);
 ";
 
 /// One outbound action that was persisted before it reached an adapter.
@@ -73,6 +88,23 @@ pub struct OutboxEntry {
 pub(crate) struct InboundMember {
     pub(crate) sender_id: String,
     pub(crate) name: String,
+}
+
+/// One durable timer a service plugin asked the bridge to fire for a chat.
+///
+/// A wake belongs to the binding that scheduled it. Rebinding the chat to a
+/// different session drops the wake, so a timer never fires into a session its
+/// owner did not choose. `id` names one scheduled occurrence; every
+/// replacement gets a new value so a fired or cancelled timer is not revived.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ServiceWake {
+    pub key: BindingKey,
+    pub chat_kind: ChatKind,
+    pub session_id: String,
+    pub service: String,
+    pub owner: String,
+    pub due_ms: i64,
+    pub id: String,
 }
 
 /// The original wire command and session for an unacknowledged inbound event.
@@ -379,6 +411,10 @@ impl State {
     }
 
     /// Remember the session a chat drives.
+    ///
+    /// Moving the chat to another session drops the service timers scheduled
+    /// for the previous one: they would otherwise fire into a session their
+    /// owner never chose, and switching back must not revive them.
     pub fn bind(
         &self,
         instance: &str,
@@ -386,8 +422,18 @@ impl State {
         thread_id: &str,
         session_id: &str,
     ) -> Result<()> {
-        let connection = self.connection();
-        connection
+        let mut connection = self.connection();
+        let transaction = connection.transaction().context("write IM chat binding")?;
+        let previous: Option<String> = transaction
+            .query_row(
+                "SELECT session_id FROM bindings \
+                 WHERE instance = ?1 AND chat_id = ?2 AND thread_id = ?3",
+                params![instance, chat_id, thread_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("read IM chat binding")?;
+        transaction
             .execute(
                 "INSERT INTO bindings (instance, chat_id, thread_id, session_id, updated_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5) \
@@ -396,6 +442,21 @@ impl State {
                 params![instance, chat_id, thread_id, session_id, now_ms()],
             )
             .context("write IM chat binding")?;
+        if let Some(previous) = previous
+            .as_deref()
+            .filter(|previous| *previous != session_id)
+        {
+            // Only the timers bound to the session being replaced are obsolete;
+            // a narrower, newer write for another session must survive.
+            transaction
+                .execute(
+                    "DELETE FROM service_wakes \
+                     WHERE instance = ?1 AND chat_id = ?2 AND thread_id = ?3 AND session_id = ?4",
+                    params![instance, chat_id, thread_id, previous],
+                )
+                .context("clear IM service wakes of the previous session")?;
+        }
+        transaction.commit().context("commit IM chat binding")?;
         Ok(())
     }
 
@@ -497,6 +558,195 @@ impl State {
         })
         .await
         .context("join IM prompt origin lookup")?
+    }
+
+    /// Upsert or clear one service timer for the chat's current session.
+    ///
+    /// The timer only exists while the chat is bound to `session_id`, so this
+    /// refuses a write for any other session. `due_ms` of `None` clears the
+    /// timer. Every write mints a new `id` for the stored occurrence.
+    fn schedule_wake(
+        &self,
+        key: &BindingKey,
+        session_id: &str,
+        service: &str,
+        owner: &str,
+        due_ms: Option<(i64, ChatKind)>,
+    ) -> Result<()> {
+        // Check and write in one transaction so a concurrent rebind cannot slip
+        // between the ownership check and the insert.
+        let mut connection = self.connection();
+        let transaction = connection
+            .transaction()
+            .context("schedule IM service wake")?;
+        let bound: Option<String> = transaction
+            .query_row(
+                "SELECT session_id FROM bindings \
+                 WHERE instance = ?1 AND chat_id = ?2 AND thread_id = ?3",
+                params![key.instance, key.chat_id, key.thread_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("read IM chat binding")?;
+        if bound.as_deref() != Some(session_id) {
+            transaction.commit().context("commit IM service wake")?;
+            return Err(anyhow!(
+                "chat {}/{} is not bound to session {session_id}",
+                key.chat_id,
+                key.thread_id
+            ));
+        }
+        match due_ms {
+            Some((due_ms, kind)) => {
+                transaction
+                    .execute(
+                        "INSERT INTO service_wakes \
+                         (instance, chat_id, thread_id, session_id, service, owner, due_ms, id, chat_kind) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                         ON CONFLICT (instance, chat_id, thread_id, service) \
+                         DO UPDATE SET session_id = excluded.session_id, owner = excluded.owner, \
+                         due_ms = excluded.due_ms, id = excluded.id, chat_kind = excluded.chat_kind",
+                        params![
+                            key.instance,
+                            key.chat_id,
+                            key.thread_id,
+                            session_id,
+                            service,
+                            owner,
+                            due_ms,
+                            uuid::Uuid::new_v4().to_string(),serde_json::to_string(&kind)?
+                        ],
+                    )
+                    .context("write IM service wake")?;
+            }
+            None => {
+                transaction
+                    .execute(
+                        "DELETE FROM service_wakes \
+                         WHERE instance = ?1 AND chat_id = ?2 AND thread_id = ?3 \
+                           AND service = ?4 AND session_id = ?5",
+                        params![
+                            key.instance,
+                            key.chat_id,
+                            key.thread_id,
+                            service,
+                            session_id
+                        ],
+                    )
+                    .context("clear IM service wake")?;
+            }
+        }
+        transaction.commit().context("commit IM service wake")?;
+        Ok(())
+    }
+
+    fn read_wake(row: &rusqlite::Row<'_>) -> rusqlite::Result<ServiceWake> {
+        let raw: String = row.get(8)?;
+        let chat_kind = serde_json::from_str(&raw).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                8,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+        Ok(ServiceWake {
+            key: BindingKey {
+                instance: row.get(0)?,
+                chat_id: row.get(1)?,
+                thread_id: row.get(2)?,
+            },
+            session_id: row.get(3)?,
+            service: row.get(4)?,
+            owner: row.get(5)?,
+            due_ms: row.get(6)?,
+            id: row.get(7)?,
+            chat_kind,
+        })
+    }
+
+    /// Every pending timer of one service on one instance, earliest first.
+    fn service_wakes(&self, instance: &str, service: &str) -> Result<Vec<ServiceWake>> {
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare(
+                "SELECT wakes.instance, wakes.chat_id, wakes.thread_id, wakes.session_id, \
+                 wakes.service, wakes.owner, wakes.due_ms, wakes.id, wakes.chat_kind FROM service_wakes AS wakes \
+                 JOIN bindings ON bindings.instance = wakes.instance \
+                   AND bindings.chat_id = wakes.chat_id \
+                   AND bindings.thread_id = wakes.thread_id \
+                   AND bindings.session_id = wakes.session_id \
+                 WHERE wakes.instance = ?1 AND wakes.service = ?2 \
+                 ORDER BY wakes.due_ms, wakes.id",
+            )
+            .context("prepare IM service wake read")?;
+        let wakes = statement
+            .query_map(params![instance, service], Self::read_wake)
+            .context("read IM service wakes")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("collect IM service wakes")?;
+        Ok(wakes)
+    }
+
+    /// The timer one service holds for a chat, if the chat is still bound to
+    /// the session that scheduled it.
+    fn current_wake(&self, key: &BindingKey, service: &str) -> Result<Option<ServiceWake>> {
+        let connection = self.connection();
+        connection
+            .query_row(
+                "SELECT wakes.instance, wakes.chat_id, wakes.thread_id, wakes.session_id, \
+                 wakes.service, wakes.owner, wakes.due_ms, wakes.id, wakes.chat_kind FROM service_wakes AS wakes \
+                 JOIN bindings ON bindings.instance = wakes.instance \
+                   AND bindings.chat_id = wakes.chat_id \
+                   AND bindings.thread_id = wakes.thread_id \
+                   AND bindings.session_id = wakes.session_id \
+                 WHERE wakes.instance = ?1 AND wakes.chat_id = ?2 AND wakes.thread_id = ?3 \
+                   AND wakes.service = ?4",
+                params![key.instance, key.chat_id, key.thread_id, service],
+                Self::read_wake,
+            )
+            .optional()
+            .context("read IM service wake")
+    }
+
+    /// Non-blocking [`Self::schedule_wake`] offloaded onto Tokio's blocking pool.
+    pub(crate) async fn schedule_wake_async(
+        self: &Arc<Self>,
+        key: BindingKey,
+        session_id: String,
+        service: String,
+        owner: String,
+        due_ms: Option<(i64, ChatKind)>,
+    ) -> Result<()> {
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            state.schedule_wake(&key, &session_id, &service, &owner, due_ms)
+        })
+        .await
+        .context("join IM service wake write")?
+    }
+
+    /// Non-blocking [`Self::service_wakes`] offloaded onto Tokio's blocking pool.
+    pub(crate) async fn service_wakes_async(
+        self: &Arc<Self>,
+        instance: String,
+        service: String,
+    ) -> Result<Vec<ServiceWake>> {
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || state.service_wakes(&instance, &service))
+            .await
+            .context("join IM service wake read")?
+    }
+
+    /// Non-blocking [`Self::current_wake`] offloaded onto Tokio's blocking pool.
+    pub(crate) async fn current_wake_async(
+        self: &Arc<Self>,
+        key: BindingKey,
+        service: String,
+    ) -> Result<Option<ServiceWake>> {
+        let state = Arc::clone(self);
+        tokio::task::spawn_blocking(move || state.current_wake(&key, &service))
+            .await
+            .context("join IM service wake lookup")?
     }
 
     /// Record a handled inbound event, clearing any attempt in the same transaction.
@@ -898,5 +1148,223 @@ mod tests {
         let state = State::open(&path).expect("reopen state");
         assert!(!state.mark_seen("echo", "recent").expect("seen"));
         assert!(state.mark_seen("echo", "old").expect("pruned"));
+    }
+
+    fn key(chat_id: &str, thread_id: &str) -> BindingKey {
+        BindingKey {
+            instance: "echo".to_owned(),
+            chat_id: chat_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+        }
+    }
+
+    async fn bind_session(state: &Arc<State>, key: &BindingKey, session_id: &str) {
+        state
+            .bind_async(
+                key.instance.clone(),
+                key.chat_id.clone(),
+                key.thread_id.clone(),
+                session_id.to_owned(),
+            )
+            .await
+            .expect("bind");
+    }
+
+    async fn schedule(state: &Arc<State>, key: &BindingKey, due_ms: Option<i64>) -> Result<()> {
+        state
+            .schedule_wake_async(
+                key.clone(),
+                "session-a".to_owned(),
+                "alpha".to_owned(),
+                "owner-a".to_owned(),
+                due_ms.map(|due| (due, ChatKind::Dm)),
+            )
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_service_wake_is_replaced_in_place_with_a_new_id() {
+        let (_directory, db) = state();
+        let state = Arc::new(db);
+        let chat = key("chat", "");
+        bind_session(&state, &chat, "session-a").await;
+        schedule(&state, &chat, Some(1_000))
+            .await
+            .expect("schedule");
+        let first = state
+            .current_wake_async(chat.clone(), "alpha".to_owned())
+            .await
+            .expect("current")
+            .expect("scheduled wake");
+        assert_eq!(first.key, chat);
+        assert_eq!(first.session_id, "session-a");
+        assert_eq!(first.owner, "owner-a");
+        assert_eq!(first.due_ms, 1_000);
+
+        schedule(&state, &chat, Some(2_000))
+            .await
+            .expect("reschedule");
+        let second = state
+            .current_wake_async(chat.clone(), "alpha".to_owned())
+            .await
+            .expect("current")
+            .expect("rescheduled wake");
+        assert_eq!(second.due_ms, 2_000);
+        assert_ne!(first.id, second.id);
+        assert_eq!(
+            state
+                .service_wakes_async("echo".to_owned(), "alpha".to_owned())
+                .await
+                .expect("wakes")
+                .len(),
+            1
+        );
+
+        schedule(&state, &chat, None).await.expect("clear");
+        assert_eq!(
+            state
+                .current_wake_async(chat.clone(), "alpha".to_owned())
+                .await
+                .expect("current"),
+            None
+        );
+        assert!(
+            state
+                .service_wakes_async("echo".to_owned(), "alpha".to_owned())
+                .await
+                .expect("wakes")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn service_wakes_are_listed_by_due_time_for_one_instance() {
+        let (_directory, db) = state();
+        let state = Arc::new(db);
+        let later = key("chat", "topic");
+        let earlier = key("chat", "");
+        bind_session(&state, &later, "session-a").await;
+        bind_session(&state, &earlier, "session-a").await;
+        schedule(&state, &later, Some(2_000)).await.expect("later");
+        schedule(&state, &earlier, Some(1_000))
+            .await
+            .expect("earlier");
+
+        let wakes = state
+            .service_wakes_async("echo".to_owned(), "alpha".to_owned())
+            .await
+            .expect("wakes");
+        let keys: Vec<BindingKey> = wakes.into_iter().map(|wake| wake.key).collect();
+        assert_eq!(keys, vec![earlier, later]);
+        assert!(
+            state
+                .service_wakes_async("echo".to_owned(), "beta".to_owned())
+                .await
+                .expect("other service")
+                .is_empty()
+        );
+        assert!(
+            state
+                .service_wakes_async("other".to_owned(), "alpha".to_owned())
+                .await
+                .expect("other instance")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduling_requires_the_current_session() {
+        let (_directory, db) = state();
+        let state = Arc::new(db);
+        let chat = key("chat", "");
+        assert!(schedule(&state, &chat, Some(1_000)).await.is_err());
+        bind_session(&state, &chat, "session-a").await;
+        schedule(&state, &chat, Some(1_000))
+            .await
+            .expect("schedule");
+        bind_session(&state, &chat, "session-b").await;
+        // The stored wake is dropped on rebind, and a stale write is refused.
+        assert!(schedule(&state, &chat, Some(2_000)).await.is_err());
+        assert_eq!(
+            state
+                .current_wake_async(chat, "alpha".to_owned())
+                .await
+                .expect("current"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn rebinding_clears_wakes_without_reviving_them() {
+        let (_directory, db) = state();
+        let state = Arc::new(db);
+        let chat = key("chat", "");
+        bind_session(&state, &chat, "session-a").await;
+        schedule(&state, &chat, Some(1_000))
+            .await
+            .expect("schedule");
+        let first = state
+            .current_wake_async(chat.clone(), "alpha".to_owned())
+            .await
+            .expect("current")
+            .expect("scheduled wake");
+
+        // Re-writing the same session keeps the timer.
+        bind_session(&state, &chat, "session-a").await;
+        assert_eq!(
+            state
+                .current_wake_async(chat.clone(), "alpha".to_owned())
+                .await
+                .expect("current"),
+            Some(first.clone())
+        );
+
+        bind_session(&state, &chat, "session-b").await;
+        assert_eq!(
+            state
+                .current_wake_async(chat.clone(), "alpha".to_owned())
+                .await
+                .expect("current"),
+            None
+        );
+        assert!(
+            state
+                .service_wakes_async("echo".to_owned(), "alpha".to_owned())
+                .await
+                .expect("wakes")
+                .is_empty()
+        );
+
+        // Switching back does not restore the wake the chat abandoned.
+        bind_session(&state, &chat, "session-a").await;
+        assert_eq!(
+            state
+                .current_wake_async(chat, "alpha".to_owned())
+                .await
+                .expect("current"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn service_wakes_survive_reopening_the_state() {
+        let directory = tempfile::tempdir().expect("state directory");
+        let path = directory.path().join("state.sqlite");
+        let chat = key("chat", "");
+        {
+            let state = Arc::new(State::open(&path).expect("open state"));
+            bind_session(&state, &chat, "session-a").await;
+            schedule(&state, &chat, Some(1_000))
+                .await
+                .expect("schedule");
+        }
+        let state = Arc::new(State::open(&path).expect("reopen state"));
+        let wake = state
+            .current_wake_async(chat, "alpha".to_owned())
+            .await
+            .expect("current")
+            .expect("durable wake");
+        assert_eq!(wake.session_id, "session-a");
+        assert_eq!(wake.due_ms, 1_000);
     }
 }

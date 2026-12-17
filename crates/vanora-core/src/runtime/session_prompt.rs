@@ -320,6 +320,7 @@ impl AgentSession {
 
     pub(crate) async fn apply_before_agent_start(
         &self,
+        kind: model::UserInputKind,
         prompt: &str,
         system_prompt: String,
     ) -> Result<String> {
@@ -338,7 +339,16 @@ impl AgentSession {
         let appended = self
             .plugins
             .bus_with_actions(Some(actions))
-            .before_agent_start(prompt, &hook_prompt, &self.tool_dir, &session_id)
+            .before_agent_start(
+                prompt,
+                &hook_prompt,
+                self.interaction
+                    .as_ref()
+                    .and_then(InteractionClient::submission_ref),
+                kind == model::UserInputKind::Notification,
+                &self.tool_dir,
+                &session_id,
+            )
             .await?;
         if appended.is_empty() {
             Ok(system_prompt)
@@ -684,7 +694,7 @@ impl AgentSession {
             .map(|input| input.text.as_str())
             .unwrap_or_default();
         let system_prompt = self
-            .apply_before_agent_start(before_prompt_text, system_prompt)
+            .apply_before_agent_start(kind, before_prompt_text, system_prompt)
             .await?;
         self.subagent_config.system_prompt = system_prompt.clone();
         let retry_control = self.retry_control.clone();

@@ -1187,6 +1187,7 @@ mod tests {
                 adapter: None,
                 presentation_service: None,
                 behavior_service: None,
+                agent_service: None,
                 command: vec![
                     "sh".into(),
                     "-c".into(),
@@ -1296,6 +1297,7 @@ mod tests {
                 adapter: None,
                 presentation_service: None,
                 behavior_service: None,
+                agent_service: None,
                 command: vec!["sh".into(), "-c".into(), script],
                 env: BTreeMap::new(),
                 enabled: true,

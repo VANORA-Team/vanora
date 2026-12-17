@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 pub mod host;
+pub mod im;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mock;
 pub mod registrar;

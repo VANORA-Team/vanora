@@ -139,6 +139,11 @@ pub struct ChannelConfig {
     /// group addressing.
     #[serde(default)]
     pub behavior_service: Option<String>,
+    /// Optional service from an enabled Vanora plugin that handles agent task
+    /// requests for this instance. It shares the plugin service name grammar
+    /// with `presentationService` and `behaviorService`.
+    #[serde(default)]
+    pub agent_service: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default = "enabled_by_default")]
@@ -317,6 +322,7 @@ impl ChannelConfig {
         for (field, service) in [
             ("presentationService", &self.presentation_service),
             ("behaviorService", &self.behavior_service),
+            ("agentService", &self.agent_service),
         ] {
             if let Some(service) = service
                 && !is_valid_service_name(service)
@@ -520,7 +526,7 @@ fn fallback_member_name(sender_id: &str) -> String {
 }
 
 /// Plugin service names are dotted identifiers with optional `:` namespacing;
-/// `presentationService` and `behaviorService` use this grammar.
+/// `presentationService`, `behaviorService`, and `agentService` use this grammar.
 fn is_valid_service_name(service: &str) -> bool {
     !service.is_empty()
         && service.len() <= 128
@@ -653,25 +659,31 @@ mod tests {
     }
 
     #[test]
-    fn behavior_service_is_optional_and_shares_the_service_name_grammar() {
-        let mut value = minimal();
-        value["channels"][0]["behaviorService"] = "im.example.behavior".into();
-        assert_eq!(
-            valid_config(&value).channels[0].behavior_service.as_deref(),
-            Some("im.example.behavior")
-        );
-        let mut value = minimal();
-        value["channels"][0]["behaviorService"] = " wrong ".into();
-        assert!(
-            config(value).is_err(),
-            "a service name with whitespace must be rejected"
-        );
-        let mut value = minimal();
-        value["channels"][0]["behaviorService"] = "s".repeat(129).into();
-        assert!(
-            config(value).is_err(),
-            "a service name past the length limit must be rejected"
-        );
+    fn plugin_services_are_optional_and_share_the_service_name_grammar() {
+        for field in ["presentationService", "behaviorService", "agentService"] {
+            let mut value = minimal();
+            value["channels"][0][field] = "im.example.behavior".into();
+            let channel = &valid_config(&value).channels[0];
+            let selected = match field {
+                "presentationService" => channel.presentation_service.as_deref(),
+                "behaviorService" => channel.behavior_service.as_deref(),
+                _ => channel.agent_service.as_deref(),
+            };
+            assert_eq!(selected, Some("im.example.behavior"), "{field}");
+
+            let mut value = minimal();
+            value["channels"][0][field] = " wrong ".into();
+            assert!(
+                config(value).is_err(),
+                "a {field} name with whitespace must be rejected"
+            );
+            let mut value = minimal();
+            value["channels"][0][field] = "s".repeat(129).into();
+            assert!(
+                config(value).is_err(),
+                "a {field} name past the length limit must be rejected"
+            );
+        }
     }
 
     #[test]

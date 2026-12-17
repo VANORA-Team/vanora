@@ -92,6 +92,18 @@ impl Bridge {
                 );
             }
         }
+        for entry in config.channels.iter().filter(|entry| entry.enabled) {
+            if let Some(name) = &entry.agent_service
+                && !plugins.as_ref().is_some_and(|plugins| {
+                    plugins
+                        .snapshot()
+                        .get_service(&tenon::ServiceKey::from(name.as_str()))
+                        .is_some()
+                })
+            {
+                bail!("agentService {name} unavailable for {}", entry.name);
+            }
+        }
         let services = plugins.map_or_else(HashMap::new, |plugins| {
             config
                 .channels
@@ -106,10 +118,18 @@ impl Bridge {
                         .behavior_service
                         .as_deref()
                         .map(|name| Behavior::new(plugins.clone(), name));
-                    (presentation.is_some() || behavior.is_some()).then(|| {
+                    let agent = entry
+                        .agent_service
+                        .as_deref()
+                        .map(|name| binding::AgentService {
+                            plugins: plugins.clone(),
+                            key: name.into(),
+                        });
+                    (presentation.is_some() || behavior.is_some() || agent.is_some()).then(|| {
                         (
                             entry.name.clone(),
                             ChannelServices {
+                                agent,
                                 presentation,
                                 behavior,
                             },
@@ -138,6 +158,21 @@ impl Bridge {
         };
         for channel in bridge.channels() {
             bridge.recover_outbox(&channel).await;
+            if let Some(agent) = bridge
+                .inner
+                .services
+                .get(&channel.name)
+                .and_then(|services| services.agent.as_ref())
+            {
+                for wake in bridge
+                    .inner
+                    .state
+                    .service_wakes_async(channel.instance.clone(), agent.key.as_str().to_owned())
+                    .await?
+                {
+                    bridge.send(&wake.key, &channel, ActorMessage::RestoreWake)?;
+                }
+            }
         }
         Ok(bridge)
     }

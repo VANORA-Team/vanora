@@ -1,5 +1,8 @@
 //! One actor per chat binding: ownership, session lifecycle, and message rendering.
 
+mod agent_service;
+pub(crate) use agent_service::AgentService;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
@@ -149,6 +152,7 @@ pub enum SendOutcome {
 /// Input of one binding actor.
 #[derive(Debug)]
 pub enum ActorMessage {
+    RestoreWake,
     Inbound(Box<InboundRecord>),
     Update(Box<RemoteSessionUpdate>),
     /// RPC response received on a group member's scoped `message`-grant socket.
@@ -249,6 +253,7 @@ pub fn spawn(context: ActorContext) -> mpsc::UnboundedSender<ActorMessage> {
 
 #[derive(Clone, Default)]
 pub(crate) struct ChannelServices {
+    pub(crate) agent: Option<AgentService>,
     pub(crate) presentation: Option<Presentation>,
     pub(crate) behavior: Option<Behavior>,
 }
@@ -560,6 +565,7 @@ enum SessionPoll {
 
 /// The next item an idle actor loop can handle.
 enum Polled {
+    Wake,
     Message(ActorMessage),
     /// The edit interval that held back the run's last change has passed.
     Flush,
@@ -718,6 +724,7 @@ struct BindingActor {
     peer: RemotePeer,
     channel: Arc<Channel>,
     services: ChannelServices,
+    wake: Option<crate::im::state::ServiceWake>,
     self_sender: mpsc::WeakUnboundedSender<ActorMessage>,
     receiver: mpsc::UnboundedReceiver<ActorMessage>,
     outbound: mpsc::UnboundedSender<OutboundRequest>,
@@ -771,6 +778,7 @@ impl BindingActor {
             peer: context.client,
             channel: context.channel,
             services: ChannelServices::default(),
+            wake: None,
             self_sender,
             receiver,
             outbound,
@@ -805,7 +813,8 @@ impl BindingActor {
     /// Whether this actor holds no active work or pending interaction state
     /// and may safely retire after being idle.
     fn can_retire(&self) -> bool {
-        !self.busy
+        self.wake.is_none()
+            && !self.busy
             && self.pending.is_empty()
             && self.tokens.is_empty()
             && self.requests.is_empty()
@@ -830,6 +839,13 @@ impl BindingActor {
             if !can_retire {
                 idle_since = Instant::now();
             }
+            let wake_delay = self.wake.as_ref().map(|wake| {
+                Duration::from_millis(
+                    wake.due_ms
+                        .saturating_sub(crate::im::state::now_ms())
+                        .max(0) as u64,
+                )
+            });
             let polled = {
                 let Self {
                     receiver,
@@ -854,6 +870,7 @@ impl BindingActor {
                         Some(update) => Polled::Message(ActorMessage::Update(Box::new(update))),
                         None => Polled::CoordinatorClosed,
                     },
+                    () = sleep(wake_delay.unwrap_or_default()), if wake_delay.is_some()=>Polled::Wake,
                     () = flush, if flush_at.is_some() => Polled::Flush,
                     () = sleep_until(idle_since + idle_timeout), if can_retire => Polled::Idle,
                 }
@@ -873,6 +890,19 @@ impl BindingActor {
                     idle_since = Instant::now();
                 }
                 Polled::Message(ActorMessage::Recover(record)) => self.recover(*record),
+                Polled::Message(ActorMessage::RestoreWake) => {
+                    if let Err(error) = self.load_wake().await {
+                        eprintln!("vanora im: restoring service timer: {error:#}");
+                    }
+                }
+                Polled::Wake => {
+                    if let Err(error) = self.fire_wake().await {
+                        eprintln!("vanora im: service timer: {error:#}");
+                        if let Some(wake) = &mut self.wake {
+                            wake.due_ms = crate::im::state::now_ms() + 30000;
+                        }
+                    }
+                }
                 Polled::Flush => {
                     if let Some(run) = self.run.as_mut() {
                         run.next_flush_at = None;
@@ -1025,6 +1055,9 @@ impl BindingActor {
         {
             command = Some(resolved);
         }
+        if self.services.agent.is_some() && matches!(command, Some(ChatCommand::Unknown(_))) {
+            command = None;
+        }
         if let Some(command) = command {
             if matches!(&sender_auth, InboundSender::Member(_)) && command.requires_owner() {
                 self.post_text("Only the Host Owner may use that command.");
@@ -1090,6 +1123,18 @@ impl BindingActor {
         } else {
             None
         };
+        if self.services.agent.is_some() && intent.is_none() {
+            if let Err(error) = self
+                .route_event(&message.event_id, Some(&message), prompt, images, member)
+                .await
+            {
+                eprintln!("vanora im: agent service delivery failed: {error:#}");
+                self.post_text(
+                    "Agent service delivery failed. Check the bridge log before retrying.",
+                );
+            }
+            return;
+        }
         if let Err(error) = self
             .send_prompt(prompt, images, &message.event_id, member, intent)
             .await
@@ -2262,6 +2307,10 @@ impl BindingActor {
         }
         self.forget_coordinator();
         self.member_grants.clear();
+        self.wake = self
+            .wake
+            .take()
+            .filter(|wake| wake.session_id == session_id);
         self.session_id = Some(session_id.to_owned());
         self.coordinator = Some(
             RemoteSessionCoordinator::spawn_recent(
@@ -2511,6 +2560,10 @@ impl BindingActor {
     ) -> Result<()> {
         let session_id = self.ensure_session().await?;
         let request = InboundRequest::new_for_member(session_id, command, member);
+        self.stage_and_send(event_id, request).await
+    }
+
+    async fn stage_and_send(&mut self, event_id: &str, request: InboundRequest) -> Result<()> {
         self.state
             .stage_inbound_async(self.key.clone(), event_id.to_owned(), request.clone())
             .await?;
