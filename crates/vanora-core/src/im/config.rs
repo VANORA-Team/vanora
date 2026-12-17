@@ -144,6 +144,9 @@ pub struct ChannelConfig {
     /// with `presentationService` and `behaviorService`.
     #[serde(default)]
     pub agent_service: Option<String>,
+    /// Plugin IDs whose named subscriptions may observe this channel's authenticated messages.
+    #[serde(default)]
+    pub event_plugins: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default = "enabled_by_default")]
@@ -319,6 +322,10 @@ impl ServerConfig {
 
 impl ChannelConfig {
     fn validate(&self) -> Result<()> {
+        for id in &self.event_plugins {
+            crate::runtime::plugins::validate_package_id(id)
+                .context("invalid eventPlugins entry")?;
+        }
         for (field, service) in [
             ("presentationService", &self.presentation_service),
             ("behaviorService", &self.behavior_service),

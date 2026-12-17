@@ -226,7 +226,13 @@ async fn load_standalone_plugins(config: &ImConfig) -> Option<Arc<PluginManager>
             .filter_map(|service| service.as_deref())
         })
         .collect();
-    if services.is_empty() {
+    let observers: Vec<&str> = config
+        .channels
+        .iter()
+        .filter(|channel| channel.enabled)
+        .flat_map(|channel| channel.event_plugins.iter().map(String::as_str))
+        .collect();
+    if services.is_empty() && observers.is_empty() {
         return None;
     }
     let user_config_dir = match resolve_agent_dir() {
@@ -237,8 +243,13 @@ async fn load_standalone_plugins(config: &ImConfig) -> Option<Arc<PluginManager>
         }
     };
     let settings = VanoraSettings::read_for_user(&user_config_dir);
-    let (manager, errors) =
-        PluginManager::load_user_plugin_services(&user_config_dir, &settings, &services).await;
+    let (manager, errors) = PluginManager::load_user_plugin_services(
+        &user_config_dir,
+        &settings,
+        &services,
+        &observers,
+    )
+    .await;
     for error in errors {
         eprintln!("vanora im: plugin: {error}");
     }

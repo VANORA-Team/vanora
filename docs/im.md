@@ -174,6 +174,7 @@ Channel entry fields:
 | `presentationService` | Optional service from an enabled Vanora plugin to replace this instance's final reply markdown. Omit it for native rendering. |
 | `agentService` | Optional Wasm service for incoming messages and scheduled events. See [Routing messages to a plugin](#routing-messages-to-a-plugin). |
 | `behaviorService` | Optional service from an enabled Vanora plugin to customize live replies, prefer numbered interactions, add command aliases, or narrow group input to side chat. |
+| `eventPlugins` | Optional installed plugin IDs that may observe this instance's authenticated messages through `permissions.events`. |
 | `env` | Platform credentials and settings for this account. |
 | `enabled` | Default `true`. Set to `false` to disconnect while keeping the account. |
 | `managed` | Default `false`. The local daemon restores enabled built-in accounts with `managed: true` from its agent directory’s `im.json`. |
@@ -272,6 +273,34 @@ plugin uses global KV to correlate calls. Match `submissionRef` in
 `before_agent_start` to the original event. An isolated worker completion
 keeps the reference and gets a fresh prompt ID. The hook's `notification`
 flag distinguishes runtime notices from user text.
+
+### Observing messages from a plugin
+
+A channel can offer its authenticated messages to plugins without letting them
+drive the conversation. List the installed package IDs in `eventPlugins` and have
+each package declare `im.message.received` in `permissions.events`:
+
+```json
+{
+  "name": "telegram",
+  "adapter": "telegram",
+  "eventPlugins": ["super-agent"]
+}
+```
+
+The bridge publishes one notification per ordinary message after the sender,
+mention and side-chat rules have accepted it. Native slash commands and their
+arguments are not published. The payload carries the opaque binding and event
+IDs, the session ID, sender flags, the text and a timestamp; it never carries
+approval tokens, chat addresses, or credentials. Delivery is asynchronous with a
+bounded per-plugin queue, so a slow observer cannot delay the message itself, and
+an observer runs with only its own declared storage.
+
+An observer can answer through `host::messaging::send(binding, text)`. The
+binding is valid only while that chat still drives the session that produced the
+event, so a stale or forged handle cannot post into another conversation.
+`eventPlugins` is independent of `agentService`: a plugin may observe without
+routing, route without observing, or do both.
 
 ### Customizing replies on one instance
 

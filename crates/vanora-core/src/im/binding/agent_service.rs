@@ -13,6 +13,36 @@ pub(crate) struct AgentService {
 }
 
 impl AgentService {
+    pub(super) fn accepts(&self, provider: &str) -> bool {
+        self.plugins
+            .snapshot()
+            .get_service(&self.key)
+            .is_some_and(|p| p.provider_id.as_str() == provider)
+    }
+
+    fn authorize_outlet(&self, actor: &BindingActor, session: &str) {
+        let snapshot = self.plugins.snapshot();
+        let Some(service) = snapshot.get_service(&self.key) else {
+            return;
+        };
+        let sender = actor.self_sender.clone();
+        let provider = service.provider_id.to_string();
+        let session = session.to_owned();
+        self.plugins.bind_outlet(
+            provider.clone(),
+            actor.key.hash(),
+            Box::new(move |text| {
+                sender.upgrade().is_some_and(|s| {
+                    s.send(ActorMessage::PluginNotice {
+                        session: session.clone(),
+                        provider: provider.clone(),
+                        text: text.to_owned(),
+                    })
+                    .is_ok()
+                })
+            }),
+        );
+    }
     async fn decide(&self, method: &str, event: &AgentEvent) -> Result<AgentDecision> {
         let snapshot = self.plugins.snapshot();
         let provider = snapshot
@@ -83,6 +113,9 @@ impl BindingActor {
             text: body.clone(),
             now_ms: now_ms(),
         };
+        if event.owner {
+            service.authorize_outlet(self, &session_id);
+        }
         let decision = service
             .decide(if message.is_some() { "message" } else { "wake" }, &event)
             .await?;
@@ -137,6 +170,7 @@ impl BindingActor {
         if let Some(wake) = &self.wake {
             // A binding key alone cannot distinguish a DM from a group after restart.
             self.chat.kind = wake.chat_kind;
+            service.authorize_outlet(self, &wake.session_id);
             self.ensure_session().await?;
         }
         Ok(())

@@ -153,6 +153,11 @@ pub enum SendOutcome {
 #[derive(Debug)]
 pub enum ActorMessage {
     RestoreWake,
+    PluginNotice {
+        session: String,
+        provider: String,
+        text: String,
+    },
     Inbound(Box<InboundRecord>),
     Update(Box<RemoteSessionUpdate>),
     /// RPC response received on a group member's scoped `message`-grant socket.
@@ -251,8 +256,15 @@ pub fn spawn(context: ActorContext) -> mpsc::UnboundedSender<ActorMessage> {
     spawn_worker(context, None, |_| false).0
 }
 
+#[derive(Clone)]
+pub(crate) struct ChannelEvents {
+    pub(crate) plugins: Arc<crate::runtime::plugins::PluginManager>,
+    pub(crate) allowed: Arc<[String]>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct ChannelServices {
+    pub(crate) events: Option<ChannelEvents>,
     pub(crate) agent: Option<AgentService>,
     pub(crate) presentation: Option<Presentation>,
     pub(crate) behavior: Option<Behavior>,
@@ -890,6 +902,21 @@ impl BindingActor {
                     idle_since = Instant::now();
                 }
                 Polled::Message(ActorMessage::Recover(record)) => self.recover(*record),
+                Polled::Message(ActorMessage::PluginNotice {
+                    session,
+                    provider,
+                    text,
+                }) => {
+                    if self.session_id.as_deref() == Some(&session)
+                        && self
+                            .services
+                            .agent
+                            .as_ref()
+                            .is_some_and(|agent| agent.accepts(&provider))
+                    {
+                        self.post_text(&text);
+                    }
+                }
                 Polled::Message(ActorMessage::RestoreWake) => {
                     if let Err(error) = self.load_wake().await {
                         eprintln!("vanora im: restoring service timer: {error:#}");
@@ -1109,6 +1136,22 @@ impl BindingActor {
         if prompt.trim().is_empty() && images.is_empty() {
             self.channel.complete_inbound_async(&message.event_id).await;
             return;
+        }
+        // Only ordinary inbound messages reach observers. Some slash shortcuts
+        // are forwarded as prompts, and attachment notes may contain local paths.
+        if let Some(events) = &self.services.events
+            && !message.text.trim_start().starts_with('/')
+        {
+            let payload = serde_json::json!({
+                "eventId": sha256_hex(&message.event_id),
+                "binding": self.key.hash(),
+                "owner": member.is_none(),
+                "group": self.group.is_some() || requires_mention(self.chat.kind),
+                "mentioned": message.mention,
+                "text": message.text.as_str(),
+                "nowMs": crate::im::state::now_ms(),
+            });
+            events.plugins.publish_im_message(&events.allowed, payload);
         }
         // Group plugins may opt authorized ordinary messages out of model
         // replies. Explicit room shortcuts still go through the native parser.

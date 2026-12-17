@@ -1188,6 +1188,7 @@ mod tests {
                 presentation_service: None,
                 behavior_service: None,
                 agent_service: None,
+                event_plugins: Vec::new(),
                 command: vec![
                     "sh".into(),
                     "-c".into(),
@@ -1298,6 +1299,7 @@ mod tests {
                 presentation_service: None,
                 behavior_service: None,
                 agent_service: None,
+                event_plugins: Vec::new(),
                 command: vec!["sh".into(), "-c".into(), script],
                 env: BTreeMap::new(),
                 enabled: true,

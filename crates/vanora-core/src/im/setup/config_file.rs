@@ -1,13 +1,13 @@
 //! Read the bridge configuration for the wizard and merge its result into it.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write as _,
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
 
 use super::catalog::Platform;
@@ -31,6 +31,8 @@ pub struct ExistingChannel {
     pub adapter: Option<String>,
     pub enabled: bool,
     pub managed: bool,
+    /// The plugin service currently assigned to this channel, if any.
+    pub agent_service: Option<String>,
     /// The channel's `env`, which pre-fills the wizard when it updates the
     /// channel.
     pub env: BTreeMap<String, String>,
@@ -88,6 +90,7 @@ pub fn inspect(path: &Path) -> Existing {
                 adapter: channel["adapter"].as_str().map(str::to_owned),
                 enabled: channel["enabled"].as_bool().unwrap_or(true),
                 managed: channel["managed"].as_bool().unwrap_or(false),
+                agent_service: channel["agentService"].as_str().map(str::to_owned),
                 env: channel["env"]
                     .as_object()
                     .into_iter()
@@ -357,6 +360,89 @@ pub fn set_managed_enabled(path: &Path, name: &str, enabled: bool) -> Result<()>
     Ok(())
 }
 
+/// Keep the original document so an intervening wizard save cannot silently
+/// replace credentials between plugin validation and the binding update.
+pub(crate) struct AgentServiceEdit {
+    path: PathBuf,
+    original: Vec<u8>,
+    updated: Value,
+}
+
+impl ImConfig {
+    /// Validate the complete edit before writing either plugin or IM settings.
+    pub(crate) fn prepare_agent_service(
+        path: PathBuf,
+        service: &str,
+        channels: &[String],
+    ) -> Result<Option<AgentServiceEdit>> {
+        let original = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && channels.is_empty() => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+        };
+        let mut updated: Value = serde_json::from_slice(&original)
+            .with_context(|| format!("decode {}", path.display()))?;
+        let mut pending: BTreeSet<_> = channels.iter().map(String::as_str).collect();
+        let mut changed = false;
+        for channel in updated
+            .get_mut("channels")
+            .and_then(Value::as_array_mut)
+            .context("missing IM channels")?
+        {
+            let name = channel["name"]
+                .as_str()
+                .context("missing IM channel name")?;
+            if pending.contains(name) {
+                ensure!(
+                    channel["managed"] == true && channel["enabled"] != false,
+                    "IM channel {name:?} must be managed and enabled"
+                );
+                pending.remove(name);
+                if channel["agentService"].is_null() {
+                    channel["agentService"] = Value::String(service.to_owned());
+                    changed = true;
+                } else {
+                    ensure!(
+                        channel["agentService"] == service,
+                        "IM channel {name:?} already uses another agent service"
+                    );
+                }
+            } else if channel["managed"] == true
+                && channel["enabled"] != false
+                && channel["agentService"] == service
+            {
+                channel
+                    .as_object_mut()
+                    .context("invalid IM channel")?
+                    .remove("agentService");
+                changed = true;
+            }
+        }
+        if let Some(name) = pending.first() {
+            bail!("no IM channel named {name:?}");
+        }
+        serde_json::from_value::<ImConfig>(updated.clone())?.validate()?;
+        Ok(changed.then_some(AgentServiceEdit {
+            path,
+            original,
+            updated,
+        }))
+    }
+}
+
+impl AgentServiceEdit {
+    pub(crate) fn save(self) -> Result<()> {
+        ensure!(
+            fs::read(&self.path)? == self.original,
+            "IM configuration changed during plugin setup. Try again."
+        );
+        write_config(&self.path, &self.updated, false)?;
+        Ok(())
+    }
+}
+
 fn write_config(path: &Path, value: &Value, created: bool) -> Result<Option<PathBuf>> {
     let parent = path
         .parent()
@@ -370,45 +456,26 @@ fn write_config(path: &Path, value: &Value, created: bool) -> Result<Option<Path
         name.push(".bak");
         let backup = path.with_file_name(name);
         let previous = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        write_private(&backup, &previous)?;
+        write_private(parent, &backup, &previous)?;
         Some(backup)
     };
     let mut bytes = serde_json::to_vec_pretty(value).context("serialize the configuration")?;
     bytes.push(b'\n');
-    let temporary = parent.join(format!(
-        ".{}.{}.tmp",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    write_private(&temporary, &bytes)?;
-    if let Err(error) = fs::rename(&temporary, path) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error).with_context(|| format!("replace {}", path.display()));
-    }
+    write_private(parent, path, &bytes)?;
     Ok(backup)
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .with_context(|| format!("create {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // `mode` applies only to a new file; an existing backup keeps its mode.
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("restrict permissions on {}", path.display()))?;
-    }
+fn write_private(parent: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
+    // Replace even the backup atomically. Opening an existing backup for writing
+    // could follow a symlink and overwrite another file with IM credentials.
+    let mut file = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("stage {}", path.display()))?;
     file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("write {}", path.display()))
+        .and_then(|()| file.as_file().sync_all())
+        .with_context(|| format!("write {}", path.display()))?;
+    file.persist(path)
+        .with_context(|| format!("replace {}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]

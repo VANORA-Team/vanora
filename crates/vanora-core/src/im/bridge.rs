@@ -125,13 +125,23 @@ impl Bridge {
                             plugins: plugins.clone(),
                             key: name.into(),
                         });
-                    (presentation.is_some() || behavior.is_some() || agent.is_some()).then(|| {
+                    let events =
+                        (!entry.event_plugins.is_empty()).then(|| binding::ChannelEvents {
+                            plugins: plugins.clone(),
+                            allowed: entry.event_plugins.clone().into(),
+                        });
+                    let bridged = presentation.is_some()
+                        || behavior.is_some()
+                        || agent.is_some()
+                        || events.is_some();
+                    bridged.then(|| {
                         (
                             entry.name.clone(),
                             ChannelServices {
                                 agent,
                                 presentation,
                                 behavior,
+                                events,
                             },
                         )
                     })
