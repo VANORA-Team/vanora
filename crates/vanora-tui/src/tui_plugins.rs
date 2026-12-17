@@ -5,27 +5,45 @@ mod script;
 mod tests;
 
 use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
     pin::Pin,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context as TaskContext, Poll},
 };
 
 use tokio::io::AsyncWrite;
-use vanora_core::runtime::{SessionImport, SessionSnapshot, plugins::discover_tui_wasm_plugins};
+use vanora_core::im::{ImConfig, setup as im_setup};
+use vanora_core::runtime::{
+    SessionImport, SessionSnapshot,
+    plugins::{
+        configure::{self as plugin_configure, Bindings as PluginBindings},
+        discover_tui_wasm_plugins,
+    },
+    workspace_trust::WorkspaceTrustStore,
+};
 use vanora_core::wasm_host::SessionCtx;
 use vanora_tui_sdk::{ComponentAddress, ListItem, Panel, PanelEvent, Widget};
 
 use self::script::{
-    Command, Control, Effect, MAX_RECENT_MESSAGES_LIMIT, Operation, PanelView, PluginBlockedKind,
-    Request, Script,
+    Command, Control, Effect, MAX_RECENT_MESSAGES_LIMIT, Operation, OperationBindings, PanelView,
+    PluginBlockedKind, Request, Script,
 };
 use crate::{
+    run::ImControl,
     slash_commands::{CommandAccess, find_command, slash_input},
     *,
 };
 
+#[cfg(test)]
+pub(crate) use self::script::{Operation as HostOperation, Request as HostRequest};
+
 const MAX_PENDING: usize = 8;
 const MAX_SESSIONS: usize = 200;
+const MAX_HOST_MODELS: usize = 256;
 const MAX_RECENT_MESSAGES_BYTES: usize = 64 * 1024;
 const MAX_REMOTE_SESSION_JSONL_BYTES: usize = 64 * 1024 * 1024;
 static NEXT_PANEL: AtomicU64 = AtomicU64::new(1);
@@ -117,11 +135,33 @@ pub(crate) struct TabPlugins {
     catalog: Option<Arc<Catalog>>,
     context: SessionCtx,
     panel: Option<OpenPanel>,
+    /// The local Core's IM account control, when the event loop has wired it.
+    im_control: Option<(ImControl, Option<PathBuf>)>,
 }
 
 /// The user configuration directory `/im --guide` reads installed packages from.
 pub(crate) fn user_config_dir(app: &App) -> Option<&Path> {
     app.tui_plugins.user_config_dir.as_deref()
+}
+
+/// Give TUI plugins the same local IM account control `/im` uses.
+///
+/// `run.rs` calls this once per event-loop turn so a panel opened before the
+/// control was wired still gains it. The callback never receives credentials
+/// or a path from plugin params: the tool directory comes from the CLI.
+///
+/// The event loop in `run.rs` owns the callback; it calls this setter once the
+/// event loop is ready to share it with plugin operations.
+#[allow(dead_code)]
+pub(crate) fn set_im_control(app: &mut App, control: ImControl, tool_dir: Option<PathBuf>) {
+    app.tui_plugins.im_control = Some((control, tool_dir));
+}
+
+fn app_im_control(app: &App) -> Option<(ImControl, Option<PathBuf>)> {
+    app.tui_plugins
+        .im_control
+        .clone()
+        .or_else(|| app.im_setup.as_ref()?.controller.clone())
 }
 
 /// Set the directory `/im --guide` reads installed packages from, without loading plugins.
@@ -295,9 +335,16 @@ pub(crate) fn execute(
             let panel = match panel {
                 Some(view) => {
                     let client = match mode {
-                        SessionMode::Local(_) => SessionSource::Local(tab.session_store.clone()),
-                        SessionMode::Remote(remote) => SessionSource::Remote(remote.peer.clone()),
+                        SessionMode::Local(_) => SessionClient::Local(tab.session_store.clone()),
+                        SessionMode::Remote(remote) => SessionClient::Remote(remote.peer.clone()),
                     };
+                    let host = HostContext::capture(
+                        tab,
+                        mode,
+                        catalog.scripts[script_index].plugin.to_string(),
+                        origin.context.cwd.clone(),
+                    );
+                    let client = SessionSource { client, host };
                     let mut panel = OpenPanel::new(
                         name,
                         script_index,
@@ -307,7 +354,7 @@ pub(crate) fn execute(
                         view,
                         state,
                     );
-                    panel.start_requests(requests)?;
+                    panel.start_requests(requests, app_im_control(&tab.app))?;
                     Some(panel)
                 }
                 None if requests.is_empty() => None,
@@ -445,7 +492,7 @@ fn apply(app: &mut App, mut panel: OpenPanel, event: Value, cancel: bool, user_i
                         mounted
                     });
                 }
-                panel.start_requests(effect.requests)?;
+                panel.start_requests(effect.requests, app_im_control(app))?;
             }
             Ok((!closing, effect.draft_insert, effect.status))
         });
@@ -629,22 +676,422 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for BoundedAsyncWriter<W> {
 }
 
 #[derive(Clone)]
-enum SessionSource {
+enum SessionClient {
     Local(Option<SessionStore>),
     Remote(RemotePeer),
 }
 
+#[derive(Clone)]
+struct SessionSource {
+    client: SessionClient,
+    host: HostContext,
+}
+
+/// What a TUI plugin operation may read about its host.
+///
+/// Paths and the IM control come from the tab and the CLI; operation params
+/// never select a directory, executable, or credential.
+#[derive(Clone)]
+pub(crate) struct HostContext {
+    pub(crate) plugin: String,
+    pub(crate) user_config_dir: Option<PathBuf>,
+    pub(crate) im_path: PathBuf,
+    pub(crate) cwd: String,
+    pub(crate) workspace_root: Option<PathBuf>,
+    pub(crate) models: Vec<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) local: Option<LocalHost>,
+    pub(crate) im_control: Option<(ImControl, Option<PathBuf>)>,
+}
+
+/// The parts of a local tab a plugin operation may need to reload.
+#[derive(Clone)]
+pub(crate) struct LocalHost {
+    pub(crate) workspace: PathBuf,
+    pub(crate) workspace_trusted: bool,
+    pub(crate) settings: Arc<VanoraSettings>,
+    pub(crate) manager: Arc<PluginManager>,
+    pub(crate) cli_plugins: Option<Vec<PathBuf>>,
+}
+
+impl HostContext {
+    fn capture(tab: &Tab, mode: &SessionMode, plugin: String, cwd: String) -> Self {
+        let user_config_dir = tab.app.tui_plugins.user_config_dir.clone().or_else(|| {
+            let SessionMode::Local(local) = mode else {
+                return None;
+            };
+            local
+                .settings
+                .agent_user_dir
+                .parent()
+                .map(Path::to_path_buf)
+        });
+        let local = match mode {
+            SessionMode::Local(local) => Some(LocalHost {
+                workspace: local.settings.tool_dir.clone(),
+                workspace_trusted: local.settings.workspace_trusted,
+                settings: Arc::clone(&local.settings.settings),
+                manager: Arc::clone(&local.settings.plugins),
+                cli_plugins: local.cli_plugins.clone(),
+            }),
+            SessionMode::Remote(_) => None,
+        };
+        let mut models = Vec::new();
+        for item in &tab.app.model_autocomplete_items {
+            let value = item.value.trim();
+            if value.is_empty() || models.iter().any(|seen| seen == value) {
+                continue;
+            }
+            models.push(value.to_owned());
+            if models.len() == MAX_HOST_MODELS {
+                break;
+            }
+        }
+        let model = tab
+            .app
+            .current_model_value
+            .clone()
+            .filter(|model| !model.trim().is_empty());
+        Self {
+            plugin,
+            user_config_dir,
+            im_path: ImConfig::default_path(),
+            cwd,
+            workspace_root: tab.app.workspace_root.clone(),
+            models,
+            model,
+            local,
+            im_control: app_im_control(&tab.app),
+        }
+    }
+
+    fn with_im_control(mut self, control: Option<(ImControl, Option<PathBuf>)>) -> Self {
+        if control.is_some() {
+            self.im_control = control;
+        }
+        self
+    }
+
+    /// Run one plugin host operation. Only the three host operations reach this
+    /// method; session reads stay in [`SessionSource`].
+    pub(crate) async fn run(&self, operation: Operation) -> Result<Value> {
+        match operation {
+            Operation::PluginSetup => self.setup().await,
+            Operation::PluginApply { config, bindings } => {
+                self.apply(config, bindings).await?;
+                let mut result = self.setup().await?;
+                result
+                    .as_object_mut()
+                    .context("plugin setup response is not an object")?
+                    .insert("applied".to_owned(), json!(true));
+                Ok(result)
+            }
+            Operation::TestMessage { service, text } => {
+                Ok(self.test_message(&service, &text).await)
+            }
+            Operation::ListSessions | Operation::GetSession | Operation::RecentMessages { .. } => {
+                bail!("operation is not a plugin host operation")
+            }
+        }
+    }
+
+    async fn setup(&self) -> Result<Value> {
+        let config = self.read_config().await?;
+        let channels = self.channels().await?;
+        let workspaces = self.workspaces();
+        let mut response = json!({
+            "config": config,
+            "channels": channels,
+            "workspaces": workspaces,
+            "dashboard": Value::Null,
+        });
+        let object = response
+            .as_object_mut()
+            .context("plugin setup response is not an object")?;
+        if !self.models.is_empty() {
+            object.insert("models".to_owned(), json!(self.models));
+        }
+        if let Some(model) = &self.model {
+            object.insert("model".to_owned(), json!(model));
+        }
+        Ok(response)
+    }
+
+    async fn read_config(&self) -> Result<Value> {
+        let directory = self
+            .user_config_dir
+            .clone()
+            .context("the plugin configuration directory is unavailable")?;
+        let plugin = self.plugin.clone();
+        tokio::task::spawn_blocking(move || plugin_configure::read(&directory, &plugin)).await?
+    }
+
+    async fn channels(&self) -> Result<Value> {
+        let path = self.im_path.clone();
+        let mut channels = tokio::task::spawn_blocking(move || inspect_channels(&path)).await?;
+        let Some(status) = self.account_status().await else {
+            return Ok(Value::Array(channels));
+        };
+        for channel in &mut channels {
+            let Some(name) = channel.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(state) = status.get(name) {
+                channel["status"] = json!(state);
+            }
+        }
+        Ok(Value::Array(channels))
+    }
+
+    async fn account_status(&self) -> Option<BTreeMap<String, String>> {
+        // The daemon's account map belongs to the machine this tab runs on.
+        self.local.as_ref()?;
+        let (control, tool_dir) = self.im_control.as_ref()?;
+        (*control)(false, tool_dir.clone()).await.ok()
+    }
+
+    fn workspaces(&self) -> Vec<Value> {
+        let store = self
+            .user_config_dir
+            .as_ref()
+            .map(|directory| WorkspaceTrustStore::new(directory.clone()));
+        let mut rows: Vec<(PathBuf, Option<bool>)> = store
+            .as_ref()
+            .and_then(|store| store.list().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|trust| (trust.workspace, trust.trusted))
+            .collect();
+        let mut current: Vec<PathBuf> = Vec::new();
+        if !self.cwd.trim().is_empty() {
+            current.push(PathBuf::from(&self.cwd));
+        }
+        if let Some(root) = &self.workspace_root
+            && !current.iter().any(|path| path == root)
+        {
+            current.push(root.clone());
+        }
+        for path in &current {
+            if let Some(row) = rows
+                .iter_mut()
+                .find(|(candidate, _)| candidate.as_path() == path.as_path())
+            {
+                row.1 = row.1.or_else(|| {
+                    store
+                        .as_ref()
+                        .and_then(|store| store.status(path).ok())
+                        .and_then(|status| status.trusted)
+                });
+            } else {
+                let trusted = store
+                    .as_ref()
+                    .and_then(|store| store.status(path).ok())
+                    .and_then(|status| status.trusted);
+                rows.push((path.clone(), trusted));
+            }
+        }
+        rows.into_iter()
+            .map(|(path, trusted)| {
+                json!({
+                    "cwd": path.to_string_lossy(),
+                    "trusted": trusted.unwrap_or(false),
+                    "current": current.contains(&path),
+                })
+            })
+            .collect()
+    }
+
+    async fn apply(&self, config: Value, bindings: Option<OperationBindings>) -> Result<()> {
+        let directory = self
+            .user_config_dir
+            .clone()
+            .context("the plugin configuration directory is unavailable")?;
+        let plugin = self.plugin.clone();
+        let platform_bindings = bindings.as_ref().map(|bindings| PluginBindings {
+            service: bindings.service.clone(),
+            channels: bindings.channels.clone(),
+        });
+        let changed_bindings = platform_bindings.is_some();
+        let settings_dir = directory.clone();
+        tokio::task::spawn_blocking(move || {
+            plugin_configure::apply(&settings_dir, &plugin, config, platform_bindings)
+        })
+        .await??;
+
+        if let Some(local) = &self.local {
+            if let Some(plugin_paths) = &local.cli_plugins {
+                let load = PluginLoadConfig {
+                    workspace: &local.workspace,
+                    user_config_dir: &directory,
+                    settings: local.settings.as_ref(),
+                    cli_plugins: plugin_paths,
+                    workspace_trusted: local.workspace_trusted,
+                    trust_project: false,
+                };
+                let _ = local.manager.reload_from_config(&load).await;
+            }
+            if changed_bindings {
+                let (control, tool_dir) = self
+                    .im_control
+                    .as_ref()
+                    .context("the local IM account control is unavailable")?;
+                (*control)(true, tool_dir.clone()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn test_message(&self, service: &str, _text: &str) -> Value {
+        if self.local.is_none() {
+            return json!({
+                "sent": 0,
+                "reason": "test messages are only delivered from a local tab",
+            });
+        }
+        let path = self.im_path.clone();
+        let service_name = service.to_owned();
+        let bound = tokio::task::spawn_blocking(move || {
+            im_setup::inspect(&path)
+                .channels
+                .into_iter()
+                .filter(|channel| {
+                    channel.enabled
+                        && channel.agent_service.as_deref() == Some(service_name.as_str())
+                })
+                .map(|channel| (channel.name, channel.managed))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        if bound.is_empty() {
+            return json!({
+                "sent": 0,
+                "reason": format!("no enabled channel is bound to service {service}"),
+            });
+        }
+        // A live bridge owns these adapter connections in the local daemon. The
+        // daemon currently exposes account reload/status but no message-send
+        // control, so opening a second adapter connection would conflict with it.
+        let Some(status) = self.account_status().await else {
+            return json!({
+                "sent": 0,
+                "reason": "the local IM account control is unavailable",
+            });
+        };
+        let running = bound
+            .iter()
+            .filter(|(name, _)| {
+                status
+                    .get(name)
+                    .is_some_and(|state| state.as_str() == "Connected")
+            })
+            .count();
+        if running == 0 {
+            return json!({
+                "sent": 0,
+                "reason": "no bound IM account is connected",
+            });
+        }
+        json!({
+            "sent": 0,
+            "reason": "the running IM bridge has no test-message control path",
+        })
+    }
+}
+
+/// A channel's per-service assignments from the IM configuration.
+#[derive(Default)]
+struct ChannelServices {
+    presentation: Option<String>,
+    behavior: Option<String>,
+}
+
+fn inspect_channels(path: &Path) -> Vec<Value> {
+    let existing = im_setup::inspect(path);
+    let services = im_channel_services(path);
+    existing
+        .channels
+        .into_iter()
+        .map(|channel| {
+            let extra = services.get(&channel.name);
+            let platform = channel
+                .adapter
+                .clone()
+                .unwrap_or_else(|| channel.name.clone());
+            let service = channel.agent_service.clone();
+            let presentation = extra.and_then(|entry| entry.presentation.clone());
+            let behavior = extra.and_then(|entry| entry.behavior.clone());
+            json!({
+                "name": channel.name,
+                "platform": platform,
+                "service": service.clone(),
+                "agentService": service,
+                "presentationService": presentation,
+                "behaviorService": behavior,
+                "enabled": channel.enabled,
+                "managed": channel.managed,
+                "status": Value::Null,
+            })
+        })
+        .collect()
+}
+
+fn im_channel_services(path: &Path) -> BTreeMap<String, ChannelServices> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return BTreeMap::new();
+    };
+    value["channels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|channel| {
+            let name = channel["name"].as_str()?.to_owned();
+            Some((
+                name,
+                ChannelServices {
+                    presentation: channel["presentationService"].as_str().map(str::to_owned),
+                    behavior: channel["behaviorService"].as_str().map(str::to_owned),
+                },
+            ))
+        })
+        .collect()
+}
+
 impl SessionSource {
+    fn host_with_control(mut self, control: Option<(ImControl, Option<PathBuf>)>) -> Self {
+        self.host = self.host.with_im_control(control);
+        self
+    }
+
     async fn execute(self, operation: Operation, current: Option<String>) -> Result<Value> {
         match operation {
+            Operation::PluginSetup => self.host.run(Operation::PluginSetup).await,
+            Operation::PluginApply { config, bindings } => {
+                let response = self
+                    .host
+                    .run(Operation::PluginApply { config, bindings })
+                    .await?;
+                if let SessionClient::Remote(peer) = &self.client {
+                    peer.reload_server_plugins().await?;
+                }
+                Ok(response)
+            }
+            Operation::TestMessage { service, text } => {
+                self.host
+                    .run(Operation::TestMessage { service, text })
+                    .await
+            }
             Operation::GetSession | Operation::ListSessions => {
-                let only_current = matches!(operation, Operation::GetSession);
+                let only_current = matches!(&operation, Operation::GetSession);
                 if only_current && current.is_none() {
                     bail!("the current session has no persisted ID");
                 }
                 let include = |id: &str| !only_current || current.as_deref() == Some(id);
-                let mut rows: Vec<Value> = match self {
-                    Self::Local(store) => {
+                let mut rows: Vec<Value> = match self.client {
+                    SessionClient::Local(store) => {
                         // This blocking iterator only reads summaries. A cancelled panel stops awaiting it.
                         let rows = tokio::task::spawn_blocking(move || {
                             store.map(|store| store.list_sessions()).transpose()
@@ -665,7 +1112,7 @@ impl SessionSource {
                             .take(MAX_SESSIONS)
                             .collect()
                     }
-                    Self::Remote(peer) => peer
+                    SessionClient::Remote(peer) => peer
                         .list_session_summaries()
                         .await?
                         .into_iter()
@@ -697,13 +1144,13 @@ impl SessionSource {
     }
 
     async fn load_snapshot(self, session_id: &str) -> Result<SessionSnapshot> {
-        match self {
-            Self::Local(store) => {
+        match self.client {
+            SessionClient::Local(store) => {
                 let store = store.context("local session store is unavailable")?;
                 let parsed: SessionId = session_id.parse().context("invalid local session ID")?;
                 Ok(tokio::task::spawn_blocking(move || store.load(parsed)).await??)
             }
-            Self::Remote(peer) => {
+            SessionClient::Remote(peer) => {
                 use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 
                 let file = tokio::task::spawn_blocking(tempfile::tempfile).await??;
@@ -909,7 +1356,11 @@ impl OpenPanel {
         }
     }
 
-    fn start_requests(&mut self, requests: Vec<Request>) -> Result<()> {
+    fn start_requests(
+        &mut self,
+        requests: Vec<Request>,
+        im_control: Option<(ImControl, Option<PathBuf>)>,
+    ) -> Result<()> {
         if self.pending.len() + requests.len() > MAX_PENDING {
             bail!("too many pending client operations");
         }
@@ -934,17 +1385,15 @@ impl OpenPanel {
             let instance = self.instance;
             let tab = self.origin.tab;
             let session = self.origin.session.clone();
-            let client = self.client.clone();
+            let timeout = request.operation.timeout();
+            let client = self.client.clone().host_with_control(im_control.clone());
             let event_tx = self.event_tx.clone();
             let task = tokio::spawn(async move {
-                let result = time::timeout(
-                    Duration::from_secs(15),
-                    client.execute(request.operation, session),
-                )
-                .await
-                .context("client operation timed out")
-                .and_then(std::convert::identity)
-                .map_err(|error| sanitize_single_line(&format!("{error:#}")));
+                let result = time::timeout(timeout, client.execute(request.operation, session))
+                    .await
+                    .context("client operation timed out")
+                    .and_then(std::convert::identity)
+                    .map_err(|error| sanitize_single_line(&format!("{error:#}")));
                 let _ = event_tx.send((
                     tab,
                     UiEvent::TuiPluginResult(Box::new(ClientResult {

@@ -12,9 +12,9 @@ use std::{
 };
 
 use crate::runtime::plugins::{
-    LockedPluginEntry, MAX_PACKAGE_BYTES as MAX_VPKG_BYTES, PluginResources, merge_trusted_plugins,
-    project_plugin_hashes, read_plugins_lock, remove_trusted_plugins, sign_plugin_package,
-    trusted_plugin_hashes, validate_package_id as validate_plugin_id,
+    LockedPluginEntry, MAX_PACKAGE_BYTES as MAX_VPKG_BYTES, PluginResources, configure,
+    merge_trusted_plugins, project_plugin_hashes, read_plugins_lock, remove_trusted_plugins,
+    sign_plugin_package, trusted_plugin_hashes, validate_package_id as validate_plugin_id,
     validate_package_path as validate_archive_rel_path, write_plugins_lock,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -143,6 +143,20 @@ enum PluginSubcommand {
         /// Emit machine-readable JSON output.
         #[arg(long)]
         json: bool,
+    },
+    /// Show effective JSON settings or configure an enabled user plugin.
+    Config {
+        /// Installed plugin identifier.
+        id: String,
+        /// Replace the saved configuration with this JSON value.
+        #[arg(long, value_name = "JSON")]
+        set: Option<String>,
+        /// Set the IM channels for this service. Omit all --channel flags to unbind it.
+        #[arg(long)]
+        service: Option<String>,
+        /// Managed, enabled IM channel to bind. Repeat for multiple channels.
+        #[arg(long = "channel", requires = "service", value_name = "NAME")]
+        channels: Vec<String>,
     },
     /// List discovered and locked plugins.
     List {
@@ -399,6 +413,15 @@ pub async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
             workspace,
             json,
         } => cmd_set_enabled(&id, false, project, &workspace, json),
+        PluginSubcommand::Config {
+            id,
+            set,
+            service,
+            channels,
+        } => {
+            let bindings = service.map(|service| configure::Bindings { service, channels });
+            cmd_config(&id, set.as_deref(), bindings)
+        }
         PluginSubcommand::List {
             project,
             workspace,
@@ -1592,6 +1615,24 @@ fn cmd_set_enabled(
             "{} plugin {id}",
             if enabled { "Enabled" } else { "Disabled" }
         );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_config(
+    id: &str,
+    set: Option<&str>,
+    bindings: Option<configure::Bindings>,
+) -> Result<ExitCode> {
+    let user_dir = user_config_dir()?;
+    if let Some(raw) = set {
+        let config = serde_json::from_str(raw).context("--set requires valid JSON")?;
+        configure::apply(&user_dir, id, config, bindings)?;
+    } else if let Some(bindings) = bindings {
+        configure::bind(&user_dir, id, bindings)?;
+    } else {
+        let config = configure::read(&user_dir, id)?;
+        println!("{}", serde_json::to_string_pretty(&config)?);
     }
     Ok(ExitCode::SUCCESS)
 }

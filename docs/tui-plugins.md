@@ -163,6 +163,16 @@ declarations and session state:
 | `recentMessages` | `"permissions": { "session": "read" }` and `"session.recentMessages"` in `ui.tui.capabilities` (or `permissions.tui`) | Reads up to `limit` (max `50`, `<= 64 KiB` UTF-8) recent visible `user`/`assistant` messages (`[{ "role": "user" \| "assistant", "text": "..." }]`), excluding thinking blocks and synthetic shell metadata. |
 | `draftInsert` / `{ "kind": "draft.insert", "text": "..." }` | `"draft.insert"` in `ui.tui.capabilities` (or `permissions.tui`) | Allowed only during direct user interaction (`tui-init` or user-driven `tui-update`) in writable sessions; rejected on async result delivery. Strips terminal escape/control sequences, inserts at the cursor (undoable), and does not auto-submit. |
 
+| `pluginSetup` | `"permissions": { "session": "read" }` | Reads the plugin's own persisted configuration (with schema defaults), the configured chat channels and their bound services, trusted workspaces, and the current model list. A local tab with a running daemon also reports each managed account's connection status. |
+| `pluginApply` | `"permissions": { "session": "read" }`, direct user interaction | Validates and persists a new configuration for the plugin, and can bind one of its services to managed channels. The running plugin catalog is reloaded and, on a local tab, the daemon reloads its chat accounts. Rejected for async result delivery and view-only sessions. |
+| `testMessage` | `"permissions": { "session": "read" }`, direct user interaction | Asks the host to deliver a short test message to channels bound to one of the plugin's services. It reports `{"sent": 0, "reason": …}` when no live delivery path exists, rather than opening a competing connection. |
+
+A plugin's setup panel can therefore drive its whole onboarding flow: read the
+current state, let the user pick channels and workspaces, then persist the
+result and reload. None of these operations accept credentials, executable
+names, or filesystem paths; a plugin can only read and write its own
+configuration and bind its own declared service.
+
 ### Reporting model usage from a backend plugin
 
 For model calls billed outside Vanora, declare `"permissions": { "appendUsage": true }`

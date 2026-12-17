@@ -4,6 +4,9 @@ use super::*;
 use crate::slash_commands::{
     COMMANDS, CommandContext, PromptSubmission, SubmissionOutcome, find_command,
 };
+use crate::tui_plugins::{HostContext, HostOperation, HostRequest};
+use sha2::{Digest, Sha256};
+use vanora_core::runtime::workspace_trust::WorkspaceTrustStore;
 
 #[test]
 fn mcp_command_is_discoverable_in_local_sessions() {
@@ -2094,4 +2097,255 @@ fn goal_treats_a_folded_paste_of_a_control_word_as_objective_text() {
         result: Ok("Goal set".into()),
     });
     assert!(app.prompt.is_empty());
+}
+
+fn installed_tui_plugin_fixture(directory: &Path, id: &str) -> PathBuf {
+    let root = directory.join("plugins").join(id);
+    std::fs::create_dir_all(&root).unwrap();
+    let manifest = json!({
+        "apiVersion": 2,
+        "id": id,
+        "name": "Demo plugin",
+        "version": "1.0.0",
+        "runtime": { "kind": "wasm", "entry": "plugin.wasm" },
+        "provides": ["demo.agent"],
+        "configSchema": {
+            "type": "object",
+            "properties": { "greeting": { "type": "string", "default": "hi" } }
+        }
+    });
+    std::fs::write(root.join("plugin.json"), manifest.to_string()).unwrap();
+    std::fs::write(root.join("plugin.wasm"), b"fixture component").unwrap();
+    let digest = test_plugin_digest(&root);
+    std::fs::write(
+        directory.join("plugins.lock"),
+        json!({
+            "lockVersion": 1,
+            "plugins": {
+                id: {
+                    "version": "1.0.0",
+                    "source": "test",
+                    "sha256": digest,
+                    "approvedPermissionsHash": "sha256:test",
+                    "enabled": true
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    root
+}
+
+fn test_plugin_digest(root: &Path) -> String {
+    fn collect(root: &Path, directory: &Path, files: &mut Vec<(String, Vec<u8>)>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let file_type = entry.file_type().unwrap();
+            if file_type.is_dir() {
+                collect(root, &path, files);
+            } else if file_type.is_file() {
+                let relative = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.push((relative, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    collect(root, root, &mut files);
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut hasher = Sha256::new();
+    hasher.update((files.len() as u64).to_le_bytes());
+    for (relative, bytes) in files {
+        hasher.update((relative.len() as u64).to_le_bytes());
+        hasher.update(relative.as_bytes());
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    let hex = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("sha256:{hex}")
+}
+
+fn host_fixture(user: &Path, im_path: &Path, workspace: &Path) -> HostContext {
+    HostContext {
+        plugin: "demo".to_owned(),
+        user_config_dir: Some(user.to_path_buf()),
+        im_path: im_path.to_path_buf(),
+        cwd: workspace.to_string_lossy().into_owned(),
+        workspace_root: Some(workspace.to_path_buf()),
+        models: vec!["openai/gpt-4o".to_owned(), "anthropic/claude".to_owned()],
+        model: Some("openai/gpt-4o".to_owned()),
+        local: None,
+        im_control: None,
+    }
+}
+
+#[tokio::test]
+async fn tui_plugin_setup_reads_config_channels_workspaces_and_models() {
+    let user = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let workspace = project.path().canonicalize().unwrap();
+    installed_tui_plugin_fixture(user.path(), "demo");
+    let im_path = user.path().join("im.json");
+    std::fs::write(
+        &im_path,
+        json!({
+            "owners": ["telegram:owner"],
+            "channels": [
+                {
+                    "name": "telegram",
+                    "adapter": "telegram",
+                    "managed": true,
+                    "agentService": "demo.agent",
+                    "presentationService": "demo.present",
+                    "behaviorService": "demo.behavior"
+                },
+                { "name": "discord", "adapter": "discord", "enabled": false }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    WorkspaceTrustStore::new(user.path())
+        .set(&workspace, true)
+        .unwrap();
+
+    let host = host_fixture(user.path(), &im_path, &workspace);
+    let setup = host.run(HostOperation::PluginSetup).await.unwrap();
+
+    assert_eq!(setup["config"], json!({ "greeting": "hi" }));
+    let channels = setup["channels"].as_array().expect("channels");
+    assert_eq!(channels.len(), 2);
+    assert_eq!(channels[0]["name"], "telegram");
+    assert_eq!(channels[0]["platform"], "telegram");
+    assert_eq!(channels[0]["service"], "demo.agent");
+    assert_eq!(channels[0]["agentService"], "demo.agent");
+    assert_eq!(channels[0]["presentationService"], "demo.present");
+    assert_eq!(channels[0]["behaviorService"], "demo.behavior");
+    assert_eq!(channels[0]["enabled"], true);
+    assert_eq!(channels[0]["managed"], true);
+    assert_eq!(channels[0]["status"], Value::Null);
+    assert_eq!(channels[1]["name"], "discord");
+    assert_eq!(channels[1]["enabled"], false);
+
+    let workspaces = setup["workspaces"].as_array().expect("workspaces");
+    let current = workspaces
+        .iter()
+        .find(|row| row["current"] == true)
+        .expect("the session workspace is listed as current");
+    assert_eq!(current["cwd"], workspace.to_string_lossy().as_ref());
+    assert_eq!(current["trusted"], true);
+    assert_eq!(
+        setup["models"],
+        json!(["openai/gpt-4o", "anthropic/claude"])
+    );
+    assert_eq!(setup["model"], "openai/gpt-4o");
+    assert_eq!(setup["dashboard"], Value::Null);
+}
+
+#[tokio::test]
+async fn tui_plugin_apply_persists_config_and_rejects_background_mutation() {
+    let user = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let workspace = project.path().canonicalize().unwrap();
+    installed_tui_plugin_fixture(user.path(), "demo");
+    let im_path = user.path().join("im.json");
+    let host = host_fixture(user.path(), &im_path, &workspace);
+
+    let apply = HostOperation::PluginApply {
+        config: json!({ "greeting": "hello" }),
+        bindings: None,
+    };
+    assert!(apply.ensure_user_initiated(true).is_ok());
+    let error = apply
+        .ensure_user_initiated(false)
+        .expect_err("a delivered result must not mutate the host");
+    assert!(format!("{error:#}").contains("direct user interaction"));
+
+    let response = host.run(apply).await.unwrap();
+    assert_eq!(response["applied"], true);
+    assert_eq!(response["config"]["greeting"], "hello");
+    assert_eq!(
+        vanora_core::runtime::plugins::configure::read(user.path(), "demo")
+            .unwrap()
+            .get("greeting")
+            .and_then(Value::as_str),
+        Some("hello")
+    );
+}
+
+#[test]
+fn tui_plugin_host_operations_refuse_unsupported_params() {
+    for request in [
+        json!({
+            "id": "setup",
+            "operation": "pluginSetup",
+            "params": { "path": "/etc/passwd" }
+        }),
+        json!({ "id": "setup", "operation": "pluginSetup", "limit": 4 }),
+        json!({
+            "id": "apply",
+            "operation": "pluginApply",
+            "params": { "config": {}, "credentials": "secret" }
+        }),
+        json!({
+            "id": "apply",
+            "operation": "pluginApply",
+            "params": {
+                "config": {},
+                "bindings": {
+                    "service": "demo.agent",
+                    "channels": [],
+                    "executable": "/bin/sh"
+                }
+            }
+        }),
+        json!({
+            "id": "apply",
+            "operation": "pluginApply",
+            "params": { "bindings": { "service": "demo.agent", "channels": [] } }
+        }),
+        json!({
+            "id": "message",
+            "operation": "testMessage",
+            "params": { "service": "demo.agent", "text": "hi", "path": "/tmp" }
+        }),
+        json!({
+            "id": "message",
+            "operation": "testMessage",
+            "params": { "service": "demo.agent" }
+        }),
+    ] {
+        assert!(
+            HostRequest::parse_for_test(request.clone()).is_err(),
+            "unsupported params were accepted: {request}"
+        );
+    }
+
+    for request in [
+        json!({ "id": "setup", "operation": "pluginSetup" }),
+        json!({
+            "id": "apply",
+            "operation": "pluginApply",
+            "params": { "config": { "greeting": "hi" } }
+        }),
+        json!({
+            "id": "message",
+            "operation": "testMessage",
+            "params": { "service": "demo.agent", "text": "hello" }
+        }),
+    ] {
+        assert!(
+            HostRequest::parse_for_test(request.clone()).is_ok(),
+            "valid host request was rejected: {request}"
+        );
+    }
 }

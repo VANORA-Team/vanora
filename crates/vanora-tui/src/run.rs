@@ -1825,6 +1825,7 @@ async fn run_with_args(
                 send_thinking_selection(&mut tab.app, &tab.setting_tx, selection, &command);
                 changed = true;
             }
+            crate::tui_plugins::set_im_control(&mut tab.app, im_control, args.tool_dir.clone());
             if let Some(ui) = tab.app.im_setup.as_mut() {
                 ui.controller
                     .get_or_insert_with(|| (im_control, args.tool_dir.clone()));

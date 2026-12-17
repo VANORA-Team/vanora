@@ -230,6 +230,121 @@ fn plugin_lifecycle_new_pack_add_list_info_enable_disable_escalation_and_remove(
 }
 
 #[test]
+fn plugin_config_validates_and_persists_the_plugin_and_its_im_bindings_together() {
+    let temp = TempDir::new().unwrap();
+    let home = temp.path();
+    let agent = home.join("custom-agent");
+    let run = |args: &[&str]| {
+        let mut command = vec!["--agent-dir", agent.to_str().unwrap()];
+        command.extend_from_slice(args);
+        run_plugin(home, home, &command)
+    };
+    let config = |args: &[&str]| {
+        let mut command = vec!["config", "demo"];
+        command.extend_from_slice(args);
+        run(&command)
+    };
+    let read = || -> Value {
+        serde_json::from_str(&assert_success(&config(&[]), "plugin config")).unwrap()
+    };
+    assert_success(&run(&["new", "demo"]), "scaffold plugin");
+    let manifest = home.join("demo/plugin.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    doc["provides"] = json!(["demo.agent"]);
+    doc["configSchema"] = json!({
+        "type": "object",
+        "properties": {"limit": {"type": "integer", "minimum": 1, "default": 5}}
+    });
+    fs::write(manifest, doc.to_string()).unwrap();
+    assert_success(&run(&["add", "demo", "--yes"]), "install plugin");
+    let lock = agent.join("plugins.lock");
+    let installed = fs::read(&lock).unwrap();
+    assert!(!run(&["config", "missing", "--set", "{}"]).status.success());
+    assert!(!config(&["--set", "{"]).status.success());
+    assert_eq!(read(), json!({"limit": 5}));
+    assert_eq!(fs::read(&lock).unwrap(), installed);
+
+    let im = agent.join("im.json");
+    let backup = agent.join("im.json.bak");
+    let mut settings = json!({
+        "owners": ["telegram:42"],
+        "channels": [
+            {"name":"one", "adapter":"telegram", "managed":true, "env":{"TELEGRAM_BOT_TOKEN":"test"}},
+            {"name":"two", "adapter":"discord", "managed":true, "enabled":true},
+            {"name":"other", "adapter":"feishu", "managed":true, "agentService":"other.agent"},
+            {"name":"off", "adapter":"telegram", "managed":true, "enabled":false, "agentService":"demo.agent"},
+            {"name":"external", "command":["standalone"], "agentService":"demo.agent"}
+        ]
+    });
+    let original = settings.to_string();
+    fs::write(&im, &original).unwrap();
+    let update = [
+        "--set",
+        r#"{"limit":7}"#,
+        "--service",
+        "demo.agent",
+        "--channel",
+        "one",
+        "--channel",
+        "two",
+    ];
+    assert!(
+        !config(&["--set", "{}", "--channel", "one"])
+            .status
+            .success()
+    );
+    for (value, service, channel) in [
+        (r#"{"limit":0}"#, "demo.agent", "one"),
+        ("{}", "other.agent", "one"),
+        ("{}", "demo.agent", "missing"),
+        ("{}", "demo.agent", "external"),
+        ("{}", "demo.agent", "off"),
+        ("{}", "demo.agent", "other"),
+    ] {
+        let args = ["--set", value, "--service", service, "--channel", channel];
+        assert!(!config(&args).status.success(), "accepted {args:?}");
+        assert_eq!(fs::read(&lock).unwrap(), installed);
+        assert_eq!(fs::read_to_string(&im).unwrap(), original);
+    }
+
+    // A real backup failure exercises the two-file write after validation succeeds.
+    fs::create_dir(&backup).unwrap();
+    assert!(!config(&update).status.success());
+    assert_eq!(fs::read(&lock).unwrap(), installed);
+    assert_eq!(fs::read_to_string(&im).unwrap(), original);
+    fs::remove_dir(&backup).unwrap();
+    assert_success(&config(&update), "configure and bind");
+    assert_eq!(fs::read_to_string(&backup).unwrap(), original);
+    settings["channels"][0]["agentService"] = json!("demo.agent");
+    settings["channels"][1]["agentService"] = json!("demo.agent");
+    let read_im = || -> Value { serde_json::from_slice(&fs::read(&im).unwrap()).unwrap() };
+    assert_eq!(read_im(), settings);
+    let mut expected_lock: Value = serde_json::from_slice(&installed).unwrap();
+    expected_lock["plugins"]["demo"]["config"] = json!({"limit":7});
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(&lock).unwrap()).unwrap(),
+        expected_lock
+    );
+    assert_eq!(read(), json!({"limit":7}));
+
+    assert_success(&config(&["--set", r#"{"limit":9}"#]), "config only");
+    assert_eq!(read_im(), settings);
+    assert_success(&config(&["--service", "demo.agent"]), "unbind all");
+    for index in [0, 1] {
+        settings["channels"][index]
+            .as_object_mut()
+            .unwrap()
+            .remove("agentService");
+    }
+    assert_eq!(read_im(), settings);
+    assert_eq!(read(), json!({"limit":9}));
+    assert_success(&run(&["disable", "demo"]), "disable plugin");
+    assert!(!config(&[]).status.success());
+    assert!(!config(&update).status.success());
+    assert_eq!(read_im(), settings);
+}
+
+#[test]
 fn project_scope_trust_url_install_and_dev_once() {
     let temp = TempDir::new().expect("tempdir");
     let home = temp.path().join("home");

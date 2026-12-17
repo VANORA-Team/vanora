@@ -33,6 +33,7 @@ fn config(command: &[&str]) -> ImConfig {
             presentation_service: None,
             behavior_service: None,
             agent_service: None,
+            event_plugins: Vec::new(),
             command: command.iter().map(|arg| (*arg).to_owned()).collect(),
             env: BTreeMap::new(),
             enabled: true,

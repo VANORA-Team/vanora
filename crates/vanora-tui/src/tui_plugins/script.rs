@@ -22,6 +22,10 @@ const MAX_WIDGET_NODES: usize = 256;
 const MAX_REQUESTS: usize = 8;
 const MAX_COMMANDS: usize = 64;
 const MAX_COMMAND_NAME_BYTES: usize = 64;
+const MAX_SERVICE_NAME_BYTES: usize = 128;
+const MAX_CHANNEL_NAME_BYTES: usize = 256;
+const MAX_BINDING_CHANNELS: usize = 128;
+const MAX_TEST_MESSAGE_BYTES: usize = 2 * 1024;
 const DEFAULT_RECENT_MESSAGES_LIMIT: usize = 20;
 pub(super) const MAX_RECENT_MESSAGES_LIMIT: usize = 50;
 
@@ -102,6 +106,8 @@ struct RawRequest {
     operation: OperationKind,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    params: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
@@ -110,10 +116,45 @@ enum OperationKind {
     ListSessions,
     GetSession,
     RecentMessages,
+    PluginSetup,
+    PluginApply,
+    TestMessage,
+}
+
+/// Bindings accepted by `pluginApply`.
+///
+/// Deliberately a plain service name plus channel names: credentials,
+/// executables, and filesystem paths are never part of an operation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OperationBindings {
+    pub(crate) service: String,
+    pub(crate) channels: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawBindings {
+    service: String,
+    channels: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawPluginApply {
+    config: Value,
+    #[serde(default)]
+    bindings: Option<RawBindings>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RawTestMessage {
+    service: String,
+    text: String,
 }
 
 impl RawRequest {
-    fn into_request(self) -> Request {
+    fn into_request(self) -> Result<Request> {
         let operation = match self.operation {
             OperationKind::ListSessions => Operation::ListSessions,
             OperationKind::GetSession => Operation::GetSession,
@@ -123,13 +164,96 @@ impl RawRequest {
                     .unwrap_or(DEFAULT_RECENT_MESSAGES_LIMIT)
                     .min(MAX_RECENT_MESSAGES_LIMIT),
             },
+            OperationKind::PluginSetup => {
+                ensure!(
+                    self.limit.is_none() && self.params.is_none_or(|params| params.is_null()),
+                    "pluginSetup does not accept params or limit"
+                );
+                Operation::PluginSetup
+            }
+            OperationKind::PluginApply => {
+                ensure!(self.limit.is_none(), "pluginApply does not accept a limit");
+                let params = self.params.context("pluginApply requires params")?;
+                let params: RawPluginApply =
+                    serde_json::from_value(params).context("invalid pluginApply params")?;
+                ensure!(
+                    !params.config.is_null(),
+                    "pluginApply config must not be null"
+                );
+                ensure!(
+                    serde_json::to_string(&params.config)
+                        .is_ok_and(|encoded| encoded.len() <= MAX_JSON_BYTES),
+                    "pluginApply config exceeds its size limit"
+                );
+                let bindings = params
+                    .bindings
+                    .map(|bindings| -> Result<OperationBindings> {
+                        ensure!(
+                            valid_service_name(&bindings.service),
+                            "invalid pluginApply bindings service"
+                        );
+                        ensure!(
+                            bindings.channels.len() <= MAX_BINDING_CHANNELS,
+                            "too many pluginApply binding channels"
+                        );
+                        ensure!(
+                            bindings
+                                .channels
+                                .iter()
+                                .all(|name| valid_channel_name(name)),
+                            "invalid pluginApply binding channel"
+                        );
+                        Ok(OperationBindings {
+                            service: bindings.service,
+                            channels: bindings.channels,
+                        })
+                    })
+                    .transpose()?;
+                Operation::PluginApply {
+                    config: params.config,
+                    bindings,
+                }
+            }
+            OperationKind::TestMessage => {
+                ensure!(self.limit.is_none(), "testMessage does not accept a limit");
+                let params = self.params.context("testMessage requires params")?;
+                let params: RawTestMessage =
+                    serde_json::from_value(params).context("invalid testMessage params")?;
+                ensure!(
+                    valid_service_name(&params.service),
+                    "invalid testMessage service"
+                );
+                ensure!(
+                    !params.text.trim().is_empty()
+                        && params.text.len() <= MAX_TEST_MESSAGE_BYTES
+                        && !params.text.chars().any(|ch| {
+                            (ch.is_control() && !matches!(ch, '\n' | '\t' | '\r')) || ch == '\0'
+                        }),
+                    "invalid testMessage text"
+                );
+                Operation::TestMessage {
+                    service: params.service,
+                    text: params.text,
+                }
+            }
         };
-        Request {
+        Ok(Request {
             id: self.id,
             component: self.component,
             operation,
-        }
+        })
     }
+}
+
+fn valid_service_name(service: &str) -> bool {
+    (1..=MAX_SERVICE_NAME_BYTES).contains(&service.len())
+        && service
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b':' | b'-' | b'_'))
+}
+
+fn valid_channel_name(name: &str) -> bool {
+    (1..=MAX_CHANNEL_NAME_BYTES).contains(&name.len()) && !name.chars().any(char::is_control)
 }
 
 impl RawEffect {
@@ -142,7 +266,7 @@ impl RawEffect {
             .requests
             .into_iter()
             .map(RawRequest::into_request)
-            .collect();
+            .collect::<Result<_>>()?;
         let mut draft_parts: Vec<String> = self.draft_insert.into_iter().collect();
         for item in self.effects {
             match item {
@@ -151,7 +275,7 @@ impl RawEffect {
                 }
                 RawEffectItem::Tagged(TaggedEffectItem::Query(req))
                 | RawEffectItem::Request(req) => {
-                    requests.push(req.into_request());
+                    requests.push(req.into_request()?);
                 }
             }
         }
@@ -230,17 +354,68 @@ pub(super) struct ListItem {
 }
 
 #[derive(Debug)]
-pub(super) struct Request {
-    pub id: String,
-    pub component: Option<String>,
-    pub operation: Operation,
+pub(crate) struct Request {
+    pub(crate) id: String,
+    pub(crate) component: Option<String>,
+    pub(crate) operation: Operation,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Operation {
+#[derive(Debug)]
+pub(crate) enum Operation {
     ListSessions,
     GetSession,
-    RecentMessages { limit: usize },
+    RecentMessages {
+        limit: usize,
+    },
+    PluginSetup,
+    PluginApply {
+        config: Value,
+        bindings: Option<OperationBindings>,
+    },
+    TestMessage {
+        service: String,
+        text: String,
+    },
+}
+
+impl Operation {
+    /// Whether the operation changes host state (plugin configuration, IM
+    /// bindings, or the chat accounts behind them).
+    pub(crate) fn mutates_host(&self) -> bool {
+        matches!(self, Self::PluginApply { .. } | Self::TestMessage { .. })
+    }
+
+    /// Host mutations run only for a direct user action in an open panel.
+    /// Results delivered from a background request never mutate the host.
+    pub(crate) fn ensure_user_initiated(&self, user_initiated: bool) -> Result<()> {
+        if self.mutates_host() && !user_initiated {
+            bail!("TUI plugin host changes are only allowed during direct user interaction");
+        }
+        Ok(())
+    }
+
+    fn needs_session_access(&self) -> bool {
+        matches!(
+            self,
+            Self::ListSessions | Self::GetSession | Self::RecentMessages { .. }
+        )
+    }
+
+    /// Mutations may have to start the local Core or reload its plugins.
+    pub(crate) fn timeout(&self) -> Duration {
+        if self.mutates_host() {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(15)
+        }
+    }
+}
+
+#[cfg(test)]
+impl Request {
+    pub(crate) fn parse_for_test(value: Value) -> Result<Self> {
+        serde_json::from_value::<RawRequest>(value)?.into_request()
+    }
 }
 
 pub(super) struct Script {
@@ -494,7 +669,14 @@ impl Effect {
                     && request.component.as_deref().is_none_or(valid_id),
                 "TUI operation request IDs must be valid and unique per callback"
             );
-            if ctx.session_access != SessionAccess::Read {
+            request
+                .operation
+                .ensure_user_initiated(ctx.user_initiated)?;
+            if request.operation.mutates_host() && ctx.view_only {
+                bail!("TUI plugin host changes are unavailable in a view-only session");
+            }
+            if request.operation.needs_session_access() && ctx.session_access != SessionAccess::Read
+            {
                 bail!("TUI session operations require permissions.session = \"read\"");
             }
             if matches!(request.operation, Operation::RecentMessages { .. })
@@ -944,10 +1126,10 @@ mod tests {
 
         let with_recent = load_wasm(wasm, SessionAccess::Read, &["session.recentMessages"]);
         let effect = with_recent.execute("recent-cmd", "", &ctx).unwrap();
-        assert_eq!(
+        assert!(matches!(
             effect.requests[0].operation,
             Operation::RecentMessages { limit: 10 }
-        );
+        ));
     }
 
     #[test]
@@ -1103,5 +1285,39 @@ mod tests {
         let panel = blocked.panel.expect("panel");
         assert_eq!(panel.title, "Approve deploy");
         assert_eq!(panel.blocked_kind, Some(PluginBlockedKind::Permission));
+    }
+
+    #[test]
+    fn host_mutations_require_direct_user_interaction() {
+        let effect = Effect {
+            requests: vec![Request {
+                id: "apply".to_owned(),
+                component: None,
+                operation: Operation::PluginApply {
+                    config: json!({ "greeting": "hi" }),
+                    bindings: None,
+                },
+            }],
+            ..Effect::default()
+        };
+        let permissions = HashSet::new();
+        let error = effect
+            .validate(ValidationContext {
+                session_access: SessionAccess::None,
+                tui_permissions: &permissions,
+                view_only: false,
+                user_initiated: false,
+            })
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("direct user interaction"));
+
+        effect
+            .validate(ValidationContext {
+                session_access: SessionAccess::None,
+                tui_permissions: &permissions,
+                view_only: false,
+                user_initiated: true,
+            })
+            .unwrap();
     }
 }
