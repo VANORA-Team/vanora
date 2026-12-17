@@ -1699,6 +1699,45 @@ pub(crate) mod branch_navigation_tests {
     }
 
     #[tokio::test]
+    async fn cancelling_after_a_live_goal_edit_pauses_the_updated_goal() {
+        use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let mut config = run_config(directory.path());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let request = started.clone();
+        config.request_options.http_transport = Some(MockTransport::with_handler(move |_| {
+            request.notify_one();
+            MockResponse::stalled(200)
+        }));
+        let mut session = AgentSession::create(config, store).unwrap();
+        session
+            .apply_goal_action(&json!({"action":"set", "objective":"Review"}))
+            .unwrap();
+        let control = session.begin_live_goals();
+        let cancellation = CancellationToken::new();
+        let edit = async {
+            started.notified().await;
+            let cancel = cancellation.clone();
+            control.submit(
+                json!({"action":"edit", "objective":"Review and test"}),
+                move |reply| {
+                    reply?;
+                    cancel.cancel();
+                    Ok(())
+                },
+            );
+        };
+        let mut sink = |_| Ok(());
+        let (result, ()) = tokio::join!(session.continue_goal(&cancellation, &mut sink), edit);
+        result.unwrap();
+        let saved = session.session_read_handle().unwrap().load_state().unwrap();
+        assert_eq!(saved.goal["goal"]["title"], "Review and test");
+        assert_eq!(saved.goal["goal"]["status"], "paused");
+    }
+
+    #[tokio::test]
     async fn goal_continuation_blocks_after_three_empty_developer_turns() {
         let directory = tempfile::tempdir().unwrap();
         let transport = Arc::new(SummaryTransport::new(""));

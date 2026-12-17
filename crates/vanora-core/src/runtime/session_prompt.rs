@@ -1185,10 +1185,9 @@ impl AgentSession {
                 start_turn = 1;
                 start_with_follow_up = false;
                 if cancelled {
-                    // An interrupted goal stops where it is; the user resumes it
-                    // explicitly instead of the runtime continuing silently.
-                    if current_goal_request()
-                        && goal.note_failed_pass(true, false) {
+                    // A user abort stops the whole run, including live edits made
+                    // after the provider request began.
+                    if goal.note_failed_pass(true, false) {
                         persist_goal(goal)?;
                         goal.mark_persisted();
                         tracked_sink(AgentEvent::GoalTodoStateChanged {
@@ -1317,10 +1316,15 @@ impl AgentSession {
                     .as_ref()
                     .and_then(|control| control.request_goal_id())
                     .unwrap_or(pass_goal_id);
-                if current_goal_request()
+                let cancelled = cancellation.is_cancelled();
+                if (cancelled || current_goal_request())
                     && let Ok(Some(event)) = self.record_failed_goal(
-                        request_goal_id,
-                        cancellation.is_cancelled(),
+                        if cancelled {
+                            self.goal.active().map(|goal| goal.id)
+                        } else {
+                            request_goal_id
+                        },
+                        cancelled,
                         &message,
                     )
                     && !sink_failed.load(Ordering::Relaxed)
