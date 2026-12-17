@@ -7,10 +7,10 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, TransactionBehavior};
 
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE workspace_trust (
@@ -79,17 +79,25 @@ pub(crate) fn open_existing(path: &Path) -> Result<Option<Connection>> {
 
 pub(crate) fn open(path: &Path) -> Result<Connection> {
     let mut connection = open_private(path)?;
-    let version = version(&connection)?;
-    if version == VERSION {
+    if version(&connection)? == VERSION {
         return Ok(connection);
     }
-    ensure!(version == 0, "unsupported state database version {version}");
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if self::version(&transaction)? == 0 {
-        transaction.execute_batch(SCHEMA)?;
-        crate::server::initialize_state_schema(&transaction)?;
-        transaction.pragma_update(None, "user_version", VERSION)?;
+    // Another process may have upgraded the database while we waited for the lock.
+    match version(&transaction)? {
+        0 => {
+            transaction.execute_batch(SCHEMA)?;
+            crate::server::initialize_state_schema(&transaction)?;
+        }
+        // Only later v1 databases included the Relay allowlist used by both pairing routes.
+        1 => transaction.execute_batch(crate::server::PAIRING_SCHEMA_SQL)?,
+        VERSION => {
+            transaction.commit()?;
+            return Ok(connection);
+        }
+        other => bail!("unsupported state database version {other}"),
     }
+    transaction.pragma_update(None, "user_version", VERSION)?;
     transaction.commit()?;
     Ok(connection)
 }

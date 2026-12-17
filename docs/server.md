@@ -285,6 +285,11 @@ and stop the old daemon before starting the new version. Migration retires
 legacy files after import and validation. It resumes on the next launch if
 interrupted.
 
+Opening `state.sqlite` upgrades it to version 2 automatically and preserves
+existing device pairings. Older builds that only support version 1 cannot
+open the upgraded database. If you need to roll back, back up the data
+directory after stopping the old daemon and before launching the new build.
+
 The private state database archives pairing records from earlier Relay schemas.
 Devices with legacy scoped credentials need to pair again. To migrate an
 offline data directory explicitly, use `vanora migrate --agent-dir DIR` and

@@ -52,6 +52,7 @@ pub(crate) use http::{
     fork_session_http_error, forked_session_response, read_http_session_snapshot,
     read_saved_http_session, saved_session_access_error, session_http_error_response,
 };
+pub(crate) use pairing::SCHEMA_SQL as PAIRING_SCHEMA_SQL;
 pub(crate) use sessions::{EVENT_JOURNAL_MAX_RECORD_BYTES, SessionAccessError, select_fork_target};
 pub(crate) use sync::DatabaseLock;
 

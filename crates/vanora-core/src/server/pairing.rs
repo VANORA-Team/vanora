@@ -551,6 +551,60 @@ async fn blocking<T: Send + 'static>(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn signed_pairing_preserves_devices_from_before_relay_support() -> Result<()> {
+        use crate::client::{RemotePeer, relay::RelayPairingRequest};
+        use crate::runtime::{SessionStore, ThinkingSelection};
+        use crate::server::{
+            SessionManager, http::lan_state_for_test, sessions::test_config::test_config,
+        };
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("state.sqlite");
+        let existing = {
+            let store = SessionGrantStore::open(&path)?;
+            let existing = pair_device_for_test(&store)?;
+            // Earlier v1 databases only stored direct devices and invitations.
+            store.connection()?.execute_batch(
+                "DROP TRIGGER relay_paired_devices_on_revoke;
+                 DROP TABLE relay_paired_devices;
+                 PRAGMA user_version = 1;",
+            )?;
+            existing
+        };
+        let sessions = SessionManager::new(
+            SessionStore::project(root.path()),
+            test_config(root.path(), "gpt-4o-mini", ThinkingSelection::Unspecified),
+        );
+        let state = lan_state_for_test(sessions, &path)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let owner = RemotePeer::new(&url, state.owner_token.as_ref())?;
+        let app =
+            routes(Router::new().route("/v2/access", get(crate::server::access::access_info)))
+                .with_state(state);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let challenge = owner.create_lan_invitation().await?.code;
+        let request = RelayPairingRequest::signed("phone".into(), &challenge, &[7; 32])?;
+        let paired: PairingResponse = reqwest::Client::builder()
+            .no_proxy()
+            .build()?
+            .post(format!("{url}/v2/lan/pair"))
+            .bearer_auth(challenge)
+            .json(&request)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        for device in [existing, paired] {
+            RemotePeer::new(&url, device.bearer_token)?.access().await?;
+        }
+        server.abort();
+        let _ = server.await;
+        Ok(())
+    }
+
     #[test]
     fn invitation_is_single_use_and_device_is_revocable() -> Result<()> {
         let root = tempfile::tempdir()?;

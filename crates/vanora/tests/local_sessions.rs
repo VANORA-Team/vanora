@@ -850,11 +850,7 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
     let (host_id, record) = manual.iter().next().unwrap();
     assert_eq!(record["device"]["host_id"], *host_id);
     assert_eq!(record["device"]["relay_url"], settings.url());
-    assert!(
-        String::from_utf8(output.stdout)?
-            .trim()
-            .ends_with(&host_id[..12])
-    );
+    assert_eq!(String::from_utf8(output.stdout)?.trim(), CORE_HOSTNAME);
     assert!(
         record["bearer_token"]
             .as_str()
@@ -890,7 +886,7 @@ async fn direct_and_relay_pairing_share_core_behavior() -> anyhow::Result<()> {
             Route::Direct => {
                 expired(reuse);
                 let expired_link = issue()?;
-                rusqlite::Connection::open(project.1.join(".vanora").join("grants.sqlite"))?
+                rusqlite::Connection::open(vanora::runtime::storage::state_path(&config))?
                     .execute("UPDATE lan_invitation SET expires_ms = 0", [])?;
                 expired(
                     route
