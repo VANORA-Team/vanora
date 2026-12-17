@@ -950,6 +950,56 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    // The account catalog is process-wide. Isolate this refresh from other
+    // sessions and from the user's cache, even when tests run in parallel.
+    #[tokio::test]
+    async fn goal_setup_disconnect_during_model_refresh_persists_blocked() -> Result<()> {
+        use crate::runtime::{
+            AgentEvent, AgentSession, CancellationToken, SessionStore,
+            session_tree::branch_navigation_tests::run_config,
+        };
+
+        let directory = tempfile::tempdir()?;
+        if std::env::var_os("VANORA_TEST_GOAL_REFRESH").is_none() {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .arg("goal_setup_disconnect_during_model_refresh_persists_blocked")
+                .env("VANORA_TEST_GOAL_REFRESH", "1")
+                .env("VANORA_AGENT_DIR", directory.path())
+                .output()?;
+            assert!(result.status.success(), "{result:?}");
+            return Ok(());
+        }
+
+        let mut config = run_config(directory.path());
+        config.provider = ID.parse()?;
+        config.model = "refresh-goal".into();
+        config.base_url = Some("http://127.0.0.1:9/v1".into());
+        let key = config.api_key.clone();
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let mut session = AgentSession::create(config, store.clone())?;
+        session.apply_goal_action(&json!({"action":"set", "objective":"Verify release"}))?;
+        remember_catalog(
+            &key,
+            parse_models(json!({"models":[{"id":"refresh-goal", "api":"openai-responses"}]}))?,
+        );
+        let error = session
+            .continue_goal(&CancellationToken::new(), &mut |event| {
+                if matches!(event, AgentEvent::SessionModelChanged { .. }) {
+                    bail!("client disconnected during refresh");
+                }
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("client disconnected"));
+        let saved = store.load(session.session_id().unwrap())?;
+        assert_eq!(
+            saved.entries.last().unwrap().data["goal"]["status"],
+            "blocked"
+        );
+        Ok(())
+    }
+
     #[test]
     fn vanora_config_loads_enabled_chat_models_and_advertised_metadata() {
         let models = parse_models(json!({

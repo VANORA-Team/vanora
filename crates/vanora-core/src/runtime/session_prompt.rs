@@ -171,7 +171,7 @@ impl AgentSession {
         let _run = self
             .queue
             .start(QueueRunState::Prompt, cancellation.clone())?;
-        let mut emitted_event = false;
+        let mut started = false;
         let result = self
             .run_prepared_prompt(
                 text,
@@ -179,14 +179,14 @@ impl AgentSession {
                 model::UserInputKind::Developer,
                 cancellation,
                 &mut |event| {
-                    emitted_event = true;
+                    started |= matches!(event, AgentEvent::AgentStart);
                     sink(event)
                 },
             )
             .await;
         if let Err(error) = result {
             // Setup can fail before the agent loop starts its turn lifecycle.
-            if !emitted_event
+            if !started
                 && let Ok(Some(event)) = self.record_failed_goal(
                     Some(goal_id),
                     cancellation.is_cancelled(),
