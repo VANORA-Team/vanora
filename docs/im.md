@@ -34,6 +34,9 @@ through six steps:
 5. **Pair:** starts the adapter and shows a single-use 8-character code (`XXXX-XXXX`, excluding `0`, `O`, `1`, `I`). Send the exact code in a DM to the bot (group/thread messages or extra text are rejected; Telegram provides a one-tap `t.me` link). Failed attempts enforce a 2-second cooldown and lock out after 5 failures until restarted. For Feishu, Lark, and WeCom, the callback listener runs during pairing so you can save its URL immediately. Press `m` to enter a sender ID manually.
 6. **Save:** store credentials in `im.json` or keep them in environment variables (backs up the previous file to `im.json.bak`, merges into existing channels/settings, and shows the start command — press `c` to copy).
 
+Click an error or press `Alt+C` to select it, then `Ctrl+X` to copy the full
+message, including any text that does not fit on screen. `Esc` clears the selection.
+
 Stop any running bridge for the same bot before pairing so update readers and
 callback ports do not collide.
 

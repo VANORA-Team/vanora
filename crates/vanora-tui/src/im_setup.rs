@@ -1184,7 +1184,7 @@ fn is_animating_ui(ui: &ImSetupUi) -> bool {
 }
 
 /// The panel rows, framed like the login panel: a blank row first and last.
-pub(super) fn render_panel(app: &App, width: u16, max_rows: usize) -> Option<Vec<Line<'static>>> {
+pub(super) fn render_panel(app: &App, width: u16, max_rows: usize) -> Option<Rows> {
     let ui = app.im_setup.as_ref()?;
     let width = usize::from(width.max(20));
     let mut rows = Rows::new(width);
@@ -1219,7 +1219,7 @@ pub(super) fn render_panel(app: &App, width: u16, max_rows: usize) -> Option<Vec
             ));
         }
         Step::CheckFailed { message } => {
-            rows.wrapped(theme::fg("error"), "✗ ", &sanitize_terminal_text(message));
+            rows.diagnostic(theme::fg("error"), "✗ ", message);
             rows.blank();
             rows.hint("Enter check again · e edit credentials · Esc back");
         }
@@ -1227,8 +1227,26 @@ pub(super) fn render_panel(app: &App, width: u16, max_rows: usize) -> Option<Vec
         Step::Review { error } => render_review(ui, error.as_deref(), &mut rows),
         Step::Done => render_done(ui, &mut rows),
     }
+    if let Some(range) = &mut rows.feedback_rows {
+        // Reserve one row for the shared shortcut without clipping the text sent to the clipboard.
+        if range.end >= max_rows && range.start + 1 < max_rows {
+            rows.lines.drain(max_rows - 1..range.end);
+            range.end = max_rows - 1;
+        }
+        let hint = crate::feedback::inline_selection_hint(app);
+        let line = text::line(vec![text::span(theme::fg("dim"), format!("  {hint}"))]);
+        if let Some(blank) = rows
+            .lines
+            .get_mut(range.end)
+            .filter(|line| line.spans.is_empty())
+        {
+            *blank = line;
+        } else {
+            rows.lines.insert(range.end, line);
+        }
+    }
     rows.blank();
-    Some(rows.lines)
+    Some(rows)
 }
 
 fn render_platforms(ui: &ImSetupUi, selected: usize, visible: usize, rows: &mut Rows) {
@@ -1269,7 +1287,7 @@ fn render_platforms(ui: &ImSetupUi, selected: usize, visible: usize, rows: &mut 
     }
     let path = display_path(&ui.existing.path);
     match (&ui.existing.problem, ui.existing.exists) {
-        (Some(problem), _) => rows.wrapped(
+        (Some(problem), _) => rows.diagnostic(
             theme::fg("warning"),
             "⚠ ",
             &format!(
@@ -1400,7 +1418,7 @@ fn render_credentials(ui: &ImSetupUi, rows: &mut Rows) {
         rows.wrapped(theme::fg("dim"), "  ", input.field.help);
     }
     if let Some(error) = &ui.form_error {
-        rows.wrapped(theme::fg("error"), "✗ ", &sanitize_terminal_text(error));
+        rows.diagnostic(theme::fg("error"), "✗ ", error);
     }
     rows.blank();
     rows.hint("Type or paste · ↑/↓ field · Enter next, then check · Esc back");
@@ -1449,13 +1467,27 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
     rows.styled(theme::fg("success"), &format!("✓ Connected to {bot}"));
     if let Some(verified) = &ui.verified {
         for note in &verified.notes {
-            rows.wrapped(theme::fg("warning"), "  ⚠ ", &sanitize_terminal_text(note));
+            rows.diagnostic(theme::fg("warning"), "  ⚠ ", note);
         }
     }
-    rows.blank();
     let Some(pairing) = &ui.pairing else {
         return;
     };
+    // Keep the messages copied together in one selectable block, separate from the pairing code.
+    if let PairState::Stopped(message) = &pairing.state {
+        rows.diagnostic(
+            theme::fg("error"),
+            "✗ ",
+            &format!("The adapter stopped: {message}"),
+        );
+    }
+    if let Some(hint) = pairing.hint {
+        rows.diagnostic(theme::fg("warning"), "  ⚠ ", hint);
+    }
+    if let Some(error) = &pairing.manual_error {
+        rows.diagnostic(theme::fg("error"), "✗ ", error);
+    }
+    rows.blank();
     rows.text("Now pair your own account, so only you can drive Vanora through this bot.");
     rows.text(&format!("Send this code to {bot} from your account:"));
     rows.line(text::line(vec![
@@ -1526,14 +1558,7 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
             platform.name
         )),
         PairState::Waiting => rows.text(&format!("{} Waiting for your message…", ui.spinner())),
-        PairState::Paired => {}
-        PairState::Stopped(message) => {
-            rows.wrapped(
-                theme::fg("error"),
-                "✗ ",
-                &format!("The adapter stopped: {}", sanitize_terminal_text(message)),
-            );
-        }
+        PairState::Paired | PairState::Stopped(_) => {}
     }
     for owner in &ui.owners {
         let name = owner
@@ -1564,9 +1589,6 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
             )]));
         }
     }
-    if let Some(hint) = pairing.hint {
-        rows.wrapped(theme::fg("warning"), "  ⚠ ", hint);
-    }
     if let Some(manual) = &pairing.manual {
         rows.blank();
         rows.text("Type your sender ID:");
@@ -1578,9 +1600,6 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
             ),
         ]));
         rows.wrapped(theme::fg("dim"), "  ", platform.sender_id_help);
-    }
-    if let Some(error) = &pairing.manual_error {
-        rows.wrapped(theme::fg("error"), "✗ ", &sanitize_terminal_text(error));
     }
     rows.blank();
     if pairing.manual.is_some() {
@@ -1682,7 +1701,7 @@ fn render_review(ui: &ImSetupUi, error: Option<&str>, rows: &mut Rows) {
     }
     if let Some(error) = error {
         rows.blank();
-        rows.wrapped(theme::fg("error"), "✗ ", &sanitize_terminal_text(error));
+        rows.diagnostic(theme::fg("error"), "✗ ", error);
     }
     rows.blank();
     rows.hint("↑/↓ choose · Enter save · Esc back");
@@ -1739,8 +1758,9 @@ fn render_done(ui: &ImSetupUi, rows: &mut Rows) {
 }
 
 /// Rows clipped and wrapped to the panel width.
-struct Rows {
-    lines: Vec<Line<'static>>,
+pub(super) struct Rows {
+    pub(super) lines: Vec<Line<'static>>,
+    pub(super) feedback_rows: Option<std::ops::Range<usize>>,
     width: usize,
 }
 
@@ -1748,6 +1768,7 @@ impl Rows {
     fn new(width: usize) -> Self {
         Self {
             lines: Vec::new(),
+            feedback_rows: None,
             width,
         }
     }
@@ -1772,6 +1793,12 @@ impl Rows {
 
     fn muted(&mut self, content: &str) {
         self.wrapped(theme::fg("muted"), "", content);
+    }
+
+    fn diagnostic(&mut self, style: ratatui::style::Style, prefix: &str, content: &str) {
+        let start = self.lines.len();
+        self.wrapped(style, prefix, content);
+        self.feedback_rows.get_or_insert(start..start).end = self.lines.len();
     }
 
     fn hint(&mut self, content: &str) {
@@ -1982,6 +2009,7 @@ mod tests {
     fn panel_text(app: &App, width: u16) -> String {
         render_panel(app, width, usize::MAX)
             .expect("panel")
+            .lines
             .iter()
             .map(|line| {
                 line.spans
@@ -2107,6 +2135,7 @@ mod tests {
         let max_rows = usize::from(height);
         render_panel(app, width, max_rows)
             .expect("panel")
+            .lines
             .into_iter()
             .take(max_rows)
             .map(|line| {
@@ -2354,6 +2383,40 @@ mod tests {
             text.contains(&format!("{} characters", secret.len())),
             "{text}"
         );
+    }
+
+    #[test]
+    fn wrapped_check_error_is_selectable_for_copying_in_the_panel() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = test_app(&directory);
+        let message = "Missing adapter. Install vanora-channel-telegram alongside Vanora.";
+        let ui = app.im_setup.as_mut().unwrap();
+        ui.choose(setup::platform("telegram").unwrap());
+        ui.step = Step::CheckFailed {
+            message: message.to_owned(),
+        };
+
+        let backend = ratatui::backend::TestBackend::new(42, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let mut frame = terminal.get_frame();
+        let rows = crate::draw(&app, &[], 0, &mut frame, crate::ImageProtocol::Off);
+        let hit = crate::feedback::draw(&mut frame, &app, 0, &rows).unwrap();
+        assert_eq!(hit.text, message);
+        let buffer = frame.buffer_mut();
+        for fragment in ["Missing", "alongside"] {
+            let row = (0..20)
+                .find(|&y| {
+                    (0..42)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .contains(fragment)
+                })
+                .expect("visible error text");
+            assert!(
+                hit.area.contains((5, row).into()),
+                "{fragment} is not selectable"
+            );
+        }
     }
 
     #[test]

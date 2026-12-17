@@ -22,7 +22,7 @@ pub(crate) struct FeedbackHit {
 
 enum FeedbackMessage<'a> {
     Diagnostic(Cow<'a, str>),
-    InlineDiagnostic(&'a str),
+    InlineDiagnostic(Cow<'a, str>),
     Status(&'a str),
 }
 
@@ -63,11 +63,11 @@ fn current_message<'a>(app: &'a App, rows: &'a DrawnRows) -> Option<FeedbackMess
             return Some(Diagnostic(message));
         }
     } else if let Some(hosts::HostPicker::HostError(_, error)) = &app.host_picker {
-        return Some(FeedbackMessage::InlineDiagnostic(error));
+        return Some(FeedbackMessage::InlineDiagnostic(error.as_str().into()));
     } else if let Some(hosts::HostPicker::Advanced(form)) = &app.host_picker
         && let Some(error) = &form.error
     {
-        return Some(FeedbackMessage::InlineDiagnostic(error));
+        return Some(FeedbackMessage::InlineDiagnostic(error.as_str().into()));
     } else if app.host_picker.is_none() {
         if app.login.is_some() {
             if let Some(message) = join_messages(login::diagnostics(app)) {
@@ -75,7 +75,7 @@ fn current_message<'a>(app: &'a App, rows: &'a DrawnRows) -> Option<FeedbackMess
             }
         } else if app.im_setup.is_some() {
             if let Some(message) = join_messages(im_setup::diagnostics(app)) {
-                return Some(Diagnostic(message));
+                return Some(FeedbackMessage::InlineDiagnostic(message));
             }
         } else if let Some(picker) = &app.mcp_picker {
             if let Some(message) = picker.diagnostic() {
@@ -131,7 +131,7 @@ pub(crate) fn draw(
     let message = current_message(app, rows)?;
     let (message, inline_area, show_control) = match &message {
         FeedbackMessage::Diagnostic(text) => (text.as_ref(), None, true),
-        FeedbackMessage::InlineDiagnostic(text) => (*text, rows.inline_feedback_area, true),
+        FeedbackMessage::InlineDiagnostic(text) => (text.as_ref(), rows.inline_feedback_area, true),
         FeedbackMessage::Status(text) => (*text, None, app.feedback_focused),
     };
     let message = sanitize_terminal_text(message);

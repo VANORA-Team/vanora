@@ -405,8 +405,13 @@ fn push_dock_blocks(
     if lines.len() > host_task_start {
         rows.host_tasks = Some(host_task_start..lines.len());
     }
-    let im_setup = crate::im_setup::render_panel(app, width, panel_rows_left(lines));
-    push_block(lines, im_setup.unwrap_or_default());
+    if let Some(panel) = crate::im_setup::render_panel(app, width, panel_rows_left(lines)) {
+        let start = lines.len().saturating_sub(1);
+        if let Some(range) = panel.feedback_rows {
+            rows.feedback = Some(start + range.start..start + range.end);
+        }
+        push_block(lines, panel.lines);
+    }
     rows
 }
 
