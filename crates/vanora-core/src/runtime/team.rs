@@ -1623,6 +1623,7 @@ pub(crate) fn session_history(
         .parse::<crate::runtime::storage::transcript::SessionId>()
         .with_context(|| format!("team session {id:?} has no saved conversation"))?;
     let reader = crate::runtime::session_read::SessionReadHandle {
+        interrupted_goal_entry: Default::default(),
         source: crate::runtime::session_read::SessionReadSource::Persistent {
             store: store.clone(),
             id: session_id,

@@ -55,6 +55,7 @@ pub struct AgentSession {
     pub(crate) tool_execution_mode: ToolExecutionMode,
     pub(crate) interaction: Option<InteractionClient>,
     pub(crate) goal: GoalState,
+    pub(crate) interrupted_goal_entry: Arc<Mutex<Option<EntryId>>>,
     pub(crate) live_goals: std::sync::Weak<SessionGoalControl>,
     pub(crate) todos: TodoState,
     pub(crate) codemode_store: codemode::CodeModeStore,
@@ -689,6 +690,7 @@ impl AgentSession {
             tool_execution_mode: config.tool_execution_mode,
             interaction: None,
             goal: GoalState::default(),
+            interrupted_goal_entry: Default::default(),
             live_goals: std::sync::Weak::new(),
             todos: TodoState::default(),
             codemode_store: codemode::CodeModeStore::default(),
@@ -1763,6 +1765,7 @@ impl AgentSession {
                     .map(|persistence| persistence.store.clone()),
             });
         Some(SessionReadHandle {
+            interrupted_goal_entry: self.interrupted_goal_entry.clone(),
             selection: Some(self.thinking_selection.clone()),
             sandbox_capabilities: Arc::clone(&self.sandbox_capabilities),
             source,

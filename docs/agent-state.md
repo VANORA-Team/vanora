@@ -28,6 +28,10 @@ A paused goal waits for `/goal resume` before continuing automatically. New
 user requests follow the session's current tool permissions during the pause.
 Pausing also ends a pending retry wait for automatic goal work.
 
+Reopening a saved session or branch pauses a goal left active by an
+interrupted run. The TUI offers to resume it. Reconnecting to a running
+server session leaves its current request in progress.
+
 While a goal is active, each request's system prompt includes the objective,
 success criteria, verification surface, constraints, and progress. Elapsed time
 and token usage are tracked on the goal; cached input reads are excluded from

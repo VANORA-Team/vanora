@@ -174,6 +174,7 @@ mod tests {
             active.id,
         );
         let reader = SessionReadHandle {
+            interrupted_goal_entry: Default::default(),
             source: SessionReadSource::Memory {
                 snapshot: Arc::new(Mutex::new(snapshot)),
                 id: None,

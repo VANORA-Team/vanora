@@ -556,7 +556,7 @@ impl AgentSession {
             .prepare_recovery(snapshot.id.to_string());
         session.messages = messages;
         session.retry_excluded_messages = retry_excluded_messages;
-        session.goal = goal;
+        session.restore_branch_goal(goal, &snapshot)?;
         session.todos = todos;
         session.restore_permissions(plan, persisted_axes);
         session.sync_command_executor();
@@ -746,7 +746,7 @@ impl AgentSession {
         }
         self.messages = messages;
         self.retry_excluded_messages = retry_excluded_messages;
-        self.goal = goal;
+        self.restore_branch_goal(goal, &branch)?;
         self.todos = todos;
         self.apply_decoded_branch_runtime(plan, branch_axes, settings);
         self.codemode_store = codemode_store;
@@ -856,6 +856,31 @@ impl AgentSession {
         Ok(())
     }
 
+    fn restore_branch_goal(
+        &mut self,
+        mut goal: GoalState,
+        snapshot: &SessionSnapshot,
+    ) -> Result<()> {
+        // Reopening history does not restore its running future. Mark only the
+        // interrupted entry so reads agree without writing to the selected branch.
+        let interrupted = if goal.note_failed_pass(true, false) {
+            snapshot
+                .active_branch()?
+                .into_iter()
+                .rev()
+                .find(|entry| entry.kind == "goal_state")
+                .map(|entry| entry.id)
+        } else {
+            None
+        };
+        *self
+            .interrupted_goal_entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = interrupted;
+        self.goal = goal;
+        Ok(())
+    }
+
     fn restore_permissions(
         &mut self,
         mut plan: PlanState,
@@ -925,7 +950,7 @@ impl AgentSession {
         ) = decode_persisted_session(&snapshot)?;
         self.messages = messages;
         self.retry_excluded_messages = retry_excluded_messages;
-        self.goal = goal;
+        self.restore_branch_goal(goal, &snapshot)?;
         self.todos = todos;
         self.apply_decoded_branch_runtime(plan, persisted_axes, settings);
         self.codemode_store = codemode_store;
@@ -1696,6 +1721,64 @@ pub(crate) mod branch_navigation_tests {
             .filter_map(|request| request.body.clone())
             .map(|body| String::from_utf8(body).expect("utf-8 request body"))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn reopening_interrupted_goal_waits_for_resume_and_continues_the_saved_objective() {
+        let directory = tempfile::tempdir().unwrap();
+        let transport = Arc::new(SummaryTransport::new("Verified."));
+        let mut session = goal_session(directory.path(), &transport);
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let id = session.session_id().unwrap();
+        session.apply_goal_action(&json!({"action":"set", "objective":"Verify recovery", "token_budget":1000, "automatic_turn_limit":1})).unwrap();
+        session
+            .apply_goal_action(&json!({"action":"update", "progress":"Built the project"}))
+            .unwrap();
+        drop(session);
+
+        let mut config = run_config(directory.path());
+        config.request_options.http_transport = Some(transport.clone());
+        let mut session = AgentSession::resume(config, store, id).unwrap();
+        let reader = session.session_read_handle().unwrap();
+        assert_eq!(
+            session.goal_state().current().unwrap().status,
+            GoalStatus::Paused
+        );
+        assert_eq!(
+            reader.load_state().unwrap().goal["goal"]["status"],
+            "paused"
+        );
+        assert!(
+            !session
+                .continue_goal(&CancellationToken::new(), &mut |_| Ok(()))
+                .await
+                .unwrap()
+        );
+        session
+            .apply_goal_action(&json!({"action":"resume"}))
+            .unwrap();
+        assert_eq!(
+            reader.load_state().unwrap().goal["goal"]["status"],
+            "active"
+        );
+        session
+            .continue_goal(&CancellationToken::new(), &mut |_| Ok(()))
+            .await
+            .unwrap();
+        let bodies = request_bodies(&transport);
+        assert_eq!(bodies.len(), 1);
+        let request: Value = serde_json::from_str(&bodies[0]).unwrap();
+        let last = request["input"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string();
+        assert!(last.contains("Verify recovery") && last.contains("Continue working"));
+        assert!(bodies[0].contains("Built the project"));
+        let goal = session.goal_state().current().unwrap();
+        assert_eq!(goal.status, GoalStatus::Blocked);
+        assert_eq!((goal.tokens_used, goal.token_budget), (120, Some(1000)));
     }
 
     #[tokio::test]

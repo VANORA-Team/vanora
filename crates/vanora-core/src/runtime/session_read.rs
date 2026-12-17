@@ -32,6 +32,7 @@ use crate::runtime::{
 /// during a model run without borrowing the agent or blocking its command loop.
 #[derive(Clone)]
 pub struct SessionReadHandle {
+    pub(crate) interrupted_goal_entry: Arc<Mutex<Option<EntryId>>>,
     pub(crate) selection: Option<super::session_model::LiveSelection>,
     pub(crate) source: SessionReadSource,
     pub(crate) working_directory: PathBuf,
@@ -1098,14 +1099,32 @@ impl SessionReadHandle {
     ) -> Result<(SessionReadSnapshot, Option<EntryId>)> {
         let session_id = self.session_id();
         let selection = self.selection.as_ref();
+        let interrupted_goal_entry = *self
+            .interrupted_goal_entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if projection.history {
             // Decoding every message takes long enough that an in-memory
             // session is copied first rather than read under its lock.
             let snapshot = self.load_session_snapshot()?;
-            return project_session(&snapshot, session_id, projection, recent, selection);
+            return project_session(
+                &snapshot,
+                session_id,
+                projection,
+                recent,
+                selection,
+                interrupted_goal_entry,
+            );
         }
         self.read_session(|snapshot| {
-            project_session(snapshot, session_id, projection, recent, selection)
+            project_session(
+                snapshot,
+                session_id,
+                projection,
+                recent,
+                selection,
+                interrupted_goal_entry,
+            )
         })
     }
 }
@@ -1116,6 +1135,7 @@ fn project_session(
     projection: Projection,
     recent: Option<(NonZeroUsize, usize)>,
     selection: Option<&super::session_model::LiveSelection>,
+    interrupted_goal_entry: Option<EntryId>,
 ) -> Result<(SessionReadSnapshot, Option<EntryId>)> {
     let stats = if projection.history {
         compute_session_stats(snapshot, session_id)
@@ -1214,6 +1234,9 @@ fn project_session(
             "goal_state" => {
                 goal = GoalState::deserialize(&entry.data)
                     .with_context(|| format!("decode persisted goal state entry {}", entry.id))?;
+                if Some(entry.id) == interrupted_goal_entry {
+                    goal.note_failed_pass(true, false);
+                }
             }
             "todo_state" => {
                 todos = TodoState::deserialize(&entry.data)
@@ -1580,6 +1603,7 @@ mod tests {
         ];
         for source in sources {
             let reader = SessionReadHandle {
+                interrupted_goal_entry: Default::default(),
                 source,
                 working_directory: directory.path().to_path_buf(),
                 compaction_active: Arc::new(AtomicBool::new(false)),
@@ -1619,6 +1643,7 @@ mod tests {
             )
             .unwrap();
         let reader = SessionReadHandle {
+            interrupted_goal_entry: Default::default(),
             source: SessionReadSource::Persistent {
                 store: store.clone(),
                 id: created.id,
@@ -1655,6 +1680,7 @@ mod tests {
     #[test]
     fn export_jsonl_rejects_in_memory_sessions() {
         let reader = SessionReadHandle {
+            interrupted_goal_entry: Default::default(),
             source: SessionReadSource::Memory {
                 snapshot: Arc::new(Mutex::new(
                     crate::runtime::storage::transcript::SessionSnapshot {
@@ -1727,6 +1753,7 @@ mod tests {
         );
         let leaf = todos.id;
         let reader = SessionReadHandle {
+            interrupted_goal_entry: Default::default(),
             source: SessionReadSource::Memory {
                 snapshot: Arc::new(Mutex::new(
                     crate::runtime::storage::transcript::SessionSnapshot {
