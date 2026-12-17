@@ -11,6 +11,7 @@ pub mod bridge;
 pub mod commands;
 pub mod config;
 pub mod interactions;
+pub(crate) mod managed;
 mod native;
 pub mod pacing;
 mod presentation;

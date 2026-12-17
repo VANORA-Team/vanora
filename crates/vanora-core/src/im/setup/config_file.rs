@@ -30,6 +30,7 @@ pub struct ExistingChannel {
     pub name: String,
     pub adapter: Option<String>,
     pub enabled: bool,
+    pub managed: bool,
     /// The channel's `env`, which pre-fills the wizard when it updates the
     /// channel.
     pub env: BTreeMap<String, String>,
@@ -86,6 +87,7 @@ pub fn inspect(path: &Path) -> Existing {
                 name: channel["name"].as_str()?.to_owned(),
                 adapter: channel["adapter"].as_str().map(str::to_owned),
                 enabled: channel["enabled"].as_bool().unwrap_or(true),
+                managed: channel["managed"].as_bool().unwrap_or(false),
                 env: channel["env"]
                     .as_object()
                     .into_iter()
@@ -292,6 +294,15 @@ pub fn merge(existing: Option<Value>, plan: &SetupPlan) -> Result<(Value, bool, 
 /// file, if any, is kept next to it as `<name>.bak`. Both files are readable
 /// only by the user on Unix, because they may hold credentials.
 pub fn save(path: &Path, plan: &SetupPlan) -> Result<Saved> {
+    save_plan(path, plan, false)
+}
+
+/// Opt this account into the daemon only after pairing has succeeded.
+pub fn save_managed(path: &Path, plan: &SetupPlan) -> Result<Saved> {
+    save_plan(path, plan, true)
+}
+
+fn save_plan(path: &Path, plan: &SetupPlan, managed: bool) -> Result<Saved> {
     let path = crate::im::config::expand_home(path);
     let existing = match fs::read(&path) {
         Ok(bytes) => Some(serde_json::from_slice::<Value>(&bytes).with_context(|| {
@@ -301,7 +312,52 @@ pub fn save(path: &Path, plan: &SetupPlan) -> Result<Saved> {
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
     let created = existing.is_none();
-    let (value, replaced_channel, added_owners) = merge(existing, plan)?;
+    let (mut value, replaced_channel, added_owners) = merge(existing, plan)?;
+    if managed {
+        account(&mut value, plan.channel_name())?["managed"] = Value::Bool(true);
+    }
+    let backup = write_config(&path, &value, created)?;
+    Ok(Saved {
+        path,
+        created,
+        backup,
+        replaced_channel,
+        added_owners,
+    })
+}
+
+fn account<'a>(config: &'a mut Value, name: &str) -> Result<&'a mut Value> {
+    let mut matching = config["channels"]
+        .as_array_mut()
+        .context("missing channels")?
+        .iter_mut()
+        .filter(|channel| channel["name"] == name);
+    let entry = matching.next().context("IM account no longer exists")?;
+    if matching.next().is_some()
+        || !entry["adapter"]
+            .as_str()
+            .is_some_and(crate::im::native::supported)
+    {
+        bail!("expected one built-in account named {name:?}");
+    }
+    Ok(entry)
+}
+
+/// Disconnect without deleting credentials, owner bindings, or other accounts.
+pub fn set_managed_enabled(path: &Path, name: &str, enabled: bool) -> Result<()> {
+    let path = crate::im::config::expand_home(path);
+    let mut value: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let entry = account(&mut value, name)?;
+    entry["managed"] = Value::Bool(true);
+    entry["enabled"] = Value::Bool(enabled);
+    if enabled {
+        serde_json::from_value::<ImConfig>(value.clone())?.validate()?;
+    }
+    write_config(&path, &value, false)?;
+    Ok(())
+}
+
+fn write_config(path: &Path, value: &Value, created: bool) -> Result<Option<PathBuf>> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -313,11 +369,11 @@ pub fn save(path: &Path, plan: &SetupPlan) -> Result<Saved> {
         let mut name = path.file_name().unwrap_or_default().to_os_string();
         name.push(".bak");
         let backup = path.with_file_name(name);
-        let previous = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let previous = fs::read(path).with_context(|| format!("read {}", path.display()))?;
         write_private(&backup, &previous)?;
         Some(backup)
     };
-    let mut bytes = serde_json::to_vec_pretty(&value).context("serialize the configuration")?;
+    let mut bytes = serde_json::to_vec_pretty(value).context("serialize the configuration")?;
     bytes.push(b'\n');
     let temporary = parent.join(format!(
         ".{}.{}.tmp",
@@ -325,17 +381,11 @@ pub fn save(path: &Path, plan: &SetupPlan) -> Result<Saved> {
         uuid::Uuid::new_v4().simple()
     ));
     write_private(&temporary, &bytes)?;
-    if let Err(error) = fs::rename(&temporary, &path) {
+    if let Err(error) = fs::rename(&temporary, path) {
         let _ = fs::remove_file(&temporary);
         return Err(error).with_context(|| format!("replace {}", path.display()));
     }
-    Ok(Saved {
-        path,
-        created,
-        backup,
-        replaced_channel,
-        added_owners,
-    })
+    Ok(backup)
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {

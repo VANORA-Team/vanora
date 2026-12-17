@@ -1,6 +1,6 @@
 //! Discord direct messages over the gateway and REST API.
 
-use super::{MessageEvent, api_base, dm, http, required};
+use super::{ConnectionState, MessageEvent, Status, api_base, dm, http, required};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
@@ -26,7 +26,11 @@ impl Discord {
         })
     }
 
-    pub(super) async fn receive(&self, tx: mpsc::Sender<MessageEvent>) -> Result<()> {
+    pub(super) async fn receive(
+        &self,
+        tx: mpsc::Sender<MessageEvent>,
+        status: Status,
+    ) -> Result<()> {
         let endpoint = match &self.gateway {
             Some(url) => url.clone(),
             None => {
@@ -91,6 +95,10 @@ impl Discord {
                     let event: Value = serde_json::from_str(&text)?;
                     sequence = event["s"].as_i64().or(sequence);
                     match event["op"].as_u64() {
+                        Some(0) if event["t"] == "READY" => {
+                            status.send_replace(ConnectionState::Connected);
+                            continue;
+                        }
                         Some(0) if event["t"] == "MESSAGE_CREATE" => {
                             if let Some(message) = direct_message(&event["d"]) {
                                 tx.send(message).await.context("Discord receiver closed")?;

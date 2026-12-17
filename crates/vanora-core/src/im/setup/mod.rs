@@ -23,7 +23,8 @@ pub use catalog::{
     discord_invite_url, platform, telegram_start_url,
 };
 pub use config_file::{
-    Existing, ExistingChannel, Saved, SecretStorage, SetupPlan, inspect, merge, save,
+    Existing, ExistingChannel, Saved, SecretStorage, SetupPlan, inspect, merge, save, save_managed,
+    set_managed_enabled,
 };
 pub use probe::{Probe, ProbeEvent};
 pub use verify::{Verified, verify};

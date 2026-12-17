@@ -541,6 +541,22 @@ impl RemotePeer {
             .context("read Core project plugin trust")
     }
 
+    /// Query managed IM accounts, optionally applying changes from the local configuration.
+    pub async fn im_accounts(
+        &self,
+        reload: bool,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let url = self.endpoint(&["v2", "im"])?;
+        let request = if reload {
+            self.http.post(url)
+        } else {
+            self.http.get(url)
+        };
+        self.get_json(request)
+            .await
+            .context("access IM accounts on the local Core")
+    }
+
     /// List plugins in the Core owner's server catalog.
     pub async fn server_plugins(&self) -> Result<serde_json::Value> {
         let url = self.endpoint(&["v2", "plugins"])?;

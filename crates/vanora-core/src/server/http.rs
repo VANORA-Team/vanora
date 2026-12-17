@@ -108,6 +108,7 @@ pub(crate) fn session_http_error_response(
 
 #[derive(Clone)]
 pub(crate) struct ServerState {
+    im: Option<Arc<crate::im::managed::ManagedIm>>,
     pub(crate) sessions: SessionManager,
     pub(crate) host_tasks: crate::server::host_tasks::HostTasks,
     pub(crate) durable: Option<DurableManager>,
@@ -133,6 +134,7 @@ pub(crate) fn lan_state_for_test(
     let core = sessions.supervisor.core_database(grants_database)?;
     let (grant_revocations, _) = broadcast::channel(32);
     Ok(ServerState {
+        im: None,
         sessions,
         host_tasks: crate::server::host_tasks::HostTasks::open(core.clone())?,
         durable: None,
@@ -295,6 +297,8 @@ pub async fn serve_lan(
 /// What [`serve_inner`] starts beyond the bound listener.
 #[derive(Default)]
 pub struct ServeOptions {
+    /// Restore the local daemon’s opted-in chat accounts.
+    pub manage_im: bool,
     /// Serve HTTPS instead of plain HTTP. Required for non-loopback listeners.
     pub tls: Option<TlsConfig>,
     /// Expose device pairing over direct TLS and Relay.
@@ -316,6 +320,7 @@ pub async fn serve_inner(
     options: ServeOptions,
 ) -> Result<()> {
     let ServeOptions {
+        manage_im,
         tls,
         lan_pairing,
         lan_listeners,
@@ -360,7 +365,29 @@ pub async fn serve_inner(
     let (grant_revocations, _) = broadcast::channel(32);
 
     let scheduler_durable = durable.clone();
+    let im = if manage_im && (address.ip().is_loopback() || lan_pairing) {
+        let peer = match &tls {
+            Some(cert) => crate::remote::RemotePeer::with_core_pairing_certificate(
+                &format!("https://{address}"),
+                &owner_token,
+                &cert.1,
+            ),
+            None => crate::remote::RemotePeer::new(&format!("http://{address}"), &owner_token),
+        }?;
+        let im = Arc::new(crate::im::managed::ManagedIm::new(
+            peer,
+            sessions.plugins().clone(),
+        ));
+        // A bad account must not prevent the Core from serving existing sessions or Remote.
+        if let Err(error) = im.reload().await {
+            eprintln!("vanora im: cannot restore accounts: {error:#}");
+        }
+        Some(im)
+    } else {
+        None
+    };
     let state = ServerState {
+        im: im.clone(),
         sessions,
         host_tasks,
         durable,
@@ -479,6 +506,9 @@ pub async fn serve_inner(
         )
         .route("/v2/grants/{grant_id}", delete(revoke_session_grant))
         .route("/v2/sessions/{session_id}/ws", get(session_websocket));
+    if im.is_some() {
+        app = app.route("/v2/im", get(im_accounts).post(im_accounts));
+    }
     if scheduler_durable.is_some() {
         app = app
             .route("/v2/durable/task-kinds", get(durable_task_kinds))
@@ -607,6 +637,9 @@ pub async fn serve_inner(
             )
         }
     };
+    if let Some(im) = im {
+        im.stop().await;
+    }
     let worker_shutdown = sessions_for_shutdown.shutdown_workers().await;
     durable_shutdown.send_replace(true);
     let scheduler_shutdown = match completed_scheduler {
@@ -616,6 +649,30 @@ pub async fn serve_inner(
     worker_shutdown.context("stop Vanora session workers")?;
     scheduler_shutdown?;
     server_result
+}
+
+/// The local owner requests a reload of the daemon's own configuration. No
+/// credentials, executable names, or configuration paths cross this API.
+async fn im_accounts(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    method: axum::http::Method,
+) -> Result<impl IntoResponse, StatusCode> {
+    if headers.contains_key(header::ORIGIN) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    crate::server::access::authorize(&headers, &state.owner_token)?;
+    let im = state.im.ok_or(StatusCode::NOT_FOUND)?;
+    if method == axum::http::Method::POST {
+        im.reload().await.map_err(|error| {
+            eprintln!("vanora im: cannot reload accounts: {error:#}");
+            StatusCode::UNPROCESSABLE_ENTITY
+        })?;
+    }
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(im.status().await),
+    ))
 }
 
 #[cfg(unix)]

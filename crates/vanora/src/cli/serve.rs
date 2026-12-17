@@ -346,6 +346,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
         owner_token,
         grants_database,
         crate::server::ServeOptions {
+            manage_im: args.daemon_file.is_some() && args.im.is_none(),
             tls,
             lan_pairing: args.lan_pairing,
             lan_listeners,

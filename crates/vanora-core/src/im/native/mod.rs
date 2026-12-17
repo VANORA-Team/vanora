@@ -18,7 +18,9 @@ use super::channel::{
     ActionError, ActionReply, AdapterRecord, BridgeRecord, Capabilities, ChatKind, ChatRef, Hello,
     LengthUnit, MessageEvent, PROTOCOL_VERSION, Sender, error_code,
 };
-use super::setup;
+use super::{setup, supervisor::ConnectionState};
+
+type Status = tokio::sync::watch::Sender<ConnectionState>;
 
 enum Account {
     Telegram(telegram::Telegram),
@@ -100,16 +102,20 @@ impl Session {
     /// Start receiving only after the supervisor has claimed the account. Bind callback
     /// ports before advertising readiness so setup reports a port conflict immediately.
     pub fn start(&mut self) -> Result<()> {
+        self.start_with_status(Status::default())
+    }
+
+    pub(super) fn start_with_status(&mut self, status: Status) -> Result<()> {
         let tx = self.pending.take().context("account already started")?;
         let account = self.account.clone();
         let receive = match account.as_ref() {
-            Account::Feishu(bot) => bot.listen(tx)?,
-            Account::Wecom(bot) => bot.listen(tx)?,
+            Account::Feishu(bot) => bot.listen(tx.clone())?,
+            Account::Wecom(bot) => bot.listen(tx.clone())?,
             _ => {
                 self.tasks.spawn(async move {
                     match account.as_ref() {
-                        Account::Telegram(bot) => bot.receive(tx).await?,
-                        Account::Discord(bot) => bot.receive(tx).await?,
+                        Account::Telegram(bot) => bot.receive(tx, status).await?,
+                        Account::Discord(bot) => bot.receive(tx, status).await?,
                         _ => unreachable!(),
                     }
                     bail!("chat connection closed")
@@ -117,23 +123,28 @@ impl Session {
                 return Ok(());
             }
         };
+        status.send_replace(ConnectionState::Connected);
         self.tasks.spawn(async move {
             let (listener, router) = receive;
-            axum::serve(listener, router).await?;
+            axum::serve(listener, router)
+                .with_graceful_shutdown(async move { tx.closed().await })
+                .await?;
             bail!("callback listener closed")
         });
         Ok(())
     }
 
-    /// Give a connected gateway a chance to send its close frame on normal shutdown.
+    /// Close the gateway or drain callback connections before replacing credentials.
     pub async fn close(&mut self) {
         self.messages.close();
-        if matches!(&*self.account, Account::Discord(_)) {
+        if !matches!(&*self.account, Account::Telegram(_)) {
             let _ = tokio::time::timeout(Duration::from_secs(1), async {
                 while self.tasks.join_next().await.is_some() {}
             })
             .await;
         }
+        // Wait for the listener to drop before a replacement account binds its port.
+        self.tasks.shutdown().await;
     }
 
     pub async fn next(&mut self) -> Result<Option<AdapterRecord>> {

@@ -40,6 +40,16 @@ impl RunningBridge {
         }
         self.bridge.stop().await;
         let _ = self.shutdown.send(true);
+        // A replacement may need the very same callback port or long poll.
+        self.shutdown.closed().await;
+    }
+
+    pub(super) fn status(&self) -> String {
+        self.bridge.channels()[0].connection_status()
+    }
+
+    pub(super) fn stopped(&self) -> bool {
+        self.shutdown.receiver_count() == 0
     }
 
     fn stop_intake(&mut self) {
@@ -103,7 +113,18 @@ pub async fn start_with_plugins(
 ) -> Result<RunningBridge> {
     let extra_secret_env = apply_server_override(&mut config, server);
     config.validate()?;
-    config.require_server()?;
+    let peer =
+        crate::remote::RemotePeer::new(&config.require_server()?.url, config.server_token()?)?;
+    start_with_peer(config, peer, plugins, &extra_secret_env).await
+}
+
+pub(super) async fn start_with_peer(
+    config: ImConfig,
+    peer: crate::remote::RemotePeer,
+    plugins: Option<Arc<PluginManager>>,
+    extra_secret_env: &[String],
+) -> Result<RunningBridge> {
+    config.validate()?;
     let state = config.state_path();
     let state_dir = state.parent().unwrap_or_else(|| Path::new("."));
     supervisor::create_private_dir(state_dir)?;
@@ -117,7 +138,7 @@ pub async fn start_with_plugins(
     let (shutdown, _) = watch::channel(false);
     let channels = match supervisor::spawn_channels_with_extra_secrets(
         &config,
-        &extra_secret_env,
+        extra_secret_env,
         inbound,
         &shutdown,
         &spool_root,
@@ -142,7 +163,7 @@ pub async fn start_with_plugins(
         );
     }
 
-    let bridge = match Bridge::start_with_plugins(config, channels, plugins).await {
+    let bridge = match Bridge::start_with_peer(config, channels, plugins, peer).await {
         Ok(bridge) => bridge,
         Err(error) => {
             let _ = shutdown.send(true);

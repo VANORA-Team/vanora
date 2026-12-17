@@ -70,6 +70,18 @@ impl Bridge {
         channels: Vec<Channel>,
         plugins: Option<Arc<PluginManager>>,
     ) -> Result<Self> {
+        let token = config.server_token()?;
+        let peer = RemotePeer::new(&config.require_server()?.url, token)
+            .context("configure the remote Vanora peer")?;
+        Self::start_with_peer(config, channels, plugins, peer).await
+    }
+
+    pub(super) async fn start_with_peer(
+        config: ImConfig,
+        channels: Vec<Channel>,
+        plugins: Option<Arc<PluginManager>>,
+        peer: RemotePeer,
+    ) -> Result<Self> {
         config.validate()?;
         let mut instances = HashSet::new();
         for channel in &channels {
@@ -106,9 +118,6 @@ impl Bridge {
                 })
                 .collect()
         });
-        let token = config.server_token()?;
-        let peer = RemotePeer::new(&config.require_server()?.url, token)
-            .context("configure the remote Vanora peer")?;
         let state =
             Arc::new(State::open(&config.state_path()).context("open the IM bridge state")?);
         let registry = channels

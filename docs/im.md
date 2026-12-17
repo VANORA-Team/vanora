@@ -75,6 +75,20 @@ applies.
 On a short terminal the package note is shortened or hidden rather than
 pushing the native steps or controls out of the panel.
 
+## Managed accounts
+
+The local Core keeps managed accounts running after you close the terminal.
+Remote and IM share that Core. Turning off Remote leaves chat connections
+running. Stopping the daemon shuts down both, and starting it again restores
+only enabled managed accounts. A failed connection leaves the other accounts
+running.
+
+For a manually configured account, add `"managed": true` to the built-in
+channel entry in `~/.vanora/im.json` before starting `vanora daemon start`.
+The daemon uses its own sessions and workspace. Environment credentials must
+be available to that process. Existing standalone configurations and external
+plugins keep their previous launch method. Run only one receiver per bot.
+
 ## Quick start
 
 To configure manually:
@@ -141,7 +155,8 @@ Channel entry fields:
 | `presentationService` | Optional service from an enabled Vanora plugin to replace this instance's final reply markdown. Omit it for native rendering. |
 | `behaviorService` | Optional service from an enabled Vanora plugin to customize live replies, prefer numbered interactions, add command aliases, or narrow group input to side chat. |
 | `env` | Platform credentials and settings for this account. |
-| `enabled` | Default `true`. |
+| `enabled` | Default `true`. Set to `false` to disconnect while keeping the account. |
+| `managed` | Default `false`. The local daemon restores enabled built-in accounts with `managed: true` from its agent directory’s `im.json`. |
 | `inheritEnv` | Default `true`. `false` limits the adapter to `env` plus a minimal base environment. |
 
 `VANORA_*` variables and the variable named by `server.tokenEnv` are stripped

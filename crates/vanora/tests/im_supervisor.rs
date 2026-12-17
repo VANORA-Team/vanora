@@ -35,6 +35,7 @@ fn config(command: &[&str]) -> ImConfig {
             command: command.iter().map(|arg| (*arg).to_owned()).collect(),
             env: BTreeMap::new(),
             enabled: true,
+            managed: false,
             inherit_env: true,
         }],
         groups: Vec::new(),

@@ -211,6 +211,98 @@ impl Drop for Core<'_> {
     }
 }
 
+// Unlike the foreground bridge tests this drives the detached Core across process restarts.
+#[tokio::test]
+async fn daemon_restores_only_enabled_managed_accounts_and_reloads_one_at_a_time()
+-> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::net::TcpListener;
+    use vanora::im::setup::{self, SecretStorage, SetupPlan};
+    use vanora::remote::RemotePeer;
+
+    let project = TestProject::new();
+    let core = Core(&project);
+    let config = project.1.join(".vanora/im.json");
+    let start = || -> anyhow::Result<RemotePeer> {
+        let output = core.command().args(["daemon", "start"]).output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let endpoint =
+            vanora::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
+                .context("no daemon endpoint")?;
+        RemotePeer::new(&endpoint.url, endpoint.token)
+    };
+    let peer = start()?;
+    assert!(peer.im_accounts(false).await?.is_empty());
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let mut plan = SetupPlan {
+        platform: setup::platform("feishu").unwrap(),
+        values: [
+            ("FEISHU_APP_ID", "cli_local".to_owned()),
+            ("FEISHU_APP_SECRET", "test-secret".to_owned()),
+            ("FEISHU_VERIFICATION_TOKEN", "verify".to_owned()),
+            ("FEISHU_LISTEN", address.to_string()),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect(),
+        learned: Default::default(),
+        owners: vec!["feishu:local".into()],
+        storage: SecretStorage::ConfigFile,
+    };
+    setup::save_managed(&config, &plan)?;
+    // A busy callback port is an account error. It must not kill the Core.
+    assert!(peer.im_accounts(true).await?["feishu"].starts_with("Error"));
+    drop(listener);
+    assert_eq!(peer.im_accounts(true).await?["feishu"], "Connected");
+    let url = format!("http://{address}/feishu/event");
+    let client = reqwest::Client::new();
+    let verify = |token: &str| {
+        client
+            .post(&url)
+            .json(&json!({"type":"url_verification", "challenge":"abc", "token":token}))
+            .send()
+    };
+    assert!(verify("verify").await?.status().is_success());
+    plan.values
+        .insert("FEISHU_VERIFICATION_TOKEN".into(), "updated".into());
+    setup::save_managed(&config, &plan)?;
+    peer.im_accounts(true).await?;
+    assert_eq!(verify("verify").await?.status(), 401);
+    assert!(verify("updated").await?.status().is_success());
+    // An ordinary manually configured account is left alone until explicitly enabled.
+    let mut file: Value = serde_json::from_slice(&fs::read(&config)?)?;
+    file["channels"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"telegram", "adapter":"telegram", "inheritEnv":false}));
+    file["owners"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("telegram:42"));
+    fs::write(&config, serde_json::to_vec(&file)?)?;
+    assert_eq!(peer.im_accounts(true).await?.len(), 1);
+    setup::set_managed_enabled(&config, "telegram", true)?;
+    let accounts = peer.im_accounts(true).await?;
+    assert!(accounts["telegram"].starts_with("Error"));
+    assert_eq!(accounts["feishu"], "Connected");
+    setup::set_managed_enabled(&config, "telegram", false)?;
+    assert!(core.command().args(["daemon", "stop"]).status()?.success());
+    let restarted = start()?;
+    let accounts = restarted.im_accounts(false).await?;
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts["feishu"], "Connected");
+    setup::set_managed_enabled(&config, "feishu", false)?;
+    assert!(restarted.im_accounts(true).await?.is_empty());
+    assert!(tokio::net::TcpStream::connect(address).await.is_err());
+    restarted.list_sessions().await?;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires local multicast and two active private addresses with port 7717 available"]
 async fn lan_remote_default_pairs_once_across_multiple_interfaces() -> anyhow::Result<()> {

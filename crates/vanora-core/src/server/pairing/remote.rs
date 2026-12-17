@@ -592,7 +592,10 @@ async fn admission(
     }
     if !local_owner {
         let current = mutex_lock(&discovery.remote.current);
-        if !current.enabled || current.restoring || request.uri().path() == "/v2/remote/settings" {
+        if !current.enabled
+            || current.restoring
+            || matches!(request.uri().path(), "/v2/remote/settings" | "/v2/im")
+        {
             return Err(StatusCode::NOT_FOUND);
         }
         let access = if let Ok(token) = bearer(request.headers())

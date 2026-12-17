@@ -109,10 +109,20 @@ pub struct Channel {
     shared: Arc<ChannelShared>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) enum ConnectionState {
+    #[default]
+    Connecting,
+    Connected,
+    Reconnecting,
+    Fatal,
+}
+
 /// State the supervisor task updates and the bridge reads.
 #[derive(Debug, Default)]
 struct ChannelShared {
     builtin: bool,
+    status: watch::Sender<ConnectionState>,
     /// The instance of the first handshake. A restarted adapter must keep it,
     /// because bindings, owners, and the outbox are keyed by it.
     instance: OnceLock<String>,
@@ -150,6 +160,18 @@ struct ChannelRuntime {
 impl Channel {
     pub(crate) fn is_builtin(&self) -> bool {
         self.shared.builtin
+    }
+
+    pub(crate) fn connection_status(&self) -> String {
+        // Provider errors may contain credentials. Only expose fixed descriptions.
+        match *self.shared.status.borrow() {
+            ConnectionState::Fatal => "Error (authentication or configuration failed)",
+            _ if self.outbound.is_closed() => "Error (connection stopped)",
+            ConnectionState::Connecting => "Connecting",
+            ConnectionState::Connected => "Connected",
+            ConnectionState::Reconnecting => "Reconnecting",
+        }
+        .to_owned()
     }
 
     /// The capabilities the running adapter process declared. They can change
@@ -445,6 +467,7 @@ async fn channel_task(
         match outcome {
             ConnectOutcome::Shutdown => break,
             ConnectOutcome::Fatal(error) => {
+                runtime.shared.status.send_replace(ConnectionState::Fatal);
                 eprintln!(
                     "vanora im: channel {} stopped due to fatal auth/config error (not restarting): {error:#}",
                     runtime.config.name
@@ -452,6 +475,10 @@ async fn channel_task(
                 break;
             }
             ConnectOutcome::Reconnect(error) => {
+                runtime
+                    .shared
+                    .status
+                    .send_replace(ConnectionState::Reconnecting);
                 if let Some(error) = error {
                     eprintln!(
                         "vanora im: channel {} disconnected: {error:#}",
@@ -469,6 +496,7 @@ async fn channel_task(
             _ = shutdown.changed() => break,
         }
     }
+    outbound.close();
     while let Ok(outbound) = outbound.try_recv() {
         let _ = outbound
             .reply
@@ -517,6 +545,17 @@ impl Connection {
     }
 }
 
+// Backpressure on either pipe or on the bridge queue must not prevent shutdown.
+async fn until_shutdown<T>(
+    shutdown: &mut watch::Receiver<bool>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        _ = shutdown.wait_for(|stop| *stop) => None,
+        result = work => Some(result),
+    }
+}
+
 async fn connect_once(
     runtime: &ChannelRuntime,
     inbound: &mpsc::Sender<InboundRecord>,
@@ -556,11 +595,12 @@ async fn connect_once(
         let hello = account.hello.clone();
         (Connection::BuiltIn(Box::new(account)), hello)
     } else {
-        program = match adapter_program(runtime).await {
-            Ok(program) => program,
+        program = match until_shutdown(shutdown, adapter_program(runtime)).await {
+            None => return ConnectOutcome::Shutdown,
+            Some(Ok(program)) => program,
             // A missing or disabled plugin package is a configuration failure:
             // retrying cannot install it, and no fallback adapter is started.
-            Err(error) => return ConnectOutcome::Fatal(error),
+            Some(Err(error)) => return ConnectOutcome::Fatal(error),
         };
         let mut command = build_command(runtime, &program);
         command
@@ -580,7 +620,12 @@ async fn connect_once(
             Err(err) => return ConnectOutcome::Reconnect(Some(err)),
         };
         child = Some(process);
-        let hello = match timeout(HANDSHAKE_TIMEOUT, connection.next()).await {
+        let Some(result) =
+            until_shutdown(shutdown, timeout(HANDSHAKE_TIMEOUT, connection.next())).await
+        else {
+            return ConnectOutcome::Shutdown;
+        };
+        let hello = match result {
             Ok(Ok(Some(AdapterRecord::Hello(hello)))) => hello,
             Ok(Ok(Some(other))) => {
                 return ConnectOutcome::Reconnect(Some(anyhow!(
@@ -652,34 +697,37 @@ async fn connect_once(
         }
     }
     if let Connection::BuiltIn(session) = &mut connection
-        && let Err(err) = session.start()
+        && let Err(err) = session.start_with_status(runtime.shared.status.clone())
     {
         return ConnectOutcome::Reconnect(Some(err));
     }
-    if let Connection::External { stdin, .. } = &mut connection
-        && let Err(error) = write_record(
-            stdin,
-            &BridgeRecord::HelloOk(HelloOk {
-                protocol: PROTOCOL_VERSION,
-                durable_inbound,
-                bridge: format!("vanora/{}", env!("CARGO_PKG_VERSION")),
-                spool_dir: runtime.spool_dir.clone(),
-                locale: runtime.locale.clone(),
-                // The adapter can drop strangers' messages before downloading
-                // attachments unless multi-user groups are configured on this
-                // channel, in which case the bridge enforces owner/member policies.
-                allowed_senders: handshake_allowed_senders(
-                    &runtime.owners,
-                    &runtime.groups,
-                    &hello.instance,
-                    &runtime.config.name,
-                ),
-            }),
-        )
-        .await
-        .context("write hello_ok")
-    {
-        return ConnectOutcome::Reconnect(Some(error));
+    if let Connection::External { stdin, .. } = &mut connection {
+        let hello_ok = BridgeRecord::HelloOk(HelloOk {
+            protocol: PROTOCOL_VERSION,
+            durable_inbound,
+            bridge: format!("vanora/{}", env!("CARGO_PKG_VERSION")),
+            spool_dir: runtime.spool_dir.clone(),
+            locale: runtime.locale.clone(),
+            // The adapter can drop strangers' messages before downloading
+            // attachments unless multi-user groups are configured on this
+            // channel, in which case the bridge enforces owner/member policies.
+            allowed_senders: handshake_allowed_senders(
+                &runtime.owners,
+                &runtime.groups,
+                &hello.instance,
+                &runtime.config.name,
+            ),
+        });
+        let Some(result) = until_shutdown(shutdown, write_record(stdin, &hello_ok)).await else {
+            return ConnectOutcome::Shutdown;
+        };
+        if let Err(error) = result.context("write hello_ok") {
+            return ConnectOutcome::Reconnect(Some(error));
+        }
+        runtime
+            .shared
+            .status
+            .send_replace(ConnectionState::Connected);
     }
     if let Some(ready) = ready.take() {
         let _ = ready.send(Ok((hello.instance.clone(), hello.capabilities.clone())));
@@ -715,14 +763,11 @@ async fn connect_once(
                         {
                             last_error_notice = Some(notice.message.clone());
                         }
-                        if inbound
-                            .send(InboundRecord {
-                                channel: runtime.config.name.clone(),
-                                record,
-                            })
-                            .await
-                            .is_err()
-                        {
+                        let forward = inbound.send(InboundRecord {
+                            channel: runtime.config.name.clone(),
+                            record,
+                        });
+                        if !matches!(until_shutdown(shutdown, forward).await, Some(Ok(()))) {
                             shutting_down = true;
                             break None;
                         }
@@ -740,8 +785,12 @@ async fn connect_once(
                     let _ = outbound.reply.send(Err(anyhow!("bridge record has no action id")));
                     continue;
                 };
-                let write = timeout(WRITE_TIMEOUT, connection.send(outbound.record)).await;
-                match write {
+                let write = timeout(WRITE_TIMEOUT, connection.send(outbound.record));
+                let Some(result) = until_shutdown(shutdown, write).await else {
+                    shutting_down = true;
+                    break None;
+                };
+                match result {
                     Ok(Ok(())) => {
                         // Drop waiters that already gave up after ACTION_TIMEOUT.
                         in_flight.retain(|_, waiter| !waiter.is_closed());
@@ -1181,6 +1230,7 @@ mod tests {
                     ("PLATFORM_TOKEN".into(), "visible".into()),
                 ]),
                 enabled: true,
+                managed: false,
                 inherit_env: true,
             },
             spool_dir: PathBuf::from("."),
@@ -1282,6 +1332,7 @@ mod tests {
                 command: vec!["sh".into(), "-c".into(), script],
                 env: BTreeMap::new(),
                 enabled: true,
+                managed: false,
                 inherit_env: true,
             },
             spool_dir: dir.path().to_path_buf(),

@@ -5,7 +5,7 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::{MessageEvent, api_base, dm, http, required};
+use super::{ConnectionState, MessageEvent, Status, api_base, dm, http, required};
 
 pub(super) struct Telegram {
     client: Client,
@@ -29,25 +29,39 @@ impl Telegram {
                 .json(&body),
         )
         .await?;
+        ensure!(
+            response["error_code"] != 401,
+            "Telegram authentication failed"
+        );
         ensure!(response["ok"] == true, "Telegram rejected {method}");
         Ok(response)
     }
 
-    pub(super) async fn receive(&self, tx: mpsc::Sender<MessageEvent>) -> Result<()> {
+    pub(super) async fn receive(
+        &self,
+        tx: mpsc::Sender<MessageEvent>,
+        status: Status,
+    ) -> Result<()> {
         let mut offset = 0;
+        // Check readiness without waiting for a message or a long poll to expire.
+        let mut timeout = 0;
         loop {
             let response = self
                 .call(
                     "getUpdates",
                     json!({
-                        "offset": offset, "timeout": 15, "allowed_updates": ["message"]
+                        "offset": offset, "timeout": timeout, "allowed_updates": ["message"]
                     }),
                 )
                 .await?;
-            for update in response["result"]
+            let updates = response["result"]
                 .as_array()
-                .context("invalid Telegram update list")?
-            {
+                .context("invalid Telegram update list")?;
+            if timeout == 0 {
+                status.send_replace(ConnectionState::Connected);
+                timeout = 15;
+            }
+            for update in updates {
                 let id = update["update_id"]
                     .as_i64()
                     .context("missing Telegram update ID")?;

@@ -18,7 +18,7 @@ const DEFAULT_STATE_PATH: &str = "~/.vanora/im/state.sqlite";
 const USER_PLUGIN_DIR: &str = "~/.vanora/im/plugins";
 
 /// Top-level bridge configuration.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImConfig {
     /// The Vanora server the bridge drives. Required for `vanora im`;
@@ -103,7 +103,7 @@ pub struct ResolvedGroupMember {
 }
 
 /// The Vanora server the bridge drives.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServerConfig {
     pub url: String,
@@ -118,7 +118,7 @@ pub struct ServerConfig {
 const PLUGIN_ADAPTER_PREFIX: &str = "plugin:";
 
 /// One built-in chat account or external adapter.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChannelConfig {
     pub name: String,
@@ -143,6 +143,9 @@ pub struct ChannelConfig {
     pub env: BTreeMap<String, String>,
     #[serde(default = "enabled_by_default")]
     pub enabled: bool,
+    /// A managed account belongs to the local daemon and survives TUI restarts.
+    #[serde(default)]
+    pub managed: bool,
     /// Inherit the bridge process environment. Disable it for third-party
     /// adapters that should only see `env` plus a small safe base.
     #[serde(default = "enabled_by_default")]
@@ -173,7 +176,9 @@ impl ImConfig {
 
     /// The default configuration path.
     pub fn default_path() -> PathBuf {
-        expand_home(Path::new(DEFAULT_CONFIG_PATH))
+        crate::runtime::resolve_agent_dir()
+            .map(|dir| dir.join("im.json"))
+            .unwrap_or_else(|_| expand_home(Path::new(DEFAULT_CONFIG_PATH)))
     }
 
     /// Validate the configuration before any adapter starts.
