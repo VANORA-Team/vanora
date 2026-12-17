@@ -172,7 +172,9 @@ Editing keeps the goal ID, token usage, and elapsed time. A completed goal reope
 and clears its completion evidence, while editing a `paused`, `blocked`, or
 `usage_limited` goal keeps that state until resumed. Reopening a session in one
 of those states offers to resume it. An exhausted token budget persists across
-edits and resumes.
+edits and resumes. If the budget is exhausted when a
+goal is complete, raise it before reopening the goal. A failed resume keeps
+the completion evidence.
 
 Mid-run goal edits are saved immediately and take effect on the next model
 request. View-only guests can inspect the summary.

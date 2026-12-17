@@ -830,12 +830,16 @@ impl GoalState {
             .goal
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("cannot resume: no current goal"))?;
-        if goal.status == GoalStatus::Completed {
-            goal.clear_completion();
-        }
         if let Some(budget) = goal.token_budget
             && goal.tokens_used >= budget
         {
+            if goal.status == GoalStatus::Completed {
+                bail!(
+                    "Goal #{} is complete. Raise its token budget above {} to reopen it.",
+                    goal.id,
+                    goal.tokens_used
+                );
+            }
             goal.status = GoalStatus::BudgetLimited;
             goal.blocker = None;
             return Ok(format!(
@@ -848,6 +852,9 @@ impl GoalState {
                 "Goal #{} is already active: {}",
                 goal.id, goal.title
             ));
+        }
+        if goal.status == GoalStatus::Completed {
+            goal.clear_completion();
         }
         goal.status = GoalStatus::Active;
         goal.blocker = None;
@@ -1296,9 +1303,23 @@ mod tests {
                 &mut |_| Ok(()),
             )
             .unwrap();
+        state.record_usage(10, 1);
+        state
+            .execute(&json!({"action":"complete", "evidence":"checks passed"}))
+            .unwrap();
+        let completed = state.clone();
+        assert!(state.resume().is_err());
+        assert_eq!(state, completed);
+        state
+            .apply_user_action(
+                &json!({"action":"edit", "token_budget":30}),
+                None,
+                &mut |_| Ok(()),
+            )
+            .unwrap();
         let goal = state.active().unwrap();
-        assert_eq!(goal.token_budget, Some(20));
-        assert_eq!(goal.tokens_used, 10);
+        assert_eq!(goal.token_budget, Some(30));
+        assert_eq!(goal.tokens_used, 20);
     }
 
     #[test]
