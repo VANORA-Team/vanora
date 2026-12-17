@@ -1,6 +1,7 @@
 //! Example plugin for opt-in, per-channel-instance IM presentation and behavior.
 //!
-//! One `channels[]` object in `im.json` opts in by naming this plugin's
+//! This is a demonstration of the two services, not a product feature. One
+//! `channels[]` object in `im.json` opts in by naming this plugin's
 //! published service (`"presentationService": "im.example.reply-heading"`).
 //! For every reply the bridge then calls `render` with
 //!

@@ -15,4 +15,4 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
-vanora-plugin-sdk = { path = "../../../../crates/vanora-plugin-sdk", default-features = false, features = ["native-channel"] }
+vanora-plugin-sdk = { path = "../../../crates/vanora-plugin-sdk", default-features = false, features = ["native-channel"] }

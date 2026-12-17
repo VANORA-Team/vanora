@@ -174,8 +174,9 @@ pub(crate) fn build_user_service_units(
     let mut errors = Vec::new();
     let mut discovered = discover_with_diagnostics(config, &mut |error| errors.push(error));
     discovered.retain(|plugin| {
-        // The bridge can't call a process provider with a restricted host. Do
-        // not launch it, even if another selected plugin requires its service.
+        // Only code-bearing wasm providers can be bridged; a declarative plugin
+        // publishes no service. Do not select one, even if another selected
+        // plugin requires its service.
         matches!(&plugin.manifest.runtime, Some(PluginRuntime::Wasm { .. }))
             && locks
                 .get(&plugin.manifest.id)
@@ -1295,7 +1296,7 @@ mod tests {
     }
 
     #[test]
-    fn user_service_selection_excludes_process_providers_and_dependencies() {
+    fn manifests_declaring_a_removed_runtime_are_skipped_with_a_diagnostic() {
         let user = tempdir().unwrap();
         let root = user.path().join("plugins/external");
         fs::create_dir_all(&root).unwrap();
@@ -1303,10 +1304,44 @@ mod tests {
             root.join("plugin.json"),
             service_manifest(
                 "external",
-                json!({
-                    "provides": ["im.helper", "im.external"],
-                    "runtime": { "kind": "process", "command": ["unused"] },
-                }),
+                json!({ "provides": ["im.external"], "runtime": { "kind": "process", "command": ["unused"] } }),
+            )
+            .to_string(),
+        )
+        .unwrap();
+        let mut errors = Vec::new();
+        let discovered = discover_with_diagnostics(
+            &DiscoveryConfig {
+                workspace: user.path(),
+                user_config_dir: user.path(),
+                settings: &VanoraSettings::default(),
+                cli_plugins: &[],
+                workspace_trusted: false,
+                trust_project: false,
+            },
+            &mut |error| errors.push(error),
+        );
+
+        // The manifest never reaches the kernel, so the package cannot activate
+        // as a different runtime than the one it declares.
+        assert!(discovered.is_empty(), "{discovered:?}");
+        let error = errors
+            .first()
+            .expect("a diagnostic for the rejected manifest");
+        assert_eq!(error.code, PluginErrorCode::InvalidManifest);
+        assert!(error.message.contains("process"), "{error}");
+    }
+
+    #[test]
+    fn user_service_selection_excludes_declarative_plugins_and_their_dependents() {
+        let user = tempdir().unwrap();
+        let root = user.path().join("plugins/static-helper");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("plugin.json"),
+            service_manifest(
+                "static-helper",
+                json!({ "provides": ["im.helper"], "runtime": null }),
             )
             .to_string(),
         )
@@ -1329,7 +1364,7 @@ mod tests {
         };
 
         let (specs, meta, errors) =
-            build_user_service_units(&config, &["im.external", "im.presentation"]);
+            build_user_service_units(&config, &["im.helper", "im.presentation"]);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(specs.len(), 1);
         assert!(meta.contains_key(&tenon::PluginId::new("im-presentation")));

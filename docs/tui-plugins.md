@@ -167,8 +167,7 @@ declarations and session state:
 
 For model calls billed outside Vanora, declare `"permissions": { "appendUsage": true }`
 in the manifest. A WebAssembly backend can then call
-`host::session::append_usage(&record)`. A process backend sends the record as
-the parameters of `session.appendUsage`. Both use the same format.
+`host::session::append_usage(&record)`.
 
 ```json
 {

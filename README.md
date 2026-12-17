@@ -135,7 +135,7 @@ _[JSON mode, RPC & sessions](docs/json-mode.md)_
 
 ### 10 · Extensible to fit your workflow
 
-Customize behavior with `AGENTS.md`, prompt templates, skills, TOML subagents, and TUI themes — or go further with hash-verified JavaScript/process plugins, interactive Teahouse terminal popups, and custom Rust IM channel adapters.
+Customize behavior with `AGENTS.md`, prompt templates, skills, TOML subagents, and TUI themes — or go further with hash-verified WebAssembly plugins written against the Rust plugin SDK, interactive Teahouse terminal popups, and standalone Rust IM channel adapters you run yourself.
 
 ![Interactive terminal popup built with Teahouse showing live session data and filterable item details.](assets/screenshots/tui-plugin-demo.png)
 
@@ -156,7 +156,7 @@ The root Cargo workspace has four members. The default application, `vanora`, pr
 | **Runtime & CLI** | [`vanora`](crates/vanora) (`src/cli`: headless CLI, JSON mode, RPC mode; `src/main.rs` entry) · [`vanora-core` runtime](crates/vanora-core/src/runtime), including [transcript and durable storage](crates/vanora-core/src/runtime/storage) · [`protocol`](crates/vanora-core/src/protocol) |
 | **Terminal UI** | [`vanora-tui`](crates/vanora-tui) · [Teahouse](crates/teahouse) *(submodule)* |
 | **Sandbox & UI Control** | `vanora-sandbox` *(submodule)* · [`browser_use`](crates/vanora-core/src/browser_use) · [`computer_use`](crates/vanora-core/src/computer_use) |
-| **Server, Remote Sessions & IM** | [`src/server`](crates/vanora-core/src/server) · [`remote`](crates/vanora-core/src/remote) · [`im`](crates/vanora-core/src/im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
+| **Server, Remote Sessions & IM** | [`src/server`](crates/vanora-core/src/server) · [`remote`](crates/vanora-core/src/remote) · [`im`](crates/vanora-core/src/im) · [`examples/plugins/im-chat-behavior/`](examples/plugins/im-chat-behavior/README.md) · [`examples/channel-adapters/`](examples/channel-adapters/README.md) |
 | **Plugins** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`wasm_host`](crates/vanora-core/src/wasm_host) · `tenon` *(submodule)* |
 
 ## Docs & License

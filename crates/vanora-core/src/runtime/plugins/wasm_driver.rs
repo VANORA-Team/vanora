@@ -1,4 +1,7 @@
-//! Tenon `HostSpec` and runtime drivers (`Wasm`, `Process`, `Declarative`) for Vanora plugins.
+//! Tenon `HostSpec` and runtime drivers (`Wasm`, `Declarative`) for Vanora plugins.
+//!
+//! WebAssembly components are the only code runtime; every other manifest is a
+//! declarative resource bundle that contributes no host handle.
 
 use std::{
     collections::HashSet,
@@ -20,7 +23,7 @@ use tokio::sync::{RwLock as AsyncRwLock, watch};
 use super::{
     CommandOutcome, PluginActions, PluginCommandSpec, PluginError, PluginErrorCode,
     PluginEventName, PluginId, PluginManifest, PluginPermissions, PluginResult, PluginRuntime,
-    PluginToolSpec, process, validate_resources,
+    PluginToolSpec, validate_resources,
     wasm_bridge::{WasmHostBridge, wasm_err_to_plugin},
 };
 use crate::runtime::tools::ToolResult;
@@ -103,33 +106,30 @@ impl std::fmt::Debug for PluginServiceHandle {
     }
 }
 
-/// Active runtime handle for a code-bearing plugin (`wasm` or `process`).
+/// Active runtime handle for a code-bearing plugin.
+///
+/// Only WebAssembly components execute code, so this handle always wraps a live
+/// [`WasmRuntimeHost`]. Declarative plugins contribute no handle at all.
 #[derive(Clone)]
-pub enum RuntimeHost {
-    Wasm(Arc<WasmRuntimeHost>),
-    Process(Arc<process::ProcessHost>),
+pub struct RuntimeHost {
+    runtime: Arc<WasmRuntimeHost>,
 }
 
 impl RuntimeHost {
+    pub(crate) fn new(runtime: Arc<WasmRuntimeHost>) -> Self {
+        Self { runtime }
+    }
+
     pub(crate) fn tools(&self) -> &[PluginToolSpec] {
-        match self {
-            Self::Wasm(host) => host.tools(),
-            Self::Process(host) => host.tools(),
-        }
+        self.runtime.tools()
     }
 
     pub(crate) fn commands(&self) -> &[PluginCommandSpec] {
-        match self {
-            Self::Wasm(host) => host.commands(),
-            Self::Process(host) => host.commands(),
-        }
+        self.runtime.commands()
     }
 
     pub(crate) fn events(&self) -> &[PluginEventName] {
-        match self {
-            Self::Wasm(host) => host.events(),
-            Self::Process(host) => host.events(),
-        }
+        self.runtime.events()
     }
 
     pub(crate) async fn execute_tool_with_actions(
@@ -141,16 +141,9 @@ impl RuntimeHost {
         actions: Option<Arc<PluginActions>>,
         permissions: PluginPermissions,
     ) -> PluginResult<ToolResult> {
-        match self {
-            Self::Wasm(host) => {
-                host.execute_tool_with_actions(name, args, cwd, session_id, actions, permissions)
-                    .await
-            }
-            Self::Process(host) => {
-                host.execute_tool_with_actions(name, args, cwd, session_id, actions, permissions)
-                    .await
-            }
-        }
+        self.runtime
+            .execute_tool_with_actions(name, args, cwd, session_id, actions, permissions)
+            .await
     }
 
     pub(crate) async fn execute_command_with_actions(
@@ -162,16 +155,9 @@ impl RuntimeHost {
         actions: Option<Arc<PluginActions>>,
         permissions: PluginPermissions,
     ) -> PluginResult<CommandOutcome> {
-        match self {
-            Self::Wasm(host) => {
-                host.execute_command_with_actions(name, args, cwd, session_id, actions, permissions)
-                    .await
-            }
-            Self::Process(host) => {
-                host.execute_command_with_actions(name, args, cwd, session_id, actions, permissions)
-                    .await
-            }
-        }
+        self.runtime
+            .execute_command_with_actions(name, args, cwd, session_id, actions, permissions)
+            .await
     }
 
     pub(crate) async fn dispatch_with_actions(
@@ -183,16 +169,9 @@ impl RuntimeHost {
         actions: Option<Arc<PluginActions>>,
         permissions: PluginPermissions,
     ) -> PluginResult<Value> {
-        match self {
-            Self::Wasm(host) => {
-                host.dispatch_with_actions(event, payload, cwd, session_id, actions, permissions)
-                    .await
-            }
-            Self::Process(host) => {
-                host.dispatch_with_actions(event, payload, cwd, session_id, actions, permissions)
-                    .await
-            }
-        }
+        self.runtime
+            .dispatch_with_actions(event, payload, cwd, session_id, actions, permissions)
+            .await
     }
 
     pub(crate) async fn context_build_with_actions(
@@ -203,13 +182,9 @@ impl RuntimeHost {
         actions: Option<Arc<PluginActions>>,
         permissions: PluginPermissions,
     ) -> PluginResult<ContextProjectionPatch> {
-        match self {
-            Self::Wasm(host) => {
-                host.context_build_with_actions(items, cwd, session_id, actions, permissions)
-                    .await
-            }
-            Self::Process(_) => Ok(ContextProjectionPatch::default()),
-        }
+        self.runtime
+            .context_build_with_actions(items, cwd, session_id, actions, permissions)
+            .await
     }
 
     pub(crate) async fn handle_service(
@@ -221,16 +196,9 @@ impl RuntimeHost {
         session_id: &str,
         actions: Option<Arc<PluginActions>>,
     ) -> PluginResult<String> {
-        match self {
-            Self::Wasm(host) => {
-                host.handle_service(service, method, payload_json, cwd, session_id, actions)
-                    .await
-            }
-            Self::Process(_) => Err(PluginError::new(
-                PluginErrorCode::Unsupported,
-                "process plugins do not implement handle-service",
-            )),
-        }
+        self.runtime
+            .handle_service(service, method, payload_json, cwd, session_id, actions)
+            .await
     }
 
     /// Best-effort, session-free service dispatch for optional text projections.
@@ -241,12 +209,7 @@ impl RuntimeHost {
         payload_json: &str,
         budget: std::time::Duration,
     ) -> PluginResult<String> {
-        let Self::Wasm(runtime) = self else {
-            return Err(PluginError::new(
-                PluginErrorCode::Unsupported,
-                "process plugins do not implement handle-service",
-            ));
-        };
+        let runtime = &self.runtime;
         let guard = runtime.instance.try_read().map_err(|_| {
             PluginError::for_plugin(
                 PluginErrorCode::InvalidState,
@@ -283,24 +246,17 @@ impl RuntimeHost {
         actions: Option<Arc<PluginActions>>,
         permissions: PluginPermissions,
     ) -> PluginResult<String> {
-        match self {
-            Self::Wasm(host) => {
-                host.invoke_seam_with_actions(
-                    seam,
-                    op,
-                    payload_json,
-                    cwd,
-                    session_id,
-                    actions,
-                    permissions,
-                )
-                .await
-            }
-            Self::Process(_) => Err(PluginError::new(
-                PluginErrorCode::Unsupported,
-                format!("process runtime does not expose Wasm seam '{seam}'"),
-            )),
-        }
+        self.runtime
+            .invoke_seam_with_actions(
+                seam,
+                op,
+                payload_json,
+                cwd,
+                session_id,
+                actions,
+                permissions,
+            )
+            .await
     }
 }
 
@@ -944,7 +900,7 @@ impl tenon::PluginDriver<VanoraHostSpec> for WasmPluginDriver {
             });
 
             let shared = Arc::new(loaded);
-            let runtime_host = RuntimeHost::Wasm(Arc::clone(&shared));
+            let runtime_host = RuntimeHost::new(Arc::clone(&shared));
 
             {
                 let mut slot = self
@@ -1008,81 +964,6 @@ impl tenon::PluginDriver<VanoraHostSpec> for WasmPluginDriver {
     }
 }
 
-/// Tenon [`PluginDriver`](tenon::PluginDriver) for `runtime.kind == "process"`.
-pub struct ProcessPluginDriver {
-    manifest: PluginManifest,
-    root: PathBuf,
-}
-
-impl ProcessPluginDriver {
-    pub fn new(manifest: PluginManifest, root: PathBuf) -> Self {
-        Self { manifest, root }
-    }
-}
-
-impl tenon::PluginDriver<VanoraHostSpec> for ProcessPluginDriver {
-    fn activate<'a>(
-        &'a self,
-        scope: &'a mut tenon::Scope<VanoraHostSpec>,
-        _config: &'a Value,
-        host_ctx: &'a VanoraHostContext,
-    ) -> tenon::BoxFuture<'a, Result<(), String>> {
-        Box::pin(async move {
-            validate_resources(&self.manifest, &self.root)
-                .map_err(|err| format!("{}: {}", code_prefix(err.code), err.message))?;
-            let spawned = process::ProcessHost::spawn(&self.manifest, &self.root)
-                .await
-                .map_err(|err| format!("{}: {}", code_prefix(err.code), err.message))?;
-
-            if let Err(err) = claim_unique_registrations(
-                &self.manifest.id,
-                spawned.tools(),
-                spawned.commands(),
-                host_ctx,
-            ) {
-                spawned.shutdown().await;
-                return Err(err);
-            }
-            let claims_for_dispose = Arc::clone(&host_ctx.active_claims);
-            let claim_id = self.manifest.id.clone();
-            scope.on_dispose(move || async move {
-                claims_for_dispose
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .shift_remove(&claim_id);
-            });
-
-            let shared = Arc::new(spawned);
-            let runtime_host = RuntimeHost::Process(Arc::clone(&shared));
-
-            let dispose_host = Arc::clone(&shared);
-            scope.on_dispose(move || async move {
-                dispose_host.shutdown().await;
-            });
-
-            for svc in &self.manifest.provides {
-                scope.provide_service(
-                    svc.clone(),
-                    PluginServiceHandle {
-                        provider_id: PluginId::from(self.manifest.id.clone()),
-                        host: runtime_host.clone(),
-                    },
-                )?;
-            }
-
-            scope.set_contributions(PluginContributions {
-                manifest: self.manifest.clone(),
-                root: self.root.clone(),
-                host: Some(runtime_host),
-                seams: self.manifest.permissions.seams.clone(),
-                tui_panels: Vec::new(),
-            });
-
-            Ok(())
-        })
-    }
-}
-
 /// Tenon [`PluginDriver`](tenon::PluginDriver) for zero-code declarative resource/TUI bundles.
 pub struct DeclarativePluginDriver {
     manifest: PluginManifest,
@@ -1131,10 +1012,6 @@ pub(crate) fn build_driver_for_manifest(
         Some(PluginRuntime::Wasm { .. }) => {
             Arc::new(WasmPluginDriver::new(manifest.clone(), root.to_path_buf()))
         }
-        Some(PluginRuntime::Process { .. }) => Arc::new(ProcessPluginDriver::new(
-            manifest.clone(),
-            root.to_path_buf(),
-        )),
         None => Arc::new(DeclarativePluginDriver::new(
             manifest.clone(),
             root.to_path_buf(),

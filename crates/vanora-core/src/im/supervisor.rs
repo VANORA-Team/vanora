@@ -25,7 +25,6 @@ use tokio::{
 };
 
 use crate::im::config::{ChannelConfig, GroupConfig, ImConfig};
-use crate::runtime::plugins::{InstalledImAdapter, resolve_installed_im_adapter};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -563,7 +562,7 @@ async fn connect_once(
     shutdown: &mut watch::Receiver<bool>,
     ready: &mut Option<oneshot::Sender<Result<(String, Capabilities)>>>,
 ) -> ConnectOutcome {
-    // Retain the verified package snapshot until its process stops.
+    // Retain the configured program until its process stops.
     let program;
     let mut child = None;
     let (mut connection, hello) = if let Some(id) = runtime
@@ -598,7 +597,7 @@ async fn connect_once(
         program = match until_shutdown(shutdown, adapter_program(runtime)).await {
             None => return ConnectOutcome::Shutdown,
             Some(Ok(program)) => program,
-            // A missing or disabled plugin package is a configuration failure:
+            // A missing or invalid adapter program is a configuration failure:
             // retrying cannot install it, and no fallback adapter is started.
             Some(Err(error)) => return ConnectOutcome::Fatal(error),
         };
@@ -881,50 +880,20 @@ const BASE_ENV: &[&str] = &[
     "TZ",
 ];
 
-enum AdapterProgram {
-    Native(OsString, Vec<OsString>),
-    Packaged(InstalledImAdapter),
-}
-
-/// Prepare a verified package snapshot off the runtime workers. The caller
-/// holds it until the child exits, so package updates can't replace its code.
-async fn adapter_program(runtime: &ChannelRuntime) -> Result<AdapterProgram> {
-    let Some(id) = runtime.config.packaged_adapter() else {
-        let (program, args) = runtime.config.program()?;
-        return Ok(AdapterProgram::Native(program, args));
-    };
-    let package = id.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let user_dir = crate::runtime::resolve_agent_dir()?;
-        resolve_installed_im_adapter(&user_dir, &package)
-            .map(AdapterProgram::Packaged)
-            .map_err(anyhow::Error::from)
-    })
-    .await
-    .context("prepare packaged adapter")?
-    .with_context(|| {
-        format!(
-            "channel {:?} uses plugin adapter {id:?}",
-            runtime.config.name
-        )
-    })
+/// Resolve the external adapter program. Every adapter is a standalone program:
+/// a configured `command`, or a named program found next to Vanora or in the
+/// user IM plugin directory.
+async fn adapter_program(runtime: &ChannelRuntime) -> Result<(OsString, Vec<OsString>)> {
+    runtime.config.program()
 }
 
 /// Build the child command, removing bridge-owned secrets from its environment.
-fn build_command(runtime: &ChannelRuntime, program: &AdapterProgram) -> Command {
-    let mut command = match program {
-        AdapterProgram::Native(program, args) => {
-            let mut command = Command::new(program);
-            command.args(args);
-            command
-        }
-        AdapterProgram::Packaged(adapter) => Command::new(&adapter.program),
-    };
+fn build_command(runtime: &ChannelRuntime, program: &(OsString, Vec<OsString>)) -> Command {
+    let (program, arguments) = program;
+    let mut command = Command::new(program);
+    command.args(arguments);
     command.env_remove("OSC7577_TOKEN");
-    // A packaged adapter is third-party code that the user installed, so it
-    // never inherits the bridge environment, even with `inheritEnv: true`.
-    let packaged = runtime.config.packaged_adapter().is_some();
-    if packaged || !runtime.config.inherit_env {
+    if !runtime.config.inherit_env {
         command.env_clear();
         for key in BASE_ENV {
             if let Some(value) = std::env::var_os(key) {
@@ -934,9 +903,7 @@ fn build_command(runtime: &ChannelRuntime, program: &AdapterProgram) -> Command 
     }
     let is_secret = |key: &str| {
         // Windows variable names are case-insensitive.
-        let upper = key.to_ascii_uppercase();
-        upper.starts_with("VANORA_")
-            || (packaged && upper == "OSC7577_TOKEN")
+        key.to_ascii_uppercase().starts_with("VANORA_")
             || runtime
                 .secret_env
                 .iter()

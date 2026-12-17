@@ -396,3 +396,61 @@ fn project_scope_trust_url_install_and_dev_once() {
     );
     assert!(!workspace.join(".vanora/plugins/proj-plug").exists());
 }
+
+#[test]
+fn pack_and_add_reject_non_wasm_executable_backends() {
+    let temp = TempDir::new().expect("tempdir");
+    let home = temp.path().join("home");
+    let work = temp.path().join("work");
+    let plugin_dir = work.join("legacy-plugin");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&plugin_dir).unwrap();
+
+    let legacy_manifest = json!({
+        "apiVersion": 2,
+        "id": "legacy-plugin",
+        "name": "legacy-plugin",
+        "version": "0.1.0",
+        "runtime": { "kind": "process", "command": ["python3", "plugin.py"] },
+        "permissions": { "seams": ["im_channel"] },
+    });
+    fs::write(
+        plugin_dir.join("plugin.json"),
+        serde_json::to_string_pretty(&legacy_manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(plugin_dir.join("plugin.py"), b"print('hello')\n").unwrap();
+
+    // `pack` refuses to build an archive the runtime would have to reject later.
+    let packed = run_plugin(&home, &work, &["pack", plugin_dir.to_str().unwrap()]);
+    assert!(
+        !packed.status.success(),
+        "expected `plugin pack` to reject a process runtime: {}",
+        String::from_utf8_lossy(&packed.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&packed.stderr).contains("process"),
+        "diagnostic must name the rejected backend: {}",
+        String::from_utf8_lossy(&packed.stderr)
+    );
+    assert!(!work.join("legacy-plugin-0.1.0.vpkg").exists());
+
+    // Installing the source directory must fail at parsing, before anything is
+    // written, and must not fall back to a process or embedded-JS backend.
+    let added = run_plugin(
+        &home,
+        &work,
+        &["add", plugin_dir.to_str().unwrap(), "--yes"],
+    );
+    assert!(
+        !added.status.success(),
+        "expected `plugin add` to reject a process runtime"
+    );
+    assert!(
+        String::from_utf8_lossy(&added.stderr).contains("process"),
+        "diagnostic must name the rejected backend: {}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    assert!(!home.join(".vanora/plugins/legacy-plugin").exists());
+    assert!(!home.join(".vanora/plugins.lock").exists());
+}

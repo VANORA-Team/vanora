@@ -1,9 +1,9 @@
 [package]
-name = "vanora-plugin-im-presentation"
+name = "vanora-plugin-im-chat-behavior"
 edition.workspace = true
 license.workspace = true
 version.workspace = true
-description = "Reply heading for the opt-in IM presentation service of one channel instance."
+description = "Example Wasm services for opt-in IM reply presentation and live chat behavior."
 
 [lib]
 crate-type = ["cdylib", "rlib"]

@@ -203,8 +203,8 @@ async fn a_broken_adapter_fails_startup() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_selected_installed_plugin_supplies_an_adapter_with_only_explicit_environment() {
-    use std::{fs, path::Path, process::Stdio};
+async fn a_standalone_adapter_gets_only_its_configured_environment() {
+    use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Stdio};
     use tokio::{
         io::{AsyncBufReadExt, BufReader},
         process::Command,
@@ -225,60 +225,46 @@ async fn a_selected_installed_plugin_supplies_an_adapter_with_only_explicit_envi
 
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    let package = root.join("native-fixture");
     let agent_dir = root.join("agent");
-    fs::create_dir_all(package.join("bin")).unwrap();
-    fs::write(
-        package.join("plugin.json"),
-        json!({
-            "apiVersion": 2, "id": "im-test-adapter", "version": "0.1.0",
-            "resources": { "imAdapter": "bin/adapter" },
-            "permissions": { "seams": ["im_channel"] },
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let adapter = root.join("standalone-adapter");
     let hello = serde_json::to_string(&AdapterRecord::Hello(Hello {
         protocol: PROTOCOL_VERSION,
         channel: "test-demo".to_owned(),
-        instance: "package-id".to_owned(),
+        instance: "standalone".to_owned(),
         account: None,
         capabilities: Capabilities::minimal(4096),
     }))
     .unwrap();
-    // The configured launch must not inherit the bridge's environment or its
-    // token, and only a successful native hello should release this notice.
-    fs::write(package.join("bin/adapter"), format!(r#"#!/bin/sh
+    // The configured command must not inherit the bridge's environment or its
+    // token, and only a successful hello releases this notice.
+    fs::write(&adapter, format!(r#"#!/bin/sh
 printf '%s\n' '{hello}'
 IFS= read -r hello_ok || exit 78
-case "$hello_ok" in
+case "${{hello_ok}}" in
     *'"type":"hello_ok"'*) ;;
     *) exit 78 ;;
 esac
 printf '{{"type":"notice","level":"info","message":"env:%s:%s:%s"}}\n' "$IM_TEST_EXPLICIT" "${{IM_TEST_PARENT_ONLY-unset}}" "${{IM_TEST_SERVER_TOKEN-unset}}"
 while IFS= read -r record; do :; done
-"#)).unwrap();
-    let add = vanora(root)
-        .args(["plugin", "add", "--agent-dir"])
-        .arg(&agent_dir)
-        .args(["--yes"])
-        .arg(&package)
-        .output()
-        .await
-        .unwrap();
-    assert!(
-        add.status.success(),
-        "{}",
-        String::from_utf8_lossy(&add.stderr)
-    );
+"#))
+    .unwrap();
+    let mut mode = fs::metadata(&adapter).unwrap().permissions();
+    mode.set_mode(0o700);
+    fs::set_permissions(&adapter, mode).unwrap();
 
     let config = root.join("im.json");
-    fs::write(&config, json!({
-        "server": { "url": "http://127.0.0.1:9", "tokenEnv": "IM_TEST_SERVER_TOKEN" },
-        "owners": ["package-id:owner"], "state": root.join("state.sqlite"),
-        "channels": [{ "name": "packaged", "adapter": "plugin:im-test-adapter", "inheritEnv": true,
-            "env": { "IM_TEST_EXPLICIT": "configured" } }],
-    }).to_string()).unwrap();
+    fs::write(
+        &config,
+        json!({
+            "server": { "url": "http://127.0.0.1:9", "tokenEnv": "IM_TEST_SERVER_TOKEN" },
+            "owners": ["standalone:owner"], "state": root.join("state.sqlite"),
+            "channels": [{ "name": "standalone",
+                "command": [adapter.to_string_lossy().into_owned()],
+                "inheritEnv": false, "env": { "IM_TEST_EXPLICIT": "configured" } }],
+        })
+        .to_string(),
+    )
+    .unwrap();
     let bridge = || {
         let mut command = vanora(root);
         command
@@ -296,35 +282,57 @@ while IFS= read -r record; do :; done
                 return;
             }
             assert!(!line.contains("env:configured:inherited"), "{line}");
+            assert!(!line.contains("test-bridge-token"), "{line}");
         }
-        panic!("the packaged adapter did not complete its handshake");
+        panic!("the standalone adapter did not complete its handshake");
     })
     .await
     .expect("adapter notice");
     child.kill().await.unwrap();
+}
 
-    let disabled = vanora(root)
-        .args(["plugin", "disable", "--agent-dir"])
+#[cfg(unix)]
+#[tokio::test]
+async fn a_retired_packaged_adapter_is_rejected_with_migration_guidance() {
+    use std::fs;
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let agent_dir = root.join("agent");
+    let config = root.join("im.json");
+    fs::write(
+        &config,
+        json!({
+            "server": { "url": "http://127.0.0.1:9", "tokenEnv": "IM_TEST_SERVER_TOKEN" },
+            "owners": ["package-id:owner"], "state": root.join("state.sqlite"),
+            "channels": [{ "name": "packaged", "adapter": "plugin:im-test-adapter" }],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    // Configuration validation runs before any adapter starts, so the process
+    // exits instead of supervising a channel that could never connect.
+    let rejected = tokio::process::Command::new(env!("CARGO_BIN_EXE_vanora"))
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("IM_TEST_SERVER_TOKEN", "test-bridge-token")
+        .args(["im", "--agent-dir"])
         .arg(&agent_dir)
-        .arg("im-test-adapter")
-        .output()
+        .arg("--config")
+        .arg(&config)
+        .kill_on_drop(true)
+        .output();
+    let rejected = timeout(Duration::from_secs(10), rejected)
         .await
-        .unwrap();
-    assert!(
-        disabled.status.success(),
-        "{}",
-        String::from_utf8_lossy(&disabled.stderr)
-    );
-    let rejected = timeout(Duration::from_secs(10), bridge().output())
-        .await
-        .unwrap()
+        .expect("the bridge rejects the retired adapter instead of waiting")
         .unwrap();
     assert!(!rejected.status.success());
     let error = String::from_utf8_lossy(&rejected.stderr);
     assert!(
-        error.contains("im-test-adapter")
-            && (error.contains("disabled") || error.contains("not enabled")),
-        "{error}"
+        error.contains("plugin:im-test-adapter")
+            && error.contains("`command`")
+            && error.contains("standalone"),
+        "the error must name the value and the replacement: {error}"
     );
-    assert!(!error.contains("env:configured"));
 }

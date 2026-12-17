@@ -6,9 +6,12 @@ Each chat binds to a Vanora session. Send a message to run the agent, receive
 the finished reply as text, and use numbered commands to answer questions
 or approve requests. Long replies are split to fit the platform.
 
-The local daemon runs these connections in the background. For group chats,
-streaming edits, buttons, or attachments, select a [channel plugin](#packaged-adapters)
-that supports them.
+The local daemon runs these connections in the background. For settings such as
+multi-user groups or reply presentation, install a Wasm plugin and select its
+service on one channel (see [Customizing replies on one instance](#customizing-replies-on-one-instance)).
+For group chats, streaming edits, buttons, or attachments on a platform, run a
+[standalone channel adapter](#standalone-channel-adapters) as an explicit
+`command`.
 
 ## Guided setup
 
@@ -44,15 +47,15 @@ An installed plugin package can contribute one short note to the **Create bot**
 step. Run `/im <platform> --guide <plugin-id>` to opt in for that platform only:
 
 ```sh
-/im telegram --guide vanora-telegram-adapter
+/im telegram --guide im-telegram-setup-guide
 ```
 
 The panel reads `resources.imSetupGuides[<platform>]` from that package's
 manifest and shows it as a note, labeled with the package ID, below the built-in
 steps. The entry is read when the panel opens and again if you go back and pick
 another platform, so only the platform on screen is ever displayed. Plain `/im`
-and `/im <platform>` show only the built-in steps. The guide path never starts
-the adapter or any plugin runtime, never marks files executable, and receives
+and `/im <platform>` show only the built-in steps. The guide path starts no
+adapter and no plugin runtime, marks no file executable, and receives
 no credentials, settings, or actions; it only reads the manifest.
 
 | Manifest field | Meaning |
@@ -65,13 +68,21 @@ bidirectional character, or an empty entry fails that platform's guide, so
 unsafe text is never partially drawn. The panel does not parse links or
 commands from it. Only the requested platform's entry is decoded: an entry that
 is `null`, a non-string, or otherwise unusable for a platform you did not ask
-for never stops that package's adapter from launching. See
-[the Telegram package manifest](../examples/plugins/im/telegram/package/plugin.json)
-for an example.
+for is ignored. See
+[the Telegram setup-guide manifest](../examples/channel-adapters/telegram/setup-guide/plugin.json)
+for an example, and install it the usual way after copying its manifest into a
+package directory:
+
+```sh
+package=$(mktemp -d)/im-telegram-setup-guide
+mkdir -p "$package"
+cp examples/channel-adapters/telegram/setup-guide/plugin.json "$package/"
+vanora plugin add "$package"
+```
 
 Only an enabled package in the user agent directory (`--agent-dir`) whose bytes
 still match `plugins.lock` is read, with the same digest and optional signature
-checks used before launching a packaged adapter. A package that is missing,
+checks used before loading any plugin. A package that is missing,
 disabled, modified, or malformed, or a profile started with `--no-plugins`,
 keeps the built-in steps and, where there is room, explains why the note is
 unavailable. The guide adds no discovery of
@@ -93,8 +104,9 @@ running.
 For a manually configured account, add `"managed": true` to the built-in
 channel entry in `~/.vanora/im.json` before starting `vanora daemon start`.
 The daemon uses its own sessions and workspace. Environment credentials must
-be available to that process. Existing standalone configurations and external
-plugins keep their previous launch method. Run only one receiver per bot.
+be available to that process. Standalone channel adapters selected with
+`command` keep their launch method: the bridge that owns them starts them, so
+leave such an account unmanaged. Run only one receiver per bot.
 
 ## Manual startup
 
@@ -140,7 +152,7 @@ the certificate. Stop the bridge with `Ctrl+C`.
 
 ## Configuration
 
-Full example: [`examples/im/im.json`](../examples/im/im.json).
+Full example: [`examples/im.json`](../examples/im.json).
 
 | Field | Meaning |
 | --- | --- |
@@ -157,8 +169,8 @@ Channel entry fields:
 | Field | Meaning |
 | --- | --- |
 | `name` | Unique name for logs and the spool directory. |
-| `adapter` | Use `telegram`, `discord`, `feishu` (also for Lark), or `wecom` for built-in chat. Other IDs select external adapters. Use `plugin:<id>` for an installed package. |
-| `command` | Alternative to `adapter`: explicit executable and arguments. |
+| `adapter` | Use `telegram`, `discord`, `feishu` (also for Lark), or `wecom` for built-in chat. Any other ID runs an external `vanora-channel-<id>` program. |
+| `command` | Alternative to `adapter`: explicit executable and arguments, used for [standalone channel adapters](#standalone-channel-adapters). |
 | `presentationService` | Optional service from an enabled Vanora plugin to replace this instance's final reply markdown. Omit it for native rendering. |
 | `behaviorService` | Optional service from an enabled Vanora plugin to customize live replies, prefer numbered interactions, add command aliases, or narrow group input to side chat. |
 | `env` | Platform credentials and settings for this account. |
@@ -169,26 +181,46 @@ Channel entry fields:
 `VANORA_*` variables and the variable named by `server.tokenEnv` are stripped
 from adapter environments.
 
-### Packaged adapters
+### Standalone channel adapters
 
-Set `adapter` to `"plugin:<id>"` to select a native executable installed via
-`vanora plugin add`. The [Telegram package example](../examples/plugins/im/#selecting-a-native-adapter-through-an-ordinary-plugin)
-uses `"adapter": "plugin:vanora-telegram-adapter"`. The same mechanism works
-for new platforms; their executable uses the existing adapter protocol.
+Built-in chat covers private text messages, attachments, images, and buttons.
+For group chats, streaming edits, or richer attachments on a platform, run a
+standalone channel adapter and select it with `command`:
 
-Only enabled, unmodified packages in the user agent directory are used.
-Vanora checks the package again when restarting a failed adapter. A missing,
-disabled, or changed package causes an error, not a fallback to an executable
-with a similar name. Restart the bridge to apply configuration or package
-changes to an already running adapter. The four built-in names always use direct text
-chat, even when a same-named executable is installed. If you previously used
-one of these names for a standalone adapter, replace `adapter` with `command`
-pointing to its executable to retain its extended features.
+```json
+{
+  "name": "telegram",
+  "enabled": true,
+  "command": ["/absolute/path/to/vanora-channel-telegram"],
+  "env": { "TELEGRAM_BOT_TOKEN": "123456:ABC…" }
+}
+```
 
-A packaged adapter runs native code with the bridge user's permissions. Only
-select packages you trust. Set platform credentials in that channel's `env`:
-its environment is limited to `env` and the minimal base variables, with
-bridge-owned secrets removed, even if `inheritEnv` is `true`.
+These adapters are ordinary programs that speak the adapter protocol on
+standard input and output. They are not plugin packages: there is no
+`plugin.json`, nothing is installed with `vanora plugin add`, and
+`"adapter": "plugin:<id>"` is rejected. Build, install, and select one yourself
+as described in the [channel adapter examples](../examples/channel-adapters/README.md).
+Copying an existing built-in account to an adapter is a manual edit of
+`im.json`; Vanora does not rewrite or migrate an account for you.
+
+- Keep the channel `name` and the instance ID the account already reported
+  (`telegram`, `discord`, or `feishu`, or the value of `*_INSTANCE`), so owner
+  entries such as `telegram:123456789` and group policies that name the channel
+  keep working.
+- Disconnect the built-in account for that bot first (`d` in `/im`) and run only
+  one receiver per bot.
+- The four built-in names stay reserved for built-in chat: `"adapter": "telegram"`
+  always uses the built-in receiver, even when a program of the same name is
+  installed. Use `command` to select the program.
+- `"managed": true` only restores built-in accounts. An adapter selected by
+  `command` starts with the bridge process that owns it, so start that process
+  yourself and leave the account unmanaged.
+
+An adapter runs native code with the bridge user's permissions. Only run
+programs you trust. Set `inheritEnv` to `false` to limit the program to the
+channel’s `env` and the minimal base environment. The bridge removes its own
+secrets in either mode.
 
 ### Finding your sender ID
 
@@ -200,8 +232,9 @@ your ID:
 vanora im: ignoring message from 123456789 on telegram: not an owner or group member
 ```
 
-The Telegram, Discord, and Feishu plugins may filter non-owners before
-downloading attachments and log with `vanora channel:`. Override the instance name with `*_INSTANCE` to run multiple bots
+The Telegram, Discord, and Feishu standalone adapters may filter non-owners
+before downloading attachments and log with `vanora channel:`. Override the
+instance name with `*_INSTANCE` to run multiple bots
 of the same platform in one bridge. Each connected adapter must report a unique
 instance ID, even when its configured `name` already differs.
 
@@ -209,11 +242,12 @@ instance ID, even when its configured `name` already differs.
 
 Install and enable an [ordinary Wasm plugin](tui-plugins.md), then set
 `presentationService` to one of the service names in its `provides` list.
-For example, [the reply heading plugin](../examples/plugins/im-presentation/)
-uses `im.example.reply-heading`. Other channel entries still render natively.
+For example, [the chat behavior example](../examples/plugins/im-chat-behavior/)
+uses `im.example.reply-heading`. It is a demonstration, not a packaged feature.
+Other channel entries still render natively.
 The embedded bridge uses the server's plugin catalog. A standalone `vanora im`
 loads only the requested user Wasm services and their Wasm dependencies,
-without an active workspace. It does not launch process plugins. Use `--agent-dir` to select the user configuration
+without an active workspace. Use `--agent-dir` to select the user configuration
 directory and `--config` to select the bridge file. Restart the bridge after
 editing `im.json`. After changing the enabled state on disk, restart a
 standalone bridge or reload the embedded server's plugin catalog.
@@ -228,7 +262,7 @@ that instance's final replies.
 
 ### Customizing live chat on one instance
 
-The [same example plugin](../examples/plugins/im-presentation/) also provides
+The [same example plugin](../examples/plugins/im-chat-behavior/) also provides
 `im.example.chat-surface`. Set `"behaviorService": "im.example.chat-surface"`
 on a channel independently of `presentationService`. The host passes the
 configured `instance` name and calls these optional methods:
@@ -282,8 +316,8 @@ where supported (`/answer` also works for free text); multi-select and
 multi-question forms use `/answer`. Images are forwarded to the model; other
 files are saved in `spool/` and passed by path.
 
-When both bridge and adapter support durable inbound delivery, Telegram and
-Feishu persist accepted events in the channel spool journal (separate from
+When both bridge and adapter support durable inbound delivery, the Telegram and
+Feishu adapters persist accepted events in the channel spool journal (separate from
 attachment retention) before acknowledging them, download attachments in the
 background while preserving per-chat ordering, and replay unsettled events on
 restart within the server's idempotency window.
@@ -296,7 +330,7 @@ server-enforced member roles and owner control:
 ```json
 {
   "owners": ["telegram:123456789"],
-  "channels": [{ "name": "telegram", "adapter": "plugin:vanora-telegram-adapter" }],
+  "channels": [{ "name": "telegram", "adapter": "telegram" }],
   "groups": [
     {
       "channel": "telegram",
@@ -349,7 +383,7 @@ Create a bot via BotFather. In groups, disable privacy mode or mention the bot.
 
 Create a bot user and invite it to a shared server. Direct messages work
 without the **Message Content** privileged intent. Enable that intent for
-the Discord plugin if you want to use server channels.
+the Discord adapter if you want to use server channels.
 
 Discord REST requests and secure gateway connections use the operating system's
 trusted CAs and the bundled WebPKI roots.
@@ -365,8 +399,8 @@ trusted CAs and the bundled WebPKI roots.
 
 Create a custom app with bot capability and HTTP event callbacks pointing to
 `https://<public-host>/feishu/event` (forwarded to `FEISHU_LISTEN`). Set the
-verification token or encrypt key to authenticate callbacks. The Feishu plugin
-also supports streaming by editing interactive cards.
+verification token or encrypt key to authenticate callbacks. The Feishu adapter
+supports streaming by editing interactive cards.
 
 | Variable | Meaning |
 | --- | --- |
@@ -396,18 +430,20 @@ text DMs only.
 | `WECOM_API_BASE` | Default `https://qyapi.weixin.qq.com`. |
 | `WECOM_INSTANCE` | Instance name, default `wecom`. |
 
-## Writing a channel plugin
+## Writing a channel adapter
 
-For existing native adapters, the stdio protocol and Rust helpers live in
-`vanora_plugin_sdk::channel`, enabled with `features = ["native-channel"]`
-on `vanora-plugin-sdk`. Other plugins do not need that feature. When
-updating an adapter that used `vanora_im::channel`, switch its import to
-`vanora_plugin_sdk::channel`. The stdio protocol itself is unchanged.
-See the [native channel adapter examples](../examples/plugins/im/README.md).
+Channel transports are standalone programs, not plugins. The stdio protocol
+and Rust helpers live in `vanora_plugin_sdk::channel`, enabled with
+`features = ["native-channel"]` on `vanora-plugin-sdk`. Wasm plugins do not need
+that feature. When updating an adapter that used
+`vanora_im::channel`, switch its import to `vanora_plugin_sdk::channel`.
+The stdio protocol itself is unchanged. See the
+[channel adapter examples](../examples/channel-adapters/README.md).
 
-For custom IDs, install binaries as `vanora-channel-<id>` (`.exe` on Windows) in
-`~/.vanora/im/plugins/` (checked first) or beside the `vanora` executable, or
-point `command` at an explicit path.
+Install an adapter as `vanora-channel-<id>` (`.exe` on Windows) in
+`~/.vanora/im/plugins/` (checked first) or beside the `vanora` executable and
+select it with `adapter`, or point `command` at an explicit path and never
+install it globally.
 
 `sdk::serve` drives `Platform::perform` per action in its own task with a
 deadline, returning `outcome_unknown` if a post result is lost and
@@ -423,7 +459,7 @@ message.
 - Exited adapters restart with backoff and must report the same instance name.
 - Outbound posts and edits persist in SQLite until acknowledged and retry after
   a crash using adapter rate limits (coalescing to the latest edit per message).
-- Built-in chat sends the final text. Plugins can stream by editing messages
-  or post a placeholder followed by the final reply.
+- Built-in chat sends the final text. A standalone adapter can stream by
+  editing messages or post a placeholder followed by the final reply.
 - Long messages split using the adapter's text unit, repeating code fences when
   space permits.

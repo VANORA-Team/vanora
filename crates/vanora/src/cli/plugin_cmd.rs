@@ -28,6 +28,9 @@ use crate::cli::{daemon::live_daemon_endpoint, load_workspace_settings, user_con
 /// Magic header prefix identifying a v1 `.vpkg` plugin archive.
 pub const VPKG_MAGIC: &[u8; 5] = b"VPKG\x01";
 
+/// The only executable backend a packaged plugin may declare.
+const WASM_RUNTIME_KIND: &str = "wasm";
+
 const DEFAULT_TOKEN_ENV: &str = "VANORA_SERVER_TOKEN";
 
 #[derive(Debug, Parser)]
@@ -272,8 +275,8 @@ struct ManifestDoc {
     requires: Vec<String>,
     #[serde(default = "empty_object")]
     permissions: Value,
-    #[serde(default)]
-    resources: PluginResources,
+    #[serde(default, rename = "resources")]
+    _resources: PluginResources,
 }
 
 fn empty_object() -> Value {
@@ -286,8 +289,6 @@ struct ManifestRuntimeDoc {
     kind: String,
     #[serde(default)]
     entry: Option<PathBuf>,
-    #[serde(default)]
-    command: Option<Vec<String>>,
 }
 
 impl ManifestDoc {
@@ -505,32 +506,27 @@ fn parse_and_validate_manifest_bytes(
         "{context_label}: version must not be empty"
     );
     if let Some(runtime) = &doc.runtime {
-        match runtime.kind.as_str() {
-            "wasm" | "inprocess-quickjs" => {
-                let entry = runtime.entry.as_ref().ok_or_else(|| {
-                    anyhow!(
-                        "{context_label}: runtime kind {:?} requires `entry`",
-                        runtime.kind
-                    )
-                })?;
-                let entry_str = entry
-                    .to_str()
-                    .ok_or_else(|| anyhow!("{context_label}: runtime.entry must be UTF-8"))?;
-                let normalized = entry_str.strip_prefix("./").unwrap_or(entry_str);
-                validate_archive_rel_path(normalized)
-                    .with_context(|| format!("{context_label}: invalid runtime.entry"))?;
-            }
-            "process" => {
-                let command = runtime.command.as_ref().ok_or_else(|| {
-                    anyhow!("{context_label}: process runtime requires `command`")
-                })?;
-                ensure!(
-                    !command.is_empty() && !command[0].trim().is_empty(),
-                    "{context_label}: process runtime command must not be empty"
-                );
-            }
-            other => bail!("{context_label}: unsupported runtime kind {other:?}"),
-        }
+        // Installed plugins execute only as WebAssembly Components. Legacy
+        // process or embedded-JavaScript runtimes are rejected here, on the
+        // first path that accepts a package, rather than installed and then
+        // silently ignored by the runtime.
+        ensure!(
+            runtime.kind == WASM_RUNTIME_KIND,
+            "{context_label}: unsupported runtime kind {:?}; only {WASM_RUNTIME_KIND:?} plugins can be packed or installed",
+            runtime.kind
+        );
+        let entry = runtime.entry.as_ref().ok_or_else(|| {
+            anyhow!(
+                "{context_label}: runtime kind {:?} requires `entry`",
+                runtime.kind
+            )
+        })?;
+        let entry_str = entry
+            .to_str()
+            .ok_or_else(|| anyhow!("{context_label}: runtime.entry must be UTF-8"))?;
+        let normalized = entry_str.strip_prefix("./").unwrap_or(entry_str);
+        validate_archive_rel_path(normalized)
+            .with_context(|| format!("{context_label}: invalid runtime.entry"))?;
     }
     ensure!(
         doc.permissions.is_object(),
@@ -567,33 +563,6 @@ fn verify_runtime_entry_exists(root: &Path, doc: &ManifestDoc) -> Result<()> {
         );
     }
     Ok(())
-}
-
-/// Validated `resources.imAdapter` relative path, if the manifest declares one.
-fn validated_im_adapter_path(
-    context_label: &str,
-    doc: &ManifestDoc,
-    permissions: &Value,
-) -> Result<Option<String>> {
-    let Some(declared) = doc.resources.im_adapter.as_deref() else {
-        return Ok(None);
-    };
-    let declared = declared
-        .to_str()
-        .ok_or_else(|| anyhow!("{context_label}: resources.imAdapter must be UTF-8"))?;
-    let normalized = declared.strip_prefix("./").unwrap_or(declared);
-    validate_archive_rel_path(normalized)
-        .with_context(|| format!("{context_label}: invalid resources.imAdapter"))?;
-    let seams = permissions.get("seams").and_then(Value::as_array);
-    ensure!(
-        seams
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .any(|seam| seam.replace('-', "_") == "im_channel"),
-        "{context_label}: resources.imAdapter requires \"im_channel\" in permissions.seams"
-    );
-    Ok(Some(normalized.to_owned()))
 }
 
 fn should_exclude_pack_entry(rel_slash: &str, is_dir: bool) -> bool {
@@ -1082,19 +1051,11 @@ fn cmd_pack(path: &Path, output: Option<&Path>, json_out: bool) -> Result<ExitCo
     let manifest_path = path.join("plugin.json");
     let manifest_raw =
         fs::read(&manifest_path).with_context(|| format!("read {}", manifest_path.display()))?;
-    let (doc, permissions) =
+    let (doc, _) =
         parse_and_validate_manifest_bytes(&manifest_raw, &manifest_path.display().to_string())?;
     verify_runtime_entry_exists(path, &doc)?;
     let id = doc.resolved_id()?;
     let entries = collect_package_entries(path, true)?;
-    if let Some(adapter) =
-        validated_im_adapter_path(&manifest_path.display().to_string(), &doc, &permissions)?
-    {
-        ensure!(
-            entries.iter().any(|(relative, _)| relative == &adapter),
-            "declared resources.imAdapter {adapter:?} must be a regular file included in the package"
-        );
-    }
     let file_count = entries.len();
     let tree_sha256 = compute_entries_tree_sha256(&entries);
     let archive_bytes = encode_vpkg(&id, &doc.version, entries)?;
@@ -1325,7 +1286,6 @@ fn write_entries_atomically(
     id: &str,
     files: &[(String, Vec<u8>)],
     doc: &ManifestDoc,
-    im_adapter: Option<&str>,
 ) -> Result<PathBuf> {
     fs::create_dir_all(plugins_parent)
         .with_context(|| format!("create {}", plugins_parent.display()))?;
@@ -1350,13 +1310,6 @@ fn write_entries_atomically(
             .with_context(|| format!("write {}", target.display()))?;
     }
     verify_runtime_entry_exists(staging.path(), doc)?;
-    if let Some(relative) = im_adapter {
-        // Mark the staged adapter executable before the rename: a failure here
-        // aborts the install while the current plugin directory is untouched.
-        // Only this file changes mode, so the package digest is unaffected.
-        crate::runtime::plugins::mark_executable(&staging.path().join(relative))
-            .with_context(|| format!("mark resources.imAdapter {relative:?} executable"))?;
-    }
 
     let dest = plugins_parent.join(id);
     let staged_path = staging.keep();
@@ -1415,14 +1368,6 @@ async fn install_package_into_scope(
         );
     }
 
-    let im_adapter = validated_im_adapter_path(source, &doc, &permissions)?;
-    if let Some(relative) = &im_adapter {
-        ensure!(
-            fetched.files.iter().any(|(rel, _)| rel == relative),
-            "package from {source} declares resources.imAdapter {relative:?} but does not contain it"
-        );
-    }
-
     let approved_permissions_hash = canonical_permissions_hash(&permissions)?;
     let (plugins_parent, lock_dir) = scope_dirs(project, workspace, user_dir)?;
     let mut lock = read_plugins_lock(&lock_dir)
@@ -1448,13 +1393,7 @@ async fn install_package_into_scope(
         (true, None)
     };
 
-    let installed_root = write_entries_atomically(
-        &plugins_parent,
-        &id,
-        &fetched.files,
-        &doc,
-        im_adapter.as_deref(),
-    )?;
+    let installed_root = write_entries_atomically(&plugins_parent, &id, &fetched.files, &doc)?;
     let tree_sha256 = compute_tree_sha256(&installed_root)?;
 
     lock.plugins.insert(
@@ -2439,60 +2378,45 @@ mod tests {
         assert!(decode_vpkg(bad).is_err());
     }
 
-    fn manifest_with_adapter(adapter: &str, seams: &str) -> String {
-        format!(
-            r#"{{"apiVersion":2,"id":"telegram","version":"0.1.0","resources":{{"imAdapter":"{adapter}"}},"permissions":{{"seams":{seams}}}}}"#
-        )
-    }
-
     #[test]
-    fn im_adapter_requires_portable_path_and_channel_seam() {
-        let (doc, permissions) = parse_and_validate_manifest_bytes(
-            manifest_with_adapter("bin/vanora-channel-telegram", r#"["im_channel"]"#).as_bytes(),
-            "fixture",
-        )
-        .unwrap();
-        assert_eq!(
-            validated_im_adapter_path("fixture", &doc, &permissions)
-                .unwrap()
-                .as_deref(),
-            Some("bin/vanora-channel-telegram")
-        );
-
-        let (dot_doc, dot_permissions) = parse_and_validate_manifest_bytes(
-            manifest_with_adapter("./bin/adapter", r#"["im-channel"]"#).as_bytes(),
-            "fixture",
-        )
-        .unwrap();
-        assert_eq!(
-            validated_im_adapter_path("fixture", &dot_doc, &dot_permissions)
-                .unwrap()
-                .as_deref(),
-            Some("bin/adapter")
-        );
-
-        let (doc, permissions) = parse_and_validate_manifest_bytes(
-            manifest_with_adapter("bin/adapter", r#"[]"#).as_bytes(),
-            "fixture",
-        )
-        .unwrap();
-        assert!(validated_im_adapter_path("fixture", &doc, &permissions).is_err());
-
-        for unsafe_path in [
-            "../adapter",
-            "/usr/bin/adapter",
-            "bin/../../adapter",
-            "bin//adapter",
-            "bin/./adapter",
-        ] {
-            let (doc, permissions) = parse_and_validate_manifest_bytes(
-                manifest_with_adapter(unsafe_path, r#"["im_channel"]"#).as_bytes(),
-                "fixture",
-            )
-            .unwrap();
+    fn manifest_validation_accepts_only_wasm_or_declarative_backends() {
+        let valid = [
+            // Wasm entry with and without the `./` prefix.
+            r#"{"apiVersion":2,"id":"demo","version":"0.1.0","runtime":{"kind":"wasm","entry":"./plugin.wasm"}}"#,
+            r#"{"apiVersion":1,"id":"demo","version":"0.1.0","runtime":{"kind":"wasm","entry":"plugin.wasm"}}"#,
+            // No runtime: a declarative bundle of resources, panels, or guides.
+            r#"{"apiVersion":2,"id":"demo","version":"0.1.0","resources":{"imSetupGuides":{"telegram":"Create a bot."}}}"#,
+        ];
+        for manifest in valid {
+            let (doc, _) = parse_and_validate_manifest_bytes(manifest.as_bytes(), "fixture")
+                .unwrap_or_else(|error| panic!("{manifest}: {error}"));
             assert!(
-                validated_im_adapter_path("fixture", &doc, &permissions).is_err(),
-                "{unsafe_path:?} must be rejected"
+                matches!(doc.runtime_kind(), "wasm" | "none"),
+                "{manifest} resolved to {:?}",
+                doc.runtime_kind()
+            );
+        }
+
+        let invalid = [
+            (
+                "process",
+                r#"{"kind":"process","command":["python3","plugin.py"]}"#,
+            ),
+            (
+                "inprocess-quickjs",
+                r#"{"kind":"inprocess-quickjs","entry":"plugin.js"}"#,
+            ),
+            ("wasm", r#"{"kind":"wasm"}"#),
+            ("wasm", r#"{"kind":"wasm","entry":"../escape.wasm"}"#),
+        ];
+        for (kind, runtime) in invalid {
+            let manifest =
+                format!(r#"{{"apiVersion":2,"id":"demo","version":"0.1.0","runtime":{runtime}}}"#);
+            let error = parse_and_validate_manifest_bytes(manifest.as_bytes(), "fixture")
+                .expect_err(&format!("{kind} runtime {runtime} must be rejected"));
+            assert!(
+                error.to_string().contains(kind) || error.to_string().contains("runtime.entry"),
+                "unexpected error for {manifest}: {error}"
             );
         }
     }

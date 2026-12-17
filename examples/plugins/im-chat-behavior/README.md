@@ -1,9 +1,12 @@
-# IM presentation and chat behavior examples
+# IM chat behavior (Wasm plugin)
 
-This ordinary Wasm plugin publishes `im.example.reply-heading`. It reuses the
-native bridge's final markdown (including any tool status and notices) and adds
-an `**Reply**` heading. It does not receive a chat address, read the session, or
-request any permissions.
+This ordinary Wasm plugin demonstrates the two opt-in per-channel services of
+the IM bridge. It publishes `im.example.reply-heading` and
+`im.example.chat-surface`. It does not receive a chat address, read the
+session, launch a program, or request any permissions.
+
+This is a demonstration, not a product feature. Copy the pattern into your own
+plugin rather than depending on the example.
 
 ## Build and install
 
@@ -11,11 +14,11 @@ From the repository root, with the `wasm32-wasip2` target installed:
 
 ```sh
 cargo build --release --locked --manifest-path examples/Cargo.toml \
-  -p vanora-plugin-im-presentation --target wasm32-wasip2
+  -p vanora-plugin-im-chat-behavior --target wasm32-wasip2
 trial=$(mktemp -d)
 mkdir -p "$trial/package"
-cp examples/plugins/im-presentation/plugin.json "$trial/package/"
-cp examples/target/wasm32-wasip2/release/vanora_plugin_im_presentation.wasm \
+cp examples/plugins/im-chat-behavior/plugin.json "$trial/package/"
+cp examples/target/wasm32-wasip2/release/vanora_plugin_im_chat_behavior.wasm \
   "$trial/package/plugin.wasm"
 vanora plugin add --agent-dir "$trial/config" --yes "$trial/package"
 ```
@@ -41,8 +44,9 @@ server's plugin catalog instead.
 The host calls `render` with `instance` (the configured channel name),
 `defaultMarkdown` (the reply as Vanora would send it), and `settled: true`.
 Return `{ "markdown": "…" }` to replace the text or `null` to keep the native
-reply. This example leaves blank and already-headed messages unchanged. The
-host still owns destinations, message sizes, delivery, and approvals.
+reply. This example adds an `**Reply**` heading and leaves blank or
+already-headed messages unchanged. The host still owns destinations, message
+sizes, delivery, and approvals.
 
 ## Customize live chat behavior
 
@@ -61,5 +65,5 @@ answer an interaction. Missing, busy, or invalid responses keep native behavior.
 Run the native checks without a Wasm target:
 
 ```sh
-cargo test --manifest-path examples/Cargo.toml --locked -p vanora-plugin-im-presentation
+cargo test --manifest-path examples/Cargo.toml --locked -p vanora-plugin-im-chat-behavior
 ```

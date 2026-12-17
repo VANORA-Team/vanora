@@ -1,0 +1,13 @@
+{
+  "apiVersion": 2,
+  "id": "im-telegram-setup-guide",
+  "name": "im-telegram-setup-guide",
+  "version": "0.1.0",
+  "description": "Adds one line of Telegram bot-creation advice to the /im setup panel.",
+  "resources": {
+    "imSetupGuides": {
+      "telegram": "BotFather tip: send /setjoingroups to disable groups and /setprivacy to keep the bot from reading group messages."
+    }
+  },
+  "permissions": {}
+}

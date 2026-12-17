@@ -1,8 +1,8 @@
 {
   "apiVersion": 2,
-  "id": "im-presentation-reply-heading",
+  "id": "im-chat-behavior",
   "version": "0.1.0",
-  "description": "Prefixes finished IM replies with a heading through the opt-in presentation service.",
+  "description": "Example Wasm services for opt-in IM reply presentation and live chat behavior.",
   "provides": ["im.example.reply-heading", "im.example.chat-surface"],
   "runtime": {
     "kind": "wasm",

@@ -113,18 +113,18 @@ pub struct ServerConfig {
     pub token_env: Option<String>,
 }
 
-/// Marks an `adapter` value as the ID of an installed plugin package, for
-/// example `plugin:vanora-telegram-adapter`.
-const PLUGIN_ADAPTER_PREFIX: &str = "plugin:";
+/// Reserved prefix of adapter values that used to select a native executable
+/// from an installed plugin package, for example `plugin:vanora-telegram-adapter`.
+/// Packaged native executables are no longer an adapter mechanism.
+const RETIRED_PLUGIN_ADAPTER_PREFIX: &str = "plugin:";
 
 /// One built-in chat account or external adapter.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChannelConfig {
     pub name: String,
-    /// Built-in platform or custom adapter ID. Set this or `command`. A
-    /// `plugin:<id>` value names an installed plugin package instead of a
-    /// native adapter binary.
+    /// Built-in platform name or ID of a standalone `vanora-channel-<adapter>`
+    /// program. Set this or `command`. Plugin package IDs are not adapter IDs.
     #[serde(default)]
     pub adapter: Option<String>,
     /// Program and arguments of an external adapter. The adapter speaks the
@@ -331,47 +331,38 @@ impl ChannelConfig {
                     self.name
                 )
             }
-            (Some(adapter), None) => match adapter.strip_prefix(PLUGIN_ADAPTER_PREFIX) {
-                Some(id) => {
-                    crate::runtime::plugins::validate_package_id(id).with_context(|| {
-                        format!(
-                            "channel {:?} has an invalid plugin package ID {id:?}",
-                            self.name
-                        )
-                    })?
+            (Some(adapter), None) => {
+                // Packaged native executables are gone; say so instead of
+                // treating the retired syntax as an ordinary adapter ID.
+                if let Some(id) = adapter.strip_prefix(RETIRED_PLUGIN_ADAPTER_PREFIX) {
+                    bail!(
+                        "channel {:?} uses the retired packaged adapter {adapter:?}; native \
+                         executables are no longer installed or launched from plugin packages. \
+                         Run that program as a standalone adapter and set `command` to its \
+                         executable and arguments, for example \"command\": \
+                         [\"/path/to/vanora-channel-{id}\"], or set `command` to the program \
+                         the package shipped",
+                        self.name
+                    );
                 }
-                None => validate_adapter_id(adapter).with_context(|| {
+                validate_adapter_id(adapter).with_context(|| {
                     format!(
                         "channel {:?} has an invalid adapter ID {adapter:?}",
                         self.name
                     )
-                })?,
-            },
+                })?
+            }
             (None, Some(program)) if !program.trim().is_empty() => {}
             (None, _) => bail!("channel {:?} needs an `adapter` or a `command`", self.name),
         }
         Ok(())
     }
 
-    /// The installed plugin package ID named by `plugin:<id>`, if any.
+    /// Resolve a standalone adapter's program and arguments.
     ///
-    /// Built-in and standalone adapter IDs return `None`. A packaged adapter has no fallback:
-    /// when its package is missing or disabled, the channel must not start.
-    pub(crate) fn packaged_adapter(&self) -> Option<&str> {
-        self.adapter
-            .as_deref()
-            .and_then(|adapter| adapter.strip_prefix(PLUGIN_ADAPTER_PREFIX))
-    }
-
-    /// Resolve an external adapter's program and arguments. Packaged adapters
-    /// need the supervisor to hold their verified package snapshot alive.
+    /// `adapter` names one executable next to the Vanora binary or in the user
+    /// IM plugin directory; `command` is used exactly as configured.
     pub fn program(&self) -> Result<(OsString, Vec<OsString>)> {
-        if let Some(id) = self.packaged_adapter() {
-            bail!(
-                "channel {:?} uses packaged adapter {id:?}; the bridge must verify its package",
-                self.name
-            );
-        }
         if let Some(adapter) = &self.adapter {
             return Ok((adapter_program(adapter)?.into_os_string(), Vec::new()));
         }
@@ -529,7 +520,7 @@ fn fallback_member_name(sender_id: &str) -> String {
 }
 
 /// Plugin service names are dotted identifiers with optional `:` namespacing;
-/// both `presentationService` and `behaviorService` use this grammar.
+/// `presentationService` and `behaviorService` use this grammar.
 fn is_valid_service_name(service: &str) -> bool {
     !service.is_empty()
         && service.len() <= 128
@@ -708,13 +699,35 @@ mod tests {
     }
 
     #[test]
-    fn plugin_package_ids_keep_the_adapter_grammar_and_exclusivity() {
+    fn retired_packaged_adapter_values_name_the_command_replacement() {
         let mut value = minimal();
-        value["channels"] = serde_json::json!([{ "name": "x", "adapter": "plugin:../telegram" }]);
-        assert!(
-            config(value).is_err(),
-            "a plugin package ID must not traverse paths"
+        value["channels"] = serde_json::json!([
+            { "name": "x", "adapter": "plugin:vanora-telegram-adapter" }
+        ]);
+        // A package ID is not a standalone adapter ID; the error has to say
+        // what to use instead rather than only rejecting the ID grammar.
+        let error = format!(
+            "{:#}",
+            config(value).expect_err("packaged adapter is retired")
         );
+        assert!(error.contains("retired"), "{error}");
+        assert!(error.contains("command"), "{error}");
+        assert!(
+            error.contains("vanora-channel-vanora-telegram-adapter"),
+            "{error}"
+        );
+
+        // The same value inside `command` is an operator-provided program and
+        // stays available, independent of the plugin system.
+        let mut value = minimal();
+        value["channels"] = serde_json::json!([
+            { "name": "x", "command": ["plugin:adapter", "--flag"] }
+        ]);
+        let (program, arguments) = valid_config(&value).channels[0]
+            .program()
+            .expect("an explicit command runs as configured");
+        assert_eq!(program, OsString::from("plugin:adapter"));
+        assert_eq!(arguments, vec![OsString::from("--flag")]);
     }
 
     #[test]

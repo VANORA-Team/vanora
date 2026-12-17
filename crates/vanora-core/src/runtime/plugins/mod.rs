@@ -18,9 +18,8 @@ use serde_json::{Value, json};
 mod actions;
 mod discovery;
 mod hooks;
-mod im_adapter;
+mod im_guide;
 mod package_paths;
-mod process;
 mod seams;
 mod trust;
 mod wasm_bridge;
@@ -29,8 +28,7 @@ mod wasm_driver;
 pub(crate) use actions::{PluginActions, SamplingCallback, SubagentCallback};
 pub use discovery::project_plugin_hashes;
 pub(crate) use hooks::HookBus;
-pub use im_adapter::{ImSetupGuide, mark_executable, read_installed_im_setup_guide};
-pub(crate) use im_adapter::{InstalledImAdapter, resolve_installed_im_adapter};
+pub use im_guide::{ImSetupGuide, read_installed_im_setup_guide};
 pub use package_paths::{MAX_PACKAGE_BYTES, validate_package_id, validate_package_path};
 pub use seams::{
     PluginAutoReviewer, PluginCommandExecutor, PluginProviderAdapter, PluginToolFileSystem,
@@ -41,9 +39,8 @@ pub use trust::{
     update_project_plugin_trust,
 };
 pub use wasm_driver::{
-    ClaimedNames, DeclarativePluginDriver, PluginContributions, PluginServiceHandle,
-    ProcessPluginDriver, RuntimeHost, VanoraHostContext, VanoraHostSpec, WasmPluginDriver,
-    WasmRuntimeHost,
+    ClaimedNames, DeclarativePluginDriver, PluginContributions, PluginServiceHandle, RuntimeHost,
+    VanoraHostContext, VanoraHostSpec, WasmPluginDriver, WasmRuntimeHost,
 };
 
 /// Stable plugin identifier.
@@ -268,7 +265,7 @@ pub struct PluginUnitSummary {
     pub id: String,
     pub version: String,
     pub description: Option<String>,
-    pub runtime_kind: String, // "wasm" | "process" | "declarative"
+    pub runtime_kind: String, // "wasm" | "declarative"
     pub enabled: bool,
     pub state: String, // "active" | "disabled" | "blocked_by_deps" | "invalid_config" | "failed"
     pub state_detail: Option<String>,
@@ -377,7 +374,11 @@ pub fn write_plugins_lock(dir: &Path, lock: &PluginsLockFile) -> PluginResult<()
 }
 
 /// Runtime entry declared by a plugin.
-#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
+///
+/// WebAssembly is the only code runtime. A manifest declaring any other kind,
+/// including the removed `process` runtime and the `inprocess-quickjs`
+/// spelling, is rejected while the manifest itself is decoded.
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum PluginRuntime {
     /// WebAssembly Component Model guest (`vanora:plugin@2.0.0`).
@@ -387,22 +388,22 @@ pub enum PluginRuntime {
         #[serde(default)]
         activation: Vec<String>,
     },
-    /// External process speaking the plugin JSON framing protocol.
-    #[serde(rename = "process")]
-    Process { command: Vec<String> },
 }
 
 impl PluginRuntime {
     pub fn kind_str(&self) -> &'static str {
         match self {
             Self::Wasm { .. } => "wasm",
-            Self::Process { .. } => "process",
         }
     }
 }
 
 /// Resource paths declared by a plugin manifest.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, Eq, PartialEq)]
+///
+/// Resources are inert data. The retired `resources.imAdapter` executable entry
+/// is rejected while the manifest is decoded rather than ignored, so a package
+/// that expects a launched adapter never loads as a silently inert plugin.
+#[derive(Clone, Debug, Default, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginResources {
     #[serde(default)]
@@ -413,19 +414,52 @@ pub struct PluginResources {
     pub subagents: Vec<PathBuf>,
     #[serde(default)]
     pub mcp: Option<PathBuf>,
-    /// Native executable that speaks the IM channel protocol from inside the
-    /// plugin package. It is launched only for enabled user-installed plugins.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub im_adapter: Option<PathBuf>,
     /// Short, inline setup text per built-in chat platform, keyed by the
     /// platform's `/im` name. `/im <platform> --guide <id>` shows the selected
     /// platform's entry from the verified package manifest. It is plain text:
     /// no file, executable, or plugin runtime is involved.
     ///
     /// Keep the optional JSON undecoded so even a malformed guide table cannot
-    /// stop the package's adapter from launching. Validate only the entry requested.
+    /// stop a package from loading. Validate only the entry requested.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub im_setup_guides: Value,
+}
+
+impl<'de> Deserialize<'de> for PluginResources {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawResources {
+            #[serde(default)]
+            skills: Vec<PathBuf>,
+            #[serde(default)]
+            prompts: Vec<PathBuf>,
+            #[serde(default)]
+            subagents: Vec<PathBuf>,
+            #[serde(default)]
+            mcp: Option<PathBuf>,
+            #[serde(default)]
+            im_adapter: Option<Value>,
+            #[serde(default)]
+            im_setup_guides: Value,
+        }
+
+        let raw = RawResources::deserialize(deserializer)?;
+        if raw.im_adapter.is_some() {
+            return Err(de::Error::custom(
+                "resources.imAdapter is no longer supported; executable plugin resources are not \
+                 loaded. Declare a wasm runtime for code, and use resources.imSetupGuides for \
+                 plain-text setup instructions",
+            ));
+        }
+        Ok(Self {
+            skills: raw.skills,
+            prompts: raw.prompts,
+            subagents: raw.subagents,
+            mcp: raw.mcp,
+            im_setup_guides: raw.im_setup_guides,
+        })
+    }
 }
 
 /// Workspace filesystem access granted to a plugin (`false`/`"none"`, `"read"`, or `true`/`"workspace-read-write"`).
@@ -1093,7 +1127,6 @@ impl PluginManager {
                 return true;
             }
             event == PluginEventName::ContextBuild
-                && matches!(host, RuntimeHost::Wasm(_))
                 && entry
                     .contributions
                     .manifest
@@ -1379,7 +1412,7 @@ impl PluginManager {
             return Err(PluginError::for_plugin(
                 PluginErrorCode::Unsupported,
                 plugin_id,
-                format!("plugin '{plugin_id}' has no executable runtime"),
+                format!("plugin '{plugin_id}' declares only resources and has no wasm runtime"),
             ));
         };
 
@@ -1643,7 +1676,7 @@ impl PluginManager {
             return Err(PluginError::for_plugin(
                 PluginErrorCode::Unsupported,
                 plugin_id,
-                format!("plugin '{plugin_id}' has no executable runtime"),
+                format!("plugin '{plugin_id}' declares only resources and has no wasm runtime"),
             ));
         };
         host.invoke_seam_with_actions(
@@ -2178,18 +2211,102 @@ mod tests {
         let legacy: PluginManifest = serde_json::from_str(
             r#"{
                 "apiVersion": 1,
-                "name": "legacy-proc",
+                "name": "legacy-wasm",
                 "version": "0.1.0",
-                "runtime": { "kind": "process", "command": ["python3", "plugin.py"] },
+                "runtime": { "kind": "wasm", "entry": "plugin.wasm" },
                 "permissions": { "fs": true, "interaction": true, "llm": true }
             }"#,
         )
-        .expect("legacy v1 process manifest");
-        assert_eq!(legacy.id, "legacy-proc");
-        assert_eq!(legacy.name, "legacy-proc");
+        .expect("legacy v1 manifest");
+        assert_eq!(legacy.id, "legacy-wasm");
+        assert_eq!(legacy.name, "legacy-wasm");
         assert!(legacy.permissions.allows_fs_write());
         assert!(legacy.permissions.allows_ask());
         assert!(legacy.permissions.llm.sample);
+    }
+
+    #[test]
+    fn manifests_requesting_a_removed_runtime_or_executable_resource_are_rejected() {
+        // Each case is a package that asks for behavior the host no longer
+        // provides. Decoding must fail rather than drop the request, because a
+        // package that loads without its runtime would silently do nothing.
+        let rejected = [
+            (
+                r#"{
+                    "apiVersion": 2,
+                    "id": "proc",
+                    "version": "0.1.0",
+                    "runtime": { "kind": "process", "command": ["python3", "plugin.py"] }
+                }"#,
+                "unknown variant",
+            ),
+            (
+                r#"{
+                    "apiVersion": 2,
+                    "id": "quickjs",
+                    "version": "0.1.0",
+                    "runtime": { "kind": "inprocess-quickjs", "entry": "plugin.js" }
+                }"#,
+                "unknown variant",
+            ),
+            (
+                r#"{
+                    "apiVersion": 2,
+                    "id": "typo",
+                    "version": "0.1.0",
+                    "runtime": { "kind": "wasmm", "entry": "plugin.wasm" }
+                }"#,
+                "unknown variant",
+            ),
+            (
+                r#"{
+                    "apiVersion": 2,
+                    "id": "adapter",
+                    "version": "0.1.0",
+                    "resources": { "imAdapter": "bin/adapter" }
+                }"#,
+                "resources.imAdapter is no longer supported",
+            ),
+            (
+                r#"{
+                    "apiVersion": 2,
+                    "id": "adapter-and-wasm",
+                    "version": "0.1.0",
+                    "runtime": { "kind": "wasm", "entry": "plugin.wasm" },
+                    "resources": { "imAdapter": "bin/adapter" }
+                }"#,
+                "resources.imAdapter is no longer supported",
+            ),
+        ];
+        for (raw, expected) in rejected {
+            let error =
+                serde_json::from_str::<PluginManifest>(raw).expect_err("manifest must be rejected");
+            assert!(
+                error.to_string().contains(expected),
+                "{raw}: unexpected error {error}"
+            );
+        }
+
+        // A package with inline setup guides and no runtime stays a valid,
+        // resource-only plugin.
+        let declarative: PluginManifest = serde_json::from_str(
+            r#"{
+                "apiVersion": 2,
+                "id": "guide-only",
+                "version": "0.1.0",
+                "resources": { "imSetupGuides": { "telegram": "Create a bot." } }
+            }"#,
+        )
+        .expect("resource-only manifest");
+        assert!(declarative.runtime.is_none());
+        assert_eq!(
+            declarative.resources.im_setup_guides["telegram"],
+            json!("Create a bot.")
+        );
+
+        // Serialized manifests never carry the retired fields.
+        let serialized = serde_json::to_value(&declarative).unwrap();
+        assert!(serialized["resources"].get("imAdapter").is_none());
     }
 
     #[test]

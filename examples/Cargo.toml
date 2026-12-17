@@ -1,11 +1,13 @@
 [workspace]
 members = [
+    # Wasm plugin packages installed with `vanora plugin add`.
     "plugins/grill-me",
-    "plugins/im/discord",
-    "plugins/im/feishu",
-    "plugins/im/telegram",
-    "plugins/im/wecom",
-    "plugins/im-presentation",
+    "plugins/im-chat-behavior",
+    # Standalone channel adapters that an operator runs through an explicit
+    # `command` in im.json; these are programs, not plugin packages.
+    "channel-adapters/discord",
+    "channel-adapters/feishu",
+    "channel-adapters/telegram",
 ]
 resolver = "3"
 
@@ -27,7 +29,6 @@ futures-util = { version = "=0.3.34", features = ["sink"] }
 reqwest = { version = "=0.12.28", default-features = false, features = ["json", "stream"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
-sha1 = "=0.10.7"
 sha2 = "=0.11.1"
 tempfile = "=3.27.0"
 tokio = { version = "=1.53.3", features = ["macros", "rt-multi-thread", "process", "time", "sync", "io-util", "io-std", "net", "signal"] }

@@ -132,7 +132,7 @@ _[JSON 模式、RPC 与会话](docs/json-mode.md)_
 
 ### 10 · 自由扩展，适配你的工作流
 
-日常定制可以直接写 `AGENTS.md`、Prompt 模板、Skills、自定义子 Agent 或换套主题；想玩得更深，还能用 JS 或独立进程写带校验的插件、用 Teahouse 给终端加交互弹窗，甚至用 Rust 自己接一套聊天软件通道。
+日常定制可以直接写 `AGENTS.md`、Prompt 模板、Skills、自定义子 Agent 或换套主题；想玩得更深，还能用 Rust 插件 SDK 写带校验的 WebAssembly 插件、用 Teahouse 给终端加交互弹窗，或者自己用 Rust 跑一套独立的聊天软件通道适配器。
 
 ![用 Teahouse 做的交互式终端弹窗插件，能直接读取当前会话并筛选查看详情。](assets/screenshots/tui-plugin-demo.png)
 
@@ -153,7 +153,7 @@ _[TUI 插件](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [示例](exa
 | **核心运行时与 CLI** | [`vanora`](crates/vanora)（`src/cli`：无头 CLI、JSON 模式、RPC 模式；`src/main.rs` 为入口） · [`vanora-core` 共享运行时](crates/vanora-core/src/runtime)，包含[会话记录与持久任务存储](crates/vanora-core/src/runtime/storage) · [`protocol`](crates/vanora-core/src/protocol) |
 | **终端界面** | [`vanora-tui`](crates/vanora-tui) · [Teahouse](crates/teahouse) *（子模块）* |
 | **沙箱与界面控制** | `vanora-sandbox` *（子模块）* · [`browser_use`](crates/vanora-core/src/browser_use) · [`computer_use`](crates/vanora-core/src/computer_use) |
-| **服务端、远程会话与 IM** | [`src/server`](crates/vanora-core/src/server) · [`remote`](crates/vanora-core/src/remote) · [`im`](crates/vanora-core/src/im) · [`examples/plugins/im/`](examples/plugins/im/README.md) |
+| **服务端、远程会话与 IM** | [`src/server`](crates/vanora-core/src/server) · [`remote`](crates/vanora-core/src/remote) · [`im`](crates/vanora-core/src/im) · [`examples/plugins/im-chat-behavior/`](examples/plugins/im-chat-behavior/README.md) · [`examples/channel-adapters/`](examples/channel-adapters/README.md) |
 | **插件** | [`vanora-plugin-sdk`](crates/vanora-plugin-sdk) · [`wasm_host`](crates/vanora-core/src/wasm_host) · `tenon` *（子模块）* |
 
 ## 文档与开源协议
