@@ -649,7 +649,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     // The chat app setup writes its own configuration, apart from the session.
     Command::new(
         "im",
-        "Connect Telegram, Discord, Feishu, Lark, or WeCom step by step",
+        "Manage Telegram, Discord, Feishu, Lark, or WeCom connections",
         "[platform] [--guide <plugin-id>]",
         AppHandler(im_setup::handle_command),
     )

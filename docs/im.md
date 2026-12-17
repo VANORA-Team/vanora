@@ -6,30 +6,37 @@ Each chat binds to a Vanora session. Send a message to run the agent, receive
 the finished reply as text, and use numbered commands to answer questions
 or approve requests. Long replies are split to fit the platform.
 
-The bridge runs inside `vanora serve --im` or connects to a running server
-with `vanora im` (see [Vanora server mode](server.md)). For group chats,
+The local daemon runs these connections in the background. For group chats,
 streaming edits, buttons, or attachments, select a [channel plugin](#packaged-adapters)
 that supports them.
 
 ## Guided setup
 
-Run `/im` in the TUI (or `/im telegram`, `/im discord`, `/im feishu`,
-`/im lark`, `/im wecom`; add `--guide <plugin-id>` to show an installed
-package's setup note, see [Package setup guides](#package-setup-guides)) to walk
-through six steps:
+Open `/im` to see connection status. Select a platform with the arrow keys
+and press `Enter`, or go directly to `/im telegram`, `/im discord`,
+`/im feishu`, `/im lark`, or `/im wecom`.
 
-1. **Platform:** pick the chat app (existing `~/.vanora/im.json` channels are marked).
-2. **Create bot:** platform-specific bot creation steps.
-3. **Credentials:** masked inputs pre-filled from `im.json` or env vars, with inline format checks.
-4. **Check:** validates credentials against the platform API (generates the Discord invite link and detects `FEISHU_BOT_OPEN_ID`).
-5. **Pair:** connects to the platform and shows a single-use 8-character code (`XXXX-XXXX`, excluding `0`, `O`, `1`, `I`). Send the exact code in a DM to the bot (group/thread messages or extra text are rejected; Telegram provides a one-tap `t.me` link). Failed attempts enforce a 2-second cooldown and lock out after 5 failures until restarted. For Feishu, Lark, and WeCom, the callback listener runs during pairing so you can save its URL immediately. Press `m` to enter a sender ID manually.
-6. **Save:** store credentials in `im.json` or keep them in environment variables (backs up the previous file to `im.json.bak`, merges into existing channels/settings, and shows the start command — press `c` to copy).
+1. Paste your bot credentials and press `Enter`. `F1` shows how to create a
+   bot. `F2` switches between saving secrets in `im.json` and reading them
+   from the daemon's environment. Vanora checks the credentials with the platform.
+2. Send the one-time code to the bot in a private message. On Telegram, press
+   `c` to copy a link, open it and tap **Start**. Press `m` to enter your sender
+   ID manually. For Feishu, Lark and WeCom, the callback listener is available
+   while you pair so you can verify your HTTPS forwarding URL.
+
+Vanora saves a new account and starts or reuses the local daemon automatically.
+Updates to existing accounts and new owners on those accounts require confirmation.
+`im.json.bak` keeps the previous configuration. You can close the terminal once
+connected.
+
+In `/im`, select a managed account and press `d` to disconnect, `r` to reconnect,
+or `p` to disconnect and pair again. Re-pairing keeps the existing owners.
+If you cancel, press `r` to resume the previous connection. Use `Enter` to
+update credentials. Stop any standalone receiver for the same bot before
+switching it to daemon management.
 
 Click an error or press `Alt+C` to select it, then `Ctrl+X` to copy the full
 message, including any text that does not fit on screen. `Esc` clears the selection.
-
-Stop any running bridge for the same bot before pairing so update readers and
-callback ports do not collide.
 
 ### Package setup guides
 
@@ -89,9 +96,9 @@ The daemon uses its own sessions and workspace. Environment credentials must
 be available to that process. Existing standalone configurations and external
 plugins keep their previous launch method. Run only one receiver per bot.
 
-## Quick start
+## Manual startup
 
-To configure manually:
+To run a foreground bridge with [Vanora server mode](server.md):
 
 1. Create a bot and collect its credentials (see [Adapters](#adapters)).
 2. Write `~/.vanora/im.json`:

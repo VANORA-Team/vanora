@@ -278,6 +278,50 @@ fn fixture_terminal(directory: &Path, base: &str, settings: Option<Value>) -> Te
     terminal
 }
 
+// A real terminal is needed to exercise the CLI's daemon launcher and the lifetime
+// of the connection after the front end goes away.
+#[tokio::test]
+async fn im_reconnect_from_the_panel_survives_closing_the_terminal() -> anyhow::Result<()> {
+    use vanora::remote::RemotePeer;
+    use vanora::runtime::daemon;
+    let tmp = tempfile::tempdir()?;
+    let mut terminal = fixture_terminal(tmp.path(), "http://127.0.0.1:1/v1", None);
+    let directory = tmp.path().join("home/.vanora");
+    let path = daemon::default_daemon_path(&directory);
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new(env!("CARGO_BIN_EXE_vanora"))
+                .env("VANORA_DAEMON_FILE", &self.0)
+                .args(["daemon", "stop"])
+                .output();
+        }
+    }
+    let _cleanup = Cleanup(path.clone());
+    fs::write(
+        directory.join("im.json"),
+        json!({
+            "owners": ["feishu:local"],
+            "channels": [{"name":"feishu","adapter":"feishu","managed":true,"enabled":false,
+                "inheritEnv":false,"env":{"FEISHU_APP_ID":"cli_local","FEISHU_APP_SECRET":"local",
+                "FEISHU_VERIFICATION_TOKEN":"test","FEISHU_LISTEN":"127.0.0.1:0"}}]
+        })
+        .to_string(),
+    )?;
+    terminal.type_text("/im");
+    terminal.press_enter();
+    terminal.wait_for("Disconnected");
+    assert!(!path.exists());
+    terminal.writer.write_all(b"\x1b[B\x1b[Br")?;
+    // The terminal can paint only the changed suffix of the connection status.
+    terminal.wait_for("disconnect and re-pair");
+    drop(terminal);
+    let endpoint = daemon::read_daemon_endpoint(&path)?.unwrap();
+    let peer = RemotePeer::new(&endpoint.url, endpoint.token)?;
+    assert_eq!(peer.im_accounts(false).await?["feishu"], "Connected");
+    Ok(())
+}
+
 // The old Core had owner-only LAN administration but no Remote settings route.
 // Run it in a separate process so the real launcher can stop it and reuse its socket.
 #[cfg(unix)]

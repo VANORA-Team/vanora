@@ -221,6 +221,7 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
 #[cfg(feature = "tui")]
 pub(super) fn tui_callbacks() -> crate::tui::RemoteCallbacks {
     crate::tui::RemoteCallbacks {
+        im: |apply, tool_dir| Box::pin(im_control(apply, tool_dir)),
         start: |_, tool_dir| {
             Box::pin(
                 async move { create_invitation(&daemon_file_path()?, tool_dir, None, false).await },
@@ -838,6 +839,32 @@ fn pairing_certificate(pem: &str) -> Result<String> {
         .context("invalid LAN identity file")?;
     ensure!(!body.contains("-----"), "invalid LAN identity file");
     Ok(format!("{begin}{body}{end}\n"))
+}
+
+/// A status refresh never starts a process. Applying a change can start the
+/// same user daemon as `--daemon`, without switching on Remote access.
+#[cfg(feature = "tui")]
+async fn im_control(
+    apply: bool,
+    tool_dir: Option<PathBuf>,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let path = daemon_file_path()?;
+    if live_daemon_endpoint(&path)?.is_none() {
+        if !apply
+            || !crate::im::setup::inspect(&crate::im::ImConfig::default_path())
+                .channels
+                .iter()
+                .any(|entry| entry.managed && entry.enabled)
+        {
+            return Ok(Default::default());
+        }
+        let mut args = vec![OsString::from("--listen"), "127.0.0.1:0".into()];
+        if let Some(dir) = tool_dir {
+            args.extend([OsString::from("--tool-dir"), dir.into_os_string()]);
+        }
+        start_daemon(&path, &args, None, None).await?;
+    }
+    local_owner_client()?.im_accounts(apply).await
 }
 
 #[cfg(feature = "tui")]

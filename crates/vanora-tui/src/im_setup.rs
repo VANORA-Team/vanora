@@ -1,12 +1,12 @@
-//! `/im`: a step-by-step panel that connects a chat app to Vanora.
-//!
-//! The panel walks one platform through six steps: pick the platform, create
-//! the bot, enter its credentials, check them with the platform, pair the owner
-//! by messaging the bot a one-time code, and save. `vanora_core::im::setup` owns the
-//! platform knowledge, the checks, the adapter probe, and the configuration
-//! file; this module owns the keys and the rows.
+//! `/im` manages chat connections and pairs new accounts by direct message.
+//! Platform details, credential checks, the pairing gate and configuration writes
+//! live in `vanora_core::im::setup`.
 
-use std::{collections::BTreeMap, path::PathBuf, time::Instant};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{style::Modifier, text::Line};
@@ -25,19 +25,25 @@ use super::{
 
 /// Log lines the pairing step keeps from the adapter.
 const MAX_LOG_LINES: usize = 4;
-/// Messages without the code the pairing step lists.
-const MAX_IGNORED: usize = 3;
+const STATUS_INTERVAL: Duration = Duration::from_secs(2);
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const STEP_TITLES: [&str; 6] = [
-    "Platform",
-    "Create bot",
-    "Credentials",
-    "Check",
-    "Pair",
-    "Save",
-];
+
+type ChannelStatus = BTreeMap<String, String>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Status,
+    Apply,
+    DisconnectForPairing,
+}
+
+struct PendingControl {
+    action: Control,
+    result: oneshot::Receiver<Result<ChannelStatus, String>>,
+}
 
 pub(crate) struct ImSetupUi {
+    pub(crate) controller: Option<(crate::run::ImControl, Option<PathBuf>)>,
     config_path: PathBuf,
     existing: Existing,
     platform: Option<&'static Platform>,
@@ -47,10 +53,17 @@ pub(crate) struct ImSetupUi {
     form_error: Option<String>,
     verified: Option<Verified>,
     pairing: Option<Pairing>,
+    /// Set only after a requested re-pair has disconnected the saved account.
+    re_pair: bool,
     /// Owners paired in this run, in the order they paired.
     owners: Vec<PairedOwner>,
     storage: SecretStorage,
     saved: Option<Saved>,
+    channels: ChannelStatus,
+    pending: Option<PendingControl>,
+    last_refresh: Option<Instant>,
+    control_error: Option<String>,
+    status_error: Option<String>,
     /// Text a key asked to copy; the event loop owns the clipboard.
     copy_request: Option<(String, &'static str)>,
     /// The opted-in package setup guide for the "Create bot" step.
@@ -62,7 +75,9 @@ enum Step {
     Platform {
         selected: usize,
     },
-    Guide,
+    Guide {
+        from_form: bool,
+    },
     Credentials,
     Checking {
         result: oneshot::Receiver<Result<Verified, String>>,
@@ -74,21 +89,7 @@ enum Step {
     Review {
         error: Option<String>,
     },
-    Done,
-}
-
-impl Step {
-    /// The index into [`STEP_TITLES`].
-    fn number(&self) -> usize {
-        match self {
-            Self::Platform { .. } => 0,
-            Self::Guide => 1,
-            Self::Credentials => 2,
-            Self::Checking { .. } | Self::CheckFailed { .. } => 3,
-            Self::Pair => 4,
-            Self::Review { .. } | Self::Done => 5,
-        }
-    }
+    Disconnecting,
 }
 
 struct FieldInput {
@@ -131,7 +132,6 @@ struct Pairing {
     state: PairState,
     log: Vec<String>,
     hint: Option<&'static str>,
-    ignored: Vec<String>,
     manual: Option<LineEditor>,
     manual_error: Option<String>,
 }
@@ -140,7 +140,7 @@ struct Pairing {
 enum PairState {
     Starting,
     Waiting,
-    Paired,
+    Confirming,
     Stopped(String),
 }
 
@@ -275,6 +275,7 @@ fn open(
         .and_then(|platform| PLATFORMS.iter().position(|p| std::ptr::eq(p, platform)))
         .unwrap_or(0);
     let mut ui = ImSetupUi {
+        controller: None,
         config_path,
         existing,
         platform: None,
@@ -284,9 +285,15 @@ fn open(
         form_error: None,
         verified: None,
         pairing: None,
+        re_pair: false,
         owners: Vec::new(),
         storage: SecretStorage::ConfigFile,
         saved: None,
+        channels: ChannelStatus::new(),
+        pending: None,
+        last_refresh: None,
+        control_error: None,
+        status_error: None,
         copy_request: None,
         guide: GuideState::default(),
         opened: Instant::now(),
@@ -299,6 +306,7 @@ fn open(
         let user_config_dir =
             super::tui_plugins::user_config_dir(app).map(std::path::Path::to_path_buf);
         ui.start_guide(user_config_dir, plugin, platform.key);
+        ui.step = Step::Guide { from_form: false };
     }
     app.status = ui.status_hint().to_owned();
     app.im_setup = Some(ui);
@@ -427,6 +435,7 @@ impl ImSetupUi {
             let saved = self
                 .existing
                 .channel_for(platform)
+                .filter(|_| self.matches_channel(platform))
                 .map(|channel| &channel.env);
             self.form = platform
                 .fields
@@ -450,13 +459,24 @@ impl ImSetupUi {
                     }
                 })
                 .collect();
+            self.storage = if self.form.iter().any(|input| {
+                input.field.kind == FieldKind::Secret && input.source == Some("environment")
+            }) {
+                SecretStorage::Environment
+            } else {
+                SecretStorage::ConfigFile
+            };
             self.focus = 0;
             self.verified = None;
             self.owners.clear();
         }
         self.platform = Some(platform);
         self.form_error = None;
-        self.step = Step::Guide;
+        self.step = if self.guide.plugin.is_some() {
+            Step::Guide { from_form: false }
+        } else {
+            Step::Credentials
+        };
         // The opted-in guide belongs to the platform it was fetched for. Picking
         // another platform drops the old text at once and fetches that platform's
         // entry, while a matching choice keeps an in-flight result.
@@ -494,17 +514,121 @@ impl ImSetupUi {
             .collect()
     }
 
-    /// Owners who can use this bot once it is saved: those the file lists for
-    /// it plus those paired now.
-    fn known_owners(&self) -> usize {
-        self.existing_owners().len() + self.owners.len()
+    fn show_list(&mut self) {
+        let selected = PLATFORMS
+            .iter()
+            .position(|platform| platform.key == self.platform().key)
+            .unwrap_or(0);
+        self.re_pair = false;
+        self.step = Step::Platform { selected };
+        self.last_refresh = None;
+    }
+
+    fn control(&mut self, action: Control) {
+        let Some((control, tool_dir)) = self.controller.clone() else {
+            return;
+        };
+        let (sender, result) = oneshot::channel();
+        tokio::spawn(async move {
+            let response = control(action != Control::Status, tool_dir)
+                .await
+                .map_err(|error| sanitize_terminal_text(&format!("{error:#}")));
+            let _ = sender.send(response);
+        });
+        self.pending = Some(PendingControl { action, result });
+    }
+
+    fn applying(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|request| request.action != Control::Status)
+    }
+
+    fn set_enabled(&mut self, platform: &'static Platform, enabled: bool, action: Control) {
+        self.control_error = None;
+        self.status_error = None;
+        if setup::inspect(&self.config_path) != self.existing {
+            self.control_error =
+                Some("The configuration changed. Reopen /im to refresh it.".to_owned());
+            return;
+        }
+        if let Err(error) = setup::set_managed_enabled(&self.config_path, platform.adapter, enabled)
+        {
+            self.control_error = Some(sanitize_terminal_text(&format!("{error:#}")));
+            return;
+        }
+        self.existing = setup::inspect(&self.config_path);
+        self.saved = None;
+        self.channels.remove(platform.adapter);
+        if action == Control::DisconnectForPairing {
+            // Re-pair with saved credentials, never a draft left in another form.
+            self.platform = None;
+            self.choose(platform);
+            self.step = Step::Disconnecting;
+        }
+        self.control(action);
+    }
+
+    fn save(&mut self) {
+        // The panel can stay open for a long time while the user creates a bot.
+        // A channel created elsewhere in the meantime was never approved for replacement.
+        if setup::inspect(&self.config_path) != self.existing {
+            self.step = Step::Review {
+                error: Some("The configuration changed. Reopen /im before saving.".to_owned()),
+            };
+            return;
+        }
+        match setup::save_managed(&self.config_path, &self.plan()) {
+            Ok(saved) => {
+                self.saved = Some(saved);
+                self.existing = setup::inspect(&self.config_path);
+                self.channels.remove(self.platform().adapter);
+                self.show_list();
+                self.platform = None;
+                self.form.clear();
+                self.pairing = None;
+                self.verified = None;
+                self.owners.clear();
+                self.control_error = None;
+                self.control(Control::Apply);
+            }
+            Err(error) => {
+                self.step = Step::Review {
+                    error: Some(sanitize_terminal_text(&format!("{error:#}"))),
+                };
+            }
+        }
+    }
+
+    fn finish_pairing(&mut self) {
+        self.stop_pairing();
+        if self.existing.channel_for(self.platform()).is_some()
+            || !self.existing_owners().is_empty()
+        {
+            self.step = Step::Review { error: None };
+        } else {
+            self.save();
+        }
     }
 
     fn start_check(&mut self) {
         let platform = self.platform();
         let values = self.values();
+        if let Err((env, message)) = setup::check_values(platform, &values) {
+            if let Some(index) = self.form.iter().position(|input| input.field.env == env) {
+                self.focus = index;
+            }
+            self.step = Step::Credentials;
+            self.form_error = Some(sanitize_terminal_text(&message));
+            return;
+        }
+        self.form_error = None;
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.form_error = Some("Credential verification needs the running TUI.".to_owned());
+            return;
+        };
         let (sender, result) = oneshot::channel();
-        tokio::spawn(async move {
+        runtime.spawn(async move {
             let _ = sender.send(setup::verify(platform, &values).await);
         });
         self.step = Step::Checking { result };
@@ -513,13 +637,21 @@ impl ImSetupUi {
     fn start_pairing(&mut self) {
         let platform = self.platform();
         let mut env = self.values();
+        if let Some(instance) = self
+            .existing
+            .channel_for(platform)
+            .and_then(|channel| channel.env.get(platform.instance_env))
+        {
+            env.insert(platform.instance_env.to_owned(), instance.clone());
+        }
         for (name, value) in platform.presets {
             env.insert((*name).to_owned(), (*value).to_owned());
         }
         if let Some(verified) = &self.verified {
             env.extend(verified.learned.clone());
         }
-        let (probe, state) = match Probe::adapter(platform.adapter, env) {
+        let code = setup::pairing_code();
+        let (probe, state) = match Probe::adapter_for_pairing(platform.adapter, env, code.clone()) {
             Ok(probe) => (Some(probe), PairState::Starting),
             Err(error) => (
                 None,
@@ -532,16 +664,11 @@ impl ImSetupUi {
             .and_then(|pairing| pairing.manual.take());
         self.pairing = Some(Pairing {
             probe,
-            code: setup::pairing_code(),
+            code,
             instance: None,
-            state: if !self.owners.is_empty() && state == PairState::Starting {
-                PairState::Paired
-            } else {
-                state
-            },
+            state,
             log: Vec::new(),
             hint: None,
-            ignored: Vec::new(),
             manual,
             manual_error: None,
         });
@@ -549,8 +676,21 @@ impl ImSetupUi {
     }
 
     fn stop_pairing(&mut self) {
-        if let Some(pairing) = self.pairing.as_mut() {
-            pairing.probe = None;
+        let Some(pairing) = self.pairing.as_mut() else {
+            return;
+        };
+        // Ctrl+C closes the panel immediately, but a reply already queued after
+        // a match still needs its probe until the confirmation attempt ends.
+        if let Some(mut probe) = pairing.probe.take()
+            && pairing.state == PairState::Confirming
+        {
+            tokio::spawn(async move {
+                while let Some(event) = probe.next().await {
+                    if matches!(event, ProbeEvent::Stopped(_)) {
+                        break;
+                    }
+                }
+            });
         }
     }
 
@@ -558,17 +698,23 @@ impl ImSetupUi {
         self.pairing
             .as_ref()
             .and_then(|pairing| pairing.instance.clone())
+            .or_else(|| {
+                self.existing
+                    .channel_for(self.platform())?
+                    .env
+                    .get(self.platform().instance_env)
+                    .cloned()
+            })
             .unwrap_or_else(|| self.platform().default_instance().to_owned())
     }
 
-    fn add_owner(&mut self, entry: String, name: Option<String>) -> bool {
+    fn add_owner(&mut self, entry: String, name: Option<String>) {
         if self.existing.owners.contains(&entry)
             || self.owners.iter().any(|owner| owner.entry == entry)
         {
-            return false;
+            return;
         }
         self.owners.push(PairedOwner { entry, name });
-        true
     }
 
     fn plan(&self) -> SetupPlan {
@@ -616,14 +762,14 @@ impl ImSetupUi {
 
     fn status_hint(&self) -> &'static str {
         match &self.step {
-            Step::Platform { .. } => "IM setup · ↑/↓ choose · Enter continue · Esc close",
-            Step::Guide => "IM setup · Enter continue · Esc back",
-            Step::Credentials => "IM setup · ↑/↓ field · Enter next · Esc back",
-            Step::Checking { .. } => "IM setup · checking the credentials · Esc back",
-            Step::CheckFailed { .. } => "IM setup · Enter check again · Esc edit credentials",
-            Step::Pair => "IM setup · send the code to the bot · Enter continue · Esc back",
-            Step::Review { .. } => "IM setup · ↑/↓ choose · Enter save · Esc back",
-            Step::Done => "IM setup · c copy command · Enter close",
+            Step::Platform { .. } => "IM · ↑/↓ select · Enter configure · Esc close",
+            Step::Guide { .. } => "IM · Enter continue · Esc back",
+            Step::Credentials => "IM · ↑/↓ field · Enter verify · F1 help · Esc back",
+            Step::Checking { .. } => "IM · checking credentials · Esc back",
+            Step::CheckFailed { .. } => "IM · Enter check again · Esc edit credentials",
+            Step::Pair => "IM · send the code in a DM · m enter ID · Esc back",
+            Step::Review { .. } => "IM · Enter save and connect · Esc back",
+            Step::Disconnecting => "IM · disconnecting before pairing",
         }
     }
 
@@ -650,12 +796,16 @@ pub(super) fn poll(app: &mut App) -> bool {
     let Some(ui) = app.im_setup.as_mut() else {
         return false;
     };
-    let mut changed = false;
+    let mut changed = poll_control(ui);
     if let Step::Checking { result } = &mut ui.step {
         match result.try_recv() {
             Ok(Ok(verified)) => {
                 ui.verified = Some(verified);
-                ui.start_pairing();
+                if ui.re_pair || ui.existing.channel_for(ui.platform()).is_none() {
+                    ui.start_pairing();
+                } else {
+                    ui.step = Step::Review { error: None };
+                }
                 changed = true;
             }
             Ok(Err(message)) => {
@@ -681,6 +831,63 @@ pub(super) fn poll(app: &mut App) -> bool {
         app.status = ui.status_hint().to_owned();
     }
     changed
+}
+
+fn poll_control(ui: &mut ImSetupUi) -> bool {
+    let Some(request) = &mut ui.pending else {
+        if matches!(ui.step, Step::Platform { .. })
+            && ui.existing.channels.iter().any(|channel| channel.managed)
+            && ui
+                .last_refresh
+                .is_none_or(|last| last.elapsed() >= STATUS_INTERVAL)
+        {
+            ui.control(Control::Status);
+        }
+        return false;
+    };
+    let action = request.action;
+    let response = match request.result.try_recv() {
+        Ok(response) => response,
+        Err(oneshot::error::TryRecvError::Empty) => return false,
+        Err(oneshot::error::TryRecvError::Closed) => {
+            Err("The connection request stopped unexpectedly.".to_owned())
+        }
+    };
+    ui.pending = None;
+    ui.last_refresh = Some(Instant::now());
+    match response {
+        Ok(channels) => {
+            ui.channels = channels
+                .into_iter()
+                .map(|(name, status)| (name, sanitize_single_line(&status)))
+                .collect();
+            ui.status_error = None;
+            if action == Control::DisconnectForPairing {
+                if ui.channels.contains_key(ui.platform().adapter) {
+                    ui.show_list();
+                    ui.control_error = Some(
+                        "The account is still running. Disconnect it before pairing.".to_owned(),
+                    );
+                } else {
+                    ui.re_pair = true;
+                    ui.start_check();
+                }
+            }
+        }
+        Err(message) => {
+            ui.channels.clear();
+            if action == Control::Status {
+                ui.status_error = Some(message);
+            } else {
+                if action == Control::DisconnectForPairing {
+                    ui.show_list();
+                }
+                ui.control_error =
+                    Some(format!("Saved, but could not sync connections: {message}"));
+            }
+        }
+    }
+    true
 }
 
 /// Collect the opted-in package setup guide. Called once per TUI loop iteration; returns
@@ -744,40 +951,25 @@ fn apply_probe_event(ui: &mut ImSetupUi, event: ProbeEvent) {
             }
         }
         ProbeEvent::Message(message) => {
-            if message.sender.is_bot {
-                return;
-            }
-            let Some(code) = ui.pairing.as_ref().map(|pairing| pairing.code.clone()) else {
-                return;
-            };
-            let sender_name = message
+            // The gated probe emits only the first matching private message.
+            // Keep it alive while it sends the reply and releases the bot connection.
+            let entry = setup::owner_entry(&ui.instance(), &message.sender.id);
+            let name = message
                 .sender
                 .name
                 .as_deref()
                 .map(sanitize_single_line)
                 .filter(|name| !name.is_empty());
-            if setup::message_has_code(&message.text, &code) {
-                let entry = setup::owner_entry(&ui.instance(), &message.sender.id);
-                ui.add_owner(entry, sender_name);
-                if let Some(pairing) = ui.pairing.as_mut() {
-                    pairing.state = PairState::Paired;
-                    if let Some(probe) = &pairing.probe {
-                        probe.post(
-                            message.chat.clone(),
-                            "✅ Paired: you are an owner of this Vanora bot. Finish the setup in \
-                             the terminal; once the bridge runs, message me to start a session.",
-                        );
-                    }
-                }
-            } else if let Some(pairing) = ui.pairing.as_mut() {
-                let who = sender_name.unwrap_or_else(|| "someone".to_owned());
-                let text = text::clip_text(&sanitize_single_line(&message.text), 40);
-                pairing.ignored.push(format!(
-                    "{who} ({}) sent \"{text}\" without the code",
-                    sanitize_single_line(&message.sender.id)
-                ));
-                if pairing.ignored.len() > MAX_IGNORED {
-                    pairing.ignored.remove(0);
+            ui.add_owner(entry, name);
+            if let Some(pairing) = ui.pairing.as_mut() {
+                pairing.manual = None;
+                pairing.manual_error = None;
+                pairing.state = PairState::Confirming;
+                if let Some(probe) = &pairing.probe {
+                    probe.post(
+                        message.chat,
+                        "✅ Pairing code accepted. Check the connection in the terminal.",
+                    );
                 }
             }
         }
@@ -793,7 +985,9 @@ fn apply_probe_event(ui: &mut ImSetupUi, event: ProbeEvent) {
         ProbeEvent::Stopped(error) => {
             if let Some(pairing) = ui.pairing.as_mut() {
                 pairing.probe = None;
-                if pairing.state != PairState::Paired {
+                if pairing.state == PairState::Confirming {
+                    ui.finish_pairing();
+                } else {
                     pairing.state = PairState::Stopped(sanitize_terminal_text(
                         &error.unwrap_or_else(|| format!("The {adapter} adapter stopped.")),
                     ));
@@ -809,10 +1003,8 @@ fn push_log(ui: &mut ImSetupUi, line: String) {
     };
     let lowered = line.to_ascii_lowercase();
     if lowered.contains("conflict") || lowered.contains("409") {
-        pairing.hint = Some(
-            "Another program is reading this bot's messages. Stop `vanora serve --im` (or any \
-             other bot using this token) while pairing.",
-        );
+        pairing.hint =
+            Some("Another program is reading this bot's messages. Disconnect it while pairing.");
     } else if lowered.contains("address")
         && (lowered.contains("in use") || lowered.contains("bind"))
     {
@@ -848,7 +1040,11 @@ pub(super) fn diagnostics(app: &App) -> impl Iterator<Item = &str> {
     app.im_setup.iter().flat_map(|ui| {
         let mut notes = None;
         let messages = match &ui.step {
-            Step::Platform { .. } => [ui.existing.problem.as_deref(), None, None],
+            Step::Platform { selected } => [
+                ui.existing.problem.as_deref(),
+                ui.control_error.as_deref(),
+                ui.channel_error(*selected),
+            ],
             Step::Credentials => [ui.form_error.as_deref(), None, None],
             Step::CheckFailed { message } => [Some(message.as_str()), None, None],
             Step::Review { error } => [error.as_deref(), None, None],
@@ -964,38 +1160,48 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> bool {
 /// Handle one key; returns false when the panel closes. `status` receives the
 /// closing message.
 fn handle_step_key(ui: &mut ImSetupUi, key: &KeyEvent, status: &mut String) -> bool {
+    if ui.applying() {
+        return true;
+    }
     match &mut ui.step {
-        Step::Platform { selected } => match key.code {
-            KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                *selected = (*selected + 1).min(PLATFORMS.len() - 1);
-            }
-            KeyCode::Home => *selected = 0,
-            KeyCode::End => *selected = PLATFORMS.len() - 1,
-            KeyCode::Char(digit @ '1'..='9') => {
-                let index = digit as usize - '1' as usize;
-                if index < PLATFORMS.len() {
-                    ui.choose(&PLATFORMS[index]);
+        Step::Platform { selected } => {
+            let platform = &PLATFORMS[*selected];
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => *selected = selected.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *selected = (*selected + 1).min(PLATFORMS.len() - 1);
                 }
+                KeyCode::Home => *selected = 0,
+                KeyCode::End => *selected = PLATFORMS.len() - 1,
+                KeyCode::Char(digit @ '1'..='9') => {
+                    if let Some(platform) = PLATFORMS.get(digit as usize - '1' as usize) {
+                        ui.choose(platform);
+                    }
+                }
+                KeyCode::Enter | KeyCode::Right => ui.choose(platform),
+                KeyCode::Char('d' | 'r' | 'p') if ui.managed(platform) => {
+                    let action = if key.code == KeyCode::Char('p') {
+                        Control::DisconnectForPairing
+                    } else {
+                        Control::Apply
+                    };
+                    ui.set_enabled(platform, key.code == KeyCode::Char('r'), action);
+                }
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    *status = "IM setup closed".to_owned();
+                    return false;
+                }
+                _ => {}
             }
-            KeyCode::Enter | KeyCode::Right => {
-                let platform = &PLATFORMS[*selected];
-                ui.choose(platform);
-            }
-            KeyCode::Esc | KeyCode::Char('q') => {
-                *status = "IM setup closed".to_owned();
-                return false;
-            }
-            _ => {}
-        },
-        Step::Guide => match key.code {
+        }
+        Step::Guide { from_form } => match key.code {
             KeyCode::Enter | KeyCode::Right => ui.step = Step::Credentials,
             KeyCode::Esc | KeyCode::Left | KeyCode::Backspace => {
-                let selected = PLATFORMS
-                    .iter()
-                    .position(|platform| std::ptr::eq(platform, ui.platform()))
-                    .unwrap_or(0);
-                ui.step = Step::Platform { selected };
+                if *from_form {
+                    ui.step = Step::Credentials;
+                } else {
+                    ui.show_list();
+                }
             }
             _ => {}
         },
@@ -1012,42 +1218,15 @@ fn handle_step_key(ui: &mut ImSetupUi, key: &KeyEvent, status: &mut String) -> b
         },
         Step::Pair => handle_pair_key(ui, key),
         Step::Review { .. } => match key.code {
-            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('1') => {
-                ui.storage = SecretStorage::ConfigFile;
-            }
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('2') => {
-                ui.storage = SecretStorage::Environment;
-            }
-            KeyCode::Enter => match setup::save(&ui.config_path, &ui.plan()) {
-                Ok(saved) => {
-                    ui.saved = Some(saved);
-                    ui.step = Step::Done;
-                }
-                Err(save_error) => {
-                    ui.step = Step::Review {
-                        error: Some(sanitize_terminal_text(&format!("{save_error:#}"))),
-                    };
-                }
-            },
-            KeyCode::Esc | KeyCode::Left => ui.start_pairing(),
-            _ => {}
-        },
-        Step::Done => match key.code {
-            KeyCode::Char('c') => {
-                ui.copy_request = Some((
-                    setup::serve_command(&ui.config_path),
-                    "bridge start command",
-                ));
-            }
-            KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => {
-                *status = sanitize_terminal_text(&format!(
-                    "IM setup saved · start the bridge with `{}`",
-                    setup::serve_command(&ui.config_path)
-                ));
-                return false;
+            KeyCode::Enter => ui.save(),
+            KeyCode::Esc | KeyCode::Left => {
+                ui.pairing = None;
+                ui.owners.clear();
+                ui.step = Step::Credentials;
             }
             _ => {}
         },
+        Step::Disconnecting => {}
     }
     true
 }
@@ -1065,32 +1244,38 @@ fn handle_credentials_key(ui: &mut ImSetupUi, key: &KeyEvent) {
         }
         KeyCode::Esc => {
             ui.form_error = None;
-            ui.step = Step::Guide;
+            ui.show_list();
+        }
+        KeyCode::F(1) => ui.step = Step::Guide { from_form: true },
+        KeyCode::F(2) => {
+            ui.storage = match ui.storage {
+                SecretStorage::ConfigFile => SecretStorage::Environment,
+                SecretStorage::Environment => SecretStorage::ConfigFile,
+            };
         }
         KeyCode::Enter => {
-            let Some(input) = ui.form.get(ui.focus) else {
-                return;
-            };
-            if let Err(message) = setup::check_field(input.field, &input.input) {
-                ui.form_error = Some(sanitize_terminal_text(&message));
-                return;
-            }
-            if ui.focus < last {
-                ui.focus += 1;
-                ui.form_error = None;
-                return;
-            }
-            match setup::check_values(ui.platform(), &ui.values()) {
-                Ok(()) => {
-                    ui.form_error = None;
-                    ui.start_check();
-                }
-                Err((env, message)) => {
-                    if let Some(index) = ui.form.iter().position(|input| input.field.env == env) {
-                        ui.focus = index;
+            let platform = ui.platform();
+            if ui.existing.problem.is_some() {
+                ui.form_error = Some("Fix the IM configuration before connecting.".to_owned());
+            } else if ui.existing.channel_for(platform).is_some() && !ui.matches_channel(platform) {
+                ui.form_error = Some(format!(
+                    "The {} channel belongs to another configuration. It will not be overwritten.",
+                    platform.adapter
+                ));
+            } else if !ui.re_pair
+                && ui.existing.channel_for(platform).is_some()
+                && ui.existing_owners().is_empty()
+            {
+                ui.form_error = Some(
+                    if ui.managed(platform) {
+                        "Return to the list and press p to disconnect and pair this account."
+                    } else {
+                        "This unmanaged account has no owner. Check its owner settings in im.json."
                     }
-                    ui.form_error = Some(sanitize_terminal_text(&message));
-                }
+                    .to_owned(),
+                );
+            } else {
+                ui.start_check();
             }
         }
         _ => {
@@ -1105,6 +1290,9 @@ fn handle_pair_key(ui: &mut ImSetupUi, key: &KeyEvent) {
         ui.start_pairing();
         return;
     };
+    if pairing.state == PairState::Confirming {
+        return;
+    }
     if let Some(manual) = pairing.manual.as_mut() {
         match key.code {
             KeyCode::Esc => {
@@ -1120,8 +1308,8 @@ fn handle_pair_key(ui: &mut ImSetupUi, key: &KeyEvent) {
                 }
                 pairing.manual = None;
                 pairing.manual_error = None;
-                pairing.state = PairState::Paired;
                 ui.add_owner(setup::owner_entry(&instance, &id), None);
+                ui.finish_pairing();
             }
             _ => {
                 edit_manual_owner(pairing, |input| edit_field_key(input, key));
@@ -1130,17 +1318,6 @@ fn handle_pair_key(ui: &mut ImSetupUi, key: &KeyEvent) {
         return;
     }
     match key.code {
-        KeyCode::Enter | KeyCode::Right => {
-            if ui.known_owners() > 0 {
-                ui.stop_pairing();
-                ui.step = Step::Review { error: None };
-            } else if let Some(pairing) = ui.pairing.as_mut() {
-                pairing.manual_error = Some(
-                    "Pair an owner first: send the code to the bot, or press m to type your ID."
-                        .to_owned(),
-                );
-            }
-        }
         KeyCode::Char('m') => {
             pairing.manual = Some(LineEditor::default());
             pairing.manual_error = None;
@@ -1148,7 +1325,7 @@ fn handle_pair_key(ui: &mut ImSetupUi, key: &KeyEvent) {
         KeyCode::Char('r') if matches!(pairing.state, PairState::Stopped(_)) => ui.start_pairing(),
         KeyCode::Char('c') => ui.copy_request = ui.pairing_copy_text(),
         KeyCode::Esc | KeyCode::Left => {
-            ui.stop_pairing();
+            ui.pairing = None;
             ui.step = Step::Credentials;
         }
         _ => {}
@@ -1166,15 +1343,52 @@ pub(super) fn argument_suggestions(prefix: &str) -> Vec<PromptAutocompleteItem> 
     super::rank_prompt_autocomplete_items(prefix, items)
 }
 
-impl ImSetupUi {}
+impl ImSetupUi {
+    fn managed(&self, platform: &Platform) -> bool {
+        self.matches_channel(platform)
+            && self
+                .existing
+                .channel_for(platform)
+                .is_some_and(|channel| channel.managed)
+    }
+
+    fn matches_channel(&self, platform: &Platform) -> bool {
+        self.existing.channel_for(platform).is_some_and(|channel| {
+            if channel.adapter.as_deref() != Some(platform.adapter) {
+                return false;
+            }
+            // Feishu and Lark share a channel name but use different API hosts.
+            if platform.adapter == "feishu" {
+                let lark = channel.env.get("FEISHU_API_BASE").is_some_and(|base| {
+                    base.trim_end_matches('/')
+                        .eq_ignore_ascii_case("https://open.larksuite.com")
+                });
+                return lark == (platform.key == "lark");
+            }
+            true
+        })
+    }
+
+    fn channel_error(&self, selected: usize) -> Option<&str> {
+        let platform = &PLATFORMS[selected];
+        self.status_error.as_deref().or_else(|| {
+            self.channels
+                .get(platform.adapter)
+                .filter(|status| self.managed(platform) && status.starts_with("Error"))
+                .map(String::as_str)
+        })
+    }
+}
 
 fn is_animating_ui(ui: &ImSetupUi) -> bool {
-    matches!(ui.step, Step::Checking { .. })
+    ui.pending.is_some()
+        || matches!(ui.step, Step::Checking { .. })
         || ui.guide.is_loading()
         || (matches!(ui.step, Step::Pair)
-            && ui.pairing.as_ref().is_some_and(|pairing| {
-                matches!(pairing.state, PairState::Starting | PairState::Waiting)
-            }))
+            && ui
+                .pairing
+                .as_ref()
+                .is_some_and(|pairing| !matches!(pairing.state, PairState::Stopped(_))))
 }
 
 /// The panel rows, framed like the login panel: a blank row first and last.
@@ -1187,23 +1401,20 @@ pub(super) fn render_panel(app: &App, width: u16, max_rows: usize) -> Option<Row
         Some(platform) if !matches!(ui.step, Step::Platform { .. }) => {
             format!("── Connect {} to Vanora ──", platform.name)
         }
-        _ => "── Connect a chat app to Vanora ──".to_owned(),
+        _ => "── Chat connections ──".to_owned(),
     };
     rows.styled(theme::fg("accent"), &title);
     let title_end = rows.lines.len();
-    rows.progress(ui.step.number());
     rows.blank();
     match &ui.step {
         Step::Platform { selected } => {
-            rows.text("Which chat app should reach Vanora? The bot you set up answers only you.");
-            rows.blank();
             if max_rows < rows.lines.len() + PLATFORMS.len() {
                 rows.lines.truncate(title_end);
             }
             let visible = max_rows.saturating_sub(rows.lines.len()).max(1);
             render_platforms(ui, *selected, visible, &mut rows);
         }
-        Step::Guide => render_guide(ui, max_rows, &mut rows),
+        Step::Guide { .. } => render_guide(ui, max_rows, &mut rows),
         Step::Credentials => render_credentials(ui, &mut rows),
         Step::Checking { .. } => {
             rows.text(&format!(
@@ -1219,7 +1430,11 @@ pub(super) fn render_panel(app: &App, width: u16, max_rows: usize) -> Option<Row
         }
         Step::Pair => render_pair(ui, &mut rows),
         Step::Review { error } => render_review(ui, error.as_deref(), &mut rows),
-        Step::Done => render_done(ui, &mut rows),
+        Step::Disconnecting => rows.text(&format!(
+            "{} Disconnecting {} before pairing…",
+            ui.spinner(),
+            ui.platform().name
+        )),
     }
     if let Some(range) = &mut rows.feedback_rows {
         // Reserve one row for the shared shortcut without clipping the text sent to the clipboard.
@@ -1244,59 +1459,67 @@ pub(super) fn render_panel(app: &App, width: u16, max_rows: usize) -> Option<Row
 }
 
 fn render_platforms(ui: &ImSetupUi, selected: usize, visible: usize, rows: &mut Rows) {
-    // Room for the name and the `✓` that marks a configured channel.
-    let name_width = PLATFORMS
-        .iter()
-        .map(|platform| display_width(platform.name) + 2)
-        .max()
-        .unwrap_or(0);
     let start = selected
         .saturating_sub(visible / 2)
         .min(PLATFORMS.len().saturating_sub(visible));
-    let mut any_configured = false;
-    for (index, platform) in PLATFORMS.iter().enumerate() {
-        let configured = ui.existing.channels.iter().any(|channel| {
-            channel.adapter.as_deref() == Some(platform.adapter) && channel.name == platform.adapter
-        });
-        any_configured |= configured;
-        if index < start || index - start >= visible {
-            continue;
-        }
-        let name = if configured {
-            format!("{} ✓", platform.name)
-        } else {
-            platform.name.to_owned()
+    for (index, platform) in PLATFORMS.iter().enumerate().skip(start).take(visible) {
+        let status = match ui.existing.channel_for(platform) {
+            None => platform.summary,
+            Some(_) if !ui.matches_channel(platform) => "Configured elsewhere",
+            Some(channel) if !channel.managed => "Configured · unmanaged",
+            Some(channel) => match ui.channels.get(&channel.name) {
+                Some(message) if message.starts_with("Error") => "Error",
+                Some(status) => status.as_str(),
+                None if !channel.enabled => "Disconnected",
+                None if ui.applying() => "Connecting…",
+                None => "Offline",
+            },
         };
-        let label = format!(
-            "{} {name}{}  {}",
-            index + 1,
-            " ".repeat(name_width.saturating_sub(display_width(&name))),
-            platform.summary
+        rows.select(
+            &format!(
+                "{} {:<9}  {}",
+                index + 1,
+                platform.name,
+                sanitize_single_line(status)
+            ),
+            index == selected,
         );
-        rows.select(&label, index == selected);
     }
     rows.blank();
-    if any_configured {
-        rows.muted("✓ already configured; choosing it again updates that channel.");
+    if ui.applying() {
+        rows.text(&format!("{} Updating connections…", ui.spinner()));
+    } else if ui.managed(&PLATFORMS[selected]) {
+        rows.hint(
+            "Enter configure · d disconnect · r reconnect · p disconnect and re-pair · Esc close",
+        );
+    } else {
+        rows.hint("↑/↓ select · Enter configure · Esc close");
     }
-    let path = display_path(&ui.existing.path);
-    match (&ui.existing.problem, ui.existing.exists) {
-        (Some(problem), _) => rows.diagnostic(
+    if let Some(problem) = &ui.existing.problem {
+        rows.diagnostic(
             theme::fg("warning"),
             "⚠ ",
             &format!(
-                "{path}: {}. Fix or move the file before saving.",
-                sanitize_terminal_text(problem)
+                "{}: {problem}. Fix or move the file before saving.",
+                display_path(&ui.existing.path)
             ),
-        ),
-        (None, true) => rows.muted(&format!(
-            "Config {path} · {} channel(s), {} owner(s)",
-            ui.existing.channels.len(),
-            ui.existing.owners.len()
-        )),
-        (None, false) => rows.muted(&format!("Config {path} · will be created")),
+        );
     }
-    rows.hint("↑/↓ or 1-5 choose · Enter continue · Esc close");
+    for message in [ui.control_error.as_deref(), ui.channel_error(selected)]
+        .into_iter()
+        .flatten()
+    {
+        rows.diagnostic(theme::fg("error"), "✗ ", message);
+    }
+    if let Some(saved) = &ui.saved {
+        rows.styled(
+            theme::fg("success"),
+            &format!("✓ Saved {}", display_path(&saved.path)),
+        );
+        if let Some(backup) = &saved.backup {
+            rows.muted(&format!("  Previous version: {}", display_path(backup)));
+        }
+    }
 }
 
 /// Keep the native instructions and controls intact. The package note can use
@@ -1415,7 +1638,20 @@ fn render_credentials(ui: &ImSetupUi, rows: &mut Rows) {
         rows.diagnostic(theme::fg("error"), "✗ ", error);
     }
     rows.blank();
-    rows.hint("Type or paste · ↑/↓ field · Enter next, then check · Esc back");
+    match ui.storage {
+        SecretStorage::ConfigFile => rows.muted("Secrets: im.json · F2 use environment variables"),
+        SecretStorage::Environment => {
+            rows.muted("Secrets: environment · F2 save in im.json");
+            let secrets = ui.plan().environment_secrets();
+            if !secrets.is_empty() {
+                rows.muted(&format!(
+                    "The connection needs {} in its environment.",
+                    secrets.join(", ")
+                ));
+            }
+        }
+    }
+    rows.hint("Type or paste · ↑/↓ field · Enter verify · F1 guide · Esc back");
 }
 
 /// The text of a focused plain field with a block cursor, scrolled so the
@@ -1458,7 +1694,7 @@ fn visible_input(input: &LineEditor, focused: bool, width: usize) -> String {
 fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
     let platform = ui.platform();
     let bot = ui.bot_name();
-    rows.styled(theme::fg("success"), &format!("✓ Connected to {bot}"));
+    rows.styled(theme::fg("success"), &format!("✓ Verified {bot}"));
     if let Some(verified) = &ui.verified {
         for note in &verified.notes {
             rows.diagnostic(theme::fg("warning"), "  ⚠ ", note);
@@ -1482,8 +1718,13 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
         rows.diagnostic(theme::fg("error"), "✗ ", error);
     }
     rows.blank();
-    rows.text("Now pair your own account, so only you can drive Vanora through this bot.");
-    rows.text(&format!("Send this code to {bot} from your account:"));
+    if pairing.state == PairState::Confirming {
+        rows.text(&format!("{} Confirming your message…", ui.spinner()));
+        return;
+    }
+    rows.text(&format!(
+        "Send this one-time code to {bot} in a direct message:"
+    ));
     rows.line(text::line(vec![
         text::span(theme::fg("text"), "    "),
         text::span(
@@ -1552,18 +1793,7 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
             platform.name
         )),
         PairState::Waiting => rows.text(&format!("{} Waiting for your message…", ui.spinner())),
-        PairState::Paired | PairState::Stopped(_) => {}
-    }
-    for owner in &ui.owners {
-        let name = owner
-            .name
-            .as_deref()
-            .map(|name| format!("{} · ", sanitize_single_line(name)))
-            .unwrap_or_default();
-        rows.styled(
-            theme::fg("success"),
-            &format!("✓ Owner {name}{}", sanitize_single_line(&owner.entry)),
-        );
+        PairState::Confirming | PairState::Stopped(_) => {}
     }
     let existing_owners = ui.existing_owners();
     if !existing_owners.is_empty() {
@@ -1571,9 +1801,6 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
             "  Already owners in the config: {}",
             sanitize_single_line(&existing_owners.join(", "))
         ));
-    }
-    for ignored in &pairing.ignored {
-        rows.muted(&format!("  · {}", sanitize_terminal_text(ignored)));
     }
     if !pairing.log.is_empty() {
         for line in &pairing.log {
@@ -1600,9 +1827,6 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
         rows.hint("Enter add owner · Esc cancel");
     } else {
         let mut hints = Vec::new();
-        if ui.known_owners() > 0 {
-            hints.push("Enter continue");
-        }
         hints.push("m type an ID instead");
         hints.push(
             if ui
@@ -1626,129 +1850,38 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
 fn render_review(ui: &ImSetupUi, error: Option<&str>, rows: &mut Rows) {
     let platform = ui.platform();
     let plan = ui.plan();
-    rows.text("Review and save:");
-    rows.blank();
-    let path = display_path(&ui.existing.path);
-    let file = if ui.existing.exists {
-        format!("{path} · updated, backup kept")
+    if ui.existing.channel_for(platform).is_some() {
+        rows.text(&format!(
+            "Replace the saved {} configuration and let Vanora manage {}?",
+            plan.channel_name(),
+            ui.bot_name()
+        ));
     } else {
-        format!("{path} · new file")
-    };
-    let channel = match ui.existing.channel_for(platform) {
-        Some(_) => format!("{} · replaces the existing channel", plan.channel_name()),
-        None => format!("{} · new channel", plan.channel_name()),
-    };
-    let mut owners = ui
-        .owners
-        .iter()
-        .map(|owner| match &owner.name {
-            Some(name) => format!("{} ({name})", owner.entry),
-            None => owner.entry.clone(),
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let existing_owners = ui.existing_owners().len();
-    if existing_owners > 0 {
-        if !owners.is_empty() {
-            owners.push_str(" · ");
-        }
-        owners.push_str(&format!("{existing_owners} already listed"));
-    }
-    for (label, value) in [
-        ("File", file),
-        ("Channel", channel),
-        ("Bot", ui.bot_name()),
-        ("Owners", sanitize_single_line(&owners)),
-    ] {
-        rows.line(text::line(vec![
-            text::span(theme::fg("muted"), format!("  {label:<9}")),
-            text::span(
-                theme::fg("text"),
-                text::clip_text(&value, rows.width.saturating_sub(11)),
-            ),
-        ]));
+        rows.text(&format!("Save and connect {}?", ui.bot_name()));
     }
     rows.blank();
-    rows.text("Where should the credentials live?");
-    let secrets = platform
-        .fields
-        .iter()
-        .filter(|field| field.kind == FieldKind::Secret)
-        .filter(|field| plan.values.contains_key(field.env))
-        .map(|field| field.env)
-        .collect::<Vec<_>>()
-        .join(", ");
-    rows.select(
-        "1 In im.json              simplest; the file stays in your home folder",
-        ui.storage == SecretStorage::ConfigFile,
-    );
-    rows.select(
-        "2 Environment variables   keeps them out of the file",
-        ui.storage == SecretStorage::Environment,
-    );
-    if ui.storage == SecretStorage::Environment && !secrets.is_empty() {
-        rows.wrapped(
-            theme::fg("muted"),
-            "    ",
-            &format!("You set {secrets} before starting Vanora."),
-        );
+    for owner in &ui.owners {
+        let name = owner
+            .name
+            .as_deref()
+            .map(|name| format!(" ({name})"))
+            .unwrap_or_default();
+        rows.text(&format!("Add owner: {}{name}", owner.entry));
     }
+    let existing = ui.existing_owners();
+    if !existing.is_empty() {
+        rows.text(&format!("Keep existing owners: {}", existing.join(", ")));
+    }
+    rows.muted(match plan.storage {
+        SecretStorage::ConfigFile => "Store credentials in im.json.",
+        SecretStorage::Environment => "Read credentials from the environment.",
+    });
     if let Some(error) = error {
         rows.blank();
         rows.diagnostic(theme::fg("error"), "✗ ", error);
     }
     rows.blank();
-    rows.hint("↑/↓ choose · Enter save · Esc back");
-}
-
-fn render_done(ui: &ImSetupUi, rows: &mut Rows) {
-    let Some(saved) = &ui.saved else {
-        return;
-    };
-    let path = display_path(&saved.path);
-    let verb = if saved.created { "Created" } else { "Updated" };
-    rows.styled(theme::fg("success"), &format!("✓ {verb} {path}"));
-    if let Some(backup) = &saved.backup {
-        rows.muted(&format!("  Previous version: {}", display_path(backup)));
-    }
-    rows.blank();
-    let plan = ui.plan();
-    let secrets = plan.environment_secrets();
-    if !secrets.is_empty() {
-        rows.text("Set the credentials in the shell that starts Vanora:");
-        for name in &secrets {
-            let line = if cfg!(windows) {
-                format!("    $env:{name} = '…'")
-            } else {
-                format!("    export {name}='…'")
-            };
-            rows.styled(theme::fg("accent"), &line);
-        }
-        rows.blank();
-    }
-    rows.text(
-        "Start Vanora with the bridge in the folder the agent should work in (restart it if it \
-         is already running):",
-    );
-    rows.line(text::line(vec![
-        text::span(theme::fg("text"), "    "),
-        text::span(
-            theme::fg("accent").add_modifier(Modifier::BOLD),
-            sanitize_terminal_text(&setup::serve_command(&ui.config_path)),
-        ),
-    ]));
-    rows.blank();
-    rows.wrapped(
-        theme::fg("muted"),
-        "",
-        &format!(
-            "Then message {}. Send /help in the chat for the commands; tool permission requests \
-             arrive there as buttons.",
-            ui.bot_name()
-        ),
-    );
-    rows.blank();
-    rows.hint("c copy command · Enter close");
+    rows.hint("Enter save and connect · Esc back");
 }
 
 /// Rows clipped and wrapped to the panel width.
@@ -1862,44 +1995,6 @@ impl Rows {
         } else {
             self.lines
                 .push(text::line(vec![text::span(theme::fg("muted"), content)]));
-        }
-    }
-
-    /// `✓ Platform › ✓ Create bot › ● Credentials › Check …`, or a compact
-    /// `Step 3 of 6 · Credentials` when that does not fit.
-    fn progress(&mut self, current: usize) {
-        let mut spans = Vec::new();
-        let mut used = 0;
-        for (index, title) in STEP_TITLES.iter().enumerate() {
-            if index > 0 {
-                spans.push(text::span(theme::fg("dim"), " › "));
-                used += 3;
-            }
-            let (style, label) = if index < current {
-                (theme::fg("muted"), format!("✓ {title}"))
-            } else if index == current {
-                (
-                    theme::fg("accent").add_modifier(Modifier::BOLD),
-                    format!("● {title}"),
-                )
-            } else {
-                (theme::fg("dim"), (*title).to_owned())
-            };
-            used += display_width(&label);
-            spans.push(text::span(style, label));
-        }
-        if used <= self.width {
-            self.lines.push(text::line(spans));
-        } else {
-            self.lines.push(text::line(vec![text::span(
-                theme::fg("muted"),
-                format!(
-                    "Step {} of {} · {}",
-                    current + 1,
-                    STEP_TITLES.len(),
-                    STEP_TITLES[current]
-                ),
-            )]));
         }
     }
 }
@@ -2156,7 +2251,9 @@ mod tests {
         assert!(handle_command(&mut app, "/im"));
         assert!(!is_animating(&app));
         assert!(ui(&app).guide.loading.is_none());
+        assert!(cancel(&mut app));
         assert!(handle_command(&mut app, "/im telegram"));
+        assert!(accepts_paste(&app));
         assert!(!is_animating(&app));
         assert!(ui(&app).guide.loading.is_none());
 
@@ -2203,7 +2300,7 @@ mod tests {
             text.contains("Install the example adapter first."),
             "{text}"
         );
-        // The built-in instructions stay below the package text.
+        // The built-in instructions stay visible with the package text.
         assert!(text.contains("Create a Telegram bot"), "{text}");
         assert!(!text.contains("Discord package steps."), "{text}");
         assert!(diagnostics(&app).next().is_none());
@@ -2342,16 +2439,14 @@ mod tests {
 
         handle_key(&mut app, key(KeyCode::Down));
         handle_key(&mut app, key(KeyCode::Enter));
+        assert!(accepts_paste(&app));
+        handle_key(&mut app, key(KeyCode::F(1)));
         let text = panel_text(&app, 120);
         assert!(text.contains("Message Content Intent"), "{text}");
-
         handle_key(&mut app, key(KeyCode::Enter));
         let text = panel_text(&app, 120);
         assert!(text.contains("Bot token"), "{text}");
         assert!(!text.contains("Message Content Intent"), "{text}");
-        handle_key(&mut app, key(KeyCode::Esc));
-        let text = panel_text(&app, 120);
-        assert!(text.contains("Message Content Intent"), "{text}");
         handle_key(&mut app, key(KeyCode::Esc));
         let text = panel_text(&app, 120);
         assert!(text.contains("→ 2 Discord"), "{text}");
@@ -2364,7 +2459,7 @@ mod tests {
         let directory = tempfile::tempdir().expect("temporary directory");
         let mut app = test_app(&directory);
         handle_key(&mut app, key(KeyCode::Enter));
-        handle_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(paste_focus(&app), Some(0));
         let secret = "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw";
         if let Some(ui) = app.im_setup.as_mut() {
             ui.form[0].input = LineEditor::default();
@@ -2380,10 +2475,60 @@ mod tests {
     }
 
     #[test]
+    fn manual_pairing_saves_a_new_account_but_requires_consent_to_add_an_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("im.json");
+        let mut app = test_app(&directory);
+        // Start at the offline fallback so the real key and save paths can run
+        // without a Telegram account, a daemon, or credentials on this machine.
+        let pair = |app: &mut App, id: &str| {
+            handle_key(app, key(KeyCode::Enter));
+            let ui = app.im_setup.as_mut().unwrap();
+            ui.storage = SecretStorage::ConfigFile;
+            ui.form[0].input = LineEditor::default();
+            assert!(handle_paste(
+                app,
+                "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw"
+            ));
+            handle_key(app, key(KeyCode::F(2)));
+            let ui = app.im_setup.as_mut().unwrap();
+            ui.step = Step::Pair;
+            ui.pairing = Some(Pairing {
+                probe: None,
+                code: setup::pairing_code(),
+                instance: None,
+                state: PairState::Stopped("Offline".to_owned()),
+                log: Vec::new(),
+                hint: None,
+                manual: None,
+                manual_error: None,
+            });
+            handle_key(app, key(KeyCode::Char('m')));
+            assert!(handle_paste(app, id));
+            handle_key(app, key(KeyCode::Enter));
+        };
+        pair(&mut app, "123");
+        let saved = setup::inspect(&path);
+        assert_eq!(saved.owners, ["telegram:123"]);
+        let channel = saved
+            .channel_for(setup::platform("telegram").unwrap())
+            .unwrap();
+        assert!(channel.managed && channel.enabled);
+        assert!(!channel.env.contains_key("TELEGRAM_BOT_TOKEN"));
+        pair(&mut app, "456");
+        assert_eq!(setup::inspect(&path), saved);
+        handle_key(&mut app, key(KeyCode::Enter));
+        assert_eq!(
+            setup::inspect(&path).owners,
+            ["telegram:123", "telegram:456"]
+        );
+    }
+
+    #[test]
     fn wrapped_check_error_is_selectable_for_copying_in_the_panel() {
         let directory = tempfile::tempdir().unwrap();
         let mut app = test_app(&directory);
-        let message = "Missing adapter. Install vanora-channel-telegram alongside Vanora.";
+        let message = "Missing credentials. Paste the entire token alongside the application ID.";
         let ui = app.im_setup.as_mut().unwrap();
         ui.choose(setup::platform("telegram").unwrap());
         ui.step = Step::CheckFailed {
@@ -2463,7 +2608,6 @@ mod tests {
                 state: PairState::Stopped(payload.to_owned()),
                 log: vec![payload.to_owned()],
                 hint: None,
-                ignored: vec![payload.to_owned()],
                 manual: None,
                 manual_error: Some(payload.to_owned()),
             });

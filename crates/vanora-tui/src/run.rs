@@ -735,8 +735,18 @@ fn resolve_daemon_endpoint() -> Result<vanora_core::runtime::daemon::DaemonEndpo
 type RestoreRemote =
     fn(Option<PathBuf>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
 
+pub(crate) type ImControl = fn(
+    bool,
+    Option<PathBuf>,
+) -> std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<std::collections::BTreeMap<String, String>>> + Send,
+    >,
+>;
+
 /// Operations provided by the CLI for its managed Core.
 pub struct RemoteCallbacks {
+    pub im: ImControl,
     pub start: hosts::StartHost,
     pub restore: RestoreRemote,
     pub set_switches: hosts::SetRemoteSwitches,
@@ -767,6 +777,7 @@ async fn run_with_args(
     search: Option<history_search::HistoryPick>,
 ) -> Result<()> {
     let RemoteCallbacks {
+        im: im_control,
         start: start_host,
         restore,
         set_switches: set_remote_switches,
@@ -780,6 +791,15 @@ async fn run_with_args(
     vanora_core::runtime::storage::migration::migrate_if_needed(&user_config_dir()?)?;
     if let Err(error) = restore(args.tool_dir.clone()).await {
         eprintln!("vanora: could not restore Remote access: {error:#}");
+    }
+    let im_path = vanora_core::im::ImConfig::default_path();
+    if vanora_core::im::setup::inspect(&im_path)
+        .channels
+        .iter()
+        .any(|channel| channel.managed && channel.enabled)
+        && let Err(error) = im_control(true, args.tool_dir.clone()).await
+    {
+        eprintln!("vanora: could not restore IM accounts: {error:#}");
     }
     if args.daemon {
         attach_to_daemon(&mut args)?;
@@ -1804,6 +1824,10 @@ async fn run_with_args(
                 let command = format!("/thinking {}", thinking_selection_label(selection));
                 send_thinking_selection(&mut tab.app, &tab.setting_tx, selection, &command);
                 changed = true;
+            }
+            if let Some(ui) = tab.app.im_setup.as_mut() {
+                ui.controller
+                    .get_or_insert_with(|| (im_control, args.tool_dir.clone()));
             }
             if crate::im_setup::poll(&mut tab.app) {
                 changed = true;

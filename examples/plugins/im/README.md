@@ -33,7 +33,8 @@ On Windows, copy the emitted `.exe` from `examples/target/release/` into
 same directory as the Vanora executable on any platform.
 
 Use the matching `/im` command to pair the bot. The wizard saves a built-in
-account. To run the standalone plugin, replace the channel's `"adapter"` field
+account. Press `d` in `/im` to disconnect it before switching to a plugin.
+Remove `"managed"`, set `"enabled"` to `true`, and replace the `"adapter"` field
 in `~/.vanora/im.json` with `"command": ["/absolute/path/to/vanora-channel-telegram"]`
 using the path to your installed executable. Restart the bridge. See the
 [IM bridge documentation](../../../docs/im.md).
@@ -62,7 +63,8 @@ vanora plugin add "$package"
 ```
 
 On Windows, copy the `.exe` and append `.exe` to `resources.imAdapter` in the
-copied manifest. Set `"adapter": "plugin:vanora-telegram-adapter"` on the
+copied manifest. Disconnect any managed receiver for this bot, remove
+`"managed"`, set `"enabled"` to `true`, and set `"adapter": "plugin:vanora-telegram-adapter"` on the
 selected channel in `im.json`, provide the bot's credentials in that channel's
 `env`, and restart the bridge. `--agent-dir` must match for install and launch.
 See [packaged adapters](../../../docs/im.md#packaged-adapters) for the trust
