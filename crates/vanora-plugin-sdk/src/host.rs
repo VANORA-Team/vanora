@@ -392,14 +392,49 @@ pub mod llm {
     }
 }
 
-/// Host-brokered subagent delegation (`spawn-subagent`).
+/// Host-brokered subagent delegation and background run control
+/// (`spawn-subagent`).
+///
+/// Every wrapper sends one JSON request through the same host import. The
+/// operation keys are `prompt`/`task`/`tasks` for a new run, `resume` for
+/// continuing a saved run, and `action` for background control.
 pub mod subagent {
-    use serde::Serialize;
-    use serde_json::Value;
+    use serde::{Deserialize, Serialize};
+    use serde_json::{Value, json};
 
-    use crate::types::{PluginError, PluginResult};
+    use crate::types::{PluginError, PluginResult, ToolOutput};
 
     use super::backend;
+
+    /// What a background run delivers to the plugin that started it.
+    #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub enum MessageMode {
+        /// Deliver after the run's current assistant or tool turn, before its
+        /// next model request.
+        #[default]
+        Steer,
+        /// Deliver once the run would otherwise stop, starting another turn.
+        FollowUp,
+    }
+
+    impl MessageMode {
+        pub const fn as_str(self) -> &'static str {
+            match self {
+                Self::Steer => "steer",
+                Self::FollowUp => "follow_up",
+            }
+        }
+    }
+
+    /// Start a new run or handle a request the host does not type.
+    ///
+    /// The optional `agent` field selects a configured agent. The run is
+    /// foreground unless the request sets `"background": true`, which returns
+    /// as soon as the run is registered. Use [`run_background`] for that.
+    pub fn run<R: Serialize>(request: &R) -> PluginResult<ToolOutput> {
+        send(&serde_json::to_value(request)?)
+    }
 
     /// Spawn a subagent run through the host runtime.
     pub fn spawn<R: Serialize>(request: &R) -> PluginResult<Value> {
@@ -408,6 +443,83 @@ pub mod subagent {
         serde_json::from_str(&raw).map_err(|error| {
             PluginError::runtime_error(format!("decode spawn-subagent response: {error}"))
         })
+    }
+
+    /// Start a run in the background and return its `taskId` immediately.
+    ///
+    /// The returned handle stays valid after this call, so the plugin can
+    /// follow it with [`result`], steer it with [`message`], stop it with
+    /// [`cancel`], or [`resume`] it later.
+    pub fn run_background<R: Serialize>(request: &R) -> PluginResult<ToolOutput> {
+        let mut request = serde_json::to_value(request)?
+            .as_object()
+            .cloned()
+            .ok_or_else(|| {
+                PluginError::invalid_params("a background subagent request must be a JSON object")
+            })?;
+        request.insert("background".to_owned(), Value::Bool(true));
+        send(&Value::Object(request))
+    }
+
+    /// Continue a stopped, interrupted, failed, or completed run.
+    ///
+    /// `task` supplies the instruction for the continuing turn; leave it unset
+    /// only for runs that did not complete, because a completed run needs one.
+    pub fn resume(task_id: impl AsRef<str>, task: Option<&str>) -> PluginResult<ToolOutput> {
+        let mut request = json!({ "resume": task_id.as_ref() });
+        if let Some(task) = task {
+            request["task"] = json!(task);
+        }
+        send(&request)
+    }
+
+    /// Read a run's progress and, once finished, its result.
+    ///
+    /// `timeout_ms` waits up to that long for the run to settle. A settled run
+    /// also reports its status in [`ToolOutput::details`].
+    pub fn result(task_id: impl AsRef<str>, timeout_ms: Option<u64>) -> PluginResult<ToolOutput> {
+        control("result", task_id, |request| {
+            if let Some(timeout_ms) = timeout_ms {
+                request["timeoutMs"] = json!(timeout_ms);
+            }
+        })
+    }
+
+    /// Send `message` to a running background run.
+    pub fn message(
+        task_id: impl AsRef<str>,
+        message: impl AsRef<str>,
+        mode: MessageMode,
+    ) -> PluginResult<ToolOutput> {
+        control("message", task_id, |request| {
+            request["message"] = json!(message.as_ref());
+            request["mode"] = json!(mode.as_str());
+        })
+    }
+
+    /// Request cancellation of a run.
+    pub fn cancel(task_id: impl AsRef<str>) -> PluginResult<ToolOutput> {
+        control("cancel", task_id, |_| {})
+    }
+
+    /// List the managed isolated workspaces subagent runs work in.
+    pub fn workspaces() -> PluginResult<ToolOutput> {
+        send(&json!({ "action": "workspaces" }))
+    }
+
+    fn control(
+        action: &str,
+        task_id: impl AsRef<str>,
+        extend: impl FnOnce(&mut Value),
+    ) -> PluginResult<ToolOutput> {
+        let mut request = json!({ "action": action, "taskId": task_id.as_ref() });
+        extend(&mut request);
+        send(&request)
+    }
+
+    /// Decode the `{content, isError, details}` shape every subagent answer uses.
+    fn send(request: &Value) -> PluginResult<ToolOutput> {
+        Ok(serde_json::from_value(spawn(request)?)?)
     }
 }
 

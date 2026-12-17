@@ -1103,11 +1103,11 @@ pub(crate) async fn execute_parallel_tool(
 /// the 8 MiB the CLI gives its own threads.
 const SUBAGENT_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
-/// Run one CodeMode `agent` call on a dedicated thread so its foreground
-/// agent future, which is intentionally not `Send`, can run alongside other
-/// nested calls.
+/// Run a nested agent operation on a dedicated thread. The foreground
+/// future is not Send. Background work uses the manager's session runtime.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_subagent_nested(
+    action: String,
     call: ToolCall,
     root: PathBuf,
     workspace: ToolWorkspace,
@@ -1144,7 +1144,7 @@ pub(crate) async fn execute_subagent_nested(
         let result = runtime.block_on(async move {
             let mut allowed = session_allowed_tools;
             let result = run_task_tool(
-                "start",
+                &action,
                 &call.input,
                 &root,
                 &workspace,

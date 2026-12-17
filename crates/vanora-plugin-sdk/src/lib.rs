@@ -709,7 +709,13 @@ mod tests {
             .on_tool_call(|name, input| Ok(ToolOutput::text(format!("called {name} with {input}"))))
             .on_ask_user(|q| Ok(json!({ "answers": q })))
             .on_llm_sample(|req| Ok(json!({ "completion": req["prompt"] })))
-            .on_spawn_subagent(|req| Ok(json!({ "agentId": "sub-1", "task": req["task"] })))
+            .on_spawn_subagent(|req| {
+                let task_id = "sub-1";
+                Ok(match req["action"].as_str() {
+                    Some(action) => json!({ "content": action, "isError": false, "details": { "taskId": task_id } }),
+                    None => json!({ "content": req["task"], "isError": false, "details": { "taskId": task_id } }),
+                })
+            })
             .on_call_service(|svc, method, payload| {
                 Ok(json!({ "svc": svc, "method": method, "echo": payload }))
             });
@@ -782,8 +788,28 @@ mod tests {
 
             let sampled = host::llm::sample(&json!({"prompt": "hi"})).unwrap();
             assert_eq!(sampled["completion"], "hi");
-            let sub = host::subagent::spawn(&json!({"task": "audit"})).unwrap();
-            assert_eq!(sub["agentId"], "sub-1");
+            let sub = host::subagent::run(&json!({"agent":"explorer","task":"audit"})).unwrap();
+            assert_eq!(sub.content, "audit");
+            let task_id = "sub-1";
+            let background =
+                host::subagent::run_background(&json!({ "agent": "explorer", "task": "audit" }))
+                    .unwrap();
+            assert_eq!(background.details.unwrap()["taskId"], task_id);
+            assert_eq!(
+                host::subagent::message(task_id, "focus", host::subagent::MessageMode::FollowUp,)
+                    .unwrap()
+                    .content,
+                "message"
+            );
+            assert_eq!(host::subagent::cancel(task_id).unwrap().content, "cancel");
+            assert_eq!(host::subagent::workspaces().unwrap().content, "workspaces");
+            assert_eq!(
+                host::subagent::resume(task_id, Some("next"))
+                    .unwrap()
+                    .details
+                    .unwrap()["taskId"],
+                task_id
+            );
             let svc = host::service::call("index", "query", &json!({"q": "fn main"})).unwrap();
             assert_eq!(svc["svc"], "index");
 

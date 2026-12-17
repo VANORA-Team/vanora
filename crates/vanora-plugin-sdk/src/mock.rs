@@ -242,6 +242,8 @@ impl MockHost {
         self
     }
 
+    /// Answer `spawn-subagent` requests with `hook`. The hook returns the
+    /// `{content, isError, details}` shape the host replies with.
     pub fn on_spawn_subagent<F>(self, hook: F) -> Self
     where
         F: Fn(Value) -> PluginResult<Value> + Send + Sync + 'static,

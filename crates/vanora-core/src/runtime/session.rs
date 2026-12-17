@@ -458,6 +458,41 @@ pub(crate) fn rebuild_command_executor_for_session(
     sandbox_mode
 }
 
+/// Keep foreground execution as the default for existing plugins. Lifecycle
+/// operations share the native validator and ownership checks.
+fn plugin_subagent_input(mut request: Value) -> plugins::PluginResult<Value> {
+    let invalid =
+        |message: &str| plugins::PluginError::new(plugins::PluginErrorCode::InvalidParams, message);
+    let object = request
+        .as_object_mut()
+        .ok_or_else(|| invalid("expected a subagent request"))?;
+    if let Some(action) = object.get("action") {
+        if !matches!(
+            action.as_str(),
+            Some("result" | "message" | "cancel" | "workspaces")
+        ) {
+            return Err(invalid("unsupported subagent action"));
+        }
+    } else {
+        if !["task", "tasks", "resume"]
+            .iter()
+            .any(|field| object.contains_key(*field))
+        {
+            let prompt = object
+                .remove("prompt")
+                .ok_or_else(|| invalid("missing task or prompt"))?;
+            let role = object
+                .remove("role")
+                .unwrap_or_else(|| Value::from("explorer"));
+            object.entry("agent").or_insert(role);
+            object.entry("agentScope").or_insert(Value::from("both"));
+            object.insert("task".into(), prompt);
+        }
+        object.entry("background").or_insert(Value::Bool(false));
+    }
+    Ok(request)
+}
+
 pub(crate) struct SessionToolRuntime {
     pub(crate) workspace: ToolWorkspace,
     pub(crate) command_executor: Arc<dyn ToolCommandExecutor>,
@@ -1047,38 +1082,16 @@ impl AgentSession {
             let queue = subagent_queue.clone();
             let cancel = subagent_cancel.clone();
             Box::pin(async move {
-                let normalized_input = if req.get("tasks").is_some() || req.get("task").is_some() {
-                    let mut obj = req.as_object().cloned().unwrap_or_default();
-                    obj.entry("background".to_owned())
-                        .or_insert(Value::Bool(false));
-                    Value::Object(obj)
-                } else {
-                    let agent_name = req
-                        .get("agent")
-                        .or_else(|| req.get("role"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("explorer");
-                    let prompt_str =
-                        req.get("prompt").and_then(Value::as_str).ok_or_else(|| {
-                            plugins::PluginError::new(
-                                plugins::PluginErrorCode::InvalidParams,
-                                "spawn-subagent request must include 'prompt' or 'task'",
-                            )
-                        })?;
-                    serde_json::json!({
-                        "agent": agent_name,
-                        "task": prompt_str,
-                        "background": false,
-                        "agentScope": "both",
-                    })
-                };
+                let input = plugin_subagent_input(req)?;
+                let action = input["action"].as_str().unwrap_or("start").to_owned();
                 let call = model::ToolCall {
                     id: "plugin-subagent".to_owned(),
                     name: "agent".to_owned(),
-                    input: normalized_input,
+                    input,
                     arguments_error: None,
                 };
                 let (result, _) = crate::runtime::tools::execute_subagent_nested(
+                    action,
                     call,
                     root,
                     ws,

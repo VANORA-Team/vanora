@@ -1718,6 +1718,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                         // Workflow manages its own completion notification; nested child
                         // subagents must not push individual notifications to the parent queue.
                         let (result, grants) = tools::execute_subagent_nested(
+                            "start".to_owned(),
                             call,
                             root,
                             workspace,
