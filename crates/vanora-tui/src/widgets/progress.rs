@@ -204,7 +204,7 @@ pub(crate) fn goal_summary(app: &App) -> String {
         }
     }
     let commands = match goal.status {
-        GoalStatus::Active => "/goal edit, /goal pause, /goal clear",
+        GoalStatus::Active => "/goal edit, /goal pause, /goal resume, /goal clear",
         GoalStatus::Paused | GoalStatus::Blocked | GoalStatus::UsageLimited => {
             "/goal edit, /goal resume, /goal clear"
         }

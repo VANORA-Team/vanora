@@ -2286,7 +2286,8 @@ impl AgentSession {
             .tool_workspace
             .local_root()
             .map(crate::runtime::goal_files::GoalFiles::new);
-        self.goal.apply_session_action(
+        let already_active = self.goal.active().is_some();
+        let mut result = self.goal.apply_session_action(
             input,
             files.as_ref(),
             self.permission.plan.is_active(),
@@ -2300,7 +2301,14 @@ impl AgentSession {
                 )?;
                 Ok(())
             },
-        )
+        )?;
+        if already_active
+            && input["action"] == "resume"
+            && let Some(active) = result.goal.active()
+        {
+            result.message = format!("Continuing goal #{}: {}", active.id, active.title);
+        }
+        Ok(result)
     }
 
     /// Return this conversation's serializable TODO list.

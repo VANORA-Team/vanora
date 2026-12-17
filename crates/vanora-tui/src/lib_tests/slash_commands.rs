@@ -1259,7 +1259,7 @@ fn goal_summary_is_visible_in_chat_while_idle_and_streaming() {
         "Status: active",
         "Objective: Ship /goal",
         "Tokens used:",
-        "Commands: /goal edit, /goal pause, /goal clear",
+        "Commands: /goal edit, /goal pause, /goal resume, /goal clear",
     ] {
         assert!(visible.contains(expected), "{visible}");
     }

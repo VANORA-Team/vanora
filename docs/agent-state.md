@@ -66,7 +66,8 @@ Provider failures follow the session retry policy:
   a missing model selection), set `blocked`.
 - Interrupting an active goal sets `paused`.
 - If an active goal is waiting for an automatic retry, `/goal resume` retries
-  immediately. It leaves a request already in progress alone.
+  immediately. If the session is idle, the command starts a continuation.
+  It leaves a request already in progress alone.
 
 ## TODO checklist
 
