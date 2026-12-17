@@ -34,11 +34,17 @@ struct PendingQueue {
 }
 
 impl PendingQueue {
+    // An addressed completion requires its own run, even if an unrelated
+    // prompt is already consuming ordinary steering and follow-ups.
+    fn has_steerable_background(&self) -> bool {
+        self.background_input.iter().any(BackgroundInput::can_steer)
+    }
+
     fn has_ready_input(&self) -> bool {
         !self.drain_suspended
             && (!self.steering.is_empty()
                 || !self.follow_up.is_empty()
-                || !self.background_input.is_empty())
+                || self.has_steerable_background())
     }
 
     fn push(&mut self, behavior: PromptBehavior, input: QueuedInput) {
@@ -176,6 +182,11 @@ pub enum BackgroundInput {
         author: Option<crate::protocol::MessageAuthor>,
     },
     Notification(String),
+    /// Only a host-observed worker completion can carry an isolated prompt's origin.
+    SubagentCompleted {
+        text: String,
+        submission_ref: String,
+    },
     ProcessCompleted {
         session_id: String,
         exit_code: Option<i32>,
@@ -187,6 +198,10 @@ pub enum BackgroundInput {
 }
 
 impl BackgroundInput {
+    fn can_steer(&self) -> bool {
+        !matches!(self, Self::SubagentCompleted { .. })
+    }
+
     pub(crate) fn into_model_input(
         self,
         redactor: Option<&crate::runtime::privacy::SecretRedactor>,
@@ -207,7 +222,7 @@ impl BackgroundInput {
                     intent: crate::protocol::MessageIntent::Command,
                 });
             }
-            Self::Notification(text) => redact(text),
+            Self::Notification(text) | Self::SubagentCompleted { text, .. } => redact(text),
             Self::ProcessCompleted {
                 session_id,
                 exit_code,
@@ -1122,7 +1137,7 @@ impl AgentQueueHandle {
                 // follow-ups that must still wait for the current work to end.
                 let (behavior, mode) = if allow_follow_up
                     && state.steering.is_empty()
-                    && state.background_input.is_empty()
+                    && !state.has_steerable_background()
                 {
                     (PromptBehavior::FollowUp, state.follow_up_mode)
                 } else {
@@ -1207,7 +1222,12 @@ impl AgentQueueHandle {
                     if cancellation.is_cancelled() || state.drain_suspended {
                         return Ok(delivered);
                     }
-                    std::mem::take(&mut state.background_input)
+                    let (steerable, addressed): (VecDeque<_>, VecDeque<_>) =
+                        std::mem::take(&mut state.background_input)
+                            .into_iter()
+                            .partition(BackgroundInput::can_steer);
+                    state.background_input = addressed;
+                    steerable
                 };
                 if !background.is_empty() {
                     delivered.extend(background.into_iter().filter_map(|input| {
@@ -1389,6 +1409,15 @@ mod tests {
             queue.next_background_input().await,
             BackgroundInput::Notification("background result".to_owned())
         );
+        // An unrelated prompt may run while a worker is finishing. Its
+        // steering drain cannot claim a completion addressed to another chat.
+        queue
+            .background_sender()
+            .unwrap()
+            .send(BackgroundInput::SubagentCompleted {
+                text: "private report".into(),
+                submission_ref: "original submission".into(),
+            })?;
         for text in ["earlier steering", "later follow-up"] {
             let drained = queue
                 .take_inputs_for_turn(true, None, &cancellation, None, |_| None)
@@ -1397,6 +1426,9 @@ mod tests {
             assert_eq!(drained[0].text, text);
         }
         assert!(!queue.has_pending());
+        assert!(
+            matches!(queue.next_background_input().await, BackgroundInput::SubagentCompleted{submission_ref,..} if submission_ref=="original submission")
+        );
         Ok(())
     }
 

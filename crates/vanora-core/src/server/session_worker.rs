@@ -618,10 +618,13 @@ pub(crate) async fn run_worker(
         } else {
             &interaction_client
         };
-        // Only a submitted prompt attributes interactions; goal continuations,
-        // background input, and compactions must not inherit a stale prompt ID.
+        // A worker completion inherits only its own submission, never the latest prompt.
         let submission_ref = match &run {
             RunInput::Prompt { submission_ref, .. } => submission_ref.as_deref(),
+            RunInput::Background(crate::runtime::BackgroundInput::SubagentCompleted {
+                submission_ref,
+                ..
+            }) => Some(submission_ref.as_str()),
             RunInput::GoalContinuation { .. } | RunInput::Background(_) => None,
         };
         agent.set_interaction_client(
@@ -1448,7 +1451,11 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         .acquire()
         .await
         .expect("operation gate is never closed");
-    let isolated = matches!(&run, RunInput::Prompt { isolated: true, .. });
+    let isolated = matches!(
+        &run,
+        RunInput::Prompt { isolated: true, .. }
+            | RunInput::Background(crate::runtime::BackgroundInput::SubagentCompleted { .. })
+    );
     let retrying = matches!(
         &run,
         RunInput::Prompt {
@@ -1474,6 +1481,15 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
             submission_ref.filter(|_| isolated),
         ),
         RunInput::GoalContinuation { .. } => (SessionPrompt::Goal, None, None, None),
+        RunInput::Background(crate::runtime::BackgroundInput::SubagentCompleted {
+            text,
+            submission_ref,
+        }) => (
+            SessionPrompt::Background(crate::runtime::BackgroundInput::Notification(text)),
+            Some(Uuid::new_v4().to_string()),
+            None,
+            Some(submission_ref),
+        ),
         RunInput::Background(text) => (SessionPrompt::Background(text), None, None, None),
     };
     let run_id = Uuid::new_v4().to_string();

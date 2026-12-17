@@ -51,9 +51,9 @@ use self::{
 #[cfg(test)]
 use crate::runtime::subagents::discover_agent_catalog;
 use crate::runtime::{
-    AgentEvent, AgentQueueHandle, AgentScope, CancellationToken, GoalState, InteractionClient,
-    InteractionKind, InteractionResponse, PermissionDecision, PermissionMode, PlanDecision,
-    PromptBehavior, SubagentConfig, TodoState,
+    AgentEvent, AgentQueueHandle, AgentScope, BackgroundInput, CancellationToken, GoalState,
+    InteractionClient, InteractionKind, InteractionResponse, PermissionDecision, PermissionMode,
+    PlanDecision, PromptBehavior, SubagentConfig, TodoState,
     action_review::{ActionReview, Origin, PendingRead},
     agent::RunPromptOutcome,
     html_preview::{self, PreviewPublisher},
@@ -2454,6 +2454,11 @@ async fn run_subagents(
     if (action == Some("start") || recovering) && background {
         let manager = background_subagents
             .context("background subagent lifecycle is unavailable in this agent")?;
+        // Read the private origin before the client moves into the dispatch
+        // closures. Only an isolated prompt stamps one, from its envelope.
+        let completion_origin = interaction
+            .and_then(InteractionClient::submission_ref)
+            .map(str::to_owned);
         let interaction = interaction.map(InteractionClient::for_background);
         let exclusive = recovering
             && executable.iter().any(|task| {
@@ -2546,11 +2551,21 @@ async fn run_subagents(
         let mut content = format!(
             "{verb} background subagent task {task_id} ({task_count} task(s)). The taskId identifies this run for task_get (progress and result), send_message (input) and task_stop (cancellation)."
         );
-        if let Some(target) = queue.and_then(AgentQueueHandle::background_sender)
-            && target.watch(subagent_completion(manager.subscribe(), task_id))
-        {
-            content.push(' ');
-            content.push_str(BACKGROUND_COMPLETION_GUIDANCE);
+        if let Some(target) = queue.and_then(AgentQueueHandle::background_sender) {
+            let completion = subagent_completion(manager.subscribe(), task_id);
+            if target.watch(async move {
+                let text = completion.await?;
+                Some(match completion_origin {
+                    Some(submission_ref) => BackgroundInput::SubagentCompleted {
+                        text,
+                        submission_ref,
+                    },
+                    None => BackgroundInput::Notification(text),
+                })
+            }) {
+                content.push(' ');
+                content.push_str(BACKGROUND_COMPLETION_GUIDANCE);
+            }
         }
         if let Some(warning) = &owns_warning {
             content.push_str("\n\n");
@@ -2913,7 +2928,7 @@ fn run_team_task_tool(
 async fn subagent_completion(
     mut runs: tokio::sync::watch::Receiver<Vec<BackgroundSubagentSnapshot>>,
     task_id: String,
-) -> Option<crate::runtime::BackgroundInput> {
+) -> Option<String> {
     let (dispatch, child) = subagent_target(&task_id).ok()?;
     loop {
         {
@@ -2925,9 +2940,10 @@ async fn subagent_completion(
             };
             if status.is_terminal() {
                 let snapshot = snapshot.clone().into_subagent(child).ok()?;
-                return Some(crate::runtime::BackgroundInput::Notification(limit_output(
-                    format_background_snapshot(&snapshot, true),
-                )));
+                // The queue route decides how this text is delivered: as an
+                // ordinary notification, or attributed to the isolated prompt
+                // that started the subagent.
+                return Some(limit_output(format_background_snapshot(&snapshot, true)));
             }
         }
         runs.changed().await.ok()?;

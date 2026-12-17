@@ -217,6 +217,15 @@ impl InteractionClient {
         self
     }
 
+    /// Return the submission reference stamped on this client, when any.
+    ///
+    /// Only a run started by an isolated submission has one. Read-only for the
+    /// caller: the value is set once by the Host from the request envelope and
+    /// is never derived from conversation content or user-supplied identifiers.
+    pub(crate) fn submission_ref(&self) -> Option<&str> {
+        self.submission_ref.as_deref()
+    }
+
     pub(crate) fn attach_queue(mut self, queue: AgentQueueHandle) -> Self {
         self.queue = Some(queue);
         self
