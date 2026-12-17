@@ -3892,3 +3892,94 @@ async fn json_admin_subcommands_cover_auth_plugin_trust_sandbox_and_im_setup() {
     assert_eq!(save_json["ok"], true);
     assert_eq!(save_json["created"], true);
 }
+
+// The other setup commands never launch an adapter. Pairing exercises both directions of
+// the channel protocol with only the Vanora binary and a local Bot API endpoint.
+#[tokio::test]
+async fn telegram_pairing_receives_and_confirms_a_dm_in_process() {
+    use axum::{Json, Router, routing::post};
+
+    let project = TestProject::new();
+    // A stale executable must not be able to intercept credentials for an internal platform.
+    let plugins = project.1.join(".vanora/im/plugins");
+    fs::create_dir_all(&plugins).unwrap();
+    fs::write(
+        plugins.join(format!(
+            "vanora-channel-telegram{}",
+            std::env::consts::EXE_SUFFIX
+        )),
+        b"stale",
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let input = json!({
+        "telegramUsername": "test_bot",
+        "values": {
+            "TELEGRAM_BOT_TOKEN": "123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw",
+            "TELEGRAM_API_BASE": format!("http://{}", listener.local_addr().unwrap()),
+        }
+    });
+    let mut child = tokio::process::Command::from(project.binary_command())
+        .args(["im-setup", "pair", "telegram"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{input}\n").as_bytes())
+        .await
+        .unwrap();
+    let mut events = BufReader::new(child.stdout.take().unwrap()).lines();
+    let first = events.next_line().await.unwrap().unwrap();
+    let code = serde_json::from_str::<Value>(&first).unwrap()["code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (sent, mut replies) = tokio::sync::mpsc::unbounded_channel();
+    let api = Router::new()
+        .route(
+            "/{bot}/getMe",
+            post(|| async { Json(json!({"ok": true, "result": {"id": 1}})) }),
+        )
+        .route(
+            "/{bot}/getUpdates",
+            post(move |Json(request): Json<Value>| async move {
+                if request["offset"].as_i64().unwrap_or_default() > 0 {
+                    return std::future::pending().await;
+                }
+                Json(json!({"ok": true, "result": [{"update_id": 1, "message": {
+                    "message_id": 1, "text": code, "from": {"id": 42},
+                    "chat": {"id": 42, "type": "private"}
+                }}]}))
+            }),
+        )
+        .route(
+            "/{bot}/sendMessage",
+            post(move |Json(body): Json<Value>| async move {
+                sent.send(body).unwrap();
+                Json(json!({"ok": true, "result": {"message_id": 2}}))
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let mut output = Vec::new();
+    while let Some(line) = events.next_line().await.unwrap() {
+        output.push(serde_json::from_str::<Value>(&line).unwrap());
+    }
+    let status = child.wait().await.unwrap();
+    server.abort();
+    let _ = server.await;
+    assert!(status.success(), "{output:?}");
+    assert!(
+        output
+            .iter()
+            .any(|e| e["type"] == "paired" && e["owner"] == "telegram:42"),
+        "{output:?}"
+    );
+    let reply = replies.try_recv().expect("confirmation sent to the owner");
+    assert_eq!(reply["chat_id"].as_str(), Some("42"));
+    assert!(reply["text"].as_str().is_some_and(|text| !text.is_empty()));
+}

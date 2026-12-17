@@ -1,5 +1,9 @@
 # IM channel plugin examples
 
+Vanora includes basic private text chat. Use `/im` to configure it directly.
+Choose one of these plugins for features such as groups, attachments, or
+streaming edits.
+
 Each example builds an independent executable that connects a chat platform
 to the Vanora IM bridge using the `vanora_plugin_sdk::channel` protocol.
 
@@ -28,8 +32,10 @@ On Windows, copy the emitted `.exe` from `examples/target/release/` into
 `%USERPROFILE%\.vanora\im\plugins\`. You can also place the plugin in the
 same directory as the Vanora executable on any platform.
 
-Open the TUI and use the matching `/im` command to configure and pair the
-bot. For a standalone bridge or manual configuration, see the
+Use the matching `/im` command to pair the bot. The wizard saves a built-in
+account. To run the standalone plugin, replace the channel's `"adapter"` field
+in `~/.vanora/im.json` with `"command": ["/absolute/path/to/vanora-channel-telegram"]`
+using the path to your installed executable. Restart the bridge. See the
 [IM bridge documentation](../../../docs/im.md).
 
 ## Selecting a native adapter through an ordinary plugin
@@ -61,5 +67,4 @@ selected channel in `im.json`, provide the bot's credentials in that channel's
 `env`, and restart the bridge. `--agent-dir` must match for install and launch.
 See [packaged adapters](../../../docs/im.md#packaged-adapters) for the trust
 and environment rules, and [package setup guides](../../../docs/im.md#package-setup-guides)
-for the guide text rules. `"adapter": "telegram"` and `/im telegram` still
-work with the legacy binary installation.
+for the guide text rules.

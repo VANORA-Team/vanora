@@ -15,9 +15,9 @@ use std::{
 
 use crate::im::channel::{
     ActionOptions, AdapterNotice, AdapterRecord, BridgeRecord, ChatRef, Document, HelloOk,
-    MAX_RECORD_BYTES, MessageEvent, PROTOCOL_VERSION, PostAction, RecordReader,
-    codec::write_record, validate_hello,
+    MessageEvent, PROTOCOL_VERSION, PostAction, validate_hello,
 };
+use crate::im::{native, supervisor::Connection};
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -125,28 +125,46 @@ pub struct Probe {
     task: JoinHandle<()>,
 }
 
+enum Source {
+    BuiltIn(Box<native::Session>),
+    External(OsString, Vec<OsString>),
+}
+
 impl Probe {
-    /// Run an installed channel plugin using the same resolution as the bridge.
+    /// Pair a built-in account directly, or launch a custom adapter by ID.
     pub fn adapter(adapter: &str, env: BTreeMap<String, String>) -> Result<Self> {
-        let program = crate::im::config::adapter_program(adapter)?;
-        Ok(Self::spawn(program.into_os_string(), Vec::new(), env))
+        Self::named(adapter, env, None)
     }
 
-    /// Run an installed channel plugin bound to a specific pairing code so the
-    /// probe enforces exact code matching, cooldown, attempt caps, and
-    /// immediate stop on match.
+    /// Like [`Self::adapter`], enforcing the pairing gate in the probe.
     pub fn adapter_for_pairing(
         adapter: &str,
         env: BTreeMap<String, String>,
         code: impl Into<String>,
     ) -> Result<Self> {
-        let program = crate::im::config::adapter_program(adapter)?;
-        Ok(Self::spawn_for_pairing(
-            program.into_os_string(),
-            Vec::new(),
-            env,
-            code,
-        ))
+        Self::named(adapter, env, Some(PairingGate::new(code)))
+    }
+
+    fn named(id: &str, env: BTreeMap<String, String>, gate: Option<PairingGate>) -> Result<Self> {
+        let source = if native::supported(id) {
+            let mut account = native::Session::open(id, |key| {
+                env.get(key).cloned().or_else(|| {
+                    if is_sensitive_inherited_env(key) {
+                        None
+                    } else {
+                        std::env::var(key).ok()
+                    }
+                })
+            })?;
+            account.start()?;
+            Source::BuiltIn(Box::new(account))
+        } else {
+            Source::External(
+                crate::im::config::adapter_program(id)?.into_os_string(),
+                Vec::new(),
+            )
+        };
+        Ok(Self::spawn_inner(source, env, gate))
     }
 
     /// Run `program` with `arguments` as an adapter, with `env` added to the
@@ -157,7 +175,7 @@ impl Probe {
         arguments: Vec<OsString>,
         env: BTreeMap<String, String>,
     ) -> Self {
-        Self::spawn_inner(program, arguments, env, None)
+        Self::spawn_inner(Source::External(program, arguments), env, None)
     }
 
     /// Like [`Self::spawn`], enforcing [`PairingGate`] inside the probe.
@@ -167,19 +185,36 @@ impl Probe {
         env: BTreeMap<String, String>,
         code: impl Into<String>,
     ) -> Self {
-        Self::spawn_inner(program, arguments, env, Some(PairingGate::new(code)))
+        Self::spawn_inner(
+            Source::External(program, arguments),
+            env,
+            Some(PairingGate::new(code)),
+        )
     }
 
     fn spawn_inner(
-        program: OsString,
-        arguments: Vec<OsString>,
+        source: Source,
         env: BTreeMap<String, String>,
         gate: Option<PairingGate>,
     ) -> Self {
         let (events_tx, events) = mpsc::unbounded_channel();
         let (posts, posts_rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
-            let result = drive(program, arguments, env, gate, &events_tx, posts_rx).await;
+            let result = match source {
+                Source::External(program, arguments) => {
+                    drive(program, arguments, env, gate, &events_tx, posts_rx).await
+                }
+                Source::BuiltIn(session) => {
+                    let _ = events_tx.send(ProbeEvent::Ready {
+                        instance: session.hello.instance.clone(),
+                        account: None,
+                    });
+                    let mut connection = Connection::BuiltIn(session);
+                    let result = serve(&mut connection, gate, &events_tx, posts_rx).await;
+                    connection.close().await;
+                    result
+                }
+            };
             let _ = events_tx.send(ProbeEvent::Stopped(
                 result.err().map(|error| format!("{error:#}")),
             ));
@@ -211,7 +246,6 @@ impl Probe {
 
 impl Drop for Probe {
     fn drop(&mut self) {
-        // The child process is killed when the aborted task drops it.
         self.task.abort();
     }
 }
@@ -222,7 +256,7 @@ async fn drive(
     env: BTreeMap<String, String>,
     gate: Option<PairingGate>,
     events: &mpsc::UnboundedSender<ProbeEvent>,
-    mut posts: mpsc::UnboundedReceiver<(ChatRef, String)>,
+    posts: mpsc::UnboundedReceiver<(ChatRef, String)>,
 ) -> Result<()> {
     let spool_dir = create_probe_spool_dir()?;
     let inherited_keys: Vec<OsString> = std::env::vars_os().map(|(key, _)| key).collect();
@@ -230,11 +264,7 @@ async fn drive(
     let mut child = command
         .spawn()
         .with_context(|| format!("start the adapter {}", program.to_string_lossy()))?;
-    let mut stdin = child.stdin.take().context("adapter stdin")?;
-    let mut stdout = RecordReader::new(
-        BufReader::new(child.stdout.take().context("adapter stdout")?),
-        MAX_RECORD_BYTES,
-    );
+    let mut connection = Connection::external(&mut child)?;
     let stderr = child.stderr.take().context("adapter stderr")?;
     let log_events = events.clone();
     let mut stderr_task = tokio::spawn(async move {
@@ -247,7 +277,7 @@ async fn drive(
     });
 
     let handshake = async {
-        let hello = match timeout(HANDSHAKE_TIMEOUT, stdout.next_json::<AdapterRecord>()).await {
+        let hello = match timeout(HANDSHAKE_TIMEOUT, connection.next()).await {
             Ok(Ok(Some(AdapterRecord::Hello(hello)))) => hello,
             Ok(Ok(Some(other))) => bail!("the adapter sent {other:?} before its hello record"),
             Ok(Ok(None)) => bail!("the adapter stopped before it was ready"),
@@ -258,9 +288,8 @@ async fn drive(
             ),
         };
         validate_hello(&hello).context("adapter handshake")?;
-        write_record(
-            &mut stdin,
-            &BridgeRecord::HelloOk(HelloOk {
+        connection
+            .send(BridgeRecord::HelloOk(HelloOk {
                 protocol: PROTOCOL_VERSION,
                 durable_inbound: false,
                 bridge: format!("vanora-setup/{}", env!("CARGO_PKG_VERSION")),
@@ -269,10 +298,9 @@ async fn drive(
                 // Pairing needs the messages of a sender who is not an owner
                 // yet, so the adapter must forward everything.
                 allowed_senders: None,
-            }),
-        )
-        .await
-        .context("write hello_ok")?;
+            }))
+            .await
+            .context("write hello_ok")?;
         let _ = events.send(ProbeEvent::Ready {
             instance: hello.instance,
             account: hello.account,
@@ -280,10 +308,10 @@ async fn drive(
         Ok(())
     };
     let outcome = match handshake.await {
-        Ok(()) => serve(&mut stdin, &mut stdout, gate, events, &mut posts).await,
+        Ok(()) => serve(&mut connection, gate, events, posts).await,
         Err(error) => Err(error),
     };
-    drop(stdin);
+    drop(connection);
     // An adapter that failed usually explains why on standard error; wait for
     // those lines before reporting the stop.
     let status = match outcome {
@@ -359,16 +387,12 @@ fn is_blocked_explicit_env(key: &str) -> bool {
         .any(|prefix| upper.starts_with(prefix))
 }
 
-async fn serve<R>(
-    stdin: &mut tokio::process::ChildStdin,
-    stdout: &mut RecordReader<R>,
+async fn serve(
+    connection: &mut Connection,
     mut gate: Option<PairingGate>,
     events: &mpsc::UnboundedSender<ProbeEvent>,
-    posts: &mut mpsc::UnboundedReceiver<(ChatRef, String)>,
-) -> Result<()>
-where
-    R: tokio::io::AsyncBufRead + Unpin,
-{
+    mut posts: mpsc::UnboundedReceiver<(ChatRef, String)>,
+) -> Result<()> {
     let mut sequence = 0u64;
     let mut posts_open = true;
     // Once a pairing confirmation post is sent, stop forwarding messages and
@@ -390,7 +414,7 @@ where
             () = confirm_wait, if confirm_deadline.is_some() => {
                 return Ok(());
             }
-            record = stdout.next_json::<AdapterRecord>() => match record? {
+            record = connection.next() => match record? {
                 Some(AdapterRecord::Message(message)) => {
                     if confirming_id.is_some() {
                         continue;
@@ -498,7 +522,7 @@ where
                     reply_to: None,
                     options: ActionOptions::default(),
                 }));
-                write_record(stdin, &record).await.context("write to the adapter")?;
+                connection.send(record).await.context("send pairing confirmation")?;
                 confirming_id = Some(id);
                 confirm_deadline = Some(tokio::time::Instant::now() + CONFIRMATION_TIMEOUT);
             }

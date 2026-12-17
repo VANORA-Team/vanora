@@ -1,24 +1,15 @@
 # Chat IM bridge
 
-The IM bridge connects Telegram, Discord, Feishu (Lark), and WeCom chats to
-Vanora server sessions. Each chat binds to one session: messages become
-prompts, replies stream back, and approval prompts or `ask` forms arrive as
-buttons or numbered commands.
+Vanora includes private text chat for Telegram, Discord, Feishu (Lark), and
+WeCom. Run `/im` to pair your account. No separate installation is required.
+Each chat binds to a Vanora session. Send a message to run the agent, receive
+the finished reply as text, and use numbered commands to answer questions
+or approve requests. Long replies are split to fit the platform.
 
-```text
-chat platform ⇄ channel adapter ⇄ IM bridge ⇄ Vanora server ⇄ sessions
-                (child process,    (vanora im or
-                 JSON lines)        vanora serve --im)
-```
-
-Each installed channel plugin runs as a child process speaking a JSON-lines
-protocol over stdio. The bridge connects to `vanora serve` over the standard
-HTTP/WebSocket API (see [Vanora server mode](server.md)).
-
-## Install a channel plugin
-
-Build and install the adapter binary for your platform first (see
-[channel plugin examples](../examples/plugins/im/README.md)).
+The bridge runs inside `vanora serve --im` or connects to a running server
+with `vanora im` (see [Vanora server mode](server.md)). For group chats,
+streaming edits, buttons, or attachments, select a [channel plugin](#packaged-adapters)
+that supports them.
 
 ## Guided setup
 
@@ -31,7 +22,7 @@ through six steps:
 2. **Create bot:** platform-specific bot creation steps.
 3. **Credentials:** masked inputs pre-filled from `im.json` or env vars, with inline format checks.
 4. **Check:** validates credentials against the platform API (generates the Discord invite link and detects `FEISHU_BOT_OPEN_ID`).
-5. **Pair:** starts the adapter and shows a single-use 8-character code (`XXXX-XXXX`, excluding `0`, `O`, `1`, `I`). Send the exact code in a DM to the bot (group/thread messages or extra text are rejected; Telegram provides a one-tap `t.me` link). Failed attempts enforce a 2-second cooldown and lock out after 5 failures until restarted. For Feishu, Lark, and WeCom, the callback listener runs during pairing so you can save its URL immediately. Press `m` to enter a sender ID manually.
+5. **Pair:** connects to the platform and shows a single-use 8-character code (`XXXX-XXXX`, excluding `0`, `O`, `1`, `I`). Send the exact code in a DM to the bot (group/thread messages or extra text are rejected; Telegram provides a one-tap `t.me` link). Failed attempts enforce a 2-second cooldown and lock out after 5 failures until restarted. For Feishu, Lark, and WeCom, the callback listener runs during pairing so you can save its URL immediately. Press `m` to enter a sender ID manually.
 6. **Save:** store credentials in `im.json` or keep them in environment variables (backs up the previous file to `im.json.bak`, merges into existing channels/settings, and shows the start command — press `c` to copy).
 
 Click an error or press `Alt+C` to select it, then `Ctrl+X` to copy the full
@@ -133,7 +124,7 @@ Full example: [`examples/im/im.json`](../examples/im/im.json).
 | Field | Meaning |
 | --- | --- |
 | `owners` | Required. Exact `instance:sender_id` entries allowed to administer and drive the bot. |
-| `channels` | Required. Adapter process entries (at least one enabled). |
+| `channels` | Required. Chat accounts (at least one enabled). |
 | `server` | `url` plus `token` or `tokenEnv`. Required for `vanora im`; `vanora serve --im` reads only `url`. |
 | `state` | SQLite state path (default `~/.vanora/im/state.sqlite`); attachments download to `spool/` alongside it. |
 | `locale` | Locale tag forwarded in `hello_ok` (default `en`) for custom adapters; bridge prompts are in English. |
@@ -145,11 +136,11 @@ Channel entry fields:
 | Field | Meaning |
 | --- | --- |
 | `name` | Unique name for logs and the spool directory. |
-| `adapter` | Installed plugin ID (`[a-z0-9-]+`), e.g. `telegram`, `discord`, `feishu`, `wecom`. Prefix it with `plugin:` to run an installed plugin package instead of a native binary. |
+| `adapter` | Use `telegram`, `discord`, `feishu` (also for Lark), or `wecom` for built-in chat. Other IDs select external adapters. Use `plugin:<id>` for an installed package. |
 | `command` | Alternative to `adapter`: explicit executable and arguments. |
 | `presentationService` | Optional service from an enabled Vanora plugin to replace this instance's final reply markdown. Omit it for native rendering. |
 | `behaviorService` | Optional service from an enabled Vanora plugin to customize live replies, prefer numbered interactions, add command aliases, or narrow group input to side chat. |
-| `env` | Extra environment variables for the adapter process. |
+| `env` | Platform credentials and settings for this account. |
 | `enabled` | Default `true`. |
 | `inheritEnv` | Default `true`. `false` limits the adapter to `env` plus a minimal base environment. |
 
@@ -167,8 +158,10 @@ Only enabled, unmodified packages in the user agent directory are used.
 Vanora checks the package again when restarting a failed adapter. A missing,
 disabled, or changed package causes an error, not a fallback to an executable
 with a similar name. Restart the bridge to apply configuration or package
-changes to an already running adapter. Legacy `adapter` IDs and `command`
-entries keep their existing behavior.
+changes to an already running adapter. The four built-in names always use direct text
+chat, even when a same-named executable is installed. If you previously used
+one of these names for a standalone adapter, replace `adapter` with `command`
+pointing to its executable to retain its extended features.
 
 A packaged adapter runs native code with the bridge user's permissions. Only
 select packages you trust. Set platform credentials in that channel's `env`:
@@ -182,12 +175,11 @@ Owner entries use `<instance>:<sender_id>` (numeric user ID on Telegram/Discord,
 your ID:
 
 ```text
-vanora channel: ignoring message from 123456789 on telegram: not an owner
+vanora im: ignoring message from 123456789 on telegram: not an owner or group member
 ```
 
-(Adapters that forward all messages, such as WeCom, log with `vanora im:`.)
-Telegram, Discord, and Feishu drop non-owner messages before downloading
-attachments. Override the instance name with `*_INSTANCE` to run multiple bots
+The Telegram, Discord, and Feishu plugins may filter non-owners before
+downloading attachments and log with `vanora channel:`. Override the instance name with `*_INSTANCE` to run multiple bots
 of the same platform in one bridge. Each connected adapter must report a unique
 instance ID, even when its configured `name` already differs.
 
@@ -276,13 +268,13 @@ restart within the server's idempotency window.
 
 ## Multi-user group chats
 
-Configure `groups` in `~/.vanora/im.json` for shared group sessions with
+Select a group-capable adapter and configure `groups` in `~/.vanora/im.json` for shared sessions with
 server-enforced member roles and owner control:
 
 ```json
 {
   "owners": ["telegram:123456789"],
-  "channels": [{ "name": "telegram", "adapter": "telegram" }],
+  "channels": [{ "name": "telegram", "adapter": "plugin:vanora-telegram-adapter" }],
   "groups": [
     {
       "channel": "telegram",
@@ -333,8 +325,9 @@ Create a bot via BotFather. In groups, disable privacy mode or mention the bot.
 
 ### Discord
 
-Create a bot user and enable the **Message Content** privileged intent
-(required for the gateway connection).
+Create a bot user and invite it to a shared server. Direct messages work
+without the **Message Content** privileged intent. Enable that intent for
+the Discord plugin if you want to use server channels.
 
 Discord REST requests and secure gateway connections use the operating system's
 trusted CAs and the bundled WebPKI roots.
@@ -349,8 +342,9 @@ trusted CAs and the bundled WebPKI roots.
 ### Feishu / Lark
 
 Create a custom app with bot capability and HTTP event callbacks pointing to
-`https://<public-host>/feishu/event` (forwarded to `FEISHU_LISTEN`). Replies
-stream by editing interactive cards.
+`https://<public-host>/feishu/event` (forwarded to `FEISHU_LISTEN`). Set the
+verification token or encrypt key to authenticate callbacks. The Feishu plugin
+also supports streaming by editing interactive cards.
 
 | Variable | Meaning |
 | --- | --- |
@@ -389,7 +383,7 @@ updating an adapter that used `vanora_im::channel`, switch its import to
 `vanora_plugin_sdk::channel`. The stdio protocol itself is unchanged.
 See the [native channel adapter examples](../examples/plugins/im/README.md).
 
-Install binaries as `vanora-channel-<id>` (`.exe` on Windows) in
+For custom IDs, install binaries as `vanora-channel-<id>` (`.exe` on Windows) in
 `~/.vanora/im/plugins/` (checked first) or beside the `vanora` executable, or
 point `command` at an explicit path.
 
@@ -407,7 +401,7 @@ message.
 - Exited adapters restart with backoff and must report the same instance name.
 - Outbound posts and edits persist in SQLite until acknowledged and retry after
   a crash using adapter rate limits (coalescing to the latest edit per message).
-- Streaming edits the posted message at the adapter's declared pace, or posts a
-  placeholder followed by the final reply on platforms without edit support.
+- Built-in chat sends the final text. Plugins can stream by editing messages
+  or post a placeholder followed by the final reply.
 - Long messages split using the adapter's text unit, repeating code fences when
   space permits.

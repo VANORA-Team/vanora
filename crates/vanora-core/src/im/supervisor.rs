@@ -1,4 +1,4 @@
-//! Adapter process supervision and action correlation.
+//! Chat connection supervision and action correlation.
 
 use std::{
     collections::HashMap,
@@ -95,7 +95,7 @@ pub struct InboundRecord {
     pub record: AdapterRecord,
 }
 
-/// A connected adapter process.
+/// A connected chat account.
 #[derive(Debug)]
 pub struct Channel {
     pub name: String,
@@ -112,6 +112,7 @@ pub struct Channel {
 /// State the supervisor task updates and the bridge reads.
 #[derive(Debug, Default)]
 struct ChannelShared {
+    builtin: bool,
     /// The instance of the first handshake. A restarted adapter must keep it,
     /// because bindings, owners, and the outbox are keyed by it.
     instance: OnceLock<String>,
@@ -147,6 +148,10 @@ struct ChannelRuntime {
 }
 
 impl Channel {
+    pub(crate) fn is_builtin(&self) -> bool {
+        self.shared.builtin
+    }
+
     /// The capabilities the running adapter process declared. They can change
     /// when a restarted adapter declares different limits.
     pub fn current_capabilities(&self) -> Capabilities {
@@ -276,7 +281,13 @@ pub(crate) async fn spawn_channels_with_extra_secrets(
         create_private_dir(&spool_dir)?;
         let (outbound, outbound_rx) = mpsc::channel(OUTBOUND_CAPACITY);
         let (ready, ready_rx) = oneshot::channel();
-        let shared = Arc::new(ChannelShared::default());
+        let shared = Arc::new(ChannelShared {
+            builtin: channel
+                .adapter
+                .as_deref()
+                .is_some_and(super::native::supported),
+            ..Default::default()
+        });
         let runtime = ChannelRuntime {
             shared: shared.clone(),
             config: channel.clone(),
@@ -465,6 +476,47 @@ async fn channel_task(
     }
 }
 
+/// Built-in accounts exchange typed messages in memory. Only external programs use pipes.
+pub(super) enum Connection {
+    BuiltIn(Box<super::native::Session>),
+    External {
+        stdin: tokio::process::ChildStdin,
+        stdout: RecordReader<BufReader<tokio::process::ChildStdout>>,
+    },
+}
+
+impl Connection {
+    pub fn external(child: &mut tokio::process::Child) -> Result<Self> {
+        Ok(Self::External {
+            stdin: child.stdin.take().context("adapter stdin")?,
+            stdout: RecordReader::new(
+                BufReader::new(child.stdout.take().context("adapter stdout")?),
+                MAX_RECORD_BYTES,
+            ),
+        })
+    }
+
+    pub async fn close(self) {
+        if let Self::BuiltIn(mut session) = self {
+            session.close().await;
+        }
+    }
+
+    pub async fn next(&mut self) -> Result<Option<AdapterRecord>> {
+        match self {
+            Self::BuiltIn(account) => account.next().await,
+            Self::External { stdout, .. } => stdout.next_json().await,
+        }
+    }
+
+    pub async fn send(&mut self, record: BridgeRecord) -> Result<()> {
+        match self {
+            Self::BuiltIn(account) => account.send(record),
+            Self::External { stdin, .. } => write_record(stdin, &record).await,
+        }
+    }
+}
+
 async fn connect_once(
     runtime: &ChannelRuntime,
     inbound: &mpsc::Sender<InboundRecord>,
@@ -472,56 +524,85 @@ async fn connect_once(
     shutdown: &mut watch::Receiver<bool>,
     ready: &mut Option<oneshot::Sender<Result<(String, Capabilities)>>>,
 ) -> ConnectOutcome {
-    let program = match adapter_program(runtime).await {
-        Ok(program) => program,
-        // A missing or disabled plugin package is a configuration failure:
-        // retrying cannot install it, and no fallback adapter is started.
-        Err(error) => return ConnectOutcome::Fatal(error),
-    };
-    let mut command = build_command(runtime, &program);
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true);
-    let mut child = match command
-        .spawn()
-        .with_context(|| format!("start adapter {:?}", runtime.config.name))
+    // Retain the verified package snapshot until its process stops.
+    let program;
+    let mut child = None;
+    let (mut connection, hello) = if let Some(id) = runtime
+        .config
+        .adapter
+        .as_deref()
+        .filter(|id| super::native::supported(id))
     {
-        Ok(child) => child,
-        Err(error) => return ConnectOutcome::Reconnect(Some(error)),
-    };
-    let Some(mut stdin) = child.stdin.take() else {
-        return ConnectOutcome::Reconnect(Some(anyhow!("adapter stdin")));
-    };
-    let Some(child_stdout) = child.stdout.take() else {
-        return ConnectOutcome::Reconnect(Some(anyhow!("adapter stdout")));
-    };
-    // The read below races outbound actions in `select!`; the record reader
-    // keeps a partly read record when another branch wins.
-    let mut stdout = RecordReader::new(BufReader::new(child_stdout), MAX_RECORD_BYTES);
-
-    let hello = match timeout(HANDSHAKE_TIMEOUT, stdout.next_json::<AdapterRecord>()).await {
-        Ok(Ok(Some(AdapterRecord::Hello(hello)))) => hello,
-        Ok(Ok(Some(other))) => {
-            return ConnectOutcome::Reconnect(Some(anyhow!(
-                "adapter sent {other:?} before its hello record"
-            )));
-        }
-        Ok(Ok(None)) => {
-            return ConnectOutcome::Reconnect(Some(anyhow!(
-                "adapter closed the channel before its hello record"
-            )));
-        }
-        Ok(Err(error)) => {
-            return ConnectOutcome::Reconnect(Some(error.context("read adapter hello")));
-        }
-        Err(_) => {
-            return ConnectOutcome::Reconnect(Some(anyhow!(
-                "adapter handshake timed out after {}s",
-                HANDSHAKE_TIMEOUT.as_secs()
-            )));
-        }
+        let lookup = |key: &str| {
+            if runtime
+                .secret_env
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(key))
+            {
+                return None;
+            }
+            runtime.config.env.get(key).cloned().or_else(|| {
+                if runtime.config.inherit_env {
+                    std::env::var(key).ok()
+                } else {
+                    None
+                }
+            })
+        };
+        let account = match super::native::Session::open(id, lookup) {
+            Ok(account) => account,
+            Err(err) => return ConnectOutcome::Fatal(err),
+        };
+        let hello = account.hello.clone();
+        (Connection::BuiltIn(Box::new(account)), hello)
+    } else {
+        program = match adapter_program(runtime).await {
+            Ok(program) => program,
+            // A missing or disabled plugin package is a configuration failure:
+            // retrying cannot install it, and no fallback adapter is started.
+            Err(error) => return ConnectOutcome::Fatal(error),
+        };
+        let mut command = build_command(runtime, &program);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true);
+        let mut process = match command
+            .spawn()
+            .with_context(|| format!("start adapter {:?}", runtime.config.name))
+        {
+            Ok(child) => child,
+            Err(error) => return ConnectOutcome::Reconnect(Some(error)),
+        };
+        let mut connection = match Connection::external(&mut process) {
+            Ok(connection) => connection,
+            Err(err) => return ConnectOutcome::Reconnect(Some(err)),
+        };
+        child = Some(process);
+        let hello = match timeout(HANDSHAKE_TIMEOUT, connection.next()).await {
+            Ok(Ok(Some(AdapterRecord::Hello(hello)))) => hello,
+            Ok(Ok(Some(other))) => {
+                return ConnectOutcome::Reconnect(Some(anyhow!(
+                    "adapter sent {other:?} before its hello record"
+                )));
+            }
+            Ok(Ok(None)) => {
+                return ConnectOutcome::Reconnect(Some(anyhow!(
+                    "adapter closed the channel before its hello record"
+                )));
+            }
+            Ok(Err(error)) => {
+                return ConnectOutcome::Reconnect(Some(error.context("read adapter hello")));
+            }
+            Err(_) => {
+                return ConnectOutcome::Reconnect(Some(anyhow!(
+                    "adapter handshake timed out after {}s",
+                    HANDSHAKE_TIMEOUT.as_secs()
+                )));
+            }
+        };
+        (connection, hello)
     };
     if let Err(error) = validate_hello(&hello)
         .with_context(|| format!("adapter {:?} handshake", runtime.config.name))
@@ -570,27 +651,33 @@ async fn connect_once(
             Err(error) => return ConnectOutcome::Reconnect(Some(error)),
         }
     }
-    if let Err(error) = write_record(
-        &mut stdin,
-        &BridgeRecord::HelloOk(HelloOk {
-            protocol: PROTOCOL_VERSION,
-            durable_inbound,
-            bridge: format!("vanora/{}", env!("CARGO_PKG_VERSION")),
-            spool_dir: runtime.spool_dir.clone(),
-            locale: runtime.locale.clone(),
-            // The adapter can drop strangers' messages before downloading
-            // attachments unless multi-user groups are configured on this
-            // channel, in which case the bridge enforces owner/member policies.
-            allowed_senders: handshake_allowed_senders(
-                &runtime.owners,
-                &runtime.groups,
-                &hello.instance,
-                &runtime.config.name,
-            ),
-        }),
-    )
-    .await
-    .context("write hello_ok")
+    if let Connection::BuiltIn(session) = &mut connection
+        && let Err(err) = session.start()
+    {
+        return ConnectOutcome::Reconnect(Some(err));
+    }
+    if let Connection::External { stdin, .. } = &mut connection
+        && let Err(error) = write_record(
+            stdin,
+            &BridgeRecord::HelloOk(HelloOk {
+                protocol: PROTOCOL_VERSION,
+                durable_inbound,
+                bridge: format!("vanora/{}", env!("CARGO_PKG_VERSION")),
+                spool_dir: runtime.spool_dir.clone(),
+                locale: runtime.locale.clone(),
+                // The adapter can drop strangers' messages before downloading
+                // attachments unless multi-user groups are configured on this
+                // channel, in which case the bridge enforces owner/member policies.
+                allowed_senders: handshake_allowed_senders(
+                    &runtime.owners,
+                    &runtime.groups,
+                    &hello.instance,
+                    &runtime.config.name,
+                ),
+            }),
+        )
+        .await
+        .context("write hello_ok")
     {
         return ConnectOutcome::Reconnect(Some(error));
     }
@@ -609,7 +696,7 @@ async fn connect_once(
                     break None;
                 }
             }
-            incoming = stdout.next_json::<AdapterRecord>() => {
+            incoming = connection.next() => {
                 match incoming {
                     Ok(Some(AdapterRecord::Reply(reply))) => {
                         match in_flight.remove(&reply.reply_to) {
@@ -653,7 +740,7 @@ async fn connect_once(
                     let _ = outbound.reply.send(Err(anyhow!("bridge record has no action id")));
                     continue;
                 };
-                let write = timeout(WRITE_TIMEOUT, write_record(&mut stdin, &outbound.record)).await;
+                let write = timeout(WRITE_TIMEOUT, connection.send(outbound.record)).await;
                 match write {
                     Ok(Ok(())) => {
                         // Drop waiters that already gave up after ACTION_TIMEOUT.
@@ -686,7 +773,18 @@ async fn connect_once(
             runtime.config.name
         ))));
     }
-    drop(stdin);
+    connection.close().await;
+    let Some(mut child) = child else {
+        if shutting_down {
+            return ConnectOutcome::Shutdown;
+        }
+        if let Some(error) = &loop_error
+            && is_fatal_error_message(&error.to_string())
+        {
+            return ConnectOutcome::Fatal(anyhow!("{error:#}"));
+        }
+        return ConnectOutcome::Reconnect(loop_error);
+    };
     let status = if shutting_down {
         let _ = child.start_kill();
         child.wait().await.ok()

@@ -47,7 +47,7 @@ pub struct Callback {
 pub struct Platform {
     /// Stable key of the entry, also accepted by `/im <key>`.
     pub key: &'static str,
-    /// The channel plugin ID.
+    /// The built-in channel ID.
     pub adapter: &'static str,
     pub name: &'static str,
     /// One line shown next to the name in the platform list.
@@ -93,13 +93,13 @@ const TELEGRAM_STEPS: &[&str] = &[
     "Open Telegram and start a chat with @BotFather (https://t.me/BotFather).",
     "Send /newbot, then pick a display name and a username that ends in \"bot\".",
     "BotFather replies with a token such as 123456789:AAH…; copy the whole token.",
-    "Optional, for group chats: send /setprivacy to BotFather and choose Disable, or mention the bot in groups.",
+    "Start a private chat with the bot. Group chats require a group-capable plugin.",
 ];
 
 const DISCORD_STEPS: &[&str] = &[
     "Open https://discord.com/developers/applications and click New Application.",
     "On the Bot page, click Reset Token and copy the token.",
-    "On the same page, turn on Message Content Intent under Privileged Gateway Intents, then save.",
+    "Direct messages work without the privileged Message Content Intent.",
     "Once the token is checked, Vanora shows an invite link that adds the bot to your server.",
 ];
 
@@ -460,15 +460,10 @@ pub fn discord_bot_id(token: &str) -> Option<String> {
     (!id.is_empty() && id.chars().all(|ch| ch.is_ascii_digit())).then_some(id)
 }
 
-/// Permissions the Discord invite asks for: view channels, send messages,
-/// embed links, attach files, read message history, and send in threads.
-const DISCORD_INVITE_PERMISSIONS: u64 =
-    (1 << 10) | (1 << 11) | (1 << 14) | (1 << 15) | (1 << 16) | (1 << 38);
-
-/// The link that adds the bot to a server the user picks.
+/// A shared server lets the user DM the bot without granting guild permissions.
 pub fn discord_invite_url(application_id: &str) -> String {
     format!(
-        "https://discord.com/oauth2/authorize?client_id={application_id}&scope=bot&permissions={DISCORD_INVITE_PERMISSIONS}"
+        "https://discord.com/oauth2/authorize?client_id={application_id}&scope=bot&permissions=0"
     )
 }
 

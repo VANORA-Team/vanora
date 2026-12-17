@@ -37,6 +37,78 @@ const WAIT: Duration = Duration::from_secs(30);
 
 type ModelRequests = Arc<Mutex<Vec<Value>>>;
 
+// The echo tests inject normalized records. Exercise real polling and posting as well, so
+// a missing built-in route or accidental streaming into plain DMs cannot pass unnoticed.
+#[tokio::test]
+async fn a_builtin_telegram_chat_keeps_context_and_returns_only_finished_text() {
+    let requests = ModelRequests::default();
+    let routes = Router::new()
+        .route("/v1/chat/completions", post(scripted_sse_reply))
+        .with_state(ScriptedModelState {
+            requests: requests.clone(),
+            replies: Arc::new(Mutex::new(VecDeque::from([
+                sse_text_body("First answer"),
+                sse_text_body("Second answer"),
+            ]))),
+        });
+    let harness = Harness::start(routes, PermissionMode::default()).await;
+    let (send, updates) = mpsc::channel::<Value>(2);
+    let updates = Arc::new(tokio::sync::Mutex::new(updates));
+    let (sent, mut replies) = mpsc::unbounded_channel();
+    let api = Router::new()
+        .route(
+            "/{bot}/getUpdates",
+            post(move || async move {
+                let update = updates.lock().await.recv().await;
+                Json(json!({"ok": true, "result": [update]}))
+            }),
+        )
+        .route(
+            "/{bot}/sendMessage",
+            post(move |Json(body): Json<Value>| async move {
+                sent.send(body).unwrap();
+                Json(json!({"ok": true, "result": {"message_id": 2}}))
+            }),
+        );
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let config: ImConfig = serde_json::from_value(json!({
+        "server": {"url": harness.server_url, "token": OWNER_TOKEN},
+        "state": harness.directory.join("telegram.sqlite"),
+        "owners":["telegram:42"],
+        "channels":[{"name":"telegram", "adapter":"telegram", "inheritEnv":false, "env":{
+            "TELEGRAM_API_BASE": format!("http://{}",listener.local_addr().unwrap()),
+            "TELEGRAM_BOT_TOKEN": "test"
+        }}]
+    }))
+    .unwrap();
+    let platform = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let bridge = vanora::im::start(config, None).await.unwrap();
+    for (id, question, expected) in [
+        (1, "First question", "First answer"),
+        (2, "Continue", "Second answer"),
+    ] {
+        send.send(json!({ "update_id":id, "message": {
+            "message_id": id, "chat":{"id":42,"type":"private"}, "from":{"id":42}, "text":question
+        }}))
+        .await
+        .unwrap();
+        let response = replies.recv().await.expect("reply in the originating DM");
+        assert_eq!(response["chat_id"], "42");
+        assert_eq!(response["text"], expected);
+    }
+    bridge.stop().await;
+    platform.abort();
+    let _ = platform.await;
+    harness.stop().await;
+    let requests = requests.lock().unwrap();
+    let history = requests.last().unwrap()["messages"].as_array().unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|m| m["role"] == "assistant" && m["content"] == "First answer")
+    );
+}
+
 #[tokio::test]
 async fn a_prompt_creates_one_session_streams_and_ignores_redelivery() {
     let requests = ModelRequests::default();

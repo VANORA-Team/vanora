@@ -12,9 +12,6 @@ use super::catalog::{Platform, discord_bot_id, discord_invite_url, is_acceptable
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const DISCORD_USER_AGENT: &str = "VanoraDiscordAdapter (https://github.com/vanora, 0.1.0)";
-/// Application flags that grant the Message Content intent: the verified
-/// (`GATEWAY_MESSAGE_CONTENT`) and the unverified-app variant.
-const DISCORD_MESSAGE_CONTENT_FLAGS: u64 = (1 << 18) | (1 << 19);
 /// The longest platform message kept in an error.
 const MAX_DETAIL: usize = 240;
 
@@ -191,30 +188,16 @@ async fn verify_discord(
         .as_str()
         .map(str::to_owned)
         .or_else(|| discord_bot_id(token));
-    match send(
+    // Direct messages do not require a privileged guild intent. The application
+    // lookup is only needed to obtain the client ID for the optional invite.
+    if let Ok((200..=299, application)) = send(
         authorized(client.get(format!("{base}/applications/@me"))),
         "Discord",
     )
     .await
+        && let Some(id) = application["id"].as_str()
     {
-        Ok((status, application)) if (200..300).contains(&status) => {
-            if let Some(id) = application["id"].as_str() {
-                application_id = Some(id.to_owned());
-            }
-            let flags = application["flags"].as_u64().unwrap_or_default();
-            if flags & DISCORD_MESSAGE_CONTENT_FLAGS == 0 {
-                return Err(
-                    "Message Content Intent is off, so Discord would disconnect the bot. Turn it \
-                     on under Bot › Privileged Gateway Intents, save, and check again."
-                        .to_owned(),
-                );
-            }
-        }
-        _ => verified.notes.push(
-            "Could not read the application's intents; make sure Message Content Intent is on \
-             under Bot › Privileged Gateway Intents."
-                .to_owned(),
-        ),
+        application_id = Some(id.to_owned());
     }
     verified.discord_invite = application_id.as_deref().map(discord_invite_url);
     Ok(verified)

@@ -129,65 +129,30 @@ async fn discord_application_without_intent() -> Json<Value> {
     Json(json!({ "id": "111222333", "flags": 0 }))
 }
 
-async fn discord_application_with_intent() -> Json<Value> {
-    Json(json!({ "id": "111222333", "flags": 1 << 19 }))
-}
-
 #[tokio::test]
-async fn discord_checks_the_message_content_intent() {
+async fn discord_direct_messages_need_a_valid_bot_token_but_no_guild_permissions() {
     let platform = setup::platform("discord").expect("discord");
-
-    let without = serve(
+    let base = serve(
         Router::new()
             .route("/users/@me", get(discord_user))
             .route("/applications/@me", get(discord_application_without_intent)),
     )
     .await;
-    let error = setup::verify(
-        platform,
-        &values(&[
-            ("DISCORD_BOT_TOKEN", "good.token.value"),
-            ("DISCORD_API_BASE", &without),
-        ]),
-    )
-    .await
-    .expect_err("the intent is off");
-    assert!(error.contains("Message Content Intent"), "{error}");
-
-    let with = serve(
-        Router::new()
-            .route("/users/@me", get(discord_user))
-            .route("/applications/@me", get(discord_application_with_intent)),
-    )
-    .await;
-    let verified = setup::verify(
-        platform,
-        &values(&[
-            ("DISCORD_BOT_TOKEN", "good.token.value"),
-            ("DISCORD_API_BASE", &with),
-        ]),
-    )
-    .await
-    .expect("a working bot");
+    let credentials =
+        |token: &str| values(&[("DISCORD_BOT_TOKEN", token), ("DISCORD_API_BASE", &base)]);
+    let verified = setup::verify(platform, &credentials("good.token.value"))
+        .await
+        .expect("a DM-only bot with Message Content Intent off");
     assert_eq!(verified.identity, "vanora (Discord bot)");
+    let invite = url::Url::parse(&verified.discord_invite.unwrap()).unwrap();
+    let parameters = invite.query_pairs().collect::<BTreeMap<_, _>>();
+    assert_eq!(parameters["client_id"], "111222333");
+    assert_eq!(parameters["permissions"], "0");
     assert!(
-        verified
-            .discord_invite
-            .as_deref()
-            .is_some_and(|invite| invite.contains("client_id=111222333")),
-        "{verified:?}"
+        setup::verify(platform, &credentials("bad.token.value"))
+            .await
+            .is_err()
     );
-
-    let error = setup::verify(
-        platform,
-        &values(&[
-            ("DISCORD_BOT_TOKEN", "bad.token.value"),
-            ("DISCORD_API_BASE", &with),
-        ]),
-    )
-    .await
-    .expect_err("a rejected token");
-    assert!(error.contains("Reset Token"), "{error}");
 }
 
 async fn feishu_token(Json(body): Json<Value>) -> Json<Value> {

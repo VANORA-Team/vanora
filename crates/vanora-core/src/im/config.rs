@@ -117,12 +117,12 @@ pub struct ServerConfig {
 /// example `plugin:vanora-telegram-adapter`.
 const PLUGIN_ADAPTER_PREFIX: &str = "plugin:";
 
-/// One adapter process.
+/// One built-in chat account or external adapter.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChannelConfig {
     pub name: String,
-    /// ID of an installed channel plugin. Set this or `command`. A
+    /// Built-in platform or custom adapter ID. Set this or `command`. A
     /// `plugin:<id>` value names an installed plugin package instead of a
     /// native adapter binary.
     #[serde(default)]
@@ -350,8 +350,7 @@ impl ChannelConfig {
 
     /// The installed plugin package ID named by `plugin:<id>`, if any.
     ///
-    /// Native adapter IDs return `None` and keep resolving through
-    /// [`adapter_program`]. A packaged adapter has no native-binary fallback:
+    /// Built-in and standalone adapter IDs return `None`. A packaged adapter has no fallback:
     /// when its package is missing or disabled, the channel must not start.
     pub(crate) fn packaged_adapter(&self) -> Option<&str> {
         self.adapter
@@ -359,7 +358,7 @@ impl ChannelConfig {
             .and_then(|adapter| adapter.strip_prefix(PLUGIN_ADAPTER_PREFIX))
     }
 
-    /// Resolve a legacy adapter's program and arguments. Packaged adapters
+    /// Resolve an external adapter's program and arguments. Packaged adapters
     /// need the supervisor to hold their verified package snapshot alive.
     pub fn program(&self) -> Result<(OsString, Vec<OsString>)> {
         if let Some(id) = self.packaged_adapter() {

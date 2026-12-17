@@ -502,12 +502,6 @@ impl ImSetupUi {
 
     fn start_check(&mut self) {
         let platform = self.platform();
-        if let Err(error) = vanora_core::im::config::adapter_program(platform.adapter) {
-            self.step = Step::CheckFailed {
-                message: sanitize_terminal_text(&format!("{error:#}")),
-            };
-            return;
-        }
         let values = self.values();
         let (sender, result) = oneshot::channel();
         tokio::spawn(async move {
@@ -1520,7 +1514,7 @@ fn render_pair(ui: &ImSetupUi, rows: &mut Rows) {
             theme::fg("muted"),
             "  ",
             &format!(
-                "DM the bot, or mention it in a server channel. It must share a server with you; \
+                "DM the bot. It must share a server with you, so \
                  invite it with {}",
                 sanitize_terminal_text(invite)
             ),
@@ -2492,6 +2486,7 @@ mod tests {
 
     #[test]
     fn editing_or_pasting_credentials_clears_stale_verification_and_owners() {
+        init_theme();
         let mut app = App::new("openai", None, "gpt-4o", String::new(), None);
         open(&mut app, PathBuf::from("/tmp/im.toml"), None, None);
         let stale = |ui: &mut ImSetupUi, owner: &str| {

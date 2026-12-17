@@ -11,6 +11,7 @@ pub mod bridge;
 pub mod commands;
 pub mod config;
 pub mod interactions;
+mod native;
 pub mod pacing;
 mod presentation;
 pub mod render;

@@ -10,6 +10,10 @@ license = "GPL-3.0-or-later"
 version = "0.1.0"
 
 [workspace.dependencies]
+aes = "=0.9.3"
+cbc = "=0.2.1"
+quick-xml = "=0.41.0"
+sha1 = "=0.10.7"
 agent-client-protocol = { version = "=5.6.1", features = ["stdio"] }
 agent-sandbox = { version = "=0.3.2", path = "crates/vanora-sandbox" }
 arboard = "=3.6.1"

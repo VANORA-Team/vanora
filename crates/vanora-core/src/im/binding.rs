@@ -2895,7 +2895,7 @@ impl BindingActor {
         // so defer typing and placeholders until real assistant activity starts.
         if self.group.is_none() {
             self.send_typing();
-            if edit_broken {
+            if edit_broken && !self.channel.is_builtin() {
                 self.post_text(render::PLACEHOLDER);
             }
         }

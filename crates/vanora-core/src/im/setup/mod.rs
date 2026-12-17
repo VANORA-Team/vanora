@@ -16,6 +16,8 @@ mod config_file;
 mod probe;
 mod verify;
 
+pub(crate) use catalog::is_acceptable_api_base;
+
 pub use catalog::{
     Callback, Field, FieldKind, PLATFORMS, Platform, check_field, check_values, discord_bot_id,
     discord_invite_url, platform, telegram_start_url,
@@ -226,7 +228,7 @@ fn normalize_code_token(token: &str) -> Option<String> {
     Some(normalized)
 }
 
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+pub(super) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
