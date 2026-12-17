@@ -165,9 +165,10 @@ Pasted text becomes part of the objective, and attached images are saved on the
 host with their paths included. Objectives over 4,000 characters are stored in
 a file referenced in the prompt; `/goal edit` loads the full text from the host.
 
-Replacing an unfinished goal creates a new ID and resets usage. Concurrent
-updates that race with an open edit or confirmation are rejected. Editing keeps
-the goal ID, token usage, and elapsed time: editing a completed goal reopens it
+Replacing an unfinished goal creates a new ID and resets usage. A pending
+retry for the previous goal ends and work starts on the new objective.
+Concurrent updates that race with an open edit or confirmation are rejected.
+Editing keeps the goal ID, token usage, and elapsed time. A completed goal reopens
 and clears its completion evidence, while editing a `paused`, `blocked`, or
 `usage_limited` goal keeps that state until resumed. Reopening a session in one
 of those states offers to resume it. An exhausted token budget persists across

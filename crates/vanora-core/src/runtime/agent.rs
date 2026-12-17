@@ -2051,9 +2051,16 @@ async fn run_prompt_body(
             let failure = error_message
                 .clone()
                 .unwrap_or_else(|| "the provider ended the request early".to_owned());
+            // A replacement needs a fresh continuation for its own objective.
+            // Retrying the previous request would replay the old instructions.
             let goal_stopped = |goal: &GoalState| {
                 working_on_goal_alone
-                    && live_goals.is_some_and(|control| control.stopped_automatic(goal))
+                    && live_goals.is_some_and(|control| {
+                        control.stopped_automatic(goal)
+                            || goal
+                                .active()
+                                .is_some_and(|active| Some(active.id) != request_goal_id)
+                    })
             };
             let can_recover = stop_reason.as_deref() == Some("error")
                 && !cancellation.is_cancelled()

@@ -1895,6 +1895,46 @@ pub(crate) mod branch_navigation_tests {
         assert_eq!(transport.request_count(), 2);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn replacing_a_goal_during_backoff_sends_the_new_continuation() {
+        use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut config = run_config(directory.path());
+        let transport = MockTransport::with_responses(vec![
+            MockResponse::new(503, "server unavailable"),
+            MockResponse::new(200, summary_sse("Verified.", 0)),
+        ]);
+        config.request_options.http_transport = Some(transport.clone());
+        config.request_options.max_retries = Some(0);
+        let store = SessionStore::from_data_dir(directory.path().join("data"));
+        let mut session = AgentSession::create(config, store).unwrap();
+        session.set_auto_retry_enabled(true).unwrap();
+        session
+            .apply_goal_action(&json!({"action":"set", "objective":"Review the logs"}))
+            .unwrap();
+        let old_id = session.goal_state().active().unwrap().id;
+        let control = session.begin_live_goals();
+        session.continue_goal(&CancellationToken::new(), &mut |event| {
+            if matches!(event, AgentEvent::AutoRetryStart { .. }) {
+                control.submit(json!({"action":"replace", "expected_goal_id":old_id, "objective":"Check the build", "automatic_turn_limit":1}), |reply| reply.map(|_| ()));
+            }
+            Ok(())
+        }).await.unwrap();
+        let request = transport.request_body(1);
+        let last = request["input"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string();
+        assert!(
+            last.contains("Check the build") && !last.contains("Review the logs"),
+            "{last}"
+        );
+        assert_eq!(transport.request_count(), 2);
+    }
+
     #[tokio::test]
     async fn goal_persistence_only_writes_contract_changes_and_usage_steps() {
         let directory = tempfile::tempdir().unwrap();
