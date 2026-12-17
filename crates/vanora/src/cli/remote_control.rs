@@ -247,16 +247,15 @@ async fn restore_if_enabled(tool_dir: Option<PathBuf>) -> Result<()> {
     }
     let path = daemon_file_path()?;
     let running = live_daemon_endpoint(&path)?.is_some();
-    if running && !switches.relay {
-        return Ok(());
-    }
     let options = RemoteOptions::load()?;
-    if !running {
-        let args = StartArgs {
-            tool_dir,
-            relay: switches.relay,
-            ..StartArgs::default()
-        };
+    let args = StartArgs {
+        tool_dir,
+        relay: switches.relay,
+        ..StartArgs::default()
+    };
+    if running {
+        restart_outdated_core(&path, args).await?;
+    } else {
         ensure_managed_core(&path, &args, &options).await?;
     }
     if switches.relay {
@@ -423,10 +422,46 @@ async fn ensure_managed_core(path: &Path, args: &StartArgs, options: &RemoteOpti
                 }
             );
         }
-        return Ok(());
+        return restart_outdated_core(path, args).await;
     }
     args.lan = true;
     start(path, args, None).await
+}
+
+async fn restart_outdated_core(path: &Path, mut args: StartArgs) -> Result<()> {
+    let Ok((endpoint, _, client)) = pairing_admin(path) else {
+        return Ok(());
+    };
+    // On Linux /proc keeps pointing to the actual binary even after an upgrade.
+    // Elsewhere the discovery file records when the daemon published its endpoint.
+    #[cfg(target_os = "linux")]
+    let running = fs::metadata(format!("/proc/{}/exe", endpoint.pid));
+    #[cfg(not(target_os = "linux"))]
+    let running = fs::metadata(path);
+    let Ok(started) = running.and_then(|file| file.modified()) else {
+        return Ok(());
+    };
+    if fs::metadata(std::env::current_exe()?)?.modified()? <= started
+        || !client.access().await.is_ok_and(|access| access.is_owner())
+    {
+        return Ok(());
+    }
+    ensure!(
+        client
+            .host_tasks(None)
+            .await?
+            .iter()
+            .all(|task| task.status.is_terminal()),
+        "Finish active Host tasks before restarting the outdated Core."
+    );
+    if let Ok(workspace) = client.host_workspace(None).await {
+        args.tool_dir = Some(workspace.path.into());
+    }
+    drop(client);
+    args.lan = true;
+    start(path, args, Some(&endpoint))
+        .await
+        .context("restart outdated Core")
 }
 
 async fn create_invitation(
@@ -462,7 +497,7 @@ async fn create_invitation(
         switches.enabled = true;
         switches.relay = true;
         set_remote_switches(switches, tool_dir, Restart::Cli).await?;
-    } else if live_daemon_endpoint(path)?.is_none() {
+    } else {
         restore_if_enabled(tool_dir).await?;
     }
     let (endpoint, certificate, client) = pairing_admin(path)?;

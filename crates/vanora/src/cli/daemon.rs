@@ -42,7 +42,8 @@ enum DaemonCommand {
 /// How long `vanora daemon start` waits for the new server to publish its
 /// endpoint, and `stop` waits for it to exit after the stop request.
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(15);
-const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+// HTTPS connections and workers each have a 30-second shutdown grace period.
+const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(65);
 const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
