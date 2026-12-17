@@ -34,6 +34,7 @@ const DEFAULT_MAX_AUTO_TURNS: u32 = 10;
 
 /// Host capability bridge bound to a specific plugin invocation or default runtime epoch.
 pub(crate) struct WasmHostBridge {
+    pub(super) facilities: Arc<super::facilities::Facilities>,
     pub plugin_id: PluginId,
     pub permissions: PluginPermissions,
     pub requires: Vec<String>,
@@ -50,7 +51,7 @@ pub(crate) struct WasmHostBridge {
 }
 
 impl WasmHostBridge {
-    fn effective_cwd(&self) -> PathBuf {
+    pub(super) fn effective_cwd(&self) -> PathBuf {
         self.actions
             .as_ref()
             .and_then(|actions| actions.workspace.local_root())
@@ -606,6 +607,9 @@ impl HostBridge for WasmHostBridge {
         payload_json: &'a str,
     ) -> BoxFuture<'a, WasmResult<String>> {
         Box::pin(async move {
+            if service == "vanora:host" {
+                return self.host_service(method, payload_json).await;
+            }
             if !self.requires.iter().any(|req| req == service) {
                 return Err(WasmError::permission_denied(format!(
                     "service '{service}' is not declared in plugin '{}' requires list",
@@ -1417,6 +1421,7 @@ mod tests {
         session.persist_pending_for_test().unwrap();
         let id = session.session_id().unwrap();
         let mut bridge = WasmHostBridge {
+            facilities: Default::default(),
             plugin_id: PluginId("usage-fixture".into()),
             permissions: serde_json::from_value(json!({"session":"read"})).unwrap(),
             requires: Vec::new(),

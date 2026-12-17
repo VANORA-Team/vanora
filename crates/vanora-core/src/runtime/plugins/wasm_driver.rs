@@ -50,6 +50,7 @@ pub struct ClaimedNames {
 /// Host directories and lock-free catalog receiver supplied to plugin drivers.
 #[derive(Clone, Default)]
 pub struct VanoraHostContext {
+    pub(crate) facilities: Arc<super::facilities::Facilities>,
     pub user_config_dir: Option<PathBuf>,
     pub workspace_dir: Option<PathBuf>,
     pub cache_dir: Option<PathBuf>,
@@ -113,11 +114,14 @@ impl std::fmt::Debug for PluginServiceHandle {
 #[derive(Clone)]
 pub struct RuntimeHost {
     runtime: Arc<WasmRuntimeHost>,
+    pub(super) inbox: Option<super::events::Inbox>,
 }
 
 impl RuntimeHost {
     pub(crate) fn new(runtime: Arc<WasmRuntimeHost>) -> Self {
-        Self { runtime }
+        let inbox = (!runtime.default_permissions.events.is_empty())
+            .then(|| super::events::Inbox::new(Arc::downgrade(&runtime)));
+        Self { runtime, inbox }
     }
 
     pub(crate) fn tools(&self) -> &[PluginToolSpec] {
@@ -213,6 +217,8 @@ impl RuntimeHost {
         let declared = &runtime.default_permissions;
         let permissions = PluginPermissions {
             storage: declared.storage,
+            schedule: declared.schedule,
+            messaging: declared.messaging,
             net: declared.net.clone(),
             secret_envs: declared.secret_envs.clone(),
             ..Default::default()
@@ -284,6 +290,7 @@ impl RuntimeHost {
 
 /// Active WebAssembly Component Model plugin instance and its registered metadata.
 pub struct WasmRuntimeHost {
+    facilities: Arc<super::facilities::Facilities>,
     plugin: PluginId,
     instance: AsyncRwLock<Option<WasmPluginHost>>,
     config_json: Arc<RwLock<String>>,
@@ -410,6 +417,7 @@ impl WasmRuntimeHost {
         .map_err(|err| wasm_err_to_plugin(manifest.id.clone(), err))?;
 
         let default_bridge: Arc<dyn HostBridge> = Arc::new(WasmHostBridge {
+            facilities: host_ctx.facilities.clone(),
             plugin_id: plugin_id.clone(),
             permissions: manifest.permissions.clone(),
             requires: manifest.requires.clone(),
@@ -428,10 +436,11 @@ impl WasmRuntimeHost {
             bound_services: Arc::clone(&bound_services),
         });
 
+        // Supplying a store directly would bypass the active bridge's storage
+        // permission and workspace scope checks, including during notifications.
         let host_cfg = WasmPluginHostConfig::new(manifest.id.clone())
             .with_config_json(config_str)
-            .with_bridge(default_bridge)
-            .with_kv_store(Arc::clone(&kv_store));
+            .with_bridge(default_bridge);
         #[cfg(test)]
         let host_cfg = host_cfg.with_timeouts(crate::wasm_host::WasmCallTimeouts {
             hook: std::time::Duration::from_millis(500),
@@ -444,6 +453,7 @@ impl WasmRuntimeHost {
 
         Ok(Self {
             plugin: plugin_id,
+            facilities: host_ctx.facilities.clone(),
             instance: AsyncRwLock::new(Some(wasm_host)),
             config_json,
             default_permissions: manifest.permissions.clone(),
@@ -555,7 +565,19 @@ impl WasmRuntimeHost {
         actions: Option<Arc<PluginActions>>,
         permissions: PluginPermissions,
     ) -> Arc<dyn HostBridge> {
-        Arc::new(WasmHostBridge {
+        Arc::new(self.call_bridge(cwd, session_id, view_only, actions, permissions))
+    }
+
+    fn call_bridge(
+        &self,
+        cwd: &Path,
+        session_id: &str,
+        view_only: bool,
+        actions: Option<Arc<PluginActions>>,
+        permissions: PluginPermissions,
+    ) -> WasmHostBridge {
+        WasmHostBridge {
+            facilities: self.facilities.clone(),
             plugin_id: self.plugin.clone(),
             permissions,
             requires: self.requires.clone(),
@@ -573,7 +595,7 @@ impl WasmRuntimeHost {
             dynamic_workspace_kv: Mutex::new(None),
             snapshot_rx: self.snapshot_rx.clone(),
             bound_services: Arc::clone(&self.bound_services),
-        })
+        }
     }
 
     pub(crate) async fn execute_tool_with_actions(
@@ -662,25 +684,57 @@ impl WasmRuntimeHost {
         let ctx = SessionCtx::new(session_id, cwd.to_string_lossy());
         let bridge = self.build_call_bridge(cwd, session_id, false, actions, permissions);
 
-        let raw = {
-            let guard = self.instance.read().await;
-            let Some(host) = guard.as_ref() else {
-                return Err(PluginError::for_plugin(
-                    PluginErrorCode::InvalidState,
-                    self.plugin.clone(),
-                    "wasm plugin instance is shut down",
-                ));
-            };
-            host.on_hook_with_bridge(event.as_str(), &payload_json, &ctx, Some(bridge))
-                .await
-                .map_err(|err| wasm_err_to_plugin(self.plugin.clone(), err))?
-        };
+        let raw = self
+            .call_hook(event.as_str(), &payload_json, &ctx, bridge)
+            .await?;
 
         if raw.trim().is_empty() {
             Ok(json!({}))
         } else {
             Ok(serde_json::from_str(&raw).unwrap_or(Value::String(raw)))
         }
+    }
+
+    pub(super) async fn dispatch_notification(
+        &self,
+        event: &super::events::Notification,
+    ) -> PluginResult<()> {
+        // Observers have only their own declared global storage. A service call
+        // could otherwise regain the provider's workspace or session privileges.
+        let permissions = PluginPermissions {
+            storage: self.default_permissions.storage,
+            ..Default::default()
+        };
+        let mut bridge =
+            self.call_bridge(Path::new(""), &event.session_id, true, None, permissions);
+        bridge.cwd.clear();
+        bridge.requires.clear();
+        bridge.snapshot_rx = None;
+        bridge.bound_services = Arc::default();
+        let ctx = SessionCtx::new(&event.session_id, "").with_view_only(true);
+        self.call_hook(&event.name, &event.payload_json, &ctx, Arc::new(bridge))
+            .await?;
+        Ok(())
+    }
+
+    async fn call_hook(
+        &self,
+        name: &str,
+        payload_json: &str,
+        ctx: &SessionCtx,
+        bridge: Arc<dyn HostBridge>,
+    ) -> PluginResult<String> {
+        let guard = self.instance.read().await;
+        let Some(host) = guard.as_ref() else {
+            return Err(PluginError::for_plugin(
+                PluginErrorCode::InvalidState,
+                self.plugin.clone(),
+                "wasm plugin instance is shut down",
+            ));
+        };
+        host.on_hook_with_bridge(name, payload_json, ctx, Some(bridge))
+            .await
+            .map_err(|err| wasm_err_to_plugin(self.plugin.clone(), err))
     }
 
     pub(crate) async fn context_build_with_actions(

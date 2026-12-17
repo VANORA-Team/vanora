@@ -42,8 +42,8 @@ use retry::{
 use tool_catalog::search_and_load_tools;
 use turn_output::{
     append_message, append_tool_result_message, emit_message_start_end, finish_cancelled,
-    finish_cancelled_after_tool_turn, finish_cancelled_tool_batch, tool_result_message,
-    tool_result_message_with_details, unix_timestamp_ms,
+    finish_cancelled_after_tool_turn, finish_cancelled_tool_batch, finish_plugin_reply,
+    tool_result_message, tool_result_message_with_details, unix_timestamp_ms,
 };
 pub(crate) use turn_output::{
     assistant_message_from_completion, synthetic_interrupted_tool_result,
@@ -156,6 +156,13 @@ fn mid_convo_updates(
         return None;
     }
     Some(vec![update])
+}
+
+/// A final reply supplied by a plugin that took over an eligible turn.
+#[derive(Clone, Debug)]
+pub(crate) struct PluginReply {
+    pub(crate) plugin: String,
+    pub(crate) text: String,
 }
 
 /// Result of one queued agent pass. `PendingSwitch` returns control to the
@@ -278,6 +285,8 @@ pub(crate) struct PromptRunContext<'a> {
     pub(crate) mid_convo_state: &'a mut MidConvoState,
     /// Input that opens the pass; `None` starts from queued input.
     pub(crate) prompt: Option<UserInput>,
+    /// Final text supplied by a plugin for this pass instead of a provider request.
+    pub(crate) plugin_takeover: Option<PluginReply>,
     pub(crate) cancellation: &'a CancellationToken,
     pub(crate) system_prompt: &'a str,
     pub(crate) allowed_tools: Option<&'a HashSet<String>>,
@@ -464,6 +473,7 @@ pub(crate) async fn run_prompt(
         background_subagents,
         mid_convo_state,
         prompt: Some(UserInput::text(prompt)),
+        plugin_takeover: None,
         cancellation,
         system_prompt,
         allowed_tools,
@@ -623,6 +633,7 @@ async fn run_prompt_body(
         background_subagents,
         mid_convo_state,
         prompt,
+        mut plugin_takeover,
         cancellation,
         system_prompt: base_system_prompt,
         allowed_tools,
@@ -921,7 +932,11 @@ async fn run_prompt_body(
         }
         pending_mid_convo = None;
         let steering = AgentQueueHandle::watch_steering(queue);
-        if let Some(queue) = queue {
+        // A plugin taking over this prompt answers it now. Queued input stays
+        // queued so the session can run the next pass against it.
+        if plugin_takeover.is_none()
+            && let Some(queue) = queue
+        {
             if queued_for_turn.is_empty() {
                 let allow_follow_up = (turn == 1 && continuing_assistant_tail)
                     || (turn == start_turn && start_with_follow_up);
@@ -977,6 +992,31 @@ async fn run_prompt_body(
         sink(AgentEvent::TurnStart { turn })?;
         for message in pending_wire_messages.drain(..) {
             emit_message_start_end(&message, sink)?;
+        }
+        if let Some(reply) = plugin_takeover.take() {
+            if cancellation.is_cancelled() {
+                return finish_cancelled(
+                    messages,
+                    String::new(),
+                    turn,
+                    false,
+                    None,
+                    provider,
+                    Vec::new(),
+                    persist,
+                    sink,
+                )
+                .map(|()| RunPromptOutcome::Cancelled);
+            }
+            return finish_plugin_reply(
+                messages,
+                reply,
+                turn,
+                provider,
+                request_options,
+                persist,
+                sink,
+            );
         }
         if let Some(plugins) = plugins
             && plugins.subscribes(crate::runtime::plugins::PluginEventName::BeforeTurn)

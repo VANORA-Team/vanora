@@ -177,6 +177,7 @@ impl AgentSession {
                 text,
                 Vec::new(),
                 model::UserInputKind::Developer,
+                false,
                 cancellation,
                 &mut |event| {
                     started |= matches!(event, AgentEvent::AgentStart);
@@ -280,6 +281,7 @@ impl AgentSession {
             input.kind,
             input.author,
             Some(crate::protocol::MessageIntent::Command),
+            false,
             cancellation,
             sink,
         )
@@ -318,43 +320,64 @@ impl AgentSession {
         ))
     }
 
+    /// Run `before_agent_start` and report a plugin-owned reply when one takes
+    /// over an eligible user turn. The prompt hook never widens permissions:
+    /// takeover only supplies final text, and only for a trusted workspace,
+    /// an owner-issued turn, and a session outside multi-user or host-task
+    /// delegation.
     pub(crate) async fn apply_before_agent_start(
         &self,
-        kind: model::UserInputKind,
-        prompt: &str,
+        input: Option<&model::UserInput>,
+        allow_takeover: bool,
+        cancellation: &CancellationToken,
         system_prompt: String,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<agent::PluginReply>)> {
         if self.plugins.is_empty() {
-            return Ok(system_prompt);
+            return Ok((system_prompt, None));
         }
+        let takeover_eligible = allow_takeover
+            && self.workspace_trusted
+            && !self.is_host_task()
+            && input.is_some_and(|input| {
+                input.kind == model::UserInputKind::User
+                    && !matches!(input.intent, crate::protocol::MessageIntent::Retry(_))
+                    && input
+                        .author
+                        .as_ref()
+                        .is_none_or(|author| author.role.is_owner())
+            })
+            && !self.multi_user.is_active(&self.messages);
         let session_id = self
             .read_snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .id
             .to_string();
-        let actions = self.plugin_actions(&CancellationToken::new());
+        // The hook shares the run's cancellation so `loop.abort` from the
+        // callback stops this pass instead of a detached token.
+        let actions = self.plugin_actions(cancellation);
         let mut hook_prompt = system_prompt.clone();
         agent::append_model_identity(&mut hook_prompt, &self.provider);
-        let appended = self
+        let (appended, takeover) = self
             .plugins
             .bus_with_actions(Some(actions))
             .before_agent_start(
-                prompt,
+                input,
                 &hook_prompt,
                 self.interaction
                     .as_ref()
                     .and_then(InteractionClient::submission_ref),
-                kind == model::UserInputKind::Notification,
+                takeover_eligible,
                 &self.tool_dir,
                 &session_id,
             )
             .await?;
-        if appended.is_empty() {
-            Ok(system_prompt)
+        let system_prompt = if appended.is_empty() {
+            system_prompt
         } else {
-            Ok(format!("{system_prompt}\n\n{appended}"))
-        }
+            format!("{system_prompt}\n\n{appended}")
+        };
+        Ok((system_prompt, takeover))
     }
 
     pub(crate) async fn try_plugin_command(&self, prompt: String) -> Result<Option<String>> {
@@ -436,6 +459,7 @@ impl AgentSession {
             prompt,
             images,
             model::UserInputKind::User,
+            true,
             cancellation,
             sink,
         )
@@ -447,6 +471,7 @@ impl AgentSession {
         prompt: String,
         images: Vec<ImageContent>,
         kind: model::UserInputKind,
+        allow_takeover: bool,
         cancellation: &CancellationToken,
         sink: &mut F,
     ) -> Result<()>
@@ -455,8 +480,17 @@ impl AgentSession {
         // once and its future stays `Send` for spawned sessions.
         F: FnMut(AgentEvent) -> Result<()> + Send,
     {
-        self.run_prepared_prompt_authored(prompt, images, kind, None, None, cancellation, sink)
-            .await?;
+        self.run_prepared_prompt_authored(
+            prompt,
+            images,
+            kind,
+            None,
+            None,
+            allow_takeover,
+            cancellation,
+            sink,
+        )
+        .await?;
         Ok(())
     }
 
@@ -468,6 +502,7 @@ impl AgentSession {
         kind: model::UserInputKind,
         author: Option<crate::protocol::MessageAuthor>,
         intent: Option<crate::protocol::MessageIntent>,
+        allow_takeover: bool,
         cancellation: &CancellationToken,
         sink: &mut F,
     ) -> Result<PromptRunResult>
@@ -689,12 +724,13 @@ impl AgentSession {
             self.plugins_started = true;
         }
         let system_prompt = self.system_prompt_with_skills();
-        let before_prompt_text = initial_input
-            .as_ref()
-            .map(|input| input.text.as_str())
-            .unwrap_or_default();
-        let system_prompt = self
-            .apply_before_agent_start(kind, before_prompt_text, system_prompt)
+        let (system_prompt, mut plugin_takeover) = self
+            .apply_before_agent_start(
+                initial_input.as_ref(),
+                allow_takeover,
+                cancellation,
+                system_prompt,
+            )
             .await?;
         self.subagent_config.system_prompt = system_prompt.clone();
         let retry_control = self.retry_control.clone();
@@ -1120,6 +1156,7 @@ impl AgentSession {
                         background_subagents: Some(&*background_subagents),
                         mid_convo_state: &mut self.mid_convo_state,
                         prompt: next_prompt.take(),
+                        plugin_takeover: plugin_takeover.take(),
                         cancellation,
                         system_prompt: &system_prompt,
                         allowed_tools: effective_tool_allowlist.as_ref(),
@@ -1496,6 +1533,7 @@ impl AgentSession {
             model::UserInputKind::User,
             author,
             intent,
+            true,
             cancellation,
             sink,
         )
@@ -1808,5 +1846,270 @@ mod queue_tests {
                 release.send(()).unwrap();
                 blocker.await.unwrap();
             });
+    }
+}
+
+#[cfg(test)]
+mod plugin_loop_tests {
+    use super::*;
+    use crate::runtime::BackgroundInput;
+    use crate::runtime::RunConfig;
+    use crate::runtime::ThinkingSelection;
+    use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
+    use crate::runtime::permissions::PermissionPreset;
+    use crate::runtime::provider::ProviderTransport;
+    use crate::runtime::provider::{
+        ConfiguredProviderRuntime, ProviderKind, ProviderRequestOptions,
+    };
+    use crate::wasm_host::component_builder::{
+        ScriptedAction, ScriptedPluginSpec, build_json_scripted_component,
+    };
+    use serde_json::{Value, json};
+
+    fn completion(text: &str) -> MockResponse {
+        let chunk = json!({
+            "id": "fixture",
+            "object": "chat.completion.chunk",
+            "model": "test-model",
+            "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}]
+        });
+        MockResponse::new(200, format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+    }
+
+    fn run_config(root: &std::path::Path, transport: Arc<MockTransport>) -> RunConfig {
+        let models = crate::runtime::model_catalog::parse_provider_catalog(
+            "fixture",
+            json!({"models": [
+                {"id": "test-model", "api": "openai-completions"},
+                {"id": "worker-model", "api": "openai-completions"}
+            ]}),
+        )
+        .expect("fixture models");
+        let transport: Arc<dyn ProviderTransport> = transport;
+        RunConfig {
+            provider: ProviderKind::with_runtime(
+                None,
+                ConfiguredProviderRuntime {
+                    id: "fixture".into(),
+                    name: None,
+                    base_url: Some("https://example.test/v1".into()),
+                    api_key: None,
+                    api: None,
+                    headers: Default::default(),
+                    auth_header: false,
+                    models,
+                },
+            ),
+            api: None,
+            model: "test-model".into(),
+            api_key: "fixture-key".into(),
+            api_key_override: None,
+            base_url_override: None,
+            base_url: None,
+            google_cloud_project: None,
+            google_cloud_location: None,
+            tool_dir: root.to_path_buf(),
+            workspace_trusted: true,
+            no_context_files: true,
+            system_prompt: None,
+            append_system_prompt: Vec::new(),
+            agent_user_dir: root.join("user-agents"),
+            agent_project_dir: root.join("project-agents"),
+            request_options: ProviderRequestOptions {
+                http_transport: Some(transport),
+                ..Default::default()
+            },
+            thinking_selection: ThinkingSelection::Unspecified,
+            permission_mode: Default::default(),
+            permission_preset: Some(PermissionPreset::FullAccess),
+            sandbox_mode: None,
+            approval_policy: None,
+            auto_review: None,
+            tool_execution_mode: Default::default(),
+            mcp: Default::default(),
+            scoped_models: Vec::new(),
+            auto_resize_images: true,
+        }
+    }
+
+    async fn takeover_plugin(
+        root: &std::path::Path,
+        id: &str,
+        permissions: Value,
+    ) -> Arc<plugins::PluginManager> {
+        let mut spec = ScriptedPluginSpec::new();
+        spec.activate = ScriptedAction::ok(json!({"events": ["before_agent_start"]}).to_string());
+        spec.hooks.insert(
+            "before_agent_start".to_owned(),
+            ScriptedAction::ok(json!({"action": "takeover", "text": "Plugin answer"}).to_string()),
+        );
+        let plugin_dir = root.join(id);
+        std::fs::create_dir_all(&plugin_dir).expect("plugin directory");
+        std::fs::write(
+            plugin_dir.join("plugin.wasm"),
+            build_json_scripted_component(&spec).expect("plugin component"),
+        )
+        .expect("write plugin");
+        let manifest: plugins::PluginManifest = serde_json::from_value(json!({
+            "apiVersion": 2,
+            "id": id,
+            "version": "0.1.0",
+            "runtime": {"kind": "wasm", "entry": "plugin.wasm"},
+            "permissions": permissions,
+        }))
+        .expect("manifest");
+        let mut manager = plugins::PluginManager::empty();
+        manager
+            .load_plugin(manifest, plugin_dir)
+            .await
+            .expect("load plugin");
+        Arc::new(manager)
+    }
+
+    #[tokio::test]
+    async fn plugin_takeover_requires_permission_trust_and_a_foreground_user_turn() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let plugins_root = tempfile::tempdir().expect("plugins");
+        let allowed = takeover_plugin(
+            plugins_root.path(),
+            "allowed",
+            json!({"loop": {"takeover": true}}),
+        )
+        .await;
+        let denied = takeover_plugin(plugins_root.path(), "denied", json!({})).await;
+
+        // An authorized plugin owns the turn and no provider request is made.
+        let transport = MockTransport::with_responses(Vec::new());
+        let mut session = AgentSession::new(run_config(workspace.path(), Arc::clone(&transport)))
+            .expect("session");
+        session.set_plugins(Arc::clone(&allowed));
+        let mut events = Vec::new();
+        session
+            .prompt("hello".to_owned(), &mut |event| {
+                events.push(event);
+                Ok(())
+            })
+            .await
+            .expect("plugin takeover");
+        assert_eq!(
+            transport.request_count(),
+            0,
+            "takeover must not call the provider"
+        );
+        assert!(matches!(
+            session.messages.last(),
+            Some(model::Message::Assistant { text, .. }) if text == "Plugin answer"
+        ));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::TurnEnd {
+                turn: 1,
+                tool_calls: 0,
+                stop_reason: Some(reason),
+                ..
+            } if reason == "stop"
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AgentEvent::MessageEnd { message }
+                if message["content"]
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().any(|block| block["text"] == "Plugin answer"))
+        )));
+
+        // The hook runs, but a plugin without loop.takeover cannot answer for the model.
+        let transport = MockTransport::with_responses(vec![completion("provider answer")]);
+        let mut session = AgentSession::new(run_config(workspace.path(), Arc::clone(&transport)))
+            .expect("session");
+        session.set_plugins(denied);
+        session
+            .prompt("hello".to_owned(), &mut |_| Ok(()))
+            .await
+            .expect("provider fallback");
+        assert_eq!(transport.request_count(), 1);
+        assert!(matches!(
+            session.messages.last(),
+            Some(model::Message::Assistant { text, .. }) if text == "provider answer"
+        ));
+
+        // An injected manager cannot grant takeover inside an untrusted workspace.
+        let transport = MockTransport::with_responses(vec![completion("provider answer")]);
+        let mut config = run_config(workspace.path(), Arc::clone(&transport));
+        config.workspace_trusted = false;
+        let mut session = AgentSession::new(config).expect("untrusted session");
+        session.set_plugins(Arc::clone(&allowed));
+        session
+            .prompt("hello".to_owned(), &mut |_| Ok(()))
+            .await
+            .expect("untrusted fallback");
+        assert_eq!(transport.request_count(), 1);
+
+        // Runtime background input is model traffic, not an interactive user turn.
+        let transport = MockTransport::with_responses(vec![completion("provider answer")]);
+        let mut session = AgentSession::new(run_config(workspace.path(), Arc::clone(&transport)))
+            .expect("session");
+        session.set_plugins(allowed);
+        session
+            .prompt_from_background(
+                BackgroundInput::Answer("background question".to_owned()),
+                &CancellationToken::new(),
+                &mut |_| Ok(()),
+            )
+            .await
+            .expect("background fallback");
+        assert_eq!(transport.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn plugin_llm_sample_selects_a_configured_model() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let transport = MockTransport::with_responses(vec![completion("sampled")]);
+        let session = AgentSession::new(run_config(workspace.path(), Arc::clone(&transport)))
+            .expect("session");
+        let actions = session.plugin_actions(&CancellationToken::new());
+        let sampler = actions.llm_sampler.as_ref().expect("llm sampler");
+
+        let sampled = sampler(json!({"prompt": "hello", "model": "worker-model"}))
+            .await
+            .expect("sample with selected model");
+        assert_eq!(sampled["text"], json!("sampled"));
+        assert_eq!(transport.request_body(0)["model"], json!("worker-model"));
+
+        let error = sampler(json!({"prompt": "hello", "model": "missing-model"}))
+            .await
+            .expect_err("unknown model must be rejected");
+        assert_eq!(error.code, plugins::PluginErrorCode::InvalidParams);
+        assert_eq!(transport.request_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn plugin_spawn_subagent_validates_the_selected_model() {
+        let workspace = tempfile::tempdir().expect("workspace");
+        let transport = MockTransport::with_responses(Vec::new());
+        let session = AgentSession::new(run_config(workspace.path(), Arc::clone(&transport)))
+            .expect("session");
+        let actions = session.plugin_actions(&CancellationToken::new());
+        let runner = actions.subagent_runner.as_ref().expect("subagent runner");
+
+        for model in [json!("missing-model"), json!(4)] {
+            let error = runner(json!({
+                "prompt": "inspect",
+                "agent": "worker",
+                "model": model
+            }))
+            .await
+            .expect_err("an invalid model must be rejected");
+            assert_eq!(
+                error.code,
+                plugins::PluginErrorCode::InvalidParams,
+                "{}",
+                error.message
+            );
+        }
+        assert_eq!(
+            transport.request_count(),
+            0,
+            "model validation must not start a child run"
+        );
     }
 }

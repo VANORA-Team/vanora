@@ -460,12 +460,18 @@ pub(crate) fn rebuild_command_executor_for_session(
 
 /// Keep foreground execution as the default for existing plugins. Lifecycle
 /// operations share the native validator and ownership checks.
-fn plugin_subagent_input(mut request: Value) -> plugins::PluginResult<Value> {
+fn plugin_subagent_input(mut request: Value) -> plugins::PluginResult<(Value, Option<String>)> {
     let invalid =
         |message: &str| plugins::PluginError::new(plugins::PluginErrorCode::InvalidParams, message);
     let object = request
         .as_object_mut()
         .ok_or_else(|| invalid("expected a subagent request"))?;
+    let model = match object.remove("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(model)) if !model.trim().is_empty() => Some(model.trim().to_owned()),
+        Some(Value::String(_)) => return Err(invalid("model must not be empty")),
+        Some(_) => return Err(invalid("model must be a string")),
+    };
     if let Some(action) = object.get("action") {
         if !matches!(
             action.as_str(),
@@ -473,7 +479,13 @@ fn plugin_subagent_input(mut request: Value) -> plugins::PluginResult<Value> {
         ) {
             return Err(invalid("unsupported subagent action"));
         }
+        if model.is_some() {
+            return Err(invalid("model is only valid when starting a subagent"));
+        }
     } else {
+        if object.contains_key("resume") && model.is_some() {
+            return Err(invalid("a resumed subagent keeps its saved model"));
+        }
         if !["task", "tasks", "resume"]
             .iter()
             .any(|field| object.contains_key(*field))
@@ -490,7 +502,7 @@ fn plugin_subagent_input(mut request: Value) -> plugins::PluginResult<Value> {
         }
         object.entry("background").or_insert(Value::Bool(false));
     }
-    Ok(request)
+    Ok((request, model))
 }
 
 pub(crate) struct SessionToolRuntime {
@@ -969,15 +981,68 @@ impl AgentSession {
             .collect::<Vec<_>>();
 
         let sample_provider = self.provider.clone();
-        let sample_base_options = self.provider.side_request_options(&self.request_options);
+        let sample_request_options = self.request_options.clone();
+        let sample_config = self.subagent_config.clone();
         let sample_cancel = cancellation.clone();
         let llm_sampler: plugins::SamplingCallback = Arc::new(move |req| {
             let provider = sample_provider.clone();
-            let mut options = sample_base_options.clone();
+            let conversation_options = sample_request_options.clone();
+            let config = sample_config.clone();
             let cancel = sample_cancel.clone();
             Box::pin(async move {
+                let requested_model = match req.get("model") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(model)) if !model.trim().is_empty() => {
+                        Some(model.trim().to_owned())
+                    }
+                    Some(Value::String(_)) => {
+                        return Err(plugins::PluginError::new(
+                            plugins::PluginErrorCode::InvalidParams,
+                            "llm-sample model must not be empty",
+                        ));
+                    }
+                    Some(_) => {
+                        return Err(plugins::PluginError::new(
+                            plugins::PluginErrorCode::InvalidParams,
+                            "llm-sample model must be a string",
+                        ));
+                    }
+                };
+                let overrides_model = requested_model.is_some();
+                // A selected model resolves through the same configured provider
+                // and catalog path as a subagent. Session credentials and runtime
+                // overrides stay authoritative; the request cannot supply keys or URLs.
+                let (provider, conversation_options) = match requested_model {
+                    None => (provider, conversation_options),
+                    Some(selector) => {
+                        let resolved = crate::runtime::ResolvedSubagentModel {
+                            model: selector,
+                            source: crate::runtime::SubagentModelSource::Definition,
+                        };
+                        let (provider, child) =
+                            config.subagent_client(&resolved).await.map_err(|error| {
+                                plugins::PluginError::new(
+                                    plugins::PluginErrorCode::InvalidParams,
+                                    format!(
+                                        "llm-sample model {:?} is unavailable: {error:#}",
+                                        resolved.model
+                                    ),
+                                )
+                            })?;
+                        let options = child
+                            .as_deref()
+                            .map(|config| config.request_options.clone())
+                            .unwrap_or(conversation_options);
+                        (provider, options)
+                    }
+                };
+                let mut options = provider.side_request_options(&conversation_options);
                 options.session_id = None;
                 options.prompt_cache_key = None;
+                if overrides_model {
+                    // A speed tier belongs to the session's selected model.
+                    options.model_speed = None;
+                }
                 let max_tokens = req
                     .get("maxTokens")
                     .or_else(|| req.get("max_tokens"))
@@ -1082,7 +1147,24 @@ impl AgentSession {
             let queue = subagent_queue.clone();
             let cancel = subagent_cancel.clone();
             Box::pin(async move {
-                let input = plugin_subagent_input(req)?;
+                let (mut input, model) = plugin_subagent_input(req)?;
+                if let Some(model) = model {
+                    // Resolve before crossing the thread boundary so an unknown
+                    // or unconfigured selector returns a plugin error, not a
+                    // failed child run. Credentials and runtime overrides stay
+                    // with the session configuration.
+                    let resolved = crate::runtime::ResolvedSubagentModel {
+                        model: model.clone(),
+                        source: crate::runtime::SubagentModelSource::Definition,
+                    };
+                    cfg.validate_subagent_model(&resolved).map_err(|error| {
+                        plugins::PluginError::new(
+                            plugins::PluginErrorCode::InvalidParams,
+                            format!("subagent model {model:?} is unavailable: {error:#}"),
+                        )
+                    })?;
+                    input["model"] = Value::String(model);
+                }
                 let action = input["action"].as_str().unwrap_or("start").to_owned();
                 let call = model::ToolCall {
                     id: "plugin-subagent".to_owned(),

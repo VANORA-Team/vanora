@@ -338,6 +338,16 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
         None => None,
     };
 
+    let schedule = if args.runtime.no_plugins {
+        None
+    } else {
+        Some(
+            plugin_manager
+                .start_scheduler(&user_config_dir)
+                .await
+                .context("start durable plugin scheduler")?,
+        )
+    };
     let grants_database = crate::runtime::storage::state_path(&user_config_dir);
     let result = crate::server::serve_inner(
         listener,
@@ -353,6 +363,9 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
         },
     )
     .await;
+    if let Some(schedule) = schedule {
+        schedule.stop().await?;
+    }
     if let Some(im_bridge) = im_bridge {
         im_bridge.stop().await;
     }

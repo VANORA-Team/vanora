@@ -102,6 +102,13 @@ pub trait Plugin: Default + Send + Sync + 'static {
         Ok(json!({}))
     }
 
+    /// Observe a named notification listed in the manifest's `permissions.events`.
+    ///
+    /// The host ignores the response. Registered hooks still go to [`Self::on_hook`].
+    fn on_event(&self, name: &str, _payload: Value, _ctx: &SessionCtx) -> PluginResult<Value> {
+        Err(PluginError::unsupported(format!("unknown event: {name}")))
+    }
+
     /// Project or summarize transcript items before the provider request is assembled.
     fn on_context_build(
         &self,
@@ -221,10 +228,11 @@ pub(crate) fn dispatch_hook<P: Plugin>(
     payload_json: &str,
     ctx: &SessionCtx,
 ) -> PluginResult<String> {
-    let hook_event = HookEvent::from_event_str(event)
-        .ok_or_else(|| PluginError::unsupported(format!("unsupported hook event: {event}")))?;
     let payload = parse_json_arg(payload_json, "hook payload")?;
-    let output = plugin.on_hook(hook_event, payload, ctx)?;
+    let output = match HookEvent::from_event_str(event) {
+        Some(hook) => plugin.on_hook(hook, payload, ctx)?,
+        None => plugin.on_event(event, payload, ctx)?,
+    };
     serde_json::to_string(&output)
         .map_err(|error| PluginError::runtime_error(format!("serialize hook output: {error}")))
 }
@@ -588,6 +596,10 @@ mod tests {
             }))
         }
 
+        fn on_event(&self, name: &str, payload: Value, ctx: &SessionCtx) -> PluginResult<Value> {
+            Ok(json!({ "name": name, "count": payload["count"], "session": ctx.session_id }))
+        }
+
         fn on_context_build(
             &self,
             items: &[ContextItemMeta],
@@ -823,6 +835,13 @@ mod tests {
                 .on_hook_event(HookEvent::BeforeTurn, json!({}), &ctx)
                 .unwrap();
             assert_eq!(hook_val["event"], "before_turn");
+            let notification = runner
+                .on_hook("plugin.index.ready", json!({"count": 12}), &ctx)
+                .unwrap();
+            assert_eq!(
+                notification,
+                json!({"name": "plugin.index.ready", "count": 12, "session": "sess-1"})
+            );
 
             let patch = runner
                 .on_context_build(

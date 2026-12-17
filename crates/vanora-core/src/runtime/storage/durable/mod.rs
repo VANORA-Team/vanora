@@ -14,6 +14,7 @@ pub use execution::{
     GENERATION_TASK_KIND, GenerationEngine, GenerationFuture, GenerationRequest, GenerationStep,
     GenerationTask, TOOL_TASK_KIND, ToolReplayPolicy, ToolTask, submission_task_definitions,
 };
+pub(crate) use harness::now_ms;
 pub use harness::{
     BlockedTask, Harness, RunSummary, TaskDefinition, TaskFuture, TaskRegistry, TaskRuntime,
 };

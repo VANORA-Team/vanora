@@ -844,3 +844,60 @@ mod backend {
         })
     }
 }
+
+/// Time-based callbacks on a running Core. Subscribe to `HookEvent::Scheduled`
+/// and deduplicate side effects by the callback's stable `id` across retries.
+pub mod schedule {
+    use crate::PluginResult;
+    use serde::Serialize;
+    use serde_json::{Value, json};
+
+    /// Replace the timer named `key` within this plugin's private namespace.
+    pub fn wake(key: &str, after_ms: u64, payload: &impl Serialize) -> PluginResult<Value> {
+        super::service::call(
+            "vanora:host",
+            "schedule",
+            &json!({"action":"schedule","key":key,"afterMs":after_ms,"payload":payload}),
+        )
+    }
+    pub fn cancel(key: &str) -> PluginResult<bool> {
+        Ok(super::service::call(
+            "vanora:host",
+            "schedule",
+            &json!({"action":"cancel","key":key}),
+        )?["cancelled"]
+            == true)
+    }
+    pub fn list() -> PluginResult<Value> {
+        super::service::call("vanora:host", "schedule", &json!({"action":"list"}))
+    }
+}
+
+/// Nonblocking notifications delivered to subscribed plugins through `on_event`.
+pub mod events {
+    use crate::PluginResult;
+    use serde::Serialize;
+    /// Publish an exact declared event name in the `plugin.<id>.` namespace.
+    pub fn publish(name: &str, payload: &impl Serialize) -> PluginResult<()> {
+        super::service::call(
+            "vanora:host",
+            "publish",
+            &serde_json::json!({"name":name,"payload":payload}),
+        )?;
+        Ok(())
+    }
+}
+
+/// Send an update to a live, owner-authorized messaging binding.
+pub mod messaging {
+    use crate::PluginResult;
+    /// The binding is the opaque handle supplied in the incoming channel event.
+    pub fn send(binding: &str, text: &str) -> PluginResult<()> {
+        super::service::call(
+            "vanora:host",
+            "send",
+            &serde_json::json!({"binding":binding,"text":text}),
+        )?;
+        Ok(())
+    }
+}

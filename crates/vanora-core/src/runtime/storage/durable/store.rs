@@ -818,33 +818,65 @@ impl DurableStore {
                     bail!("owned task must use its owner's conversation");
                 }
             }
-            let id = DurableTaskId::from_raw(next_id(transaction, ids)?);
-            let record = TaskRecord {
-                id,
-                conversation_id: create.conversation_id,
-                request_id: create.request_id,
-                kind: create.kind,
-                version: create.version,
-                input: create.input,
-                state: TaskState::Pending {
-                    checkpoint: create.initial_checkpoint,
-                    wake: None,
-                },
-                owner: create.owner,
-                background: create.background,
-                abort_requested: false,
-                abort_reason: None,
-                abandon_on_restart: Some(create.abandon_on_restart),
-                started_at_ms: None,
-                ended_at_ms: None,
-                restarts: 0,
-                blocked_reason: None,
-                memos: Default::default(),
-            };
-            let seq = next_seq(transaction)?;
-            insert_task(transaction, &record, seq)?;
-            Ok(record)
+            insert_new_task(transaction, ids, create, None)
         })
+    }
+
+    /// Timer request IDs encode `[owner, key]` as JSON to avoid delimiter collisions.
+    pub(crate) fn timers(&self, kind: &str, owner: &str) -> Result<Vec<TaskRecord>> {
+        let db = self.db()?;
+        load_tasks(
+            &db.connection,
+            "SELECT record FROM tasks WHERE kind = ?1 AND status <> 'terminal'
+             AND abort_requested = 0 AND json_extract(record, '$.requestId') IS NOT NULL
+             AND json_extract(json_extract(record, '$.requestId'), '$[0]') = ?2 ORDER BY id",
+            params![kind, owner],
+        )
+    }
+
+    /// Only standalone timers use this lifecycle. Their settled records have no
+    /// consumers, so reclaim them on each write to bound history by peak demand.
+    pub(super) fn set_timer(
+        &self,
+        kind: &str,
+        key: &str,
+        replacement: Option<(u64, TaskCreate)>,
+    ) -> Result<Option<DurableTaskId>> {
+        let mut aborted = None;
+        let result = self.transaction_with_ids(|transaction, ids| {
+            transaction
+                .prepare_cached("DELETE FROM tasks WHERE status = 'terminal' AND kind = ?1")?
+                .execute([kind])?;
+            let previous = load_task_by_request(transaction, ROOT_CONVERSATION_ID, key)?;
+            let removed = previous.as_ref().map(|task| task.id);
+            if let Some(mut task) = previous {
+                if task.kind != kind {
+                    bail!("timer key belongs to a different task kind");
+                }
+                let seq = next_seq(transaction)?;
+                if task.state.status() == TaskStatus::Running {
+                    // A callback may re-arm itself. Keep its row for the harness
+                    // to settle, but release the key and prevent further retries.
+                    task.request_id = None;
+                    task.abort_requested = true;
+                    task.memos.clear();
+                    update_task(transaction, &task, seq)?;
+                    aborted = Some(task.id);
+                } else {
+                    clear_task_memos(transaction, task.id)?;
+                    transaction
+                        .prepare_cached("DELETE FROM tasks WHERE id = ?1")?
+                        .execute([task.id.get()])?;
+                }
+            }
+            let Some((deadline, create)) = replacement else {
+                return Ok(removed);
+            };
+            let task = insert_new_task(transaction, ids, create, Some(deadline))?;
+            Ok(Some(task.id))
+        })?;
+        self.signal_aborts(aborted.as_slice());
+        Ok(result)
     }
 
     /// Atomically claim one pending task and persist any prepared migration.
@@ -856,7 +888,10 @@ impl DurableStore {
         checkpoint: Value,
     ) -> Result<Option<TaskRecord>> {
         self.transaction(|transaction| {
-            let mut task = load_task(transaction, expected.id)?;
+            // A timer may have been cancelled after the scheduler read its page.
+            let Some(mut task) = load_task_optional(transaction, expected.id)? else {
+                return Ok(None);
+            };
             if task != *expected || task.state.status() != TaskStatus::Pending {
                 return Ok(None);
             }
@@ -885,7 +920,9 @@ impl DurableStore {
         reason: Option<&str>,
     ) -> Result<()> {
         self.transaction(|transaction| {
-            let mut task = load_task(transaction, id)?;
+            let Some(mut task) = load_task_optional(transaction, id)? else {
+                return Ok(());
+            };
             let reason = reason.map(str::to_owned);
             if task.blocked_reason == reason {
                 return Ok(());
@@ -1960,6 +1997,47 @@ fn submission_status_str(status: SubmissionStatus) -> &'static str {
         SubmissionStatus::Done => "done",
         SubmissionStatus::Unanswered => "unanswered",
     }
+}
+
+fn insert_new_task(
+    transaction: &Transaction<'_>,
+    ids: &mut IdReservation,
+    create: TaskCreate,
+    deadline: Option<u64>,
+) -> Result<TaskRecord> {
+    let id = DurableTaskId::from_raw(next_id(transaction, ids)?);
+    let record = TaskRecord {
+        id,
+        conversation_id: create.conversation_id,
+        request_id: create.request_id,
+        kind: create.kind,
+        version: create.version,
+        input: create.input,
+        state: match deadline {
+            Some(until_ms) => TaskState::Sleeping {
+                checkpoint: create.initial_checkpoint,
+                until_ms: Some(until_ms),
+                signals: Vec::new(),
+            },
+            None => TaskState::Pending {
+                checkpoint: create.initial_checkpoint,
+                wake: None,
+            },
+        },
+        owner: create.owner,
+        background: create.background,
+        abort_requested: false,
+        abort_reason: None,
+        abandon_on_restart: Some(create.abandon_on_restart),
+        started_at_ms: None,
+        ended_at_ms: None,
+        restarts: 0,
+        blocked_reason: None,
+        memos: Default::default(),
+    };
+    let seq = next_seq(transaction)?;
+    insert_task(transaction, &record, seq)?;
+    Ok(record)
 }
 
 fn insert_task(transaction: &Transaction<'_>, task: &TaskRecord, seq: i64) -> Result<()> {

@@ -123,6 +123,82 @@ where
     sink(AgentEvent::AgentCancelled)
 }
 
+/// Record a plugin-owned turn as an ordinary assistant reply.
+///
+/// The text travels through the same transcript and event path as a provider
+/// completion so history, sinks, and reconnect replay cannot distinguish it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finish_plugin_reply<P, F>(
+    messages: &mut Vec<Message>,
+    reply: super::PluginReply,
+    turn: usize,
+    provider: &ProviderClient,
+    request_options: &crate::runtime::ProviderRequestOptions,
+    persist: &mut P,
+    sink: &mut F,
+) -> Result<super::RunPromptOutcome>
+where
+    P: FnMut(&Message) -> Result<()> + ?Sized,
+    F: FnMut(AgentEvent) -> Result<()> + ?Sized,
+{
+    log::debug!(
+        "vanora: plugin {} supplied the reply for turn {turn}",
+        reply.plugin
+    );
+    let text = reply.text;
+    let (provider_id, api, model_id) = provider.history_identity();
+    let timestamp = unix_timestamp_ms();
+    let completion = Completion {
+        text: text.clone(),
+        stop_reason: Some("stop".to_owned()),
+        content: vec![PiAssistantContent::Text(PiTextContent {
+            text: text.clone(),
+            text_signature: None,
+        })],
+        ..Completion::default()
+    };
+    let (message, tool_calls) = assistant_message_from_completion(
+        &completion,
+        provider_id,
+        api,
+        model_id,
+        request_options.thinking_name().map(str::to_owned),
+        &text,
+        timestamp,
+        None,
+    );
+    debug_assert!(
+        tool_calls.is_empty(),
+        "a plugin reply carries no tool calls"
+    );
+    let event_value = message.pi_event_value(unix_timestamp_ms())?;
+    sink(AgentEvent::MessageStart {
+        message: pending_pi_assistant_event_value(
+            provider_id,
+            api,
+            model_id,
+            provider.provider_thinking_level(request_options),
+            timestamp,
+        )?,
+    })?;
+    sink(AgentEvent::TextDelta { text: text.clone() })?;
+    append_message(messages, message, persist)?;
+    sink(AgentEvent::MessageEnd {
+        message: event_value.clone(),
+    })?;
+    sink(AgentEvent::TurnEnd {
+        turn,
+        tool_calls: 0,
+        usage: None,
+        stop_reason: Some("stop".to_owned()),
+        response_id: None,
+        error_message: None,
+        message: Some(event_value),
+        tool_results: Vec::new(),
+    })?;
+    Ok(super::RunPromptOutcome::Completed(text))
+}
+
 pub(super) fn unix_timestamp_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

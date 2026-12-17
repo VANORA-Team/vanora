@@ -2,7 +2,7 @@
 
 use std::{collections::HashSet, path::Path, sync::Arc};
 
-use crate::wasm_host::{ContextItemMeta, ContextProjectionPatch};
+use crate::wasm_host::{BoxFuture, ContextItemMeta, ContextProjectionPatch};
 use serde_json::{Value, json};
 
 use super::{PluginActions, PluginEventName, PluginManager, PluginResult};
@@ -227,21 +227,21 @@ impl<'a> HookBus<'a> {
         Ok(())
     }
 
-    /// Collect `appendSystemPrompt` fragments in topological load order.
+    /// Collect system prompt fragments until the first authorized plugin takes the turn.
     pub(crate) async fn before_agent_start(
         &self,
-        prompt: &str,
+        input: Option<&crate::runtime::model::UserInput>,
         system_prompt: &str,
         submission_ref: Option<&str>,
-        notification: bool,
+        allow_takeover: bool,
         cwd: &Path,
         session_id: &str,
-    ) -> PluginResult<String> {
-        let payload = json!({
-            "prompt": prompt,
+    ) -> PluginResult<(String, Option<crate::runtime::agent::PluginReply>)> {
+        let mut payload = json!({
+            "prompt": input.map_or("", |input| input.text.as_str()),
             "systemPrompt": system_prompt,
             "submissionRef": submission_ref,
-            "notification": notification,
+            "notification": input.is_some_and(|input| input.kind == crate::runtime::model::UserInputKind::Notification),
         });
         let mut appended = String::new();
         let snapshot = self.manager.snapshot();
@@ -253,6 +253,9 @@ impl<'a> HookBus<'a> {
             if !host.events().contains(&PluginEventName::BeforeAgentStart) {
                 continue;
             };
+            let can_take_over =
+                allow_takeover && contrib.manifest.permissions.loop_control.takeover;
+            payload["canTakeOver"] = Value::Bool(can_take_over);
             let response = match host
                 .dispatch_with_actions(
                     PluginEventName::BeforeAgentStart,
@@ -273,6 +276,23 @@ impl<'a> HookBus<'a> {
                     continue;
                 }
             };
+            if response["action"] == "takeover" {
+                if can_take_over
+                    && let Some(text) = response["text"].as_str().filter(|s| !s.trim().is_empty())
+                {
+                    return Ok((
+                        appended,
+                        Some(crate::runtime::agent::PluginReply {
+                            plugin: contrib.manifest.id.clone(),
+                            text: text.to_owned(),
+                        }),
+                    ));
+                }
+                log::warn!(
+                    "vanora: plugin {} returned an ineligible or invalid loop takeover",
+                    contrib.manifest.id
+                );
+            }
             if let Some(text) = response
                 .get("appendSystemPrompt")
                 .and_then(Value::as_str)
@@ -284,7 +304,7 @@ impl<'a> HookBus<'a> {
                 appended.push_str(text);
             }
         }
-        Ok(appended)
+        Ok((appended, None))
     }
 
     /// Dispatch `before_turn` and compute a narrowing [`ToolMask`] across plugins that
@@ -524,7 +544,58 @@ impl<'a> HookBus<'a> {
         merged
     }
 
-    /// Fire-and-forget or awaited session notifications.
+    /// Queue observers in emission order and return the registered hook work.
+    ///
+    /// Only a registered hook needs an await point or a task, for example a
+    /// `turn_end` handler that enqueues a follow-up. Named observers are
+    /// queued here without waiting, so a slow plugin cannot hold the loop.
+    pub(crate) fn session_notifications(
+        &self,
+        event: PluginEventName,
+        payload: Value,
+        cwd: &Path,
+        session_id: &str,
+    ) -> Option<BoxFuture<'static, ()>> {
+        let snapshot = self.manager.snapshot();
+        if let Some(name) = event.notification_name() {
+            super::events::notify(&snapshot, name, &payload, session_id, None);
+        }
+        let hooks: Vec<_> = snapshot
+            .active_plugins
+            .values()
+            .filter_map(|entry| {
+                let contrib = &entry.contributions;
+                let host = contrib.host.as_ref()?;
+                host.events()
+                    .contains(&event)
+                    .then(|| (host.clone(), contrib.manifest.clone()))
+            })
+            .collect();
+        if hooks.is_empty() {
+            return None;
+        }
+        let actions = self.actions.clone();
+        let cwd = cwd.to_owned();
+        let session_id = session_id.to_owned();
+        Some(Box::pin(async move {
+            for (host, manifest) in hooks {
+                let result = host
+                    .dispatch_with_actions(
+                        event,
+                        payload.clone(),
+                        &cwd,
+                        &session_id,
+                        actions.clone(),
+                        manifest.permissions,
+                    )
+                    .await;
+                if let Err(error) = result {
+                    log::warn!("vanora: plugin {} {:?} failed: {error}", manifest.id, event);
+                }
+            }
+        }))
+    }
+
     pub(crate) async fn session_event(
         &self,
         event: PluginEventName,
@@ -532,32 +603,8 @@ impl<'a> HookBus<'a> {
         cwd: &Path,
         session_id: &str,
     ) {
-        let snapshot = self.manager.snapshot();
-        for (_, entry) in &snapshot.active_plugins {
-            let contrib = &entry.contributions;
-            let Some(host) = contrib.host.as_ref() else {
-                continue;
-            };
-            if !host.events().contains(&event) {
-                continue;
-            }
-            if let Err(error) = host
-                .dispatch_with_actions(
-                    event,
-                    payload.clone(),
-                    cwd,
-                    session_id,
-                    self.actions.clone(),
-                    contrib.manifest.permissions.clone(),
-                )
-                .await
-            {
-                log::warn!(
-                    "vanora: plugin {} {:?} failed: {error}",
-                    contrib.manifest.id,
-                    event
-                );
-            }
+        if let Some(hooks) = self.session_notifications(event, payload, cwd, session_id) {
+            hooks.await;
         }
     }
 }

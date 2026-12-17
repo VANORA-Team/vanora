@@ -17,10 +17,10 @@ use tokio::{sync::watch, task::JoinSet};
 use crate::runtime::storage::durable::types::signal_memo_name;
 use crate::runtime::storage::durable::{
     ConversationId, DurableStore, DurableTaskId, EntryDraft, EntryHead, EntryRecord,
-    GENERATION_TASK_KIND, SignalDelivery, SignalState, SubmissionCreate, SubmissionDispatch,
-    SubmissionId, SubmissionRecord, SubmissionSettlement, TOOL_TASK_KIND, TaskAborting, TaskCreate,
-    TaskOptions, TaskOutcome, TaskOutcomeError, TaskRecord, TaskRequestConflict, TaskState,
-    TaskStatus,
+    GENERATION_TASK_KIND, ROOT_CONVERSATION_ID, SignalDelivery, SignalState, SubmissionCreate,
+    SubmissionDispatch, SubmissionId, SubmissionRecord, SubmissionSettlement, TOOL_TASK_KIND,
+    TaskAborting, TaskCreate, TaskOptions, TaskOutcome, TaskOutcomeError, TaskRecord,
+    TaskRequestConflict, TaskState, TaskStatus,
 };
 
 /// Future returned by one registered Durable task definition.
@@ -521,6 +521,45 @@ impl Harness {
             background,
             abandon_on_restart,
         })
+    }
+
+    /// Replace or cancel a keyed, standalone timer in a dedicated task store.
+    /// A replacement gets a fresh ID even when both deadlines coincide.
+    pub(crate) fn set_timer(
+        &self,
+        kind: &str,
+        owner: &str,
+        key: &str,
+        schedule: Option<(u64, Value)>,
+    ) -> Result<Option<DurableTaskId>> {
+        if owner.trim().is_empty() || key.trim().is_empty() {
+            bail!("timer owner and key must not be empty");
+        }
+        let scoped_key = serde_json::to_string(&(owner, key))?;
+        let definition = self
+            .registry
+            .get(kind)
+            .with_context(|| format!("unknown Durable timer definition {kind:?}"))?;
+        let replacement = if let Some((deadline, input)) = schedule {
+            if deadline == 0 || deadline > i64::MAX as u64 {
+                bail!("invalid Durable timer deadline");
+            }
+            let create = TaskCreate {
+                conversation_id: ROOT_CONVERSATION_ID,
+                request_id: Some(scoped_key.clone()),
+                kind: kind.to_owned(),
+                version: definition.version(),
+                initial_checkpoint: definition.initial_checkpoint(&input)?,
+                input,
+                owner: None,
+                background: true,
+                abandon_on_restart: false,
+            };
+            Some((deadline, create))
+        } else {
+            None
+        };
+        self.store.set_timer(kind, &scoped_key, replacement)
     }
 
     /// Idempotently admit a submission, place its optional transcript entry,
@@ -1077,7 +1116,7 @@ async fn wait_for_shutdown(shutdown: Option<&mut watch::Receiver<bool>>) {
     }
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)

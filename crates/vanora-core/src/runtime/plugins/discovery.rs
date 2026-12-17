@@ -165,6 +165,7 @@ pub(crate) fn build_desired_units(config: &DiscoveryConfig<'_>) -> DesiredUnits 
 pub(crate) fn build_user_service_units(
     config: &DiscoveryConfig<'_>,
     services: &[&str],
+    observers: &[&str],
 ) -> DesiredUnits {
     let locks = match read_plugins_lock(config.user_config_dir) {
         Ok(lock) => lock.plugins,
@@ -183,7 +184,19 @@ pub(crate) fn build_user_service_units(
                 .is_none_or(|entry| entry.enabled)
     });
     let mut needed = HashSet::new();
+    let observing = |plugin: &DiscoveredPlugin| {
+        observers.contains(&plugin.manifest.id.as_str())
+            && plugin
+                .manifest
+                .permissions
+                .events
+                .iter()
+                .any(|name| name == "im.message.received")
+    };
     let mut pending = services.to_vec();
+    for plugin in discovered.iter().filter(|plugin| observing(plugin)) {
+        pending.extend(plugin.manifest.requires.iter().map(String::as_str));
+    }
     while let Some(service) = pending.pop() {
         if needed.insert(service.to_owned()) {
             for plugin in &discovered {
@@ -194,11 +207,12 @@ pub(crate) fn build_user_service_units(
         }
     }
     discovered.retain(|plugin| {
-        plugin
-            .manifest
-            .provides
-            .iter()
-            .any(|key| needed.contains(key))
+        observing(plugin)
+            || plugin
+                .manifest
+                .provides
+                .iter()
+                .any(|key| needed.contains(key))
     });
     units_from_discovered(discovered, &locks, config, errors)
 }
@@ -1245,6 +1259,7 @@ mod tests {
             user.path(),
             &VanoraSettings::default(),
             &["im.bridge"],
+            &[],
         )
         .await;
 
@@ -1285,6 +1300,7 @@ mod tests {
             user.path(),
             &VanoraSettings::default(),
             &["im.bridge"],
+            &[],
         )
         .await;
 
@@ -1364,7 +1380,7 @@ mod tests {
         };
 
         let (specs, meta, errors) =
-            build_user_service_units(&config, &["im.helper", "im.presentation"]);
+            build_user_service_units(&config, &["im.helper", "im.presentation"], &[]);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(specs.len(), 1);
         assert!(meta.contains_key(&tenon::PluginId::new("im-presentation")));
@@ -1405,6 +1421,7 @@ mod tests {
             user.path(),
             &VanoraSettings::default(),
             &["im.presentation"],
+            &[],
         )
         .await;
         assert!(errors.is_empty(), "{errors:?}");

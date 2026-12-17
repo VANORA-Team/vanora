@@ -2327,16 +2327,27 @@ async fn run_subagents(
         Some(other) => bail!("unknown subagent action {other:?}"),
     }
 
+    let model_override = match input.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(model)) if !model.trim().is_empty() => Some(model.trim().to_owned()),
+        Some(Value::String(_)) => bail!("subagent model must not be empty"),
+        Some(_) => bail!("subagent model must be a string"),
+    };
     let mut invocation_input = input.clone();
     let fields = invocation_input
         .as_object_mut()
         .context("subagent invocation must be a JSON object")?;
     fields.remove("action");
+    // The selector applies to one launch and is not part of the saved invocation shape.
+    fields.remove("model");
     let background = input
         .get("background")
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let (parsed, resume_request) = if invocation_input.get("resume").is_some() {
+        if model_override.is_some() {
+            bail!("a resumed subagent keeps its saved model");
+        }
         let (resume_task_id, follow_up_task, agent_scope) =
             parse_subagent_resume(&invocation_input)?;
         let manager =
@@ -2363,7 +2374,7 @@ async fn run_subagents(
     } else {
         (parse_subagent_invocation(&invocation_input)?, None)
     };
-    let (definitions, project_agent_names) = discover_agent_catalog_with_extras(
+    let (mut definitions, project_agent_names) = discover_agent_catalog_with_extras(
         &config.agent_user_dir,
         &config.agent_project_dir,
         parsed.agent_scope,
@@ -2384,6 +2395,16 @@ async fn run_subagents(
     } else {
         &tasks
     };
+    if let Some(model) = &model_override {
+        for task in executable {
+            if let Some(definition) = definitions.get_mut(&task.agent) {
+                // A launch may select one model for the whole invocation. Replacing
+                // the definition selector keeps provider and catalog validation in
+                // `SubagentConfig`, so only configured providers and models resolve.
+                definition.model = Some(model.clone());
+            }
+        }
+    }
     for task in executable {
         if !definitions.contains_key(&task.agent) {
             bail!(
@@ -4586,3 +4607,126 @@ mod flat_tool_tests;
 
 #[cfg(test)]
 pub(crate) mod subagent_sync_tests;
+
+#[cfg(test)]
+mod plugin_worker_model_tests {
+    use super::*;
+    use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
+    use crate::runtime::provider::{ConfiguredProviderRuntime, ProviderKind};
+    use crate::runtime::tool_command::LocalToolCommandExecutor;
+    use serde_json::json;
+
+    fn completion(text: &str) -> MockResponse {
+        let chunk = json!({
+            "id": "fixture",
+            "object": "chat.completion.chunk",
+            "model": "test-model",
+            "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": "stop"}]
+        });
+        MockResponse::new(200, format!("data: {chunk}\n\ndata: [DONE]\n\n"))
+    }
+
+    fn fixture_config(root: &Path, transport: Arc<MockTransport>) -> Result<SubagentConfig> {
+        let models = crate::runtime::model_catalog::parse_provider_catalog(
+            "fixture",
+            json!({"models": [
+                {"id": "test-model", "api": "openai-completions"},
+                {"id": "worker-model", "api": "openai-completions"}
+            ]}),
+        )?;
+        let mut config = super::subagent_sync_tests::sync_test_config(root, transport);
+        config.provider = ProviderKind::with_runtime(
+            None,
+            ConfiguredProviderRuntime {
+                id: "fixture".into(),
+                name: None,
+                base_url: Some("https://example.test/v1".into()),
+                api_key: None,
+                api: None,
+                headers: Default::default(),
+                auth_header: false,
+                models,
+            },
+        );
+        config.api = None;
+        config.model = "test-model".to_owned();
+        Ok(config)
+    }
+
+    #[tokio::test]
+    async fn plugin_worker_model_is_validated_and_reaches_the_child_request() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let agents = root.join("agents");
+        std::fs::create_dir_all(&agents)?;
+        std::fs::write(
+            agents.join("worker.toml"),
+            "name = \"worker\"\ndescription = \"plugin model test\"\ntools = [\"read\"]\nisolation = \"none\"\ndeveloper_instructions = \"Answer.\"\n",
+        )?;
+        let transport = MockTransport::with_responses(vec![completion("child answer")]);
+        let config = fixture_config(root, transport.clone())?;
+        let workspace = ToolWorkspace::local(root)?;
+        let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
+        let permissions = SessionPermissions::from_axes(
+            crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
+            PermissionRules::empty(),
+            false,
+        );
+        let mut allowed = HashSet::new();
+        let (content, failed) = super::run_subagents(
+            &json!({
+                "agent": "worker",
+                "task": "say hi",
+                "background": false,
+                "model": "worker-model"
+            }),
+            root,
+            &workspace,
+            &executor,
+            ChildPermission::inherit(&permissions),
+            None,
+            &mut allowed,
+            &config,
+            None,
+            None,
+            &CancellationToken::new(),
+            &mut SubagentToolMetadata::default(),
+        )
+        .await?;
+        assert!(!failed, "{content}");
+        assert_eq!(transport.request_count(), 1);
+        assert_eq!(transport.request_body(0)["model"], json!("worker-model"));
+
+        let error = super::run_subagents(
+            &json!({
+                "agent": "worker",
+                "task": "say hi",
+                "background": false,
+                "model": "missing-model"
+            }),
+            root,
+            &workspace,
+            &executor,
+            ChildPermission::inherit(&permissions),
+            None,
+            &mut allowed,
+            &config,
+            None,
+            None,
+            &CancellationToken::new(),
+            &mut SubagentToolMetadata::default(),
+        )
+        .await
+        .expect_err("unknown model must be rejected before launch");
+        assert!(
+            format!("{error:#}").contains("not in the model catalog"),
+            "{error:#}"
+        );
+        assert_eq!(
+            transport.request_count(),
+            1,
+            "validation must not start a child"
+        );
+        Ok(())
+    }
+}

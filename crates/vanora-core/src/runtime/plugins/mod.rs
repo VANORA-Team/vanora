@@ -16,7 +16,12 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use serde_json::{Value, json};
 
 mod actions;
+pub mod configure;
+mod facilities;
+mod schedule;
+pub use facilities::ScheduleRunner;
 mod discovery;
+pub(crate) mod events;
 mod hooks;
 mod im_guide;
 mod package_paths;
@@ -607,6 +612,13 @@ pub struct LoopPermissions {
     pub tool_mask: bool,
     #[serde(default)]
     pub before_compact: bool,
+    /// Allow `before_agent_start` to supply a final reply for an eligible prompt.
+    #[serde(
+        default,
+        alias = "takeOver",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub takeover: bool,
     #[serde(default)]
     pub max_auto_turns: Option<u32>,
 }
@@ -667,6 +679,16 @@ pub struct PluginPermissions {
     pub llm: LlmPermissions,
     #[serde(default)]
     pub subagents: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub schedule: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub messaging: bool,
+    /// Exact dotted names of asynchronous notifications this plugin observes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<String>,
+    /// Exact names the plugin may publish in its `plugin.<id>.` namespace.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publish: Vec<String>,
     #[serde(default)]
     pub seams: Vec<String>,
     #[serde(default)]
@@ -757,6 +779,7 @@ pub enum PluginEventName {
     ToolExecutionStart,
     ToolExecutionUpdate,
     ToolExecutionEnd,
+    Scheduled,
 }
 
 impl PluginEventName {
@@ -782,6 +805,7 @@ impl PluginEventName {
             Self::ToolExecutionStart => "tool_execution_start",
             Self::ToolExecutionUpdate => "tool_execution_update",
             Self::ToolExecutionEnd => "tool_execution_end",
+            Self::Scheduled => "scheduled",
         }
     }
 
@@ -807,6 +831,7 @@ impl PluginEventName {
             "tool_execution_start" | "tool-execution-start" => Self::ToolExecutionStart,
             "tool_execution_update" | "tool-execution-update" => Self::ToolExecutionUpdate,
             "tool_execution_end" | "tool-execution-end" => Self::ToolExecutionEnd,
+            "scheduled" => Self::Scheduled,
             _ => return None,
         })
     }
@@ -1039,6 +1064,7 @@ impl SnapshotSliceArena {
 }
 
 struct PluginManagerInner {
+    facilities: Arc<facilities::Facilities>,
     kernel: tenon::Kernel<VanoraHostSpec>,
     unit_meta: RwLock<IndexMap<tenon::PluginId, UnitMeta>>,
     arena: SnapshotSliceArena,
@@ -1074,9 +1100,11 @@ impl PluginManager {
             active_claims: Arc::clone(&active_claims),
             ..VanoraHostContext::default()
         };
+        let facilities = host_ctx.facilities.clone();
         let kernel = tenon::Kernel::new(host_ctx);
         Self {
             inner: Arc::new(PluginManagerInner {
+                facilities,
                 kernel,
                 unit_meta: RwLock::new(IndexMap::new()),
                 arena: SnapshotSliceArena::default(),
@@ -1123,7 +1151,17 @@ impl PluginManager {
             let Some(host) = entry.contributions.host.as_ref() else {
                 return false;
             };
-            if host.events().contains(&event) {
+            if host.events().contains(&event)
+                || event.notification_name().is_some_and(|name| {
+                    entry
+                        .contributions
+                        .manifest
+                        .permissions
+                        .events
+                        .iter()
+                        .any(|declared| declared == name)
+                })
+            {
                 return true;
             }
             event == PluginEventName::ContextBuild
@@ -1255,6 +1293,7 @@ impl PluginManager {
         user_config_dir: &Path,
         settings: &crate::runtime::settings::VanoraSettings,
         services: &[&str],
+        observers: &[&str],
     ) -> (PluginManager, Vec<PluginError>) {
         let manager = PluginManager::empty();
         // Discovery needs a borrowed workspace for its config shape; pointing it at
@@ -1267,7 +1306,8 @@ impl PluginManager {
             workspace_trusted: false,
             trust_project: false,
         };
-        let (specs, new_meta, mut errors) = discovery::build_user_service_units(&config, services);
+        let (specs, new_meta, mut errors) =
+            discovery::build_user_service_units(&config, services, observers);
 
         if !specs.is_empty() {
             manager
@@ -1352,6 +1392,15 @@ impl PluginManager {
 
     /// Suspends and disposes all active plugins in reverse topological order.
     pub async fn shutdown_all(&self) {
+        // A short-lived session can exit right after its final lifecycle event,
+        // so let queued notifications finish before the runtimes are dropped.
+        let snapshot = self.snapshot();
+        let flush = snapshot
+            .active_plugins
+            .values()
+            .filter_map(|entry| Some(entry.contributions.host.as_ref()?.inbox.as_ref()?.flush()));
+        let drain = Duration::from_secs(2);
+        let _ = tokio::time::timeout(drain, futures_util::future::join_all(flush)).await;
         self.inner.kernel.shutdown().await;
     }
 
@@ -2078,6 +2127,7 @@ pub fn global_plugins() -> Option<Arc<PluginManager>> {
 }
 
 pub(crate) fn validate_resources(manifest: &PluginManifest, root: &Path) -> PluginResult<()> {
+    events::validate(manifest)?;
     let root = root.canonicalize().map_err(|error| {
         PluginError::for_plugin(
             PluginErrorCode::Io,
@@ -2477,9 +2527,9 @@ mod manager_tests {
             .expect("input hook");
         assert_eq!(input["text"], json!("hello plugin"));
 
-        let appended = manager
+        let (appended, _) = manager
             .bus_with_actions(None)
-            .before_agent_start("prompt", "system", None, false, root, "s1")
+            .before_agent_start(None, "system", None, false, root, "s1")
             .await
             .expect("before_agent_start hook");
         assert_eq!(appended, "extra instructions");

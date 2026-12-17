@@ -105,6 +105,7 @@ pub enum HookEvent {
     ToolExecutionStart,
     ToolExecutionUpdate,
     ToolExecutionEnd,
+    Scheduled,
     ContextBuild,
 }
 
@@ -131,6 +132,7 @@ impl HookEvent {
             Self::ToolExecutionStart => "tool_execution_start",
             Self::ToolExecutionUpdate => "tool_execution_update",
             Self::ToolExecutionEnd => "tool_execution_end",
+            Self::Scheduled => "scheduled",
             Self::ContextBuild => "context_build",
         }
     }
@@ -157,6 +159,7 @@ impl HookEvent {
             "tool_execution_start" | "tool-execution-start" => Self::ToolExecutionStart,
             "tool_execution_update" | "tool-execution-update" => Self::ToolExecutionUpdate,
             "tool_execution_end" | "tool-execution-end" => Self::ToolExecutionEnd,
+            "scheduled" => Self::Scheduled,
             "context_build" | "context-build" => Self::ContextBuild,
             _ => return None,
         })
