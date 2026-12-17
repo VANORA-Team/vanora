@@ -2035,13 +2035,17 @@ pub(crate) mod branch_navigation_tests {
         );
     }
 
-    #[tokio::test]
-    async fn paused_goal_ends_the_pending_retry_and_allows_resume() {
+    #[tokio::test(start_paused = true)]
+    async fn goal_pause_and_resume_end_pending_retry_waits() {
         use crate::runtime::classifier::test_support::{MockResponse, MockTransport};
 
         let directory = tempfile::tempdir().unwrap();
         let transport = MockTransport::with_responses(vec![
             MockResponse::new(503, r#"{"error":{"message":"server unavailable"}}"#),
+            MockResponse {
+                body_error: Some("connection reset".to_owned()),
+                ..MockResponse::new(200, "")
+            },
             MockResponse::new(200, summary_sse("Resumed.", 0)),
         ]);
         let mut config = run_config(directory.path());
@@ -2100,19 +2104,38 @@ pub(crate) mod branch_navigation_tests {
             session.goal_state().current().unwrap().status,
             GoalStatus::Active
         );
+        // On another disconnect the user can resume directly during backoff.
+        // The provider must respond before the virtual retry timer fires.
+        let control = session.begin_live_goals();
+        let mut retry_at = None;
         let mut resumed = false;
         assert!(
             session
                 .continue_goal(&cancellation, &mut |event| {
-                    resumed |=
-                        matches!(event, AgentEvent::TextDelta { text } if text == "Resumed.");
+                    match event {
+                        AgentEvent::AutoRetryStart { delay_ms, .. } => {
+                            retry_at = Some(
+                                tokio::time::Instant::now()
+                                    + std::time::Duration::from_millis(delay_ms),
+                            );
+                            control.submit(json!({"action": "resume"}), |reply| reply.map(|_| ()));
+                        }
+                        AgentEvent::TextDelta { text } if text == "Resumed." => {
+                            assert!(
+                                tokio::time::Instant::now() < retry_at.expect("retry scheduled"),
+                                "resume left the goal waiting for automatic retry"
+                            );
+                            resumed = true;
+                        }
+                        _ => {}
+                    }
                     Ok(())
                 })
                 .await
                 .unwrap()
         );
         assert!(resumed);
-        assert_eq!(transport.request_count(), 2);
+        assert_eq!(transport.request_count(), 3);
     }
 
     #[tokio::test]

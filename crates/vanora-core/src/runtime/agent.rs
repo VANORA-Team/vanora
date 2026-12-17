@@ -576,7 +576,7 @@ impl GoalWorkClock {
         sink: &mut dyn FnMut(AgentEvent) -> Result<()>,
     ) -> Result<()> {
         self.account(goal, Instant::now(), 0);
-        control.apply_pending(goal, todos, persist, sink)
+        control.apply_pending(goal, todos, persist, sink, None)
     }
 }
 
@@ -839,7 +839,7 @@ async fn run_prompt_body(
     const GOAL_CONTINUATION_STOPPED: &str = "Automatic goal continuation stopped";
     loop {
         if let Some(control) = live_goals {
-            control.apply_pending(goal, todos, persist_goal, sink)?;
+            control.apply_pending(goal, todos, persist_goal, sink, None)?;
             if let Some(update) = control.take_objective_update(goal) {
                 let message = UserInput::developer(update).into_message_with_class(None);
                 append_message(messages, message, persist)?;
@@ -2144,11 +2144,13 @@ async fn run_prompt_body(
                     retry_control.clear_retry_delay();
                     return Err(error);
                 }
+                let resume_retry = tokio::sync::Notify::new();
                 let delay = async {
                     tokio::select! {
                         biased;
                         _ = cancellation.cancelled() => 0,
                         _ = retry_cancellation.cancelled() => 1,
+                        () = resume_retry.notified() => 2,
                         () = steering.wait() => 2,
                         _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => 2,
                     }
@@ -2157,7 +2159,13 @@ async fn run_prompt_body(
                     live_goals,
                     Box::pin(delay),
                     |control| {
-                        control.apply_pending(goal, todos, persist_goal, sink)?;
+                        control.apply_pending(
+                            goal,
+                            todos,
+                            persist_goal,
+                            sink,
+                            request_goal_id.map(|id| (id, &resume_retry)),
+                        )?;
                         if goal_stopped(goal) {
                             retry_cancellation.cancel();
                         }

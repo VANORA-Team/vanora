@@ -1273,7 +1273,7 @@ impl AgentSession {
                     })?;
                 }
                 if let Some(control) = &live_goals {
-                    control.apply_pending(goal, todos, &mut persist_goal, &mut tracked_sink)?;
+                    control.apply_pending(goal, todos, &mut persist_goal, &mut tracked_sink, None)?;
                 }
                 // A queued user prompt always wins over automatic work.
                 if !sink_failed.load(Ordering::Relaxed)

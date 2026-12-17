@@ -139,6 +139,7 @@ impl SessionGoalControl {
         todos: &TodoState,
         persist: &mut dyn FnMut(&GoalState) -> Result<()>,
         sink: &mut dyn FnMut(AgentEvent) -> Result<()>,
+        pending_retry: Option<(u64, &tokio::sync::Notify)>,
     ) -> Result<()> {
         loop {
             let next = self
@@ -150,7 +151,17 @@ impl SessionGoalControl {
                 return Ok(());
             };
             let previous = goal.current().cloned();
-            let result = goal.apply_user_action(&input, self.files.as_ref(), persist);
+            let mut result = goal.apply_user_action(&input, self.files.as_ref(), persist);
+            // An active goal can be waiting for a retry. Resume wakes that request
+            // even when there is no goal state change to persist.
+            if let Some((id, wake)) = pending_retry
+                && input["action"] == "resume"
+                && let Ok(updated) = &mut result
+                && updated.goal.active().is_some_and(|active| active.id == id)
+            {
+                updated.message = format!("Retrying goal #{id} now.");
+                wake.notify_one();
+            }
             let current = goal.current();
             if result.is_ok() && previous.as_ref() != current {
                 self.revision.fetch_add(1, Ordering::Relaxed);

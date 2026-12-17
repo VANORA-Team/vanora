@@ -61,7 +61,8 @@ Provider failures follow the session retry policy:
 - Other terminal provider errors, or automatic turns that cannot start (such as
   a missing model selection), set `blocked`.
 - Interrupting an active goal sets `paused`.
-- `/goal resume` on an already active goal is a no-op.
+- If an active goal is waiting for an automatic retry, `/goal resume` retries
+  immediately. It leaves a request already in progress alone.
 
 ## TODO checklist
 
