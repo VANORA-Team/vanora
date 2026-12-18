@@ -135,7 +135,7 @@ pub async fn restore_session_run_config(
 pub async fn restore_session_run_config_with_resolution(
     base: &RunConfig,
     snapshot: &SessionSnapshot,
-) -> Result<(RunConfig, Option<ModelResolution>)> {
+) -> Result<(RunConfig, Option<(String, String)>)> {
     restore_session_run_config_with_auth_and_resolution(base, snapshot, false).await
 }
 
@@ -153,7 +153,7 @@ pub async fn restore_session_run_config_with_auth_and_resolution(
     base: &RunConfig,
     snapshot: &SessionSnapshot,
     refresh_inherited_auth: bool,
-) -> Result<(RunConfig, Option<ModelResolution>)> {
+) -> Result<(RunConfig, Option<(String, String)>)> {
     let Some(selection) = persisted_model_selection(snapshot)? else {
         return Ok((
             inherited_run_config(base, refresh_inherited_auth).await?,
@@ -181,7 +181,7 @@ async fn run_config_for_selection_with_config(
     selection: PersistedModelSelection,
     refresh_inherited_auth: bool,
     model_config: &ModelConfig,
-) -> Result<(RunConfig, Option<ModelResolution>)> {
+) -> Result<(RunConfig, Option<(String, String)>)> {
     let same_provider = base.provider.id() == selection.provider;
     // The session header records the effective API. A startup model outside
     // the catalog can infer that API from the provider default.
@@ -210,26 +210,17 @@ async fn run_config_for_selection_with_config(
         .flatten();
     let preferred_model_id =
         (base.provider.id() == selection.provider).then_some(base.model.as_str());
-    let (provider, model, auth, resolution) = configured_model_for_persisted_selection(
+    let (provider, model, auth, substitution) = configured_model_for_persisted_selection(
         model_config,
         &selection.provider,
         &selection.model_id,
         preferred_model_id,
         explicit_api_key,
         base_url_override,
-        true,
     )
     .await?;
-    if let crate::runtime::model_selection::ModelResolution::Fallback {
-        requested,
-        resolved,
-    } = &resolution
-    {
-        log::warn!(
-            "session model {} is no longer available; resuming with {}",
-            requested,
-            resolved
-        );
+    if let Some((requested, resolved)) = &substitution {
+        log::warn!("session model {requested} is no longer available; resuming with {resolved}");
     }
     let api = if provider.id() == crate::runtime::provider::VANORA_PROVIDER_ID {
         // Older session headers record the API used at startup. Vanora's live catalog
@@ -305,7 +296,7 @@ async fn run_config_for_selection_with_config(
         config.thinking_selection,
         configured_reasoning,
     );
-    Ok((config, Some(resolution)))
+    Ok((config, substitution))
 }
 
 async fn inherited_run_config(base: &RunConfig, refresh_auth: bool) -> Result<RunConfig> {
@@ -770,22 +761,39 @@ impl AgentSession {
         let switch = match branch_model {
             Some(selection) => {
                 let identity = self.provider.history_identity();
-                let preferred_model_id = (identity.0 == selection.provider).then_some(identity.2);
                 let same_identity = identity.0 == selection.provider
                     && identity.2 == selection.model_id
                     && selection.api.as_deref().is_none_or(|api| identity.1 == api);
                 if same_identity {
                     None
                 } else {
-                    Some(
-                        prepare_persisted_model_switch(
+                    // The recorded id is external data: when the catalog no
+                    // longer has it, the session's current model takes over.
+                    let model_id = if identity.0 == selection.provider
+                        && crate::runtime::model_record_for_identity(
                             &selection.provider,
                             &selection.model_id,
-                            preferred_model_id,
+                        )?
+                        .is_none()
+                    {
+                        log::warn!(
+                            "branch model {} is no longer available; switching to {}",
+                            selection.model_id,
+                            identity.2
+                        );
+                        identity.2.to_owned()
+                    } else {
+                        selection.model_id.clone()
+                    };
+                    Some(
+                        prepare_model_switch(
+                            &selection.provider,
+                            &model_id,
                             &self.request_options,
                             branch_thinking_selection,
                             &self.runtime_provider_overrides,
                             &self.subagent_config,
+                            true,
                         )
                         .await?,
                     )
@@ -1193,10 +1201,7 @@ mod session_tree_tests {
         assert_eq!(restored.model, "current-model");
         assert_eq!(
             resolution,
-            Some(ModelResolution::Fallback {
-                requested: "removed-model".to_owned(),
-                resolved: "current-model".to_owned(),
-            })
+            Some(("removed-model".to_owned(), "current-model".to_owned()))
         );
         Ok(())
     }

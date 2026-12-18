@@ -2063,7 +2063,8 @@ mod plugin_loop_tests {
     #[tokio::test]
     async fn plugin_llm_sample_selects_a_configured_model() {
         let workspace = tempfile::tempdir().expect("workspace");
-        let transport = MockTransport::with_responses(vec![completion("sampled")]);
+        let transport =
+            MockTransport::with_responses(vec![completion("sampled"), completion("sampled")]);
         let session = AgentSession::new(run_config(workspace.path(), Arc::clone(&transport)))
             .expect("session");
         let actions = session.plugin_actions(&CancellationToken::new());
@@ -2075,11 +2076,14 @@ mod plugin_loop_tests {
         assert_eq!(sampled["text"], json!("sampled"));
         assert_eq!(transport.request_body(0)["model"], json!("worker-model"));
 
-        let error = sampler(json!({"prompt": "hello", "model": "missing-model"}))
+        // A model that is not in the catalog is stale external data, not a
+        // plugin error: sampling continues with the session's current model.
+        let sampled = sampler(json!({"prompt": "hello", "model": "missing-model"}))
             .await
-            .expect_err("unknown model must be rejected");
-        assert_eq!(error.code, plugins::PluginErrorCode::InvalidParams);
-        assert_eq!(transport.request_count(), 1);
+            .expect("sample falls back to the session model");
+        assert_eq!(sampled["text"], json!("sampled"));
+        assert_eq!(transport.request_count(), 2);
+        assert_eq!(transport.request_body(1)["model"], json!("test-model"));
     }
 
     #[tokio::test]
@@ -2091,7 +2095,9 @@ mod plugin_loop_tests {
         let actions = session.plugin_actions(&CancellationToken::new());
         let runner = actions.subagent_runner.as_ref().expect("subagent runner");
 
-        for model in [json!("missing-model"), json!(4)] {
+        // A stale model id is resolved to the session's current model, so only
+        // a model that is not a string is a request error.
+        for model in [json!(4), json!("")] {
             let error = runner(json!({
                 "prompt": "inspect",
                 "agent": "worker",
@@ -2109,7 +2115,7 @@ mod plugin_loop_tests {
         assert_eq!(
             transport.request_count(),
             0,
-            "model validation must not start a child run"
+            "a rejected request must not start a child run"
         );
     }
 }

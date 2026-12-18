@@ -5,7 +5,6 @@ use super::*;
 use tokio::io::AsyncReadExt;
 use vanora_core::protocol::MAX_SESSION_IMPORT_BYTES;
 use vanora_core::runtime::ImageContent;
-use vanora_core::runtime::ModelResolution;
 
 pub(crate) fn load_local_mcp_config(
     workspace: &Path,
@@ -584,8 +583,8 @@ pub(crate) struct LoadedLocalSession {
     pub(crate) api: Option<ProviderApi>,
     pub(crate) model: String,
     /// The current model substituted for one the session recorded when it was
-    /// no longer in the catalog.
-    pub(crate) model_resolution: Option<ModelResolution>,
+    /// no longer in the catalog, as `(requested, resolved)`.
+    pub(crate) model_substitution: Option<(String, String)>,
 }
 
 impl LocalSessionMode {
@@ -657,7 +656,7 @@ impl LocalSessionMode {
         let settings = self.settings_for_workspace(&workspace).await?;
         let mut config = settings.run_config();
         config.thinking_selection = ThinkingSelection::Unspecified;
-        let (config, model_resolution) =
+        let (config, model_substitution) =
             vanora_core::runtime::restore_session_run_config_with_resolution(&config, &snapshot)
                 .await?;
 
@@ -685,7 +684,7 @@ impl LocalSessionMode {
                 transcript,
                 anchor_at,
                 prompts,
-                model_resolution,
+                model_substitution,
             })
         })
         .await?
@@ -955,7 +954,7 @@ impl SessionMode {
     ) -> Result<Tab> {
         match self {
             Self::Local(local) => {
-                let model_resolution = loaded.model_resolution.clone();
+                let model_substitution = loaded.model_substitution.clone();
                 let mut tab = Tab::new(NewTabParams {
                     id,
                     session: loaded.session,
@@ -978,11 +977,7 @@ impl SessionMode {
                 for prompt in loaded.prompts {
                     tab.app.add_prompt_history(&prompt);
                 }
-                if let Some(ModelResolution::Fallback {
-                    requested,
-                    resolved,
-                }) = model_resolution
-                {
+                if let Some((requested, resolved)) = model_substitution {
                     tab.app.append_transcript_notice(
                         "warning",
                         format!(

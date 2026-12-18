@@ -109,9 +109,8 @@ use crate::runtime::model_selection::{
     configured_model_snapshot, merge_provider_request_options, model_info_value,
     model_record_for_identity, next_cycle_target, next_thinking_level,
     normalized_thinking_selection, persisted_session_settings, persisted_thinking_selection,
-    prepare_model_switch, prepare_persisted_model_switch, session_credential_type,
-    supported_thinking_levels, thinking_level_name, thinking_selection_entry,
-    thinking_selection_from_name,
+    prepare_model_switch, session_credential_type, supported_thinking_levels, thinking_level_name,
+    thinking_selection_entry, thinking_selection_from_name,
 };
 use crate::runtime::permissions::{
     PermissionPreset, PermissionRules, PlanState, SandboxMode, SessionPermissions,
@@ -167,7 +166,6 @@ pub use privacy::SecretRedactor;
 /// Session-only payload that lets the TUI replay an RPC `!` command as a bash box.
 pub const RPC_BASH_DATA_FIELD: &str = "vanoraBash";
 pub use crate::protocol::{BackgroundProcessSnapshot, BackgroundProcessStatus};
-pub use crate::runtime::model_selection::ModelResolution;
 pub use browser_use::{BrowserControl, BrowserStatus};
 pub use computer_use::{serve_computer_use_mcp, serve_computer_use_mcp_with_clipboard};
 pub use computer_use_control::ComputerUseControl;

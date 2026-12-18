@@ -3814,11 +3814,8 @@ async fn resuming_a_session_with_a_removed_model_reports_the_fallback() {
         .unwrap();
 
     assert_eq!(
-        loaded.model_resolution,
-        Some(vanora_core::runtime::ModelResolution::Fallback {
-            requested: "gpt-removed-model".to_owned(),
-            resolved: "gpt-4.1-mini".to_owned(),
-        })
+        loaded.model_substitution,
+        Some(("gpt-removed-model".to_owned(), "gpt-4.1-mini".to_owned()))
     );
     assert_eq!(loaded.session.model_info().unwrap()["id"], "gpt-4.1-mini");
 
