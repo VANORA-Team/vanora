@@ -105,11 +105,13 @@ use tokio::sync::watch;
 
 use crate::runtime::model_selection::{
     AgentSettings, agent_settings_value, apply_pending_switches, clamp_thinking_level,
-    configured_model_for_selection, configured_model_snapshot, merge_provider_request_options,
-    model_info_value, model_record_for_identity, next_cycle_target, next_thinking_level,
+    configured_model_for_persisted_selection, configured_model_for_selection,
+    configured_model_snapshot, merge_provider_request_options, model_info_value,
+    model_record_for_identity, next_cycle_target, next_thinking_level,
     normalized_thinking_selection, persisted_session_settings, persisted_thinking_selection,
-    prepare_model_switch, session_credential_type, supported_thinking_levels, thinking_level_name,
-    thinking_selection_entry, thinking_selection_from_name,
+    prepare_model_switch, prepare_persisted_model_switch, session_credential_type,
+    supported_thinking_levels, thinking_level_name, thinking_selection_entry,
+    thinking_selection_from_name,
 };
 use crate::runtime::permissions::{
     PermissionPreset, PermissionRules, PlanState, SandboxMode, SessionPermissions,
@@ -165,6 +167,7 @@ pub use privacy::SecretRedactor;
 /// Session-only payload that lets the TUI replay an RPC `!` command as a bash box.
 pub const RPC_BASH_DATA_FIELD: &str = "vanoraBash";
 pub use crate::protocol::{BackgroundProcessSnapshot, BackgroundProcessStatus};
+pub use crate::runtime::model_selection::ModelResolution;
 pub use browser_use::{BrowserControl, BrowserStatus};
 pub use computer_use::{serve_computer_use_mcp, serve_computer_use_mcp_with_clipboard};
 pub use computer_use_control::ComputerUseControl;
@@ -285,7 +288,8 @@ pub use session_tree::{
     NavigateTreeOptions, NavigateTreeResult, SessionForkPosition, SessionForkResult,
     SessionForkSelectionError, SessionForkTarget, prepare_session_fork,
     prepare_session_fork_with_auth, restore_fork_run_config, restore_session_run_config,
-    restore_session_run_config_with_auth, select_session_fork_target,
+    restore_session_run_config_with_auth, restore_session_run_config_with_auth_and_resolution,
+    restore_session_run_config_with_resolution, select_session_fork_target,
 };
 pub(crate) use settings::read_user_settings_value;
 pub use settings::{

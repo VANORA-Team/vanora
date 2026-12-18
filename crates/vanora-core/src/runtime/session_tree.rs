@@ -123,22 +123,46 @@ pub struct NavigateTreeResult {
 /// again from the active runtime configuration.
 pub async fn restore_session_run_config(
     base: &RunConfig,
-    snapshot: &crate::runtime::storage::transcript::SessionSnapshot,
+    snapshot: &SessionSnapshot,
 ) -> Result<RunConfig> {
-    restore_session_run_config_with_auth(base, snapshot, false).await
+    restore_session_run_config_with_resolution(base, snapshot)
+        .await
+        .map(|(config, _)| config)
 }
 
-/// Restore a session, optionally resolving authentication even for the startup model.
-/// Runtime configurations supplied directly by a caller can retain their in-memory auth.
+/// Like [`restore_session_run_config`], but reports a substitute when the
+/// recorded model is no longer in the current catalog.
+pub async fn restore_session_run_config_with_resolution(
+    base: &RunConfig,
+    snapshot: &SessionSnapshot,
+) -> Result<(RunConfig, Option<ModelResolution>)> {
+    restore_session_run_config_with_auth_and_resolution(base, snapshot, false).await
+}
+
 pub async fn restore_session_run_config_with_auth(
     base: &RunConfig,
-    snapshot: &crate::runtime::storage::transcript::SessionSnapshot,
+    snapshot: &SessionSnapshot,
     refresh_inherited_auth: bool,
 ) -> Result<RunConfig> {
+    restore_session_run_config_with_auth_and_resolution(base, snapshot, refresh_inherited_auth)
+        .await
+        .map(|(config, _)| config)
+}
+
+pub async fn restore_session_run_config_with_auth_and_resolution(
+    base: &RunConfig,
+    snapshot: &SessionSnapshot,
+    refresh_inherited_auth: bool,
+) -> Result<(RunConfig, Option<ModelResolution>)> {
     let Some(selection) = persisted_model_selection(snapshot)? else {
-        return inherited_run_config(base, refresh_inherited_auth).await;
+        return Ok((
+            inherited_run_config(base, refresh_inherited_auth).await?,
+            None,
+        ));
     };
-    run_config_for_selection(base, selection, refresh_inherited_auth).await
+    let model_config = ModelConfig::load_default_shared()?;
+    run_config_for_selection_with_config(base, selection, refresh_inherited_auth, &model_config)
+        .await
 }
 
 pub(crate) async fn run_config_for_selection(
@@ -146,6 +170,18 @@ pub(crate) async fn run_config_for_selection(
     selection: PersistedModelSelection,
     refresh_inherited_auth: bool,
 ) -> Result<RunConfig> {
+    let model_config = ModelConfig::load_default_shared()?;
+    run_config_for_selection_with_config(base, selection, refresh_inherited_auth, &model_config)
+        .await
+        .map(|(config, _)| config)
+}
+
+async fn run_config_for_selection_with_config(
+    base: &RunConfig,
+    selection: PersistedModelSelection,
+    refresh_inherited_auth: bool,
+    model_config: &ModelConfig,
+) -> Result<(RunConfig, Option<ModelResolution>)> {
     let same_provider = base.provider.id() == selection.provider;
     // The session header records the effective API. A startup model outside
     // the catalog can infer that API from the provider default.
@@ -160,25 +196,41 @@ pub(crate) async fn run_config_for_selection(
                 .is_some_and(|default| default.as_str() == api),
         })
     {
-        return inherited_run_config(base, refresh_inherited_auth).await;
+        return Ok((
+            inherited_run_config(base, refresh_inherited_auth).await?,
+            None,
+        ));
     }
 
-    let model_config = ModelConfig::load_default_shared()?;
     let explicit_api_key = same_provider
         .then(|| base.api_key_override.clone())
         .flatten();
     let base_url_override = same_provider
         .then_some(base.base_url_override.as_deref())
         .flatten();
-    let (provider, model, auth) = configured_model_for_selection(
-        &model_config,
+    let preferred_model_id =
+        (base.provider.id() == selection.provider).then_some(base.model.as_str());
+    let (provider, model, auth, resolution) = configured_model_for_persisted_selection(
+        model_config,
         &selection.provider,
         &selection.model_id,
+        preferred_model_id,
         explicit_api_key,
         base_url_override,
         true,
     )
     .await?;
+    if let crate::runtime::model_selection::ModelResolution::Fallback {
+        requested,
+        resolved,
+    } = &resolution
+    {
+        log::warn!(
+            "session model {} is no longer available; resuming with {}",
+            requested,
+            resolved
+        );
+    }
     let api = if provider.id() == crate::runtime::provider::VANORA_PROVIDER_ID {
         // Older session headers record the API used at startup. Vanora's live catalog
         // supplies the default for that model, with an explicit launch option taking precedence.
@@ -253,7 +305,7 @@ pub(crate) async fn run_config_for_selection(
         config.thinking_selection,
         configured_reasoning,
     );
-    Ok(config)
+    Ok((config, Some(resolution)))
 }
 
 async fn inherited_run_config(base: &RunConfig, refresh_auth: bool) -> Result<RunConfig> {
@@ -718,6 +770,7 @@ impl AgentSession {
         let switch = match branch_model {
             Some(selection) => {
                 let identity = self.provider.history_identity();
+                let preferred_model_id = (identity.0 == selection.provider).then_some(identity.2);
                 let same_identity = identity.0 == selection.provider
                     && identity.2 == selection.model_id
                     && selection.api.as_deref().is_none_or(|api| identity.1 == api);
@@ -725,14 +778,14 @@ impl AgentSession {
                     None
                 } else {
                     Some(
-                        prepare_model_switch(
+                        prepare_persisted_model_switch(
                             &selection.provider,
                             &selection.model_id,
+                            preferred_model_id,
                             &self.request_options,
                             branch_thinking_selection,
                             &self.runtime_provider_overrides,
                             &self.subagent_config,
-                            true,
                         )
                         .await?,
                     )
@@ -1098,6 +1151,55 @@ mod session_tree_tests {
     use super::*;
     use crate::runtime::session_read::build_session_tree;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn resume_falls_back_when_the_saved_model_is_gone() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let models_path = directory.path().join("models.json");
+        std::fs::write(
+            &models_path,
+            serde_json::to_vec(&json!({
+                "providers": { "private-fixture": {
+                    "api": "openai-completions",
+                    "baseUrl": "http://127.0.0.1:9/v1",
+                    "apiKey": "fixture-key",
+                    "models": [{ "id": "current-model", "contextWindow": 1024, "maxTokens": 128 }]
+                }}
+            }))?,
+        )?;
+        let model_config = ModelConfig::load(Some(models_path))?;
+        let store = SessionStore::project(directory.path());
+        let snapshot = store.create(SessionMetadata::new(json!({
+            "provider": "private-fixture",
+            "api": "openai-completions",
+            "model": "removed-model",
+            "cwd": directory.path(),
+        })))?;
+        let selection = crate::runtime::model_selection::persisted_model_selection(&snapshot)?
+            .context("session model")?;
+        let mut base = branch_navigation_tests::run_config(directory.path());
+        base.provider = model_config
+            .provider_kind("private-fixture")?
+            .context("fixture provider")?;
+        base.api = Some(ProviderApi::OpenAiCompletions);
+        base.model = "current-model".to_owned();
+        base.api_key_override = Some("fixture-key".to_owned());
+        base.base_url_override = Some("http://127.0.0.1:9/v1".to_owned());
+
+        let (restored, resolution) =
+            run_config_for_selection_with_config(&base, selection, false, &model_config).await?;
+
+        assert_eq!(restored.provider.id(), "private-fixture");
+        assert_eq!(restored.model, "current-model");
+        assert_eq!(
+            resolution,
+            Some(ModelResolution::Fallback {
+                requested: "removed-model".to_owned(),
+                resolved: "current-model".to_owned(),
+            })
+        );
+        Ok(())
+    }
 
     #[test]
     fn nested_tree_preserves_order_and_checks_the_encoded_depth() {

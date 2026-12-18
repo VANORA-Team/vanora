@@ -399,6 +399,109 @@ pub(crate) async fn configured_model_for_selection(
     base_url: Option<&str>,
     allow_generic_api_key: bool,
 ) -> Result<(ProviderKind, ModelRecord, ResolvedProviderAuth)> {
+    let available = configured_provider_for_selection(
+        model_config,
+        provider_id,
+        model_id,
+        explicit_api_key,
+        base_url,
+        allow_generic_api_key,
+    )
+    .await?;
+    let model = available
+        .models
+        .iter()
+        .find(|candidate| candidate.id == model_id)
+        .cloned()
+        .ok_or_else(|| UnavailableModel {
+            reason: "Model not found:",
+            provider: provider_id.to_owned(),
+            model_id: model_id.to_owned(),
+        })?;
+    finish_model_selection(available, model).await
+}
+
+/// How a persisted model reference was matched against the active catalog.
+///
+/// A fallback is reported separately so a restore path can tell the user that
+/// the recorded model is gone instead of silently changing the conversation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ModelResolution {
+    Exact,
+    Fallback { requested: String, resolved: String },
+}
+
+/// Resolve a persisted model reference, preferring an exact match.
+///
+/// The preferred model is the caller's current model for the same provider. A
+/// missing exact match falls back to it, then to the provider's first available
+/// model. This keeps old sessions usable when a provider renames a model while
+/// still making the fallback visible to the caller.
+pub(crate) fn select_model_for_persisted_reference(
+    models: &[ModelRecord],
+    model_id: &str,
+    preferred_model_id: Option<&str>,
+) -> Option<(ModelRecord, ModelResolution)> {
+    if let Some(model) = models.iter().find(|candidate| candidate.id == model_id) {
+        return Some((model.clone(), ModelResolution::Exact));
+    }
+    let fallback = preferred_model_id
+        .and_then(|preferred| models.iter().find(|candidate| candidate.id == preferred))
+        .or_else(|| models.first())?;
+    Some((
+        fallback.clone(),
+        ModelResolution::Fallback {
+            requested: model_id.to_owned(),
+            resolved: fallback.id.clone(),
+        },
+    ))
+}
+
+/// Resolve a persisted model reference with the same auth and API checks as an
+/// idle model switch. Only a missing model falls back; credential and catalog
+/// failures retain their own errors.
+pub(crate) async fn configured_model_for_persisted_selection(
+    model_config: &ModelConfig,
+    provider_id: &str,
+    model_id: &str,
+    preferred_model_id: Option<&str>,
+    explicit_api_key: Option<String>,
+    base_url: Option<&str>,
+    allow_generic_api_key: bool,
+) -> Result<(
+    ProviderKind,
+    ModelRecord,
+    ResolvedProviderAuth,
+    ModelResolution,
+)> {
+    let available = configured_provider_for_selection(
+        model_config,
+        provider_id,
+        model_id,
+        explicit_api_key,
+        base_url,
+        allow_generic_api_key,
+    )
+    .await?;
+    let (model, resolution) =
+        select_model_for_persisted_reference(&available.models, model_id, preferred_model_id)
+            .ok_or_else(|| UnavailableModel {
+                reason: "Model not found:",
+                provider: provider_id.to_owned(),
+                model_id: model_id.to_owned(),
+            })?;
+    let (provider, model, auth) = finish_model_selection(available, model).await?;
+    Ok((provider, model, auth, resolution))
+}
+
+async fn configured_provider_for_selection(
+    model_config: &ModelConfig,
+    provider_id: &str,
+    model_id: &str,
+    explicit_api_key: Option<String>,
+    base_url: Option<&str>,
+    allow_generic_api_key: bool,
+) -> Result<ConfiguredProviderModels> {
     let unavailable = |reason| UnavailableModel {
         reason,
         provider: provider_id.to_owned(),
@@ -418,20 +521,26 @@ pub(crate) async fn configured_model_for_selection(
         |_| {},
     )
     .await?;
-    let available = configured
+    Ok(configured
         .into_iter()
         .next()
-        .ok_or_else(|| unavailable("No API key for"))?;
-    let model = available
-        .models
-        .into_iter()
-        .find(|candidate| candidate.id == model_id)
-        .ok_or_else(|| unavailable("Model not found:"))?;
+        .ok_or_else(|| unavailable("No API key for"))?)
+}
+
+async fn finish_model_selection(
+    available: ConfiguredProviderModels,
+    model: ModelRecord,
+) -> Result<(ProviderKind, ModelRecord, ResolvedProviderAuth)> {
     let api = model.api.parse::<ProviderApi>()?;
     if !available.provider.chat_apis().contains(&api) {
-        anyhow::bail!("provider {provider_id} does not use chat API {api}");
+        anyhow::bail!(
+            "provider {} does not use chat API {api}",
+            available.provider.id()
+        );
     }
-    let auth = apply_configured_model_auth(&available.provider, model_id, available.auth).await?;
+    // Model headers belong to the model that will receive the request, not to
+    // the stale identifier a session may have recorded.
+    let auth = apply_configured_model_auth(&available.provider, &model.id, available.auth).await?;
     Ok((available.provider, model, auth))
 }
 
@@ -548,6 +657,56 @@ pub(crate) async fn prepare_model_switch(
         configured_reasoning,
         credential_type,
     })
+}
+
+/// Prepare a model switch for a model recorded in session history.
+///
+/// Unlike an explicit switch, a model that no longer exists may be replaced by
+/// the caller's current model for the same provider.
+pub(crate) async fn prepare_persisted_model_switch(
+    provider_id: &str,
+    model_id: &str,
+    preferred_model_id: Option<&str>,
+    request_options: &ProviderRequestOptions,
+    thinking_selection: ThinkingSelection,
+    runtime_provider_overrides: &HashMap<String, RuntimeProviderOverrides>,
+    subagent_config: &SubagentConfig,
+) -> Result<PreparedModelSwitch> {
+    let runtime_overrides = runtime_provider_overrides.get(provider_id);
+    let explicit_api_key = runtime_overrides.and_then(|overrides| overrides.api_key.clone());
+    let base_url_override = runtime_overrides.and_then(|overrides| overrides.base_url.as_deref());
+    let model_config = ModelConfig::load_default_shared()?;
+    let (provider, model, _, resolution) = configured_model_for_persisted_selection(
+        &model_config,
+        provider_id,
+        model_id,
+        preferred_model_id,
+        explicit_api_key,
+        base_url_override,
+        true,
+    )
+    .await?;
+    if let ModelResolution::Fallback {
+        requested,
+        resolved,
+    } = &resolution
+    {
+        log::warn!(
+            "branch model {} is no longer available; switching to {}",
+            requested,
+            resolved
+        );
+    }
+    prepare_model_switch(
+        provider.id(),
+        &model.id,
+        request_options,
+        thinking_selection,
+        runtime_provider_overrides,
+        subagent_config,
+        true,
+    )
+    .await
 }
 
 pub(crate) async fn configured_model_snapshot(
@@ -987,4 +1146,64 @@ pub(crate) fn persisted_session_settings(
         settings.auto_retry_enabled = changes.auto_retry_enabled;
     }
     Ok(settings)
+}
+
+#[cfg(test)]
+mod model_resolution_tests {
+    use super::*;
+    use crate::runtime::model_catalog::{ModelCapabilities, ModelCost};
+
+    fn model(id: &str) -> ModelRecord {
+        ModelRecord {
+            provider: "private-fixture".to_owned(),
+            id: id.to_owned(),
+            name: id.to_owned(),
+            api: "openai-completions".to_owned(),
+            base_url: None,
+            context_window: 1024,
+            max_output_tokens: 128,
+            capabilities: ModelCapabilities::default(),
+            cost: ModelCost::default(),
+            thinking_level_map: None,
+            prompt_cache: None,
+            input_limits: None,
+            headers: Default::default(),
+            compat: None,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn persisted_model_resolution_prefers_exact_then_current_then_first() {
+        let models = vec![model("new-model"), model("other-model")];
+
+        assert_eq!(
+            select_model_for_persisted_reference(&models, "new-model", Some("other-model")),
+            Some((models[0].clone(), ModelResolution::Exact))
+        );
+        assert_eq!(
+            select_model_for_persisted_reference(&models, "removed-model", Some("new-model")),
+            Some((
+                models[0].clone(),
+                ModelResolution::Fallback {
+                    requested: "removed-model".to_owned(),
+                    resolved: "new-model".to_owned(),
+                }
+            ))
+        );
+        assert_eq!(
+            select_model_for_persisted_reference(&models, "removed-model", Some("missing-model")),
+            Some((
+                models[0].clone(),
+                ModelResolution::Fallback {
+                    requested: "removed-model".to_owned(),
+                    resolved: "new-model".to_owned(),
+                }
+            ))
+        );
+        assert_eq!(
+            select_model_for_persisted_reference(&[], "removed-model", None),
+            None
+        );
+    }
 }
