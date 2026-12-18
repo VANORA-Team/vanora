@@ -378,13 +378,14 @@ on line 1 via `// @options: {"timeout_ms": 120000}`.
 
 ### `image_generate`
 
-Sign in with `/login vanora` or set `VANORA_DEV_API_KEY`. Ask the agent to
+Sign in to a provider that offers image models (for example `/login vanora`
+or `VANORA_DEV_API_KEY`). Ask the agent to
 “generate a landscape illustration of a quiet lake and save it to `assets/lake.png`”.
-The tool sends the prompt to Vanora API and may incur charges. Keep private
-information out of the prompt.
+The tool sends the prompt to a configured image provider and may incur
+charges. Keep private information out of the prompt.
 
-`prompt` and `path` are required. `model` selects a Vanora image model; when
-omitted, the account's available image model is used. You can
+`prompt` and `path` are required. `model` selects one provider's image model
+by ID; when omitted, the first available image model is used. You can
 request a pixel `size` such as `1536x1024` and a `quality` of `auto`, `low`,
 `medium`, or `high`. Each call creates one new PNG in a local workspace and
 reports its actual dimensions. Existing files are never overwritten.

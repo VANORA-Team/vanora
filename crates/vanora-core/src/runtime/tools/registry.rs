@@ -531,13 +531,13 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "image_generate".to_owned(),
-            description: "Generate one image from text using Vanora API and save it to a new PNG file. Use only when the user requests image generation. The prompt is sent to Vanora and may incur charges. Keep secrets out of prompts. Returns the path and actual dimensions. Use read to inspect the result.".to_owned(),
+            description: "Generate one image from text using a configured image provider and save it to a new PNG file. Use only when the user requests image generation. The prompt is sent to the provider and may incur charges. Keep secrets out of prompts. Returns the path and actual dimensions. Use read to inspect the result.".to_owned(),
             input_schema: json!({
                 "type":"object",
                 "properties":{
                     "prompt":{"type":"string","minLength":1},
                     "path":{"type":"string","description":"New PNG path, e.g. assets/cover.png. Existing files are never overwritten."},
-                    "model":{"type":"string","description":"Vanora image model ID. Omit to use the account's default image model."},
+                    "model":{"type":"string","description":"Image model ID. Omit to use the first available image model."},
                     "size":{"type":"string","description":"Requested dimensions, e.g. 1024x1024, 1536x1024, 1024x1536, or auto."},
                     "quality":{"type":"string","enum":["auto","low","medium","high"]}
                 },

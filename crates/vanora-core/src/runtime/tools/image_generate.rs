@@ -33,45 +33,88 @@ async fn resolve_model(
     config: &SubagentConfig,
     requested: Option<&str>,
 ) -> Result<(ImagesModel, String)> {
-    // The session's generic credential belongs only to the active provider.
-    let active = config.provider.id() == VANORA_PROVIDER_ID;
-    let (kind, key) = if active {
-        let key = config
-            .api_key_override
-            .clone()
-            .or_else(|| (!config.api_key.is_empty()).then(|| config.api_key.clone()));
-        (config.provider.clone(), key)
-    } else {
-        let kind = ModelConfig::load_default_shared()?
-            .provider_kind(VANORA_PROVIDER_ID)?
-            .context("Vanora API is unavailable")?;
-        let key = config
-            .provider_overrides
-            .get(VANORA_PROVIDER_ID)
-            .and_then(|overrides| overrides.api_key.clone());
-        (kind, key)
-    };
-    let auth = resolve_provider_auth(kind, key, None, active).await?;
-    ensure!(
-        auth.configured,
-        "Sign in with /login vanora or set VANORA_DEV_API_KEY to generate images"
-    );
-    let models = vanora_image_models(Some(&auth.api_key));
-    let model = select_image_model(&models, requested)
-        .with_context(|| "This account has no available image model")?;
-    Ok((model.clone(), auth.api_key))
+    // The session's provider serves the call with the session credential. Any
+    // other configured provider with image models can serve it as well;
+    // Vanora is one of those providers, not the only one.
+    let model_config = ModelConfig::load_default_shared()?;
+    let mut kinds = vec![config.provider.clone()];
+    for spec in crate::runtime::all_providers() {
+        if spec.id == config.provider.id() {
+            continue;
+        }
+        let kind = model_config
+            .provider_kind(spec.id)?
+            .or_else(|| spec.id.parse().ok());
+        if let Some(kind) = kind
+            && !kinds.iter().any(|candidate| candidate.id() == spec.id)
+        {
+            kinds.push(kind);
+        }
+    }
+    for id in model_config.provider_ids() {
+        if !kinds.iter().any(|kind| kind.id() == id)
+            && let Some(kind) = model_config.provider_kind(id)?
+        {
+            kinds.push(kind);
+        }
+    }
+
+    let mut candidates: Vec<(ImagesModel, String)> = Vec::new();
+    for kind in kinds {
+        let is_session = kind.id() == config.provider.id();
+        let explicit_key = if is_session {
+            config
+                .api_key_override
+                .clone()
+                .filter(|key| !key.is_empty())
+                .or_else(|| (!config.api_key.is_empty()).then(|| config.api_key.clone()))
+        } else {
+            config
+                .provider_overrides
+                .get(kind.id())
+                .and_then(|overrides| overrides.api_key.clone())
+        };
+        let auth = match resolve_provider_auth(kind.clone(), explicit_key, None, is_session).await {
+            Ok(auth) => auth,
+            Err(error) => {
+                log::warn!(
+                    "vanora: cannot resolve {} credentials for images: {error:#}",
+                    kind.id()
+                );
+                continue;
+            }
+        };
+        if !auth.configured || auth.api_key.is_empty() {
+            continue;
+        }
+        let models = if kind.id() == VANORA_PROVIDER_ID {
+            vanora_image_models(Some(&auth.api_key))
+        } else {
+            crate::runtime::model_catalog::image_models(Some(kind.id()))
+        };
+        candidates.extend(
+            models
+                .into_iter()
+                .map(|model| (model, auth.api_key.clone())),
+        );
+    }
+
+    let (model, api_key) = select_image_model(&candidates, requested)
+        .with_context(|| "No configured provider offers an image model")?
+        .clone();
+    Ok((model, api_key))
 }
 
-/// Select the image model for one call. A requested id, like the catalog it
+/// Select the image model for one call. A requested id, like the catalogs it
 /// comes from, is external data: one that is no longer listed falls back to
 /// the first available model instead of failing the call.
 fn select_image_model<'a>(
-    models: &'a [ImagesModel],
+    candidates: &'a [(ImagesModel, String)],
     requested: Option<&str>,
-) -> Option<&'a ImagesModel> {
+) -> Option<&'a (ImagesModel, String)> {
     requested
-        .and_then(|id| models.iter().find(|model| model.id == id))
-        .or_else(|| models.first())
+        .and_then(|id| candidates.iter().find(|(model, _)| model.id == id))
+        .or_else(|| candidates.first())
 }
 
 pub(super) async fn run(
@@ -243,27 +286,23 @@ mod tests {
 
     #[test]
     fn image_model_selection_falls_back_to_the_available_catalog() {
-        let models = vec![image_model("current-image"), image_model("other-image")];
+        let candidates = vec![
+            (image_model("current-image"), "key-a".to_owned()),
+            (image_model("other-image"), "key-b".to_owned()),
+        ];
         // The requested id is external data: one that is no longer listed
-        // falls back to the available model, as does an omitted choice.
+        // falls back to the first available model, as does an omitted choice.
+        let (model, key) = select_image_model(&candidates, Some("current-image")).unwrap();
         assert_eq!(
-            select_image_model(&models, Some("current-image"))
-                .expect("listed model")
-                .id,
-            "current-image"
+            (model.id.as_str(), key.as_str()),
+            ("current-image", "key-a")
         );
-        assert_eq!(
-            select_image_model(&models, Some("removed-image"))
-                .expect("stale model falls back")
-                .id,
-            "current-image"
-        );
-        assert_eq!(
-            select_image_model(&models, None)
-                .expect("omitted model uses the available one")
-                .id,
-            "current-image"
-        );
+        let (model, key) = select_image_model(&candidates, Some("other-image")).unwrap();
+        assert_eq!((model.id.as_str(), key.as_str()), ("other-image", "key-b"));
+        let (model, _) = select_image_model(&candidates, Some("removed-image")).unwrap();
+        assert_eq!(model.id, "current-image");
+        let (model, _) = select_image_model(&candidates, None).unwrap();
+        assert_eq!(model.id, "current-image");
         assert!(select_image_model(&[], None).is_none());
     }
 
