@@ -469,6 +469,7 @@ async fn run_sandbox_command_inner(args: SandboxArgs) -> Result<ExitCode> {
                         "workspace": status.workspace,
                         "settingsFile": status.settings_file,
                         "toolRoots": status.tool_roots,
+                        "platformReadRoots": status.platform_read_roots,
                         "problem": status.problem.as_ref().map(|problem| serde_json::json!({
                             "reason": problem.reason,
                         })),

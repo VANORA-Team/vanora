@@ -508,6 +508,8 @@ fn host_configuration(config: &SandboxExecutorConfig) -> Result<(HostPolicy, Str
 #[derive(Debug)]
 pub struct SandboxAuthority {
     pub(super) config: SandboxExecutorConfig,
+    #[cfg(windows)]
+    pub(super) shell_bootstrap: String,
     pub(super) resources: ResourcePolicy,
     policy: HostPolicy,
     pub(crate) version: String,
@@ -559,13 +561,42 @@ impl SandboxAuthority {
                 .push(normalize_directory(&windows::expand_home(root, &home))?);
         }
         #[cfg(windows)]
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            let git = PathBuf::from(local).join(r"Programs\Git");
-            if crate::runtime::tool_shell::tool_shell().program() == git.join(r"bin\bash.exe")
-                && !resources.tool_roots.iter().any(|root| within(&git, root))
+        {
+            // Optional defaults obey the same read ceiling as requested roots.
+            // Skip an installation if it overlaps a denial or a workspace.
+            let allowed = |candidate: PathBuf| {
+                let root = normalize_directory(&candidate).ok()?;
+                (within(&root, &candidate)
+                    && within(&candidate, &root)
+                    && !overlap(&root, &config.workspace_root)
+                    && !overlap(&root, &config.settings_file)
+                    && !resources
+                        .managed_checkout
+                        .as_ref()
+                        .is_some_and(|p| overlap(&root, p))
+                    && !resources.deny_read.iter().any(|p| overlap(&root, p))
+                    && policy
+                        .read_roots
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.iter().any(|p| within(&root, p))))
+                .then_some(root)
+            };
+            for root in windows::tools::installed(&home)
+                .into_iter()
+                .filter_map(&allowed)
             {
-                resources.tool_roots.push(normalize_directory(&git)?);
+                if !resources
+                    .tool_roots
+                    .iter()
+                    .any(|p| within(&root, p) && within(p, &root))
+                {
+                    resources.tool_roots.push(root);
+                }
             }
+            resources.read_roots = windows::tools::platform_roots(&home)
+                .into_iter()
+                .filter_map(allowed)
+                .collect();
         }
         let requested = config.settings.requested_network();
         let destinations = targets(&policy.domains)?;
@@ -578,6 +609,8 @@ impl SandboxAuthority {
         }
         Ok(Self {
             requires_file_confinement: policy.requires_file_confinement()?,
+            #[cfg(windows)]
+            shell_bootstrap: windows::tools::bootstrap(&resources.tool_roots),
             config,
             resources,
             policy,
@@ -700,9 +733,17 @@ impl SandboxAuthority {
             mode != SandboxMode::DangerFullAccess && !OS_SANDBOX_DISABLED,
             "sandbox_unavailable: expected a restricted desktop session"
         );
+        let mut resources = resources.clone();
+        // A scoped approval records only the extra directories. Merge platform
+        // defaults here so they never appear as newly requested permissions.
+        for root in &self.resources.read_roots {
+            if !resources.read_roots.contains(root) {
+                resources.read_roots.push(root.clone());
+            }
+        }
         let config = SandboxConfig::new(&self.workspace_root)
             .read_only(mode == SandboxMode::ReadOnly)
-            .resources(resources.clone());
+            .resources(resources);
         Ok(config)
     }
 
@@ -1050,7 +1091,11 @@ impl PreparedResources {
         }
         for path in &write {
             ensure!(
-                !resources.tool_roots.iter().any(|tool| overlap(path, tool))
+                !resources
+                    .tool_roots
+                    .iter()
+                    .chain(&authority.resources.read_roots)
+                    .any(|tool| overlap(path, tool))
                     && !read
                         .iter()
                         .any(|other| within(path, other) && within(other, path))

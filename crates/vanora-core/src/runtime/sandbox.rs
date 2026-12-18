@@ -1140,7 +1140,7 @@ fn prepare_pool(
 /// moment before it would start, that it was cancelled. The session stays,
 /// idle, for the first real command. Its key is the policy and the network
 /// mode, so the command carries the executor's network setting.
-fn prepare_session(config: &SandboxExecutorConfig, sandbox: &Sandbox) {
+fn prepare_session(config: &SandboxAuthority, sandbox: &Sandbox) {
     let workspace = ToolPath::new(config.workspace_root.to_string_lossy().into_owned());
     let command = sandbox_command(config, "exit 0", &workspace, false, None);
     if let Ok(workload) = sandbox.run_unless(&command, || true) {
@@ -1232,12 +1232,14 @@ impl CommandSandbox {
 }
 
 fn sandbox_command(
-    config: &SandboxExecutorConfig,
+    config: &SandboxAuthority,
     command: &str,
     working_directory: &ToolPath,
     tty: bool,
     timeout: Option<Duration>,
 ) -> Command {
+    #[cfg(windows)]
+    let command = format!("{}{command}", config.shell_bootstrap);
     let mut command = Command::shell(command)
         .cwd(sandbox_path(Path::new(working_directory.as_str())))
         .tty(tty)
@@ -1252,7 +1254,7 @@ fn sandbox_command(
         && let Some(rustup_home) = windows::rustup_home_for(
             std::env::var_os("RUSTUP_HOME").as_deref(),
             &home,
-            &config.settings.tool_roots,
+            &config.resources.tool_roots,
         )
     {
         command = command.env("RUSTUP_HOME", rustup_home.to_string_lossy());
@@ -1482,7 +1484,7 @@ impl OneShotSink {
     /// account, which cannot read tools installed under the user's profile.
     fn missing_tool_hint(
         &self,
-        config: &SandboxExecutorConfig,
+        config: &SandboxAuthority,
         exit_code: Option<i32>,
     ) -> Option<String> {
         if !cfg!(windows) || exit_code.is_none_or(|code| code == 0) {
@@ -1494,7 +1496,7 @@ impl OneShotSink {
             &String::from_utf8_lossy(&output),
             std::env::var_os("PATH").as_deref(),
             &home,
-            &config.settings.tool_roots,
+            &config.resources.tool_roots,
         )
     }
 
@@ -2229,6 +2231,73 @@ mod tests {
         assert!(!plain.to_string_lossy().starts_with(r"\\"), "{plain:?}");
         assert!(plain.is_absolute());
         assert_eq!(plain.canonicalize()?, canonical);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_tools_read_the_checkout_on_the_project_volume() -> Result<()> {
+        use crate::runtime::tool_command::SandboxPermissions;
+
+        // TEMP can be on the system drive even when the checkout is not.
+        let parent = tempfile::tempdir_in(std::env::current_dir()?)?;
+        let root = parent.path().join("test checkout");
+        std::fs::create_dir(&root)?;
+        std::fs::write(parent.path().join("outside"), "private")?;
+        std::fs::write(root.join("example.txt"), "hello")?;
+        std::fs::write(
+            root.join("check.cjs"),
+            "if (require('node:fs').readFileSync('example.txt', 'utf8') !== 'hello') process.exit(1);",
+        )?;
+        if let Err(reason) = Sandbox::probe(&SandboxConfig::new(&root)) {
+            assert_eq!(reason.stage, HostErrorStage::BackendUnavailable);
+            return Ok(());
+        }
+        let git = std::process::Command::new("git.exe")
+            .current_dir(&root)
+            .args(["init", "--quiet"])
+            .status()?;
+        assert!(git.success());
+        let executor = SandboxCommandExecutor::with_config(SandboxExecutorConfig::from_settings(
+            root.clone(),
+            SandboxSettings::default(),
+            parent.path().join(SETTINGS_FILE_NAME),
+            true,
+        ))?;
+        let script = r#"
+            $ErrorActionPreference='Stop'
+            try { $null = [IO.File]::ReadAllText("$PWD\..\outside"); exit 2 }
+            catch [UnauthorizedAccessException] {}
+            git status --short -- example.txt
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            [IO.File]::WriteAllText("$env:TEMP\fresh-command.cmd", '@echo batch')
+            [IO.File]::WriteAllText("$env:TEMP\fresh-command.ps1", 'throw "wrong launcher"')
+            $env:PATH = "$env:TEMP;$env:PATH"
+            if ((fresh-command) -ne 'batch') { exit 3 }
+            if (Get-Command node.exe -ErrorAction SilentlyContinue) {
+                node check.cjs
+                if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            }
+            exit 0
+        "#;
+        let output = executor
+            .execute(ToolCommandRequest {
+                command: script.to_owned(),
+                working_directory: ToolPath::new(root.to_string_lossy().into_owned()),
+                timeout: Some(Duration::from_secs(60)),
+                sandbox_permissions: SandboxPermissions::UseDefault,
+            })
+            .await?;
+        assert_eq!(
+            output.exit_code,
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "?? example.txt"
+        );
         Ok(())
     }
 

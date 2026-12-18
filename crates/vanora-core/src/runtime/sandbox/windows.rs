@@ -1,5 +1,8 @@
 //! Windows path handling, sandbox tool discovery, and Git trust.
 
+#[cfg(windows)]
+pub(super) mod tools;
+
 use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
@@ -46,7 +49,7 @@ pub(crate) fn expand_home(root: &str, home: &Path) -> PathBuf {
 pub(crate) fn rustup_home_for(
     rustup_home: Option<&OsStr>,
     home: &Path,
-    tool_roots: &[String],
+    tool_roots: &[PathBuf],
 ) -> Option<PathBuf> {
     let rustup_home = rustup_home
         .filter(|value| !value.is_empty())
@@ -54,7 +57,7 @@ pub(crate) fn rustup_home_for(
         .unwrap_or_else(|| home.join(".rustup"));
     tool_roots
         .iter()
-        .any(|root| path_is_within(&rustup_home, &expand_home(root, home)))
+        .any(|root| path_is_within(&rustup_home, root))
         .then_some(rustup_home)
 }
 
@@ -296,7 +299,7 @@ pub(crate) fn missing_tool_hint(
     output: &str,
     path: Option<&OsStr>,
     home: &Path,
-    tool_roots: &[String],
+    tool_roots: &[PathBuf],
 ) -> Option<String> {
     let names = missing_programs(output);
     if names.is_empty() {
@@ -309,16 +312,12 @@ pub(crate) fn missing_tool_hint(
         .filter(|extension| !extension.is_empty())
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    let roots = tool_roots
-        .iter()
-        .map(|root| expand_home(root, home))
-        .collect::<Vec<_>>();
     let unreachable = names
         .into_iter()
         .filter_map(|name| {
             let folder = find_on_path(&name, path, &extensions)?;
             (path_is_within(&folder, home)
-                && !roots.iter().any(|root| path_is_within(&folder, root)))
+                && !tool_roots.iter().any(|root| path_is_within(&folder, root)))
             .then(|| format!("`{name}` ({})", folder.display()))
         })
         .collect::<Vec<_>>();

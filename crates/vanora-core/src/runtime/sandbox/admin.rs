@@ -47,6 +47,7 @@ pub struct SandboxStatus {
     /// Present only after a successful probe of the configured sandbox.
     pub capabilities: Option<Value>,
     pub tool_roots: Vec<String>,
+    pub platform_read_roots: Vec<String>,
     pub problem: Option<Problem>,
 }
 
@@ -185,6 +186,16 @@ impl SandboxStatus {
         if let Some(capabilities) = &self.capabilities {
             rows.extend(capability_rows(capabilities));
         }
+        if !self.platform_read_roots.is_empty() {
+            rows.push((
+                "Platform read roots",
+                self.platform_read_roots
+                    .iter()
+                    .map(|root| code(root))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ));
+        }
         rows.push((
             "Tool roots",
             if self.tool_roots.is_empty() {
@@ -312,6 +323,7 @@ impl SandboxAdmin {
             features: Vec::new(),
             capabilities: None,
             tool_roots: self.settings.tool_roots.clone(),
+            platform_read_roots: Vec::new(),
             problem: None,
         };
         if status.mode == SandboxMode::DangerFullAccess {
@@ -336,6 +348,21 @@ impl SandboxAdmin {
         } else if status.problem.is_none() {
             match self.probe(workspace).await {
                 Ok(authority) => {
+                    #[cfg(windows)]
+                    {
+                        status.platform_read_roots = authority
+                            .resources
+                            .read_roots
+                            .iter()
+                            .map(|root| root.display().to_string())
+                            .collect();
+                        status.tool_roots = authority
+                            .resources
+                            .tool_roots
+                            .iter()
+                            .map(|root| root.display().to_string())
+                            .collect();
+                    }
                     let capabilities = authority.host_capabilities();
                     status.features = enabled_features(&capabilities["supported"]);
                     status.capabilities = Some(capabilities);
@@ -431,6 +458,23 @@ mod tests {
             .context("missing probe capabilities")?;
         assert_eq!(capabilities["backend"], agent_sandbox::backend_name());
         assert_eq!(capabilities["supported"]["domains"], false);
+        let system = std::env::var("SystemRoot")?;
+        assert!(
+            status
+                .platform_read_roots
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(&system))
+        );
+
+        // A host can opt out of discovery without disabling MXC.
+        std::fs::write(
+            dir.path().join("sandbox-policy.json"),
+            r#"{"readRoots":[]}"#,
+        )?;
+        let restricted = admin.status(&workspace).await;
+        assert!(restricted.is_ready(), "{:?}", restricted.problem);
+        assert!(restricted.platform_read_roots.is_empty());
+        assert!(restricted.tool_roots.is_empty());
         Ok(())
     }
 }

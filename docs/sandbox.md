@@ -47,7 +47,8 @@ the sandbox fails to start, the supported flags are false and
 `effective.network` is `null`.
 
 A command can see the workspace, its private temporary files, runtime files
-and configured tool roots. An outside directory can be hidden even if the
+and configured tool roots. Windows also shares [installed tools and platform
+directories](#windows-commands-tool-roots-and-git) read-only. An outside directory can be hidden even if the
 host user can read it. For example, listing the parent of the workspace may
 show only the workspace. Request the specific directory needed to read a
 sibling project. File tools run on the host and have a separate access policy.
@@ -517,7 +518,37 @@ namespace and recovery after a host crash.
 Sandboxed `bash` calls on Windows use Windows PowerShell 5.1, including
 approved escalations from such sessions. Unconfined sessions prefer native
 Git Bash and fall back to Windows PowerShell. The tool name stays `bash` in
-the protocol. Add user-installed tool directories under `toolRoots` if needed.
+the protocol.
+
+Vanora discovers local directories from its Windows `PATH` at session startup.
+A new executable in an existing shared directory is available on the next
+command. Restart Vanora after changing the Windows environment so it receives
+the new `PATH`. Use `vanora sandbox status --json` to see the effective
+`toolRoots` and `platformReadRoots`.
+
+- The default read-only platform directories are Windows, Program Files,
+  Program Files (x86), ProgramData, the current user's local Programs folder
+  and Scoop's apps folder. These directories supply SDKs, DLLs and package data.
+- Vanora also looks for user installations including Cargo and rustup, Go,
+  .NET tools, Scoop shims, npm and standalone Python. Windows Store activation
+  aliases cannot start Python in MXC. If no native interpreter is on the path,
+  Vanora looks for a local Python installation and a cached Codex Python runtime.
+- The sandbox can read **all files** under shared directories. Keep private data
+  outside tool directories. The default grants exclude drive roots, the entire
+  user profile, temporary directories and known credential directories.
+  The host policy's `readRoots` limits automatic grants. Set it to `[]` to
+  disable automatic grants and use `toolRoots` for explicitly selected tools.
+  Windows can still provide implicit system access through package ACLs.
+
+When a bare command resolves to a PowerShell script with a matching `.cmd`
+launcher in the same directory, Vanora uses the launcher. This also applies
+to tools installed after startup. PowerShell invokes pip through Python.
+Node preserves symlinks when resolving modules and entry points. pnpm
+defaults to copying packages into a hoisted layout to avoid creating links
+that would prevent later sandbox launches. Projects that already contain
+junctions, symbolic links or hard links can still fail the workspace check.
+With CMake available, common `tar -cf` and compressed archive creation commands
+use its libarchive frontend. Network access still follows the session policy.
 
 MXC denies network ingress and host loopback. Outbound access defaults to
 offline. The [MXC host proxy configuration](https://github.com/microsoft/mxc/blob/v1.2.0/docs/backends/process-container/networking.md)
@@ -532,3 +563,9 @@ For Git ownership checks inside the sandbox, Vanora injects a command-only
 - The repository root of a workspace trusted through Workspace Trust (trusting
   a subdirectory such as `C:\work\repo\src` does not cover `C:\work\repo`).
 - Cloned worktrees created for subagents.
+
+At a trusted repository root on a secondary drive, use `git` in PowerShell.
+Vanora starts Git from the private temporary directory with that worktree
+and Git directory selected. This avoids an inaccessible parent during
+working-directory resolution. Invoking `git.exe` directly skips this
+compatibility behavior. Git metadata remains read-only.
