@@ -415,7 +415,7 @@ impl OpenAiCodexResponsesProvider {
                 true,
             )?;
             let official = endpoint.as_str() == "https://chatgpt.com/backend-api/codex/responses";
-            let lite = official && supports_lite(&request_body);
+            let lite = official && supports_lite(&request_body, model_compat);
             let request = WebSocketRequest {
                 endpoint: endpoint.as_str(),
                 headers,
@@ -1544,10 +1544,10 @@ async fn codex_retry_sleep(
     }
 }
 
-fn supports_lite(frame: &Value) -> bool {
+fn supports_lite(frame: &Value, model_compat: Option<&Value>) -> bool {
     frame["model"]
         .as_str()
-        .is_some_and(codex_model_uses_responses_lite)
+        .is_some_and(|model| model_uses_responses_lite(model, model_compat))
         && frame.get("tools").is_none()
         && ["client_metadata", "reasoning"].iter().all(|key| {
             frame
@@ -1562,6 +1562,16 @@ fn apply_lite_options(frame: &mut Value) {
     frame["client_metadata"][CODEX_LITE_METADATA] = json!("true");
     frame["reasoning"]["context"] = json!("all_turns");
     frame["parallel_tool_calls"] = json!(false);
+}
+
+/// Whether the model uses the Lite WebSocket protocol. Explicit catalog
+/// metadata decides for renamed and custom models; the known-model list only
+/// covers bundled records that carry no such metadata.
+fn model_uses_responses_lite(model: &str, compat: Option<&Value>) -> bool {
+    match compat.and_then(|compat| compat.get("useResponsesLite")) {
+        Some(Value::Bool(value)) => *value,
+        _ => codex_model_uses_responses_lite(model),
+    }
 }
 
 /// Pi's model records omit `use_responses_lite`. Follow the [Codex catalog]
@@ -2292,11 +2302,33 @@ mod tests {
     // Supply a connected loopback socket and inspect the actual response.create frame.
     #[tokio::test]
     async fn codex_websocket_requests_lite_only_for_supported_official_models() -> Result<()> {
-        for (base_url, model, lite) in [
-            (DEFAULT_CODEX_BASE_URL, "gpt-6.2-sol", true),
-            (DEFAULT_CODEX_BASE_URL, "gpt-5.5", false),
-            ("https://example.test/backend-api", "gpt-6.2-sol", false),
+        // Catalog metadata decides for renamed and custom ids: the known-model
+        // list only covers bundled records that carry no metadata.
+        let mut custom = model_record();
+        custom.id = "custom-renamed-model".to_owned();
+        custom.compat = Some(json!({"useResponsesLite": true}));
+        let mut revoked = model_record();
+        revoked.id = "gpt-6.2-sol".to_owned();
+        revoked.compat = Some(json!({"useResponsesLite": false}));
+        for (base_url, model, model_record, lite) in [
+            (DEFAULT_CODEX_BASE_URL, "gpt-6.2-sol", None, true),
+            (DEFAULT_CODEX_BASE_URL, "gpt-5.5", None, false),
+            (
+                "https://example.test/backend-api",
+                "gpt-6.2-sol",
+                None,
+                false,
+            ),
+            (
+                DEFAULT_CODEX_BASE_URL,
+                "custom-renamed-model",
+                Some(custom),
+                true,
+            ),
+            (DEFAULT_CODEX_BASE_URL, "gpt-6.2-sol", Some(revoked), false),
         ] {
+            let model_record = model_record
+                .or_else(|| crate::runtime::model_catalog::find_model("openai-codex", model));
             let provider = OpenAiCodexResponsesProvider {
                 websockets: WebSocketPool::default(),
                 client: Client::new(),
@@ -2306,7 +2338,7 @@ mod tests {
                 model_headers: HeaderMap::new(),
                 supports_reasoning: true,
                 thinking_level_map: None,
-                model_record: crate::runtime::model_catalog::find_model("openai-codex", model),
+                model_record,
             };
             let options = ProviderRequestOptions {
                 session_id: Some("codex-lite".into()),
