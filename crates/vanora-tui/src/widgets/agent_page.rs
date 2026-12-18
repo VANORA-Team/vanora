@@ -23,7 +23,7 @@ use crate::{
     sanitize_single_line, sanitize_terminal_text, theme,
     widgets::{
         agents::{clip, elapsed, run_glyph, run_state, step_glyph, step_state},
-        markdown::{MarkdownLayout, markdown_lines},
+        markdown::sdk,
         status_line::format_elapsed,
         text, tool_card,
     },
@@ -267,20 +267,14 @@ fn text_rows(body: &str, style: Style, indent: usize, width: usize) -> Vec<Line<
 
 /// Markdown an agent wrote, as the transcript renders an assistant's, `indent` columns in.
 fn markdown_rows(body: &str, indent: usize, width: usize) -> Vec<Line<'static>> {
-    let mut layout = MarkdownLayout::default();
     let pad = " ".repeat(indent);
-    markdown_lines(
-        body.trim_end(),
-        &mut layout,
-        width.saturating_sub(indent).max(8),
-    )
-    .lines
-    .into_iter()
-    .map(|mut row| {
-        row.spans.insert(0, text::plain(pad.clone()));
-        row
-    })
-    .collect()
+    sdk::lines(body.trim_end(), width.saturating_sub(indent).max(8))
+        .into_iter()
+        .map(|mut row| {
+            row.spans.insert(0, text::plain(pad.clone()));
+            row
+        })
+        .collect()
 }
 
 /// `body` folded to its first `limit` rows unless it is open, with a note of what the fold hides.

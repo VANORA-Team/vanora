@@ -149,6 +149,7 @@ impl<'a> MarkdownSource<'a> {
 ///
 /// The transcript renders through [`MarkdownSource`], which it prepares once per segment; a short
 /// text rendered whole (a `/btw` answer, the tests, the benchmark) renders at once with this.
+#[allow(dead_code)] // Still the frozen-oracle path; the transcript migrates after these pages.
 pub(crate) fn markdown_lines(
     text: &str,
     layout: &mut MarkdownLayout,
@@ -519,6 +520,7 @@ mod latex;
 mod links;
 mod lovely_mermaid;
 mod render;
+pub(crate) mod sdk;
 mod table;
 
 pub(crate) use code::highlight_tool_line;
