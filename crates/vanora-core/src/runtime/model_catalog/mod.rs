@@ -4,7 +4,7 @@
 //! discovery lives in [`discovery`] and overlays newer entries from pi.dev.
 
 use std::collections::BTreeMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{LazyLock, OnceLock, RwLock};
 
 use crate::runtime::classifier::ClassifierModel;
 use crate::runtime::images::ImagesModel;
@@ -13,56 +13,30 @@ use serde_json::Value;
 const STATIC_CATALOG_JSON: &str = include_str!(
     "pi-catalog-sha256-fa5495f05a4abc458f026bebf6c5065fa0de154791fa845701073c39d181e513.json"
 );
+const DEFAULT_CHAT_MODELS_JSON: &str = include_str!("default-chat-models.json");
 
 /// Pi coding-agent's default chat model for providers that define one.
 ///
-/// Keep this in the same order as `defaultModelPerProvider` in the pinned
-/// `packages/coding-agent/src/core/model-resolver.ts`: that order is also the
-/// global preference order used when selecting an initial authenticated model.
-pub const DEFAULT_CHAT_MODELS: &[(&str, &str)] = &[
-    ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
-    ("ant-ling", "Ling-3.1-flash"),
-    ("anthropic", "claude-opus-5-5"),
-    ("openai", "gpt-6.2-sol"),
-    ("azure", "gpt-6.2-sol"),
-    ("openai-codex", "gpt-6.2-sol"),
-    ("radius", "deepseek-v4.1-flash"),
-    ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
-    ("deepseek", "deepseek-v4-pro"),
-    ("google", "gemini-4-argon"),
-    ("google-vertex", "gemini-4-argon"),
-    ("github-copilot", "gpt-6.1-sol"),
-    ("openrouter", "moonshotai/kimi-k2.7-code"),
-    ("vercel-ai-gateway", "zai/glm-5.3"),
-    ("xai", "grok-4.7"),
-    ("groq", "openai/gpt-oss-120b"),
-    ("cerebras", "gpt-oss-120b"),
-    ("zai", "glm-5.3"),
-    ("zai-coding-cn", "glm-5.3"),
-    ("mistral", "mistral-medium-latest"),
-    ("minimax", "MiniMax-M3"),
-    ("minimax-cn", "MiniMax-M3"),
-    ("moonshotai", "kimi-k2.7-code"),
-    ("moonshotai-cn", "kimi-k2.7-code"),
-    ("huggingface", "moonshotai/Kimi-K2.7-Code"),
-    ("fireworks", "accounts/fireworks/models/kimi-k3"),
-    ("together", "moonshotai/Kimi-K3"),
-    ("baseten", "zai-org/GLM-5.3"),
-    ("opencode", "kimi-k3.1-pro"),
-    ("opencode-go", "kimi-k3.1-pro"),
-    ("kimi-coding", "kimi-for-coding"),
-    ("meta", "muse-spark-1.3"),
-    ("cloudflare-workers-ai", "@cf/zai-org/glm-5.3"),
-    ("cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3"),
-    ("qwen-token-plan", "qwen3.8-max"),
-    ("qwen-token-plan-cn", "qwen3.8-max"),
-    ("qwen-token-plan-individual", "qwen3.8-max"),
-    ("qwen-token-plan-individual-cn", "qwen3.8-max"),
-    ("xiaomi", "mimo-v2.6-pro"),
-    ("xiaomi-token-plan-cn", "mimo-v2.6-pro"),
-    ("xiaomi-token-plan-ams", "mimo-v2.6-pro"),
-    ("xiaomi-token-plan-sgp", "mimo-v2.6-pro"),
-];
+/// The pairs are loaded once from `default-chat-models.json` in file order.
+/// Keep that order the same as `defaultModelPerProvider` in the pinned
+/// `packages/coding-agent/src/core/model-resolver.ts`: it is also the global
+/// preference order used when selecting an initial authenticated model.
+pub static DEFAULT_CHAT_MODELS: LazyLock<Vec<(&'static str, &'static str)>> =
+    LazyLock::new(load_default_chat_models);
+
+#[derive(Deserialize)]
+struct DefaultChatModel<'a> {
+    provider: &'a str,
+    model: &'a str,
+}
+
+fn load_default_chat_models() -> Vec<(&'static str, &'static str)> {
+    serde_json::from_str::<Vec<DefaultChatModel<'static>>>(DEFAULT_CHAT_MODELS_JSON)
+        .expect("bundled default chat model catalog JSON must be valid")
+        .into_iter()
+        .map(|entry| (entry.provider, entry.model))
+        .collect()
+}
 
 /// Pi release whose model-catalog compatibility contract Vanora currently implements.
 ///
@@ -758,4 +732,37 @@ fn build_static_catalog() -> StaticModelCatalog {
         .classifiers
         .sort_by(|left, right| (&left.provider, &left.id).cmp(&(&right.provider, &right.id)));
     catalog
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Deserialize)]
+    struct OwnedDefaultChatModel {
+        provider: String,
+        model: String,
+    }
+
+    #[test]
+    fn default_chat_models_load_in_catalog_order() {
+        let expected = serde_json::from_str::<Vec<OwnedDefaultChatModel>>(DEFAULT_CHAT_MODELS_JSON)
+            .expect("default chat model catalog must be valid JSON")
+            .into_iter()
+            .map(|entry| (entry.provider, entry.model))
+            .collect::<Vec<_>>();
+        assert_eq!(expected.len(), 42);
+
+        let loaded = DEFAULT_CHAT_MODELS
+            .iter()
+            .map(|(provider, model)| ((*provider).to_owned(), (*model).to_owned()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            loaded, expected,
+            "default chat models must load from catalog data in file order"
+        );
+
+        assert_eq!(default_chat_model_id("anthropic"), Some("claude-opus-5-5"));
+        assert_eq!(default_chat_model_id("not-a-provider"), None);
+    }
 }
