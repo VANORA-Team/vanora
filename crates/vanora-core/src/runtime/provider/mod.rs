@@ -3220,19 +3220,25 @@ mod tests {
             r#"{"providers":{"openai":{"baseUrl":"http://127.0.0.1:9/custom"}}}"#,
         )?;
 
-        let config = crate::runtime::ModelConfig::load(Some(models.path().to_path_buf()))?;
-        let configured = config.provider_kind("openai")?.expect("built-in provider");
-        assert_eq!(configured.base_url(), Some("http://127.0.0.1:9/custom"));
+        // `provider_kind` publishes the configured models for the process, so
+        // restore the built-in provider even when an assertion fails.
+        let result = (|| -> Result<()> {
+            let config = crate::runtime::ModelConfig::load(Some(models.path().to_path_buf()))?;
+            let configured = config.provider_kind("openai")?.expect("built-in provider");
+            assert_eq!(configured.base_url(), Some("http://127.0.0.1:9/custom"));
 
-        assert_eq!(
-            "openai".parse::<ProviderKind>()?.base_url(),
-            Some("https://api.openai.com/v1")
-        );
-        assert_eq!(
-            default_base_url(ChatApi::AnthropicMessages),
-            Some("https://api.anthropic.com")
-        );
-        Ok(())
+            assert_eq!(
+                "openai".parse::<ProviderKind>()?.base_url(),
+                Some("https://api.openai.com/v1")
+            );
+            assert_eq!(
+                default_base_url(ChatApi::AnthropicMessages),
+                Some("https://api.anthropic.com")
+            );
+            Ok(())
+        })();
+        crate::runtime::model_catalog::replace_dynamic_provider_models("openai", Vec::new());
+        result
     }
 
     // The Vanora gateway root serves catalog, usage, and plan-quota requests.
