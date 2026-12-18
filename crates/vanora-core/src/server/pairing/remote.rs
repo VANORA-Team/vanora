@@ -18,7 +18,7 @@ use axum::{
     routing::{get, post, put},
 };
 use mdns_sd::{ServiceDaemon, ServiceInfo};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 
 use super::{
     PairingDiscovery, PrivateJson, ServerState, SessionGrantStore, authorize, bearer, mutex_lock,
@@ -47,6 +47,7 @@ pub(super) struct Remote {
     directory: PathBuf,
     identity: RelayHostIdentity,
     current: Mutex<Current>,
+    peer_slots: Arc<Semaphore>,
     wake: Notify,
 }
 
@@ -58,6 +59,7 @@ struct Current {
     relay: Option<RelaySettings>,
     account: Account,
     connections: watch::Sender<()>,
+    peers: watch::Sender<()>,
 }
 
 #[derive(Default)]
@@ -161,6 +163,7 @@ impl Remote {
         Ok(Self {
             directory,
             identity,
+            peer_slots: Arc::new(Semaphore::new(8)),
             current: Mutex::new(Current {
                 enabled,
                 restoring: relay
@@ -171,6 +174,7 @@ impl Remote {
                 relay,
                 account: Account::default(),
                 connections: watch::channel(()).0,
+                peers: watch::channel(()).0,
             }),
             wake: Notify::new(),
         })
@@ -491,6 +495,7 @@ impl PairingDiscovery {
         }
         if settings != current.relay || info.name != current.info.name || !switches.enabled {
             current.revision += 1;
+            current.peers.send_replace(());
             current.restoring = settings
                 .as_ref()
                 .is_some_and(RelaySettings::uses_vanora_account);
@@ -545,6 +550,7 @@ pub(crate) fn routes(router: Router<ServerState>, state: &ServerState) -> Router
                 .route("/v2/remote/device", get(device))
                 .route("/v2/remote/challenge", post(challenge))
                 .route("/v2/remote/authenticate", post(authenticate))
+                .route("/v2/remote/peer", post(peer_offer))
                 .route("/v2/remote/settings", put(settings))
                 .route("/v2/remote/disable", post(disable))
                 .layer(DefaultBodyLimit::max(16 * 1024)),
@@ -595,6 +601,11 @@ async fn admission(
             if !current.account.permits(token) {
                 return Err(StatusCode::UNAUTHORIZED);
             }
+            if request.uri().path() == "/v2/remote/peer" {
+                request
+                    .extensions_mut()
+                    .insert(AccountPeer(current.account.connections.subscribe()));
+            }
             let mut value = HeaderValue::from_str(&format!("Bearer {}", state.owner_token))
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             value.set_sensitive(true);
@@ -635,6 +646,64 @@ async fn authenticate(
     let mut current = mutex_lock(&discovery.remote.current);
     let Current { info, account, .. } = &mut *current;
     account.authenticate(answer, info).map(private)
+}
+
+// Only an authenticated same-account controller gets this extension. The
+// ordinary owner and paired grants are intentionally insufficient for P2P.
+#[derive(Clone)]
+struct AccountPeer(watch::Receiver<()>);
+
+async fn peer_offer(
+    State(state): State<ServerState>,
+    account: Option<Extension<AccountPeer>>,
+    Json(offer): Json<vanora_peer::Description>,
+) -> Result<PrivateJson<vanora_peer::Description>, StatusCode> {
+    let Extension(AccountPeer(mut account)) = account.ok_or(StatusCode::FORBIDDEN)?;
+    let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
+    let mut peers = {
+        let current = mutex_lock(&discovery.remote.current);
+        if !current.enabled
+            || current.restoring
+            || !current
+                .relay
+                .as_ref()
+                .is_some_and(RelaySettings::uses_vanora_account)
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        current.peers.subscribe()
+    };
+    offer.validate().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let slot = discovery
+        .remote
+        .peer_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let prepared = tokio::select! {
+        biased;
+        _ = account.changed() => return Err(StatusCode::UNAUTHORIZED),
+        _ = peers.changed() => return Err(StatusCode::FORBIDDEN),
+        result = vanora_peer::Prepared::discover() => result.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?,
+    };
+    let answer = prepared.description();
+    let target = discovery.address;
+    tokio::spawn(async move {
+        let _slot = slot;
+        // Dropping the forwarding future also aborts its per-stream tasks.
+        tokio::select! {
+            biased;
+            _ = account.changed() => {}
+            _ = peers.changed() => {}
+            _ = tokio::time::sleep(SESSION_TTL) => {}
+            _ = async {
+                if let Ok(connection) = prepared.accept(offer).await {
+                    let _ = vanora_peer::serve(connection, target, crate::client::relay::Tunnel::register).await;
+                }
+            } => {}
+        }
+    });
+    Ok(private(answer))
 }
 
 async fn settings(

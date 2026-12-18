@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/vanora", "crates/vanora-core", "crates/vanora-tui", "crates/vanora-plugin-sdk"]
+members = ["crates/vanora", "crates/vanora-core", "crates/vanora-tui", "crates/vanora-plugin-sdk", "crates/vanora-peer"]
 default-members = ["crates/vanora"]
 exclude = ["examples", "crates/vanora-sandbox", "crates/teahouse", "crates/tenon"]
 resolver = "3"
@@ -17,6 +17,10 @@ base64 = "=0.22.1"
 data-encoding = "=2.11.1"
 mdns-sd = { version = "=0.22.0", default-features = false }
 ring = "=0.17.14"
+# The peer data path needs multiplexed, reliable UDP streams with the same ring TLS provider.
+quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+# Android calls the shared peer engine through typed JNI handles.
+jni = "=0.22.4"
 image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 anyhow = "=1.0.104"
 # Callers that connect over HTTPS add Rustls roots. The browser bootstraps WebDriver over loopback HTTP.

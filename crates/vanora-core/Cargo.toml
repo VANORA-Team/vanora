@@ -53,6 +53,7 @@ unicode-segmentation.workspace = true
 url.workspace = true
 uuid.workspace = true
 vanora-plugin-sdk = { path = "../vanora-plugin-sdk", default-features = false, features = ["native-channel"] }
+vanora-peer = { path = "../vanora-peer" }
 wasm-encoder.workspace = true
 wasmtime.workspace = true
 wat.workspace = true

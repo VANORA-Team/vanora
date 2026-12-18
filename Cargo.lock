@@ -5370,6 +5370,7 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "uuid",
+ "vanora-peer",
  "vanora-plugin-sdk",
  "wasm-encoder 0.263.0",
  "wasmtime",
@@ -5385,6 +5386,23 @@ dependencies = [
  "yaml-rust2",
  "zbus",
  "zstd",
+]
+
+[[package]]
+name = "vanora-peer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "jni",
+ "quinn",
+ "rcgen",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

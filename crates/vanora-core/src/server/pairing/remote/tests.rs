@@ -105,7 +105,8 @@ impl Core {
         );
         let mut state = lan_state_for_test(sessions, &database)?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let keys = rcgen::generate_simple_self_signed(vec!["192.168.1.25".into()])?;
+        let keys =
+            rcgen::generate_simple_self_signed(vec!["192.168.1.25".into(), "127.0.0.1".into()])?;
         let certificate = keys.cert.pem();
         let tls = RustlsConfig::from_pem(
             certificate.clone().into_bytes(),
@@ -120,8 +121,26 @@ impl Core {
         )?);
         discovery.refresh_account(Some("alice".into()), Some(KEY));
         state.lan_pairing = Some(discovery);
-        let app = routes(Router::new().route("/v2/access", get(access_info)), &state)
-            .with_state(state.clone());
+        let app = routes(
+            Router::new()
+                .route(
+                    "/v2/health",
+                    get(async || {
+                        Json(serde_json::json!({
+                            "status": "ok",
+                            "protocolVersion": crate::protocol::PROTOCOL_VERSION,
+                        }))
+                    }),
+                )
+                .route("/v2/access", get(access_info))
+                .route("/v2/sessions", post(crate::server::http::create_session))
+                .route(
+                    "/v2/sessions/{session_id}/ws",
+                    get(crate::server::remote::session_websocket),
+                ),
+            &state,
+        )
+        .with_state(state.clone());
         let server = axum_server::from_tcp_rustls(listener.into_std()?, tls)?
             .serve(app.into_make_service_with_connect_info::<SocketAddr>());
         Ok(Self {
@@ -216,6 +235,160 @@ async fn offline_account_tls_owner_logout_and_remote_disable_keep_manual_access_
     assert!(paired.access().await.is_ok());
     assert!(account.access().await.is_err());
     Ok(())
+}
+
+#[tokio::test]
+async fn peer_signaling_requires_current_account_and_rejects_private_candidates() -> Result<()> {
+    let core = Core::start().await?;
+    let discovery = core.discovery();
+    core.enable(Some(RelaySettings::official()?))?;
+    let revision = mutex_lock(&discovery.remote.current).revision;
+    discovery.finish_restore(revision);
+    let info = devices::device_info(&core.direct("probe")?).await?;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(reqwest::Certificate::from_pem(info.certificate.as_bytes())?)
+        .build()?;
+    let url = format!("https://{}/v2/remote/peer", discovery.address);
+    let offer = serde_json::json!({
+        "version": 1, "candidates": ["127.0.0.1:9010"], "certificate": "invalid"
+    });
+    let post = || http.post(&url).json(&offer);
+    let grant = super::super::pair_device_for_test(&core.state.grants)?;
+    assert_eq!(post().send().await?.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        post()
+            .bearer_auth(grant.bearer_token)
+            .send()
+            .await?
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let request = ChallengeRequest::new(&CLIENT)?;
+    let challenge: Challenge = http
+        .post(format!("https://{}/v2/remote/challenge", discovery.address))
+        .json(&request)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let answer = Authentication::answer(
+        &request,
+        challenge,
+        &info.host_id,
+        &info.certificate,
+        &KEY,
+        &CLIENT,
+    )?;
+    let session: Session = http
+        .post(format!(
+            "https://{}/v2/remote/authenticate",
+            discovery.address
+        ))
+        .json(&answer)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let signed = || post().bearer_auth(&session.bearer_token);
+    assert_eq!(signed().send().await?.status(), StatusCode::BAD_REQUEST);
+    core.enable(None)?;
+    assert_eq!(signed().send().await?.status(), StatusCode::FORBIDDEN);
+    discovery.refresh_account(None, None);
+    assert_eq!(signed().send().await?.status(), StatusCode::UNAUTHORIZED);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires public STUN and a network supporting NAT hairpinning or public IPv6"]
+async fn peer_quic_forwards_pinned_core_tls_and_closes_on_logout() -> Result<()> {
+    let core = Core::start().await?;
+    let discovery = core.discovery();
+    core.enable(Some(RelaySettings::official()?))?;
+    let revision = mutex_lock(&discovery.remote.current).revision;
+    discovery.finish_restore(revision);
+    let info = devices::device_info(&core.direct("probe")?).await?;
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(reqwest::Certificate::from_pem(info.certificate.as_bytes())?)
+        .build()?;
+    let url = format!("https://{}/v2/remote", discovery.address);
+    let request = ChallengeRequest::new(&CLIENT)?;
+    let challenge = http
+        .post(format!("{url}/challenge"))
+        .json(&request)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let answer = Authentication::answer(
+        &request,
+        challenge,
+        &info.host_id,
+        &info.certificate,
+        &KEY,
+        &CLIENT,
+    )?;
+    let token: Session = http
+        .post(format!("{url}/authenticate"))
+        .json(&answer)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let phone = vanora_peer::Prepared::discover()
+        .await
+        .context("controller STUN")?;
+    let initial = core.direct(&token.bearer_token)?;
+    let id = initial.create_session().await?;
+    let (_writer, mut original) = initial.connect_session(&id).await?.into_parts();
+    let before = ready_cursor(&mut original).await?;
+    let response = http
+        .post(format!("{url}/peer"))
+        .bearer_auth(token.bearer_token)
+        .json(&phone.description())
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let channel = phone.connect(response).await.context("UDP path")?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("https://{}", listener.local_addr()?);
+    let forwarding = tokio::spawn(vanora_peer::forward(channel, listener));
+    let peer =
+        RemoteServerClient::with_core_pairing_certificate(&endpoint, "probe", &info.certificate)?;
+    let owner =
+        devices::authenticate(&peer, &info.host_id, &info.certificate, &KEY, &CLIENT).await?;
+    assert!(owner.access().await?.is_owner());
+    let (_new_writer, mut migrated) = owner
+        .connect_session_after(&id, Some(before))
+        .await?
+        .into_parts();
+    assert!(ready_cursor(&mut migrated).await? >= before);
+    discovery.refresh_account(None, None);
+    timeout(Duration::from_secs(4), forwarding).await???;
+    assert!(owner.access().await.is_err());
+    Ok(())
+}
+
+async fn ready_cursor(reader: &mut crate::client::RemoteSessionReader) -> Result<u64> {
+    timeout(Duration::from_secs(5), async {
+        while let Some(record) = reader.receive_record().await? {
+            if let crate::protocol::RpcOutputRecord::SessionEvent(event) = record {
+                ensure!(event.event["type"] != "server_resync_required");
+                if event.event["type"] == "server_event_stream_ready" {
+                    return Ok(event.cursor);
+                }
+            }
+        }
+        anyhow::bail!("session closed before replay completed")
+    })
+    .await?
 }
 
 #[tokio::test]

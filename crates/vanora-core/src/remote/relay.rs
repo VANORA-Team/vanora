@@ -19,8 +19,8 @@ pub use pairing::{
     RelayPairingRequest, RelayPendingDevice,
 };
 pub use peers::{RelayPeer, RelayPeers};
-pub(crate) use transport::tunnel_finished;
 pub use transport::{RelayHost, RelayHostIdentity, RelayRemoteDisabled};
+pub(crate) use transport::{Tunnel, tunnel_finished};
 
 const OFFICIAL_RELAY_URL: &str = "wss://relay.vanora.dev";
 

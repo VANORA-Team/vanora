@@ -67,6 +67,23 @@ set `VANORA_RELAY_ACCESS_TOKEN` on both computers. A static token grants
 transport access only. Pair each device manually. **Advanced…** also sets
 the hostname and listen interface.
 
+### Android peer connections
+
+When Remote and the official Relay are enabled, an Android controller signed in
+to the same account can negotiate a direct QUIC path. Keep Relay enabled for
+signaling and fallback. No new Relay deployment or fixed inbound port is needed.
+The phone and PC contact `stun.cloudflare.com` on UDP port 3478 to learn their
+public addresses. STUN sees network addresses but receives no account tokens
+or session data. If UDP is blocked or NAT traversal fails, Relay stays available.
+
+The phone exchanges temporary public certificates and UDP candidates via
+`POST /v2/remote/peer` over the pinned Core connection. This endpoint requires
+a current same-account session. Each QUIC bidirectional stream carries one
+inner TLS connection to the local Core listener. Account logout, turning off
+Remote, or changing Relay settings revokes the path.
+
+### Listen interface
+
 **Listen interface** defaults to **All LAN interfaces**. At startup Core
 listens on port `7717` on each active private IPv4, IPv4 link-local and
 unique-local IPv6 address, including those on virtual adapters. It skips

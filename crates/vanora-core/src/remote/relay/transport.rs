@@ -51,10 +51,10 @@ type DeviceAllowlist = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 type TunnelKey = (SocketAddr, SocketAddr);
 static TUNNELS: LazyLock<Mutex<HashMap<TunnelKey, Arc<Notify>>>> = LazyLock::new(Mutex::default);
 
-struct Tunnel(TunnelKey);
+pub(crate) struct Tunnel(TunnelKey);
 
 impl Tunnel {
-    fn register(stream: &TcpStream) -> Result<Self> {
+    pub(crate) fn register(stream: &TcpStream) -> Result<Self> {
         let key = (stream.peer_addr()?, stream.local_addr()?);
         TUNNELS
             .lock()
