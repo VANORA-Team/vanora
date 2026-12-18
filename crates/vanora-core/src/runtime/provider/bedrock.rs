@@ -2183,6 +2183,22 @@ fn clamp_bedrock_max_tokens(max_tokens: u64, context_tokens: u64, context_window
     max_tokens.min(available.max(1))
 }
 
+/// A boolean provider-behavior override from a model's catalog metadata.
+fn compat_flag(model: Option<&ModelRecord>, key: &str) -> Option<bool> {
+    model
+        .and_then(|record| record.compat.as_ref())
+        .and_then(|compat| compat.get(key))
+        .and_then(Value::as_bool)
+}
+
+/// The model family declared by catalog metadata, for renamed Bedrock models.
+fn compat_bedrock_family(model: Option<&ModelRecord>) -> Option<&str> {
+    model
+        .and_then(|record| record.compat.as_ref())
+        .and_then(|compat| compat.get("bedrockFamily"))
+        .and_then(Value::as_str)
+}
+
 fn additional_model_request_fields(
     model_id: &str,
     model: Option<&ModelRecord>,
@@ -2191,17 +2207,42 @@ fn additional_model_request_fields(
 ) -> Result<Option<Document>> {
     let model_name = model.map(|record| record.name.as_str()).unwrap_or(model_id);
     let model_id_lower = model_id.to_ascii_lowercase();
-    let is_claude = is_anthropic_claude_model(model_id, model);
-    let is_gpt_oss = model_matches(model_id, model_name, "gpt-oss");
-    let is_gpt = model_matches(model_id, model_name, "gpt-");
+    // Catalog metadata decides for renamed and custom models; the id and name
+    // heuristics only cover bundled records that carry no metadata.
+    let family = compat_bedrock_family(model);
+    let is_claude = family.map_or_else(
+        || is_anthropic_claude_model(model_id, model),
+        |family| family == "claude",
+    );
+    let is_gpt_oss = family.map_or_else(
+        || model_matches(model_id, model_name, "gpt-oss"),
+        |family| family == "gpt-oss",
+    );
+    let is_gpt = family.map_or_else(
+        || model_matches(model_id, model_name, "gpt-"),
+        |family| family == "gpt",
+    );
     let is_kimi_thinking_fixed = model_matches(model_id, model_name, "kimi-k2-thinking");
-    let is_kimi = !is_kimi_thinking_fixed
-        && (model_matches(model_id, model_name, "kimi-")
-            || model_id_lower.contains("moonshotai.kimi"));
-    let is_kimi_effort = is_kimi
-        && (model_matches(model_id, model_name, "kimi-k3") || model_id_lower.contains("kimi-k3"));
-    let is_glm = model_matches(model_id, model_name, "glm-") || model_id_lower.contains("zai.glm");
-    let is_glm_effort = is_glm && model_matches(model_id, model_name, "glm-5-3");
+    let is_kimi = family.map_or_else(
+        || {
+            !is_kimi_thinking_fixed
+                && (model_matches(model_id, model_name, "kimi-")
+                    || model_id_lower.contains("moonshotai.kimi"))
+        },
+        |family| family == "kimi",
+    );
+    let is_glm = family.map_or_else(
+        || model_matches(model_id, model_name, "glm-") || model_id_lower.contains("zai.glm"),
+        |family| family == "glm",
+    );
+    let is_effort = compat_flag(model, "bedrockEffort");
+    let is_kimi_effort = is_effort.unwrap_or_else(|| {
+        is_kimi
+            && (model_matches(model_id, model_name, "kimi-k3")
+                || model_id_lower.contains("kimi-k3"))
+    });
+    let is_glm_effort =
+        is_effort.unwrap_or_else(|| is_glm && model_matches(model_id, model_name, "glm-5-3"));
     let supports_reasoning = model
         .map(|record| record.capabilities.reasoning)
         .unwrap_or(is_claude || is_gpt_oss || is_gpt || is_kimi || is_glm);
@@ -2247,13 +2288,13 @@ fn additional_model_request_fields(
                     .unwrap_or(BedrockThinkingDisplay::Summarized),
             )
         };
-        if supports_adaptive_thinking(model_id, model_name) {
+        if supports_adaptive_thinking(model_id, model_name, model) {
             let mut thinking = json!({"type": "adaptive"});
             if let Some(display) = display {
                 thinking["display"] = json!(bedrock_thinking_display(display));
             }
             let use_block_binding =
-                !is_govcloud && supports_thinking_block_binding(model_id, model_name);
+                !is_govcloud && supports_thinking_block_binding(model_id, model_name, model);
             if use_block_binding {
                 thinking["block_binding"] = json!({"prefix_mismatch_behavior": "drop_block"});
             }
@@ -2335,7 +2376,7 @@ fn adjust_claude_thinking_budget(
     let reasoning = options.reasoning?;
     let model = model.filter(|model| is_anthropic_claude_model(model_id, Some(model)))?;
     let model_name = model.name.as_str();
-    if supports_adaptive_thinking(model_id, model_name) {
+    if supports_adaptive_thinking(model_id, model_name, Some(model)) {
         return None;
     }
 
@@ -2479,13 +2520,23 @@ fn model_match_candidates(values: &[&str]) -> Vec<String> {
 }
 
 fn is_anthropic_claude_model(model_id: &str, model: Option<&ModelRecord>) -> bool {
+    if let Some(family) = compat_bedrock_family(model) {
+        return family == "claude";
+    }
     let model_id = model_id.to_ascii_lowercase();
     model_id.contains("anthropic.claude")
         || model_id.contains("anthropic/claude")
         || model.is_some_and(|record| record.name.to_ascii_lowercase().contains("claude"))
 }
 
-fn supports_adaptive_thinking(model_id: &str, model_name: &str) -> bool {
+fn supports_adaptive_thinking(
+    model_id: &str,
+    model_name: &str,
+    model: Option<&ModelRecord>,
+) -> bool {
+    if let Some(supported) = compat_flag(model, "bedrockAdaptiveThinking") {
+        return supported;
+    }
     [
         "opus-4-6",
         "opus-4-7",
@@ -2500,7 +2551,14 @@ fn supports_adaptive_thinking(model_id: &str, model_name: &str) -> bool {
     .any(|pattern| model_matches(model_id, model_name, pattern))
 }
 
-fn supports_thinking_block_binding(model_id: &str, model_name: &str) -> bool {
+fn supports_thinking_block_binding(
+    model_id: &str,
+    model_name: &str,
+    model: Option<&ModelRecord>,
+) -> bool {
+    if let Some(supported) = compat_flag(model, "bedrockThinkingBlockBinding") {
+        return supported;
+    }
     [
         "opus-4-7", "opus-4-8", "opus-5", "sonnet-5", "haiku-5", "fable-5",
     ]
@@ -2509,6 +2567,9 @@ fn supports_thinking_block_binding(model_id: &str, model_name: &str) -> bool {
 }
 
 fn supports_native_xhigh_effort(model_id: &str, model: Option<&ModelRecord>) -> bool {
+    if let Some(supported) = compat_flag(model, "bedrockNativeXhighEffort") {
+        return supported;
+    }
     let model_name = model.map_or("", |record| record.name.as_str());
     [
         "opus-4-7", "opus-4-8", "opus-5", "sonnet-5", "haiku-5", "fable-5",
@@ -3092,6 +3153,92 @@ mod tests {
         assert_eq!(
             document_to_value(&glm_off.expect("glm off fields")),
             json!({"thinking": {"type": "disabled"}})
+        );
+    }
+
+    fn compat_model(id: &str, compat: Value) -> ModelRecord {
+        ModelRecord {
+            provider: "amazon-bedrock".to_owned(),
+            id: id.to_owned(),
+            name: id.to_owned(),
+            api: "bedrock-converse-stream".to_owned(),
+            base_url: None,
+            context_window: 128_000,
+            max_output_tokens: 16_384,
+            capabilities: crate::runtime::model_catalog::ModelCapabilities {
+                input_modalities: vec!["text".to_owned()],
+                output_modalities: vec!["text".to_owned()],
+                reasoning: true,
+                tools: Some(true),
+                structured_output: Some(true),
+            },
+            cost: crate::runtime::model_catalog::ModelCost::default(),
+            thinking_level_map: None,
+            prompt_cache: None,
+            input_limits: None,
+            headers: Default::default(),
+            compat: Some(compat),
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn catalog_metadata_controls_bedrock_family_and_effort() {
+        // A renamed model keeps its family and effort behavior through catalog
+        // metadata instead of the id and name heuristics.
+        let kimi = compat_model(
+            "custom-renamed",
+            json!({"bedrockFamily": "kimi", "bedrockEffort": true}),
+        );
+        let fields = additional_model_request_fields(
+            "custom-renamed",
+            Some(&kimi),
+            &ProviderRequestOptions {
+                reasoning: Some(ThinkingLevel::Medium),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("kimi fields")
+        .expect("thinking fields");
+        assert_eq!(
+            document_to_value(&fields),
+            json!({"thinking": {"type": "enabled"}, "reasoning_effort": "medium"})
+        );
+
+        let claude = compat_model(
+            "custom-renamed",
+            json!({"bedrockFamily": "claude", "bedrockAdaptiveThinking": true}),
+        );
+        assert!(is_anthropic_claude_model("custom-renamed", Some(&claude)));
+        assert!(supports_adaptive_thinking(
+            "custom-renamed",
+            "custom-renamed",
+            Some(&claude)
+        ));
+
+        // Explicit false revokes a behavior the bundled heuristic would enable.
+        let revoked = compat_model("opus-5", json!({"bedrockAdaptiveThinking": false}));
+        assert!(!supports_adaptive_thinking(
+            "opus-5",
+            "Opus 5",
+            Some(&revoked)
+        ));
+
+        let binding = compat_model(
+            "custom-renamed",
+            json!({"bedrockThinkingBlockBinding": true}),
+        );
+        assert!(supports_thinking_block_binding(
+            "custom-renamed",
+            "custom-renamed",
+            Some(&binding)
+        ));
+
+        let xhigh = compat_model("custom-renamed", json!({"bedrockNativeXhighEffort": true}));
+        assert_eq!(
+            map_thinking_effort(Some(&xhigh), ThinkingLevel::Xhigh, "custom-renamed"),
+            "xhigh"
         );
     }
 
