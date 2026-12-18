@@ -130,8 +130,9 @@ async fn project_subagent_approval_uses_discovered_definitions_and_effective_pol
     Ok(())
 }
 
-#[test]
-fn model_validation_accepts_the_parent_and_rejects_an_unknown_role_model() -> Result<()> {
+#[tokio::test]
+async fn model_validation_accepts_the_parent_and_falls_back_for_a_missing_role_model() -> Result<()>
+{
     let directory = tempfile::tempdir()?;
     let config = test_config(directory.path());
     assert!(
@@ -142,14 +143,23 @@ fn model_validation_accepts_the_parent_and_rejects_an_unknown_role_model() -> Re
             })
             .is_ok()
     );
+    // A saved role model can outlive its catalog entry. The dispatch continues
+    // with the session's current model instead of failing validation.
     assert!(
         config
             .validate_subagent_model(&ResolvedSubagentModel {
                 model: "__missing_role_model__".to_owned(),
                 source: SubagentModelSource::User,
             })
-            .is_err()
+            .is_ok()
     );
+    let (provider, _) = config
+        .subagent_client(&ResolvedSubagentModel {
+            model: "__missing_role_model__".to_owned(),
+            source: SubagentModelSource::User,
+        })
+        .await?;
+    assert_eq!(provider.history_identity().2, "parent-model");
     Ok(())
 }
 

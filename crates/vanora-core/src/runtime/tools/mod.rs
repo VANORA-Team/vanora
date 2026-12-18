@@ -4663,7 +4663,10 @@ mod plugin_worker_model_tests {
             agents.join("worker.toml"),
             "name = \"worker\"\ndescription = \"plugin model test\"\ntools = [\"read\"]\nisolation = \"none\"\ndeveloper_instructions = \"Answer.\"\n",
         )?;
-        let transport = MockTransport::with_responses(vec![completion("child answer")]);
+        let transport = MockTransport::with_responses(vec![
+            completion("child answer"),
+            completion("fallback answer"),
+        ]);
         let config = fixture_config(root, transport.clone())?;
         let workspace = ToolWorkspace::local(root)?;
         let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
@@ -4697,7 +4700,9 @@ mod plugin_worker_model_tests {
         assert_eq!(transport.request_count(), 1);
         assert_eq!(transport.request_body(0)["model"], json!("worker-model"));
 
-        let error = super::run_subagents(
+        // A named model that is not in the catalog is stale external data, not a
+        // launch error: the child runs with the session's current model.
+        let (content, failed) = super::run_subagents(
             &json!({
                 "agent": "worker",
                 "task": "say hi",
@@ -4716,17 +4721,10 @@ mod plugin_worker_model_tests {
             &CancellationToken::new(),
             &mut SubagentToolMetadata::default(),
         )
-        .await
-        .expect_err("unknown model must be rejected before launch");
-        assert!(
-            format!("{error:#}").contains("not in the model catalog"),
-            "{error:#}"
-        );
-        assert_eq!(
-            transport.request_count(),
-            1,
-            "validation must not start a child"
-        );
+        .await?;
+        assert!(!failed, "{content}");
+        assert_eq!(transport.request_count(), 2);
+        assert_eq!(transport.request_body(1)["model"], json!("test-model"));
         Ok(())
     }
 }

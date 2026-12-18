@@ -571,7 +571,7 @@ impl SubagentConfig {
     }
 
     fn subagent_model_selection<'a>(
-        &self,
+        &'a self,
         resolved: &'a ResolvedSubagentModel,
     ) -> Result<(Option<&'a str>, &'a str)> {
         let selector = resolved.model.as_str();
@@ -596,11 +596,16 @@ impl SubagentConfig {
                 return Ok((Some(provider), model));
             }
         }
-        anyhow::bail!(
-            "subagent model {:?} ({}) is not in the model catalog",
+        // The model identifier is external data: a saved role or definition
+        // model can be gone from the catalog by the time it is used. Continue
+        // with the session's current model instead of failing the dispatch.
+        log::warn!(
+            "subagent model {} ({}) is no longer available; using the session model {}",
             resolved.model,
-            resolved.source.label()
-        )
+            resolved.source.label(),
+            self.model
+        );
+        Ok((None, &self.model))
     }
 
     pub(crate) fn validate_subagent_model(&self, resolved: &ResolvedSubagentModel) -> Result<()> {
