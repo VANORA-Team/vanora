@@ -89,6 +89,9 @@ impl GoogleGenAiProvider {
             &self.provider,
             "google-generative-ai",
             &self.model,
+            model_record
+                .as_ref()
+                .and_then(|model| model.compat.as_ref()),
             supports_images,
         )?;
         let mut config = Map::new();
@@ -615,6 +618,13 @@ pub(super) fn google_tool_result_content(
         }
     }
     (text_parts.join("\n"), image_parts)
+}
+
+/// A boolean provider-behavior override from a model's catalog metadata.
+fn compat_flag(compat: Option<&Value>, key: &str) -> Option<bool> {
+    compat
+        .and_then(|compat| compat.get(key))
+        .and_then(Value::as_bool)
 }
 
 /// Match Pi's Google SDK behavior for multimodal function response parts.
@@ -1582,10 +1592,17 @@ pub(super) fn google_thinking_config(
         return Ok(None);
     }
 
+    // Catalog metadata decides for renamed and custom models; the id
+    // heuristics only cover records that carry no metadata.
+    let use_level = compat_flag(
+        model.and_then(|model| model.compat.as_ref()),
+        "googleThinkingLevel",
+    )
+    .unwrap_or_else(|| uses_google_thinking_level(model_id));
     let level_map = model.and_then(|model| model.thinking_level_map.as_ref());
     if let Some(thinking) = options.google_thinking.as_ref() {
         if !thinking.enabled {
-            return disabled_google_thinking_config(model_id, level_map).map(Some);
+            return disabled_google_thinking_config(level_map, use_level).map(Some);
         }
 
         let mut config = Map::from_iter([("includeThoughts".to_owned(), json!(true))]);
@@ -1604,7 +1621,7 @@ pub(super) fn google_thinking_config(
         let requested = thinking_level_name(requested_level);
         let clamped_level = clamp_google_thinking_level(requested, level_map);
         let resolved_level = resolve_google_thinking_level(clamped_level, level_map)?;
-        if uses_google_thinking_level(model_id) {
+        if use_level {
             Ok(Some(json!({
                 "includeThoughts": true,
                 "thinkingLevel": google_api_thinking_level(resolved_level),
@@ -1619,7 +1636,7 @@ pub(super) fn google_thinking_config(
                 ),
             })))
         }
-    } else if !uses_google_thinking_level(model_id) {
+    } else if !use_level {
         // Pi's streamSimple explicitly disables token-budget thinking by default.
         Ok(Some(json!({"thinkingBudget": 0})))
     } else {
@@ -1638,10 +1655,10 @@ pub(super) fn google_thinking_config(
 }
 
 fn disabled_google_thinking_config(
-    model_id: &str,
     level_map: Option<&std::collections::BTreeMap<String, Option<String>>>,
+    use_level: bool,
 ) -> Result<Value> {
-    if !uses_google_thinking_level(model_id) {
+    if !use_level {
         return Ok(json!({"thinkingBudget": 0}));
     }
 
@@ -1895,11 +1912,13 @@ fn google_contents(
     provider: &str,
     api: &str,
     model: &str,
+    compat: Option<&Value>,
     supports_images: bool,
 ) -> Result<Vec<Value>> {
     let mut contents = Vec::new();
     let mut tool_names = HashMap::<String, String>::new();
-    let include_tool_ids = requires_tool_call_id(model);
+    let include_tool_ids =
+        compat_flag(compat, "googleToolCallIds").unwrap_or_else(|| requires_tool_call_id(model));
     let mut normalized_ids = HashMap::<String, String>::new();
     let mut pending_tool_calls = Vec::<(String, String)>::new();
     let mut tool_results = HashMap::<String, ()>::new();
@@ -2074,7 +2093,9 @@ fn google_contents(
                 } else {
                     json!({"output": response_value})
                 };
-                let multimodal_function_response = supports_multimodal_function_response(model);
+                let multimodal_function_response =
+                    compat_flag(compat, "googleMultimodalFunctionResponse")
+                        .unwrap_or_else(|| supports_multimodal_function_response(model));
                 let mut function_response = json!({"name": name, "response": response});
                 if has_images && multimodal_function_response {
                     function_response["parts"] = json!(image_parts);
@@ -3111,6 +3132,31 @@ mod tests {
         );
         assert!(default_cfg.get("thinkingLevel").is_some(), "{default_cfg}");
 
+        // Catalog metadata decides for renamed and custom models, in both
+        // directions, without touching the id heuristic.
+        let mut renamed = model.clone();
+        renamed.id = "renamed-gemini".to_owned();
+        renamed.compat = Some(json!({"googleThinkingLevel": true}));
+        let renamed_cfg = google_thinking_config(
+            "renamed-gemini",
+            Some(&renamed),
+            &ProviderRequestOptions::default(),
+        )
+        .unwrap()
+        .expect("thinking config");
+        assert!(renamed_cfg.get("thinkingLevel").is_some(), "{renamed_cfg}");
+
+        let mut revoked = renamed.clone();
+        revoked.compat = Some(json!({"googleThinkingLevel": false}));
+        let revoked_cfg = google_thinking_config(
+            "renamed-gemini",
+            Some(&revoked),
+            &ProviderRequestOptions::default(),
+        )
+        .unwrap()
+        .expect("thinking config");
+        assert!(revoked_cfg.get("thinkingBudget").is_some(), "{revoked_cfg}");
+
         let messages = vec![
             Message::User("hi".to_owned()),
             Message::Assistant {
@@ -3138,6 +3184,7 @@ mod tests {
             "google",
             "google-generative-ai",
             "gemini-2.5-flash",
+            None,
             true,
         )
         .expect("orphaned tool result after aborted assistant must be skipped");

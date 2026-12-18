@@ -168,6 +168,9 @@ impl GoogleVertexProvider {
             &self.provider,
             "google-vertex",
             &self.model,
+            model_record
+                .as_ref()
+                .and_then(|model| model.compat.as_ref()),
             model_record.as_ref().is_none_or(|model| {
                 model
                     .capabilities
@@ -811,6 +814,13 @@ fn google_tool_choice(
     }
 }
 
+/// A boolean provider-behavior override from a model's catalog metadata.
+fn compat_flag(compat: Option<&Value>, key: &str) -> Option<bool> {
+    compat
+        .and_then(|compat| compat.get(key))
+        .and_then(Value::as_bool)
+}
+
 /// Return the provider schema for one tool and whether strict sampling was applied.
 fn google_thinking_config(
     model_id: &str,
@@ -821,6 +831,10 @@ fn google_thinking_config(
         // Pi silently omits thinkingConfig for models without reasoning support.
         return Ok(None);
     };
+    // Catalog metadata decides for renamed and custom models; the id
+    // heuristics only cover records that carry no metadata.
+    let use_level = compat_flag(model.compat.as_ref(), "googleThinkingLevel")
+        .unwrap_or_else(|| uses_google_thinking_level(model_id));
 
     if let Some(thinking) = options.google_thinking.as_ref() {
         if !thinking.enabled {
@@ -848,7 +862,7 @@ fn google_thinking_config(
     let level = clamp_google_thinking_level(model_id, model, requested_level)?;
     let wire_level = resolve_google_thinking_level(model_id, model, level)?;
 
-    if uses_google_thinking_level(model_id) {
+    if use_level {
         return Ok(Some(json!({
             "includeThoughts": true,
             "thinkingLevel": wire_level.to_ascii_uppercase(),
@@ -863,7 +877,9 @@ fn google_thinking_config(
 }
 
 fn disabled_google_thinking_config(model_id: &str, model: &ModelRecord) -> Result<Value> {
-    if !uses_google_thinking_level(model_id)
+    let use_level = compat_flag(model.compat.as_ref(), "googleThinkingLevel")
+        .unwrap_or_else(|| uses_google_thinking_level(model_id));
+    if !use_level
         || model
             .thinking_level_map
             .as_ref()
@@ -1159,11 +1175,13 @@ fn google_contents(
     provider: &str,
     api: &str,
     model: &str,
+    compat: Option<&Value>,
     supports_images: bool,
 ) -> Result<Vec<Value>> {
     let mut contents = Vec::new();
     let mut tool_names = HashMap::<String, String>::new();
-    let include_tool_ids = requires_tool_call_id(model);
+    let include_tool_ids =
+        compat_flag(compat, "googleToolCallIds").unwrap_or_else(|| requires_tool_call_id(model));
     let mut normalized_ids = HashMap::<String, String>::new();
     let mut pending_tool_calls = Vec::<(String, String)>::new();
     let mut tool_results = HashMap::<String, ()>::new();
@@ -1329,7 +1347,9 @@ fn google_contents(
                 } else {
                     json!({"output": response_value})
                 };
-                let multimodal_function_response = supports_multimodal_function_response(model);
+                let multimodal_function_response =
+                    compat_flag(compat, "googleMultimodalFunctionResponse")
+                        .unwrap_or_else(|| supports_multimodal_function_response(model));
                 let mut function_response = json!({"name": name, "response": response});
                 if has_images && multimodal_function_response {
                     function_response["parts"] = json!(image_parts);
@@ -1530,6 +1550,51 @@ mod tests {
             )
             .await;
         (result, events)
+    }
+
+    #[test]
+    fn catalog_metadata_controls_vertex_thinking_level() {
+        let model = |compat: Value| crate::runtime::ModelRecord {
+            provider: "google-vertex".to_owned(),
+            id: "renamed-vertex".to_owned(),
+            name: "Renamed Vertex".to_owned(),
+            api: "google-vertex".to_owned(),
+            base_url: Some("https://example.test".to_owned()),
+            context_window: 128_000,
+            max_output_tokens: 8_192,
+            capabilities: crate::runtime::ModelCapabilities {
+                input_modalities: vec!["text".to_owned()],
+                output_modalities: vec!["text".to_owned()],
+                reasoning: true,
+                tools: Some(true),
+                structured_output: Some(true),
+            },
+            cost: crate::runtime::ModelCost::default(),
+            thinking_level_map: None,
+            prompt_cache: None,
+            input_limits: None,
+            headers: Default::default(),
+            compat: Some(compat),
+            extra: Default::default(),
+        };
+        let options = ProviderRequestOptions {
+            reasoning: Some(ThinkingLevel::Medium),
+            ..Default::default()
+        };
+
+        // A renamed model keeps the thinking-level wire format through catalog
+        // metadata instead of the id heuristic.
+        let renamed = model(json!({"googleThinkingLevel": true}));
+        let config = google_thinking_config("renamed-vertex", Some(&renamed), &options)
+            .unwrap()
+            .expect("thinking config");
+        assert!(config.get("thinkingLevel").is_some(), "{config}");
+
+        let revoked = model(json!({"googleThinkingLevel": false}));
+        let config = google_thinking_config("renamed-vertex", Some(&revoked), &options)
+            .unwrap()
+            .expect("thinking config");
+        assert!(config.get("thinkingBudget").is_some(), "{config}");
     }
 
     // The two native endpoints have independent thinking-level validation paths.
