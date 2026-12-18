@@ -735,6 +735,12 @@ fn resolve_daemon_endpoint() -> Result<vanora_core::runtime::daemon::DaemonEndpo
 type RestoreRemote =
     fn(Option<PathBuf>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
 
+pub(crate) type ImTest =
+    fn(
+        String,
+        String,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send>>;
+
 pub(crate) type ImControl = fn(
     bool,
     Option<PathBuf>,
@@ -747,6 +753,7 @@ pub(crate) type ImControl = fn(
 /// Operations provided by the CLI for its managed Core.
 pub struct RemoteCallbacks {
     pub im: ImControl,
+    pub im_test: ImTest,
     pub start: hosts::StartHost,
     pub restore: RestoreRemote,
     pub set_switches: hosts::SetRemoteSwitches,
@@ -778,6 +785,7 @@ async fn run_with_args(
 ) -> Result<()> {
     let RemoteCallbacks {
         im: im_control,
+        im_test,
         start: start_host,
         restore,
         set_switches: set_remote_switches,
@@ -1825,7 +1833,12 @@ async fn run_with_args(
                 send_thinking_selection(&mut tab.app, &tab.setting_tx, selection, &command);
                 changed = true;
             }
-            crate::tui_plugins::set_im_control(&mut tab.app, im_control, args.tool_dir.clone());
+            crate::tui_plugins::set_im_control(
+                &mut tab.app,
+                im_control,
+                im_test,
+                args.tool_dir.clone(),
+            );
             if let Some(ui) = tab.app.im_setup.as_mut() {
                 ui.controller
                     .get_or_insert_with(|| (im_control, args.tool_dir.clone()));

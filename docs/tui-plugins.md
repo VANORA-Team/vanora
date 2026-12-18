@@ -165,7 +165,7 @@ declarations and session state:
 
 | `pluginSetup` | `"permissions": { "session": "read" }` | Reads the plugin's own persisted configuration (with schema defaults), the configured chat channels and their bound services, trusted workspaces, and the current model list. A local tab with a running daemon also reports each managed account's connection status. |
 | `pluginApply` | `"permissions": { "session": "read" }`, direct user interaction | Validates and persists a new configuration for the plugin, and can bind one of its services to managed channels. The running plugin catalog is reloaded and, on a local tab, the daemon reloads its chat accounts. Rejected for async result delivery and view-only sessions. |
-| `testMessage` | `"permissions": { "session": "read" }`, direct user interaction | Asks the host to deliver a short test message to channels bound to one of the plugin's services. It reports `{"sent": 0, "reason": …}` when no live delivery path exists, rather than opening a competing connection. |
+| `testMessage` | `"permissions": { "session": "read" }`, direct user interaction | Delivers a short test message through the local Core to the owner conversation of every running account bound to one of the plugin's services. The Core owns those adapter connections, so the panel never opens a second one; accounts with no owner conversation yet are reported per channel in `reasons`, and `sent` counts the deliveries. |
 
 A plugin's setup panel can therefore drive its whole onboarding flow: read the
 current state, let the user pick channels and workspaces, then persist the

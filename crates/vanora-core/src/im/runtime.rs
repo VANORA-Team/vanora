@@ -44,6 +44,11 @@ impl RunningBridge {
         self.shutdown.closed().await;
     }
 
+    /// Deliver one host-originated message to a channel's owner conversation.
+    pub(crate) async fn test_message(&self, channel: &str, text: &str) -> Result<()> {
+        self.bridge.test_message(channel, text).await
+    }
+
     pub(super) fn status(&self) -> String {
         self.bridge.channels()[0].connection_status()
     }

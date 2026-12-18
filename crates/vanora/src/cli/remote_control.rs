@@ -222,6 +222,7 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
 pub(super) fn tui_callbacks() -> crate::tui::RemoteCallbacks {
     crate::tui::RemoteCallbacks {
         im: |apply, tool_dir| Box::pin(im_control(apply, tool_dir)),
+        im_test: |service, text| Box::pin(im_test(service, text)),
         start: |_, tool_dir| {
             Box::pin(
                 async move { create_invitation(&daemon_file_path()?, tool_dir, None, false).await },
@@ -900,6 +901,11 @@ async fn im_control(
         start_daemon(&path, &args, None, None).await?;
     }
     local_owner_client()?.im_accounts(apply).await
+}
+
+#[cfg(feature = "tui")]
+async fn im_test(service: String, text: String) -> Result<serde_json::Value> {
+    local_owner_client()?.im_test(&service, &text).await
 }
 
 #[cfg(feature = "tui")]

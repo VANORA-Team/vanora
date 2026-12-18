@@ -557,6 +557,19 @@ impl RemotePeer {
             .context("access IM accounts on the local Core")
     }
 
+    /// Ask the local Core to deliver one test message through accounts bound
+    /// to a plugin service.
+    pub async fn im_test(&self, service: &str, text: &str) -> Result<serde_json::Value> {
+        let url = self.endpoint(&["v2", "im", "test"])?;
+        let request = self
+            .http
+            .post(url)
+            .json(&serde_json::json!({ "service": service, "text": text }));
+        self.get_json(request)
+            .await
+            .context("deliver an IM test message")
+    }
+
     /// List plugins in the Core owner's server catalog.
     pub async fn server_plugins(&self) -> Result<serde_json::Value> {
         let url = self.endpoint(&["v2", "plugins"])?;

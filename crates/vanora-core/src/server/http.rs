@@ -507,7 +507,9 @@ pub async fn serve_inner(
         .route("/v2/grants/{grant_id}", delete(revoke_session_grant))
         .route("/v2/sessions/{session_id}/ws", get(session_websocket));
     if im.is_some() {
-        app = app.route("/v2/im", get(im_accounts).post(im_accounts));
+        app = app
+            .route("/v2/im", get(im_accounts).post(im_accounts))
+            .route("/v2/im/test", post(im_test));
     }
     if scheduler_durable.is_some() {
         app = app
@@ -649,6 +651,35 @@ pub async fn serve_inner(
     worker_shutdown.context("stop Vanora session workers")?;
     scheduler_shutdown?;
     server_result
+}
+
+/// The local owner asks the daemon to deliver one message through accounts
+/// bound to a plugin service. The daemon owns those adapter connections.
+async fn im_test(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<serde_json::Value>,
+) -> Result<impl IntoResponse, StatusCode> {
+    if headers.contains_key(header::ORIGIN) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    crate::server::access::authorize(&headers, &state.owner_token)?;
+    let im = state.im.ok_or(StatusCode::NOT_FOUND)?;
+    let service = request
+        .get("service")
+        .and_then(serde_json::Value::as_str)
+        .filter(|service| !service.trim().is_empty())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let text = request
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let response = im
+        .test_message(service, text)
+        .await
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)))
 }
 
 /// The local owner requests a reload of the daemon's own configuration. No

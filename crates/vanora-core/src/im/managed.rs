@@ -6,6 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use super::{ImConfig, RunningBridge, runtime, setup};
@@ -86,6 +87,39 @@ impl ManagedIm {
                 (name.clone(), status)
             })
             .collect()
+    }
+
+    /// Deliver a test message to every running account bound to a service.
+    ///
+    /// Accounts whose adapters never saw the owner report why instead; a
+    /// control surface shows that rather than opening a competing connection.
+    pub async fn test_message(&self, service: &str, text: &str) -> Result<Value> {
+        let accounts = self.accounts.lock().await;
+        let mut sent = 0;
+        let mut reasons = Vec::new();
+        let mut matched = false;
+        for (name, account) in accounts.iter() {
+            if !account
+                .config
+                .channels
+                .iter()
+                .any(|channel| channel.enabled && channel.agent_service.as_deref() == Some(service))
+            {
+                continue;
+            }
+            matched = true;
+            match &account.bridge {
+                Ok(bridge) => match bridge.test_message(name, text).await {
+                    Ok(()) => sent += 1,
+                    Err(error) => reasons.push(format!("{name}: {error:#}")),
+                },
+                Err(error) => reasons.push(format!("{name}: {error}")),
+            }
+        }
+        if !matched {
+            reasons.push(format!("no running account is bound to service {service}"));
+        }
+        Ok(json!({ "sent": sent, "reasons": reasons }))
     }
 
     pub async fn stop(&self) {

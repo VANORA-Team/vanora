@@ -2185,6 +2185,7 @@ fn host_fixture(user: &Path, im_path: &Path, workspace: &Path) -> HostContext {
         model: Some("openai/gpt-4o".to_owned()),
         local: None,
         im_control: None,
+        im_test: None,
     }
 }
 

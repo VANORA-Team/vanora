@@ -6,7 +6,9 @@ use std::{
     time::Duration,
 };
 
-use crate::im::channel::{AdapterRecord, BridgeRecord};
+use crate::im::channel::{
+    ActionOptions, AdapterRecord, BridgeRecord, ChatKind, ChatRef, Document, PostAction,
+};
 use crate::remote::RemotePeer;
 use crate::runtime::plugins::PluginManager;
 use anyhow::{Context, Result, bail};
@@ -15,6 +17,7 @@ use tokio::{
     task::JoinHandle,
     time::{Instant, timeout_at},
 };
+use uuid::Uuid;
 
 /// How long graceful shutdown waits for binding actors to finish in-flight
 /// outbound sends before aborting them.
@@ -42,6 +45,10 @@ struct BridgeInner {
     /// Maps button callback tokens posted to a group's configured
     /// `ownerDmChatId` back to the owning group's [`BindingKey`].
     owner_dm_tokens: Arc<Mutex<HashMap<String, BindingKey>>>,
+    /// The last direct chat an owner spoke from, per instance. A test message
+    /// from a control surface has no inbound record to answer, so it goes to
+    /// the conversation the owner already started.
+    owner_dms: Arc<Mutex<HashMap<String, ChatRef>>>,
     channels: HashMap<String, Arc<Channel>>,
     services: HashMap<String, ChannelServices>,
     actors: Mutex<Actors>,
@@ -161,6 +168,7 @@ impl Bridge {
                 owners: Arc::new(config.owners),
                 groups: Arc::new(config.groups),
                 owner_dm_tokens: Arc::new(Mutex::default()),
+                owner_dms: Arc::new(Mutex::default()),
                 channels: registry,
                 services,
                 actors: Mutex::default(),
@@ -266,6 +274,18 @@ impl Bridge {
                 return Ok(());
             }
         }
+        if let Some(sender) = record_sender(&record.record)
+            && self.is_owner(&channel.instance, &sender.id)
+            && chat.kind == ChatKind::Dm
+            && chat.thread_id.is_none()
+            && matches!(record.record, AdapterRecord::Message(_))
+        {
+            self.inner
+                .owner_dms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(channel.instance.clone(), chat.clone());
+        }
         // Route Owner DM button replies for group approvals back to the owning
         // group's actor so its token registry and session handle the approval.
         let key = if let AdapterRecord::Action(action) = &record.record
@@ -294,6 +314,49 @@ impl Bridge {
             BindingKey::new(&channel.instance, chat)
         };
         self.send(&key, &channel, ActorMessage::Inbound(Box::new(record)))
+    }
+
+    /// Deliver one host-originated message to the owner's direct chat.
+    ///
+    /// The daemon owns the adapter connections, so a control surface asks here
+    /// instead of opening a second connection. The target is the last direct
+    /// conversation the owner started; without one there is no chat to address.
+    pub async fn test_message(&self, channel: &str, markdown: &str) -> Result<()> {
+        let (instance, handle) = self
+            .inner
+            .channels
+            .get(channel)
+            .map(|handle| (handle.instance.clone(), handle.clone()))
+            .with_context(|| format!("unknown IM channel {channel:?}"))?;
+        let chat = self
+            .inner
+            .owner_dms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&instance)
+            .cloned()
+            .with_context(|| format!("channel {channel:?} has no owner conversation yet"))?;
+        let id = format!("im-test-{}", Uuid::new_v4());
+        let record = BridgeRecord::Post(Box::new(PostAction {
+            id,
+            chat,
+            document: Document {
+                markdown: markdown.to_owned(),
+                buttons: Vec::new(),
+                attachments: Vec::new(),
+            },
+            reply_to: None,
+            options: ActionOptions::default(),
+        }));
+        let reply = handle.send(record).await?;
+        if !reply.ok {
+            let message = reply
+                .error
+                .map(|error| error.message)
+                .unwrap_or_else(|| "the adapter refused the message".to_owned());
+            bail!("channel {channel:?} rejected the test message: {message}");
+        }
+        Ok(())
     }
 
     /// Stop all chats gracefully, allowing in-flight outbound sends to finish

@@ -33,7 +33,7 @@ use self::script::{
     PluginBlockedKind, Request, Script,
 };
 use crate::{
-    run::ImControl,
+    run::{ImControl, ImTest},
     slash_commands::{CommandAccess, find_command, slash_input},
     *,
 };
@@ -137,6 +137,8 @@ pub(crate) struct TabPlugins {
     panel: Option<OpenPanel>,
     /// The local Core's IM account control, when the event loop has wired it.
     im_control: Option<(ImControl, Option<PathBuf>)>,
+    /// The local Core's test-message control, wired with `im_control`.
+    im_test: Option<ImTest>,
 }
 
 /// The user configuration directory `/im --guide` reads installed packages from.
@@ -153,8 +155,14 @@ pub(crate) fn user_config_dir(app: &App) -> Option<&Path> {
 /// The event loop in `run.rs` owns the callback; it calls this setter once the
 /// event loop is ready to share it with plugin operations.
 #[allow(dead_code)]
-pub(crate) fn set_im_control(app: &mut App, control: ImControl, tool_dir: Option<PathBuf>) {
+pub(crate) fn set_im_control(
+    app: &mut App,
+    control: ImControl,
+    test: ImTest,
+    tool_dir: Option<PathBuf>,
+) {
     app.tui_plugins.im_control = Some((control, tool_dir));
+    app.tui_plugins.im_test = Some(test);
 }
 
 fn app_im_control(app: &App) -> Option<(ImControl, Option<PathBuf>)> {
@@ -702,6 +710,7 @@ pub(crate) struct HostContext {
     pub(crate) model: Option<String>,
     pub(crate) local: Option<LocalHost>,
     pub(crate) im_control: Option<(ImControl, Option<PathBuf>)>,
+    pub(crate) im_test: Option<ImTest>,
 }
 
 /// The parts of a local tab a plugin operation may need to reload.
@@ -762,6 +771,7 @@ impl HostContext {
             model,
             local,
             im_control: app_im_control(&tab.app),
+            im_test: tab.app.tui_plugins.im_test,
         }
     }
 
@@ -941,7 +951,7 @@ impl HostContext {
         Ok(())
     }
 
-    async fn test_message(&self, service: &str, _text: &str) -> Value {
+    async fn test_message(&self, service: &str, text: &str) -> Value {
         if self.local.is_none() {
             return json!({
                 "sent": 0,
@@ -969,33 +979,18 @@ impl HostContext {
                 "reason": format!("no enabled channel is bound to service {service}"),
             });
         }
-        // A live bridge owns these adapter connections in the local daemon. The
-        // daemon currently exposes account reload/status but no message-send
-        // control, so opening a second adapter connection would conflict with it.
-        let Some(status) = self.account_status().await else {
+        // The daemon owns these adapter connections. A second connection here
+        // would compete with it for the same bot, so delivery goes through it.
+        let Some(test) = self.im_test else {
             return json!({
                 "sent": 0,
-                "reason": "the local IM account control is unavailable",
+                "reason": "the local IM test-message control is unavailable",
             });
         };
-        let running = bound
-            .iter()
-            .filter(|(name, _)| {
-                status
-                    .get(name)
-                    .is_some_and(|state| state.as_str() == "Connected")
-            })
-            .count();
-        if running == 0 {
-            return json!({
-                "sent": 0,
-                "reason": "no bound IM account is connected",
-            });
+        match test(service.to_owned(), text.to_owned()).await {
+            Ok(result) => result,
+            Err(error) => json!({ "sent": 0, "reason": format!("{error:#}") }),
         }
-        json!({
-            "sent": 0,
-            "reason": "the running IM bridge has no test-message control path",
-        })
     }
 }
 
