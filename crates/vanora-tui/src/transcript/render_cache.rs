@@ -2,6 +2,18 @@
 
 use super::*;
 
+/// Whether every notice the layout was built with is still a block of its own.
+///
+/// A notice falls between the blocks the parser settled. One inside a block the layout kept
+/// arrived after that block was laid out, so the text has to be parsed again.
+fn notice_blocks_match(cache: &TranscriptLayout, key: &RenderKey) -> bool {
+    key.notices.iter().eq(cache
+        .blocks
+        .iter()
+        .filter(|block| block.notice)
+        .map(|block| &block.text_start))
+}
+
 impl Transcript {
     /// Test-only mirror of `with_rendered` returning the concatenated rows, the focused tool's line
     /// and every tool's line; it takes the `RenderKey` inputs one by one.
@@ -71,6 +83,7 @@ impl Transcript {
     ) -> R {
         let mut key = RenderKey::new(request);
         key.image_cell_size = image_cell_size;
+        key.notices = self.notice_offsets();
         key.viewports = self
             .card_viewports
             .iter()
@@ -191,6 +204,12 @@ impl Transcript {
         }
         if let Some(index) = self.refresh_render_cache_tool_details(cache, key) {
             dirty_from = Some(dirty_from.map_or(index, |current: usize| current.min(index)));
+        }
+        if !notice_blocks_match(cache, key) {
+            // A notice fell inside a block the layout kept, which the parse could not have
+            // placed; the whole text is laid out again.
+            *slot = Some(self.build_render_cache(key));
+            return;
         }
         if let Some(from) = dirty_from {
             cache.refresh_summaries_from(from);
@@ -643,6 +662,9 @@ impl Transcript {
             let marker = transcript_image_marker(index);
             self.text = self.text.replace(&marker, "");
         }
+        for notice in &mut self.stream_notices {
+            notice.offset = notice.offset.min(self.text.len());
+        }
         self.inline_previews.clear();
         self.image_rasters.clear();
         for detail in self.tool_details.values_mut() {
@@ -711,6 +733,10 @@ pub(crate) struct RenderKey {
     /// The preferences the rows were rendered with, such as the code-block indent, the mermaid
     /// mode, and the output padding.
     pub(crate) preferences_generation: u64,
+    /// The byte of the text each local notice follows, in the order the notices arrived. The
+    /// rows of a notice are not part of the text, so a layout built before it arrived holds a
+    /// different document.
+    pub(crate) notices: Vec<usize>,
 }
 
 impl RenderKey {
@@ -743,6 +769,7 @@ impl RenderKey {
             focused_card: None,
             theme_generation: theme::generation(),
             preferences_generation: preferences::generation(),
+            notices: Vec::new(),
         }
     }
 
@@ -784,9 +811,11 @@ impl RenderKey {
             focused_card: _,
             theme_generation,
             preferences_generation,
+            notices,
         } = self;
         *width == other.width
             && *image_cell_size == other.image_cell_size
+            && *notices == other.notices
             && *summary_cards_expanded == other.summary_cards_expanded
             && *tool_details_key == other.tool_details_key
             && *workspace_root == other.workspace_root

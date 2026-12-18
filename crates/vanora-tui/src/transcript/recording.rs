@@ -3,6 +3,28 @@
 use super::*;
 
 impl Transcript {
+    /// Records a local notice at the end of the output received so far.
+    pub(crate) fn anchor_notice(&mut self, foreground: &'static str, message: String) {
+        self.stream_notices.push(StreamNotice {
+            offset: self.text.len(),
+            foreground,
+            message,
+        });
+        self.note_text_change();
+    }
+
+    /// Where the local notices sit in the text, sorted, one entry per notice.
+    pub(crate) fn notice_offsets(&self) -> Vec<usize> {
+        let len = self.text.len();
+        let mut offsets = self
+            .stream_notices
+            .iter()
+            .map(|notice| notice.offset.min(len))
+            .collect::<Vec<_>>();
+        offsets.sort_unstable();
+        offsets
+    }
+
     pub(crate) fn push_str(&mut self, value: &str) {
         let escaped = Self::escape_reserved_markers(value);
         self.text.push_str(&escaped);
@@ -25,6 +47,11 @@ impl Transcript {
         if len >= self.text.len() {
             return;
         }
+        // A retry or a correction removes only the model output, so the notices it streamed
+        // past stay at the point where the replacement starts.
+        for notice in &mut self.stream_notices {
+            notice.offset = notice.offset.min(len);
+        }
         self.text.truncate(len);
         self.note_text_rewrite(len);
     }
@@ -32,8 +59,25 @@ impl Transcript {
     /// Replaces an already escaped piece and reopens the affected render blocks.
     pub(crate) fn replace_escaped_text(&mut self, range: std::ops::Range<usize>, value: &str) {
         let start = range.start;
+        self.shift_notices(range.clone(), value.len());
         self.text.replace_range(range, value);
         self.note_text_rewrite(start);
+    }
+
+    /// Moves the notices past `range` the way the text around them moved.
+    fn shift_notices(&mut self, range: std::ops::Range<usize>, inserted: usize) {
+        let start = range.start;
+        let end = range.end;
+        let shift = |offset: usize| {
+            if offset < start {
+                offset
+            } else {
+                start + inserted + offset.saturating_sub(end)
+            }
+        };
+        for notice in &mut self.stream_notices {
+            notice.offset = shift(notice.offset);
+        }
     }
 
     fn note_text_rewrite(&mut self, len: usize) {
@@ -792,6 +836,7 @@ impl Transcript {
         *self = history;
         self.image_previews_enabled = image_previews_enabled;
         self.image_width_cells = image_width_cells;
+        self.stream_notices.clear();
         self.drop_render_cache();
         self.rebuild_tool_order();
     }
@@ -885,6 +930,7 @@ impl Transcript {
             .image_preview_count
             .saturating_add(history_image_preview_count)
             .min(MAX_TRANSCRIPT_IMAGE_PREVIEWS);
+        self.shift_notices(insert_at..insert_at, history_text.len());
         self.text.insert_str(insert_at, &history_text);
         self.note_text_change();
         self.drop_render_cache();
@@ -902,6 +948,7 @@ impl Transcript {
         *self = history;
         self.image_previews_enabled = image_previews_enabled;
         self.image_width_cells = image_width_cells;
+        self.stream_notices.clear();
         self.note_text_change();
         self.drop_render_cache();
         self.rebuild_tool_order();

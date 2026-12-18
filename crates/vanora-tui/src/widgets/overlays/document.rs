@@ -9,7 +9,8 @@ use crate::{
 };
 use ratatui::{style::Modifier, text::Line};
 
-/// Appends shell output, streamed tool calls, and notices after the history.
+/// Appends shell output, streamed tool calls, and the notices that arrived between turns after
+/// the history.
 pub(crate) fn transcript_document(app: &App, width: u16) -> Vec<Line<'static>> {
     let mut rows = Vec::new();
     push_document_blocks(&mut rows, app, width);
@@ -22,13 +23,12 @@ fn push_document_blocks(lines: &mut Vec<Line<'static>>, app: &App, width: u16) {
     if app.access_panel.is_none() && app.durable_panel.is_none() {
         push_block(lines, live_bash(app, width));
         push_block(lines, streaming_tool_calls(app, width));
+        // A notice that arrived mid-response stays in the transcript at the point of the
+        // response it interrupted; the ones that arrived between turns follow the history.
         for (foreground, message) in &app.pending_transcript_notices {
-            let message = sanitize_terminal_text(message);
             push_block(
                 lines,
-                block(message.lines().map(|line| {
-                    text::line(vec![text::span(theme::fg(foreground), line.to_owned())])
-                })),
+                crate::transcript::notice_rows(foreground, message, usize::from(width.max(1))),
             );
         }
     }

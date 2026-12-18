@@ -1267,19 +1267,28 @@ fn goal_summary_is_visible_in_chat_while_idle_and_streaming() {
         assert!(visible.contains(expected), "{visible}");
     }
     let mut app = test_app();
-    app.state = RunState::Running;
+    let tabs = [test_tab(1)];
+    app.handle_agent_event(AgentEvent::AgentStart);
+    app.handle_agent_event(AgentEvent::MessageStart {
+        message: json!({"role": "assistant"}),
+    });
+    app.handle_agent_event(AgentEvent::TextDelta {
+        text: "Before the query.\n\n".into(),
+    });
     handle_tui_goal_command(&mut app, None, "/goal");
-    let pending = text::to_ansi(&widgets::overlays::transcript_document(&app, 80));
-    assert!(pending.contains("No goal is currently set."));
-    app.state = RunState::Editing;
-    assert!(app.flush_transcript_notices());
-    assert_eq!(
-        app.transcript
-            .text
-            .matches("No goal is currently set.")
-            .count(),
-        1
-    );
+    let screen = |app: &App| draw_rows(app, &tabs, 100, 24).0.join("\n");
+    let summary = "No goal is currently set.";
+    assert!(screen(&app).contains(summary));
+    app.handle_agent_event(AgentEvent::TextDelta {
+        text: format!("{}Latest output.", "More output.\n\n".repeat(30)),
+    });
+    let latest = screen(&app);
+    assert!(latest.contains("Latest output."), "{latest}");
+    assert!(!latest.contains(summary), "{latest}");
+    let history = draw_rows(&app, &tabs, 100, 120).0.join("\n");
+    assert_eq!(history.matches(summary).count(), 1);
+    assert!(history.find("Before the query.").unwrap() < history.find(summary).unwrap());
+    assert!(history.find(summary).unwrap() < history.find("More output.").unwrap());
 }
 
 #[test]

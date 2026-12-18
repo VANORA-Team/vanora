@@ -537,6 +537,17 @@ impl App {
     }
 
     pub(crate) fn append_transcript_notice(&mut self, foreground: &'static str, message: String) {
+        // A notice that arrives while a response streams is laid out where the response had got
+        // to: its text would break the open Markdown, and a provider correction or a retry
+        // would replace it along with the streamed text around it.
+        if self.streaming_text_content.is_some()
+            || !self.streaming_thinking.is_empty()
+            || self.retry_stream_start_offset.is_some()
+        {
+            self.transcript.anchor_notice(foreground, message);
+            self.follow_stream_output();
+            return;
+        }
         self.pending_transcript_notices.push((foreground, message));
         self.flush_transcript_notices();
     }

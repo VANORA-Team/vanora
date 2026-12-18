@@ -73,6 +73,8 @@ pub(crate) struct CachedBlock {
     /// The summary card whose rows this block belongs to, when they belong to one.
     pub(crate) summary_card_before: Option<EntryId>,
     pub(crate) summary_card: Option<EntryId>,
+    /// Whether the block paints a local notice rather than the text at its range.
+    pub(crate) notice: bool,
 }
 
 /// The block currently being accumulated by the parser. Blocks close on row boundaries, so every
@@ -94,6 +96,42 @@ pub(crate) struct OpenBlock {
 }
 
 impl CachedBlock {
+    /// The block a local notice paints at byte `offset` of the text.
+    ///
+    /// It covers no text, so the blocks around it keep the ranges the parser gave them.
+    pub(crate) fn notice(
+        rows: Vec<Line<'static>>,
+        offset: usize,
+        key: &RenderKey,
+        is_last: bool,
+    ) -> Self {
+        let mut content = BlockRows::default();
+        content.rows = rows;
+        content.band = vec![false; content.rows.len()];
+        let (lines, line_band) = wrap_transcript_block_lines(&content, key.width, is_last);
+        Self {
+            text_start: offset,
+            text_end: offset,
+            kind: TranscriptBlockKind::RawText,
+            content,
+            lines,
+            line_band,
+            markdown_before: MarkdownLayout::default(),
+            in_markdown_before: false,
+            in_user_message_band_before: false,
+            carried_style_before: CarriedStyle::default(),
+            tools: Vec::new(),
+            expanded: false,
+            focused: false,
+            hide_thinking: key.hide_thinking,
+            thinking_before: ThinkingParsePoint::default(),
+            thinking_run: None,
+            summary_card_before: None,
+            summary_card: None,
+            notice: true,
+        }
+    }
+
     /// Re-wraps the block's rows at the current width.
     pub(crate) fn set_lines(&mut self, width: usize, is_last: bool) {
         (self.lines, self.line_band) = wrap_transcript_block_lines(&self.content, width, is_last);
@@ -122,6 +160,7 @@ impl OpenBlock {
             summary_card_before: self.summary_card_before,
             summary_card: self.summary_card,
             tools: self.tools,
+            notice: false,
         }
     }
 }

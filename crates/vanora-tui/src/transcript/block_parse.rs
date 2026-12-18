@@ -22,6 +22,70 @@ impl Transcript {
         if from > limit {
             return Vec::new();
         }
+        // A local notice is a block of its own at the point of the text it was recorded at, so
+        // the text is parsed up to each of them in turn.
+        let mut notices = self
+            .stream_notices
+            .iter()
+            .map(|notice| (notice.offset, notice))
+            .filter(|(offset, _)| *offset >= from && *offset <= limit)
+            .collect::<Vec<_>>();
+        notices.sort_by_key(|(offset, _)| *offset);
+        if notices.is_empty() {
+            return self.parse_transcript_range(
+                text,
+                from,
+                limit,
+                state,
+                key,
+                split_blank_lines,
+                true,
+            );
+        }
+        let mut blocks = Vec::new();
+        let mut segment = from;
+        for (offset, notice) in notices {
+            let range = self.parse_transcript_range(
+                text,
+                segment,
+                offset,
+                state,
+                key,
+                split_blank_lines,
+                false,
+            );
+            blocks.extend(range);
+            let rows = notice_rows(notice.foreground, &notice.message, key.width);
+            blocks.push(CachedBlock::notice(rows, offset, key, offset == limit));
+            segment = offset;
+        }
+        blocks.extend(self.parse_transcript_range(
+            text,
+            segment,
+            limit,
+            state,
+            key,
+            split_blank_lines,
+            true,
+        ));
+        blocks
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn parse_transcript_range(
+        &self,
+        text: &str,
+        from: usize,
+        limit: usize,
+        state: &mut TranscriptParseState,
+        key: &RenderKey,
+        split_blank_lines: bool,
+        is_last: bool,
+    ) -> Vec<CachedBlock> {
+        let limit = limit.min(text.len());
+        if from > limit {
+            return Vec::new();
+        }
         let width = key.width;
         let mut blocks = Vec::new();
         let mut open: Option<OpenBlock> = None;
@@ -398,7 +462,9 @@ impl Transcript {
             offset = atom_end;
         }
 
-        if state.in_markdown && limit == text.len() {
+        // A run still open at the end of the text closes here. A notice at the very end leaves
+        // the closer to the range that follows it, which the parse state reaches unchanged.
+        if state.in_markdown && limit == text.len() && is_last {
             let start = transcript_block_start(&open, state);
             let mut atom = TranscriptAtom::new(limit, limit, TranscriptBlockKind::Markdown);
             atom.thinking_run = state.thinking.current;
@@ -414,15 +480,37 @@ impl Transcript {
         }
 
         match open.take() {
-            Some(block) => blocks.push(block.finish(key, true)),
+            Some(block) => blocks.push(block.finish(key, is_last)),
             None => {
                 if let Some(last) = blocks.last_mut() {
-                    last.set_lines(key.width, true);
+                    last.set_lines(key.width, is_last);
                 }
             }
         }
         blocks
     }
+}
+
+/// The rows a local notice paints: a blank row, its lines, and a blank row that separates it
+/// from what follows, the frame every block between messages keeps.
+///
+/// The transcript parser draws a notice that arrives mid-response through this, and the panels
+/// draw the ones that arrive between turns through it, so a notice looks the same either way.
+pub(crate) fn notice_rows(foreground: &str, message: &str, width: usize) -> Vec<Line<'static>> {
+    let message = sanitize_terminal_text(message);
+    let styled = message
+        .lines()
+        .map(|line| {
+            widgets::text::line(vec![widgets::text::span(
+                theme::fg(foreground),
+                line.to_owned(),
+            )])
+        })
+        .collect::<Vec<_>>();
+    let mut rows = vec![Line::default()];
+    rows.extend(widgets::text::wrap_lines(&styled, width.max(1)));
+    rows.push(Line::default());
+    rows
 }
 
 fn transcript_block_start(

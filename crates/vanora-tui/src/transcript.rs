@@ -20,7 +20,21 @@ pub(crate) use recording::*;
 pub(crate) use render_cache::*;
 pub(crate) use tool_render::*;
 
+/// A local notice, such as a `/goal` summary, at the point of the output that had arrived when
+/// it was asked for.
+///
+/// The rows are not in the text: they belong to the notice and move with it, so a streamed
+/// response can be replaced without taking them along.
+struct StreamNotice {
+    /// The byte of the transcript text the notice follows.
+    offset: usize,
+    foreground: &'static str,
+    message: String,
+}
+
 pub(crate) struct Transcript {
+    /// Local notices at the end of the output received when they arrived.
+    stream_notices: Vec<StreamNotice>,
     pub(crate) text: String,
     /// File links added by successful HTML exports on the TUI machine.
     pub(crate) export_links: HashSet<String>,
@@ -73,6 +87,7 @@ impl Default for Transcript {
     fn default() -> Self {
         Self {
             text: String::new(),
+            stream_notices: Vec::new(),
             export_links: HashSet::new(),
             tool_details: BTreeMap::new(),
             bash_blocks: BTreeMap::new(),
