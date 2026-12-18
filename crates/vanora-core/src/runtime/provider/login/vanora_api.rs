@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use serde_json::Value;
 
-use super::super::vanora_api::{self, CLIENT_ID, TokenResponse};
+use super::super::vanora_api::{self, TokenResponse};
 use super::support::{
     BROWSER_LOGIN_TIMEOUT, CallbackServer, CallbackWait, DevicePoll, constant_time_eq,
     generate_pkce, http_client, oauth_error_detail, open_browser, poll_device, post_form,
@@ -33,8 +33,8 @@ pub(super) async fn login(interaction: &LoginInteraction, options: &LoginOptions
         "browser" => browser_login(interaction, options).await,
         "device_code" => {
             device_code_login(
-                vanora_api::DEVICE_AUTHORIZATION_URL,
-                vanora_api::TOKEN_URL,
+                &vanora_api::device_authorization_url(),
+                &vanora_api::token_url(),
                 interaction,
             )
             .await
@@ -61,10 +61,11 @@ async fn browser_login(interaction: &LoginInteraction, options: &LoginOptions) -
     } else {
         None
     };
-    let mut authorize = Url::parse(vanora_api::AUTHORIZATION_URL)?;
+    let client_id = vanora_api::client_id();
+    let mut authorize = Url::parse(&vanora_api::authorization_url())?;
     authorize
         .query_pairs_mut()
-        .append_pair("client_id", CLIENT_ID)
+        .append_pair("client_id", &client_id)
         .append_pair("redirect_uri", REDIRECT_URI)
         .append_pair("response_type", "code")
         .append_pair("scope", SCOPE)
@@ -92,10 +93,10 @@ async fn browser_login(interaction: &LoginInteraction, options: &LoginOptions) -
     };
     let (status, payload) = post_form(
         &client,
-        vanora_api::TOKEN_URL,
+        &vanora_api::token_url(),
         &[
             ("grant_type", "authorization_code".to_owned()),
-            ("client_id", CLIENT_ID.to_owned()),
+            ("client_id", client_id.clone()),
             ("redirect_uri", REDIRECT_URI.to_owned()),
             ("code", code),
             ("code_verifier", pkce.verifier),
@@ -116,12 +117,13 @@ pub(super) async fn device_code_login(
     interaction: &LoginInteraction,
 ) -> Result<Value> {
     let client = http_client()?;
+    let client_id = vanora_api::client_id();
     let headers = [("accept", "application/json".to_owned())];
     let (status, payload) = post_form(
         &client,
         device_url,
         &[
-            ("client_id", CLIENT_ID.to_owned()),
+            ("client_id", client_id.clone()),
             ("scope", SCOPE.to_owned()),
         ],
         &headers,
@@ -152,7 +154,7 @@ pub(super) async fn device_code_login(
 
     let fields = [
         ("grant_type", DEVICE_GRANT_TYPE.to_owned()),
-        ("client_id", CLIENT_ID.to_owned()),
+        ("client_id", client_id.clone()),
         ("device_code", device_code),
     ];
     poll_device(

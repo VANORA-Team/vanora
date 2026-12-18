@@ -4,23 +4,22 @@ use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use serde_json::Value;
 
+use super::super::credentials::endpoints;
 use super::support::{DevicePoll, http_client, poll_device, post_form, require_string};
 use super::{LoginInteraction, LoginNotice, oauth_json};
 
-const CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 const SCOPE: &str = "openid profile email offline_access grok-cli:access api:access";
-const DEVICE_CODE_URL: &str = "https://auth.x.ai/oauth2/device/code";
-const TOKEN_URL: &str = "https://auth.x.ai/oauth2/token";
 const REFRESH_SKEW_MS: u128 = 5 * 60 * 1000;
 const DEFAULT_TOKEN_LIFETIME_SECONDS: f64 = 3600.0;
 
 pub(super) async fn login(interaction: &LoginInteraction) -> Result<Value> {
     let client = http_client()?;
+    let client_id = endpoints::xai_client_id();
     let (status, payload) = post_form(
         &client,
-        DEVICE_CODE_URL,
+        &endpoints::xai_device_code_url(),
         &[
-            ("client_id", CLIENT_ID.to_owned()),
+            ("client_id", client_id.clone()),
             ("scope", SCOPE.to_owned()),
             ("referrer", "pi".to_owned()),
         ],
@@ -68,13 +67,13 @@ pub(super) async fn login(interaction: &LoginInteraction) -> Result<Value> {
         || async {
             let (status, payload) = post_form(
                 &client,
-                TOKEN_URL,
+                &endpoints::xai_token_url(),
                 &[
                     (
                         "grant_type",
                         "urn:ietf:params:oauth:grant-type:device_code".to_owned(),
                     ),
-                    ("client_id", CLIENT_ID.to_owned()),
+                    ("client_id", client_id.clone()),
                     ("device_code", device_code.clone()),
                 ],
                 &[("accept", "application/json".to_owned())],

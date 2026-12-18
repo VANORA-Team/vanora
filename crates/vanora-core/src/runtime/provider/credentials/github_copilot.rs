@@ -7,6 +7,7 @@ use reqwest::{Client, Url};
 use serde_json::Value;
 
 use super::RefreshedToken;
+use super::endpoints::github_copilot_api_base_url;
 
 const COPILOT_API_VERSION: &str = "2026-06-01";
 const EXPIRY_SKEW_MS: u128 = 5 * 60 * 1000;
@@ -24,7 +25,7 @@ pub(super) fn resolve_auth_base_url(
                 .and_then(normalize_domain)
                 .map(|domain| format!("https://copilot-api.{domain}"))
         })
-        .unwrap_or_else(|| "https://api.individual.githubcopilot.com".to_owned())
+        .unwrap_or_else(github_copilot_api_base_url)
 }
 
 pub(super) async fn request_refresh(
@@ -73,7 +74,7 @@ pub(super) async fn request_refresh(
                 .as_ref()
                 .map(|domain| format!("https://copilot-api.{domain}"))
         })
-        .unwrap_or_else(|| "https://api.individual.githubcopilot.com".to_owned());
+        .unwrap_or_else(github_copilot_api_base_url);
     let models_url = format!("{base_url}/models");
     let models_response = client
         .get(&models_url)
@@ -89,10 +90,8 @@ pub(super) async fn request_refresh(
         .await
         .context("request Pi GitHub Copilot model catalog")?;
     let models_payload = read_json(models_response, "Copilot models").await?;
-    let available_model_ids = parse_available_model_ids(
-        &models_payload,
-        base_url == "https://api.individual.githubcopilot.com",
-    )?;
+    let available_model_ids =
+        parse_available_model_ids(&models_payload, base_url == github_copilot_api_base_url())?;
 
     let mut refreshed = RefreshedToken::new(access, refresh_token.to_owned(), expires);
     refreshed.fields.insert(

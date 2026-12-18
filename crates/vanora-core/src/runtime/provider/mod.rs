@@ -138,6 +138,18 @@ pub fn http_client_builder() -> ClientBuilder {
     }
 }
 
+/// Read a non-empty endpoint override from the environment.
+///
+/// Provider API base URLs belong in `models.json`. OAuth and token endpoints
+/// have no provider configuration field, so their modules use this helper with
+/// clearly named variables and keep the public endpoint as the default.
+pub(crate) fn endpoint_env(variable: &str) -> Option<String> {
+    std::env::var(variable)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 pub fn all_providers() -> &'static [ProviderSpec] {
     catalog::providers()
 }
@@ -1960,6 +1972,9 @@ pub(crate) fn apply_openrouter_reported_cost(usage: &mut ProviderUsage, raw: &se
     });
 }
 
+/// Last-resort API endpoint when neither the model record nor the provider
+/// configuration supplies a `baseUrl`. `models.json` overrides are resolved by
+/// `ProviderKind::base_url` before this fallback.
 fn default_base_url(api: ChatApi) -> Option<&'static str> {
     match api {
         ChatApi::OpenAiCompletions | ChatApi::OpenAiResponses => Some("https://api.openai.com/v1"),
@@ -3193,6 +3208,343 @@ mod tests {
                 }
             }
         }
+    }
+
+    // `models.json` is the supported place to override a built-in provider's
+    // endpoint. The catalog value remains the fallback when it is absent.
+    #[test]
+    fn configured_provider_base_url_overrides_catalog_default() -> Result<()> {
+        let models = tempfile::NamedTempFile::new()?;
+        std::fs::write(
+            models.path(),
+            r#"{"providers":{"openai":{"baseUrl":"http://127.0.0.1:9/custom"}}}"#,
+        )?;
+
+        let config = crate::runtime::ModelConfig::load(Some(models.path().to_path_buf()))?;
+        let configured = config.provider_kind("openai")?.expect("built-in provider");
+        assert_eq!(configured.base_url(), Some("http://127.0.0.1:9/custom"));
+
+        assert_eq!(
+            "openai".parse::<ProviderKind>()?.base_url(),
+            Some("https://api.openai.com/v1")
+        );
+        assert_eq!(
+            default_base_url(ChatApi::AnthropicMessages),
+            Some("https://api.anthropic.com")
+        );
+        Ok(())
+    }
+
+    // The Vanora gateway root serves catalog, usage, and plan-quota requests.
+    // A models.json provider baseUrl must move those requests too, not only the
+    // chat endpoint. Run in a child process because the override is resolved
+    // from the environment-backed default models path.
+    #[tokio::test]
+    async fn vanora_gateway_uses_configured_base_url() -> Result<()> {
+        const CHILD: &str = "VANORA_TEST_VANORA_GATEWAY_OVERRIDE";
+        if std::env::var_os(CHILD).is_none() {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command.arg("vanora_gateway_uses_configured_base_url");
+            command.env_remove("VANORA_MODELS_PATH");
+            let output = command.env(CHILD, "1").output()?;
+            assert!(
+                output.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut buffer = [0_u8; 4096];
+            let read = stream.read(&mut buffer).await?;
+            let request = String::from_utf8_lossy(&buffer[..read]);
+            assert!(
+                request.starts_with("GET /v1/config HTTP/1.1"),
+                "unexpected request: {request}"
+            );
+            let body = json!({
+                "baseUrl": format!("http://{address}/v1"),
+                "models": [],
+            })
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await?;
+            stream.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let directory = tempfile::tempdir()?;
+        let models_path = directory.path().join("models.json");
+        std::fs::write(
+            &models_path,
+            serde_json::to_vec(&json!({
+                "providers": {"vanora": {"baseUrl": format!("http://{address}")}}
+            }))?,
+        )?;
+        // SAFETY: the child test process runs only this test.
+        unsafe {
+            std::env::set_var("VANORA_MODELS_PATH", &models_path);
+        }
+        let models = super::vanora_api::models("test-key").await?;
+        assert!(models.is_empty());
+        server.await??;
+        assert_eq!(super::vanora_api::base_url(), format!("http://{address}"));
+        Ok(())
+    }
+
+    // OAuth endpoints are environment-only configuration, so run the override
+    // assertions in a child test process to keep them isolated from every other
+    // test that parses Vanora tokens or resolves credentials.
+    #[test]
+    fn auth_endpoint_overrides_honor_environment() -> Result<()> {
+        const CHILD: &str = "VANORA_TEST_AUTH_ENDPOINT_OVERRIDES";
+        const ENV_VARS: &[&str] = &[
+            "VANORA_MODELS_PATH",
+            "VANORA_AUTH_ISSUER",
+            "VANORA_AUTH_CLIENT_ID",
+            "VANORA_AUTH_AUTHORIZATION_URL",
+            "VANORA_AUTH_DEVICE_AUTHORIZATION_URL",
+            "VANORA_AUTH_TOKEN_URL",
+            "ANTHROPIC_OAUTH_AUTHORIZE_URL",
+            "ANTHROPIC_OAUTH_TOKEN_URL",
+            "ANTHROPIC_OAUTH_CLIENT_ID",
+            "OPENAI_AUTH_BASE_URL",
+            "OPENAI_OAUTH_RESOURCE",
+            "OPENAI_CODEX_OAUTH_CLIENT_ID",
+            "XAI_AUTH_BASE_URL",
+            "XAI_OAUTH_CLIENT_ID",
+            "META_AUTH_BASE_URL",
+            "META_API_KEY_MINT_URL",
+            "META_OAUTH_CLIENT_ID",
+            "OPENROUTER_AUTHORIZE_URL",
+            "OPENROUTER_TOKEN_URL",
+            "GITHUB_COPILOT_API_BASE_URL",
+            "GITHUB_COPILOT_OAUTH_CLIENT_ID",
+            "KIMI_CODE_OAUTH_HOST",
+            "KIMI_OAUTH_HOST",
+            "KIMI_CODE_OAUTH_CLIENT_ID",
+            "PI_RADIUS_GATEWAY",
+            "PI_RADIUS_OAUTH_CLIENT_ID",
+        ];
+
+        if std::env::var_os(CHILD).is_none() {
+            let mut command = std::process::Command::new(std::env::current_exe()?);
+            command.arg("auth_endpoint_overrides_honor_environment");
+            for name in ENV_VARS {
+                command.env_remove(name);
+            }
+            let output = command.env(CHILD, "1").output()?;
+            assert!(
+                output.status.success(),
+                "stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return Ok(());
+        }
+
+        use super::credentials::endpoints;
+        use super::vanora_api;
+
+        assert_eq!(
+            endpoints::anthropic_authorize_url(),
+            "https://claude.ai/oauth/authorize"
+        );
+        assert_eq!(
+            endpoints::anthropic_token_url(),
+            "https://platform.claude.com/v1/oauth/token"
+        );
+        assert_eq!(
+            endpoints::openai_oauth_authorize_url(),
+            "https://auth.openai.com/api/accounts/authorize"
+        );
+        assert_eq!(
+            endpoints::openai_codex_oauth_token_url(),
+            "https://auth.openai.com/oauth/token"
+        );
+        assert_eq!(
+            endpoints::openai_codex_device_verification_url(),
+            "https://auth.openai.com/codex/device"
+        );
+        assert_eq!(endpoints::xai_token_url(), "https://auth.x.ai/oauth2/token");
+        assert_eq!(
+            endpoints::meta_api_key_mint_url(),
+            "https://api.meta.ai/muse-code/key"
+        );
+        assert_eq!(
+            endpoints::openrouter_authorize_url(),
+            "https://openrouter.ai/auth"
+        );
+        assert_eq!(
+            endpoints::github_copilot_api_base_url(),
+            "https://api.individual.githubcopilot.com"
+        );
+        assert_eq!(endpoints::kimi_oauth_host(), "https://auth.kimi.com");
+        assert_eq!(endpoints::radius_gateway(None), "https://radius.pi.dev");
+        assert_eq!(
+            vanora_api::issuer(),
+            "https://auth.vanora.dev/realms/vanora"
+        );
+        assert_eq!(
+            vanora_api::token_url(),
+            "https://auth.vanora.dev/realms/vanora/protocol/openid-connect/token"
+        );
+        assert_eq!(vanora_api::base_url(), "https://vanora.dev/v1");
+
+        let overrides = [
+            (
+                "VANORA_AUTH_ISSUER",
+                "https://login.example.test/realms/test/",
+            ),
+            ("VANORA_AUTH_CLIENT_ID", "test-client"),
+            (
+                "VANORA_AUTH_AUTHORIZATION_URL",
+                "https://login.example.test/authorize",
+            ),
+            (
+                "VANORA_AUTH_DEVICE_AUTHORIZATION_URL",
+                "https://login.example.test/device",
+            ),
+            ("VANORA_AUTH_TOKEN_URL", "https://login.example.test/token"),
+            (
+                "ANTHROPIC_OAUTH_AUTHORIZE_URL",
+                "https://proxy.example.test/anthropic/authorize",
+            ),
+            (
+                "ANTHROPIC_OAUTH_TOKEN_URL",
+                "https://proxy.example.test/anthropic/token",
+            ),
+            ("ANTHROPIC_OAUTH_CLIENT_ID", "anthropic-proxy"),
+            ("OPENAI_AUTH_BASE_URL", "https://openai.example.test/"),
+            ("OPENAI_OAUTH_RESOURCE", "https://api.example.test/v1"),
+            ("OPENAI_CODEX_OAUTH_CLIENT_ID", "codex-proxy"),
+            ("XAI_AUTH_BASE_URL", "https://xai.example.test"),
+            ("XAI_OAUTH_CLIENT_ID", "xai-proxy"),
+            ("META_AUTH_BASE_URL", "https://meta.example.test/"),
+            ("META_API_KEY_MINT_URL", "https://meta.example.test/key"),
+            ("META_OAUTH_CLIENT_ID", "meta-proxy"),
+            (
+                "OPENROUTER_AUTHORIZE_URL",
+                "https://openrouter.example.test/auth",
+            ),
+            (
+                "OPENROUTER_TOKEN_URL",
+                "https://openrouter.example.test/keys",
+            ),
+            (
+                "GITHUB_COPILOT_API_BASE_URL",
+                "https://copilot.example.test/",
+            ),
+            ("GITHUB_COPILOT_OAUTH_CLIENT_ID", "copilot-proxy"),
+            ("KIMI_CODE_OAUTH_HOST", "https://kimi.example.test/"),
+            ("KIMI_CODE_OAUTH_CLIENT_ID", "kimi-proxy"),
+            ("PI_RADIUS_GATEWAY", "radius.example.test"),
+            ("PI_RADIUS_OAUTH_CLIENT_ID", "radius-proxy"),
+        ];
+        for (name, value) in overrides {
+            // SAFETY: the child test process runs only this test.
+            unsafe {
+                std::env::set_var(name, value);
+            }
+        }
+
+        assert_eq!(
+            vanora_api::issuer(),
+            "https://login.example.test/realms/test"
+        );
+        assert_eq!(vanora_api::client_id(), "test-client");
+        assert_eq!(
+            vanora_api::authorization_url(),
+            "https://login.example.test/authorize"
+        );
+        assert_eq!(
+            vanora_api::device_authorization_url(),
+            "https://login.example.test/device"
+        );
+        assert_eq!(vanora_api::token_url(), "https://login.example.test/token");
+        assert_eq!(
+            endpoints::anthropic_authorize_url(),
+            "https://proxy.example.test/anthropic/authorize"
+        );
+        assert_eq!(
+            endpoints::anthropic_token_url(),
+            "https://proxy.example.test/anthropic/token"
+        );
+        assert_eq!(endpoints::anthropic_client_id(), "anthropic-proxy");
+        assert_eq!(
+            endpoints::openai_oauth_authorize_url(),
+            "https://openai.example.test/api/accounts/authorize"
+        );
+        assert_eq!(
+            endpoints::openai_codex_oauth_token_url(),
+            "https://openai.example.test/oauth/token"
+        );
+        assert_eq!(
+            endpoints::openai_codex_device_token_url(),
+            "https://openai.example.test/api/accounts/deviceauth/token"
+        );
+        assert_eq!(
+            endpoints::openai_oauth_resource(),
+            "https://api.example.test/v1"
+        );
+        assert_eq!(endpoints::openai_codex_client_id(), "codex-proxy");
+        assert_eq!(
+            endpoints::xai_device_code_url(),
+            "https://xai.example.test/oauth2/device/code"
+        );
+        assert_eq!(endpoints::xai_client_id(), "xai-proxy");
+        assert_eq!(
+            endpoints::meta_device_authorization_url(),
+            "https://meta.example.test/oidc/device/authorization/"
+        );
+        assert_eq!(endpoints::meta_client_id(), "meta-proxy");
+        assert_eq!(
+            endpoints::openrouter_token_url(),
+            "https://openrouter.example.test/keys"
+        );
+        assert_eq!(
+            endpoints::github_copilot_api_base_url(),
+            "https://copilot.example.test"
+        );
+        assert_eq!(endpoints::github_copilot_client_id(), "copilot-proxy");
+        assert_eq!(endpoints::kimi_oauth_host(), "https://kimi.example.test");
+        assert_eq!(endpoints::kimi_client_id(), "kimi-proxy");
+        assert_eq!(
+            endpoints::radius_gateway(Some("https://caller.example.test")),
+            "https://caller.example.test"
+        );
+        assert_eq!(endpoints::radius_client_id(), "radius-proxy");
+
+        let directory = tempfile::tempdir()?;
+        let models_path = directory.path().join("models.json");
+        std::fs::write(
+            &models_path,
+            r#"{"providers":{"vanora":{"baseUrl":"http://127.0.0.1:9/gateway"}}}"#,
+        )?;
+        // SAFETY: the child test process runs only this test.
+        unsafe {
+            std::env::set_var("VANORA_MODELS_PATH", &models_path);
+        }
+        assert_eq!(vanora_api::base_url(), "http://127.0.0.1:9/gateway");
+        assert_eq!(vanora_api::origin()?, "http://127.0.0.1:9");
+        assert!(vanora_api::plan_auth("test-key", Some("http://127.0.0.1:9/v1")).is_some());
+        assert!(vanora_api::plan_auth("test-key", Some("https://elsewhere.test/v1")).is_none());
+        // SAFETY: the child test process runs only this test.
+        unsafe {
+            std::env::remove_var("VANORA_MODELS_PATH");
+        }
+        assert_eq!(vanora_api::base_url(), "https://vanora.dev/v1");
+        Ok(())
     }
 
     type Socket = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;

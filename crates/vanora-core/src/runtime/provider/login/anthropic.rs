@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use serde_json::{Value, json};
 
+use super::super::credentials::endpoints;
 use super::support::{
     BROWSER_LOGIN_TIMEOUT, CallbackServer, CallbackWait, constant_time_eq, expiry_millis,
     generate_pkce, http_client, open_browser, post_json, random_base64url, require_string,
@@ -11,9 +12,6 @@ use super::support::{
 };
 use super::{LoginInteraction, LoginNotice, LoginOptions, LoginPrompt, oauth_json};
 
-const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-const AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
-const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const CALLBACK_PORT: u16 = 53692;
 const CALLBACK_PATH: &str = "/callback";
 const COPY_CODE_REDIRECT_URI: &str = "https://platform.claude.com/oauth/code/callback";
@@ -111,7 +109,7 @@ async fn browser_login(interaction: &LoginInteraction, options: &LoginOptions) -
         "Exchanging authorization code for tokens...",
     ));
     exchange_code(
-        TOKEN_URL,
+        &endpoints::anthropic_token_url(),
         &code,
         &state,
         &pkce.verifier,
@@ -146,7 +144,7 @@ async fn copy_code_login(interaction: &LoginInteraction, options: &LoginOptions)
         "Exchanging authorization code for tokens...",
     ));
     exchange_code(
-        TOKEN_URL,
+        &endpoints::anthropic_token_url(),
         &code,
         &state,
         &pkce.verifier,
@@ -157,10 +155,11 @@ async fn copy_code_login(interaction: &LoginInteraction, options: &LoginOptions)
 }
 
 pub(super) fn authorization_url(state: &str, challenge: &str, redirect_uri: &str) -> String {
-    let mut url = Url::parse(AUTHORIZE_URL).expect("Anthropic authorize URL is valid");
+    let mut url = Url::parse(&endpoints::anthropic_authorize_url())
+        .expect("Anthropic authorize URL is valid");
     url.query_pairs_mut()
         .append_pair("code", "true")
-        .append_pair("client_id", CLIENT_ID)
+        .append_pair("client_id", &endpoints::anthropic_client_id())
         .append_pair("response_type", "code")
         .append_pair("redirect_uri", redirect_uri)
         .append_pair("scope", SCOPES)
@@ -263,7 +262,7 @@ pub(super) async fn exchange_code(
         token_url,
         &json!({
             "grant_type": "authorization_code",
-            "client_id": CLIENT_ID,
+            "client_id": endpoints::anthropic_client_id(),
             "code": code,
             "state": state,
             "redirect_uri": redirect_uri,

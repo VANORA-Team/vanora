@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use serde_json::Value;
 
+use super::super::credentials::endpoints;
 use super::support::{
     BROWSER_LOGIN_TIMEOUT, CallbackServer, CallbackWait, DevicePoll, constant_time_eq,
     generate_pkce, get_json, http_client, poll_device, post_form, random_hex, trusted_http_url,
@@ -11,18 +12,15 @@ use super::support::{
 };
 use super::{LoginInteraction, LoginNotice, LoginOptions, LoginPrompt, oauth_json};
 
-const DEFAULT_GATEWAY: &str = "https://radius.pi.dev";
-const GATEWAY_ENV: &str = "PI_RADIUS_GATEWAY";
 const CALLBACK_HOST: &str = "127.0.0.1";
 const CALLBACK_PORT: u16 = 1456;
 const CALLBACK_PATH: &str = "/oauth/callback";
-const CLIENT_ID: &str = "pi-gateway";
 const SCOPE: &str = "gateway offline_access";
 const EXPIRY_SKEW_MS: u128 = 60_000;
 const DEVICE_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
 pub(super) async fn login(interaction: &LoginInteraction, options: &LoginOptions) -> Result<Value> {
-    let gateway = gateway_url(options.radius_gateway.as_deref())?;
+    let gateway = super::super::radius_config::gateway_url(options.radius_gateway.as_deref())?;
     let method = interaction
         .prompt(LoginPrompt::select(
             "Sign in to Radius:",
@@ -42,33 +40,9 @@ pub(super) async fn login(interaction: &LoginInteraction, options: &LoginOptions
     }
 }
 
-fn gateway_url(configured: Option<&str>) -> Result<Url> {
-    let value = configured
-        .map(str::to_owned)
-        .or_else(|| std::env::var(GATEWAY_ENV).ok())
-        .unwrap_or_else(|| DEFAULT_GATEWAY.to_owned());
-    let value = value.trim();
-    let value = if value
-        .get(..7)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
-        || value
-            .get(..8)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
-    {
-        value.to_owned()
-    } else {
-        format!("https://{value}")
-    };
-    let url = Url::parse(value.trim_end_matches('/'))
-        .with_context(|| format!("invalid Radius gateway URL: {value}"))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        bail!("Radius gateway URL must use http or https and include a host");
-    }
-    Ok(url)
-}
-
 async fn browser_login(gateway: &Url, interaction: &LoginInteraction) -> Result<Value> {
     let client = http_client()?;
+    let client_id = endpoints::radius_client_id();
     let discovery_url = gateway
         .join("/v1/oauth")
         .context("construct Radius OAuth discovery URL")?;
@@ -109,7 +83,7 @@ async fn browser_login(gateway: &Url, interaction: &LoginInteraction) -> Result<
     authorize
         .query_pairs_mut()
         .append_pair("response_type", "code")
-        .append_pair("client_id", CLIENT_ID)
+        .append_pair("client_id", client_id.as_str())
         .append_pair("redirect_uri", &redirect_uri)
         .append_pair("scope", SCOPE)
         .append_pair("code_challenge", &pkce.challenge)
@@ -143,7 +117,7 @@ async fn browser_login(gateway: &Url, interaction: &LoginInteraction) -> Result<
         token_url.as_str(),
         &[
             ("grant_type", "authorization_code".to_owned()),
-            ("client_id", CLIENT_ID.to_owned()),
+            ("client_id", client_id.clone()),
             ("redirect_uri", redirect_uri),
             ("code", code),
             ("code_verifier", pkce.verifier),
@@ -163,6 +137,7 @@ async fn browser_login(gateway: &Url, interaction: &LoginInteraction) -> Result<
 
 async fn device_code_login(gateway: &Url, interaction: &LoginInteraction) -> Result<Value> {
     let client = http_client()?;
+    let client_id = endpoints::radius_client_id();
     let device_url = gateway
         .join("/v1/oauth/device")
         .context("construct Radius OAuth device URL")?;
@@ -173,7 +148,7 @@ async fn device_code_login(gateway: &Url, interaction: &LoginInteraction) -> Res
         &client,
         device_url.as_str(),
         &[
-            ("client_id", CLIENT_ID.to_owned()),
+            ("client_id", client_id.clone()),
             ("scope", SCOPE.to_owned()),
         ],
         &[("accept", "application/json".to_owned())],
@@ -223,7 +198,7 @@ async fn device_code_login(gateway: &Url, interaction: &LoginInteraction) -> Res
                 token_url.as_str(),
                 &[
                     ("grant_type", DEVICE_GRANT_TYPE.to_owned()),
-                    ("client_id", CLIENT_ID.to_owned()),
+                    ("client_id", client_id.clone()),
                     ("device_code", device_code.to_owned()),
                 ],
                 &[("accept", "application/json".to_owned())],

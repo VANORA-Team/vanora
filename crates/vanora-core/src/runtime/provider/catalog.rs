@@ -73,7 +73,9 @@ impl FromStr for ChatApi {
 pub struct ProviderSpec {
     pub id: &'static str,
     pub name: &'static str,
-    /// `None` means the endpoint is model- or credential-specific in Pi's catalog.
+    /// Built-in default endpoint. A provider or model `baseUrl` in
+    /// `models.json` overrides it. `None` means the endpoint is model- or
+    /// credential-specific in Pi's catalog.
     pub base_url: Option<&'static str>,
     /// Supported chat APIs in declaration order. Providers with more than
     /// one API normally require a model-specific or explicit choice.

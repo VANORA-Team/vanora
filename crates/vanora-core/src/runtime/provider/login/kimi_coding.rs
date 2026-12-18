@@ -3,23 +3,23 @@
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
+use super::super::credentials::endpoints;
 use super::support::{
     DEVICE_LOGIN_TIMEOUT, DevicePoll, http_client, poll_device, post_form, require_string,
     require_trusted_http_url, trusted_http_url,
 };
 use super::{LoginInteraction, LoginNotice, oauth_json};
 
-const CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
-const DEFAULT_OAUTH_HOST: &str = "https://auth.kimi.com";
 const DEFAULT_POLL_INTERVAL_SECONDS: f64 = 5.0;
 
 pub(super) async fn login(interaction: &LoginInteraction) -> Result<Value> {
-    let oauth_host = oauth_host();
+    let oauth_host = endpoints::kimi_oauth_host();
+    let client_id = endpoints::kimi_client_id();
     let client = http_client()?;
     let (status, payload) = post_form(
         &client,
         &format!("{oauth_host}/api/oauth/device_authorization"),
-        &[("client_id", CLIENT_ID.to_owned())],
+        &[("client_id", client_id.clone())],
         &[("accept", "application/json".to_owned())],
         interaction.cancellation(),
     )
@@ -65,7 +65,7 @@ pub(super) async fn login(interaction: &LoginInteraction) -> Result<Value> {
                 &client,
                 &format!("{oauth_host}/api/oauth/token"),
                 &[
-                    ("client_id", CLIENT_ID.to_owned()),
+                    ("client_id", client_id.clone()),
                     ("device_code", device_code.clone()),
                     (
                         "grant_type",
@@ -132,18 +132,4 @@ fn parse_token(payload: &Value, operation: &str) -> Result<Value> {
         refresh,
         super::support::expiry_millis(expires_in, 0)?,
     ))
-}
-
-fn oauth_host() -> String {
-    std::env::var("KIMI_CODE_OAUTH_HOST")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            std::env::var("KIMI_OAUTH_HOST")
-                .ok()
-                .filter(|value| !value.is_empty())
-        })
-        .unwrap_or_else(|| DEFAULT_OAUTH_HOST.to_owned())
-        .trim_end_matches('/')
-        .to_owned()
 }

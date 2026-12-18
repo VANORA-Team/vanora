@@ -12,8 +12,6 @@ use crate::runtime::{
     model_catalog::{ModelCapabilities, ModelCost, ModelRecord},
 };
 
-const DEFAULT_GATEWAY: &str = "https://radius.pi.dev";
-const GATEWAY_ENV: &str = "PI_RADIUS_GATEWAY";
 const MAX_ERROR_BODY_CHARS: usize = 512;
 
 /// The model endpoint and account-specific models returned by Radius `/v1/config`.
@@ -47,12 +45,7 @@ pub async fn fetch_radius_gateway_config(
     gateway: Option<&str>,
     api_key: Option<&str>,
 ) -> Result<RadiusGatewayConfig> {
-    let gateway = gateway
-        .filter(|gateway| !gateway.trim().is_empty())
-        .map(str::to_owned)
-        .or_else(|| std::env::var(GATEWAY_ENV).ok())
-        .unwrap_or_else(|| DEFAULT_GATEWAY.to_owned());
-    let gateway = normalize_gateway(&gateway)?;
+    let gateway = gateway_url(gateway)?;
     let config_url = gateway
         .join("/v1/config")
         .context("construct Radius gateway config URL")?;
@@ -341,6 +334,11 @@ fn parse_radius_model(value: &Value) -> Option<RadiusGatewayModel> {
         context_window,
         max_tokens,
     })
+}
+
+/// Resolve a caller-selected, `PI_RADIUS_GATEWAY`, or built-in Radius gateway.
+pub(crate) fn gateway_url(configured: Option<&str>) -> Result<Url> {
+    normalize_gateway(&super::credentials::endpoints::radius_gateway(configured))
 }
 
 fn normalize_gateway(value: &str) -> Result<Url> {

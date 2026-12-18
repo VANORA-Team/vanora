@@ -29,6 +29,7 @@ use super::{ProviderEnv, ProviderHeaders, ProviderKind, ProviderRequestOptions};
 
 mod anthropic;
 pub(super) mod device_key;
+pub(crate) mod endpoints;
 mod github_copilot;
 mod kimi_coding;
 mod meta;
@@ -62,8 +63,6 @@ fn oauth_refresh_window_ms(provider_id: &str) -> u128 {
         OAUTH_REFRESH_WINDOW_MS
     }
 }
-const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const AUTH_LOCK_STALE_AFTER: Duration = Duration::from_secs(30);
 const AUTH_LOCK_WAIT_LIMIT: Duration = Duration::from_secs(60);
 const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1588,13 +1587,15 @@ async fn request_provider_refresh(
 }
 
 async fn refresh_vanora_token(refresh_token: &str) -> Result<RefreshedToken> {
-    use super::vanora_api::{CLIENT_ID, TOKEN_URL, TokenResponse};
+    use super::vanora_api::TokenResponse;
 
+    let token_url = super::vanora_api::token_url();
+    let client_id = super::vanora_api::client_id();
     let response = super::http_client::shared_provider_client()?
-        .post(TOKEN_URL)
+        .post(token_url)
         .form(&[
             ("grant_type", "refresh_token"),
-            ("client_id", CLIENT_ID),
+            ("client_id", client_id.as_str()),
             ("refresh_token", refresh_token),
         ])
         .send()
@@ -1784,17 +1785,19 @@ impl RefreshedToken {
 }
 
 async fn request_codex_token_refresh(refresh_token: &str) -> Result<RefreshedToken> {
+    let token_url = endpoints::openai_codex_oauth_token_url();
+    let client_id = endpoints::openai_codex_client_id();
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(TOKEN_REQUEST_TIMEOUT)
         .build()
         .context("create HTTP client for Codex token refresh")?;
     let response = client
-        .post(CODEX_TOKEN_URL)
+        .post(token_url)
         .form(&[
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
-            ("client_id", CODEX_CLIENT_ID),
+            ("client_id", client_id.as_str()),
         ])
         .send()
         .await

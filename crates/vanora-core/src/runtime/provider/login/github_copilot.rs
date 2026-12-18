@@ -4,13 +4,13 @@ use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use serde_json::Value;
 
+use super::super::credentials::endpoints;
 use super::support::{
     DevicePoll, http_client, poll_device, post_form, require_string, require_trusted_http_url,
     trusted_http_url,
 };
 use super::{LoginInteraction, LoginNotice, LoginPrompt, oauth_json};
 
-const CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
 const COPILOT_API_VERSION: &str = "2026-06-01";
 const EXPIRY_SKEW_MS: u128 = 5 * 60 * 1000;
 const USER_AGENT: &str = "GitHubCopilotChat/0.35.0";
@@ -87,11 +87,12 @@ struct DeviceCode {
 
 async fn start_device_flow(domain: &str, interaction: &LoginInteraction) -> Result<DeviceCode> {
     let client = http_client()?;
+    let client_id = endpoints::github_copilot_client_id();
     let (status, payload) = post_form(
         &client,
         &format!("https://{domain}/login/device/code"),
         &[
-            ("client_id", CLIENT_ID.to_owned()),
+            ("client_id", client_id.clone()),
             ("scope", "read:user".to_owned()),
         ],
         &[
@@ -131,6 +132,7 @@ async fn poll_for_access_token(
     interaction: &LoginInteraction,
 ) -> Result<String> {
     let client = http_client()?;
+    let client_id = endpoints::github_copilot_client_id();
     poll_device(
         interaction,
         device.interval,
@@ -142,7 +144,7 @@ async fn poll_for_access_token(
                 &client,
                 &format!("https://{domain}/login/oauth/access_token"),
                 &[
-                    ("client_id", CLIENT_ID.to_owned()),
+                    ("client_id", client_id.clone()),
                     ("device_code", device.device_code.clone()),
                     (
                         "grant_type",
@@ -251,7 +253,7 @@ pub(super) fn copilot_base_url(access_token: &str, enterprise_domain: Option<&st
         })
         .filter(|url| trusted_http_url(Some(url)).is_some())
         .or_else(|| enterprise_domain.map(|domain| format!("https://copilot-api.{domain}")))
-        .unwrap_or_else(|| "https://api.individual.githubcopilot.com".to_owned())
+        .unwrap_or_else(endpoints::github_copilot_api_base_url)
 }
 
 async fn fetch_models(
@@ -280,7 +282,7 @@ async fn fetch_models(
         .get("data")
         .and_then(Value::as_array)
         .context("Invalid Copilot models response")?;
-    let allow_policy_fallback = base_url == "https://api.individual.githubcopilot.com";
+    let allow_policy_fallback = base_url == endpoints::github_copilot_api_base_url();
     let account_models = data
         .iter()
         .filter_map(|item| {

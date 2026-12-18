@@ -7,7 +7,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::{Client, StatusCode, header, redirect};
 use serde_json::{Value, json};
 
-use super::super::vanora_api::{ID, ISSUER, oauth_subject};
+use super::super::vanora_api::{ID, issuer, oauth_subject};
 use super::{
     AuthFileLock, auth_location_for, auth_location_for_paths, legacy_vanora_auth_path, now_millis,
     oauth_refresh_window_ms, read_auth_data, refresh_provider_credential, vanora_auth_path,
@@ -163,7 +163,10 @@ fn key_request(access: &str) -> Result<reqwest::RequestBuilder> {
         .timeout(Duration::from_secs(4))
         .build()?;
     Ok(client
-        .get(format!("{ISSUER}/vanora-identity/v1/account/device-key"))
+        .get(format!(
+            "{}/vanora-identity/v1/account/device-key",
+            issuer()
+        ))
         .header(header::ACCEPT, "application/json")
         .bearer_auth(access))
 }
@@ -260,12 +263,12 @@ mod tests {
 
     use super::super::{remove_provider_credential_in, store_provider_credential_at};
     use super::*;
-    use crate::runtime::provider::vanora_api::CLIENT_ID;
+    use crate::runtime::provider::vanora_api::client_id;
 
     const KEY: [u8; 32] = [0xff; 32];
 
     fn oauth(subject: &str, session: &str) -> Value {
-        let claims = json!({"iss": ISSUER, "azp": CLIENT_ID, "sub": subject, "sid": session});
+        let claims = json!({"iss": issuer(), "azp": client_id(), "sub": subject, "sid": session});
         let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
         json!({
             "type": "oauth",
@@ -360,9 +363,9 @@ mod tests {
         store_provider_credential_at(&path, ID, static_token).await?;
         assert!(!ensure_at(&path, &legacy, unexpected_fetch).await?);
         for claims in [
-            json!({"iss": "https://untrusted.invalid", "azp": CLIENT_ID, "sub": "alice"}),
-            json!({"iss": ISSUER, "azp": "other", "sub": "alice"}),
-            json!({"iss": ISSUER, "azp": CLIENT_ID, "sub": ""}),
+            json!({"iss": "https://untrusted.invalid", "azp": client_id(), "sub": "alice"}),
+            json!({"iss": issuer(), "azp": "other", "sub": "alice"}),
+            json!({"iss": issuer(), "azp": client_id(), "sub": ""}),
         ] {
             let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
             let invalid = json!({"type": "oauth", "access": format!("header.{payload}.signature")});

@@ -1,26 +1,19 @@
 //! Refresh Pi's Radius gateway OAuth credential.
 
 use anyhow::{Context, Result, bail};
-use reqwest::{Client, Url};
+use reqwest::Client;
 use serde_json::Value;
 
 use super::RefreshedToken;
-
-const DEFAULT_GATEWAY: &str = "https://radius.pi.dev";
-const GATEWAY_ENV: &str = "PI_RADIUS_GATEWAY";
-const OAUTH_CLIENT_ID: &str = "pi-gateway";
+use super::endpoints::radius_client_id;
 const TOKEN_EXPIRY_SKEW_MS: u128 = 60_000;
 
 pub(super) async fn request_refresh(
     refresh_token: &str,
     gateway: Option<&str>,
 ) -> Result<RefreshedToken> {
-    let gateway = gateway
-        .filter(|gateway| !gateway.trim().is_empty())
-        .map(str::to_owned)
-        .or_else(|| std::env::var(GATEWAY_ENV).ok())
-        .unwrap_or_else(|| DEFAULT_GATEWAY.to_owned());
-    let gateway = normalize_gateway(&gateway)?;
+    let gateway = super::super::radius_config::gateway_url(gateway)?;
+    let client_id = radius_client_id();
     let token_url = gateway
         .join("/v1/oauth/token")
         .context("construct Radius OAuth token URL")?;
@@ -33,7 +26,7 @@ pub(super) async fn request_refresh(
         .header(reqwest::header::ACCEPT, "application/json")
         .form(&[
             ("grant_type", "refresh_token"),
-            ("client_id", OAUTH_CLIENT_ID),
+            ("client_id", client_id.as_str()),
             ("refresh_token", refresh_token),
         ])
         .send()
@@ -95,27 +88,6 @@ pub(super) async fn request_refresh(
         token.remove_fields.push("scope".to_owned());
     }
     Ok(token)
-}
-
-fn normalize_gateway(value: &str) -> Result<Url> {
-    let value = value.trim();
-    let value = if value
-        .get(..7)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
-        || value
-            .get(..8)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
-    {
-        value.to_owned()
-    } else {
-        format!("https://{value}")
-    };
-    let url = Url::parse(value.trim_end_matches('/'))
-        .with_context(|| format!("invalid Radius gateway URL: {value}"))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        bail!("Radius gateway URL must use http or https and include a host");
-    }
-    Ok(url)
 }
 
 fn require_string(payload: &Value, field: &str) -> Result<String> {

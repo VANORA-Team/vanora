@@ -25,19 +25,82 @@ use crate::runtime::{
 
 pub(crate) const ID: &str = "vanora";
 pub(super) const BASE_URL: &str = "https://vanora.dev/v1";
-pub(super) const ISSUER: &str = "https://auth.vanora.dev/realms/vanora";
-pub(super) const CLIENT_ID: &str = "vanora-agent";
-pub(super) const AUTHORIZATION_URL: &str =
-    "https://auth.vanora.dev/realms/vanora/protocol/openid-connect/auth";
-pub(super) const DEVICE_AUTHORIZATION_URL: &str =
-    "https://auth.vanora.dev/realms/vanora/protocol/openid-connect/auth/device";
-pub(super) const TOKEN_URL: &str =
-    "https://auth.vanora.dev/realms/vanora/protocol/openid-connect/token";
-const ORIGIN: &str = "https://vanora.dev";
+const DEFAULT_ISSUER: &str = "https://auth.vanora.dev/realms/vanora";
+const DEFAULT_CLIENT_ID: &str = "vanora-agent";
+const AUTHORIZATION_PATH: &str = "/protocol/openid-connect/auth";
+const DEVICE_AUTHORIZATION_PATH: &str = "/protocol/openid-connect/auth/device";
+const TOKEN_PATH: &str = "/protocol/openid-connect/token";
+// These timeouts have no models.json field. Keep them fixed rather than
+// expanding the provider schema for two Vanora-specific tuning knobs.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const PLAN_QUOTA_TTL: Duration = Duration::from_secs(60);
 const MAX_CATALOGS: usize = 8;
 const MAX_PLAN_QUOTAS: usize = 16;
+
+/// The configured Vanora API gateway, falling back to the public gateway.
+///
+/// A `models.json` provider `baseUrl` is the supported endpoint override; it
+/// also applies to catalog, usage, and plan-quota requests that use the gateway
+/// root instead of a chat endpoint.
+pub(super) fn base_url() -> String {
+    configured_base_url()
+        .unwrap_or_else(|| BASE_URL.to_owned())
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+fn configured_base_url() -> Option<String> {
+    let config = crate::runtime::ModelConfig::load_default_shared().ok()?;
+    let kind = config.provider_kind(ID).ok().flatten()?;
+    kind.configured_runtime()?.base_url.clone()
+}
+
+/// The origin of the configured gateway. Errors when an override is not an
+/// absolute HTTP(S) URL so credentials are never sent to an unintended host.
+pub(super) fn origin() -> Result<String> {
+    let base_url = base_url();
+    let url = Url::parse(&base_url)
+        .with_context(|| format!("invalid Vanora API base URL {base_url:?}"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        bail!("Vanora API base URL must be an absolute HTTP or HTTPS URL");
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+/// The configured OIDC issuer, normally a Keycloak realm URL.
+pub(super) fn issuer() -> String {
+    super::endpoint_env("VANORA_AUTH_ISSUER")
+        .unwrap_or_else(|| DEFAULT_ISSUER.to_owned())
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+/// The configured OIDC client id.
+pub(super) fn client_id() -> String {
+    super::endpoint_env("VANORA_AUTH_CLIENT_ID").unwrap_or_else(|| DEFAULT_CLIENT_ID.to_owned())
+}
+
+fn issuer_endpoint(variable: &str, path: &str) -> String {
+    super::endpoint_env(variable).unwrap_or_else(|| format!("{}{}", issuer(), path))
+}
+
+/// The browser authorization endpoint for the Vanora OIDC client.
+pub(super) fn authorization_url() -> String {
+    issuer_endpoint("VANORA_AUTH_AUTHORIZATION_URL", AUTHORIZATION_PATH)
+}
+
+/// The device authorization endpoint for the Vanora OIDC client.
+pub(super) fn device_authorization_url() -> String {
+    issuer_endpoint(
+        "VANORA_AUTH_DEVICE_AUTHORIZATION_URL",
+        DEVICE_AUTHORIZATION_PATH,
+    )
+}
+
+/// The token endpoint for the Vanora OIDC client.
+pub(super) fn token_url() -> String {
+    issuer_endpoint("VANORA_AUTH_TOKEN_URL", TOKEN_PATH)
+}
 
 type Catalog = Arc<[ModelRecord]>;
 
@@ -61,7 +124,7 @@ impl CatalogEntry {
                 id: model.id,
                 name: model.name,
                 api: OPENAI_IMAGES_API.to_owned(),
-                base_url: model.base_url.unwrap_or_else(|| BASE_URL.to_owned()),
+                base_url: model.base_url.unwrap_or_else(base_url),
                 input: vec![ImagesInputModality::Text],
                 output: vec![ImageModality::Image],
                 headers: Default::default(),
@@ -352,10 +415,12 @@ pub(super) enum PlanAuth {
         session_id: String,
         fallback_token: String,
         fingerprint: [u8; 32],
+        gateway: String,
     },
     ApiKey {
         key: String,
         fingerprint: [u8; 32],
+        gateway: String,
     },
 }
 
@@ -386,6 +451,12 @@ impl PlanAuth {
         matches!(self, Self::ApiKey { .. })
     }
 
+    fn gateway(&self) -> &str {
+        match self {
+            Self::OAuth { gateway, .. } | Self::ApiKey { gateway, .. } => gateway,
+        }
+    }
+
     async fn resolve_credential(&self) -> String {
         match self {
             Self::OAuth {
@@ -402,16 +473,18 @@ impl PlanAuth {
     }
 }
 
-/// Build a plan-quota handle when `api_key` targets the official Vanora gateway.
+/// Build a plan-quota handle when `api_key` targets the configured Vanora gateway.
 pub(super) fn plan_auth(api_key: &str, base_url: Option<&str>) -> Option<PlanAuth> {
     if api_key.is_empty() {
         return None;
     }
-    let origin = Url::parse(ORIGIN).expect("Vanora gateway has a valid origin");
+    let gateway = origin().ok()?;
     let default_gateway = base_url
         .map(str::trim)
         .filter(|base| !base.is_empty())
-        .is_none_or(|base| Url::parse(base).is_ok_and(|parsed| parsed.origin() == origin.origin()));
+        .is_none_or(|base| {
+            Url::parse(base).is_ok_and(|parsed| parsed.origin().ascii_serialization() == gateway)
+        });
     if !default_gateway {
         return None;
     }
@@ -421,11 +494,13 @@ pub(super) fn plan_auth(api_key: &str, base_url: Option<&str>) -> Option<PlanAut
             session_id,
             fallback_token: api_key.to_owned(),
             fingerprint,
+            gateway,
         })
     } else {
         Some(PlanAuth::ApiKey {
             key: api_key.to_owned(),
             fingerprint,
+            gateway,
         })
     }
 }
@@ -514,7 +589,7 @@ async fn fetch_plan_quota(auth: &PlanAuth) -> Result<Option<PlanQuota>> {
         return Ok(None);
     }
     let response = super::http_client::shared_provider_client()?
-        .get(format!("{ORIGIN}/api/subscription/self"))
+        .get(format!("{}/api/subscription/self", auth.gateway()))
         .header(reqwest::header::ACCEPT, "application/json")
         .bearer_auth(&credential)
         .timeout(REQUEST_TIMEOUT)
@@ -741,7 +816,7 @@ impl TokenResponse {
 fn oauth_claims(token: &str) -> Option<Value> {
     let claims = token.split('.').nth(1)?;
     let claims: Value = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
-    if claims.get("iss")?.as_str()? != ISSUER || claims.get("azp")?.as_str()? != CLIENT_ID {
+    if claims.get("iss")?.as_str()? != issuer() || claims.get("azp")?.as_str()? != client_id() {
         return None;
     }
     Some(claims)
@@ -786,9 +861,9 @@ fn parse_models(payload: Value) -> Result<Vec<ModelRecord>> {
 
     let config: GatewayConfig =
         serde_json::from_value(payload).context("decode Vanora API model config")?;
-    let base_url = config.base_url.as_deref().unwrap_or(BASE_URL);
-    let endpoint = Url::parse(base_url).context("invalid Vanora API config baseUrl")?;
-    let origin = Url::parse(ORIGIN).expect("Vanora gateway has a valid origin");
+    let base_url = config.base_url.unwrap_or_else(base_url);
+    let endpoint = Url::parse(&base_url).context("invalid Vanora API config baseUrl")?;
+    let origin = Url::parse(&origin()?).expect("a validated Vanora gateway origin is a URL");
     // Requests reuse the credential that retrieved the catalog.
     if endpoint.origin() != origin.origin()
         || !endpoint.username().is_empty()
@@ -850,8 +925,9 @@ async fn get_json(path: &str, credential: &str) -> Result<Value> {
     if credential.is_empty() {
         bail!("Vanora API requires a credential");
     }
+    let origin = origin()?;
     let response = super::http_client::shared_provider_client()?
-        .get(format!("{ORIGIN}{path}"))
+        .get(format!("{origin}{path}"))
         .header(reqwest::header::ACCEPT, "application/json")
         .bearer_auth(credential)
         .timeout(REQUEST_TIMEOUT)
@@ -1105,8 +1181,8 @@ mod tests {
         let make_jwt = |sid: &str, token_version: &str| {
             let payload = URL_SAFE_NO_PAD.encode(
                 serde_json::to_vec(&json!({
-                    "iss": ISSUER,
-                    "azp": CLIENT_ID,
+                    "iss": issuer(),
+                    "azp": client_id(),
                     "sid": sid,
                     "jti": token_version
                 }))

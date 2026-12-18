@@ -7,8 +7,8 @@ use reqwest::{Client, Url};
 use serde_json::Value;
 
 use super::RefreshedToken;
+use super::endpoints::meta_api_key_mint_url;
 
-const API_KEY_MINT_URL: &str = "https://api.meta.ai/muse-code/key";
 const API_KEY_LIFETIME_MS: u128 = 24 * 60 * 60 * 1000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -19,7 +19,7 @@ pub(super) async fn request_refresh(identity_token: &str) -> Result<RefreshedTok
         .build()
         .context("create HTTP client for Pi Meta API-key mint")?;
     let response = client
-        .post(API_KEY_MINT_URL)
+        .post(meta_api_key_mint_url())
         .header(reqwest::header::ACCEPT, "application/json")
         .header(
             reqwest::header::AUTHORIZATION,

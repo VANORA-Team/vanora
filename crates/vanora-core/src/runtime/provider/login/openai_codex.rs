@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use serde_json::{Value, json};
 
+use super::super::credentials::endpoints;
 use super::anthropic::parse_authorization_input;
 use super::support::{
     BROWSER_LOGIN_TIMEOUT, CallbackServer, CallbackWait, DEVICE_LOGIN_TIMEOUT, DevicePoll,
@@ -12,16 +13,9 @@ use super::support::{
 };
 use super::{LoginInteraction, LoginNotice, LoginOptions, LoginPrompt, oauth_json};
 
-const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-const AUTHORIZE_URL: &str = "https://auth.openai.com/oauth/authorize";
-const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
 const CALLBACK_PORT: u16 = 1455;
 const CALLBACK_PATH: &str = "/auth/callback";
-const DEVICE_USER_CODE_URL: &str = "https://auth.openai.com/api/accounts/deviceauth/usercode";
-const DEVICE_TOKEN_URL: &str = "https://auth.openai.com/api/accounts/deviceauth/token";
-const DEVICE_VERIFICATION_URI: &str = "https://auth.openai.com/codex/device";
-const DEVICE_REDIRECT_URI: &str = "https://auth.openai.com/deviceauth/callback";
 const SCOPE: &str = "openid profile email offline_access";
 const JWT_CLAIM_PATH: [&str; 2] = ["https://api.openai.com/auth", "chatgpt_account_id"];
 
@@ -81,7 +75,14 @@ async fn browser_login(interaction: &LoginInteraction, options: &LoginOptions) -
         CallbackWait::Callback(callback) => callback.code,
         CallbackWait::Manual(input) => parse_manual_callback(&input, &state)?,
     };
-    exchange_code(TOKEN_URL, &code, &pkce.verifier, REDIRECT_URI, interaction).await
+    exchange_code(
+        &endpoints::openai_codex_oauth_token_url(),
+        &code,
+        &pkce.verifier,
+        REDIRECT_URI,
+        interaction,
+    )
+    .await
 }
 
 pub(super) fn parse_manual_callback(input: &str, expected_state: &str) -> Result<String> {
@@ -101,10 +102,11 @@ pub(super) fn parse_manual_callback(input: &str, expected_state: &str) -> Result
 }
 
 fn authorization_url(challenge: &str, state: &str) -> String {
-    let mut url = Url::parse(AUTHORIZE_URL).expect("OpenAI Codex authorize URL is valid");
+    let mut url = Url::parse(&endpoints::openai_codex_oauth_authorize_url())
+        .expect("OpenAI Codex authorize URL is valid");
     url.query_pairs_mut()
         .append_pair("response_type", "code")
-        .append_pair("client_id", CLIENT_ID)
+        .append_pair("client_id", &endpoints::openai_codex_client_id())
         .append_pair("redirect_uri", REDIRECT_URI)
         .append_pair("scope", SCOPE)
         .append_pair("code_challenge", challenge)
@@ -120,8 +122,8 @@ async fn device_code_login(interaction: &LoginInteraction) -> Result<Value> {
     let client = http_client()?;
     let (status, payload) = post_json(
         &client,
-        DEVICE_USER_CODE_URL,
-        &json!({"client_id": CLIENT_ID}),
+        &endpoints::openai_codex_device_authorization_url(),
+        &json!({"client_id": endpoints::openai_codex_client_id()}),
         &[],
         interaction.cancellation(),
     )
@@ -149,7 +151,7 @@ async fn device_code_login(interaction: &LoginInteraction) -> Result<Value> {
         .filter(|value: &f64| value.is_finite() && *value >= 0.0);
     interaction.notify(LoginNotice::DeviceCode {
         user_code: user_code.clone(),
-        verification_uri: DEVICE_VERIFICATION_URI.to_owned(),
+        verification_uri: endpoints::openai_codex_device_verification_url(),
         expires_in_seconds: Some(DEVICE_LOGIN_TIMEOUT.as_secs()),
     });
 
@@ -162,7 +164,7 @@ async fn device_code_login(interaction: &LoginInteraction) -> Result<Value> {
         || async {
             let (status, payload) = post_json(
                 &client,
-                DEVICE_TOKEN_URL,
+                &endpoints::openai_codex_device_token_url(),
                 &json!({
                     "device_auth_id": device_auth_id,
                     "user_code": user_code,
@@ -218,10 +220,10 @@ async fn device_code_login(interaction: &LoginInteraction) -> Result<Value> {
     )
     .await?;
     exchange_code(
-        TOKEN_URL,
+        &endpoints::openai_codex_oauth_token_url(),
         &code.0,
         &code.1,
-        DEVICE_REDIRECT_URI,
+        &endpoints::openai_codex_device_redirect_url(),
         interaction,
     )
     .await
@@ -240,7 +242,7 @@ pub(super) async fn exchange_code(
         token_url,
         &[
             ("grant_type", "authorization_code".to_owned()),
-            ("client_id", CLIENT_ID.to_owned()),
+            ("client_id", endpoints::openai_codex_client_id()),
             ("code", code.to_owned()),
             ("code_verifier", verifier.to_owned()),
             ("redirect_uri", redirect_uri.to_owned()),

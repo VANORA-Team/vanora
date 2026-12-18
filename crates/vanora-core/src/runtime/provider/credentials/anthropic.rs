@@ -22,9 +22,8 @@ use crate::runtime::{
 };
 
 use super::RefreshedToken;
+use super::endpoints::{anthropic_client_id, anthropic_token_url};
 
-const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
-const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 const EXPIRY_SKEW_MS: u128 = 5 * 60 * 1000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const FEDERATION_TOKEN_ENDPOINT: &str = "/v1/oauth/token";
@@ -748,17 +747,19 @@ fn append_federation_body(body: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
 }
 
 pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToken> {
+    let token_url = anthropic_token_url();
+    let client_id = anthropic_client_id();
     let client = crate::runtime::provider::http_client_builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(REQUEST_TIMEOUT)
         .build()
         .context("create HTTP client for Pi Anthropic token refresh")?;
     let response = client
-        .post(TOKEN_URL)
+        .post(token_url.as_str())
         .header(reqwest::header::ACCEPT, "application/json")
         .json(&serde_json::json!({
             "grant_type": "refresh_token",
-            "client_id": CLIENT_ID,
+            "client_id": client_id,
             "refresh_token": refresh_token,
         }))
         .send()
@@ -772,11 +773,11 @@ pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToke
     if !status.is_success() {
         let diagnostic = redact_federation_error_body(body.as_bytes(), refresh_token);
         bail!(
-            "Anthropic token refresh request failed. url={TOKEN_URL}; status={status}; detail={diagnostic}"
+            "Anthropic token refresh request failed. url={token_url}; status={status}; detail={diagnostic}"
         );
     }
     let payload: Value = serde_json::from_str(&body).with_context(|| {
-        format!("Anthropic token refresh returned invalid JSON. url={TOKEN_URL}")
+        format!("Anthropic token refresh returned invalid JSON. url={token_url}")
     })?;
     let access = require_string(&payload, "access_token")?;
     let refresh = require_string(&payload, "refresh_token")?;

@@ -1,6 +1,6 @@
 //! Refresh Pi's Kimi Code subscription credential.
 
-use std::{env, time::Duration};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use reqwest::Client;
@@ -8,14 +8,13 @@ use serde_json::Value;
 use tokio::time::sleep;
 
 use super::RefreshedToken;
-
-const CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
-const DEFAULT_OAUTH_HOST: &str = "https://auth.kimi.com";
+use super::endpoints::{kimi_client_id, kimi_oauth_host};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const REFRESH_MAX_RETRIES: usize = 3;
 
 pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToken> {
-    let host = oauth_host();
+    let host = kimi_oauth_host();
+    let client_id = kimi_client_id();
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(REQUEST_TIMEOUT)
@@ -34,7 +33,7 @@ pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToke
             )
             .header(reqwest::header::ACCEPT, "application/json")
             .form(&[
-                ("client_id", CLIENT_ID),
+                ("client_id", client_id.as_str()),
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refresh_token),
             ])
@@ -163,20 +162,6 @@ fn safe_error_detail(payload: Option<&Value>, refresh_token: &str) -> String {
     } else {
         detail
     }
-}
-
-fn oauth_host() -> String {
-    env::var("KIMI_CODE_OAUTH_HOST")
-        .ok()
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            env::var("KIMI_OAUTH_HOST")
-                .ok()
-                .filter(|value| !value.is_empty())
-        })
-        .unwrap_or_else(|| DEFAULT_OAUTH_HOST.to_owned())
-        .trim_end_matches('/')
-        .to_owned()
 }
 
 #[cfg(test)]

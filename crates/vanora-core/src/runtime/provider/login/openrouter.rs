@@ -6,14 +6,13 @@ use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use serde_json::{Value, json};
 
+use super::super::credentials::endpoints;
 use super::support::{
     CallbackServer, CallbackWait, constant_time_eq, generate_pkce, http_client, post_json,
     random_base64url, random_hex, wait_callback_or_manual,
 };
 use super::{LoginInteraction, LoginNotice, LoginOptions, oauth_json};
 
-const AUTHORIZE_URL: &str = "https://openrouter.ai/auth";
-const TOKEN_URL: &str = "https://openrouter.ai/api/v1/auth/keys";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_SAFE_EXPIRY: u64 = 9_007_199_254_740_991;
 
@@ -27,7 +26,8 @@ pub(super) async fn login(interaction: &LoginInteraction, options: &LoginOptions
     let redirect_uri = callback.redirect_uri.clone();
     let mut callback_url = Url::parse(&redirect_uri).context("parse OpenRouter redirect URI")?;
     callback_url.query_pairs_mut().append_pair("state", &state);
-    let mut authorize = Url::parse(AUTHORIZE_URL).expect("OpenRouter authorize URL is valid");
+    let mut authorize = Url::parse(&endpoints::openrouter_authorize_url())
+        .expect("OpenRouter authorize URL is valid");
     authorize
         .query_pairs_mut()
         .append_pair("callback_url", callback_url.as_str())
@@ -58,7 +58,13 @@ pub(super) async fn login(interaction: &LoginInteraction, options: &LoginOptions
     interaction.notify(LoginNotice::progress(
         "Exchanging authorization code for an API key...",
     ));
-    exchange_code(TOKEN_URL, &code, &pkce.verifier, interaction).await
+    exchange_code(
+        &endpoints::openrouter_token_url(),
+        &code,
+        &pkce.verifier,
+        interaction,
+    )
+    .await
 }
 
 pub(super) fn parse_code(input: &str, expected_state: &str) -> Result<String> {

@@ -6,8 +6,8 @@ use anyhow::{Context, Result, bail};
 use reqwest::Client;
 use serde_json::Value;
 
-const TOKEN_URL: &str = "https://auth.openai.com/api/accounts/oauth/token";
-const RESOURCE: &str = "https://api.openai.com/v1";
+use super::endpoints::{openai_oauth_resource, openai_oauth_token_url};
+
 const DIRECT_TOKEN_SCOPE: &str = "chatgpt.tokens.use.direct";
 const EXPIRY_MARGIN: Duration = Duration::from_secs(3 * 60);
 const TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -28,14 +28,16 @@ pub(super) async fn request_refresh(
         .timeout(TOKEN_REQUEST_TIMEOUT)
         .build()
         .context("create HTTP client for Pi ChatGPT token refresh")?;
+    let token_url = openai_oauth_token_url();
+    let resource = openai_oauth_resource();
     let response = client
-        .post(TOKEN_URL)
+        .post(token_url.as_str())
         .header(reqwest::header::ACCEPT, "application/json")
         .form(&[
             ("grant_type", "refresh_token"),
             ("client_id", client_id),
             ("refresh_token", refresh_token),
-            ("resource", RESOURCE),
+            ("resource", resource.as_str()),
         ])
         .send()
         .await

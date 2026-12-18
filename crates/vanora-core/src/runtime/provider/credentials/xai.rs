@@ -5,9 +5,8 @@ use reqwest::Client;
 use serde_json::Value;
 
 use super::RefreshedToken;
+use super::endpoints::{xai_client_id, xai_token_url};
 
-const CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
-const TOKEN_URL: &str = "https://auth.x.ai/oauth2/token";
 const EXPIRY_SKEW_MS: u128 = 5 * 60 * 1000;
 const DEFAULT_TOKEN_LIFETIME_SECONDS: f64 = 3600.0;
 
@@ -19,12 +18,14 @@ pub(super) async fn request_refresh(refresh_token: &str) -> Result<RefreshedToke
         .connect_timeout(std::time::Duration::from_secs(5))
         .build()
         .context("create HTTP client for Pi xAI token refresh")?;
+    let token_url = xai_token_url();
+    let client_id = xai_client_id();
     let response = client
-        .post(TOKEN_URL)
+        .post(token_url.as_str())
         .header(reqwest::header::ACCEPT, "application/json")
         .form(&[
             ("grant_type", "refresh_token"),
-            ("client_id", CLIENT_ID),
+            ("client_id", client_id.as_str()),
             ("refresh_token", refresh_token),
         ])
         .send()

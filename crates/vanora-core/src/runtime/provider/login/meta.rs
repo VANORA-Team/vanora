@@ -4,23 +4,21 @@ use anyhow::{Context, Result, bail};
 use reqwest::Client;
 use serde_json::{Value, json};
 
+use super::super::credentials::endpoints;
 use super::support::{
     DevicePoll, http_client, poll_device, post_json, require_string, trusted_http_url,
 };
 use super::{LoginInteraction, LoginNotice, oauth_json};
 
-const CLIENT_ID: &str = "1031625952748946";
-const DEVICE_AUTHORIZATION_URL: &str = "https://auth.meta.com/oidc/device/authorization/";
-const DEVICE_TOKEN_URL: &str = "https://auth.meta.com/oidc/device/token/";
-const API_KEY_MINT_URL: &str = "https://api.meta.ai/muse-code/key";
 const API_KEY_LIFETIME_MS: u128 = 24 * 60 * 60 * 1000;
 
 pub(super) async fn login(interaction: &LoginInteraction) -> Result<Value> {
     let client = http_client()?;
+    let client_id = endpoints::meta_client_id();
     let (status, payload) = post_json(
         &client,
-        DEVICE_AUTHORIZATION_URL,
-        &json!({"client_id": CLIENT_ID}),
+        &endpoints::meta_device_authorization_url(),
+        &json!({"client_id": &client_id}),
         &[("accept", "application/json".to_owned())],
         interaction.cancellation(),
     )
@@ -61,11 +59,11 @@ pub(super) async fn login(interaction: &LoginInteraction) -> Result<Value> {
         || async {
             let (status, payload) = post_json(
                 &client,
-                DEVICE_TOKEN_URL,
+                &endpoints::meta_device_token_url(),
                 &json!({
                     "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
                     "device_code": device_code,
-                    "client_id": CLIENT_ID,
+                    "client_id": client_id.clone(),
                 }),
                 &[("accept", "application/json".to_owned())],
                 interaction.cancellation(),
@@ -110,7 +108,7 @@ async fn mint_api_key(
 ) -> Result<Value> {
     let (status, payload) = post_json(
         client,
-        API_KEY_MINT_URL,
+        &endpoints::meta_api_key_mint_url(),
         &json!({}),
         &[
             ("accept", "application/json".to_owned()),

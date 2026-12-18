@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail};
 use reqwest::Url;
 use serde_json::{Map, Value, json};
 
+use super::super::credentials::endpoints;
 use super::support::{
     BROWSER_LOGIN_TIMEOUT, CallbackServer, CallbackWait, constant_time_eq, expiry_millis,
     generate_pkce, http_client, open_browser, post_form, random_base64url, require_string,
@@ -13,9 +14,6 @@ use super::{LoginInteraction, LoginNotice, LoginOptions};
 
 const DYNAMIC_CLIENT_ID: &str = "dynamic_agent_client";
 const AGENT_NAME_HINT: &str = "Vanora";
-const AUTHORIZE_URL: &str = "https://auth.openai.com/api/accounts/authorize";
-const TOKEN_URL: &str = "https://auth.openai.com/api/accounts/oauth/token";
-const RESOURCE: &str = "https://api.openai.com/v1";
 const CALLBACK_PORT: u16 = 1455;
 const CALLBACK_PATH: &str = "/auth/callback";
 const REDIRECT_URI: &str = "http://127.0.0.1:1455/auth/callback";
@@ -76,7 +74,7 @@ pub(super) async fn login(interaction: &LoginInteraction, options: &LoginOptions
         "Exchanging authorization code for tokens...",
     ));
     exchange_code(
-        TOKEN_URL,
+        &endpoints::openai_oauth_token_url(),
         &code,
         &pkce.verifier,
         &issued_client_id,
@@ -86,14 +84,15 @@ pub(super) async fn login(interaction: &LoginInteraction, options: &LoginOptions
 }
 
 fn authorization_url(challenge: &str, state: &str, nonce: &str, host_id: &str) -> String {
-    let mut url = Url::parse(AUTHORIZE_URL).expect("OpenAI authorize URL is valid");
+    let mut url = Url::parse(&endpoints::openai_oauth_authorize_url())
+        .expect("OpenAI authorize URL is valid");
     url.query_pairs_mut()
         .append_pair("client_id", DYNAMIC_CLIENT_ID)
         .append_pair("agent_name_hint", AGENT_NAME_HINT)
         .append_pair("ext_agent_host_id", host_id)
         .append_pair("response_type", "code")
         .append_pair("redirect_uri", REDIRECT_URI)
-        .append_pair("resource", RESOURCE)
+        .append_pair("resource", &endpoints::openai_oauth_resource())
         .append_pair("scope", SCOPE)
         .append_pair("state", state)
         .append_pair("code_challenge", challenge)
@@ -171,7 +170,7 @@ pub(super) async fn exchange_code(
             ("code", code.to_owned()),
             ("code_verifier", verifier.to_owned()),
             ("redirect_uri", REDIRECT_URI.to_owned()),
-            ("resource", RESOURCE.to_owned()),
+            ("resource", endpoints::openai_oauth_resource()),
         ],
         &[("accept", "application/json".to_owned())],
         interaction.cancellation(),
