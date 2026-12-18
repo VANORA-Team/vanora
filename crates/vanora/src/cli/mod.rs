@@ -20,8 +20,8 @@ use crate::runtime::{
     ModelConfig, PermissionDecision, PermissionMode, PlanDecision, PromptTemplates, ProviderApi,
     RawImageContent, RunConfig, SessionId, SessionStore, SkillCatalog,
     TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel, ThinkingSelection,
-    ToolExecutionMode, VanoraSettings, authenticated_provider_ids, login_providers,
-    notify_task_completion,
+    ToolExecutionMode, VanoraSettings, authenticated_provider_ids, environment_limit_from,
+    login_providers, notify_task_completion,
     plugins::{PluginLoadConfig, PluginManager, load_plugins},
     search_session_history,
 };
@@ -1328,13 +1328,75 @@ impl TextPromptOutput {
     }
 }
 
-fn load_cli_images(paths: &[PathBuf]) -> Result<Vec<RawImageContent>> {
-    const MAX_IMAGES: usize = 16;
-    const MAX_IMAGE_SOURCE_BYTES: u64 = 32 * 1024 * 1024;
-    const MAX_TOTAL_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
+/// Image limits for one headless prompt.
+///
+/// The compiled values match the historical CLI caps. Deployments can override
+/// them with `VANORA_MAX_PROMPT_IMAGES`, `VANORA_MAX_IMAGE_SOURCE_BYTES`, and
+/// `VANORA_MAX_TOTAL_IMAGE_SOURCE_BYTES`; the same limits apply to `--image`
+/// attachments and images found in `@file` arguments.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ImagePromptLimits {
+    max_images: usize,
+    max_source_bytes: u64,
+    max_total_source_bytes: u64,
+}
 
-    if paths.len() > MAX_IMAGES {
-        bail!("at most {MAX_IMAGES} images may be attached to one prompt");
+impl Default for ImagePromptLimits {
+    fn default() -> Self {
+        Self {
+            max_images: 16,
+            max_source_bytes: 32 * 1024 * 1024,
+            max_total_source_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+impl ImagePromptLimits {
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let defaults = Self::default();
+        Self {
+            max_images: usize::try_from(environment_limit_from(
+                &lookup,
+                "VANORA_MAX_PROMPT_IMAGES",
+                defaults.max_images as u64,
+            ))
+            .unwrap_or(defaults.max_images),
+            max_source_bytes: environment_limit_from(
+                &lookup,
+                "VANORA_MAX_IMAGE_SOURCE_BYTES",
+                defaults.max_source_bytes,
+            ),
+            max_total_source_bytes: environment_limit_from(
+                &lookup,
+                "VANORA_MAX_TOTAL_IMAGE_SOURCE_BYTES",
+                defaults.max_total_source_bytes,
+            ),
+        }
+    }
+
+    fn configured() -> Self {
+        Self::from_lookup(|key| env::var(key).ok())
+    }
+}
+
+/// Render a byte limit for an error message without losing a default's
+/// historical "32 MiB" wording for sub-MiB deployment overrides.
+fn format_byte_limit(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if bytes.is_multiple_of(MIB) {
+        format!("{} MiB", bytes / MIB)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
+fn load_cli_images(paths: &[PathBuf]) -> Result<Vec<RawImageContent>> {
+    let limits = ImagePromptLimits::configured();
+    if paths.len() > limits.max_images {
+        bail!(
+            "at most {} images may be attached to one prompt",
+            limits.max_images
+        );
     }
 
     let mut total_bytes = 0u64;
@@ -1345,26 +1407,37 @@ fn load_cli_images(paths: &[PathBuf]) -> Result<Vec<RawImageContent>> {
             .metadata()
             .with_context(|| format!("inspect image {}", path.display()))?
             .len();
-        if length > MAX_IMAGE_SOURCE_BYTES {
-            bail!("image {} exceeds the 32 MiB source limit", path.display());
+        if length > limits.max_source_bytes {
+            bail!(
+                "image {} exceeds the {} source limit",
+                path.display(),
+                format_byte_limit(limits.max_source_bytes)
+            );
         }
-        let remaining_total = MAX_TOTAL_SOURCE_BYTES.saturating_sub(total_bytes);
+        let remaining_total = limits.max_total_source_bytes.saturating_sub(total_bytes);
         if length > remaining_total {
-            bail!("attached images exceed the 64 MiB combined source limit");
+            bail!(
+                "attached images exceed the {} combined source limit",
+                format_byte_limit(limits.max_total_source_bytes)
+            );
         }
 
         let mut bytes = Vec::with_capacity(length as usize);
-        let read_limit = MAX_IMAGE_SOURCE_BYTES.min(remaining_total);
+        let read_limit = limits.max_source_bytes.min(remaining_total);
         file.take(read_limit + 1)
             .read_to_end(&mut bytes)
             .with_context(|| format!("read image {}", path.display()))?;
         if bytes.len() as u64 > read_limit {
-            if read_limit < MAX_IMAGE_SOURCE_BYTES {
-                bail!("attached images exceed the 64 MiB combined source limit");
+            if read_limit < limits.max_source_bytes {
+                bail!(
+                    "attached images exceed the {} combined source limit",
+                    format_byte_limit(limits.max_total_source_bytes)
+                );
             }
             bail!(
-                "image {} grew past the 32 MiB source limit while being read",
-                path.display()
+                "image {} grew past the {} source limit while being read",
+                path.display(),
+                format_byte_limit(limits.max_source_bytes)
             );
         }
         total_bytes = total_bytes.saturating_add(bytes.len() as u64);
@@ -2072,8 +2145,6 @@ struct PromptInput {
 
 const MAX_AT_FILE_TEXT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_AT_FILE_TOTAL_TEXT_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_AT_FILE_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_PROMPT_IMAGES: usize = 16;
 
 fn has_supported_image_signature(prefix: &[u8]) -> bool {
     prefix.starts_with(b"\x89PNG\r\n\x1a\n")
@@ -2093,6 +2164,7 @@ fn prepare_prompt_input(
 ) -> Result<PromptInput> {
     use std::fmt::Write as _;
 
+    let limits = ImagePromptLimits::configured();
     let mut file_arguments = Vec::new();
     let mut messages = Vec::new();
     for argument in arguments {
@@ -2129,11 +2201,11 @@ fn prepare_prompt_input(
         if declared_len == 0 {
             continue;
         }
-        if declared_len > MAX_AT_FILE_IMAGE_BYTES {
+        if declared_len > limits.max_source_bytes {
             bail!(
-                "@{} exceeds the {} MiB file limit",
+                "@{} exceeds the {} file limit",
                 path.display(),
-                MAX_AT_FILE_IMAGE_BYTES / (1024 * 1024)
+                format_byte_limit(limits.max_source_bytes)
             );
         }
 
@@ -2147,7 +2219,7 @@ fn prepare_prompt_input(
         }
         let looks_like_image = has_supported_image_signature(&prefix[..prefix_len]);
         let read_limit = if looks_like_image {
-            MAX_AT_FILE_IMAGE_BYTES
+            limits.max_source_bytes
         } else {
             MAX_AT_FILE_TEXT_BYTES
         };
@@ -2169,9 +2241,9 @@ fn prepare_prompt_input(
         if bytes.len() as u64 > read_limit {
             if looks_like_image {
                 bail!(
-                    "@{} grew past the {} MiB image limit while being read",
+                    "@{} grew past the {} image limit while being read",
                     path.display(),
-                    MAX_AT_FILE_IMAGE_BYTES / (1024 * 1024)
+                    format_byte_limit(limits.max_source_bytes)
                 );
             }
             bail!(
@@ -2212,8 +2284,11 @@ fn prepare_prompt_input(
                     path.display()
                 )
             })?;
-            if images.len() >= MAX_PROMPT_IMAGES {
-                bail!("at most {MAX_PROMPT_IMAGES} images may be attached to one prompt");
+            if images.len() >= limits.max_images {
+                bail!(
+                    "at most {} images may be attached to one prompt",
+                    limits.max_images
+                );
             }
             let _ = writeln!(file_text, "<file name=\"{}\"></file>", path.display());
             images.push(image);
@@ -2690,6 +2765,34 @@ mod tests {
         assert!(empty.initial.is_none());
         assert!(empty.remaining.is_empty());
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn image_prompt_limits_keep_the_cli_defaults_and_follow_environment_overrides() {
+        let defaults = ImagePromptLimits::from_lookup(|_: &str| None);
+        assert_eq!(
+            defaults,
+            ImagePromptLimits {
+                max_images: 16,
+                max_source_bytes: 32 * 1024 * 1024,
+                max_total_source_bytes: 64 * 1024 * 1024,
+            }
+        );
+
+        let overridden = ImagePromptLimits::from_lookup(|key| match key {
+            "VANORA_MAX_PROMPT_IMAGES" => Some("2".to_owned()),
+            "VANORA_MAX_IMAGE_SOURCE_BYTES" => Some("1024".to_owned()),
+            "VANORA_MAX_TOTAL_IMAGE_SOURCE_BYTES" => Some("2048".to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            overridden,
+            ImagePromptLimits {
+                max_images: 2,
+                max_source_bytes: 1024,
+                max_total_source_bytes: 2048,
+            }
+        );
     }
 
     #[test]

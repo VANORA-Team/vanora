@@ -56,7 +56,7 @@ impl ImagePreview {
         let Some(encoded) = image.get("data").and_then(Value::as_str) else {
             return invalid_data();
         };
-        if encoded.len() > MAX_IMAGE_BASE64_BYTES {
+        if encoded.len() > TranscriptSizeLimits::configured().image_base64_bytes {
             return Self::notice(format!(
                 "[Image preview skipped: {safe_mime_type} payload is too large.]"
             ));
@@ -186,11 +186,12 @@ fn encode_preview_raster(decoded: image::DynamicImage, edge: u32) -> Option<Arc<
 }
 
 fn decode_image_preview(bytes: &[u8], format: ImageFormat) -> Option<image::DynamicImage> {
+    let limits_config = TranscriptSizeLimits::configured();
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_IMAGE_DECODED_BYTES);
+    limits.max_image_width = Some(limits_config.image_dimension);
+    limits.max_image_height = Some(limits_config.image_dimension);
+    limits.max_alloc = Some(limits_config.image_decoded_bytes);
     reader.limits(limits);
     reader.decode().ok()
 }
@@ -268,17 +269,18 @@ pub(crate) fn load_prompt_image(argument: &str) -> Result<(RawImageContent, Stri
 }
 
 pub(crate) fn read_prompt_image_file(path: &Path) -> Result<Vec<u8>> {
+    let raw_limit = max_prompt_image_raw_bytes();
     let mut reader = File::open(path)
         .with_context(|| format!("open {}", path.display()))?
-        .take((MAX_PROMPT_IMAGE_RAW_BYTES as u64).saturating_add(1));
+        .take((raw_limit as u64).saturating_add(1));
     let mut bytes = Vec::new();
     reader
         .read_to_end(&mut bytes)
         .with_context(|| format!("read {}", path.display()))?;
-    if bytes.len() > MAX_PROMPT_IMAGE_RAW_BYTES {
+    if bytes.len() > raw_limit {
         bail!(
             "image file exceeds the {} MiB attachment limit",
-            MAX_PROMPT_IMAGE_RAW_BYTES / (1024 * 1024)
+            raw_limit / (1024 * 1024)
         );
     }
     if bytes.is_empty() {

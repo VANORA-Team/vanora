@@ -668,9 +668,10 @@ pub(crate) fn count_output_newlines(output: &str) -> usize {
 /// `newlines` is the number of `\n` bytes in `output`, tracked as the deltas arrive, so the check
 /// costs a comparison instead of a walk over up to `MAX_TOOL_OUTPUT_UPDATE_BYTES` on every delta.
 pub(crate) fn trim_tool_output_tail(output: &mut String, newlines: &mut usize) -> bool {
+    let limits = TranscriptSizeLimits::configured();
     let mut removed_output = false;
-    if output.len() > MAX_TOOL_OUTPUT_UPDATE_BYTES {
-        let mut start = output.len() - MAX_TOOL_OUTPUT_UPDATE_BYTES;
+    if output.len() > limits.tool_output_update_bytes {
+        let mut start = output.len() - limits.tool_output_update_bytes;
         while !output.is_char_boundary(start) {
             start += 1;
         }
@@ -683,7 +684,7 @@ pub(crate) fn trim_tool_output_tail(output: &mut String, newlines: &mut usize) -
     }
 
     let excess_lines =
-        tool_output_line_count(output, *newlines).saturating_sub(MAX_TOOL_OUTPUT_UPDATE_LINES);
+        tool_output_line_count(output, *newlines).saturating_sub(limits.tool_output_update_lines);
     if excess_lines > 0 {
         let mut start = 0;
         let mut removed_newlines = 0usize;

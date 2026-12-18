@@ -292,7 +292,7 @@ pub use session_tree::{
 pub(crate) use settings::read_user_settings_value;
 pub use settings::{
     CompactionModelOverride, DEFAULT_HTTP_IDLE_TIMEOUT_MS, ProviderRetrySettings, VanoraSettings,
-    clear_enabled_models, clear_enabled_models_at, edit_settings_value_at,
+    clear_enabled_models, clear_enabled_models_at, edit_settings_value_at, environment_limit_from,
     format_http_idle_timeout, http_idle_timeout_at, image_auto_resize_default_at,
     persist_anthropic_extra_usage_warning_at, persist_enabled_models, persist_enabled_models_at,
     persist_http_idle_timeout_at, persist_install_telemetry_at, persist_model_thinking_level_at,

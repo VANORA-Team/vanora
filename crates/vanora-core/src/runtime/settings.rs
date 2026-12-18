@@ -24,6 +24,23 @@ const SETTINGS_BOM: &str = "\u{feff}";
 /// Pi's default HTTP header or body idle timeout.
 pub const DEFAULT_HTTP_IDLE_TIMEOUT_MS: u64 = 300_000;
 
+/// Resolve a deployment-owned positive limit from an environment lookup.
+///
+/// Deployments set these variables to fit guards and timeouts to their own
+/// hosts without rebuilding Vanora. The compiled value stays in effect when
+/// the variable is unset, empty, malformed, or zero: zero would otherwise
+/// disable a size guard or turn a timeout into an immediate failure.
+pub fn environment_limit_from(
+    lookup: impl Fn(&str) -> Option<String>,
+    key: &str,
+    default: u64,
+) -> u64 {
+    lookup(key)
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
 /// Provider HTTP retry and timeout overrides from `retry.provider`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ProviderRetrySettings {
@@ -2811,6 +2828,27 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&path)?, original);
         Ok(())
+    }
+
+    #[test]
+    fn environment_limits_accept_positive_overrides_and_keep_defaults_otherwise() {
+        let lookup = |key: &str| (key == "VANORA_TEST_LIMIT").then(|| "42".to_owned());
+        assert_eq!(environment_limit_from(lookup, "VANORA_TEST_LIMIT", 7), 42);
+        assert_eq!(
+            environment_limit_from(|_: &str| Some(" 42 ".to_owned()), "VANORA_TEST_LIMIT", 7),
+            42
+        );
+        assert_eq!(
+            environment_limit_from(|_: &str| None, "VANORA_TEST_LIMIT", 7),
+            7
+        );
+        for invalid in ["", "0", "00", "-1", "1.5", "many"] {
+            assert_eq!(
+                environment_limit_from(|_: &str| Some(invalid.to_owned()), "VANORA_TEST_LIMIT", 7),
+                7,
+                "invalid value: {invalid:?}"
+            );
+        }
     }
 
     #[test]

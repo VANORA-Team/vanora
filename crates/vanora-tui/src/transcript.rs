@@ -1,6 +1,7 @@
 //! The transcript document: its text, markers, tool details and render cache.
 
 use super::*;
+use vanora_core::runtime::environment_limit_from;
 
 mod assistant_text;
 mod block_parse;
@@ -158,10 +159,89 @@ pub(crate) const MAX_TOOL_OUTPUT_UPDATE_LINES: usize = 2_000;
 pub(crate) const MAX_IMAGE_BASE64_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_DECODED_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const MAX_IMAGE_DIMENSION: u32 = 16_384;
-pub(crate) const TOOL_IMAGE_THUMBNAIL_WIDTH: u32 = 36;
+
+const MAX_TOOL_OUTPUT_UPDATE_BYTES_ENV: &str = "VANORA_TUI_MAX_TOOL_OUTPUT_UPDATE_BYTES";
+const MAX_TOOL_OUTPUT_UPDATE_LINES_ENV: &str = "VANORA_TUI_MAX_TOOL_OUTPUT_UPDATE_LINES";
+const MAX_IMAGE_BASE64_BYTES_ENV: &str = "VANORA_TUI_MAX_IMAGE_BASE64_BYTES";
+const MAX_IMAGE_DECODED_BYTES_ENV: &str = "VANORA_TUI_MAX_IMAGE_DECODED_BYTES";
+const MAX_IMAGE_DIMENSION_ENV: &str = "VANORA_TUI_MAX_IMAGE_DIMENSION";
+
+/// Deployment overrides for the transcript's streaming and image size guards.
+///
+/// The compiled constants stay in effect when a variable is absent, malformed,
+/// or zero. Resolving them once keeps the per-delta tool output trim off the
+/// environment lookup path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TranscriptSizeLimits {
+    pub(crate) tool_output_update_bytes: usize,
+    pub(crate) tool_output_update_lines: usize,
+    pub(crate) image_base64_bytes: usize,
+    pub(crate) image_decoded_bytes: u64,
+    pub(crate) image_dimension: u32,
+}
+
+impl Default for TranscriptSizeLimits {
+    fn default() -> Self {
+        Self {
+            tool_output_update_bytes: MAX_TOOL_OUTPUT_UPDATE_BYTES,
+            tool_output_update_lines: MAX_TOOL_OUTPUT_UPDATE_LINES,
+            image_base64_bytes: MAX_IMAGE_BASE64_BYTES,
+            image_decoded_bytes: MAX_IMAGE_DECODED_BYTES,
+            image_dimension: MAX_IMAGE_DIMENSION,
+        }
+    }
+}
+
+impl TranscriptSizeLimits {
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let defaults = Self::default();
+        Self {
+            tool_output_update_bytes: usize::try_from(environment_limit_from(
+                &lookup,
+                MAX_TOOL_OUTPUT_UPDATE_BYTES_ENV,
+                defaults.tool_output_update_bytes as u64,
+            ))
+            .unwrap_or(defaults.tool_output_update_bytes),
+            tool_output_update_lines: usize::try_from(environment_limit_from(
+                &lookup,
+                MAX_TOOL_OUTPUT_UPDATE_LINES_ENV,
+                defaults.tool_output_update_lines as u64,
+            ))
+            .unwrap_or(defaults.tool_output_update_lines),
+            image_base64_bytes: usize::try_from(environment_limit_from(
+                &lookup,
+                MAX_IMAGE_BASE64_BYTES_ENV,
+                defaults.image_base64_bytes as u64,
+            ))
+            .unwrap_or(defaults.image_base64_bytes),
+            image_decoded_bytes: environment_limit_from(
+                &lookup,
+                MAX_IMAGE_DECODED_BYTES_ENV,
+                defaults.image_decoded_bytes,
+            ),
+            image_dimension: u32::try_from(environment_limit_from(
+                &lookup,
+                MAX_IMAGE_DIMENSION_ENV,
+                u64::from(defaults.image_dimension),
+            ))
+            .unwrap_or(defaults.image_dimension),
+        }
+    }
+
+    pub(crate) fn configured() -> Self {
+        static CONFIGURED: OnceLock<TranscriptSizeLimits> = OnceLock::new();
+        *CONFIGURED.get_or_init(|| Self::from_lookup(|key| std::env::var(key).ok()))
+    }
+}
+
+/// The raw attachment size that corresponds to the configured base64 limit.
+pub(crate) fn max_prompt_image_raw_bytes() -> usize {
+    (TranscriptSizeLimits::configured().image_base64_bytes / 4).saturating_mul(3)
+}
+
 pub(crate) const MAX_PROMPT_IMAGES: usize = 3;
-const MAX_PROMPT_IMAGE_RAW_BYTES: usize = (MAX_IMAGE_BASE64_BYTES / 4) * 3;
 pub(crate) const MAX_PROMPT_IMAGE_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const TOOL_IMAGE_THUMBNAIL_WIDTH: u32 = 36;
 pub(crate) const MAX_TUI_RPC_CORRELATION_ID_BYTES: usize = 128;
 
 impl Deref for Transcript {
@@ -169,5 +249,46 @@ impl Deref for Transcript {
 
     fn deref(&self) -> &Self::Target {
         &self.text
+    }
+}
+
+#[cfg(test)]
+mod limits_tests {
+    use super::*;
+
+    /// The compiled caps remain the transcript guards, and each deployment
+    /// variable reaches only its matching limit.
+    #[test]
+    fn transcript_size_limits_default_to_the_built_in_caps_and_follow_overrides() {
+        let defaults = TranscriptSizeLimits::from_lookup(|_: &str| None);
+        assert_eq!(
+            defaults,
+            TranscriptSizeLimits {
+                tool_output_update_bytes: MAX_TOOL_OUTPUT_UPDATE_BYTES,
+                tool_output_update_lines: MAX_TOOL_OUTPUT_UPDATE_LINES,
+                image_base64_bytes: MAX_IMAGE_BASE64_BYTES,
+                image_decoded_bytes: MAX_IMAGE_DECODED_BYTES,
+                image_dimension: MAX_IMAGE_DIMENSION,
+            }
+        );
+
+        let overridden = TranscriptSizeLimits::from_lookup(|key| match key {
+            MAX_TOOL_OUTPUT_UPDATE_BYTES_ENV => Some("4096".to_owned()),
+            MAX_TOOL_OUTPUT_UPDATE_LINES_ENV => Some("100".to_owned()),
+            MAX_IMAGE_BASE64_BYTES_ENV => Some("2048".to_owned()),
+            MAX_IMAGE_DECODED_BYTES_ENV => Some("8192".to_owned()),
+            MAX_IMAGE_DIMENSION_ENV => Some("512".to_owned()),
+            _ => None,
+        });
+        assert_eq!(
+            overridden,
+            TranscriptSizeLimits {
+                tool_output_update_bytes: 4_096,
+                tool_output_update_lines: 100,
+                image_base64_bytes: 2_048,
+                image_decoded_bytes: 8_192,
+                image_dimension: 512,
+            }
+        );
     }
 }

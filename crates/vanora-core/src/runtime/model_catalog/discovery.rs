@@ -23,6 +23,10 @@ use super::{
 pub const DEFAULT_REMOTE_CATALOG_URL: &str = "https://pi.dev";
 pub const REMOTE_CATALOG_REFRESH_INTERVAL_MS: u64 = 4 * 60 * 60 * 1_000;
 pub const REMOTE_CATALOG_REQUEST_TIMEOUT_MS: u64 = 4_000;
+/// Deployment override for [`REMOTE_CATALOG_REFRESH_INTERVAL_MS`].
+const REMOTE_CATALOG_REFRESH_INTERVAL_ENV: &str = "VANORA_MODEL_CATALOG_REFRESH_INTERVAL_MS";
+/// Deployment override for [`REMOTE_CATALOG_REQUEST_TIMEOUT_MS`].
+const REMOTE_CATALOG_REQUEST_TIMEOUT_ENV: &str = "VANORA_MODEL_CATALOG_REQUEST_TIMEOUT_MS";
 const REMOTE_CATALOG_TYPES: &str = "chat,image,classifier";
 const BUNDLED_CATALOG_MANIFEST: &str = include_str!("pi-catalog-manifest.json");
 
@@ -185,15 +189,41 @@ pub struct RemoteCatalogRefreshOptions {
     pub local_generated_at_ms: u64,
     pub allow_network: bool,
     pub force: bool,
+    /// How long a provider catalog check stays fresh, in milliseconds.
+    ///
+    /// Defaults to [`REMOTE_CATALOG_REFRESH_INTERVAL_MS`]; deployments can
+    /// override it with `VANORA_MODEL_CATALOG_REFRESH_INTERVAL_MS`.
+    pub refresh_interval_ms: u64,
+    /// Timeout for one provider catalog HTTP request, in milliseconds.
+    ///
+    /// Defaults to [`REMOTE_CATALOG_REQUEST_TIMEOUT_MS`]; deployments can
+    /// override it with `VANORA_MODEL_CATALOG_REQUEST_TIMEOUT_MS`.
+    pub request_timeout_ms: u64,
 }
 
-impl Default for RemoteCatalogRefreshOptions {
-    fn default() -> Self {
+impl RemoteCatalogRefreshOptions {
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         Self {
             local_generated_at_ms: bundled_catalog_last_modified_ms(),
             allow_network: true,
             force: false,
+            refresh_interval_ms: crate::runtime::settings::environment_limit_from(
+                &lookup,
+                REMOTE_CATALOG_REFRESH_INTERVAL_ENV,
+                REMOTE_CATALOG_REFRESH_INTERVAL_MS,
+            ),
+            request_timeout_ms: crate::runtime::settings::environment_limit_from(
+                &lookup,
+                REMOTE_CATALOG_REQUEST_TIMEOUT_ENV,
+                REMOTE_CATALOG_REQUEST_TIMEOUT_MS,
+            ),
         }
+    }
+}
+
+impl Default for RemoteCatalogRefreshOptions {
+    fn default() -> Self {
+        Self::from_lookup(|key| std::env::var(key).ok())
     }
 }
 
@@ -221,7 +251,6 @@ impl RemoteModelCatalogClient {
         base_url.set_query(None);
         base_url.set_fragment(None);
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(REMOTE_CATALOG_REQUEST_TIMEOUT_MS))
             .build()
             .context("create model catalog HTTP client")?;
         Ok(Self {
@@ -268,7 +297,7 @@ impl RemoteModelCatalogClient {
             && stored.is_some_and(|cache| {
                 cache.checked_at.is_some_and(|checked_at| {
                     cache.last_modified.is_some()
-                        && now.saturating_sub(checked_at) < REMOTE_CATALOG_REFRESH_INTERVAL_MS
+                        && now.saturating_sub(checked_at) < options.refresh_interval_ms
                 })
             })
         {
@@ -299,6 +328,7 @@ impl RemoteModelCatalogClient {
         let mut request = self
             .client
             .get(url)
+            .timeout(Duration::from_millis(options.request_timeout_ms))
             .header(reqwest::header::ACCEPT, "application/json")
             .header(
                 reqwest::header::USER_AGENT,
@@ -1013,8 +1043,109 @@ fn parse_calendar_date_ms(year: i64, month: i64, day: i64, time: &str) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_provider_catalog, parse_remote_model_catalog_cache};
+    use super::{
+        REMOTE_CATALOG_REFRESH_INTERVAL_ENV, REMOTE_CATALOG_REFRESH_INTERVAL_MS,
+        REMOTE_CATALOG_REQUEST_TIMEOUT_ENV, REMOTE_CATALOG_REQUEST_TIMEOUT_MS,
+        RemoteCatalogRefreshOptions, RemoteCatalogRefreshState, RemoteModelCatalogCache,
+        RemoteModelCatalogClient, parse_provider_catalog, parse_remote_model_catalog_cache,
+    };
     use serde_json::json;
+
+    /// Deployment overrides reach the options defaults, while the published
+    /// constants remain the values used when no override is present.
+    #[test]
+    fn refresh_options_default_to_the_built_in_limits_and_follow_overrides() {
+        let defaults = RemoteCatalogRefreshOptions::from_lookup(|_: &str| None);
+        assert_eq!(
+            defaults.refresh_interval_ms,
+            REMOTE_CATALOG_REFRESH_INTERVAL_MS
+        );
+        assert_eq!(
+            defaults.request_timeout_ms,
+            REMOTE_CATALOG_REQUEST_TIMEOUT_MS
+        );
+
+        let overridden = RemoteCatalogRefreshOptions::from_lookup(|key| match key {
+            REMOTE_CATALOG_REFRESH_INTERVAL_ENV => Some("60000".to_owned()),
+            REMOTE_CATALOG_REQUEST_TIMEOUT_ENV => Some("250".to_owned()),
+            _ => None,
+        });
+        assert_eq!(overridden.refresh_interval_ms, 60_000);
+        assert_eq!(overridden.request_timeout_ms, 250);
+    }
+
+    /// A shorter refresh window must turn a stored catalog that the default
+    /// window would reuse into a network refresh.
+    #[tokio::test]
+    async fn refresh_interval_controls_reuse_of_a_stored_catalog() {
+        let stored = RemoteModelCatalogCache {
+            last_modified: Some(1),
+            checked_at: Some(1),
+            ..RemoteModelCatalogCache::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the test catalog listener");
+        let address = listener.local_addr().expect("read the test address");
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let client = RemoteModelCatalogClient::new(&format!("http://{address}"))
+            .expect("the test catalog URL is valid");
+        let mut options = RemoteCatalogRefreshOptions::from_lookup(|_: &str| None);
+
+        options.refresh_interval_ms = u64::MAX;
+        let refresh = client
+            .refresh_provider("example", Some(&stored), options)
+            .await
+            .expect("a fresh catalog needs no network request");
+        assert_eq!(refresh.state, RemoteCatalogRefreshState::Cached);
+
+        options.refresh_interval_ms = 1;
+        assert!(
+            client
+                .refresh_provider("example", Some(&stored), options)
+                .await
+                .is_err(),
+            "a stale catalog must attempt the test server"
+        );
+        server.abort();
+    }
+
+    /// The per-request timeout must bound a catalog server that accepts the
+    /// connection but never sends response headers.
+    #[tokio::test]
+    async fn request_timeout_bounds_a_stalled_catalog_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the stalled catalog listener");
+        let address = listener.local_addr().expect("read the test address");
+        let server = tokio::spawn(async move {
+            let mut streams = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                streams.push(stream);
+            }
+        });
+        let client = RemoteModelCatalogClient::new(&format!("http://{address}"))
+            .expect("the test catalog URL is valid");
+        let options = RemoteCatalogRefreshOptions {
+            request_timeout_ms: 10,
+            ..RemoteCatalogRefreshOptions::from_lookup(|_: &str| None)
+        };
+
+        let refresh = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.refresh_provider("example", None, options),
+        )
+        .await;
+        server.abort();
+        assert!(
+            matches!(refresh, Ok(Err(_))),
+            "the configured request timeout must end the stalled request"
+        );
+    }
 
     // Unlike the Vanora account cache, the shared store reads both serialized
     // ModelRecords and flat Pi entries. Both must restore the same chat features.

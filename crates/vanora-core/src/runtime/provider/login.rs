@@ -414,11 +414,8 @@ async fn api_key_credential(provider_id: &str, interaction: &LoginInteraction) -
         "cloudflare-workers-ai" => cloudflare_api_key(interaction, false).await,
         "google-vertex" => vertex_api_key(interaction).await,
         super::llama_cpp::ID => {
-            use super::llama_cpp::{DEFAULT_SERVER, Router, server_url};
-            let default = std::env::var("LLAMA_BASE_URL")
-                .ok()
-                .filter(|url| !url.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_SERVER.to_owned());
+            use super::llama_cpp::{Router, default_server, server_url};
+            let default = default_server();
             let url = interaction
                 .prompt(LoginPrompt::text_with_placeholder(
                     "llama.cpp server URL",

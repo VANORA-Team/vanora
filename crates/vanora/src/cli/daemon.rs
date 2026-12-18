@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use crate::runtime::daemon::DaemonEndpoint;
+use crate::runtime::environment_limit_from;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -45,6 +46,55 @@ const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(15);
 // HTTPS connections and workers each have a 30-second shutdown grace period.
 const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(65);
 const DAEMON_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const DAEMON_START_TIMEOUT_ENV: &str = "VANORA_DAEMON_START_TIMEOUT_MS";
+const DAEMON_STOP_TIMEOUT_ENV: &str = "VANORA_DAEMON_STOP_TIMEOUT_MS";
+const DAEMON_POLL_INTERVAL_ENV: &str = "VANORA_DAEMON_POLL_INTERVAL_MS";
+
+/// Lifecycle waits for the detached server.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DaemonTimings {
+    start: Duration,
+    stop: Duration,
+    poll: Duration,
+}
+
+impl DaemonTimings {
+    /// Resolve the deployment overrides, keeping the compiled defaults when a
+    /// variable is absent, malformed, or zero.
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        Self {
+            start: Duration::from_millis(environment_limit_from(
+                &lookup,
+                DAEMON_START_TIMEOUT_ENV,
+                DAEMON_START_TIMEOUT.as_millis() as u64,
+            )),
+            stop: Duration::from_millis(environment_limit_from(
+                &lookup,
+                DAEMON_STOP_TIMEOUT_ENV,
+                DAEMON_STOP_TIMEOUT.as_millis() as u64,
+            )),
+            poll: Duration::from_millis(environment_limit_from(
+                &lookup,
+                DAEMON_POLL_INTERVAL_ENV,
+                DAEMON_POLL_INTERVAL.as_millis() as u64,
+            )),
+        }
+    }
+
+    fn configured() -> Self {
+        Self::from_lookup(|key| env::var(key).ok())
+    }
+}
+
+/// Render a configured wait for the lifecycle error messages. Whole seconds
+/// keep the historical wording; sub-second overrides stay readable.
+fn describe_timeout(timeout: Duration) -> String {
+    if timeout.subsec_millis() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
 
 pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<ExitCode> {
     let path = crate::runtime::daemon::daemon_file_path()?;
@@ -133,7 +183,8 @@ pub(crate) async fn start_daemon(
     let mut child = crate::runtime::daemon::spawn_detached(&mut command)
         .with_context(|| format!("start the Vanora daemon; its log is {}", log_path.display()))?;
 
-    let deadline = Instant::now() + DAEMON_START_TIMEOUT;
+    let timings = DaemonTimings::configured();
+    let deadline = Instant::now() + timings.start;
     loop {
         if live_daemon_endpoint(path)?.is_some_and(|endpoint| endpoint.pid == child.id()) {
             return Ok(());
@@ -157,13 +208,13 @@ pub(crate) async fn start_daemon(
                 crate::runtime::daemon::remove_daemon_endpoint(path)?;
             }
             bail!(
-                "the Vanora daemon did not publish {} within {}s; see {}",
+                "the Vanora daemon did not publish {} within {}; see {}",
                 path.display(),
-                DAEMON_START_TIMEOUT.as_secs(),
+                describe_timeout(timings.start),
                 log_path.display()
             );
         }
-        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+        tokio::time::sleep(timings.poll).await;
     }
 }
 
@@ -183,7 +234,8 @@ pub(crate) async fn stop_daemon(path: &Path) -> Result<ExitCode> {
 
 async fn stop_running_daemon(path: &Path, endpoint: &DaemonEndpoint) -> Result<()> {
     crate::runtime::daemon::terminate_process(endpoint.pid)?;
-    let deadline = Instant::now() + DAEMON_STOP_TIMEOUT;
+    let timings = DaemonTimings::configured();
+    let deadline = Instant::now() + timings.stop;
     while let Some(published) = crate::runtime::daemon::read_daemon_endpoint(path)? {
         anyhow::ensure!(
             published == *endpoint,
@@ -194,12 +246,12 @@ async fn stop_running_daemon(path: &Path, endpoint: &DaemonEndpoint) -> Result<(
         }
         if Instant::now() >= deadline {
             bail!(
-                "the Vanora daemon (pid {}) did not exit within {}s of the stop request",
+                "the Vanora daemon (pid {}) did not exit within {} of the stop request",
                 endpoint.pid,
-                DAEMON_STOP_TIMEOUT.as_secs()
+                describe_timeout(timings.stop)
             );
         }
-        tokio::time::sleep(DAEMON_POLL_INTERVAL).await;
+        tokio::time::sleep(timings.poll).await;
     }
     Ok(())
 }
@@ -350,6 +402,26 @@ impl Drop for DaemonEndpointFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deployments can stretch or shorten lifecycle waits, while the compiled
+    /// values remain the defaults for every unset variable.
+    #[test]
+    fn daemon_timings_default_to_the_process_lifetime_and_follow_overrides() {
+        let defaults = DaemonTimings::from_lookup(|_: &str| None);
+        assert_eq!(defaults.start, DAEMON_START_TIMEOUT);
+        assert_eq!(defaults.stop, DAEMON_STOP_TIMEOUT);
+        assert_eq!(defaults.poll, DAEMON_POLL_INTERVAL);
+
+        let overrides = DaemonTimings::from_lookup(|key| match key {
+            DAEMON_START_TIMEOUT_ENV => Some("1200".to_owned()),
+            DAEMON_STOP_TIMEOUT_ENV => Some("2400".to_owned()),
+            DAEMON_POLL_INTERVAL_ENV => Some("25".to_owned()),
+            _ => None,
+        });
+        assert_eq!(overrides.start, Duration::from_millis(1_200));
+        assert_eq!(overrides.stop, Duration::from_millis(2_400));
+        assert_eq!(overrides.poll, Duration::from_millis(25));
+    }
 
     #[test]
     fn a_guard_never_deletes_a_successors_endpoint_file() {

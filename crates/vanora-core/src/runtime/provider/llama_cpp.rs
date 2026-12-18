@@ -19,6 +19,22 @@ use crate::runtime::{
 
 pub(crate) const ID: &str = "llama.cpp";
 pub(crate) const DEFAULT_SERVER: &str = "http://127.0.0.1:9931";
+/// Deployment override for the router URL used when nothing is stored or passed.
+const DEFAULT_SERVER_ENV: &str = "LLAMA_BASE_URL";
+
+/// The llama.cpp router URL to suggest when none is stored or passed.
+///
+/// `LLAMA_BASE_URL` is the established deployment setting for the router, so
+/// it also supplies the suggested default server and port.
+pub(crate) fn default_server() -> String {
+    default_server_from(|key| std::env::var(key).ok())
+}
+
+fn default_server_from(lookup: impl Fn(&str) -> Option<String>) -> String {
+    lookup(DEFAULT_SERVER_ENV)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_SERVER.to_owned())
+}
 
 pub(crate) fn server_url(value: &str) -> Result<String> {
     let mut url = Url::parse(value.trim()).context("invalid llama.cpp server URL")?;
@@ -346,5 +362,26 @@ impl<'a> Router<'a> {
             raw_typed_models: catalog.raw_typed_models,
             ..Default::default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_SERVER, default_server_from};
+
+    /// `LLAMA_BASE_URL` also supplies the server a deployment suggests when
+    /// the user has not configured one, and the loopback URL remains the
+    /// default when the variable is absent or empty.
+    #[test]
+    fn default_server_follows_the_environment_and_keeps_the_loopback_default() {
+        assert_eq!(default_server_from(|_: &str| None), DEFAULT_SERVER);
+        assert_eq!(
+            default_server_from(|_: &str| Some("http://localhost:8080".to_owned())),
+            "http://localhost:8080"
+        );
+        assert_eq!(
+            default_server_from(|_: &str| Some("   ".to_owned())),
+            DEFAULT_SERVER
+        );
     }
 }
