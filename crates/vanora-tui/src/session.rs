@@ -5,6 +5,7 @@ use super::*;
 use tokio::io::AsyncReadExt;
 use vanora_core::protocol::MAX_SESSION_IMPORT_BYTES;
 use vanora_core::runtime::ImageContent;
+use vanora_core::runtime::ModelResolution;
 
 pub(crate) fn load_local_mcp_config(
     workspace: &Path,
@@ -582,6 +583,9 @@ pub(crate) struct LoadedLocalSession {
     pub(crate) provider: ProviderKind,
     pub(crate) api: Option<ProviderApi>,
     pub(crate) model: String,
+    /// The current model substituted for one the session recorded when it was
+    /// no longer in the catalog.
+    pub(crate) model_resolution: Option<ModelResolution>,
 }
 
 impl LocalSessionMode {
@@ -653,7 +657,9 @@ impl LocalSessionMode {
         let settings = self.settings_for_workspace(&workspace).await?;
         let mut config = settings.run_config();
         config.thinking_selection = ThinkingSelection::Unspecified;
-        let config = vanora_core::runtime::restore_session_run_config(&config, &snapshot).await?;
+        let (config, model_resolution) =
+            vanora_core::runtime::restore_session_run_config_with_resolution(&config, &snapshot)
+                .await?;
 
         tokio::task::spawn_blocking(move || {
             let (provider, api, model) =
@@ -679,6 +685,7 @@ impl LocalSessionMode {
                 transcript,
                 anchor_at,
                 prompts,
+                model_resolution,
             })
         })
         .await?
@@ -948,6 +955,7 @@ impl SessionMode {
     ) -> Result<Tab> {
         match self {
             Self::Local(local) => {
+                let model_resolution = loaded.model_resolution.clone();
                 let mut tab = Tab::new(NewTabParams {
                     id,
                     session: loaded.session,
@@ -969,6 +977,18 @@ impl SessionMode {
                     .merge_history_after_header_at(loaded.transcript, loaded.anchor_at);
                 for prompt in loaded.prompts {
                     tab.app.add_prompt_history(&prompt);
+                }
+                if let Some(ModelResolution::Fallback {
+                    requested,
+                    resolved,
+                }) = model_resolution
+                {
+                    tab.app.append_transcript_notice(
+                        "warning",
+                        format!(
+                            "Model {requested} is no longer available; continuing with {resolved}"
+                        ),
+                    );
                 }
                 Ok(tab)
             }

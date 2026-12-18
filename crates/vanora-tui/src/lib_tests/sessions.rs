@@ -3792,3 +3792,51 @@ fn session_tree_no_tools_filter_hides_real_formatted_tool_entries() {
     let no_tools_ids = ids(&flatten_session_tree(&state));
     assert_eq!(no_tools_ids, vec![user_id, call_id, assistant_id]);
 }
+
+#[tokio::test]
+async fn resuming_a_session_with_a_removed_model_reports_the_fallback() {
+    widgets::init_test_theme();
+    let workspace = tempfile::tempdir().unwrap();
+    let store = SessionStore::project(workspace.path());
+    let session = store
+        .create(vanora_core::runtime::SessionMetadata::new(json!({
+            "provider": "openai",
+            "api": "openai-responses",
+            "model": "gpt-removed-model",
+            "cwd": workspace.path(),
+        })))
+        .unwrap();
+    let mode = local_session_mode(workspace.path(), &store, "gpt-4.1-mini");
+
+    let loaded = mode
+        .load_resumed_session(SessionResumeTarget::Id(session.id), None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        loaded.model_resolution,
+        Some(vanora_core::runtime::ModelResolution::Fallback {
+            requested: "gpt-removed-model".to_owned(),
+            resolved: "gpt-4.1-mini".to_owned(),
+        })
+    );
+    assert_eq!(loaded.session.model_info().unwrap()["id"], "gpt-4.1-mini");
+
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let mut tabs = vec![test_tab(1)];
+    let (mut active, mut next) = (0, 2);
+    place_loaded_resume(
+        &mut tabs,
+        &mut active,
+        &mut next,
+        &mode,
+        &event_tx,
+        1,
+        Ok(loaded),
+    );
+
+    let text = &tabs[active].app.transcript.text;
+    assert!(text.contains("gpt-removed-model"), "{text:?}");
+    assert!(text.contains("gpt-4.1-mini"), "{text:?}");
+    assert!(text.contains("no longer available"), "{text:?}");
+}
