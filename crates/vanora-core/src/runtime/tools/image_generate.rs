@@ -29,7 +29,10 @@ struct Request {
     quality: Option<String>,
 }
 
-async fn resolve_model(config: &SubagentConfig, id: &str) -> Result<(ImagesModel, String)> {
+async fn resolve_model(
+    config: &SubagentConfig,
+    requested: Option<&str>,
+) -> Result<(ImagesModel, String)> {
     // The session's generic credential belongs only to the active provider.
     let active = config.provider.id() == VANORA_PROVIDER_ID;
     let (kind, key) = if active {
@@ -54,18 +57,21 @@ async fn resolve_model(config: &SubagentConfig, id: &str) -> Result<(ImagesModel
         "Sign in with /login vanora or set VANORA_DEV_API_KEY to generate images"
     );
     let models = vanora_image_models(Some(&auth.api_key));
-    let model = models
-        .iter()
-        .find(|model| model.id == id)
-        .with_context(|| {
-            let available = models
-                .iter()
-                .map(|m| m.id.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("Vanora image model {id:?} is unavailable. Available models: {available}")
-        })?;
+    let model = select_image_model(&models, requested)
+        .with_context(|| "This account has no available image model")?;
     Ok((model.clone(), auth.api_key))
+}
+
+/// Select the image model for one call. A requested id, like the catalog it
+/// comes from, is external data: one that is no longer listed falls back to
+/// the first available model instead of failing the call.
+fn select_image_model<'a>(
+    models: &'a [ImagesModel],
+    requested: Option<&str>,
+) -> Option<&'a ImagesModel> {
+    requested
+        .and_then(|id| models.iter().find(|model| model.id == id))
+        .or_else(|| models.first())
 }
 
 pub(super) async fn run(
@@ -76,8 +82,7 @@ pub(super) async fn run(
     cancellation: &CancellationToken,
 ) -> Result<ToolResult> {
     let request = Request::deserialize(&authorized.call().input)?;
-    let id = request.model.as_deref().unwrap_or("gpt-image-2");
-    let model = resolve_model(config, id);
+    let model = resolve_model(config, request.model.as_deref());
     request
         .generate(authorized, root, workspace, model, cancellation)
         .await
@@ -221,6 +226,46 @@ mod tests {
         permissions::{PermissionPreset, PermissionRules, SessionPermissions},
         tools::authorize_without_wait,
     };
+
+    fn image_model(id: &str) -> ImagesModel {
+        ImagesModel {
+            provider: "vanora".into(),
+            api: OPENAI_IMAGES_API.into(),
+            id: id.into(),
+            name: id.into(),
+            base_url: "https://vanora.dev/v1".into(),
+            input: vec![ImagesInputModality::Text],
+            output: vec![ImageModality::Image],
+            headers: Default::default(),
+            cost: Default::default(),
+        }
+    }
+
+    #[test]
+    fn image_model_selection_falls_back_to_the_available_catalog() {
+        let models = vec![image_model("current-image"), image_model("other-image")];
+        // The requested id is external data: one that is no longer listed
+        // falls back to the available model, as does an omitted choice.
+        assert_eq!(
+            select_image_model(&models, Some("current-image"))
+                .expect("listed model")
+                .id,
+            "current-image"
+        );
+        assert_eq!(
+            select_image_model(&models, Some("removed-image"))
+                .expect("stale model falls back")
+                .id,
+            "current-image"
+        );
+        assert_eq!(
+            select_image_model(&models, None)
+                .expect("omitted model uses the available one")
+                .id,
+            "current-image"
+        );
+        assert!(select_image_model(&[], None).is_none());
+    }
 
     #[tokio::test]
     async fn image_generate_saves_the_original_png_once_and_reports_actual_dimensions() -> Result<()>

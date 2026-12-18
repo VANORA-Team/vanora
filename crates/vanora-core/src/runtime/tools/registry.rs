@@ -537,7 +537,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "properties":{
                     "prompt":{"type":"string","minLength":1},
                     "path":{"type":"string","description":"New PNG path, e.g. assets/cover.png. Existing files are never overwritten."},
-                    "model":{"type":"string","description":"Vanora image model ID. Defaults to gpt-image-2."},
+                    "model":{"type":"string","description":"Vanora image model ID. Omit to use the account's default image model."},
                     "size":{"type":"string","description":"Requested dimensions, e.g. 1024x1024, 1536x1024, 1024x1536, or auto."},
                     "quality":{"type":"string","enum":["auto","low","medium","high"]}
                 },

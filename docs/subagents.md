@@ -383,7 +383,8 @@ Sign in with `/login vanora` or set `VANORA_DEV_API_KEY`. Ask the agent to
 The tool sends the prompt to Vanora API and may incur charges. Keep private
 information out of the prompt.
 
-`prompt` and `path` are required. `model` defaults to `gpt-image-2`. You can
+`prompt` and `path` are required. `model` selects a Vanora image model; when
+omitted, the account's available image model is used. You can
 request a pixel `size` such as `1536x1024` and a `quality` of `auto`, `low`,
 `medium`, or `high`. Each call creates one new PNG in a local workspace and
 reports its actual dimensions. Existing files are never overwritten.
