@@ -715,6 +715,9 @@ async fn run_prompt_body(
     let catalog_allowlist =
         crate::runtime::browser_use::catalog_allowlist(allowed_tools, browser.is_some());
     let (_, _, model_id) = provider.history_identity();
+    let model_compat = provider
+        .model_record()
+        .and_then(|record| record.compat.clone());
     let mut catalog = ModelToolCatalog::new(
         mcp,
         plugins,
@@ -722,7 +725,7 @@ async fn run_prompt_body(
         subagent_config.codemode_mode,
         session_search.is_some(),
         compact_tool_catalog,
-        EditToolPreference::for_model(model_id),
+        EditToolPreference::for_model(model_id, model_compat.as_ref()),
     )?;
     catalog.restrict_to_workspace(tool_workspace);
     let codex_clock =

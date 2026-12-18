@@ -51,7 +51,17 @@ pub(crate) enum EditToolPreference {
 
 impl EditToolPreference {
     /// Prefer the patch tool for the Codex and GPT-5 families.
-    pub(crate) fn for_model(model: &str) -> Self {
+    ///
+    /// Catalog metadata decides for renamed and custom models; the id
+    /// heuristic only covers bundled records that carry no metadata.
+    pub(crate) fn for_model(model: &str, compat: Option<&Value>) -> Self {
+        if let Some(apply_patch) = compat.and_then(|compat| compat.get("applyPatch")) {
+            return if apply_patch == &Value::Bool(true) {
+                Self::ApplyPatch
+            } else {
+                Self::Replacements
+            };
+        }
         let id = model
             .rsplit('/')
             .next()
@@ -685,7 +695,7 @@ mod tests {
                 CodeModeMode::On,
                 false,
                 compact,
-                EditToolPreference::for_model(model),
+                EditToolPreference::for_model(model, None),
             )?;
             Ok(catalog
                 .visible(&[], &mcp, None)
@@ -715,6 +725,50 @@ mod tests {
                     "{model} keeps edit and write"
                 );
             }
+        }
+        // Catalog metadata decides for renamed and custom models, in both
+        // directions, without touching the id heuristic.
+        {
+            let catalog = ModelToolCatalog::new(
+                &mcp,
+                None,
+                None,
+                CodeModeMode::On,
+                false,
+                false,
+                EditToolPreference::for_model(
+                    "renamed-model",
+                    Some(&serde_json::json!({"applyPatch": true})),
+                ),
+            )?;
+            let names: Vec<String> = catalog
+                .visible(&[], &mcp, None)
+                .specs
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect();
+            assert!(names.iter().any(|name| name == "apply_patch"));
+        }
+        {
+            let catalog = ModelToolCatalog::new(
+                &mcp,
+                None,
+                None,
+                CodeModeMode::On,
+                false,
+                false,
+                EditToolPreference::for_model(
+                    "gpt-5",
+                    Some(&serde_json::json!({"applyPatch": false})),
+                ),
+            )?;
+            let names: Vec<String> = catalog
+                .visible(&[], &mcp, None)
+                .specs
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect();
+            assert!(!names.iter().any(|name| name == "apply_patch"));
         }
         for model in [
             "claude-sonnet-4.5",

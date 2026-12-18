@@ -909,6 +909,10 @@ impl AgentSession {
             self.browser.is_some(),
         );
         let (_, _, model) = self.provider.history_identity();
+        let model_compat = self
+            .provider
+            .model_record()
+            .and_then(|record| record.compat.clone());
         let mut catalog = agent::ModelToolCatalog::new(
             &self.mcp,
             Some(self.plugins.as_ref()),
@@ -916,7 +920,7 @@ impl AgentSession {
             self.subagent_config.codemode_mode,
             self.session_search_enabled && self.persistence.is_some(),
             self.compact_tool_catalog(),
-            agent::EditToolPreference::for_model(model),
+            agent::EditToolPreference::for_model(model, model_compat.as_ref()),
         )?;
         catalog.restrict_to_workspace(&self.tool_workspace);
         catalog.apply_sandbox_tools(&self.permission, self.supports_sandbox_review());

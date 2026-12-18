@@ -788,7 +788,8 @@ fn model_catalog(
         crate::runtime::CodeModeMode::On,
         false,
         false,
-        agent::EditToolPreference::for_model(model),
+        // The durable runner has no provider client; the id heuristic applies.
+        agent::EditToolPreference::for_model(model, None),
     )?;
     if !permissions.web_search.enabled() {
         catalog.disable_web_search();
