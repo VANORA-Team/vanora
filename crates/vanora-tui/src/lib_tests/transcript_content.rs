@@ -607,6 +607,86 @@ fn branch_summary_and_compaction_render_as_ordered_summary_cards() {
     assert!(!text.contains("total_tokens"));
 }
 
+/// The live path: an automatic compaction inside a turn is named while it runs and leaves the
+/// checkpoint a resumed session shows, instead of only moving the context percentage.
+#[test]
+fn automatic_compaction_reports_in_the_live_transcript() {
+    init_test_theme();
+    let mut app = test_app();
+    app.handle_agent_event(AgentEvent::AgentStart);
+    app.handle_agent_event(AgentEvent::AssistantStream {
+        event: AssistantStreamEvent::TextStart { content_index: 0 },
+    });
+    app.handle_agent_event(AgentEvent::AssistantStream {
+        event: AssistantStreamEvent::TextEnd {
+            content_index: 0,
+            content: "earlier reply".to_owned(),
+        },
+    });
+
+    app.handle_agent_event(AgentEvent::CompactionStart {
+        reason: CompactionReason::Threshold,
+    });
+    assert_eq!(
+        crate::widgets::status_line::working_label(&app),
+        Some("Compacting context…")
+    );
+
+    app.handle_agent_event(AgentEvent::CompactionEnd {
+        reason: CompactionReason::Threshold,
+        result: Some(vanora_core::runtime::ManualCompactionResult {
+            summary: Some("checkpoint summary text".to_owned()),
+            tokens_before: 12_345,
+            estimated_tokens_after: 2_000,
+            first_kept_entry_id: None,
+            retained_messages: 2,
+            usage: None,
+        }),
+        aborted: false,
+        will_retry: false,
+        error_message: None,
+    });
+    assert_eq!(
+        crate::widgets::status_line::working_label(&app),
+        Some("Working…")
+    );
+
+    let (rows, _, _) = render_summary_cards(&app);
+    let collapsed = rows.join("\n");
+    assert!(collapsed.contains("[compaction]"), "{collapsed}");
+    assert!(
+        collapsed.contains("Compacted from 12345 tokens (ctrl+o to expand)"),
+        "{collapsed}"
+    );
+    assert!(
+        !collapsed.contains("checkpoint summary text"),
+        "{collapsed}"
+    );
+
+    app.toggle_all_tool_details();
+    let (rows, _, _) = render_summary_cards(&app);
+    let expanded = rows.join("\n");
+    assert!(expanded.contains("checkpoint summary text"), "{expanded}");
+
+    app.handle_agent_event(AgentEvent::CompactionStart {
+        reason: CompactionReason::Threshold,
+    });
+    app.handle_agent_event(AgentEvent::CompactionEnd {
+        reason: CompactionReason::Threshold,
+        result: None,
+        aborted: false,
+        will_retry: false,
+        error_message: Some("Auto-compaction failed: provider error".to_owned()),
+    });
+    assert!(
+        app.transcript
+            .text
+            .contains("[warning] Auto-compaction failed: provider error"),
+        "{}",
+        app.transcript.text
+    );
+}
+
 #[test]
 fn empty_summary_cards_render_only_their_labels() {
     init_test_theme();

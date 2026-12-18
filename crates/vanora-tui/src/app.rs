@@ -139,6 +139,10 @@ pub(crate) struct App {
     pub(crate) agent_setting_uncertain: HashSet<AutoAgentSetting>,
     pub(crate) manual_compaction_pending: bool,
     pub(crate) manual_compaction_uncertain: bool,
+    /// Whether a running turn is compacting its own context. Compaction inside a turn can take a
+    /// while, so the working row names it instead of looking stalled; the checkpoint it writes is
+    /// reported in the transcript when it ends.
+    pub(crate) automatic_compaction_active: bool,
     /// Result of the last run or manual compaction, reported to the terminal until
     /// the next run starts.
     pub(crate) program_outcome: ProgramOutcome,
@@ -643,6 +647,7 @@ impl App {
             agent_setting_uncertain: HashSet::new(),
             manual_compaction_pending: false,
             manual_compaction_uncertain: false,
+            automatic_compaction_active: false,
             program_outcome: ProgramOutcome::Idle,
             task_completion_notification_mode: tui_preferences.task_completion_notification_mode,
             notification_prompt: None,

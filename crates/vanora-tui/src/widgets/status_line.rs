@@ -1046,7 +1046,9 @@ pub(crate) fn status_band_layout(app: &App, context: &BandContext<'_>, width: us
 /// waits for the reader shows none: the interaction panel above it already says what it waits for.
 pub(crate) fn working_label(app: &App) -> Option<&'static str> {
     match app.state {
-        RunState::Running if app.manual_compaction_pending => Some("Compacting context…"),
+        RunState::Running if app.manual_compaction_pending || app.automatic_compaction_active => {
+            Some("Compacting context…")
+        }
         RunState::Running => Some("Working…"),
         RunState::Cancelling => Some("Cancelling…"),
         RunState::Connecting => Some("Connecting…"),

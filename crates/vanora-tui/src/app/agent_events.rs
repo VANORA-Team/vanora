@@ -299,6 +299,35 @@ impl App {
         self.follow_stream_output();
     }
 
+    /// Reports what an automatic compaction left behind. A checkpoint renders as the same card a
+    /// resumed session shows for it; one that produced no summary still names the tokens it
+    /// replaced. Failures keep the transcript's `[warning]` shape, and an aborted compaction is
+    /// left out because the interruption that stopped the turn is reported on its own.
+    fn append_automatic_compaction_result(
+        &mut self,
+        result: Option<&vanora_core::runtime::ManualCompactionResult>,
+        error_message: Option<&str>,
+    ) {
+        self.finish_streaming_thinking();
+        self.finish_assistant_markdown();
+        match (error_message, result) {
+            (Some(error), _) => {
+                self.transcript
+                    .push_str(&format!("\n[warning] {}\n", sanitize_terminal_text(error)));
+            }
+            (None, Some(result)) => append_summary_card(
+                &mut self.transcript,
+                SummaryCardKind::Compaction,
+                EntryId::new(),
+                result.tokens_before,
+                result.summary.as_deref().unwrap_or_default(),
+            ),
+            // A compaction that changed nothing has no checkpoint to show.
+            (None, None) => return,
+        }
+        self.follow_stream_output();
+    }
+
     pub(crate) fn handle_agent_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::AgentStart => {
@@ -308,6 +337,9 @@ impl App {
                 self.clear_retry_status();
                 self.streaming_tool_calls.clear();
                 self.retry_stream_start_offset = None;
+                // A run starts outside any compaction; a checkpoint of the previous run that
+                // never reported its end must not keep the working row on it.
+                self.automatic_compaction_active = false;
                 self.notification_assistant_text = None;
                 self.notification_stop_reason = None;
                 self.notification_error = None;
@@ -590,15 +622,33 @@ impl App {
                 self.update_goal_state(goal, false);
                 self.todo_state = todos;
             }
+            // Automatic compaction happens inside a turn, where nothing else would say the
+            // context is being rewritten: the working row names it, and its end reports the
+            // checkpoint the resumed session shows as a card.
+            AgentEvent::CompactionStart { reason } => {
+                self.automatic_compaction_active = reason != CompactionReason::Manual;
+            }
             AgentEvent::CompactionEnd {
-                result: Some(result),
+                reason,
+                result,
+                aborted,
+                error_message,
                 ..
             } => {
-                self.maybe_emit_compaction_cost_notice(
-                    result.tokens_before,
-                    result.estimated_tokens_after,
-                    result.usage.as_ref(),
-                );
+                self.automatic_compaction_active = false;
+                if reason != CompactionReason::Manual && !aborted {
+                    self.append_automatic_compaction_result(
+                        result.as_ref(),
+                        error_message.as_deref(),
+                    );
+                }
+                if let Some(result) = result.as_ref() {
+                    self.maybe_emit_compaction_cost_notice(
+                        result.tokens_before,
+                        result.estimated_tokens_after,
+                        result.usage.as_ref(),
+                    );
+                }
             }
             AgentEvent::TurnEnd {
                 turn,
