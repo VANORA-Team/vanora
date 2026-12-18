@@ -34,6 +34,7 @@ Run the standalone examples and tests using the SDK manifest:
 cargo run --locked --manifest-path crates/teahouse/Cargo.toml --example log_viewer
 cargo run --locked --manifest-path crates/teahouse/Cargo.toml --example single_chat
 cargo run --locked --manifest-path crates/teahouse/Cargo.toml --example multi_session
+cargo run --locked --manifest-path crates/teahouse/Cargo.toml --example panes
 cargo test --locked --manifest-path crates/teahouse/Cargo.toml
 ```
 
