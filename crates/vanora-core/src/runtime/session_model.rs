@@ -212,8 +212,7 @@ fn openai_fast_description(model_id: &str) -> Option<&'static str> {
 /// Resolve a speed choice by identity for callers without a model snapshot.
 pub fn codex_model_fast_description(provider_id: &str, model_id: &str) -> Option<String> {
     match provider_id {
-        "openai" => openai_fast_description(model_id).map(str::to_owned),
-        "vanora" | "openai-codex" => model_record_for_identity(provider_id, model_id)
+        "openai" | "vanora" | "openai-codex" => model_record_for_identity(provider_id, model_id)
             .ok()??
             .fast_description()
             .map(str::to_owned),
@@ -265,13 +264,23 @@ impl ModelRecord {
             "openai-responses" => {
                 match declared {
                     Some(mapping) => mapping.as_deref() == Some("persistent"),
-                    // OpenAI's public model list omits the reasoning levels. Only
-                    // use its documented Astra family on the official endpoint.
                     None => {
+                        // Catalog metadata decides for renamed and custom
+                        // models; the documented Astra family only covers the
+                        // official model list, which omits reasoning levels.
+                        let on_official_endpoint = base_url.is_none_or(|url| {
+                            url.trim_end_matches('/') == "https://api.openai.com/v1"
+                        });
+                        if let Some(supported) = self
+                            .compat
+                            .as_ref()
+                            .and_then(|compat| compat.get("supportsPersistent"))
+                            .and_then(Value::as_bool)
+                        {
+                            return supported && self.provider == "openai" && on_official_endpoint;
+                        }
                         self.provider == "openai"
-                            && base_url.is_none_or(|url| {
-                                url.trim_end_matches('/') == "https://api.openai.com/v1"
-                            })
+                            && on_official_endpoint
                             && (self.id == "gpt-6.3-astra"
                                 || self
                                     .id
@@ -294,7 +303,14 @@ impl ModelRecord {
     /// The Fast choice advertised for this model on its configured API.
     pub fn fast_description(&self) -> Option<&str> {
         match (self.provider.as_str(), self.api.as_str()) {
-            ("openai", "openai-responses") => openai_fast_description(&self.id),
+            ("openai", "openai-responses") => {
+                // Catalog metadata decides for renamed and custom models; the
+                // priority list only covers bundled records without metadata.
+                match self.extra.get("fastDescription").and_then(Value::as_str) {
+                    Some(description) => Some(description),
+                    None => openai_fast_description(&self.id),
+                }
+            }
             ("vanora", "openai-responses")
                 if self.extra.get("supportsFast").and_then(Value::as_bool) == Some(true) =>
             {
@@ -828,6 +844,83 @@ impl AgentSession {
     /// full authenticated model order.
     pub fn set_scoped_models(&mut self, models: Vec<ScopedModel>) {
         self.scoped_models = models;
+    }
+}
+
+#[cfg(test)]
+mod model_metadata_tests {
+    use super::*;
+    use crate::runtime::model_catalog::{ModelCapabilities, ModelCost};
+    use serde_json::json;
+
+    fn record(
+        id: &str,
+        compat: Option<serde_json::Value>,
+        extra: serde_json::Value,
+    ) -> ModelRecord {
+        ModelRecord {
+            provider: "openai".to_owned(),
+            id: id.to_owned(),
+            name: id.to_owned(),
+            api: "openai-responses".to_owned(),
+            base_url: None,
+            context_window: 128_000,
+            max_output_tokens: 16_384,
+            capabilities: ModelCapabilities {
+                input_modalities: vec!["text".to_owned()],
+                output_modalities: vec!["text".to_owned()],
+                reasoning: true,
+                tools: Some(true),
+                structured_output: Some(true),
+            },
+            cost: ModelCost::default(),
+            thinking_level_map: None,
+            prompt_cache: None,
+            input_limits: None,
+            headers: Default::default(),
+            compat,
+            extra: serde_json::from_value(extra).expect("extra is a map"),
+        }
+    }
+
+    #[test]
+    fn catalog_metadata_decides_fast_and_persistent_for_renamed_models() {
+        // A renamed model keeps its behavior through catalog data instead of
+        // the bundled id lists.
+        let fast = record(
+            "renamed-model",
+            None,
+            json!({"fastDescription": "Priority tier, higher API cost"}),
+        );
+        assert_eq!(
+            fast.fast_description(),
+            Some("Priority tier, higher API cost")
+        );
+        assert!(fast.supports_fast());
+
+        let persistent = record(
+            "renamed-model",
+            Some(json!({"supportsPersistent": true})),
+            json!({}),
+        );
+        assert!(persistent.supports_persistent());
+
+        let revoked = record(
+            "renamed-model",
+            Some(json!({"supportsPersistent": false})),
+            json!({}),
+        );
+        assert!(!revoked.supports_persistent());
+
+        // Bundled records without metadata keep the documented behavior.
+        let bundled = record("gpt-6.3-astra", None, json!({}));
+        assert!(bundled.supports_persistent());
+        assert!(record("gpt-6.2-sol", None, json!({})).supports_fast());
+        assert!(
+            record("gpt-5.4", None, json!({}))
+                .fast_description()
+                .is_none()
+        );
     }
 }
 
