@@ -257,6 +257,7 @@ impl WorkerRequest {
         reader: Option<&SessionReadHandle>,
         queue: &AgentQueueHandle,
         events: &SessionEventHub,
+        idle_agent: Option<&AgentSession>,
     ) -> Option<WorkerRpcRequest> {
         match self {
             Self::Rpc(request) => Some(request),
@@ -270,6 +271,7 @@ impl WorkerRequest {
                         queue,
                         events,
                         recent_limit,
+                        idle_agent,
                     ));
                 }
                 None

@@ -109,6 +109,7 @@ struct EventJournal {
     bytes: usize,
     events: VecDeque<JournaledEvent>,
     active_run: Option<ActiveRun>,
+    live_context: Option<(u64, u64)>,
     last_run: Option<SessionRunSummary>,
     active_bash: Option<SessionActiveBash>,
     last_bash: Option<SessionBashSummary>,
@@ -137,6 +138,7 @@ pub(crate) struct SessionActivitySnapshot {
     pub(crate) permission_preset: Option<crate::protocol::PermissionPreset>,
     pub(crate) permission: Option<crate::protocol::PermissionSettings>,
     pub(crate) active_run: Option<SessionActiveRun>,
+    pub(crate) live_context: Option<(u64, u64)>,
     pub(crate) last_run: Option<SessionRunSummary>,
     pub(crate) active_bash: Option<SessionActiveBash>,
     pub(crate) last_bash: Option<SessionBashSummary>,
@@ -245,15 +247,25 @@ impl SessionEventHub {
                 journal.model_speed = ModelSpeed::from_fast(
                     event.value()["model"]["modelSpeed"].as_str() == Some("fast"),
                 );
+                journal.live_context = None;
             }
             match update {
                 ActivityUpdate::Unchanged => {}
                 ActivityUpdate::PromptEvent(runtime_event) => {
+                    if let AgentEvent::ContextUsage {
+                        tokens,
+                        context_window,
+                    } = runtime_event
+                    {
+                        journal.live_context =
+                            (*context_window > 0).then_some((*tokens, *context_window));
+                    }
                     if let Some(run) = journal.active_run.as_mut() {
                         run.observe(runtime_event, &event, record_size);
                     }
                 }
                 ActivityUpdate::PromptSettled(run) => {
+                    journal.live_context = None;
                     journal.active_run = None;
                     journal.active_compaction = None;
                     journal.last_run = Some(run);
@@ -269,6 +281,7 @@ impl SessionEventHub {
                     journal.last_bash = Some(summary);
                 }
                 ActivityUpdate::Compaction(CompactionUpdate::Started(active)) => {
+                    journal.live_context = None;
                     journal.active_compaction = Some(active);
                 }
                 ActivityUpdate::Compaction(CompactionUpdate::Finished(summary)) => {
@@ -505,6 +518,7 @@ impl SessionEventHub {
             permission_preset: journal.permission_preset,
             permission: journal.permission,
             active_run: journal.active_run.as_ref().map(ActiveRun::snapshot),
+            live_context: journal.live_context,
             last_run: journal.last_run.clone(),
             active_bash: journal.active_bash.clone(),
             last_bash: journal.last_bash.clone(),

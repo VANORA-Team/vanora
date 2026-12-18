@@ -438,7 +438,7 @@ pub(crate) async fn run_worker(
                 }
             };
             let Some(request) = request
-                .handle_snapshot(session_reader.as_ref(), &queue, &events)
+                .handle_snapshot(session_reader.as_ref(), &queue, &events, Some(&agent))
                 .and_then(|request| handle_host_coordination_reply(request, &pending, &events))
                 .and_then(|request| answer_subagent_control(request, &subagent_control))
             else {
@@ -1587,7 +1587,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
                         prompt_cancellation.cancel();
                         continue;
                     };
-                    let Some(request) = request.handle_snapshot(session_reader, queue, events)
+                    let Some(request) = request.handle_snapshot(session_reader, queue, events, None)
                         .and_then(|request| handle_host_coordination_reply(request, pending, events))
                         .and_then(|request| answer_subagent_control(request, &subagent_control))
                         .and_then(|request| handle_live_permissions(request, &permission_control, events, session_reader))

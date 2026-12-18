@@ -133,7 +133,7 @@ pub(super) async fn run_bash(params: RunBashParams<'_>) {
                         bash_control.abort_bash();
                         continue;
                     };
-                    let Some(request) = request.handle_snapshot(session_reader, queue, events)
+                    let Some(request) = request.handle_snapshot(session_reader, queue, events, None)
                         .and_then(|request| handle_host_coordination_reply(request, pending, events))
                         .and_then(|request| answer_subagent_control(request, &subagent_control))
                         .and_then(|request| handle_live_permissions(request, &permission_control, events, session_reader))
@@ -343,7 +343,7 @@ pub(super) async fn run_compact(params: RunCompactParams<'_>) {
                     queue.abort();
                     continue;
                 };
-                let Some(request) = request.handle_snapshot(session_reader, queue, events)
+                let Some(request) = request.handle_snapshot(session_reader, queue, events, None)
                         .and_then(|request| handle_host_coordination_reply(request, pending, events))
                         .and_then(|request| answer_subagent_control(request, &subagent_control))
                         .and_then(|request| handle_live_permissions(request, &permission_control, events, session_reader))

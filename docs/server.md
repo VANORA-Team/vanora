@@ -862,6 +862,7 @@ roles (`owner`, paired, `view`, `message`, `full`) receive session events.
   suppressed). Peers clear local pending interactions and reload state via
   snapshot or `get_messages` + `get_state`.
 - **Snapshot fields (`GET …/snapshot`):**
+  - `contextUsage` (when available on full and recent snapshots) reports `tokens`, `contextWindow`, and `percent`. During a run, follow `context_usage` events with `tokens` and `context_window`. After compaction, the count and percentage can be null until the next response.
   - `entries` (flat append-ordered list of `{ id, parent_id, created_at_ms, kind, data }`) and `leafId`.
   - `activeRun`: `{ runId, promptId?, turn?, events, truncated? }` (up to 2,048 events / 1 MiB / 256 KiB per event).
   - `lastRun`: `{ runId, outcome }` (persisted across restart; unfinished markers report `interrupted`).

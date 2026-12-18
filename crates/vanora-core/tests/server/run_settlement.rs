@@ -62,7 +62,12 @@ async fn run_outcomes_are_visible_to_other_peers_and_survive_restart() {
         .with_state(Arc::clone(&replies));
     let model_task = tokio::spawn(async move { axum::serve(model_listener, model_routes).await });
 
-    let mut config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
+    // Use a catalog model so the server knows the actual context window.
+    let mut config = test_config(
+        directory.path(),
+        "deepseek-v4-pro",
+        ThinkingSelection::Unspecified,
+    );
     config.provider = "deepseek".parse().expect("DeepSeek provider");
     config.api = Some(ProviderApi::OpenAiCompletions);
     config.base_url = Some(model_url.clone());
@@ -142,6 +147,21 @@ async fn run_outcomes_are_visible_to_other_peers_and_survive_restart() {
         .await;
         let retried = snapshot(&viewer, &session_id).await;
         assert_eq!(last_assistant(&retried)["text"], "Retried answer.");
+        let stats = request_success(
+            &mut writer,
+            &mut reader,
+            RpcCommand::GetSessionStats {
+                id: Some("usage".into()),
+            },
+        )
+        .await;
+        assert!(
+            stats["contextUsage"]["tokens"]
+                .as_u64()
+                .is_some_and(|tokens| tokens > 0),
+            "{stats}"
+        );
+        assert_eq!(json!(retried)["contextUsage"], stats["contextUsage"]);
         assert!(
             !retried
                 .entries
@@ -152,6 +172,7 @@ async fn run_outcomes_are_visible_to_other_peers_and_survive_restart() {
 
         let aborted = prompt(&mut writer, &mut reader, "cancel").await;
         assert_ne!(aborted, failed);
+        let usage = next_event(&mut view_reader, "context_usage").await;
         let partial = next_text_delta(&mut view_reader).await;
         assert_eq!(partial.event["runId"], aborted);
         assert_eq!(
@@ -159,6 +180,9 @@ async fn run_outcomes_are_visible_to_other_peers_and_survive_restart() {
             PARTIAL_TEXT
         );
         let running = snapshot(&viewer, &session_id).await;
+        let active_usage = &json!(running)["contextUsage"];
+        assert_eq!(active_usage["tokens"], usage.event["tokens"]);
+        assert_eq!(active_usage["contextWindow"], usage.event["context_window"]);
         assert!(running.cursor >= partial.cursor);
         assert_eq!(running.state.is_busy, Some(true));
         assert_eq!(running.active_run.expect("active run").run_id, aborted);

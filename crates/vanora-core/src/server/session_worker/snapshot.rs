@@ -22,6 +22,7 @@ pub(crate) fn capture_session_snapshot(
     queue: &AgentQueueHandle,
     events: &SessionEventHub,
     recent_limit: Option<NonZeroUsize>,
+    idle_agent: Option<&crate::runtime::AgentSession>,
 ) -> Result<SessionSnapshotResponse> {
     // Persistent writes and cursor-bearing events originate in this worker.
     // Its other futures cannot advance while this synchronous read runs.
@@ -45,6 +46,18 @@ pub(crate) fn capture_session_snapshot(
     let queue = queue.snapshot();
     events.publish_queue_state(queue_status_from_snapshot(&queue));
     let activity = events.snapshot_activity();
+    // The prompt owns the agent during a run. Keep its last usage event at the
+    // snapshot cursor even after transient message deltas have been committed.
+    let context_usage = activity
+        .live_context
+        .map(|(tokens, window)| {
+            json!({
+                "tokens": tokens,
+                "contextWindow": window,
+                "percent": tokens as f64 / window as f64 * 100.0,
+            })
+        })
+        .or_else(|| idle_agent.and_then(crate::runtime::AgentSession::context_usage));
     let state = session_state_from_snapshot(
         &snapshot,
         Some(&queue),
@@ -58,6 +71,7 @@ pub(crate) fn capture_session_snapshot(
     Ok(SessionSnapshotResponse {
         protocol_version: PROTOCOL_VERSION,
         cursor: activity.cursor,
+        context_usage,
         state,
         entries: GetEntriesResult {
             entries: snapshot

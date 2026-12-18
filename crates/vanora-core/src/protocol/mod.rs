@@ -1486,6 +1486,9 @@ pub struct SessionSnapshotResponse {
     /// Pass this cursor as `after` when opening the session's event stream.
     pub cursor: u64,
     pub state: RpcSessionState,
+    /// The latest live estimate, or the session statistics estimate between runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<Value>,
     /// Prompt run activity to display alongside the persisted entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run: Option<SessionActiveRun>,
