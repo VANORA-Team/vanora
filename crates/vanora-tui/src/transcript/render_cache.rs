@@ -143,7 +143,7 @@ impl Transcript {
         let cache = match slot.as_mut() {
             Some(cache) if cache.key == *key || cache.key.differs_only_in_toggles(key) => cache,
             _ => {
-                *slot = Some(self.build_render_cache(key));
+                self.rebuild_render_cache(&mut slot, key);
                 return;
             }
         };
@@ -169,7 +169,7 @@ impl Transcript {
                     reparse_tail = true;
                 }
                 RegionRefresh::Rebuild => {
-                    *slot = Some(self.build_render_cache(key));
+                    self.rebuild_render_cache(&mut slot, key);
                     return;
                 }
             }
@@ -200,7 +200,10 @@ impl Transcript {
             || cache.text_revision != self.text_revision
             || cache.text_len != self.text.len()
         {
-            let index = self.refresh_render_cache_tail(cache, key);
+            let Some(index) = self.refresh_render_cache_tail(cache, key) else {
+                self.rebuild_render_cache(&mut slot, key);
+                return;
+            };
             dirty_from = Some(dirty_from.map_or(index, |current: usize| current.min(index)));
         }
         if let Some(index) = self.refresh_render_cache_tool_details(cache, key) {
@@ -209,12 +212,19 @@ impl Transcript {
         if !notice_blocks_match(cache, key) {
             // A notice fell inside a block the layout kept, which the parse could not have
             // placed; the whole text is laid out again.
-            *slot = Some(self.build_render_cache(key));
+            self.rebuild_render_cache(&mut slot, key);
             return;
         }
         if let Some(from) = dirty_from {
             cache.refresh_summaries_from(from);
         }
+    }
+
+    fn rebuild_render_cache(&self, slot: &mut Option<TranscriptLayout>, key: &RenderKey) {
+        // A full parse only reads the transcript and its rendering inputs. Release the old
+        // rows and source mappings first, so a resize does not keep two layouts alive.
+        drop(slot.take());
+        *slot = Some(self.build_render_cache(key));
     }
 
     pub(crate) fn build_render_cache(&self, key: &RenderKey) -> TranscriptLayout {
@@ -256,8 +266,12 @@ impl Transcript {
     }
 
     /// Re-parses the open tail block (and anything appended after it), returning the index of the
-    /// first block it rebuilt.
-    fn refresh_render_cache_tail(&self, cache: &mut TranscriptLayout, key: &RenderKey) -> usize {
+    /// first block it rebuilt, or `None` if the whole layout needs rebuilding.
+    fn refresh_render_cache_tail(
+        &self,
+        cache: &mut TranscriptLayout,
+        key: &RenderKey,
+    ) -> Option<usize> {
         let consumed = cache.consumed;
         // Blocks are in text order, so the ones the tail starts at are a suffix: dropping them
         // costs the tail, not a pass over every block on every streamed frame.
@@ -313,8 +327,7 @@ impl Transcript {
                 }
             }
             // An earlier segment boundary may have disappeared in a rewrite.
-            *cache = self.build_render_cache(key);
-            return 0;
+            return None;
         }
         let tail_was_empty = tail.is_empty();
         cache.blocks.extend(tail);
@@ -327,7 +340,7 @@ impl Transcript {
         cache.text_len = self.text.len();
         cache.text_revision = self.text_revision;
         cache.adopt_tail_state();
-        first_rebuilt
+        Some(first_rebuilt)
     }
 
     /// Re-renders the blocks whose tool details changed since they were cached, returning the index
