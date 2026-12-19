@@ -5,10 +5,11 @@ lockfile, examples, and tests, consumed by `vanora-tui`
 (`crates/vanora-tui/src`) via a path dependency. The Cargo package is `teahouse`;
 Vanora keeps the `vanora-tui-sdk` dependency alias for its existing imports.
 
-The SDK provides terminal I/O, frame scheduling, a plain-text streaming
-transcript, and reusable widgets. `crates/vanora-tui/src` owns product-specific
-session state, transcript and composer logic, slash commands, and the plugin
-host (see [TUI plugins](tui-plugins.md)).
+The SDK provides terminal I/O, frame scheduling, streaming text and Markdown
+layout, source-based document selection, reusable editing and list state, and
+composable widgets. `crates/vanora-tui/src` owns session state, transcript
+composition and application-specific presentation, slash commands, and the
+plugin host (see [TUI plugins](tui-plugins.md)).
 
 ## Check out and test
 
@@ -35,6 +36,9 @@ cargo run --locked --manifest-path crates/teahouse/Cargo.toml --example log_view
 cargo run --locked --manifest-path crates/teahouse/Cargo.toml --example single_chat
 cargo run --locked --manifest-path crates/teahouse/Cargo.toml --example multi_session
 cargo run --locked --manifest-path crates/teahouse/Cargo.toml --example panes
+cargo run --locked --manifest-path crates/teahouse/Cargo.toml --example markdown
+cargo run --locked --manifest-path crates/teahouse/Cargo.toml --example notebook
+cargo run --locked --manifest-path crates/teahouse/Cargo.toml --example pausable_question
 cargo test --locked --manifest-path crates/teahouse/Cargo.toml
 ```
 
@@ -43,6 +47,14 @@ cargo test --locked --manifest-path crates/teahouse/Cargo.toml
 Vanora's TUI uses the SDK runtime in both screen modes, delegating custom panel
 layout through the frame callback, mounting a shared list for the theme picker,
 and rendering plugin views as SDK popups.
+
+Assistant replies, `/btw` answers and agent pages share the Markdown layout
+engine. Vanora supplies its theme, syntax palette, supported diagrams, formula
+rendering and link policy. The transcript cache uses parser checkpoints for
+streaming text and source mappings for selection and the scrolled reading
+position. The prompt composer uses `EditorLayout`, and edit previews use the
+SDK's diff-row formatter. See the [extension guide](../crates/teahouse/docs/extending.md)
+for the public APIs available to standalone Ratatui applications.
 
 Open `/settings` and type to filter setting names. Search ignores case and
 matches letters in order, so `img` matches **Image width**. Separate words
