@@ -34,5 +34,7 @@ vanora-tui-sdk.workspace = true
 arboard.workspace = true
 
 [dev-dependencies]
+pretty_assertions.workspace = true
+rstest.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

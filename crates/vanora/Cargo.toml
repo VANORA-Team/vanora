@@ -42,7 +42,9 @@ dunce.workspace = true
 futures-util.workspace = true
 image.workspace = true
 portable-pty.workspace = true
+pretty_assertions.workspace = true
 ring.workspace = true
+rstest.workspace = true
 rusqlite.workspace = true
 shell-words.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
