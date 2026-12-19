@@ -253,6 +253,9 @@ fn perf_bench_frames() {
     bench = Bench::new();
     bench.frame(&mut tabs);
 
+    // Keep the search corpus fixed while timing query edits. The animated welcome
+    // header otherwise changes the corpus according to the wall clock.
+    tabs[0].app.quiet_startup = true;
     tabs[0].app.search = Some(input::TranscriptSearch::new());
     bench.frame(&mut tabs);
     time("type into an open search per frame", 20, |iteration| {
