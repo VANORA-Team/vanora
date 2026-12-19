@@ -52,16 +52,27 @@ async fn a_builtin_telegram_chat_keeps_context_and_returns_only_finished_text() 
             ]))),
         });
     let harness = Harness::start(routes, PermissionMode::default()).await;
-    let (send, updates) = mpsc::channel::<Value>(2);
-    let updates = Arc::new(tokio::sync::Mutex::new(updates));
+    let [
+        (send_private, private_updates),
+        (send_groups, group_updates),
+    ] = std::array::from_fn(|_| mpsc::channel::<Value>(2));
+    let private_updates = Arc::new(tokio::sync::Mutex::new(private_updates));
+    let group_updates = Arc::new(tokio::sync::Mutex::new(group_updates));
     let (sent, mut replies) = mpsc::unbounded_channel();
     let api = Router::new()
         .route(
             "/{bot}/getUpdates",
-            post(move || async move {
-                let update = updates.lock().await.recv().await;
-                Json(json!({"ok": true, "result": [update]}))
-            }),
+            post(
+                move |axum::extract::Path(bot): axum::extract::Path<String>| async move {
+                    let updates = if bot == "botgroup-test" {
+                        group_updates
+                    } else {
+                        private_updates
+                    };
+                    let update = updates.lock().await.recv().await;
+                    Json(json!({"ok": true, "result": [update]}))
+                },
+            ),
         )
         .route(
             "/{bot}/sendMessage",
@@ -71,32 +82,148 @@ async fn a_builtin_telegram_chat_keeps_context_and_returns_only_finished_text() 
             }),
         );
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
-    let config: ImConfig = serde_json::from_value(json!({
+    let mut config: ImConfig = serde_json::from_value(json!({
         "server": {"url": harness.server_url, "token": OWNER_TOKEN},
         "state": harness.directory.join("telegram.sqlite"),
-        "owners":["telegram:42"],
-        "channels":[{"name":"telegram", "adapter":"telegram", "inheritEnv":false, "env":{
+        "owners":["work-bot:42"],
+        "channels":[{"name":"work", "adapter":"telegram", "inheritEnv":false, "env":{
             "TELEGRAM_API_BASE": format!("http://{}",listener.local_addr().unwrap()),
-            "TELEGRAM_BOT_TOKEN": "test"
-        }}]
+            "TELEGRAM_BOT_TOKEN": "test",
+            "TELEGRAM_INSTANCE": "work-bot"
+        }}],
+        "groups": [
+            {"channel":"work-bot", "chatId":"-100", "threadId":"7", "members":[{"senderId":"43", "name":"Member"}]},
+            {"channel":"work-bot", "chatId":"-200"},
+            {"channel":"work", "chatId":"-300"}
+        ]
     }))
     .unwrap();
     let platform = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
-    let bridge = vanora::im::start(config, None).await.unwrap();
-    for (id, question, expected) in [
-        (1, "First question", "First answer"),
-        (2, "Continue", "Second answer"),
-    ] {
-        send.send(json!({ "update_id":id, "message": {
-            "message_id": id, "chat":{"id":42,"type":"private"}, "from":{"id":42}, "text":question
-        }}))
+    let group = |chat, thread: Option<i32>, sender| {
+        let mut message = json!({"chat":{"id":chat,"type":"supergroup"},
+            "from":{"id":sender}, "text":"/status"});
+        if let Some(thread) = thread {
+            message["message_thread_id"] = json!(thread);
+        }
+        message
+    };
+    let dm = |text: &str| json!({"chat":{"id":42,"type":"private"}, "from":{"id":42}, "text":text});
+    let receive = async |inbound: &mut mpsc::Receiver<vanora::im::InboundRecord>, id, context| {
+        let record = tokio::time::timeout(WAIT, inbound.recv())
+            .await
+            .expect("the next native Telegram record")
+            .expect("open inbound channel");
+        let vanora::im::channel::AdapterRecord::Message(message) = &record.record else {
+            panic!("expected a Telegram message");
+        };
+        assert_eq!(message.event_id, id, "{context}");
+        record
+    };
+    let next_reply = async |replies: &mut mpsc::UnboundedReceiver<Value>| {
+        tokio::time::timeout(WAIT, replies.recv())
+            .await
+            .expect("Telegram reply")
+            .expect("open reply channel")
+    };
+    for enabled in [false, true] {
+        let send = if enabled {
+            config.channels[0].env.extend([
+                ("TELEGRAM_GROUPS".into(), "true".into()),
+                ("TELEGRAM_BOT_TOKEN".into(), "group-test".into()),
+            ]);
+            &send_groups
+        } else {
+            &send_private
+        };
+        let update = async |id: i32, mut message: Value| {
+            message["message_id"] = json!(id);
+            send.send(json!({"update_id":id, "message":message}))
+                .await
+                .unwrap();
+        };
+        let (inbound_tx, mut inbound) = mpsc::channel(16);
+        let (shutdown, _) = watch::channel(false);
+        let channels = spawn_channels(
+            &config,
+            inbound_tx,
+            &shutdown,
+            &harness.directory.join("spool"),
+        )
         .await
         .unwrap();
-        let response = replies.recv().await.expect("reply in the originating DM");
-        assert_eq!(response["chat_id"], "42");
-        assert_eq!(response["text"], expected);
+        let bridge = Bridge::start(config.clone(), channels).await.unwrap();
+        if enabled {
+            let mut anonymous = group(-200, None, 42);
+            anonymous["sender_chat"] = json!({"id":-200,"type":"supergroup"});
+            let mut missing_topic = group(-200, None, 42);
+            missing_topic["is_topic_message"] = json!(true);
+            for (id, message) in [
+                (4, group(-100, Some(8), 42)),
+                (5, group(-300, None, 42)),
+                (6, anonymous),
+                (7, group(-200, Some(0), 42)),
+                (8, missing_topic),
+                (9, group(-100, Some(7), 999)),
+                (10, group(-100, Some(7), 43)),
+                (11, dm("Polling marker")),
+            ] {
+                update(id, message).await;
+            }
+            for expected in ["9", "10"] {
+                let record = receive(
+                    &mut inbound,
+                    expected.to_owned(),
+                    "only configured topics reach the bridge",
+                )
+                .await;
+                bridge.ingest(record).await.unwrap();
+            }
+            let response = next_reply(&mut replies).await;
+            assert_eq!(response["chat_id"], "-100");
+            assert_eq!(response["message_thread_id"], 7);
+            assert!(response["text"].as_str().unwrap().contains("**Status**"));
+        } else {
+            update(1, group(-100, Some(7), 42)).await;
+            for (id, question, expected) in [
+                (2, "First question", "First answer"),
+                (3, "Continue", "Second answer"),
+            ] {
+                update(id, dm(question)).await;
+                let record = receive(
+                    &mut inbound,
+                    id.to_string(),
+                    "old group policy must stay disabled",
+                )
+                .await;
+                bridge.ingest(record).await.unwrap();
+                let response = next_reply(&mut replies).await;
+                assert_eq!(response["chat_id"], "42");
+                assert!(response.get("message_thread_id").is_none());
+                assert_eq!(response["text"], expected);
+            }
+        }
+        bridge.stop().await;
+        let (kind, chat_id) = if enabled {
+            ("group", "-300")
+        } else {
+            ("dm", "-100")
+        };
+        let post = serde_json::from_value(json!({
+            "type":"post", "id":"unconfigured-destination", "chat":{"kind":kind,"id":chat_id},
+            "document":{"markdown":"Do not send","buttons":[],"attachments":[]}
+        }))
+        .unwrap();
+        assert!(
+            bridge.channels()[0].send(post).await.is_err(),
+            "reject the group destination"
+        );
+        assert!(
+            replies.try_recv().is_err(),
+            "only authorized messages receive replies"
+        );
+        shutdown.send(true).unwrap();
+        shutdown.closed().await;
     }
-    bridge.stop().await;
     platform.abort();
     let _ = platform.await;
     harness.stop().await;

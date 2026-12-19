@@ -587,7 +587,13 @@ async fn connect_once(
                 }
             })
         };
-        let account = match super::native::Session::open(id, lookup) {
+        // Group text is a per-account opt-in. An inherited environment value
+        // must not enable it on accounts with existing group policies.
+        let groups = match runtime.config.env.get("TELEGRAM_GROUPS") {
+            Some(value) if value.trim() == "true" => &runtime.groups[..],
+            _ => &[],
+        };
+        let account = match super::native::Session::open_with_groups(id, lookup, groups) {
             Ok(account) => account,
             Err(err) => return ConnectOutcome::Fatal(err),
         };

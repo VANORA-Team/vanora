@@ -6,12 +6,13 @@ Each chat binds to a Vanora session. Send a message to run the agent, receive
 the finished reply as text, and use numbered commands to answer questions
 or approve requests. Long replies are split to fit the platform.
 
-The local daemon runs these connections in the background. For settings such as
-multi-user groups or reply presentation, install a Wasm plugin and select its
-service on one channel (see [Customizing replies on one instance](#customizing-replies-on-one-instance)).
-For group chats, streaming edits, buttons, or attachments on a platform, run a
-[standalone channel adapter](#standalone-channel-adapters) as an explicit
-`command`.
+The local daemon runs these connections in the background. To customize reply
+presentation, install a Wasm plugin and select its service on one channel
+(see [Customizing replies on one instance](#customizing-replies-on-one-instance)).
+The built-in Telegram adapter also supports plain text in configured groups
+and topics. For group chats on other platforms, streaming edits, buttons, or
+attachments, run a [standalone channel adapter](#standalone-channel-adapters)
+as an explicit `command`.
 
 ## Guided setup
 
@@ -388,13 +389,20 @@ restart within the server's idempotency window.
 
 ## Multi-user group chats
 
-Select a group-capable adapter and configure `groups` in `~/.vanora/im.json` for shared sessions with
-server-enforced member roles and owner control:
+Configure `groups` in `~/.vanora/im.json` for shared sessions with server-enforced
+member roles and owner control. For built-in Telegram, set
+`"TELEGRAM_GROUPS": "true"` in the channel's `env` to enable group text on that
+account. Group text is off by default, including on accounts with existing
+`groups` entries. Configure a matching group or topic even for owner messages.
 
 ```json
 {
   "owners": ["telegram:123456789"],
-  "channels": [{ "name": "telegram", "adapter": "telegram" }],
+  "channels": [{
+    "name": "telegram",
+    "adapter": "telegram",
+    "env": { "TELEGRAM_GROUPS": "true" }
+  }],
   "groups": [
     {
       "channel": "telegram",
@@ -413,9 +421,9 @@ server-enforced member roles and owner control:
 
 | Field | Meaning |
 | --- | --- |
-| `channel` | Required. Channel instance name from `channels`. |
+| `channel` | Required. Adapter instance ID, such as `telegram` or the value of `TELEGRAM_INSTANCE`. |
 | `chatId` | Required. Platform group chat ID. |
-| `threadId` | Optional. Limit the policy to one topic/thread. |
+| `threadId` | Optional. Limit the policy to one topic/thread. A policy without a `threadId` applies to the whole group. |
 | `members` | Allowlisted members (`senderId`, validated `name`, optional `role`: `"message"` or `"view"`). |
 | `allowAnyMember` | Default `false`. Allows any non-bot group member using `defaultMemberRole`. |
 | `defaultMemberRole` | `"message"` (default) or `"view"`. `"full"` and `"owner"` are rejected. |
@@ -435,7 +443,8 @@ server-enforced member roles and owner control:
 
 ### Telegram
 
-Create a bot via BotFather. In groups, disable privacy mode or mention the bot.
+Create a bot via BotFather. Disable the bot's privacy mode to receive ordinary
+group messages. The built-in adapter sends replies back to the originating topic.
 
 | Variable | Meaning |
 | --- | --- |

@@ -1,25 +1,87 @@
-//! Telegram private text messages via the Bot API.
+//! Telegram text messages via the Bot API.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::{ConnectionState, MessageEvent, Status, api_base, dm, http, required};
+use super::{
+    ChatKind, ChatRef, ConnectionState, MessageEvent, Status, api_base, dm, http, required,
+};
+use crate::im::config::{GroupConfig, group_for};
 
 pub(super) struct Telegram {
     client: Client,
     endpoint: String,
+    instance: String,
+    groups: Vec<GroupConfig>,
 }
 
 impl Telegram {
-    pub(super) fn new(client: Client, lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+    pub(super) fn new(
+        client: Client,
+        lookup: impl Fn(&str) -> Option<String>,
+        instance: &str,
+        groups: &[GroupConfig],
+    ) -> Result<Self> {
         let base = api_base(lookup("TELEGRAM_API_BASE"), "https://api.telegram.org")?;
         let token = required(lookup("TELEGRAM_BOT_TOKEN"), "TELEGRAM_BOT_TOKEN")?;
         Ok(Self {
             client,
             endpoint: format!("{base}/bot{token}"),
+            instance: instance.to_owned(),
+            groups: groups.to_vec(),
         })
+    }
+
+    fn allows_group(&self, chat: &str, thread: Option<&str>) -> bool {
+        group_for(
+            &self.groups,
+            &self.instance,
+            chat,
+            thread.unwrap_or_default(),
+        )
+        .is_some()
+    }
+
+    pub(super) fn validate_destination(&self, chat: &ChatRef) -> Result<Option<i64>> {
+        // A negative Telegram ID names a group or channel, even if a
+        // configured owner DM destination labels it as a private chat.
+        let id = chat.id.parse::<i64>().context("invalid Telegram chat ID")?;
+        match chat.kind {
+            ChatKind::Dm if id > 0 && chat.thread_id.is_none() => Ok(None),
+            ChatKind::Group if id < 0 && self.allows_group(&chat.id, chat.thread_id.as_deref()) => {
+                chat.thread_id
+                    .as_deref()
+                    .map(|thread| {
+                        thread
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|id| *id > 0)
+                            .context("invalid Telegram topic ID")
+                    })
+                    .transpose()
+            }
+            _ => bail!("Telegram requires a direct message or an enabled group"),
+        }
+    }
+
+    fn inbound_address(&self, message: &Value, chat: i64) -> Option<(ChatKind, Option<String>)> {
+        match message["chat"]["type"].as_str()? {
+            "private" if chat > 0 => Some((ChatKind::Dm, None)),
+            "group" | "supergroup" if chat < 0 && message["sender_chat"].is_null() => {
+                // Telegram may supply a placeholder `from` for messages sent as a chat.
+                // Missing or malformed topic IDs must not be treated as the group root.
+                let thread_id = match message.get("message_thread_id") {
+                    Some(value) => Some(value.as_i64().filter(|id| *id > 0)?.to_string()),
+                    None if message["is_topic_message"] == true => return None,
+                    None => None,
+                };
+                self.allows_group(&chat.to_string(), thread_id.as_deref())
+                    .then_some((ChatKind::Group, thread_id))
+            }
+            _ => None,
+        }
     }
 
     async fn call(&self, method: &str, body: Value) -> Result<Value> {
@@ -66,14 +128,14 @@ impl Telegram {
                     .as_i64()
                     .context("missing Telegram update ID")?;
                 let message = &update["message"];
-                if message["chat"]["type"] == "private"
-                    && message["from"]["is_bot"] != true
+                if message["from"]["is_bot"] != true
                     && let (Some(chat), Some(sender), Some(text)) = (
                         message["chat"]["id"].as_i64(),
                         message["from"]["id"].as_i64(),
                         message["text"].as_str(),
                     )
                     && !text.trim().is_empty()
+                    && let Some((kind, thread_id)) = self.inbound_address(message, chat)
                 {
                     let mut event = dm(
                         id.to_string(),
@@ -81,6 +143,8 @@ impl Telegram {
                         sender.to_string(),
                         text.to_owned(),
                     );
+                    event.chat.kind = kind;
+                    event.chat.thread_id = thread_id;
                     event.message_id = message["message_id"]
                         .as_i64()
                         .map(|value| value.to_string());
@@ -96,9 +160,12 @@ impl Telegram {
         }
     }
 
-    pub(super) async fn post(&self, chat: &str, text: &str) -> Result<()> {
-        self.call("sendMessage", json!({"chat_id": chat, "text": text}))
-            .await?;
+    pub(super) async fn post(&self, chat: &str, thread: Option<i64>, text: &str) -> Result<()> {
+        let mut body = json!({"chat_id": chat, "text": text});
+        if let Some(thread) = thread {
+            body["message_thread_id"] = json!(thread);
+        }
+        self.call("sendMessage", body).await?;
         Ok(())
     }
 }

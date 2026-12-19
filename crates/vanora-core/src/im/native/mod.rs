@@ -1,4 +1,4 @@
-//! Built-in direct text messaging. Pairing and ordinary sessions use the same account.
+//! Built-in text messaging. Pairing and ordinary sessions use the same account.
 
 mod discord;
 mod feishu;
@@ -18,7 +18,7 @@ use super::channel::{
     ActionError, ActionReply, AdapterRecord, BridgeRecord, Capabilities, ChatKind, ChatRef, Hello,
     LengthUnit, MessageEvent, PROTOCOL_VERSION, Sender, error_code,
 };
-use super::{setup, supervisor::ConnectionState};
+use super::{config::GroupConfig, setup, supervisor::ConnectionState};
 
 type Status = tokio::sync::watch::Sender<ConnectionState>;
 
@@ -41,6 +41,14 @@ pub(super) struct Session {
 
 impl Session {
     pub fn open(id: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        Self::open_with_groups(id, lookup, &[])
+    }
+
+    pub(super) fn open_with_groups(
+        id: &str,
+        lookup: impl Fn(&str) -> Option<String>,
+        groups: &[GroupConfig],
+    ) -> Result<Self> {
         let platform = setup::platform(id).context("unsupported chat platform")?;
         let lookup = |key: &str| {
             lookup(key)
@@ -56,7 +64,7 @@ impl Session {
             .build()?;
         let (account, limit, unit) = match id {
             "telegram" => (
-                Account::Telegram(telegram::Telegram::new(client, lookup)?),
+                Account::Telegram(telegram::Telegram::new(client, lookup, &instance, groups)?),
                 4096,
                 LengthUnit::Utf16,
             ),
@@ -161,10 +169,15 @@ impl Session {
         let BridgeRecord::Post(post) = record else {
             bail!("basic chat supports text posts only")
         };
-        ensure!(
-            post.chat.kind == ChatKind::Dm && post.chat.thread_id.is_none(),
-            "basic chat requires a direct message"
-        );
+        let telegram_thread = if let Account::Telegram(bot) = self.account.as_ref() {
+            bot.validate_destination(&post.chat)?
+        } else {
+            ensure!(
+                post.chat.kind == ChatKind::Dm && post.chat.thread_id.is_none(),
+                "basic chat requires a direct message"
+            );
+            None
+        };
         ensure!(
             post.document.attachments.is_empty() && post.document.buttons.is_empty(),
             "basic chat requires plain text"
@@ -174,7 +187,7 @@ impl Session {
             let chat = &post.chat.id;
             let text = &post.document.markdown;
             let result = match account.as_ref() {
-                Account::Telegram(bot) => bot.post(chat, text).await,
+                Account::Telegram(bot) => bot.post(chat, telegram_thread, text).await,
                 Account::Discord(bot) => bot.post(chat, text).await,
                 Account::Feishu(bot) => bot.post(chat, text).await,
                 Account::Wecom(bot) => bot.post(chat, text).await,
