@@ -237,6 +237,7 @@ pub(crate) fn permission_preset_label(preset: PermissionPreset) -> &'static str 
     match preset {
         PermissionPreset::AskForApproval => "Ask for approval",
         PermissionPreset::ApproveForMe => "Approve for me",
+        PermissionPreset::ApproveForMeWithNetwork => "Approve for me with network",
         PermissionPreset::FullAccess => "Full access",
         PermissionPreset::ReadOnly => "Read only",
         PermissionPreset::Custom => "Custom",
@@ -248,21 +249,7 @@ pub(crate) fn permission_preset_label(preset: PermissionPreset) -> &'static str 
 pub(crate) fn permission_settings(
     axes: vanora_core::runtime::permissions::PermissionAxes,
 ) -> RpcPermissionSettings {
-    RpcPermissionSettings {
-        sandbox_mode: match axes.sandbox_mode {
-            vanora_core::runtime::permissions::SandboxMode::ReadOnly => {
-                vanora_core::protocol::SandboxMode::ReadOnly
-            }
-            vanora_core::runtime::permissions::SandboxMode::WorkspaceWrite => {
-                vanora_core::protocol::SandboxMode::WorkspaceWrite
-            }
-            vanora_core::runtime::permissions::SandboxMode::DangerFullAccess => {
-                vanora_core::protocol::SandboxMode::DangerFullAccess
-            }
-        },
-        approval_policy: axes.approval.into(),
-        auto_review: axes.auto_review,
-    }
+    vanora_core::runtime::session_rpc::permissions::rpc_permission_settings(axes)
 }
 
 /// Human-readable axes shown under the `/permissions` picker.
@@ -275,7 +262,12 @@ pub(crate) fn permission_settings_description(settings: &RpcPermissionSettings) 
     let approval =
         vanora_core::runtime::permissions::ApprovalPolicy::from(settings.approval_policy);
     let review = if settings.auto_review { "on" } else { "off" };
-    format!("sandbox {sandbox} · approval {approval} · auto-review {review}")
+    let network = if settings.network_access {
+        " · requests network access"
+    } else {
+        ""
+    };
+    format!("sandbox {sandbox} · approval {approval} · auto-review {review}{network}")
 }
 
 /// The picker description for one permission preset.
@@ -286,6 +278,9 @@ pub(crate) fn permission_preset_description(preset: PermissionPreset) -> &'stati
         }
         PermissionPreset::ApproveForMe => {
             "unconfined calls are reviewed automatically; uncertain calls ask"
+        }
+        PermissionPreset::ApproveForMeWithNetwork => {
+            "automatic review · sandboxed commands request network access"
         }
         PermissionPreset::FullAccess => "no sandbox · no prompts",
         PermissionPreset::ReadOnly => {

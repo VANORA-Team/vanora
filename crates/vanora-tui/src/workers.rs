@@ -1387,23 +1387,7 @@ pub(crate) async fn run_remote_session_connection(
                                 .send_record(RpcInputRecord::Command(
                                     RpcCommand::SetPermissionPreset {
                                         id: Some(id),
-                                        preset: match preset {
-                                            PermissionPreset::AskForApproval => {
-                                                RpcPermissionPreset::AskForApproval
-                                            }
-                                            PermissionPreset::ApproveForMe => {
-                                                RpcPermissionPreset::ApproveForMe
-                                            }
-                                            PermissionPreset::FullAccess => {
-                                                RpcPermissionPreset::FullAccess
-                                            }
-                                            PermissionPreset::ReadOnly => {
-                                                RpcPermissionPreset::ReadOnly
-                                            }
-                                            PermissionPreset::Custom => {
-                                                RpcPermissionPreset::Custom
-                                            }
-                                        },
+                                        preset: vanora_core::runtime::session_rpc::permissions::rpc_permission_preset(preset),
                                     },
                                 ))
                                 .await?;

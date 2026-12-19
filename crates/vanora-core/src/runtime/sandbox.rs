@@ -36,6 +36,7 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::runtime::{
+    CancellationToken,
     tool_command::{
         CommandConfinement, DesktopLaunch, LocalToolCommandExecutor, ToolCommandCompletion,
         ToolCommandExecutor, ToolCommandFuture, ToolCommandOutput, ToolCommandOutputCallback,
@@ -326,6 +327,8 @@ pub struct SandboxExecutorConfig {
     pub workspace_root: PathBuf,
     pub(crate) managed_checkout: Option<PathBuf>,
     pub settings: SandboxSettings,
+    /// Direct network access requested by the session, shared with its derived executors.
+    pub(crate) session_network: Option<CancellationToken>,
     /// The global settings file selected by Vanora, or its primary path when absent.
     pub settings_file: PathBuf,
     pub workspace_trusted: bool,
@@ -361,6 +364,7 @@ impl SandboxExecutorConfig {
             workspace_root,
             managed_checkout: None,
             settings,
+            session_network: None,
             settings_file,
             workspace_trusted,
             git_safe_directories,
@@ -373,6 +377,37 @@ impl SandboxExecutorConfig {
             true => Ok(()),
             false => bail!("the sandbox is disabled; use the local command executor instead"),
         }
+    }
+
+    pub(crate) fn request_session_network(&mut self) {
+        // Keep explicit host settings authoritative and leave the loaded file
+        // values intact for the policy checks performed before every launch.
+        if self.settings.network.is_none() && !self.settings.network_access {
+            self.session_network = Some(CancellationToken::new());
+        }
+    }
+
+    fn requested_network(&self) -> NetworkMode {
+        if self.session_network.is_some() {
+            NetworkMode::Unrestricted
+        } else {
+            self.settings.requested_network()
+        }
+    }
+
+    pub(crate) fn revoke_session_network(&self) -> bool {
+        if let Some(lifetime) = &self.session_network {
+            lifetime.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn session_network_revoked(&self) -> bool {
+        self.session_network
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
     }
 }
 
@@ -767,6 +802,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
                 }
                 let cancelled = || {
                     aborted.load(Ordering::Acquire)
+                        || config.session_network_revoked()
                         || grant.as_ref().is_some_and(|g| g.expired())
                         || mode.is_more_permissive_than(
                             *active_mode.lock().unwrap_or_else(PoisonError::into_inner),
@@ -813,7 +849,9 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
                 let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
                 // A downgrade may have swept the registry while the OS was
                 // starting this process. The guard cancels it on rejection.
-                if mode.is_more_permissive_than(self.current_mode()) {
+                if mode.is_more_permissive_than(self.current_mode())
+                    || self.config.session_network_revoked()
+                {
                     bail!("the session's permission settings changed");
                 }
                 prune_sessions(&mut sessions, None);
@@ -1081,7 +1119,7 @@ fn effective_network(config: &SandboxAuthority, grant: Option<&ScopedGrant>) -> 
     if grant.is_some_and(|grant| !grant.scope.resources.domains.is_empty()) {
         NetworkMode::ProxyOnly
     } else {
-        config.settings.requested_network()
+        config.requested_network()
     }
 }
 
@@ -1167,6 +1205,7 @@ fn start_error_keeps_the_session(error: &HostError) -> bool {
 /// can take an instance from the pool or return one after a clean exit.
 struct CommandSandbox {
     grant: Option<Arc<ScopedGrant>>,
+    session_network: Option<CancellationToken>,
     pool: Option<Arc<SandboxPool>>,
     mode: SandboxMode,
     instance: Sandbox,
@@ -1192,6 +1231,7 @@ impl CommandSandbox {
         };
         Ok(Some(Self {
             grant,
+            session_network: config.session_network.clone(),
             pool,
             mode,
             instance,
@@ -1202,6 +1242,13 @@ impl CommandSandbox {
     /// Shell output can arrive in very small chunks. Check the cancellation
     /// token for every event and bound filesystem checks during long runs.
     fn verify(&mut self, before_input: bool) -> Result<()> {
+        anyhow::ensure!(
+            !self
+                .session_network
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled),
+            "the session's network permissions changed"
+        );
         if let Some(grant) = &self.grant
             && (before_input
                 || grant.expired()
@@ -1243,7 +1290,7 @@ fn sandbox_command(
     let mut command = Command::shell(command)
         .cwd(sandbox_path(Path::new(working_directory.as_str())))
         .tty(tty)
-        .network(config.settings.requested_network())
+        .network(config.requested_network())
         .git_safe_directories(config.git_safe_directories.iter().cloned());
     // The Windows terminal uses ConPTY and has no TERM override.
     if tty && !cfg!(windows) {
@@ -1556,7 +1603,11 @@ fn run_one_shot(
     } else {
         config.verify()?;
     }
-    let cancelled = || stop.load(Ordering::Relaxed) || grant.as_ref().is_some_and(|g| g.expired());
+    let cancelled = || {
+        stop.load(Ordering::Relaxed)
+            || config.session_network_revoked()
+            || grant.as_ref().is_some_and(|g| g.expired())
+    };
     let Some(mut sandbox) = CommandSandbox::acquire(config, pool, mode, grant.clone(), cancelled)?
     else {
         return Ok(OneShotOutput::cancelled(&capture));
@@ -2312,6 +2363,7 @@ mod tests {
             managed_checkout: None,
             workspace_root: path.to_path_buf(),
             settings: SandboxSettings::default(),
+            session_network: None,
             settings_file: path.join(SETTINGS_FILE_NAME),
             workspace_trusted: true,
             git_safe_directories: Vec::new(),
@@ -2386,6 +2438,7 @@ mod tests {
                     managed_checkout: None,
                     workspace_root: dir.path().to_path_buf(),
                     settings: SandboxSettings::default(),
+                    session_network: None,
                     settings_file: dir.path().join(SETTINGS_FILE_NAME),
                     workspace_trusted: true,
                     git_safe_directories: Vec::new(),

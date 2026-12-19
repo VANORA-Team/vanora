@@ -321,7 +321,7 @@ pub(crate) struct SessionRunPermissions<'a> {
     pub(crate) sandbox_review: bool,
     pub(crate) resource_turn: &'a mut Option<crate::runtime::sandbox::resources::ResourceTurn>,
     pub(crate) control: Option<&'a crate::runtime::SessionPermissionControl>,
-    pub(crate) executor_mode: &'a mut crate::runtime::permissions::SandboxMode,
+    pub(crate) executor_settings: &'a mut crate::runtime::session::CommandSandboxSettings,
 }
 
 impl SessionRunPermissions<'_> {
@@ -356,16 +356,17 @@ impl SessionRunPermissions<'_> {
         }
         if crate::runtime::session::executor_needs_update(
             executor.as_ref(),
-            *self.executor_mode,
-            permissions.effective_sandbox_mode(),
+            *self.executor_settings,
+            permissions.effective_axes().into(),
         ) {
-            *self.executor_mode = crate::runtime::session::rebuild_command_executor_for_session(
+            *self.executor_settings = crate::runtime::session::rebuild_command_executor_for_session(
                 tool_dir,
                 permissions.host_task_checkout.clone().as_deref(),
                 workspace.workspace_trusted,
                 executor,
                 self.executor_handle,
                 permissions,
+                *self.executor_settings,
             );
             executor.set_strip_sensitive_env(permissions.multi_user_privacy);
         }

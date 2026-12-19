@@ -1813,6 +1813,96 @@ async fn rpc_get_messages_returns_pi_agent_messages() {
     assert_eq!(messages[2]["content"][0]["text"], "answer");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn linux_network_permission_preset_changes_only_sandbox_network() -> anyhow::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let project = TestProject::new();
+    fs::create_dir(project.1.join(".vanora"))?;
+    let settings = project.1.join(".vanora/sandbox.json");
+    let policy = project.1.join(".config/vanora/sandbox");
+    fs::create_dir_all(&policy)?;
+    for (path, value) in [
+        (settings.clone(), json!({})),
+        (
+            policy.join("linux-policy.json"),
+            json!({"network":"unrestricted"}),
+        ),
+    ] {
+        serde_json::to_writer(
+            File::options()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)?,
+            &value,
+        )?;
+    }
+    // A listener outside the sandbox tests connectivity without public DNS or a remote service.
+    let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let address = listener.local_addr()?;
+    let command = format!("printf x > /dev/tcp/{}/{}", address.ip(), address.port());
+
+    let online = "approve-for-me-with-network";
+    let mut child = project.spawn_rpc(
+        &["--no-session", "--permissions", online],
+        &project.write_model_config(),
+    );
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    for (preset, network, exit_code) in [
+        (None, "unrestricted", 0),
+        (Some("approve-for-me"), "offline", 1),
+        (Some(online), "unrestricted", 0),
+    ] {
+        if let Some(preset) = preset {
+            let request = json!({"type":"set_permission_preset","id":"preset","preset":preset});
+            stdin.write_all(format!("{request}\n").as_bytes()).await?;
+            let response = read_scoped_rpc_response(&mut stdout, "preset").await;
+            assert_eq!(response["success"], true, "{response}");
+        }
+        stdin
+            .write_all(b"{\"type\":\"get_state\",\"id\":\"state\"}\n")
+            .await?;
+        let response = read_scoped_rpc_response(&mut stdout, "state").await;
+        let state = &response["data"];
+        let preset = preset.unwrap_or(online);
+        assert_eq!(state["permissionPreset"], preset);
+        assert_eq!(state["permission"]["sandboxMode"], "workspace-write");
+        assert_eq!(state["permission"]["approvalPolicy"], "on-request");
+        assert_eq!(state["permission"]["autoReview"], true);
+        assert_eq!(
+            state["permission"]["networkAccess"]
+                .as_bool()
+                .unwrap_or(false),
+            preset == online
+        );
+        assert_eq!(
+            state["sandboxCapabilities"]["effective"]["network"], network,
+            "{state}"
+        );
+
+        let request = json!({"type":"bash","id":"check","command":command});
+        stdin.write_all(format!("{request}\n").as_bytes()).await?;
+        let response = read_scoped_rpc_response(&mut stdout, "check").await;
+        assert_eq!(response["data"]["exitCode"], exit_code, "{response}");
+    }
+    drop(stdin);
+    assert!(child.wait().await?.success());
+
+    // An explicit offline setting still applies when host policy allows direct access.
+    fs::write(settings, r#"{"network":{"mode":"offline"}}"#)?;
+    let state = project
+        .rpc_state(&["--no-session", "--permissions", online])
+        .await;
+    assert_eq!(
+        state["sandboxCapabilities"]["effective"]["network"], "offline",
+        "{state}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn rpc_checkpoint_restores_conversation_only_after_confirmation() {
     let project = TestProject::new();

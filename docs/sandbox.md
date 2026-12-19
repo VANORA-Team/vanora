@@ -196,14 +196,22 @@ or `Edit` select the files a patch changes.
 
 ### Presets
 
-`/permissions` presets expand into both axes plus automatic review:
+`/permissions` presets set the sandbox mode, approval policy, automatic review,
+and whether the session requests networking for sandboxed commands.
 
-| Preset | Sandbox mode | Approval policy | Automatic review |
-| --- | --- | --- | --- |
-| `ask-for-approval` | `workspace-write` | `on-request` | off |
-| `approve-for-me` | `workspace-write` | `on-request` | on |
-| `full-access` | `danger-full-access` | `never` | off |
-| `read-only` | `read-only` | `on-request` | off |
+| Preset | Sandbox mode | Approval policy | Automatic review | Sandbox networking |
+| --- | --- | --- | --- | --- |
+| `ask-for-approval` | `workspace-write` | `on-request` | off | Inherit settings |
+| `approve-for-me` | `workspace-write` | `on-request` | on | Inherit settings |
+| `approve-for-me-with-network` | `workspace-write` | `on-request` | on | Request direct access |
+| `full-access` | `danger-full-access` | `never` | off | Unconfined |
+| `read-only` | `read-only` | `on-request` | off | Inherit settings |
+
+Use `vanora --permissions approve-for-me-with-network` to select this preset
+at startup. An explicit `network.mode` in `sandbox.json` takes precedence.
+Direct access requires `"network": "unrestricted"` in the host policy. On
+Linux, set it in `~/.config/vanora/sandbox/linux-policy.json` (or under
+`$XDG_CONFIG_HOME`). See [Host policy](#host-policy).
 
 ### Default permissions
 

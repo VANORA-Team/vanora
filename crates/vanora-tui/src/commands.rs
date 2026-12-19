@@ -218,7 +218,7 @@ fn parse_tui_permissions_command(prompt: &str) -> Option<std::result::Result<(),
         Some(Ok(()))
     } else {
         Some(Err(
-            "Use /permissions to choose ask-for-approval, approve-for-me, full-access, or read-only"
+            "Use /permissions to choose ask-for-approval, approve-for-me, approve-for-me-with-network, full-access, or read-only"
                 .to_owned(),
         ))
     }

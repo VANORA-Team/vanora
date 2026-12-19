@@ -15,6 +15,9 @@ fn core_permission_preset(
         crate::protocol::PermissionPreset::ApproveForMe => {
             crate::runtime::permissions::PermissionPreset::ApproveForMe
         }
+        crate::protocol::PermissionPreset::ApproveForMeWithNetwork => {
+            crate::runtime::permissions::PermissionPreset::ApproveForMeWithNetwork
+        }
         crate::protocol::PermissionPreset::FullAccess => {
             crate::runtime::permissions::PermissionPreset::FullAccess
         }
@@ -53,6 +56,9 @@ pub fn rpc_permission_preset(
         }
         crate::runtime::permissions::PermissionPreset::ApproveForMe => {
             RpcPermissionPreset::ApproveForMe
+        }
+        crate::runtime::permissions::PermissionPreset::ApproveForMeWithNetwork => {
+            RpcPermissionPreset::ApproveForMeWithNetwork
         }
         crate::runtime::permissions::PermissionPreset::FullAccess => {
             RpcPermissionPreset::FullAccess
@@ -102,6 +108,7 @@ pub fn rpc_permission_settings(
         sandbox_mode: rpc_sandbox_mode(axes.sandbox_mode),
         approval_policy: axes.approval.into(),
         auto_review: axes.auto_review,
+        network_access: axes.network_access,
     }
 }
 

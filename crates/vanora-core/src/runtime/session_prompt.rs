@@ -1,5 +1,6 @@
 //! Prompt entry points, the agent run they drive, and manual compaction.
 
+use super::session::executor_needs_update;
 use super::*;
 
 /// Outcome of submitting an authored prompt.
@@ -889,7 +890,7 @@ impl AgentSession {
                 host_task_checkout,
                 tool_workspace,
                 command_executor,
-                command_executor_sandbox_mode,
+                command_executor_settings,
                 messages,
                 read_snapshot,
                 compaction_active,
@@ -1134,7 +1135,7 @@ impl AgentSession {
                             capabilities: &self.sandbox_capabilities,
                             sandbox_review: interaction.as_ref().is_some_and(InteractionClient::supports_sandbox_review),
                             control: active_live_permissions,
-                            executor_mode: command_executor_sandbox_mode,
+                            executor_settings: command_executor_settings,
                         }),
                         computer_use: Some(&self.computer_use),
                         browser: self.browser.as_ref().map(|owner| &owner.0),
@@ -1198,15 +1199,20 @@ impl AgentSession {
                 ))
                 .await?;
                 if !has_collaborator_permission
-                    && *command_executor_sandbox_mode != active_permission.effective_sandbox_mode()
+                    && executor_needs_update(
+                        command_executor.as_ref(),
+                        *command_executor_settings,
+                        active_permission.effective_axes().into(),
+                    )
                 {
-                    *command_executor_sandbox_mode = rebuild_command_executor_for_session(
+                    *command_executor_settings = rebuild_command_executor_for_session(
                         tool_dir,
                         host_task_checkout.as_deref(),
                         tool_workspace.workspace_trusted,
                         command_executor,
                         &self.command_executor_handle,
                         active_permission,
+                        *command_executor_settings,
                     );
                     command_executor.set_strip_sensitive_env(multi_user.is_privacy_enforced());
                 }

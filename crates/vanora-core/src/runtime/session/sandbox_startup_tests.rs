@@ -10,11 +10,17 @@ use crate::runtime::tool_command::{
 };
 use crate::runtime::tool_fs::ToolPath;
 
+const WORKSPACE_WRITE: CommandSandboxSettings = CommandSandboxSettings {
+    mode: SandboxMode::WorkspaceWrite,
+    network_access: false,
+};
+
 fn config_from_json(json: &str, workspace: &Path) -> anyhow::Result<SandboxExecutorConfig> {
     Ok(SandboxExecutorConfig {
         managed_checkout: None,
         workspace_root: workspace.to_path_buf(),
         settings: serde_json::from_str(json).context("invalid sandbox settings")?,
+        session_network: None,
         settings_file: workspace.join("sandbox.json"),
         workspace_trusted: true,
         git_safe_directories: Vec::new(),
@@ -59,7 +65,7 @@ async fn invalid_settings_or_failed_sandbox_startup_refuse_commands() {
             "invalid_request",
         ),
     ] {
-        let executor = command_executor_from_config(config, SandboxMode::WorkspaceWrite);
+        let executor = command_executor_from_config(config, WORKSPACE_WRITE);
         assert!(executor.awaits_sandbox());
         let reason = executor.sandbox_refusal().expect("blocked executor");
         assert!(reason.contains("refusing unconfined commands"), "{reason}");
@@ -121,7 +127,7 @@ async fn explicitly_disabled_sandbox_runs_local_commands() {
     std::fs::create_dir(&workspace).unwrap();
     let executor = command_executor_from_config(
         config_from_file(&workspace, &settings_file),
-        SandboxMode::WorkspaceWrite,
+        WORKSPACE_WRITE,
     );
     assert_eq!(executor.confinement(), CommandConfinement::Unconfined);
     assert!(executor.sandbox_refusal().is_none());
@@ -144,7 +150,7 @@ async fn explicitly_disabled_sandbox_runs_local_commands() {
 fn assert_refused_settings(workspace: &Path, path: &Path, cause: &str) {
     let config = config_from_file(workspace, path).expect("parse the requested opt-out");
     assert!(!config.settings.enabled);
-    let executor = command_executor_from_config(Ok(config), SandboxMode::WorkspaceWrite);
+    let executor = command_executor_from_config(Ok(config), WORKSPACE_WRITE);
     let refusal = executor.sandbox_refusal().expect("must not opt out");
     assert!(
         refusal.contains("cannot trust the sandbox opt-out"),
@@ -227,8 +233,8 @@ fn sandbox_retry_adopts_refusal_and_recovers_only_into_confinement() {
     }
 
     let workspace = Path::new("relative"); // Make sandbox startup fail without a host probe.
-    let mode = SandboxMode::WorkspaceWrite;
-    let build = |json| command_executor_from_config(config_from_json(json, workspace), mode);
+    let build =
+        |json| command_executor_from_config(config_from_json(json, workspace), WORKSPACE_WRITE);
     let mut blocked = build("{}");
     let changed_refusal = build(r#"{"network":null}"#);
     let local = Arc::new(LocalToolCommandExecutor::default());
@@ -291,7 +297,9 @@ fn sandbox_retry_adopts_refusal_and_recovers_only_into_confinement() {
             &mut blocked,
             &handle,
             &mut permission,
-        ),
+            WORKSPACE_WRITE,
+        )
+        .mode,
         SandboxMode::DangerFullAccess,
     );
     assert_eq!(blocked.confinement(), CommandConfinement::Unconfined);

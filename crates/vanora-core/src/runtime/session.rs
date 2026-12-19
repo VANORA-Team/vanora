@@ -32,9 +32,8 @@ pub struct AgentSession {
     pub(crate) tool_workspace: ToolWorkspace,
     pub(crate) command_executor: Arc<dyn ToolCommandExecutor>,
     pub(crate) command_executor_handle: Arc<Mutex<Arc<dyn ToolCommandExecutor>>>,
-    /// Sandbox mode the current command executor was built for, so plan-mode
-    /// transitions rebuild it only when the effective mode changes.
-    pub(crate) command_executor_sandbox_mode: SandboxMode,
+    /// Settings the current command executor was built for.
+    pub(crate) command_executor_settings: CommandSandboxSettings,
     pub(crate) messages: Vec<model::Message>,
     /// The last context estimate, kept so repeated stat reads during a turn do
     /// not rebuild the tool loadout and system prompt.
@@ -187,19 +186,30 @@ impl SessionPermissionControl {
                 permission.approval_lifetime.cancel();
                 // A downgrade and a restore can both arrive before the next
                 // tool call. Revoke broader processes as soon as it persists.
-                let mode = permission.effective_sandbox_mode();
-                if previous.sandbox_mode.is_more_permissive_than(mode) {
+                let current = permission.effective_axes();
+                let mode = current.sandbox_mode;
+                let network_downgrade = previous.network_access && !current.network_access;
+                if network_downgrade || previous.sandbox_mode.is_more_permissive_than(mode) {
                     let executor = self
                         .command_executor_handle
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone();
-                    let running = executor
-                        .confinement()
-                        .sandbox_mode()
-                        .unwrap_or(SandboxMode::DangerFullAccess);
-                    if running.is_more_permissive_than(mode) && !executor.set_sandbox_mode(mode) {
+                    if network_downgrade
+                        && executor
+                            .sandbox_authority()
+                            .is_some_and(|authority| authority.revoke_session_network())
+                    {
                         executor.reset_sessions();
+                    } else {
+                        let running = executor
+                            .confinement()
+                            .sandbox_mode()
+                            .unwrap_or(SandboxMode::DangerFullAccess);
+                        if running.is_more_permissive_than(mode) && !executor.set_sandbox_mode(mode)
+                        {
+                            executor.reset_sessions();
+                        }
                     }
                 }
             }
@@ -318,13 +328,28 @@ pub(crate) fn session_boundary(
     }
 }
 
-pub(crate) fn build_command_executor(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CommandSandboxSettings {
+    pub(crate) mode: SandboxMode,
+    network_access: bool,
+}
+
+impl From<crate::runtime::permissions::PermissionAxes> for CommandSandboxSettings {
+    fn from(axes: crate::runtime::permissions::PermissionAxes) -> Self {
+        Self {
+            mode: axes.sandbox_mode,
+            network_access: axes.network_access,
+        }
+    }
+}
+
+fn build_command_executor(
     tool_dir: &Path,
-    sandbox_mode: SandboxMode,
+    settings: CommandSandboxSettings,
     workspace_trusted: bool,
     managed_host_checkout: bool,
 ) -> Arc<dyn ToolCommandExecutor> {
-    match sandbox_mode {
+    match settings.mode {
         SandboxMode::DangerFullAccess => local_command_executor(tool_dir, None),
         SandboxMode::ReadOnly | SandboxMode::WorkspaceWrite
             if crate::runtime::sandbox::OS_SANDBOX_DISABLED =>
@@ -340,7 +365,7 @@ pub(crate) fn build_command_executor(
                     config
                 },
             ),
-            sandbox_mode,
+            settings,
         ),
     }
 }
@@ -357,7 +382,7 @@ fn local_command_executor(
 
 fn command_executor_from_config(
     config: anyhow::Result<SandboxExecutorConfig>,
-    sandbox_mode: SandboxMode,
+    settings: CommandSandboxSettings,
 ) -> Arc<dyn ToolCommandExecutor> {
     let mut config = match config {
         Ok(config) => config,
@@ -376,7 +401,10 @@ fn command_executor_from_config(
         }
         return local_command_executor(&config.workspace_root, Some(&config.settings_file));
     }
-    config.settings.mode = sandbox_mode;
+    config.settings.mode = settings.mode;
+    if settings.network_access {
+        config.request_session_network();
+    }
     match SandboxCommandExecutor::with_config(config) {
         Ok(executor) => Arc::new(executor),
         Err(error) => crate::runtime::sandbox::refuse_unconfined_commands(error),
@@ -414,17 +442,29 @@ fn would_drop_sandbox_refusal(
 }
 
 /// A live downgrade can narrow the executor before the session refreshes its
-/// cached mode. Compare both so a subsequent restore takes effect.
+/// cached settings. Compare both so a subsequent restore takes effect.
 pub(crate) fn executor_needs_update(
     executor: &dyn ToolCommandExecutor,
-    cached: SandboxMode,
-    desired: SandboxMode,
+    cached: CommandSandboxSettings,
+    desired: CommandSandboxSettings,
 ) -> bool {
-    cached != desired
+    cached.mode != desired.mode
+        || executor_needs_network_update(executor, cached, desired)
         || executor
             .confinement()
             .sandbox_mode()
-            .is_some_and(|actual| actual != desired)
+            .is_some_and(|actual| actual != desired.mode)
+}
+
+fn executor_needs_network_update(
+    executor: &dyn ToolCommandExecutor,
+    cached: CommandSandboxSettings,
+    desired: CommandSandboxSettings,
+) -> bool {
+    cached.network_access != desired.network_access
+        || executor
+            .sandbox_authority()
+            .is_some_and(|authority| authority.session_network_revoked())
 }
 
 /// Update the executor and publish any replacement to live session handles.
@@ -435,27 +475,41 @@ pub(crate) fn rebuild_command_executor_for_session(
     command_executor: &mut Arc<dyn ToolCommandExecutor>,
     command_executor_handle: &Mutex<Arc<dyn ToolCommandExecutor>>,
     permission: &mut SessionPermissions,
-) -> SandboxMode {
-    let sandbox_mode = permission.effective_sandbox_mode();
-    if !command_executor.set_sandbox_mode(sandbox_mode) {
+    cached: CommandSandboxSettings,
+) -> CommandSandboxSettings {
+    let settings = permission.effective_axes().into();
+    if executor_needs_network_update(command_executor.as_ref(), cached, settings)
+        || !command_executor.set_sandbox_mode(settings.mode)
+    {
+        if let Some(authority) = command_executor.sandbox_authority() {
+            authority.revoke_session_network();
+        }
         let executor = build_command_executor(
             host_task_checkout.unwrap_or(tool_dir),
-            sandbox_mode,
+            settings,
             workspace_trusted,
             permission.managed_host_checkout,
         );
         // A plan-mode transition or a change between restricted modes must not
         // silently turn a refusal into unconfined execution.
-        if !would_drop_sandbox_refusal(command_executor.as_ref(), executor.as_ref(), sandbox_mode) {
+        if !would_drop_sandbox_refusal(command_executor.as_ref(), executor.as_ref(), settings.mode)
+        {
             command_executor.reset_sessions();
-            *command_executor = executor;
-            *command_executor_handle
+            let mut handle = command_executor_handle
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(command_executor);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // A live update can retire this snapshot while the backend is opening.
+            if permission.approval_lifetime.is_cancelled()
+                && let Some(authority) = executor.sandbox_authority()
+            {
+                authority.revoke_session_network();
+            }
+            *handle = Arc::clone(&executor);
+            *command_executor = executor;
         }
     }
     update_command_confinement(permission, command_executor.as_ref());
-    sandbox_mode
+    settings
 }
 
 /// Keep foreground execution as the default for existing plugins. Lifecycle
@@ -529,7 +583,7 @@ impl SessionToolRuntime {
         };
         let command_executor = build_command_executor(
             host_task_checkout.unwrap_or(tool_dir),
-            axes.sandbox_mode,
+            axes.into(),
             workspace_trusted,
             managed_host_checkout,
         );
@@ -715,7 +769,7 @@ impl AgentSession {
             tool_workspace,
             command_executor_handle: Arc::new(Mutex::new(Arc::clone(&command_executor))),
             command_executor,
-            command_executor_sandbox_mode: permission.effective_sandbox_mode(),
+            command_executor_settings: permission.effective_axes().into(),
             messages: Vec::new(),
             context_usage_cache: Mutex::new(None),
             #[cfg(test)]
@@ -2132,20 +2186,21 @@ impl AgentSession {
             .command_executor_handle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = executor;
-        self.command_executor_sandbox_mode = self.permission.effective_sandbox_mode();
+        self.command_executor_settings = self.permission.effective_axes().into();
         update_command_confinement(&mut self.permission, self.command_executor.as_ref());
         self.publish_sandbox_capabilities();
     }
 
-    /// Rebuild the command executor for the session's effective sandbox mode.
+    /// Rebuild the command executor for the session's effective sandbox settings.
     pub(crate) fn rebuild_command_executor(&mut self) {
-        self.command_executor_sandbox_mode = rebuild_command_executor_for_session(
+        self.command_executor_settings = rebuild_command_executor_for_session(
             &self.tool_dir,
             self.host_task_checkout.as_deref(),
             self.workspace_trusted,
             &mut self.command_executor,
             &self.command_executor_handle,
             &mut self.permission,
+            self.command_executor_settings,
         );
         self.sync_multi_user_privacy();
     }
@@ -2157,8 +2212,8 @@ impl AgentSession {
         if !self.command_executor.awaits_sandbox() {
             return;
         }
-        let mode = self.permission.effective_sandbox_mode();
-        if mode == SandboxMode::DangerFullAccess {
+        let settings: CommandSandboxSettings = self.permission.effective_axes().into();
+        if settings.mode == SandboxMode::DangerFullAccess {
             return;
         }
         // A platform sandbox probe can block while it starts a restricted process.
@@ -2169,7 +2224,7 @@ impl AgentSession {
         let workspace_trusted = self.workspace_trusted;
         let managed = self.permission.managed_host_checkout;
         let Ok(executor) = tokio::task::spawn_blocking(move || {
-            build_command_executor(&directory, mode, workspace_trusted, managed)
+            build_command_executor(&directory, settings, workspace_trusted, managed)
         })
         .await
         else {
@@ -2181,13 +2236,13 @@ impl AgentSession {
         }
     }
 
-    /// Rebuild the executor only when the effective sandbox mode changed.
+    /// Rebuild the executor only when the effective sandbox settings changed.
     pub(crate) fn sync_command_executor(&mut self) {
         self.sync_browser_permissions();
         if executor_needs_update(
             self.command_executor.as_ref(),
-            self.command_executor_sandbox_mode,
-            self.permission.effective_sandbox_mode(),
+            self.command_executor_settings,
+            self.permission.effective_axes().into(),
         ) {
             self.rebuild_command_executor();
         }

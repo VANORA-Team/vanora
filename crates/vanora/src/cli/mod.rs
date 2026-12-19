@@ -131,6 +131,7 @@ struct RuntimeArgs {
         value_parser = [
             "ask-for-approval",
             "approve-for-me",
+            "approve-for-me-with-network",
             "full-access",
             "read-only",
         ]

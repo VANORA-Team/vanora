@@ -635,9 +635,8 @@ async fn permission_reviewer_seam_enforces_builtin_denylist_fails_closed_and_hon
         input: json!({ "command": command }),
         boundary: Boundary::OutsideSandbox,
         axes: PermissionAxes {
-            sandbox_mode: SandboxMode::WorkspaceWrite,
-            approval: ApprovalPolicy::UnlessTrusted,
             auto_review: true,
+            ..PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::UnlessTrusted)
         },
     };
 

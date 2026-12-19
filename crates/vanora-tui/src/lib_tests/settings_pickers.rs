@@ -17,7 +17,7 @@ fn permissions_picker_shows_the_active_granular_approval_categories() {
 }
 
 #[test]
-fn permissions_picker_marks_the_current_preset_and_applies_each_option() {
+fn permissions_picker_marks_the_current_preset_and_applies_selections() {
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
     let mut app = test_app();
@@ -37,7 +37,6 @@ fn permissions_picker_marks_the_current_preset_and_applies_each_option() {
             .unwrap(),
         "the picker highlights the current preset"
     );
-    // Approve for me is now backed by the provider auto-reviewer.
     app.permission_preset_picker.as_mut().unwrap().selected = 1;
     assert!(matches!(
         handle_key(&mut app, key(KeyCode::Enter), 80),
@@ -57,7 +56,10 @@ fn permissions_picker_marks_the_current_preset_and_applies_each_option() {
         Some(&setting_tx),
         "/permissions"
     ));
-    app.permission_preset_picker.as_mut().unwrap().selected = 2;
+    app.permission_preset_picker.as_mut().unwrap().selected = PermissionPreset::ALL
+        .iter()
+        .position(|preset| *preset == PermissionPreset::ApproveForMeWithNetwork)
+        .unwrap();
     assert!(matches!(
         handle_key(&mut app, key(KeyCode::Enter), 80),
         Action::None
@@ -65,7 +67,7 @@ fn permissions_picker_marks_the_current_preset_and_applies_each_option() {
     assert!(matches!(
         setting_rx.try_recv(),
         Ok(SessionSettingRequest::PermissionPreset(
-            PermissionPreset::FullAccess
+            PermissionPreset::ApproveForMeWithNetwork
         ))
     ));
     assert!(app.permission_preset_picker.is_none());

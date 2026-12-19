@@ -250,6 +250,8 @@ pub enum PermissionPreset {
     AskForApproval,
     /// Confine writes to the workspace and route unconfined calls through automatic review.
     ApproveForMe,
+    /// Also request direct network access for sandboxed commands.
+    ApproveForMeWithNetwork,
     /// Run without confinement or approval.
     FullAccess,
     /// Allow inspection only.
@@ -260,9 +262,10 @@ pub enum PermissionPreset {
 
 impl PermissionPreset {
     /// Every preset, in the order a picker should list them.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::AskForApproval,
         Self::ApproveForMe,
+        Self::ApproveForMeWithNetwork,
         Self::FullAccess,
         Self::ReadOnly,
     ];
@@ -271,6 +274,7 @@ impl PermissionPreset {
         match self {
             Self::AskForApproval => "ask-for-approval",
             Self::ApproveForMe => "approve-for-me",
+            Self::ApproveForMeWithNetwork => "approve-for-me-with-network",
             Self::FullAccess => "full-access",
             Self::ReadOnly => "read-only",
             Self::Custom => "custom",
@@ -292,9 +296,12 @@ impl PermissionPreset {
                 PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::OnRequest)
             }
             Self::ApproveForMe => PermissionAxes {
-                sandbox_mode: SandboxMode::WorkspaceWrite,
-                approval: ApprovalPolicy::OnRequest,
                 auto_review: true,
+                ..Self::AskForApproval.axes()
+            },
+            Self::ApproveForMeWithNetwork => PermissionAxes {
+                network_access: true,
+                ..Self::ApproveForMe.axes()
             },
             Self::FullAccess => {
                 PermissionAxes::new(SandboxMode::DangerFullAccess, ApprovalPolicy::Never)
@@ -321,6 +328,9 @@ pub struct PermissionAxes {
     /// falling back to the human approval prompt.
     #[serde(default)]
     pub auto_review: bool,
+    /// Request direct networking when no explicit sandbox network mode is configured.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_access: bool,
 }
 
 impl PermissionAxes {
@@ -329,6 +339,7 @@ impl PermissionAxes {
             sandbox_mode,
             approval,
             auto_review: false,
+            network_access: false,
         }
     }
 
@@ -347,16 +358,10 @@ impl PermissionAxes {
 
     /// The preset whose axes match these exactly, if any.
     pub fn matching_preset(self) -> PermissionPreset {
-        for preset in PermissionPreset::ALL {
-            let axes = preset.axes();
-            if axes.sandbox_mode == self.sandbox_mode
-                && axes.approval == self.approval
-                && axes.auto_review == self.auto_review
-            {
-                return preset;
-            }
-        }
-        PermissionPreset::Custom
+        PermissionPreset::ALL
+            .into_iter()
+            .find(|preset| preset.axes() == self)
+            .unwrap_or(PermissionPreset::Custom)
     }
 }
 
@@ -373,11 +378,14 @@ impl FromStr for PermissionPreset {
         match normalize_name(value).as_str() {
             "ask-for-approval" | "askforapproval" => Ok(Self::AskForApproval),
             "approve-for-me" | "approveforme" => Ok(Self::ApproveForMe),
+            "approve-for-me-with-network" | "approveformewithnetwork" => {
+                Ok(Self::ApproveForMeWithNetwork)
+            }
             "full-access" | "fullaccess" => Ok(Self::FullAccess),
             "read-only" | "readonly" => Ok(Self::ReadOnly),
             "custom" => Ok(Self::Custom),
             _ => Err(format!(
-                "unknown permission preset {value:?}; expected ask-for-approval, approve-for-me, full-access, read-only, or custom"
+                "unknown permission preset {value:?}; expected ask-for-approval, approve-for-me, approve-for-me-with-network, full-access, read-only, or custom"
             )),
         }
     }
@@ -1495,11 +1503,7 @@ impl SessionPermissions {
         let mut tightened = self.clone();
         tightened.multi_user_privacy = true;
         if require_owner_approval && tightened.axes.sandbox_mode == SandboxMode::DangerFullAccess {
-            let axes = PermissionAxes {
-                sandbox_mode: SandboxMode::WorkspaceWrite,
-                approval: ApprovalPolicy::OnRequest,
-                auto_review: false,
-            };
+            let axes = PermissionPreset::AskForApproval.axes();
             tightened.set_axes(axes);
         }
         tightened
@@ -2080,9 +2084,8 @@ mod tests {
 
         let decide_with_policy = |flags: GranularApprovalPolicy, call: &PermissionCall<'_>| {
             let axes = PermissionAxes {
-                approval: ApprovalPolicy::Granular(flags),
-                sandbox_mode: SandboxMode::WorkspaceWrite,
                 auto_review: true,
+                ..PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::Granular(flags))
             };
             decide(
                 call,
@@ -3098,9 +3101,8 @@ mod tests {
         let empty = PermissionRules::empty();
         let decide_for = |sandbox_mode, approval| {
             let axes = PermissionAxes {
-                approval,
-                sandbox_mode,
                 auto_review: true,
+                ..PermissionAxes::new(sandbox_mode, approval)
             };
             decide_language_server_start(
                 &call,

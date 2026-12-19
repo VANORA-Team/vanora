@@ -124,9 +124,8 @@ use unicode_segmentation::UnicodeSegmentation;
 use vanora_core::protocol::{
     CompactResult, InteractionResponse as RpcInteractionResponse, InteractionResponseMessage,
     InteractionResponseType, MAX_SESSION_HISTORY_PAGE_ENTRIES, MAX_WEBSOCKET_MESSAGE_BYTES,
-    PermissionPreset as RpcPermissionPreset, PermissionSettings as RpcPermissionSettings,
-    QueuedInputResult, RpcCommand, RpcCycleDirection, RpcInputRecord, RpcOutputRecord,
-    RpcQueueMode, RpcThinkingLevel,
+    PermissionSettings as RpcPermissionSettings, QueuedInputResult, RpcCommand, RpcCycleDirection,
+    RpcInputRecord, RpcOutputRecord, RpcQueueMode, RpcThinkingLevel,
 };
 use vanora_core::remote::{
     RemoteAccess, RemoteCreatedGrant, RemoteDurableEntriesPage, RemoteDurableEntry,

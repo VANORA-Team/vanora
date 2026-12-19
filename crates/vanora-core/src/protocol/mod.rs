@@ -217,6 +217,7 @@ pub const EVENT_SESSION_PARTICIPANTS_CHANGED: &str = "session_participants_chang
 pub enum PermissionPreset {
     AskForApproval,
     ApproveForMe,
+    ApproveForMeWithNetwork,
     FullAccess,
     ReadOnly,
     /// Axes chosen individually; not a bundle the pickers offer.
@@ -262,6 +263,9 @@ pub struct PermissionSettings {
     pub approval_policy: ApprovalPolicy,
     #[serde(default)]
     pub auto_review: bool,
+    /// Whether the session requests direct network access through its sandbox.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_access: bool,
 }
 
 /// Commands accepted by the headless runtime.

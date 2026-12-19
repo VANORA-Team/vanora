@@ -598,7 +598,7 @@ impl SandboxAuthority {
                 .filter_map(allowed)
                 .collect();
         }
-        let requested = config.settings.requested_network();
+        let requested = config.requested_network();
         let destinations = targets(&policy.domains)?;
         let limits = SandboxConfig::new(&config.workspace_root)
             .read_only(config.settings.mode == SandboxMode::ReadOnly)
@@ -623,6 +623,10 @@ impl SandboxAuthority {
     }
 
     pub(super) fn verify(&self) -> Result<()> {
+        ensure!(
+            !self.session_network_revoked(),
+            "the session's network permissions changed"
+        );
         self.workspace.check()?;
         ensure!(
             host_configuration(self)?.1 == self.version,
@@ -642,7 +646,7 @@ impl SandboxAuthority {
     fn allows_domains(&self) -> bool {
         self.supported.contains(&Capability::ProxyDomains)
             && self.ceiling == NetworkMode::ProxyOnly
-            && self.settings.requested_network() != NetworkMode::Unrestricted
+            && self.requested_network() != NetworkMode::Unrestricted
             && self
                 .settings
                 .network
@@ -704,6 +708,13 @@ impl SandboxAuthority {
             limitations.push("The host limits additional directory requests.");
         }
         limitations.extend_from_slice(platform_limitations());
+        let network = (!self.session_network_revoked()).then(|| {
+            if grants.domains.is_empty() {
+                self.requested_network()
+            } else {
+                NetworkMode::ProxyOnly
+            }
+        });
         json!({
             "backend": backend_name(), "policyVersion":self.version,
             "supported": {"readRoots":self.supported.contains(&Capability::ReadRoots),
@@ -715,7 +726,7 @@ impl SandboxAuthority {
             "requestable":requestable,
             "effective":{
                 "mode":mode,
-                "network":if grants.domains.is_empty() { self.settings.requested_network() } else { NetworkMode::ProxyOnly },
+                "network":network,
                 "toolRootCount":self.resources.tool_roots.len(),
                 "readRootCount":grants.read_roots.len(), "writeRootCount":grants.write_roots.len(),
                 "domainCount":grants.domains.len()

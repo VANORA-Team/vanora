@@ -562,9 +562,8 @@ fn delegated_task_respects_b_read_only_policy() {
     let request = policy_task_request(&target, READ_ONLY_TASK);
     let id = uuid::Uuid::new_v4().to_string();
     let axes = PermissionAxes {
-        sandbox_mode: SandboxMode::ReadOnly,
-        approval: ApprovalPolicy::Never,
         auto_review: true,
+        ..PermissionAxes::new(SandboxMode::ReadOnly, ApprovalPolicy::Never)
     };
     let model = Router::new().route("/v1/chat/completions", post(read_only_model_reply));
 
@@ -1139,6 +1138,7 @@ fn permission_settings(axes: PermissionAxes) -> PermissionSettings {
         },
         approval_policy: axes.approval.into(),
         auto_review: axes.auto_review,
+        network_access: axes.network_access,
     }
 }
 

@@ -2352,7 +2352,10 @@ mod session_initialization_tests {
         let starting = PermissionPreset::AskForApproval.axes().for_host();
         let mut session = AgentSession::new(config).unwrap();
         assert_eq!(session.permission_axes(), starting);
-        assert_eq!(session.command_executor_sandbox_mode, starting.sandbox_mode);
+        assert_eq!(
+            session.command_executor_settings.mode,
+            starting.sandbox_mode
+        );
 
         session.apply_plan_action(&json!({"action": "on"})).unwrap();
         assert_eq!(
@@ -2366,13 +2369,19 @@ mod session_initialization_tests {
             session.permission.effective_sandbox_mode(),
             SandboxMode::ReadOnly
         );
-        assert_eq!(session.command_executor_sandbox_mode, SandboxMode::ReadOnly);
+        assert_eq!(
+            session.command_executor_settings.mode,
+            SandboxMode::ReadOnly
+        );
 
         session
             .apply_plan_action(&json!({"action": "off"}))
             .unwrap();
         assert_eq!(session.permission_axes(), starting);
-        assert_eq!(session.command_executor_sandbox_mode, starting.sandbox_mode);
+        assert_eq!(
+            session.command_executor_settings.mode,
+            starting.sandbox_mode
+        );
     }
 
     // Resume already limits old plans. Changing permissions during a running
@@ -2483,10 +2492,13 @@ mod session_initialization_tests {
         let mut session =
             AgentSession::create_with_id(config, store.clone(), SessionId::new()).unwrap();
         session.persist_pending_for_test().unwrap();
-        let requested = crate::runtime::permissions::PermissionAxes::new(
-            SandboxMode::WorkspaceWrite,
-            crate::runtime::permissions::ApprovalPolicy::Never,
-        );
+        let requested = crate::runtime::permissions::PermissionAxes {
+            network_access: true,
+            ..crate::runtime::permissions::PermissionAxes::new(
+                SandboxMode::WorkspaceWrite,
+                crate::runtime::permissions::ApprovalPolicy::Never,
+            )
+        };
         session.set_permission_axes(requested).unwrap();
         let id = session.session_id().unwrap();
         drop(session);
@@ -2510,7 +2522,10 @@ mod session_initialization_tests {
             .unwrap();
         assert_eq!(session.permission_preset(), PermissionPreset::ReadOnly);
         assert_eq!(session.permission_mode, PermissionMode::ReadOnly);
-        assert_eq!(session.command_executor_sandbox_mode, SandboxMode::ReadOnly);
+        assert_eq!(
+            session.command_executor_settings.mode,
+            SandboxMode::ReadOnly
+        );
 
         session
             .set_permission_preset(PermissionPreset::FullAccess)
@@ -2518,7 +2533,7 @@ mod session_initialization_tests {
         assert_eq!(session.permission_preset(), PermissionPreset::FullAccess);
         assert_eq!(session.permission_mode, PermissionMode::Allow);
         assert_eq!(
-            session.command_executor_sandbox_mode,
+            session.command_executor_settings.mode,
             SandboxMode::DangerFullAccess
         );
     }
@@ -4399,11 +4414,7 @@ mod session_initialization_tests {
         config.permission_preset = Some(PermissionPreset::FullAccess);
         let mut session = AgentSession::create(config, store).unwrap();
 
-        let read_only = crate::runtime::permissions::PermissionAxes {
-            sandbox_mode: crate::runtime::permissions::SandboxMode::ReadOnly,
-            approval: crate::runtime::permissions::ApprovalPolicy::OnRequest,
-            auto_review: false,
-        };
+        let read_only = PermissionPreset::ReadOnly.axes();
         session.set_permission_axes(read_only).unwrap();
         session.new_session(None).unwrap();
         // Refreshing the new session (which has no permission_state entry) must

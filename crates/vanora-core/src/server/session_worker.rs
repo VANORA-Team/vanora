@@ -2244,11 +2244,10 @@ mod permission_preset_tests {
 
     #[test]
     fn custom_permission_preset_preserves_existing_axes() {
-        let current = crate::runtime::permissions::PermissionAxes {
-            sandbox_mode: crate::runtime::permissions::SandboxMode::ReadOnly,
-            approval: crate::runtime::permissions::ApprovalPolicy::Never,
-            auto_review: false,
-        };
+        let current = crate::runtime::permissions::PermissionAxes::new(
+            crate::runtime::permissions::SandboxMode::ReadOnly,
+            crate::runtime::permissions::ApprovalPolicy::Never,
+        );
         let updated = updated_permission_axes(
             current,
             Some(crate::protocol::PermissionPreset::Custom),
