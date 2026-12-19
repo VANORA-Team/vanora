@@ -60,6 +60,7 @@ pub(crate) struct SgrState {
 }
 
 impl SgrState {
+    #[cfg(test)]
     pub(crate) fn style(self) -> Style {
         Style::new()
             .fg(self.fg.unwrap_or(Color::Reset))
@@ -69,9 +70,8 @@ impl SgrState {
 
     /// The style the emitted sequences asked for, leaving every field they never set unset.
     ///
-    /// [`Self::style`] materializes `Color::Reset` so the frozen oracle can compare cells. A
-    /// transcript span is patched over the colour of the row it sits on instead, so output nobody
-    /// coloured keeps that row's theme token rather than falling back to the terminal default.
+    /// A transcript span is patched over the colour of its row, so unstyled output inherits the
+    /// row's theme token.
     pub(crate) fn patch(self) -> Style {
         Style {
             fg: self.fg,

@@ -1,202 +1,287 @@
-//! The Teahouse markdown adapter for the views that render a short answer.
-//!
-//! Teahouse owns the general typesetting (headings, paragraphs, emphasis,
-//! lists, quotes and tables) and Vanora supplies what belongs to this
-//! application: the theme tokens, the configured code indent, and the fence
-//! renderer that draws the code rails and highlights the language. Keeping
-//! those as explicit inputs is what lets the same rows serve a short side
-//! answer and a long transcript.
-
-use std::cell::RefCell;
+//! Vanora's presentation and rendering extensions for Teahouse Markdown.
 
 use ratatui::{
-    style::Modifier,
+    style::{Modifier, Style},
     text::{Line, Span},
 };
 use vanora_tui_sdk::markdown::{
-    self, FenceRenderer, MarkdownOptions, MarkdownState, MarkdownStyle, TableStyle,
+    FenceRenderer, MarkdownExtensions, MarkdownOptions, MarkdownRenderer, MarkdownStyle,
+    MarkdownText, ParagraphSegment, RowMapping, TableStyle,
 };
 
-use super::{CODE_BLOCK_CLOSE, CODE_BLOCK_RAIL, code::highlight_code_line, code_block_opening};
-use crate::{preferences, theme};
+use super::{
+    CODE_BLOCK_CLOSE, CODE_BLOCK_RAIL, code, code_block_opening, code_rail_indent, latex,
+    lovely_mermaid,
+};
+use crate::{
+    display_width, preferences, theme,
+    widgets::{mermaid, text},
+};
 
-/// The palette Teahouse typesets with, resolved from the active theme.
-pub(crate) fn style() -> MarkdownStyle {
-    MarkdownStyle {
-        text: theme::fg("text"),
-        heading: theme::fg("mdHeading").add_modifier(Modifier::BOLD),
-        emphasis: theme::fg("text").add_modifier(Modifier::ITALIC),
-        strong: theme::fg("text").add_modifier(Modifier::BOLD),
-        strike: theme::fg("mdQuote").add_modifier(Modifier::CROSSED_OUT),
-        code: theme::fg("mdCode"),
-        quote: theme::fg("mdQuote").add_modifier(Modifier::ITALIC),
-        marker: theme::fg("mdListBullet"),
-        quote_marker: theme::fg("mdQuoteBorder"),
-        table_border: theme::fg("mdCodeBlockBorder"),
-        table_header: theme::fg("text").add_modifier(Modifier::BOLD),
+pub(crate) use vanora_tui_sdk::markdown::MarkdownState as MarkdownLayout;
+
+struct Presentation {
+    palette: MarkdownStyle,
+    indent: String,
+    syntax: vanora_tui_sdk::markdown::code::CodeStyle,
+    mermaid: bool,
+    hyperlinks: bool,
+    thinking: bool,
+}
+
+impl Presentation {
+    fn new(thinking: bool) -> Self {
+        Self {
+            palette: MarkdownStyle {
+                text: theme::fg("text"),
+                heading: theme::fg("mdHeading"),
+                emphasis: Style::default(),
+                strong: Style::default(),
+                strike: Style::default(),
+                code: theme::fg("mdCode"),
+                quote: theme::fg("mdQuote").add_modifier(Modifier::ITALIC),
+                marker: theme::fg("mdListBullet"),
+                quote_marker: theme::fg("mdQuoteBorder"),
+                table_border: theme::fg("mdCodeBlockBorder"),
+                table_header: theme::fg("text").add_modifier(Modifier::BOLD),
+                link: theme::fg("mdLink").add_modifier(Modifier::UNDERLINED),
+                link_url: theme::fg("mdLinkUrl"),
+                rule: theme::fg("mdHr"),
+            },
+            indent: preferences::markdown_code_block_indent(),
+            syntax: code::code_style(),
+            mermaid: preferences::markdown_mermaid() != preferences::MarkdownMermaidMode::Off,
+            hyperlinks: crate::terminal_supports_hyperlinks(),
+            thinking,
+        }
+    }
+
+    fn renderer(&self) -> MarkdownRenderer<'_> {
+        MarkdownRenderer {
+            style: &self.palette,
+            options: MarkdownOptions {
+                hyperlinks: self.hyperlinks,
+                table: TableStyle::Box,
+                wrap: false,
+                quote_rail: true,
+                quote_wrap: true,
+                block_spacing: true,
+                source_bullets: true,
+                list_indent: Some(4),
+                heading_marker_min: 3,
+                show_link_destination: true,
+                image_source: true,
+                ..MarkdownOptions::default()
+            },
+            fences: self,
+            extensions: self,
+        }
     }
 }
 
-/// Fences keep Vanora's rails and highlighting while Teahouse lays out the rest.
-struct Fences {
-    indent: String,
-    /// Whether the fence being highlighted is inside a block comment. The trait
-    /// methods take `&self`, so the state a streaming fence carries lives here.
-    comment: RefCell<bool>,
-}
+impl FenceRenderer for Presentation {
+    fn can_replace(&self, language: &str) -> bool {
+        self.mermaid && language == "mermaid"
+    }
 
-impl FenceRenderer for Fences {
-    fn render(&self, language: &str, source: &[&str], _: usize) -> Option<Vec<Line<'static>>> {
-        let mut rows = Vec::with_capacity(source.len() + 2);
-        if let Some(row) = self.open(language) {
-            rows.push(row);
+    fn render(&self, _: &str, source: &[&str], width: usize) -> Option<Vec<Line<'static>>> {
+        let source = source.join("\n");
+        let width = width.saturating_sub(display_width(&self.indent));
+        let mut lines =
+            lovely_mermaid::render(&source, width).or_else(|| mermaid::render(&source, width))?;
+        for row in &mut lines {
+            row.spans.insert(0, Span::raw(self.indent.clone()));
         }
-        for line in source {
-            if let Some(row) = self.code(language, line) {
-                rows.push(row);
-            }
-        }
-        if let Some(row) = self.close() {
-            rows.push(row);
-        }
-        Some(rows)
+        Some(lines)
     }
 
     fn open(&self, language: &str) -> Option<Line<'static>> {
-        *self.comment.borrow_mut() = false;
-        Some(Line::from(Span::styled(
+        Some(Line::styled(
             code_block_opening(language),
-            theme::fg("mdCodeBlockBorder"),
-        )))
+            text::frame_decoration(self.palette.table_border),
+        ))
     }
 
     fn close(&self) -> Option<Line<'static>> {
-        Some(Line::from(Span::styled(
+        Some(Line::styled(
             CODE_BLOCK_CLOSE,
-            theme::fg("mdCodeBlockBorder"),
-        )))
+            text::frame_decoration(self.palette.table_border),
+        ))
     }
 
-    fn code(&self, language: &str, line: &str) -> Option<Line<'static>> {
-        let rail = format!("{CODE_BLOCK_RAIL}{}", super::code_rail_indent(&self.indent));
-        let mut spans = vec![Span::styled(rail, theme::fg("mdCodeBlockBorder"))];
-        let mut in_block_comment = self.comment.borrow_mut();
-        spans.extend(highlight_code_line(line, language, &mut in_block_comment).spans);
+    fn code_with_state(
+        &self,
+        language: &str,
+        line: &str,
+        in_block_comment: &mut bool,
+    ) -> Option<Line<'static>> {
+        let rail = format!("{CODE_BLOCK_RAIL}{}", code_rail_indent(&self.indent));
+        let mut spans = vec![Span::styled(
+            rail,
+            text::decoration(self.palette.table_border),
+        )];
+        spans.extend(vanora_tui_sdk::markdown::code::highlight_code_line(
+            line,
+            language,
+            in_block_comment,
+            &self.syntax,
+        ));
         Some(Line::from(spans))
     }
 }
 
-/// Rows for `text` at `width`, typeset by Teahouse with Vanora's inputs.
-pub(crate) fn lines(text: &str, width: usize) -> Vec<Line<'static>> {
-    let fences = Fences {
-        indent: preferences::markdown_code_block_indent(),
-        comment: RefCell::new(false),
-    };
-    markdown::render_with_options(
-        text,
-        u16::try_from(width.max(1)).unwrap_or(u16::MAX),
-        &style(),
-        &fences,
-        MarkdownOptions {
-            bullet: '-',
-            hyperlinks: crate::terminal_supports_hyperlinks(),
-            table: TableStyle::Box,
-            ..MarkdownOptions::default()
-        },
-    )
-    .lines
-}
-
-/// One streamed segment: rows, the lines it consumed, and whether a late
-/// reference definition means the earlier rows have to render again.
-/// The choices the transcript will make: it wraps the rows itself, keeps the
-/// heading markers the author wrote, and repeats a quote's bar.
-#[allow(dead_code)] // Waits for the transcript rows to match the old path.
-pub(crate) fn transcript_options() -> MarkdownOptions {
-    MarkdownOptions {
-        bullet: '-',
-        hyperlinks: crate::terminal_supports_hyperlinks(),
-        table: TableStyle::Box,
-        wrap: false,
-        heading_markers: true,
-        quote_rail: true,
-        quote_wrap: true,
-        list_wrap: true,
+impl MarkdownExtensions for Presentation {
+    fn math(&self, source: &str, display: bool) -> Option<String> {
+        latex::render_latex(source, display)
     }
-}
 
-/// One streamed transcript segment typeset by Teahouse.
-#[allow(dead_code)] // Kept for the transcript parity work.
-pub(crate) fn stateful(
-    text: &str,
-    width: usize,
-    state: &mut MarkdownState,
-    stop_at_cut: bool,
-) -> markdown::StatefulRows {
-    let fences = Fences {
-        indent: preferences::markdown_code_block_indent(),
-        comment: RefCell::new(false),
-    };
-    markdown::render_stateful(
-        text,
-        u16::try_from(width.max(1)).unwrap_or(u16::MAX),
-        &style(),
-        &fences,
-        transcript_options(),
-        state,
-        stop_at_cut,
-    )
-}
-
-/// The row that closes the fence a stream still has open.
-#[allow(dead_code)] // The transcript adopts it once the rows match the old path.
-pub(crate) fn close_open_fence(state: &MarkdownState) -> Option<Line<'static>> {
-    let fences = Fences {
-        indent: preferences::markdown_code_block_indent(),
-        comment: RefCell::new(false),
-    };
-    state.close_open_fence(&fences)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::widgets::{init_test_theme, markdown::MarkdownLayout, markdown::markdown_lines};
-
-    /// The row with its OSC 8 wrappers removed, which paint no cells.
-    fn without_hyperlinks(row: String) -> String {
-        let mut plain = String::new();
-        let mut rest = row.as_str();
-        while let Some(start) = rest.find("\x1b]8;;") {
-            plain.push_str(&rest[..start]);
-            let after = &rest[start + 5..];
-            let end = after
-                .find("\x1b\\")
-                .map(|end| end + 2)
-                .or_else(|| after.find('\x07').map(|end| end + 1))
-                .unwrap_or(after.len());
-            rest = &after[end..];
+    fn paragraph_segments<'a>(
+        &self,
+        line: &'a str,
+        complete: bool,
+    ) -> Option<Vec<ParagraphSegment<'a>>> {
+        if !self.thinking {
+            return None;
         }
-        plain.push_str(rest);
-        plain
+        Some(
+            joined_thinking_titles(line, !complete)?
+                .into_iter()
+                .map(|text| ParagraphSegment {
+                    text,
+                    modifiers: Modifier::BOLD,
+                })
+                .collect(),
+        )
+    }
+}
+
+/// The prepared segment and its resolved application inputs.
+pub(crate) struct MarkdownSource<'a> {
+    text: &'a MarkdownText<'a>,
+    presentation: Presentation,
+}
+
+// A source borrows its resolved settings for one parse. The caller creates
+// these settings once before preparing its cuts, preserving the initial state.
+impl<'a> MarkdownSource<'a> {
+    pub(crate) fn new(text: &'a MarkdownText<'a>, thinking: bool) -> Self {
+        Self {
+            text,
+            presentation: Presentation::new(thinking),
+        }
     }
 
-    // The two paths have to paint the same cells before the pages can trust the
-    // adapter: same headings, emphasis, lists, quotes, tables and fences.
-    #[test]
-    fn the_adapter_paints_what_the_old_renderer_painted() {
-        init_test_theme();
-        let sample = "# Title\n\nA paragraph with **strong**, *emphasis* and `code`.\n\n- first item\n- second item with more words so it wraps at a narrow width\n\n> a quote\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn main() {\n    let x = 1;\n}\n```\n";
-        let mut layout = MarkdownLayout::default();
-        let old: Vec<String> = markdown_lines(sample, &mut layout, 80)
-            .lines
-            .iter()
-            .map(|line| without_hyperlinks(line.to_string()))
-            .collect();
-        let adapter: Vec<String> = lines(sample, 80)
-            .iter()
-            .map(|line| without_hyperlinks(line.to_string()))
-            .collect();
-        assert_eq!(adapter, old);
+    pub(crate) fn prepare<'b>(&'b self, state: &mut MarkdownLayout) -> Prepared<'b> {
+        Prepared {
+            source: vanora_tui_sdk::markdown::MarkdownSource::new(
+                self.text,
+                state,
+                self.presentation.renderer(),
+            ),
+            hyperlinks: self.presentation.hyperlinks,
+        }
     }
+}
+
+pub(crate) struct Prepared<'a> {
+    source: vanora_tui_sdk::markdown::MarkdownSource<'a>,
+    hyperlinks: bool,
+}
+
+pub(crate) struct MarkdownRows {
+    pub(crate) lines: Vec<Line<'static>>,
+    pub(crate) mappings: Vec<RowMapping>,
+    pub(crate) used_lines: Option<usize>,
+    pub(crate) ends_with_newline: bool,
+}
+
+impl Prepared<'_> {
+    pub(crate) fn byte_at_line(&self, line: usize) -> usize {
+        self.source.byte_at_line(line)
+    }
+
+    pub(crate) fn definitions_changed(&self) -> bool {
+        self.source.definitions_changed()
+    }
+
+    pub(crate) fn render(
+        &self,
+        line: usize,
+        layout: &mut MarkdownLayout,
+        width: usize,
+        cut: bool,
+    ) -> MarkdownRows {
+        let chunk = self.source.render(line, layout, width, cut);
+        let mut rendered = chunk.rendered;
+        let mappings = std::mem::take(&mut rendered.mappings);
+        for (row, mapping) in rendered.lines.iter_mut().zip(&mappings) {
+            text::mark_markdown_copy(row, mapping);
+        }
+        let lines = if self.hyperlinks {
+            rendered.into_protocol_lines()
+        } else {
+            rendered.lines
+        };
+        MarkdownRows {
+            lines,
+            mappings,
+            used_lines: chunk.used_lines,
+            ends_with_newline: chunk.ends_with_newline,
+        }
+    }
+}
+
+pub(crate) fn markdown_lines(text: &str, state: &mut MarkdownLayout, width: usize) -> MarkdownRows {
+    let normalized = MarkdownText::new(text);
+    MarkdownSource::new(&normalized, false)
+        .prepare(state)
+        .render(0, state, width, false)
+}
+
+pub(crate) fn close_layout(
+    lines: &mut Vec<Line<'static>>,
+    state: &MarkdownLayout,
+    ends_with_newline: bool,
+) {
+    if let Some(row) = state.close_open_fence(&Presentation::new(false)) {
+        if !ends_with_newline {
+            lines.push(Line::default());
+        }
+        lines.push(row);
+    }
+}
+
+/// Some GPT summaries join standalone bold titles without a paragraph break. Recognize a
+/// whole line of such titles so ordinary emphasis, literal stars and code keep their meaning.
+fn joined_thinking_titles(mut line: &str, open_line: bool) -> Option<Vec<&str>> {
+    if !line.starts_with("**") || !line.contains("****") {
+        return None;
+    }
+    let mut titles = Vec::new();
+    while let Some(close) = vanora_tui_sdk::markdown::find_markdown_closing_delimiter(line, 0, "**")
+    {
+        let title = &line[2..close];
+        // The inline parser closes on the last pair of a four-star run. The first pair
+        // closes this title and the last pair opens the next one.
+        let Some(title) = title.strip_suffix("**") else {
+            titles.push(title);
+            return (titles.len() > 1 && close + 2 == line.len()).then_some(titles);
+        };
+        if title.is_empty()
+            || title.ends_with('*')
+            || title.ends_with(char::is_whitespace)
+            || vanora_tui_sdk::markdown::is_escaped_markdown_position(line, close - 2)
+        {
+            return None;
+        }
+        titles.push(title);
+        line = &line[close..];
+    }
+    // While deltas arrive, the second title's opener can precede its text and closer.
+    let partial = &line[2..];
+    if open_line && !titles.is_empty() && !partial.starts_with(char::is_whitespace) {
+        titles.push(partial);
+        return Some(titles);
+    }
+    None
 }

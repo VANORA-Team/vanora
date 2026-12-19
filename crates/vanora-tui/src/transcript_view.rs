@@ -587,6 +587,8 @@ pub(crate) struct TranscriptRows {
     pub(crate) width: u16,
     /// Text of every painted row, escape sequences dropped, indexed from `first_row`.
     pub(crate) rows: Vec<String>,
+    /// Whitespace omitted by the layout at soft wraps in the visible rows.
+    pub(crate) row_joins: Vec<Option<String>>,
     /// Document rows before the padded body, whose own margins already align them with it; every
     /// other document row carries the window's left pad.
     pub(crate) prefix_rows: usize,
@@ -809,9 +811,9 @@ impl TranscriptRows {
             } else {
                 slice_display_columns(text, start.saturating_sub(pad), end.saturating_sub(pad))
             };
-            selected.push((text, selected_row));
+            selected.push((text, selected_row, document.row_join(document_row)));
         }
-        Some(text::copied_text(selected))
+        Some(text::copied_text_with_joins(selected))
     }
 
     fn selected_window_text(&self, selection: &TranscriptSelection) -> Option<String> {
@@ -833,9 +835,13 @@ impl TranscriptRows {
                 last_column
             };
             let row = self.rows[index].as_str();
-            selected.push((row, slice_display_columns(row, start, end)));
+            selected.push((
+                row,
+                slice_display_columns(row, start, end),
+                self.row_joins.get(index).and_then(Option::as_deref),
+            ));
         }
-        Some(text::copied_text(selected))
+        Some(text::copied_text_with_joins(selected))
     }
 
     /// What a left drag at `mouse` does to the selection: the cell it reaches, or `None` when the
@@ -975,6 +981,10 @@ pub(crate) struct TranscriptText {
 }
 
 impl TranscriptText {
+    fn row_join(&self, index: usize) -> Option<&str> {
+        self.cached.join(index.checked_sub(self.prefix.len())?)
+    }
+
     pub(crate) fn from_lines(lines: &TranscriptLines<'_>) -> Self {
         Self {
             prefix: lines.prefix.iter().map(text::copy_row_text).collect(),

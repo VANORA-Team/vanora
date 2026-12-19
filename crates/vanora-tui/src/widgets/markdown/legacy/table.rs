@@ -420,8 +420,8 @@ mod tests {
         crate::widgets::init_test_theme();
         let markdown = "| 列 | 值 |\n| --- | --- |\n| 中文测试 | 数据内容 |";
         // Width 10 has border_overhead=7, leaving only 3 cells for two width-2 columns -> raw fallback.
-        let mut layout = MarkdownLayout::default();
-        let fallback = markdown_lines(markdown, &mut layout, 10);
+        let mut layout = sdk::MarkdownLayout::default();
+        let fallback = sdk::markdown_lines(markdown, &mut layout, 10);
         let fallback_text: String = fallback
             .lines
             .iter()
@@ -431,8 +431,8 @@ mod tests {
         assert!(!fallback_text.contains('┌'), "{fallback_text}");
 
         // Width 11 has available_for_cells=4 (exactly 2 per column): table renders without dropping CJK cells.
-        let mut layout = MarkdownLayout::default();
-        let rendered = markdown_lines(markdown, &mut layout, 11);
+        let mut layout = sdk::MarkdownLayout::default();
+        let rendered = sdk::markdown_lines(markdown, &mut layout, 11);
         let rendered_text: String = rendered
             .lines
             .iter()

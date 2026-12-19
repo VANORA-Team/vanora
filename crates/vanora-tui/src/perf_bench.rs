@@ -310,7 +310,7 @@ fn perf_bench_layout_parts() {
         (0..200)
             .map(|_| {
                 let mut layout = MarkdownLayout::default();
-                widgets::markdown::markdown_lines(&reply, &mut layout, usize::from(WIDTH) - 2)
+                widgets::markdown::sdk::markdown_lines(&reply, &mut layout, usize::from(WIDTH) - 2)
                     .lines
                     .len()
             })

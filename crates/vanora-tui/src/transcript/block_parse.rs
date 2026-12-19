@@ -1,6 +1,7 @@
 //! Parsing transcript text into cached blocks.
 
 use super::*;
+use vanora_tui_sdk::markdown::{RowMapping, SourceSpan};
 
 impl Transcript {
     /// Parses the transcript text between `from` and `limit` into cached blocks.
@@ -98,10 +99,16 @@ impl Transcript {
                 let mut chunk_start = offset;
                 // A markdown segment is split into lines and scanned once, however many chunks
                 // it is rendered in.
-                let normalized = state
-                    .in_markdown
-                    .then(|| widgets::markdown::normalize(&text[offset..segment_end]));
-                let mut source: Option<widgets::markdown::MarkdownSource<'_>> = None;
+                let normalized = state.in_markdown.then(|| {
+                    vanora_tui_sdk::markdown::MarkdownText::new(&text[offset..segment_end])
+                });
+                let presentation = normalized.as_ref().map(|text| {
+                    widgets::markdown::sdk::MarkdownSource::new(
+                        text,
+                        state.thinking.current.is_some(),
+                    )
+                });
+                let mut source: Option<widgets::markdown::sdk::Prepared<'_>> = None;
                 let mut source_line = 0;
                 // A chunk ends at a cut, so it is the whole of a markdown block and its rows do
                 // not depend on the text after it.
@@ -116,22 +123,21 @@ impl Transcript {
                     atom.thinking_run = state.thinking.current;
                     atom.summary_card = state.summary_card;
                     let thinking = state.thinking.current.is_some();
-                    let chunk_end = match normalized.as_deref() {
-                        Some(normalized) => {
+                    let chunk_end = match &presentation {
+                        Some(presentation) => {
                             // Preparing the segment adds its reference definitions to the layout,
                             // so it waits until the first chunk's block captured the layout it
                             // started from.
                             let source = source.get_or_insert_with(|| {
-                                widgets::markdown::MarkdownSource::new(
-                                    normalized,
-                                    &mut state.markdown,
-                                    thinking,
-                                )
+                                let prepared = presentation.prepare(&mut state.markdown);
+                                if prepared.definitions_changed() {
+                                    state.references_changed_at.get_or_insert(offset);
+                                }
+                                prepared
                             });
                             let (chunk_end, used_lines) = append_markdown_chunk(
                                 &mut atom,
-                                text,
-                                chunk_start,
+                                offset,
                                 segment_end,
                                 source,
                                 source_line,
@@ -550,11 +556,12 @@ fn push_transcript_atom(
         *last = false;
     }
     let rows = atom.rows;
+    let mappings = atom.mappings;
     match open {
         None => {
             let start = start.expect("block start state is captured for a new block");
             let mut content = BlockRows::default();
-            content.append(rows, band);
+            content.append(rows, band, mappings);
             *open = Some(OpenBlock {
                 text_start: atom.text_start,
                 text_end: atom.text_end,
@@ -579,7 +586,7 @@ fn push_transcript_atom(
                     line_offset: tool.line_offset.saturating_add(line_offset),
                     ..tool
                 }));
-            block.content.append(rows, band);
+            block.content.append(rows, band, mappings);
             block.text_end = atom.text_end;
             block.thinking_run = block.thinking_run.or(atom.thinking_run);
             block.summary_card = block.summary_card.or(atom.summary_card);
@@ -653,24 +660,60 @@ pub(crate) fn wrap_transcript_block_lines(
     content: &BlockRows,
     width: usize,
     is_last: bool,
-) -> (Vec<Line<'static>>, Vec<bool>) {
+) -> (Vec<Line<'static>>, Vec<bool>, Vec<Option<Arc<RowMapping>>>) {
     let width = width.max(1);
     let band_width = u16::try_from(width).unwrap_or(u16::MAX);
     if content.rows.is_empty() {
         // An empty block still occupies the row its empty text painted.
-        return (vec![Line::default()], vec![false]);
+        return (vec![Line::default()], vec![false], vec![None]);
     }
     let mut lines = Vec::with_capacity(content.rows.len());
     let mut line_band = Vec::with_capacity(content.rows.len());
+    let mut mappings = Vec::with_capacity(content.rows.len());
     for (index, row) in content.rows.iter().enumerate() {
         if !is_last && index + 1 == content.rows.len() && widgets::text::is_blank_row(row) {
             break;
         }
         let in_band = content.band.get(index).copied().unwrap_or(false);
-        let before = lines.len();
         let room = width.saturating_sub(usize::from(in_band));
-        widgets::text::wrap_line_into(row, room, &mut lines);
-        for wrapped in &mut lines[before..] {
+        let mapping = content.mappings.get(index).and_then(Option::as_ref);
+        widgets::text::wrap_line_with(row, room, |mut wrapped, column, join| {
+            mappings.push(mapping.and_then(|mapping| {
+                let painted_width = widgets::text::line_width(&wrapped);
+                if painted_width == 0 {
+                    return None;
+                }
+                if column == 0
+                    && join.is_none()
+                    && !in_band
+                    && mapping
+                        .columns
+                        .last()
+                        .is_none_or(|span| span.columns.end <= painted_width)
+                {
+                    return Some(Arc::clone(mapping));
+                }
+                let mut mapped = RowMapping {
+                    join: join.or_else(|| (column == 0).then(|| mapping.join.clone()).flatten()),
+                    ..RowMapping::default()
+                };
+                let first = mapping
+                    .columns
+                    .partition_point(|span| span.columns.end <= column);
+                mapped.columns.extend(
+                    mapping.columns[first..]
+                        .iter()
+                        .take_while(|span| span.columns.end <= column + painted_width)
+                        .cloned()
+                        .map(|mut span| {
+                            let band = usize::from(in_band);
+                            span.columns = span.columns.start.saturating_sub(column) + band
+                                ..span.columns.end - column + band;
+                            span
+                        }),
+                );
+                Some(Arc::new(mapped))
+            }));
             if in_band {
                 // A user message leaves a column between the bar and its text.
                 // Include it in the band but omit it from a selection.
@@ -678,15 +721,15 @@ pub(crate) fn wrap_transcript_block_lines(
                     0,
                     Span::styled(" ", widgets::text::decoration(Style::default())),
                 );
-                *wrapped =
-                    widgets::text::user_message_band_row(std::mem::take(wrapped), band_width);
+                wrapped = widgets::text::user_message_band_row(wrapped, band_width);
             } else {
                 wrapped.style.bg = row.style.bg;
             }
-        }
-        line_band.resize(lines.len(), in_band);
+            lines.push(wrapped);
+            line_band.push(in_band);
+        });
     }
-    (lines, line_band)
+    (lines, line_band, mappings)
 }
 
 /// Finds the next transcript marker in a single forward pass.
@@ -763,13 +806,13 @@ fn append_transcript_piece(
 ) -> usize {
     let piece = &text[start..limit];
     if markdown_enabled {
-        let normalized = widgets::markdown::normalize(piece);
-        let source = widgets::markdown::MarkdownSource::new(&normalized, layout, thinking);
+        let normalized = vanora_tui_sdk::markdown::MarkdownText::new(piece);
+        let presentation = widgets::markdown::sdk::MarkdownSource::new(&normalized, thinking);
+        let source = presentation.prepare(layout);
         return append_markdown_chunk(
             atom,
-            text,
-            start,
-            limit,
+            atom.text_start,
+            atom.text_start + piece.len(),
             &source,
             0,
             layout,
@@ -788,6 +831,35 @@ fn append_transcript_piece(
     } else {
         (widgets::text::raw_rows(piece), None)
     };
+    let mut byte = atom.text_start;
+    for line in text[start..cut.unwrap_or(limit)].split('\n') {
+        let mapping = if line.is_empty() || line.chars().any(char::is_control) {
+            None
+        } else {
+            let mut column = 0;
+            let columns = line
+                .grapheme_indices(true)
+                .map(|(start, grapheme)| {
+                    let end = start + grapheme.len();
+                    let right = column + grapheme_width(grapheme);
+                    let span = SourceSpan {
+                        columns: column..right,
+                        bytes: start..end,
+                        source: byte + start..byte + end,
+                        copy: true,
+                    };
+                    column = right;
+                    span
+                })
+                .collect();
+            Some(Arc::new(RowMapping {
+                columns,
+                join: None,
+            }))
+        };
+        atom.mappings.push(mapping);
+        byte += line.len() + 1;
+    }
     append_piece_rows(atom, content, thinking);
     cut.unwrap_or(limit)
 }
@@ -802,19 +874,25 @@ fn append_transcript_piece(
 #[allow(clippy::too_many_arguments)] // Mirrors the parse state the chunk reads.
 fn append_markdown_chunk(
     atom: &mut TranscriptAtom,
-    text: &str,
-    start: usize,
+    source_start: usize,
     limit: usize,
-    source: &widgets::markdown::MarkdownSource<'_>,
+    source: &widgets::markdown::sdk::Prepared<'_>,
     first_line: usize,
     layout: &mut MarkdownLayout,
     width: usize,
     thinking: bool,
     stop_at_cut: bool,
 ) -> (usize, usize) {
-    let rows =
-        widgets::markdown::markdown_source_rows(source, first_line, layout, width, stop_at_cut);
+    let rows = source.render(first_line, layout, width, stop_at_cut);
     let mut content = rows.lines;
+    atom.mappings
+        .extend(rows.mappings.into_iter().map(|mut mapping| {
+            for span in &mut mapping.columns {
+                span.source.start += source_start;
+                span.source.end += source_start;
+            }
+            (!mapping.columns.is_empty() || mapping.join.is_some()).then(|| Arc::new(mapping))
+        }));
     if rows.ends_with_newline {
         if content.is_empty() {
             content.push(Line::default());
@@ -822,17 +900,10 @@ fn append_markdown_chunk(
         content.push(Line::default());
     }
     let consumed = match rows.used_lines {
-        Some(lines) => {
-            // Newlines are what the renderer counts lines by, and they are the bytes the text and
-            // its tab-expanded copy share, so the line count maps straight back to an offset.
-            let end = start
-                + text[start..limit]
-                    .split_inclusive('\n')
-                    .take(lines)
-                    .map(str::len)
-                    .sum::<usize>();
-            (end, lines)
-        }
+        Some(lines) => (
+            source_start + source.byte_at_line(first_line + lines),
+            lines,
+        ),
         None => (limit, 0),
     };
     append_piece_rows(atom, content, thinking);

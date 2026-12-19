@@ -4,27 +4,9 @@
 use super::*;
 
 pub(crate) use vanora_tui_sdk::text::{
-    grapheme_width, parse_osc8_sequence, terminal_escape_sequence_len, visible_width,
+    grapheme_width, is_cjk_break_grapheme, parse_osc8_sequence, terminal_escape_sequence_len,
+    terminal_hyperlink_target, visible_width,
 };
-
-pub(crate) fn terminal_hyperlink_target(href: &str) -> Option<&str> {
-    if href.len() > 4096 || href.chars().any(char::is_control) {
-        return None;
-    }
-    let (scheme, target) = href.split_once(':')?;
-    if target.is_empty() {
-        return None;
-    }
-    if scheme.eq_ignore_ascii_case("mailto") {
-        return Some(href);
-    }
-    if (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-        && target.starts_with("//")
-    {
-        return Some(href);
-    }
-    None
-}
 
 #[cfg(test)]
 pub(crate) use vanora_tui_sdk::text::Osc8Link;
@@ -37,28 +19,6 @@ pub(crate) fn osc8_open(link: &Osc8Link) -> String {
 #[cfg(test)]
 pub(crate) fn osc8_close(link: &Osc8Link) -> String {
     format!("\x1b]8;;{}", link.terminator)
-}
-
-pub(crate) fn is_cjk_break_grapheme(grapheme: &str) -> bool {
-    let Some(character) = grapheme.chars().next() else {
-        return false;
-    };
-    let code = character as u32;
-    matches!(code,
-        0x2e80..=0x2fff
-            | 0x3000..=0x303f
-            | 0x3040..=0x30ff
-            | 0x3100..=0x312f
-            | 0x3130..=0x318f
-            | 0x31a0..=0x31bf
-            | 0x3400..=0x4dbf
-            | 0x4e00..=0x9fff
-            | 0xa960..=0xa97f
-            | 0xac00..=0xd7af
-            | 0xf900..=0xfaff
-            | 0xff00..=0xffef
-            | 0x20000..=0x2fa1f
-    )
 }
 
 pub(crate) fn display_width(text: &str) -> usize {

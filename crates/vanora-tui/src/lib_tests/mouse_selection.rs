@@ -117,6 +117,51 @@ fn a_drag_selection_keeps_its_highlight_across_frames() {
 }
 
 #[test]
+fn copying_wrapped_markdown_preserves_text_and_omits_quote_rails() {
+    init_test_theme();
+    let mut app = test_app();
+    app.quiet_startup = true;
+    app.copy_on_select = true;
+    let content = "Here are some words to copy.  More words to keep.";
+    app.transcript.begin_markdown();
+    app.transcript.push_str(&format!("> {content}\n"));
+    let tabs = [test_tab(1)];
+    let (screen, hits) = draw_rows(&app, &tabs, 36, 24);
+    let locate = |needle: &str| {
+        screen
+            .iter()
+            .enumerate()
+            .find_map(|(row, text)| {
+                let byte = text.find(needle)?;
+                Some((row as u16, text_util::display_width(&text[..byte]) as u16))
+            })
+            .expect("visible text")
+    };
+    let (first_row, first_column) = locate("Here");
+    let (last_row, last_column) = locate("keep.");
+    assert!(last_row > first_row);
+    let now = Instant::now();
+    conversation::press(
+        &mut app,
+        &hits,
+        mouse_event(
+            MouseEventKind::Down(MouseButton::Left),
+            last_row,
+            last_column + 4,
+        ),
+        now,
+    );
+    conversation::drag(&mut app, &hits, left_drag(first_row, first_column), now);
+    let (_, hits) = draw_rows(&app, &tabs, 36, 24);
+    assert_eq!(
+        conversation::release(&mut app, &hits, now)
+            .map(|(text, _)| text)
+            .as_deref(),
+        Some(content)
+    );
+}
+
+#[test]
 fn a_non_selectable_window_expires_the_selection() {
     init_test_theme();
     let mut app = test_app();

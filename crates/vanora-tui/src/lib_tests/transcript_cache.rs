@@ -457,12 +457,12 @@ fn legacy_append_transcript_segment(
     rendered: &mut String,
     text: &str,
     markdown_enabled: bool,
-    layout: &mut MarkdownLayout,
+    layout: &mut widgets::markdown::legacy::MarkdownLayout,
     width: usize,
     thinking: bool,
 ) {
     let terminated = if markdown_enabled {
-        let rows = widgets::markdown::markdown_lines(text, layout, width);
+        let rows = widgets::markdown::legacy::markdown_lines(text, layout, width);
         let terminated = rows.ends_with_newline;
         let mut lines = rows.lines;
         legacy_italicize(&mut lines, thinking);
@@ -500,11 +500,11 @@ fn legacy_italicize(lines: &mut [Line<'static>], thinking: bool) {
 /// The ANSI predecessor of `append_markdown_closer`; only this oracle renders strings.
 fn legacy_append_markdown_closer(
     rendered: &mut String,
-    layout: &MarkdownLayout,
+    layout: &widgets::markdown::legacy::MarkdownLayout,
     accumulated_ends_with_newline: bool,
 ) {
     let mut lines = Vec::new();
-    widgets::markdown::close_layout(&mut lines, layout, accumulated_ends_with_newline);
+    widgets::markdown::legacy::close_layout(&mut lines, layout, accumulated_ends_with_newline);
     rendered.push_str(&crate::widgets::text::to_ansi(&lines));
 }
 
@@ -597,7 +597,7 @@ fn legacy_render_transcript(
     let mut tool_detail_offsets = Vec::new();
     let mut band_ranges = Vec::new();
     let mut band_start = None;
-    let mut markdown = MarkdownLayout::default();
+    let mut markdown = widgets::markdown::legacy::MarkdownLayout::default();
     let mut in_markdown = false;
     let mut in_thinking = false;
     let mut rest = transcript.text.as_str();
@@ -651,7 +651,7 @@ fn legacy_render_transcript(
                     &markdown,
                     accumulated_ends_with_newline,
                 );
-                markdown = MarkdownLayout::default();
+                markdown = widgets::markdown::legacy::MarkdownLayout::default();
                 in_markdown = true;
                 rest = &rest[MARKDOWN_START_MARKER.len()..];
             }
@@ -662,7 +662,7 @@ fn legacy_render_transcript(
                     &markdown,
                     accumulated_ends_with_newline,
                 );
-                markdown = MarkdownLayout::default();
+                markdown = widgets::markdown::legacy::MarkdownLayout::default();
                 in_markdown = false;
                 rest = &rest[MARKDOWN_END_MARKER.len()..];
             }
@@ -1300,6 +1300,42 @@ fn a_streamed_tail_settles_at_its_blank_lines_and_renders_like_one_parse() {
         cached_rows(&whole, 40),
         "a tail extended across frames renders like parsing the text once"
     );
+}
+
+#[test]
+fn a_late_reference_relayouts_the_retained_markdown_prefix() {
+    init_test_theme();
+    let mut transcript = Transcript::default();
+    transcript.begin_markdown();
+    let mut source = String::new();
+    let assert_layout = |transcript: &Transcript, source: &str| {
+        let streamed = cached_rows(transcript, 40);
+        let mut whole = Transcript::default();
+        whole.begin_markdown();
+        whole.push_str(source);
+        let whole = cached_rows(&whole, 40);
+        let paint = |rows: &[Line<'static>]| {
+            rows.iter()
+                .map(|row| widgets::equivalence::buffer_from_line(row, 40))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paint(&streamed), paint(&whole), "after {source:?}");
+    };
+    for chunk in [
+        "See [the guide][guide].\n\n",
+        "Another paragraph.\n\n",
+        "[guide]: https://example.com",
+        "/guide\n",
+        "\nFinished.\n\n",
+    ] {
+        source.push_str(chunk);
+        transcript.push_str(chunk);
+        assert_layout(&transcript, &source);
+    }
+    let cut = source.find("[guide]:").unwrap();
+    transcript.truncate_text(MARKDOWN_START_MARKER.len() + cut);
+    source.truncate(cut);
+    assert_layout(&transcript, &source);
 }
 
 #[test]

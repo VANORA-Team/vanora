@@ -13,7 +13,7 @@ use ratatui::{style::Modifier, text::Line};
 use crate::{
     App, SideQuestion, SideQuestionStatus, display_width, format_token_count, keymap, theme,
     widgets::{
-        markdown::sdk,
+        markdown::sdk::{MarkdownLayout, markdown_lines},
         status_line::{SPINNER, truncate_right},
         text,
     },
@@ -173,7 +173,8 @@ fn answer_rows(question: &SideQuestion, width: usize) -> Vec<Line<'static>> {
     let mut rows = if answer.trim().is_empty() {
         Vec::new()
     } else {
-        let mut rows = sdk::lines(answer.trim_end(), width);
+        let mut layout = MarkdownLayout::default();
+        let mut rows = markdown_lines(answer.trim_end(), &mut layout, width).lines;
         while rows.last().is_some_and(|row| text::line_width(row) == 0) {
             rows.pop();
         }

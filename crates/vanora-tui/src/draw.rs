@@ -776,6 +776,13 @@ pub(crate) fn draw_transcript_lines(
                 &mut hits.hyperlinks,
             );
             hits.transcript.rows.push(copy_row.unwrap_or_default());
+            hits.transcript.row_joins.push(
+                rendered
+                    .and_then(|rendered| {
+                        rendered.row_join(document_line.checked_sub(lines.prefix.len())?)
+                    })
+                    .map(str::to_owned),
+            );
         }
         paint_line(frame, screen_row, line);
         if let Some(rendered) = rendered

@@ -1,6 +1,7 @@
 //! Cached transcript blocks, the parse state and the wrapped transcript layout.
 
 use super::*;
+use vanora_tui_sdk::markdown::RowMapping;
 
 /// Where the block parser stands relative to the transcript's thinking runs.
 ///
@@ -56,6 +57,7 @@ pub(crate) struct CachedBlock {
     pub(crate) content: BlockRows,
     /// `content` wrapped to the render width, with the user message band painted.
     pub(crate) lines: Vec<Line<'static>>,
+    pub(crate) mappings: Vec<Option<Arc<RowMapping>>>,
     /// Whether each of `lines` belongs to the user message band. A logical row's flag covers
     /// every line it wraps into, so this is indexed by wrapped line, not by `content` row.
     pub(crate) line_band: Vec<bool>,
@@ -108,7 +110,8 @@ impl CachedBlock {
         let mut content = BlockRows::default();
         content.rows = rows;
         content.band = vec![false; content.rows.len()];
-        let (lines, line_band) = wrap_transcript_block_lines(&content, key.width, is_last);
+        let (lines, line_band, mappings) =
+            wrap_transcript_block_lines(&content, key.width, is_last);
         Self {
             text_start: offset,
             text_end: offset,
@@ -116,6 +119,7 @@ impl CachedBlock {
             content,
             lines,
             line_band,
+            mappings,
             markdown_before: MarkdownLayout::default(),
             in_markdown_before: false,
             in_user_message_band_before: false,
@@ -134,13 +138,15 @@ impl CachedBlock {
 
     /// Re-wraps the block's rows at the current width.
     pub(crate) fn set_lines(&mut self, width: usize, is_last: bool) {
-        (self.lines, self.line_band) = wrap_transcript_block_lines(&self.content, width, is_last);
+        (self.lines, self.line_band, self.mappings) =
+            wrap_transcript_block_lines(&self.content, width, is_last);
     }
 }
 
 impl OpenBlock {
     pub(crate) fn finish(self, key: &RenderKey, is_last: bool) -> CachedBlock {
-        let (lines, line_band) = wrap_transcript_block_lines(&self.content, key.width, is_last);
+        let (lines, line_band, mappings) =
+            wrap_transcript_block_lines(&self.content, key.width, is_last);
         CachedBlock {
             text_start: self.text_start,
             text_end: self.text_end,
@@ -148,6 +154,7 @@ impl OpenBlock {
             content: self.content,
             lines,
             line_band,
+            mappings,
             markdown_before: self.markdown_before,
             in_markdown_before: self.in_markdown_before,
             in_user_message_band_before: self.in_user_message_band_before,
@@ -169,6 +176,7 @@ impl OpenBlock {
 #[derive(Clone, Default)]
 pub(crate) struct BlockRows {
     pub(crate) rows: Vec<Line<'static>>,
+    pub(crate) mappings: Vec<Option<Arc<RowMapping>>>,
     /// Whether the row is inside the user message band.
     pub(crate) band: Vec<bool>,
 }
@@ -178,15 +186,41 @@ impl BlockRows {
     ///
     /// The band paints a whole row as soon as any of its text was inside the band, so a row two
     /// atoms share keeps the flag either of them set.
-    pub(crate) fn append(&mut self, rows: Vec<Line<'static>>, band: Vec<bool>) {
+    pub(crate) fn append(
+        &mut self,
+        rows: Vec<Line<'static>>,
+        band: Vec<bool>,
+        mut mappings: Vec<Option<Arc<RowMapping>>>,
+    ) {
         let Some((first, rest)) = rows.split_first() else {
             return;
         };
-        if self.rows.is_empty() || self.rows.last().is_some_and(widgets::text::is_blank_row) {
-            self.rows.extend_from_slice(&rows);
-            self.band.extend_from_slice(&band);
+        self.mappings.resize(self.rows.len(), None);
+        mappings.resize(rows.len(), None);
+        if self.rows.last().is_none_or(widgets::text::is_blank_row) {
+            self.rows.extend(rows);
+            self.band.extend(band);
+            self.mappings.extend(mappings);
             return;
         }
+        if let Some(incoming) = &mappings[0] {
+            let last = self.rows.last().expect("an open row");
+            let column = widgets::text::line_width(last);
+            let bytes = line_text(last).len();
+            let current = self
+                .mappings
+                .last_mut()
+                .expect("a map slot for the open row");
+            let mapping = Arc::make_mut(current.get_or_insert_with(Arc::default));
+            mapping
+                .columns
+                .extend(incoming.columns.iter().cloned().map(|mut span| {
+                    span.columns = span.columns.start + column..span.columns.end + column;
+                    span.bytes = span.bytes.start + bytes..span.bytes.end + bytes;
+                    span
+                }));
+        }
+        self.mappings.extend(mappings.into_iter().skip(1));
         let spans = first
             .spans
             .iter()
@@ -244,6 +278,7 @@ pub(crate) struct TranscriptBlockStart {
 /// `rows` are the rows of the fragment's text, so the text is `rows.join("\n")` and a blank last
 /// row means the fragment ended with a newline.
 pub(crate) struct TranscriptAtom {
+    pub(crate) mappings: Vec<Option<Arc<RowMapping>>>,
     pub(crate) text_start: usize,
     pub(crate) text_end: usize,
     pub(crate) kind: TranscriptBlockKind,
@@ -256,6 +291,7 @@ pub(crate) struct TranscriptAtom {
 impl TranscriptAtom {
     pub(crate) fn new(text_start: usize, text_end: usize, kind: TranscriptBlockKind) -> Self {
         Self {
+            mappings: Vec::new(),
             text_start,
             text_end,
             kind,
@@ -280,6 +316,9 @@ impl TranscriptAtom {
 #[derive(Clone, Default)]
 pub(crate) struct TranscriptParseState {
     pub(crate) markdown: MarkdownLayout,
+    /// First source segment whose reference definitions changed during this
+    /// parse. A tail replay may have retained rows depending on this segment.
+    pub(crate) references_changed_at: Option<usize>,
     pub(crate) in_markdown: bool,
     pub(crate) carried_style: CarriedStyle,
     pub(crate) thinking: ThinkingParsePoint,
@@ -340,8 +379,14 @@ const PLAIN_ROW_CHUNK: usize = 128;
 /// An immutable view of the plain rows. A new tail shares the old stable chunks.
 #[derive(Clone, Default)]
 pub(crate) struct PlainRowSnapshot {
-    chunks: Vec<Arc<Vec<String>>>,
+    chunks: Vec<Arc<Vec<CopyRow>>>,
     len: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CopyRow {
+    text: String,
+    join: Option<String>,
 }
 
 impl PlainRowSnapshot {
@@ -353,13 +398,21 @@ impl PlainRowSnapshot {
         self.chunks
             .get(index / PLAIN_ROW_CHUNK)?
             .get(index % PLAIN_ROW_CHUNK)
-            .map(String::as_str)
+            .map(|row| row.text.as_str())
+    }
+
+    pub(crate) fn join(&self, index: usize) -> Option<&str> {
+        self.chunks
+            .get(index / PLAIN_ROW_CHUNK)?
+            .get(index % PLAIN_ROW_CHUNK)?
+            .join
+            .as_deref()
     }
 
     pub(crate) fn lines(&self) -> impl Iterator<Item = &str> {
         self.chunks
             .iter()
-            .flat_map(|chunk| chunk.iter().map(String::as_str))
+            .flat_map(|chunk| chunk.iter().map(|row| row.text.as_str()))
     }
 
     pub(crate) fn common_prefix(&self, other: &Self) -> usize {
@@ -382,7 +435,7 @@ impl PlainRowSnapshot {
         rows
     }
 
-    fn replace_tail(&mut self, valid: usize, rows: impl IntoIterator<Item = String>) {
+    fn replace_tail(&mut self, valid: usize, rows: impl IntoIterator<Item = CopyRow>) {
         let chunks = valid / PLAIN_ROW_CHUNK;
         let tail = valid % PLAIN_ROW_CHUNK;
         self.chunks.truncate(chunks + usize::from(tail != 0));
@@ -538,6 +591,20 @@ pub(crate) struct RenderedTranscript<'a> {
 }
 
 impl RenderedTranscript<'_> {
+    pub(crate) fn row_join(&self, index: usize) -> Option<&str> {
+        let block = self
+            .line_starts
+            .partition_point(|&start| start <= index)
+            .checked_sub(1)?;
+        self.blocks
+            .get(block)?
+            .mappings
+            .get(index - self.line_starts[block])?
+            .as_ref()?
+            .join
+            .as_deref()
+    }
+
     pub(crate) fn line_count(&self) -> usize {
         self.line_starts.last().copied().unwrap_or(0).max(1)
     }
@@ -656,7 +723,10 @@ impl RenderedTranscript<'_> {
             let valid = plain.valid.min(rows).min(plain.rows.len());
             Arc::make_mut(&mut plain.rows).replace_tail(
                 valid,
-                (valid..rows).map(|index| widgets::text::copy_row_text(self.line(index))),
+                (valid..rows).map(|index| CopyRow {
+                    text: widgets::text::copy_row_text(self.line(index)),
+                    join: self.row_join(index).map(str::to_owned),
+                }),
             );
             plain.valid = rows;
         }

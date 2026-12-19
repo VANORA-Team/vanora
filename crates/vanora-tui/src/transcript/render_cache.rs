@@ -267,6 +267,7 @@ impl Transcript {
         let mut first_rebuilt = cache.blocks.len();
         let mut state = TranscriptParseState {
             markdown: cache.markdown.clone(),
+            references_changed_at: None,
             in_markdown: cache.in_markdown,
             in_user_message_band: cache.in_user_message_band,
             carried_style: cache.carried_style,
@@ -288,6 +289,32 @@ impl Transcript {
             key,
             true,
         );
+        if kept > 0
+            && cache.in_markdown
+            && (state.references_changed_at == Some(consumed)
+                || (tail.is_empty() && cache.markdown.references_are_provisional()))
+        {
+            // Lookahead in a markdown segment can resolve a link before the
+            // retained cut. Reopen the block containing its start marker,
+            // which restores the reference environment before that segment.
+            if let Some(start) = self
+                .text
+                .get(..consumed)
+                .and_then(|text| text.rfind(MARKDOWN_START_MARKER))
+            {
+                let first = cache
+                    .blocks
+                    .partition_point(|block| block.text_end <= start);
+                if first < kept && cache.blocks[first].text_start < consumed {
+                    cache.blocks.truncate(first + 1);
+                    cache.adopt_tail_state();
+                    return self.refresh_render_cache_tail(cache, key);
+                }
+            }
+            // An earlier segment boundary may have disappeared in a rewrite.
+            *cache = self.build_render_cache(key);
+            return 0;
+        }
         let tail_was_empty = tail.is_empty();
         cache.blocks.extend(tail);
         if tail_was_empty && let Some(last) = cache.blocks.last_mut() {
@@ -491,6 +518,7 @@ impl Transcript {
         let state_before =
             |block: &CachedBlock, accumulated_ends_with_newline: bool| TranscriptParseState {
                 markdown: block.markdown_before.clone(),
+                references_changed_at: None,
                 in_markdown: block.in_markdown_before,
                 in_user_message_band: block.in_user_message_band_before,
                 carried_style: block.carried_style_before,
@@ -617,6 +645,7 @@ impl Transcript {
     ) -> (BlockRows, Vec<CachedToolDetail>) {
         let mut state = TranscriptParseState {
             markdown: block.markdown_before.clone(),
+            references_changed_at: None,
             in_markdown: block.in_markdown_before,
             in_user_message_band: block.in_user_message_band_before,
             carried_style: block.carried_style_before,
@@ -641,7 +670,11 @@ impl Transcript {
                     ..tool.clone()
                 });
             }
-            content.append(block.content.rows.clone(), block.content.band.clone());
+            content.append(
+                block.content.rows.clone(),
+                block.content.band.clone(),
+                block.content.mappings.clone(),
+            );
         }
         (content, tools)
     }

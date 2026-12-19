@@ -5,7 +5,6 @@ use super::render::render_inline;
 use super::*;
 
 use crate::widgets::text::{to_ansi, wrap_ansi};
-use vanora_tui_sdk::markdown::MarkdownState;
 
 fn init_test_theme() {
     crate::widgets::init_test_theme();
@@ -14,14 +13,14 @@ fn init_test_theme() {
 /// The rows the frozen ANSI renderer produced, wrapped the way the transcript wraps them.
 /// The ANSI the transcript composes for a segment: its rows, then the fence closer it left open.
 fn rendered_ansi(text: &str, width: usize) -> String {
-    let mut layout = MarkdownLayout::default();
-    let rendered = markdown_lines(text, &mut layout, width);
+    let mut layout = sdk::MarkdownLayout::default();
+    let rendered = sdk::markdown_lines(text, &mut layout, width);
     let mut ansi = to_ansi(&rendered.lines);
     if rendered.ends_with_newline {
         ansi.push('\n');
     }
     let mut closer = Vec::new();
-    close_layout(&mut closer, &layout, ansi.ends_with('\n'));
+    sdk::close_layout(&mut closer, &layout, ansi.ends_with('\n'));
     ansi.push_str(&to_ansi(&closer));
     ansi
 }
@@ -38,18 +37,19 @@ fn a_source_rendered_cut_by_cut_renders_like_one_render() {
     init_test_theme();
     let text = "See [the docs][docs] and $x$ inline.\n\n$$\na^2 + b^2\n$$\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nlet\tx = 1; /* opens\n   closes */ let y = 2;\n\nfn main() {}\n```\n\n- item\n\n[docs]: https://example.com/docs\n";
     for width in [30_usize, 80] {
-        let mut whole_layout = MarkdownLayout::default();
-        let whole = markdown_lines(text, &mut whole_layout, width);
+        let mut whole_layout = sdk::MarkdownLayout::default();
+        let whole = sdk::markdown_lines(text, &mut whole_layout, width);
 
-        let mut layout = MarkdownLayout::default();
-        let normalized = normalize(text);
-        let source = MarkdownSource::new(&normalized, &mut layout, false);
+        let mut layout = sdk::MarkdownLayout::default();
+        let normalized = vanora_tui_sdk::markdown::MarkdownText::new(text);
+        let presentation = sdk::MarkdownSource::new(&normalized, false);
+        let source = presentation.prepare(&mut layout);
         let mut lines = Vec::new();
         let mut first_line = 0;
         let mut cuts = 0;
         let mut ends_with_newline = false;
         loop {
-            let rows = markdown_source_rows(&source, first_line, &mut layout, width, true);
+            let rows = source.render(first_line, &mut layout, width, true);
             // A chunk that renders no rows (here the trailing reference definition) says nothing
             // about the newline; the transcript keeps the previous chunk's state for an empty
             // atom (`push_transcript_atom`), so compose the flag the same way.
@@ -75,52 +75,6 @@ fn a_source_rendered_cut_by_cut_renders_like_one_render() {
         // Five blank lines outside the fence, and every line from its opening to its last code
         // line inside it.
         assert!(cuts >= 10, "{cuts} cuts at {width} columns");
-    }
-}
-
-/// A row with its OSC 8 wrappers removed, keeping the styled runs they wrap.
-fn without_hyperlinks(line: &Line<'static>) -> Line<'static> {
-    Line {
-        style: line.style,
-        alignment: line.alignment,
-        spans: line
-            .spans
-            .iter()
-            .map(|span| Span::styled(strip_terminal_sequences(&span.content), span.style))
-            .collect(),
-    }
-}
-
-/// The rows a document renders to when it is streamed a blank-line-separated segment at a time.
-fn streamed_rows(text: &str, width: usize) -> Vec<Line<'static>> {
-    let mut state = MarkdownState::default();
-    let mut rows = Vec::new();
-    for segment in text.split_inclusive("\n\n") {
-        rows.extend(sdk::stateful(segment, width, &mut state, false).lines);
-    }
-    rows
-}
-
-/// A document streamed a blank-line-separated segment at a time renders what rendering it whole
-/// renders.
-#[test]
-fn a_document_streamed_segment_by_segment_renders_like_one_render() {
-    init_test_theme();
-    let sample = "# Heading\n\nA paragraph with **strong**, *emphasis*, `code` and a [link](https://example.com/page).\n\n- first item\n- second item with enough words to wrap at a narrow width\n\n> a quote\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn main() {\n    let x = 1;\n}\n```\n\n[docs]: https://example.com/docs\n\nSee [the docs][docs].\n";
-    for width in [40_usize, 80] {
-        // Both sides use the adapter's streamed options, so the comparison is
-        // about the segmentation, not about two different option sets.
-        let mut whole_state = MarkdownState::default();
-        let whole: Vec<Line<'static>> = sdk::stateful(sample, width, &mut whole_state, false)
-            .lines
-            .iter()
-            .map(without_hyperlinks)
-            .collect();
-        let streamed: Vec<Line<'static>> = streamed_rows(sample, width)
-            .iter()
-            .map(without_hyperlinks)
-            .collect();
-        assert_eq!(streamed, whole, "rows at {width} columns");
     }
 }
 
@@ -182,8 +136,8 @@ fn markdown_tables_render_pi_boxes_and_wrap_cells() {
 fn markdown_table_vertical_borders_never_inherit_underline_or_strikethrough() {
     init_test_theme();
     let doc = "| [very long header link](https://example.com) | ~~struck header~~ |\n| --- | --- |\n| [a wrapped link label across rows](https://example.com) | ~~a wrapped struck cell across rows~~ |\n";
-    let mut layout = MarkdownLayout::default();
-    let rendered = markdown_lines(doc, &mut layout, 34);
+    let mut layout = sdk::MarkdownLayout::default();
+    let rendered = sdk::markdown_lines(doc, &mut layout, 34);
     for row in &rendered.lines {
         let buffer = crate::widgets::equivalence::buffer_from_line(row, 34);
         for column in 0..34u16 {
@@ -569,4 +523,37 @@ fn wrapped_markdown_hyperlinks_stay_self_contained_for_text_wrap_and_paint() {
         "\x1b]8;;https://example.com/a/very/long/path/that/exceeds/twenty/columns\x1b\\docs\x1b]8;;\x1b\\".to_owned(),
         "painted buffer must preserve OSC 8 hyperlink cell"
     );
+}
+
+#[test]
+fn migrated_markdown_matches_the_existing_rows() {
+    init_test_theme();
+    let documents = PI_MARKDOWN.iter().map(|(source,_,_)| *source).chain([
+        "# Title\nParagraph **bold** *emphasis* [docs](https://example.com)\n\n### Level three\n- first\n  + nested item with enough content to wrap\n> quoted text and [link](https://example.com/quote)\n\n| Name | Quantity |\n| --- | ---: |\n| a long name | 21 |\n\n```rust\nlet\tx = 1; /* start\ncontinues */ let y = 2;\n```\n",
+        "See [the docs][docs]\n\n[docs]: https://example.com/docs\n\n![image](https://example.com/a.png)\n\n```rust\nfn main() {}\n``",
+        "```mermaid\ngraph TD\n A[Start] --> B{Ready?}\n```\n",
+    ]);
+    for doc in documents {
+        for width in [30_usize, 80] {
+            let old = markdown_lines(doc, &mut MarkdownLayout::default(), width);
+            let new = sdk::markdown_lines(doc, &mut sdk::MarkdownLayout::default(), width);
+            assert_eq!(
+                new.ends_with_newline, old.ends_with_newline,
+                "newline {doc:?}"
+            );
+            // Compare the actual display cells, including color, links, and line breaks.
+            let paint = |rows: &[Line<'static>]| -> Vec<_> {
+                text::wrap_lines(rows, width)
+                    .iter()
+                    .map(|row| crate::widgets::equivalence::buffer_from_line(row, width as u16))
+                    .collect()
+            };
+            let new = paint(&new.lines);
+            let old = paint(&old.lines);
+            assert_eq!(new.len(), old.len(), "row count of {doc:?} at {width}");
+            for (row, (actual, expected)) in new.iter().zip(&old).enumerate() {
+                assert_eq!(actual, expected, "row {row} of {doc:?} at {width}");
+            }
+        }
+    }
 }

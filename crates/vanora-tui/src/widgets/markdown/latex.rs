@@ -1,6 +1,6 @@
 //! LaTeX rendering for markdown.
 
-use super::*;
+use crate::display_width;
 
 /// The characters pi's LaTeX renderer uses to carry a layout node and a protected space.
 ///
@@ -1485,6 +1485,7 @@ fn latex_split_environment_rows(body: &str) -> Vec<String> {
 }
 
 /// Whether display math would swallow a table that starts inside it.
+#[cfg(test)]
 fn latex_contains_table_start(source: &str) -> bool {
     let lines = source.split('\n').collect::<Vec<_>>();
     for index in 0..lines.len().saturating_sub(1) {
@@ -1498,6 +1499,7 @@ fn latex_contains_table_start(source: &str) -> bool {
     false
 }
 
+#[cfg(test)]
 fn is_latex_table_delimiter_row(line: &str) -> bool {
     let indentation = line.bytes().take_while(|byte| *byte == b' ').count();
     if indentation > 3 {
@@ -1545,6 +1547,7 @@ fn is_latex_table_delimiter_row(line: &str) -> bool {
 }
 
 /// The TeX commands pi treats as math when a dollar sign is still open at the end of a segment.
+#[cfg(test)]
 fn latex_looks_like_pending_math(value: &str) -> bool {
     let mut characters = value.chars().peekable();
     while let Some(character) = characters.next() {
@@ -1590,6 +1593,7 @@ fn latex_looks_like_pending_math(value: &str) -> bool {
 }
 
 /// pi keeps `$NAME$word` as text so shell variables and identifiers are not read as math.
+#[cfg(test)]
 fn latex_is_upper_identifier(value: &str) -> bool {
     let characters = value.chars().collect::<Vec<_>>();
     let Some(first) = characters.first() else {
@@ -1615,6 +1619,7 @@ fn latex_is_upper_identifier(value: &str) -> bool {
             || characters[index].is_ascii_whitespace())
 }
 
+#[cfg(test)]
 fn latex_starts_identifier(value: &str) -> bool {
     value
         .chars()
@@ -1622,6 +1627,7 @@ fn latex_starts_identifier(value: &str) -> bool {
         .is_some_and(|character| character.is_ascii_alphabetic() || character == '_')
 }
 
+#[cfg(test)]
 fn latex_is_escaped(text: &str, index: usize) -> bool {
     let mut backslashes = 0;
     for character in text[..index].chars().rev() {
@@ -1634,6 +1640,7 @@ fn latex_is_escaped(text: &str, index: usize) -> bool {
 }
 
 /// One inline LaTeX token pi's tokenizer recognizes.
+#[cfg(test)]
 pub(super) enum LatexSpan<'a> {
     /// A closed formula, rendered unless the renderer rejects it.
     Formula { end: usize, source: &'a str },
@@ -1642,6 +1649,7 @@ pub(super) enum LatexSpan<'a> {
 }
 
 /// The inline LaTeX token at `start`, following pi's delimiters and its dollar-sign guards.
+#[cfg(test)]
 pub(super) fn parse_latex_span(text: &str, start: usize) -> Option<LatexSpan<'_>> {
     let rest = &text[start..];
     let (opening, closing) = if rest.starts_with("$$") {
@@ -1707,6 +1715,7 @@ pub(super) fn parse_latex_span(text: &str, start: usize) -> Option<LatexSpan<'_>
 }
 
 /// A block-level LaTeX token pi's block tokenizer recognizes at the start of a segment.
+#[cfg(test)]
 pub(super) struct LatexBlock {
     /// The source lines the token consumes.
     pub(super) lines: usize,
@@ -1719,6 +1728,7 @@ pub(super) struct LatexBlock {
 }
 
 /// The display math block starting at `tail`, following pi's block tokenizer.
+#[cfg(test)]
 pub(super) fn parse_latex_block(tail: &str) -> Option<LatexBlock> {
     if let Some(block) = latex_delimited_block(tail, "$$", "$$") {
         return Some(block);
@@ -1732,11 +1742,13 @@ pub(super) fn parse_latex_block(tail: &str) -> Option<LatexBlock> {
     latex_pending_block(tail, "$$", true)
 }
 
+#[cfg(test)]
 fn latex_block_indent(tail: &str) -> Option<&str> {
     let indentation = tail.bytes().take_while(|byte| *byte == b' ').count();
     (indentation <= 3).then(|| &tail[indentation..])
 }
 
+#[cfg(test)]
 fn latex_delimited_block(tail: &str, opening: &str, closing: &str) -> Option<LatexBlock> {
     let content_start = tail.len() - latex_block_indent(tail)?.strip_prefix(opening)?.len();
     let rest = &tail[content_start..];
@@ -1773,6 +1785,7 @@ fn latex_delimited_block(tail: &str, opening: &str, closing: &str) -> Option<Lat
     })
 }
 
+#[cfg(test)]
 fn latex_pending_block(tail: &str, opening: &str, needs_math: bool) -> Option<LatexBlock> {
     let rest = latex_block_indent(tail)?.strip_prefix(opening)?;
     let rest = rest.trim_start_matches([' ', '\t']);
@@ -1792,6 +1805,7 @@ fn latex_pending_block(tail: &str, opening: &str, needs_math: bool) -> Option<La
 }
 
 /// The number of source lines a raw block token covers.
+#[cfg(test)]
 fn latex_block_lines(raw: &str) -> usize {
     let newlines = raw.matches('\n').count();
     if raw.ends_with('\n') {

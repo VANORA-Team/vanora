@@ -92,6 +92,66 @@ fn wrap_marker(space: bool) -> Span<'static> {
     Span::styled("", Style::new().remove_modifier(tag))
 }
 
+/// Translate the SDK's copy metadata to the marks the transcript wrapper preserves.
+pub(super) fn mark_markdown_copy(
+    line: &mut Line<'static>,
+    mapping: &vanora_tui_sdk::markdown::RowMapping,
+) {
+    let columns = &mapping.columns;
+    if columns.iter().any(|span| !span.copy) {
+        let frame = columns.iter().all(|span| !span.copy);
+        let mut decorations = columns
+            .chunk_by(|a, b| a.copy == b.copy && a.bytes.end == b.bytes.start)
+            .filter(|chunk| !chunk[0].copy)
+            .map(|chunk| chunk[0].bytes.start..chunk[chunk.len() - 1].bytes.end)
+            .peekable();
+        let spans = std::mem::take(&mut line.spans);
+        let mut offset = 0;
+        for span in spans {
+            let end = offset + span.content.len();
+            if decorations.peek().is_none_or(|range| range.start >= end) {
+                line.spans.push(span);
+            } else {
+                let mut start = offset;
+                while let Some(range) = decorations.peek().filter(|range| range.start < end) {
+                    if start < range.start {
+                        line.spans.push(Span::styled(
+                            span.content[start - offset..range.start - offset].to_owned(),
+                            span.style,
+                        ));
+                    }
+                    let marked_from = start.max(range.start);
+                    let marked_to = end.min(range.end);
+                    let style = if frame {
+                        frame_decoration(span.style)
+                    } else {
+                        decoration(span.style)
+                    };
+                    line.spans.push(Span::styled(
+                        span.content[marked_from - offset..marked_to - offset].to_owned(),
+                        style,
+                    ));
+                    start = marked_to;
+                    if end < range.end {
+                        break;
+                    }
+                    decorations.next();
+                }
+                if start < end {
+                    line.spans.push(Span::styled(
+                        span.content[start - offset..].to_owned(),
+                        span.style,
+                    ));
+                }
+            }
+            offset = end;
+        }
+    }
+    if let Some(join) = &mapping.join {
+        line.spans.insert(0, wrap_marker(!join.is_empty()));
+    }
+}
+
 /// Stands in, one per column, for a frame glyph in a row's copy text, so the columns of the row
 /// still line up with the screen while a copy can drop them.
 pub(crate) const COPY_DECORATION: char = '\u{f8ff}';
@@ -150,9 +210,15 @@ pub(crate) fn copy_row_text(line: &Line<'_>) -> String {
 /// row the wrapper continued joins the row above it again (with the space the wrap dropped), so
 /// the copy keeps the line breaks of the text rather than the ones the screen width made.
 pub(crate) fn copied_text<'a>(rows: impl IntoIterator<Item = (&'a str, String)>) -> String {
+    copied_text_with_joins(rows.into_iter().map(|(row, slice)| (row, slice, None)))
+}
+
+pub(crate) fn copied_text_with_joins<'a>(
+    rows: impl IntoIterator<Item = (&'a str, String, Option<&'a str>)>,
+) -> String {
     let mut copied = String::new();
     let mut first = true;
-    for (row, mut slice) in rows {
+    for (row, mut slice, join) in rows {
         slice.retain(|character| {
             !matches!(
                 character,
@@ -166,6 +232,9 @@ pub(crate) fn copied_text<'a>(rows: impl IntoIterator<Item = (&'a str, String)>)
         if first {
             copied.push_str(text);
             first = false;
+        } else if let Some(join) = join {
+            copied.push_str(join);
+            copied.push_str(text);
         } else if row.contains(COPY_JOIN_SPACE) {
             if !copied.ends_with(' ') && !text.is_empty() {
                 copied.push(' ');
@@ -261,6 +330,7 @@ pub(crate) fn wrap_lines(lines: &[Line<'static>], width: usize) -> Vec<Line<'sta
 /// The text and hyperlink boundaries borrow the source line until a row
 /// is painted. Only the final spans need owned strings.
 struct Glyph<'a> {
+    column: usize,
     text: &'a str,
     style: Style,
     width: usize,
@@ -273,13 +343,46 @@ type Link<'a> = (&'a str, &'a str);
 
 /// Append the wrapped rows directly to the caller's transcript buffer.
 pub(crate) fn wrap_line_into(source: &Line<'static>, width: usize, rows: &mut Vec<Line<'static>>) {
+    wrap_line_with(source, width, |line, _, _| rows.push(line));
+}
+
+/// Report the logical starting column of each visual row alongside its text.
+pub(crate) fn wrap_line_with(
+    source: &Line<'static>,
+    width: usize,
+    mut append: impl FnMut(Line<'static>, usize, Option<String>),
+) {
     let width = width.max(1);
     if fits(source, width) {
-        rows.push(source.clone());
+        append(source.clone(), 0, None);
         return;
     }
 
     let (glyphs, links) = glyphs_of(source);
+    let mut previous_end = 0;
+    let mut emit = |first: usize, last, join: Option<bool>| {
+        let column = glyphs
+            .get(first)
+            .map_or_else(|| line_width(source), |glyph| glyph.column);
+        // The wrapper drops trailing or overflowing whitespace. Keep the
+        // actual omitted text for mapped rows that are copied later.
+        let omitted = join.map(|_| {
+            glyphs[previous_end.min(first)..first]
+                .iter()
+                .filter(|glyph| !is_decoration(glyph.style))
+                .map(|glyph| glyph.text)
+                .collect()
+        });
+        previous_end = glyphs[first..last]
+            .iter()
+            .rposition(|glyph| !glyph.whitespace)
+            .map_or(last, |last| first + last + 1);
+        append(
+            row_line(&glyphs[first..last], &links, join),
+            column,
+            omitted,
+        );
+    };
     // Keep the open row as a range in the original glyph buffer. In particular,
     // CJK characters each break independently without allocating a vector per token.
     let mut start = 0;
@@ -296,7 +399,7 @@ pub(crate) fn wrap_line_into(source: &Line<'static>, width: usize, rows: &mut Ve
         if columns > width && !whitespace {
             if start != offset || styled_row {
                 let previous = &glyphs[start..offset];
-                rows.push(row_line(previous, &links, join));
+                emit(start, offset, join);
                 join = Some(previous.last().is_some_and(|glyph| glyph.whitespace));
             }
             styled_row = false;
@@ -307,7 +410,7 @@ pub(crate) fn wrap_line_into(source: &Line<'static>, width: usize, rows: &mut Ve
             for (index, glyph) in token.iter().enumerate() {
                 if used + glyph.width > width {
                     let split = offset + index;
-                    rows.push(row_line(&glyphs[start..split], &links, join));
+                    emit(start, split, join);
                     start = split;
                     join = Some(false);
                     used = 0;
@@ -316,7 +419,7 @@ pub(crate) fn wrap_line_into(source: &Line<'static>, width: usize, rows: &mut Ve
             }
         } else if used > 0 && used + columns > width {
             let previous = &glyphs[start..offset];
-            rows.push(row_line(previous, &links, join));
+            emit(start, offset, join);
             if whitespace {
                 // A dropped space still carries the active style, which can
                 // leave an empty styled row before an oversized word.
@@ -336,7 +439,7 @@ pub(crate) fn wrap_line_into(source: &Line<'static>, width: usize, rows: &mut Ve
         }
     }
     if start != end || styled_row {
-        rows.push(row_line(&glyphs[start..end], &links, join));
+        emit(start, end, join);
     }
 }
 
@@ -353,6 +456,7 @@ fn emits_style(style: Style) -> bool {
 fn glyphs_of<'a>(line: &'a Line<'_>) -> (Vec<Glyph<'a>>, Vec<Link<'a>>) {
     let mut glyphs = Vec::new();
     let mut links = Vec::new();
+    let mut column = 0;
     for span in &line.spans {
         let style = line.style.patch(span.style);
         let content = span.content.as_ref();
@@ -364,14 +468,17 @@ fn glyphs_of<'a>(line: &'a Line<'_>) -> (Vec<Glyph<'a>>, Vec<Link<'a>>) {
             (content, None)
         };
         for text in text.graphemes(true) {
+            let width = grapheme_width(text);
             glyphs.push(Glyph {
+                column,
                 text,
                 style,
-                width: grapheme_width(text),
+                width,
                 whitespace: text.chars().all(char::is_whitespace),
                 cjk: crate::is_cjk_break_grapheme(text),
                 link,
             });
+            column += width;
         }
     }
     (glyphs, links)
