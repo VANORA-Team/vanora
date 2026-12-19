@@ -161,19 +161,34 @@ pub async fn restore_session_run_config_with_auth_and_resolution(
         ));
     };
     let model_config = ModelConfig::load_default_shared()?;
-    run_config_for_selection_with_config(base, selection, refresh_inherited_auth, &model_config)
-        .await
+    let fallback_model_id =
+        (base.provider.id() == selection.provider).then_some(base.model.as_str());
+    run_config_for_selection_with_config(
+        base,
+        selection,
+        refresh_inherited_auth,
+        &model_config,
+        fallback_model_id,
+    )
+    .await
 }
 
+/// Resolve the selected identity using the same authentication as session restoration.
 pub(crate) async fn run_config_for_selection(
     base: &RunConfig,
     selection: PersistedModelSelection,
     refresh_inherited_auth: bool,
 ) -> Result<RunConfig> {
     let model_config = ModelConfig::load_default_shared()?;
-    run_config_for_selection_with_config(base, selection, refresh_inherited_auth, &model_config)
-        .await
-        .map(|(config, _)| config)
+    run_config_for_selection_with_config(
+        base,
+        selection,
+        refresh_inherited_auth,
+        &model_config,
+        None,
+    )
+    .await
+    .map(|(config, _)| config)
 }
 
 async fn run_config_for_selection_with_config(
@@ -181,6 +196,7 @@ async fn run_config_for_selection_with_config(
     selection: PersistedModelSelection,
     refresh_inherited_auth: bool,
     model_config: &ModelConfig,
+    fallback_model_id: Option<&str>,
 ) -> Result<(RunConfig, Option<(String, String)>)> {
     let same_provider = base.provider.id() == selection.provider;
     // The session header records the effective API. A startup model outside
@@ -208,13 +224,11 @@ async fn run_config_for_selection_with_config(
     let base_url_override = same_provider
         .then_some(base.base_url_override.as_deref())
         .flatten();
-    let preferred_model_id =
-        (base.provider.id() == selection.provider).then_some(base.model.as_str());
     let (provider, model, auth, substitution) = configured_model_for_persisted_selection(
         model_config,
         &selection.provider,
         &selection.model_id,
-        preferred_model_id,
+        fallback_model_id,
         explicit_api_key,
         base_url_override,
     )
@@ -1217,8 +1231,14 @@ mod session_tree_tests {
         base.api_key_override = Some("fixture-key".to_owned());
         base.base_url_override = Some("http://127.0.0.1:9/v1".to_owned());
 
-        let (restored, resolution) =
-            run_config_for_selection_with_config(&base, selection, false, &model_config).await?;
+        let (restored, resolution) = run_config_for_selection_with_config(
+            &base,
+            selection,
+            false,
+            &model_config,
+            Some(&base.model),
+        )
+        .await?;
 
         assert_eq!(restored.provider.id(), "private-fixture");
         assert_eq!(restored.model, "current-model");

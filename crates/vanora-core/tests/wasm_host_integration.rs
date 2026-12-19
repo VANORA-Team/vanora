@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 use vanora_core::wasm_host::{
     BoxFuture, CacheStatus, ContextItemMeta, ContextProjectionPatch, HostBridge, HostHttpRequest,
@@ -632,11 +633,32 @@ async fn aot_disk_cache_hits_fast_and_heals_corrupted_cwasm() {
     let wasm_bytes = build_json_scripted_component(&spec).unwrap();
     let engine = WasmEngine::global();
 
+    // This is the persisted cache filename for the same component under Wasmtime 51.0.1.
+    let previous_key = Sha256::new()
+        .chain_update(format!(
+            "vanora-wasm-aot-v1\0wasmtime-51.0.1\0{}\0{}\0",
+            std::env::consts::ARCH,
+            std::env::consts::OS,
+        ))
+        .chain_update((wasm_bytes.len() as u64).to_le_bytes())
+        .chain_update(&wasm_bytes)
+        .finalize();
+    let previous_key = data_encoding::HEXLOWER.encode(&previous_key);
+    fs::create_dir(&cache_dir).unwrap();
+    let previous_path = cache_dir.join(format!("{previous_key}.cwasm"));
+    let previous_artifact = b"bytes from the previous Wasmtime cache";
+    fs::write(&previous_path, previous_artifact).unwrap();
+
     // 1. Cold compile -> CacheStatus::Miss, writes `<sha256>.cwasm`.
     let first = engine
         .load_component(&wasm_bytes, Some(&cache_dir))
         .unwrap();
-    assert_eq!(first.cache_status, CacheStatus::Miss);
+    assert_eq!(
+        first.cache_status,
+        CacheStatus::Miss,
+        "previous Wasmtime cache entry was used"
+    );
+    assert_eq!(fs::read(&previous_path).unwrap(), previous_artifact);
     let cwasm_path = first.cache_path.clone().expect("cwasm path");
     assert!(cwasm_path.is_file());
 

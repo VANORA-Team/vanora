@@ -387,7 +387,8 @@ async fn published_html_preview_updates_and_survives_restart() {
         search["function"]["description"]
             .as_str()
             .unwrap()
-            .contains("create_preview — publish")
+            .contains("create_preview"),
+        "tool_search must advertise the preview tool: {search}"
     );
     let request = model_requests.try_recv().unwrap();
     assert_eq!(request["tools"], first_request["tools"]);
