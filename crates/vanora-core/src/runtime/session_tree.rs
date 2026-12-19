@@ -604,11 +604,34 @@ impl AgentSession {
         session.restore_permissions(plan, persisted_axes);
         session.sync_command_executor();
         session.codemode_store = codemode_store;
+        // A saved model the catalog no longer has would otherwise be
+        // substituted again on every resume. Record the substitution once so
+        // the branch stores the model the session actually uses.
+        let substitution = persisted_model_selection(&snapshot)?.filter(|selection| {
+            let (provider_id, _, model_id) = session.provider.history_identity();
+            (selection.provider != provider_id || selection.model_id != model_id)
+                && crate::runtime::model_selection::model_record_for_identity(
+                    &selection.provider,
+                    &selection.model_id,
+                )
+                .ok()
+                .flatten()
+                .is_none()
+        });
         *session
             .read_snapshot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = snapshot;
         session.persistence = Some(persistence);
+        if substitution.is_some() {
+            let (provider_id, _, model_id) = session.provider.history_identity();
+            append_session_entry(
+                session.persistence.as_ref(),
+                &session.read_snapshot,
+                "model_change",
+                serde_json::json!({"provider": provider_id, "modelId": model_id}),
+            )?;
+        }
         session.recover_checkpoint()?;
         session.restore_workflow_history();
         session.sync_session_name_state(session_name);
@@ -1202,6 +1225,66 @@ mod session_tree_tests {
         assert_eq!(
             resolution,
             Some(("removed-model".to_owned(), "current-model".to_owned()))
+        );
+        Ok(())
+    }
+
+    // Resolving the substitute is not enough: the branch must stop storing a
+    // model the catalog no longer has, or every resume repeats the fallback.
+    #[tokio::test]
+    async fn resume_rewrites_a_saved_model_that_left_the_catalog() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let models_path = directory.path().join("models.json");
+        std::fs::write(
+            &models_path,
+            serde_json::to_vec(&json!({
+                "providers": { "private-fixture": {
+                    "api": "openai-completions",
+                    "baseUrl": "http://127.0.0.1:9/v1",
+                    "apiKey": "fixture-key",
+                    "models": [{ "id": "current-model", "contextWindow": 1024, "maxTokens": 128 }]
+                }}
+            }))?,
+        )?;
+        let model_config = ModelConfig::load(Some(models_path))?;
+        let store = SessionStore::project(directory.path());
+        let snapshot = store.create(SessionMetadata::new(json!({
+            "provider": "private-fixture",
+            "api": "openai-completions",
+            "model": "removed-model",
+            "cwd": directory.path(),
+        })))?;
+        let mut config = branch_navigation_tests::run_config(directory.path());
+        config.provider = model_config
+            .provider_kind("private-fixture")?
+            .context("fixture provider")?;
+        config.api = Some(ProviderApi::OpenAiCompletions);
+        config.model = "current-model".to_owned();
+        config.api_key_override = Some("fixture-key".to_owned());
+        config.base_url_override = Some("http://127.0.0.1:9/v1".to_owned());
+
+        let session =
+            AgentSession::resume_with_tool_dir(config.clone(), store.clone(), snapshot.id)?;
+        assert_eq!(session.provider.history_identity().2, "current-model");
+        drop(session);
+        let reloaded = store.load(snapshot.id)?;
+        let selection = crate::runtime::model_selection::persisted_model_selection(&reloaded)?
+            .context("session model")?;
+        assert_eq!(selection.model_id, "current-model");
+        assert!(selection.from_model_change);
+
+        // The rewritten branch needs no further substitution.
+        let resumed = AgentSession::resume_with_tool_dir(config, store.clone(), snapshot.id)?;
+        assert_eq!(resumed.provider.history_identity().2, "current-model");
+        drop(resumed);
+        let reloaded = store.load(snapshot.id)?;
+        assert_eq!(
+            reloaded
+                .active_branch()?
+                .into_iter()
+                .filter(|entry| entry.kind == "model_change")
+                .count(),
+            1
         );
         Ok(())
     }
