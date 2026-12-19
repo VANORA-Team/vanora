@@ -1679,6 +1679,144 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    // An opaque checkpoint can hide more history than the next model can read in one request.
+    #[tokio::test]
+    async fn local_compaction_after_switching_from_a_server_checkpoint() {
+        let mut errors = Vec::new();
+        for (case, automatic, recent_repeats, input_limit) in [
+            ("manual", false, 7_000, 448_000),
+            ("threshold", true, 7_000, 448_000),
+            // With little recent history, the normal cut would retain the entire transcript.
+            // A stricter provider limit also requires retrying with smaller batches.
+            ("short tail", false, 0, 350_000),
+        ] {
+            if let Err(error) =
+                compact_after_model_switch(automatic, recent_repeats, input_limit).await
+            {
+                errors.push(format!("{case}: {error:#}"));
+            }
+        }
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+
+    async fn compact_after_model_switch(
+        automatic: bool,
+        recent_repeats: usize,
+        input_limit: usize,
+    ) -> Result<()> {
+        const EARLY_DETAIL: &str = "Use release_manifest.toml as the reference";
+        const LATE_DETAIL: &str = "Compare the checksum in column three";
+        const RECENT: &str = "Keep the signed manifest in the output directory";
+        const FOLLOW_UP: &str = "Continue the manifest comparison";
+        const RAW_TEXT: &str = "Raw fixture output 🧪. ";
+        const OPAQUE: &str = "opaque-switch-fixture";
+
+        let directory = tempfile::tempdir()?;
+        let store = SessionStore::project(directory.path());
+        let mut config = run_config(directory.path());
+        config.model = "gpt-5.4".into();
+        config.api_key = "sk-compaction-fixture".into();
+        config.api_key_override = Some(config.api_key.clone());
+        config.base_url = Some("https://api.openai.com/v1".into());
+        let transport = MockTransport::with_handler(move |request| {
+            let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            let input = body["input"].to_string();
+            if body["model"] == "gpt-5.4" {
+                if input.contains("compaction_trigger") {
+                    return responses_reply(
+                        "resp_compact",
+                        vec![json!({"type": "compaction", "encrypted_content": OPAQUE})],
+                        None,
+                    );
+                }
+                return if input.contains(OPAQUE) {
+                    responses_reply("resp_recent", vec![responses_text("Agreed.")], Some(27_000))
+                } else {
+                    responses_reply(
+                        "resp_initial",
+                        vec![responses_text("Started.")],
+                        Some(180_000),
+                    )
+                };
+            }
+
+            if input.encode_utf16().count() > input_limit {
+                return MockResponse::new(
+                    400,
+                    r#"{"error":{"code":"context_length_exceeded","message":"Input exceeds the context window"}}"#,
+                );
+            }
+            if input.contains("<conversation>") {
+                let summary = [EARLY_DETAIL, LATE_DETAIL]
+                    .into_iter()
+                    .filter(|detail| input.contains(detail))
+                    .collect::<Vec<_>>()
+                    .join(". ");
+                return responses_reply(
+                    "resp_summary",
+                    vec![responses_text(&format!("Manifest comparison. {summary}"))],
+                    None,
+                );
+            }
+            responses_reply("resp_follow_up", vec![responses_text("Continuing.")], None)
+        });
+        config.request_options.http_transport = Some(transport.clone());
+        let mut session = AgentSession::create(config, store)?;
+        session.set_auto_compaction_enabled(false)?;
+        session.set_auto_retry_enabled(false)?;
+        session
+            .prompt(
+                format!("{EARLY_DETAIL}\n{}{LATE_DETAIL}", RAW_TEXT.repeat(24_000)),
+                &mut |_| Ok(()),
+            )
+            .await?;
+        anyhow::ensure!(session.compact(None).await?.summary.is_none());
+        session
+            .prompt(
+                format!("{RECENT}\n{}", "Retain this. ".repeat(recent_repeats)),
+                &mut |_| Ok(()),
+            )
+            .await?;
+        session.set_model("openai", "gpt-4o-mini").await?;
+
+        let local = if automatic {
+            session.set_compaction_trigger_percent(Some(50));
+            session.set_auto_compaction_enabled(true)?;
+            let mut compacted = None;
+            session
+                .prompt(FOLLOW_UP.into(), &mut |event| {
+                    if let AgentEvent::CompactionEnd {
+                        reason: CompactionReason::Threshold,
+                        result: Some(result),
+                        ..
+                    } = event
+                    {
+                        compacted = Some(result);
+                    }
+                    Ok(())
+                })
+                .await?;
+            compacted.context("expected threshold compaction before the follow-up")?
+        } else {
+            let compacted = session.compact(None).await?;
+            session.prompt(FOLLOW_UP.into(), &mut |_| Ok(())).await?;
+            compacted
+        };
+        let summary = local.summary.context("expected a portable text summary")?;
+        anyhow::ensure!(
+            summary.contains(EARLY_DETAIL) && summary.contains(LATE_DETAIL),
+            "{summary}"
+        );
+        let follow_up = transport.request_body(transport.request_count() - 1);
+        let replay = follow_up["input"].to_string();
+        anyhow::ensure!(follow_up["model"] == "gpt-4o-mini");
+        anyhow::ensure!(
+            replay.contains(&summary) && replay.contains(RECENT) && replay.contains(FOLLOW_UP)
+        );
+        anyhow::ensure!(!replay.contains(OPAQUE) && !replay.contains(RAW_TEXT));
+        Ok(())
+    }
+
     #[tokio::test]
     async fn a_run_reports_its_context_usage_before_the_response() {
         use crate::runtime::classifier::test_support::{MockResponse, MockTransport};

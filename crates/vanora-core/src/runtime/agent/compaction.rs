@@ -18,7 +18,10 @@ use crate::runtime::{
         server_compaction_checkpoint_message,
     },
     plugins::{PluginActions, PluginEventName, PluginManager},
-    provider::{ProviderClient, estimate::context_safety_margin},
+    provider::{
+        ProviderClient,
+        estimate::{self, context_safety_margin},
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -513,28 +516,23 @@ where
         }));
     }
 
-    // If the server compaction failed, fall back to a Pi-style local summary
-    // over the original transcript (or the latest local checkpoint), omitting
-    // opaque remote records that another provider cannot interpret.
-    let (local_context, local_sources): (Vec<_>, Vec<_>) =
-        project_context_with_source_indices(messages, ("", "", ""), excluded_messages)
-            .into_iter()
-            .unzip();
-    let previous_summary =
-        latest_checkpoint(messages, ("", "", "")).and_then(|(_, checkpoint)| match checkpoint {
-            Checkpoint::Local(checkpoint) => Some(checkpoint.summary),
-            Checkpoint::Server(_) => None,
-        });
-    let context_start = usize::from(
-        local_context
-            .first()
-            .is_some_and(is_compaction_summary_message),
-    );
-    let keep_recent_tokens = settings.keep_recent_tokens;
-    let has_omitted_attempt_suffix = local_sources
+    // Text summarization rebuilds the history from the last portable checkpoint.
+    let local_view = ContextView::new(messages, ("", "", ""), excluded_messages);
+    let previous_summary = local_view
+        .checkpoint_index
+        .and_then(|index| checkpoint_from_message(&messages[index]))
+        .map(|checkpoint| checkpoint.summary);
+    let local_context = if local_view.checkpoint_index == view.checkpoint_index {
+        context
+    } else {
+        drop(context);
+        local_view.to_messages(messages)
+    };
+    let context_start = usize::from(local_view.summary.is_some());
+    let has_omitted_attempt_suffix = local_view
+        .sources
         .last()
         .copied()
-        .flatten()
         .is_some_and(|last_visible| {
             let suffix = &messages[last_visible + 1..];
             suffix
@@ -545,12 +543,36 @@ where
                         && !is_any_checkpoint_message(message)
                 })
         });
-    let cut = compaction_cut(
+    let mut cut = compaction_cut(
         &local_context,
-        keep_recent_tokens,
+        settings.keep_recent_tokens,
         context_start,
         has_omitted_attempt_suffix,
     );
+    let batch_budget = if let Some(skipped) = local_view.skipped_server_checkpoint {
+        let retained_boundary = server_compaction_checkpoint(&messages[skipped])
+            .and_then(|checkpoint| checkpoint.retained_source_start)
+            .unwrap_or(skipped);
+        let restored_end = context_start
+            + local_view.sources.partition_point(|&index| index < retained_boundary);
+        // Leave space for the portable summary and the next exchange on the new model.
+        let tail_budget = context_window
+            .saturating_sub(estimate::estimate_text_tokens(system))
+            .saturating_sub(estimate::estimate_tools_tokens(tools))
+            / 2;
+        cut = fit_rebuilt_tail(
+            &local_context,
+            cut,
+            context_start,
+            restored_end,
+            tail_budget,
+            has_omitted_attempt_suffix,
+        );
+        let margin = context_safety_margin(context_window).min(context_window / 4);
+        Some(context_window.saturating_sub(margin))
+    } else {
+        None
+    };
     let history_end = cut.turn_start.unwrap_or(cut.first_kept);
     let history_to_summarize = &local_context[context_start..history_end];
     let turn_prefix = cut
@@ -558,32 +580,22 @@ where
         .map(|turn_start| &local_context[turn_start..cut.first_kept])
         .unwrap_or(&local_context[0..0]);
     let retained_messages = retained_message_count_from(&local_context, cut.first_kept);
-    let first_kept_message_index = local_sources.get(cut.first_kept).copied().flatten();
+    let first_kept_message_index = local_view.source_index(cut.first_kept);
     if history_to_summarize.is_empty() && turn_prefix.is_empty() {
         return Ok(CompactionOutcome::Unchanged);
     }
     let (summary, usage) = if let Some(plugin_summary) = plugin_summary_override {
         (plugin_summary, None)
-    } else if turn_prefix.is_empty() {
-        let prompt = summary_prompt(
-            history_to_summarize,
-            custom_instructions,
-            previous_summary.as_deref(),
-        );
-        match generate_summary(
+    } else {
+        let summarizer = LocalSummarizer {
             provider,
-            prompt,
             cancellation,
             request_options,
             auto_retry_enabled,
             retry_policy,
-        )
-        .await?
-        {
-            SummaryResult::Cancelled => return Ok(CompactionOutcome::Cancelled),
-            SummaryResult::Complete { summary, usage } => (summary, usage),
-        }
-    } else {
+            custom_instructions,
+            batch_budget,
+        };
         let (history_summary, history_usage) = if history_to_summarize.is_empty() {
             (
                 previous_summary
@@ -592,50 +604,27 @@ where
                 None,
             )
         } else {
-            let prompt = summary_prompt(
-                history_to_summarize,
-                custom_instructions,
-                previous_summary.as_deref(),
-            );
-            match generate_summary(
-                provider,
-                prompt,
-                cancellation,
-                request_options,
-                auto_retry_enabled,
-                retry_policy,
+            let SummaryResult::Complete { summary, usage } = summarizer
+                .summarize(history_to_summarize, previous_summary.as_deref(), false)
+                .await?
+            else {
+                return Ok(CompactionOutcome::Cancelled);
+            };
+            (summary, usage)
+        };
+        if turn_prefix.is_empty() {
+            (history_summary, history_usage)
+        } else {
+            let SummaryResult::Complete { summary, usage } =
+                summarizer.summarize(turn_prefix, None, true).await?
+            else {
+                return Ok(CompactionOutcome::Cancelled);
+            };
+            (
+                format!("{history_summary}\n\n---\n\n**Turn Context (split turn):**\n\n{summary}"),
+                combine_summary_usage(history_usage, usage),
             )
-            .await?
-            {
-                SummaryResult::Cancelled => return Ok(CompactionOutcome::Cancelled),
-                SummaryResult::Complete { summary, usage } => (summary, usage),
-            }
-        };
-        let turn_prefix_prompt = format!(
-            "{TURN_PREFIX_SUMMARY_PROMPT}\n\n<conversation>\n{}\n</conversation>{}",
-            serialize_transcript(turn_prefix),
-            custom_instructions
-                .filter(|instructions| !instructions.trim().is_empty())
-                .map(|instructions| format!("\n\nAdditional focus: {instructions}"))
-                .unwrap_or_default(),
-        );
-        let (turn_summary, turn_usage) = match generate_summary(
-            provider,
-            turn_prefix_prompt,
-            cancellation,
-            request_options,
-            auto_retry_enabled,
-            retry_policy,
-        )
-        .await?
-        {
-            SummaryResult::Cancelled => return Ok(CompactionOutcome::Cancelled),
-            SummaryResult::Complete { summary, usage } => (summary, usage),
-        };
-        (
-            format!("{history_summary}\n\n---\n\n**Turn Context (split turn):**\n\n{turn_summary}"),
-            combine_summary_usage(history_usage, turn_usage),
-        )
+        }
     };
     if cancellation.is_cancelled() {
         return Ok(CompactionOutcome::Cancelled);
@@ -726,14 +715,6 @@ pub(super) fn project_context_excluding(
     ContextView::new(messages, identity, excluded_messages).to_messages(messages)
 }
 
-fn project_context_with_source_indices(
-    messages: &[Message],
-    identity: (&str, &str, &str),
-    excluded_messages: &HashSet<usize>,
-) -> Vec<(Message, Option<usize>)> {
-    ContextView::new(messages, identity, excluded_messages).with_source_indices(messages)
-}
-
 /// The context the next provider request would send, described by transcript
 /// indices instead of copies.
 ///
@@ -745,6 +726,10 @@ fn project_context_with_source_indices(
 pub(super) struct ContextView {
     /// Index of the newest checkpoint that applies to the request identity.
     checkpoint_index: Option<usize>,
+    /// Newest opaque checkpoint skipped while finding the applicable checkpoint.
+    skipped_server_checkpoint: Option<usize>,
+    /// Latest measurement for the rebuilt prefix, if this model has already used it.
+    rebuilt_usage: Option<(usize, u64)>,
     /// Server-reported size of the state an opaque server checkpoint replaces.
     server_compacted_tokens: Option<u64>,
     /// The inline compaction response and how much of its output it replaced.
@@ -761,11 +746,25 @@ impl ContextView {
         identity: (&str, &str, &str),
         excluded_messages: &HashSet<usize>,
     ) -> Self {
-        let Some((index, checkpoint)) = latest_checkpoint(messages, identity) else {
+        let (checkpoint, skipped_server_checkpoint) = select_checkpoint(messages, identity);
+        let rebuilt_usage = skipped_server_checkpoint.and_then(|skipped| {
+            messages.iter().enumerate().skip(skipped + 1).rev().find_map(|(index, message)| {
+                if excluded_from_context(message, index, excluded_messages)
+                    || !matches!(message, Message::Assistant { replay: Some(replay), .. }
+                        if (replay.provider.as_str(), replay.api.as_str(), replay.model.as_str()) == identity)
+                {
+                    return None;
+                }
+                estimate::assistant_context_tokens(message).map(|tokens| (index, tokens))
+            })
+        });
+        let Some((index, checkpoint)) = checkpoint else {
             let mut sources = Vec::new();
             push_visible_sources(&mut sources, messages, 0, messages.len(), excluded_messages);
             return Self {
                 checkpoint_index: None,
+                skipped_server_checkpoint,
+                rebuilt_usage,
                 server_compacted_tokens: None,
                 compacted_assistant: None,
                 summary: None,
@@ -837,6 +836,8 @@ impl ContextView {
         );
         Self {
             checkpoint_index: Some(index),
+            skipped_server_checkpoint,
+            rebuilt_usage,
             server_compacted_tokens,
             compacted_assistant,
             summary,
@@ -865,24 +866,39 @@ impl ContextView {
 
     fn project_message<'a>(&self, messages: &'a [Message], index: usize) -> Cow<'a, Message> {
         let message = &messages[index];
-        let Some((_, prefix_blocks, prefix_timings)) = self
+        let compacted_prefix = self
             .compacted_assistant
-            .filter(|(source, ..)| *source == index)
-        else {
+            .filter(|(source, ..)| *source == index);
+        let stale_usage = self.skipped_server_checkpoint.is_some()
+            && self.rebuilt_usage.is_none_or(|(source, _)| source != index)
+            && matches!(
+                message,
+                Message::Assistant { usage: Some(_), .. }
+                    | Message::Assistant {
+                        replay: Some(_),
+                        ..
+                    }
+            );
+        if compacted_prefix.is_none() && !stale_usage {
             return Cow::Borrowed(message);
-        };
+        }
         let mut projected = message.clone();
         if let Message::Assistant {
             usage,
-            replay: Some(replay),
+            replay,
             text,
             ..
         } = &mut projected
         {
-            // The response usage can include pre-compaction input. Keep it for
-            // billing in the transcript and estimate only the replayed suffix.
+            // Keep the original usage for billing. It describes a different context.
             *usage = None;
+            let Some(replay) = replay else {
+                return Cow::Owned(projected);
+            };
             replay.usage = Default::default();
+            let Some((_, prefix_blocks, prefix_timings)) = compacted_prefix else {
+                return Cow::Owned(projected);
+            };
             // The checkpoint already contains earlier clock calls. Keep the
             // deadline and rebase remaining timings onto the visible suffix.
             let removed = replay
@@ -929,23 +945,14 @@ impl ContextView {
         context
     }
 
-    fn with_source_indices(&self, messages: &[Message]) -> Vec<(Message, Option<usize>)> {
-        let mut context = Vec::with_capacity(self.len());
-        context.extend(self.summary.iter().map(|summary| (summary.clone(), None)));
-        context.extend(self.sources.iter().map(|&index| {
-            (
-                self.project_message(messages, index).into_owned(),
-                Some(index),
-            )
-        }));
-        context
-    }
-
     /// The messages for the next request. Until the first checkpoint or
     /// omission the projection is a contiguous run of transcript records, which
     /// the request borrows instead of copying.
     pub(super) fn request_messages<'m>(&self, messages: &'m [Message]) -> Cow<'m, [Message]> {
-        if self.summary.is_none() && self.compacted_assistant.is_none() {
+        if self.summary.is_none()
+            && self.compacted_assistant.is_none()
+            && self.skipped_server_checkpoint.is_none()
+        {
             match (self.sources.first(), self.sources.last()) {
                 (Some(&first), Some(&last)) if last - first + 1 == self.sources.len() => {
                     return Cow::Borrowed(&messages[first..=last]);
@@ -1110,38 +1117,32 @@ impl ContextView {
         messages: &[Message],
         excluded_messages: &HashSet<usize>,
     ) -> u64 {
-        let usage_start = self
-            .checkpoint_index
-            .map_or(0, |index| index.saturating_add(1));
-        let latest_usage = messages
-            .iter()
-            .enumerate()
-            .skip(usage_start)
-            .rev()
-            .find_map(|(index, message)| match message {
-                Message::Assistant {
-                    usage: Some(usage),
-                    stop_reason,
-                    ..
-                } if !excluded_from_context(message, index, excluded_messages)
-                    && self
-                        .compacted_assistant
-                        .is_none_or(|(source, ..)| source != index)
-                    && !matches!(stop_reason.as_deref(), Some("aborted" | "error")) =>
-                {
-                    let tokens = if usage.total_tokens > 0 {
-                        usage.total_tokens
-                    } else {
-                        usage
-                            .input_tokens
-                            .saturating_add(usage.output_tokens)
-                            .saturating_add(usage.cache_read_tokens)
-                            .saturating_add(usage.cache_write_tokens)
-                    };
-                    (tokens > 0).then_some((index, tokens))
-                }
-                _ => None,
-            });
+        let latest_usage = if self.skipped_server_checkpoint.is_some() {
+            self.rebuilt_usage
+        } else {
+            let usage_start = self.checkpoint_index.map_or(0, |index| index + 1);
+            messages
+                .iter()
+                .enumerate()
+                .skip(usage_start)
+                .rev()
+                .find_map(|(index, message)| match message {
+                    Message::Assistant {
+                        usage: Some(usage),
+                        stop_reason,
+                        ..
+                    } if !excluded_from_context(message, index, excluded_messages)
+                        && self
+                            .compacted_assistant
+                            .is_none_or(|(source, ..)| source != index)
+                        && !matches!(stop_reason.as_deref(), Some("aborted" | "error")) =>
+                    {
+                        let tokens = estimate::calculate_context_tokens(usage);
+                        (tokens > 0).then_some((index, tokens))
+                    }
+                    _ => None,
+                })
+        };
 
         if let Some((index, usage_tokens)) = latest_usage {
             let trailing_tokens = messages[index + 1..]
@@ -1154,17 +1155,27 @@ impl ContextView {
                 .fold(0u64, u64::saturating_add);
             usage_tokens.saturating_add(trailing_tokens)
         } else {
+            let estimate_tokens = if self.skipped_server_checkpoint.is_some() {
+                estimate::estimate_message_tokens
+            } else {
+                estimate_message_tokens
+            };
             self.server_compacted_tokens.unwrap_or(0).saturating_add(
                 self.summary
                     .iter()
                     .map(Cow::Borrowed)
-                    .chain(
-                        self.sources
-                            .iter()
-                            .map(|&index| self.project_message(messages, index)),
-                    )
+                    .chain(self.sources.iter().map(|&index| {
+                        if self
+                            .compacted_assistant
+                            .is_some_and(|(source, ..)| source == index)
+                        {
+                            self.project_message(messages, index)
+                        } else {
+                            Cow::Borrowed(&messages[index])
+                        }
+                    }))
                     .filter(|message| server_compaction_checkpoint(message).is_none())
-                    .map(|message| estimate_message_tokens(message.as_ref()))
+                    .map(|message| estimate_tokens(message.as_ref()))
                     .fold(0u64, u64::saturating_add),
             )
         }
@@ -1335,7 +1346,9 @@ pub(super) fn context_checkpoint_index(
     messages: &[Message],
     identity: (&str, &str, &str),
 ) -> Option<usize> {
-    latest_checkpoint(messages, identity).map(|(index, _)| index)
+    select_checkpoint(messages, identity)
+        .0
+        .map(|(index, _)| index)
 }
 
 enum Checkpoint {
@@ -1343,26 +1356,32 @@ enum Checkpoint {
     Server(ServerCompactionCheckpoint),
 }
 
-fn latest_checkpoint(
+fn select_checkpoint(
     messages: &[Message],
     identity: (&str, &str, &str),
-) -> Option<(usize, Checkpoint)> {
-    messages
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(index, message)| {
-            if let Some(checkpoint) = checkpoint_from_message(message) {
-                return Some((index, Checkpoint::Local(checkpoint)));
+) -> (Option<(usize, Checkpoint)>, Option<usize>) {
+    let mut skipped_server_checkpoint = None;
+    for (index, message) in messages.iter().enumerate().rev() {
+        if let Some(checkpoint) = checkpoint_from_message(message) {
+            return (
+                Some((index, Checkpoint::Local(checkpoint))),
+                skipped_server_checkpoint,
+            );
+        }
+        if let Some(checkpoint) = server_compaction_checkpoint(message) {
+            if checkpoint.provider == identity.0
+                && checkpoint.api == identity.1
+                && checkpoint.model == identity.2
+            {
+                return (
+                    Some((index, Checkpoint::Server(checkpoint))),
+                    skipped_server_checkpoint,
+                );
             }
-            server_compaction_checkpoint(message)
-                .filter(|checkpoint| {
-                    checkpoint.provider == identity.0
-                        && checkpoint.api == identity.1
-                        && checkpoint.model == identity.2
-                })
-                .map(|checkpoint| (index, Checkpoint::Server(checkpoint)))
-        })
+            skipped_server_checkpoint.get_or_insert(index);
+        }
+    }
+    (None, skipped_server_checkpoint)
 }
 
 fn legacy_retained_start(
@@ -1479,6 +1498,67 @@ fn compaction_cut(
     if has_omitted_attempt_suffix && target.is_some() && first_kept + 1 == messages.len() {
         first_kept = messages.len();
     }
+    split_compaction_cut(messages, start_index, first_kept)
+}
+
+fn fit_rebuilt_tail(
+    messages: &[Message],
+    cut: CompactionCut,
+    start_index: usize,
+    restored_end: usize,
+    tail_budget: u64,
+    has_omitted_attempt_suffix: bool,
+) -> CompactionCut {
+    // A restored history can have fewer tokens than the configured retained tail.
+    // In that case, summarize what the opaque checkpoint had already replaced.
+    let mut required_cut = if cut.first_kept == start_index {
+        restored_end
+    } else {
+        cut.first_kept
+    };
+    let mut tokens = 0_u64;
+    for index in (required_cut..messages.len()).rev() {
+        tokens = tokens.saturating_add(estimate::estimate_message_tokens(&messages[index]));
+        if tokens > tail_budget {
+            required_cut = index + 1;
+            break;
+        }
+    }
+    // An unread input or pending tool exchange still needs to reach the model intact.
+    let pending_turn = !has_omitted_attempt_suffix && messages.last().is_some_and(|message| {
+        is_user_message(message)
+            || matches!(message, Message::ToolResult { .. })
+            || matches!(message, Message::Assistant { tool_calls, .. } if !tool_calls.is_empty())
+    });
+    let last_cut = if pending_turn {
+        messages
+            .iter()
+            .rposition(is_compaction_cut_point)
+            .unwrap_or(start_index)
+    } else {
+        messages.len()
+    };
+    let cut_start = required_cut.min(last_cut);
+    let first_kept = (cut_start..last_cut)
+        .find(|&index| is_compaction_cut_point(&messages[index]))
+        .unwrap_or(last_cut);
+    if first_kept == cut.first_kept {
+        cut
+    } else if first_kept == messages.len() {
+        CompactionCut {
+            first_kept,
+            turn_start: None,
+        }
+    } else {
+        split_compaction_cut(messages, start_index, first_kept)
+    }
+}
+
+fn split_compaction_cut(
+    messages: &[Message],
+    start_index: usize,
+    first_kept: usize,
+) -> CompactionCut {
     let turn_start = (!messages.get(first_kept).is_some_and(is_user_message))
         .then(|| {
             messages[start_index..first_kept]
@@ -1494,19 +1574,23 @@ fn compaction_cut(
 }
 
 fn summary_prompt(
-    messages: &[Message],
+    transcript: &str,
     custom_instructions: Option<&str>,
     previous_summary: Option<&str>,
+    turn_prefix: bool,
 ) -> String {
-    let prompt_prefix = if previous_summary.is_some() {
-        UPDATE_SUMMARY_PROMPT
+    let mut prompt = if turn_prefix && previous_summary.is_none() {
+        format!(
+            "{TURN_PREFIX_SUMMARY_PROMPT}\n\n<conversation>\n{transcript}{SUMMARY_PROMPT_SUFFIX}"
+        )
     } else {
-        SUMMARY_PROMPT
+        let prefix = if previous_summary.is_some() {
+            UPDATE_SUMMARY_PROMPT
+        } else {
+            SUMMARY_PROMPT
+        };
+        format!("{prefix}{transcript}{SUMMARY_PROMPT_SUFFIX}")
     };
-    let mut prompt = format!(
-        "{prompt_prefix}{}{SUMMARY_PROMPT_SUFFIX}",
-        serialize_transcript(messages),
-    );
     if let Some(previous_summary) = previous_summary {
         prompt.push_str("\n\n<previous-summary>\n");
         prompt.push_str(previous_summary);
@@ -1880,25 +1964,108 @@ fn summary_request_options(request_options: &ProviderRequestOptions) -> Provider
     summary_options
 }
 
-async fn generate_summary(
-    provider: &ProviderClient,
-    prompt: String,
-    cancellation: &CancellationToken,
-    request_options: &ProviderRequestOptions,
+struct LocalSummarizer<'a> {
+    provider: &'a ProviderClient,
+    cancellation: &'a CancellationToken,
+    request_options: &'a ProviderRequestOptions,
     auto_retry_enabled: bool,
     retry_policy: super::RetryPolicy,
-) -> Result<SummaryResult> {
-    generate_summary_with_system(
-        provider,
-        prompt,
-        SUMMARY_SYSTEM_PROMPT,
-        "context compaction summary",
-        cancellation,
-        request_options,
-        auto_retry_enabled,
-        retry_policy,
-    )
-    .await
+    custom_instructions: Option<&'a str>,
+    batch_budget: Option<u64>,
+}
+
+impl LocalSummarizer<'_> {
+    async fn summarize(
+        &self,
+        messages: &[Message],
+        previous_summary: Option<&str>,
+        turn_prefix: bool,
+    ) -> Result<SummaryResult> {
+        let transcript = serialize_transcript(messages);
+        let mut remaining = transcript.as_str();
+        let mut rolling_summary: Option<String> = None;
+        let mut usage = None;
+        let mut max_batch_tokens = u64::MAX;
+        loop {
+            if self.cancellation.is_cancelled() {
+                return Ok(SummaryResult::Cancelled);
+            }
+            let previous = rolling_summary.as_deref().or(previous_summary);
+            let prompt =
+                |text| summary_prompt(text, self.custom_instructions, previous, turn_prefix);
+            let (batch, rest) = if let Some(budget) = self.batch_budget {
+                let overhead = estimate::estimate_text_tokens(SUMMARY_SYSTEM_PROMPT)
+                    .saturating_add(estimate::estimate_text_tokens(&prompt("")));
+                summary_batch(
+                    remaining,
+                    budget.saturating_sub(overhead).min(max_batch_tokens),
+                )?
+            } else {
+                (remaining, "")
+            };
+            let result = generate_summary_with_system(
+                self.provider,
+                prompt(batch),
+                SUMMARY_SYSTEM_PROMPT,
+                "context compaction summary",
+                self.cancellation,
+                self.request_options,
+                self.auto_retry_enabled,
+                self.retry_policy,
+            )
+            .await;
+            let result = match result {
+                Err(error)
+                    if self.batch_budget.is_some()
+                        && error.chain().any(|cause| {
+                            super::is_context_overflow_error(&cause.to_string(), None)
+                        }) =>
+                {
+                    // The provider's context counter can be stricter than our text estimate.
+                    max_batch_tokens = estimate::estimate_text_tokens(batch) / 2;
+                    if max_batch_tokens == 0 {
+                        return Err(error);
+                    }
+                    continue;
+                }
+                result => result?,
+            };
+            let SummaryResult::Complete {
+                summary,
+                usage: batch_usage,
+            } = result
+            else {
+                return Ok(SummaryResult::Cancelled);
+            };
+            usage = combine_summary_usage(usage, batch_usage);
+            if rest.is_empty() {
+                return Ok(SummaryResult::Complete { summary, usage });
+            }
+            rolling_summary = Some(summary);
+            remaining = rest;
+        }
+    }
+}
+
+fn summary_batch(transcript: &str, token_budget: u64) -> Result<(&str, &str)> {
+    let mut length = 0_u64;
+    for (index, ch) in transcript.char_indices() {
+        length = length.saturating_add(ch.len_utf16() as u64);
+        if estimate::estimate_tokens_for_length(length) > token_budget {
+            anyhow::ensure!(
+                index > 0,
+                "the local compaction prompt leaves no room for transcript text"
+            );
+            // Prefer a line boundary near the limit. A single long message can span batches.
+            let end = transcript[..index]
+                .rfind('\n')
+                .map(|newline| newline + 1)
+                .filter(|&end| end >= index / 2)
+                .unwrap_or(index);
+            return Ok(transcript.split_at(end));
+        }
+    }
+    Ok((transcript, ""))
 }
 
 /// Generate a standalone summary completion through the shared compaction
