@@ -1397,6 +1397,107 @@ fn edit_enabled_models(path: &Path, models: Option<&[String]>) -> Result<()> {
     )
 }
 
+/// Rewrite saved model selections that the catalog no longer offers.
+///
+/// A saved selection is external data: when a provider renames or removes a
+/// model, the settings file keeps naming one that cannot run, so every start
+/// resolves it again. Entries that name an unavailable model are rewritten to
+/// the selection the runtime resolved instead, and the replaced pairs are
+/// returned for reporting.
+pub fn repair_saved_model_references_at(
+    path: &Path,
+    available: &[(&str, &str)],
+    resolved: (&str, &str),
+) -> Result<Vec<(String, String)>> {
+    let resolved_selector = format!("{}/{}", resolved.0, resolved.1);
+    // A bare selector names a model without its provider; some providers use
+    // slash-containing ids, so match the qualified form first.
+    let stale = |selector: &str| -> Option<String> {
+        // A selection for another provider or account is left alone: this run
+        // cannot know whether that catalog still offers it.
+        if let Some((provider, _)) = selector.split_once('/')
+            && provider != resolved.0
+        {
+            return None;
+        }
+        let qualified = selector.split_once('/').is_some_and(|(provider, model)| {
+            available
+                .iter()
+                .any(|(candidate, id)| *candidate == provider && *id == model)
+        });
+        let bare = available.iter().any(|(_, id)| *id == selector);
+        (!qualified && !bare).then(|| resolved_selector.clone())
+    };
+
+    let mut replaced = Vec::new();
+    edit_settings_value_at(path, "defaultModel", |current| {
+        if let Some(Value::String(selector)) = current.clone()
+            && let Some(replacement) = stale(&selector)
+        {
+            replaced.push((selector, replacement.clone()));
+            *current = Some(Value::String(replacement));
+        }
+        Ok(())
+    })?;
+    edit_settings_value_at(path, "modelThinkingLevels", |current| {
+        let Some(Value::Object(levels)) = current else {
+            return Ok(());
+        };
+        for selector in levels.keys().cloned().collect::<Vec<_>>() {
+            if let Some(replacement) = stale(&selector) {
+                let level = levels.shift_remove(&selector).expect("key was just read");
+                // The live entry wins: a saved level for the model in use is a
+                // current preference, while the stale key only names one that
+                // no longer exists.
+                levels.entry(replacement.clone()).or_insert(level);
+                replaced.push((selector, replacement));
+            }
+        }
+        Ok(())
+    })?;
+    edit_settings_value_at(path, "compaction", |current| {
+        let Some(Value::Object(compaction)) = current else {
+            return Ok(());
+        };
+        let Some(Value::Object(overrides)) = compaction.get_mut("modelOverrides") else {
+            return Ok(());
+        };
+        for selector in overrides.keys().cloned().collect::<Vec<_>>() {
+            if let Some(replacement) = stale(&selector) {
+                let entry = overrides
+                    .shift_remove(&selector)
+                    .expect("key was just read");
+                overrides.entry(replacement.clone()).or_insert(entry);
+                replaced.push((selector, replacement));
+            }
+        }
+        Ok(())
+    })?;
+    edit_settings_value_at(path, "subagents", |current| {
+        let Some(Value::Object(subagents)) = current else {
+            return Ok(());
+        };
+        let mut rewrite = |entry: &mut Value| {
+            if let Some(Value::String(selector)) = entry.get("model").cloned()
+                && let Some(replacement) = stale(&selector)
+            {
+                entry["model"] = Value::String(replacement.clone());
+                replaced.push((selector, replacement));
+            }
+        };
+        if let Some(model) = subagents.get_mut("model") {
+            rewrite(model);
+        }
+        if let Some(Value::Object(roles)) = subagents.get_mut("roles") {
+            for role in roles.values_mut() {
+                rewrite(role);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(replaced)
+}
+
 /// Read a settings object, treating a missing file as empty.
 pub fn read_settings_value_at(path: &Path) -> Result<Value> {
     let Some(text) = read_settings_text(path)? else {
@@ -2807,6 +2908,81 @@ mod tests {
             settings.default_thinking_selection_for_model("openai", "gpt"),
             Some(ThinkingSelection::Level(ThinkingLevel::High))
         );
+        Ok(())
+    }
+
+    // A saved selection that the catalog no longer offers must not stay in the
+    // file, or every start resolves it again.
+    #[test]
+    fn stale_saved_model_selections_are_rewritten_in_place() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.json");
+        write_settings(
+            path.clone(),
+            r#"{
+  "theme": "dark",
+  "defaultModel": "openai/removed-model",
+  "modelThinkingLevels": {"openai/removed-model": "high", "openai/current-model": "low"},
+  "compaction": {"modelOverrides": {"openai/removed-model": {"reserveTokens": 1024}}},
+  "subagents": {
+    "model": {"model": "removed-model"},
+    "roles": {"worker": {"model": "openai/current-model"}}
+  }
+}"#,
+        )?;
+
+        let repaired = repair_saved_model_references_at(
+            &path,
+            &[("openai", "current-model")],
+            ("openai", "current-model"),
+        )?;
+
+        assert_eq!(
+            repaired,
+            vec![
+                (
+                    "openai/removed-model".to_owned(),
+                    "openai/current-model".to_owned()
+                ),
+                (
+                    "openai/removed-model".to_owned(),
+                    "openai/current-model".to_owned()
+                ),
+                (
+                    "openai/removed-model".to_owned(),
+                    "openai/current-model".to_owned()
+                ),
+                (
+                    "removed-model".to_owned(),
+                    "openai/current-model".to_owned()
+                ),
+            ]
+        );
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&path)?)?;
+        assert_eq!(saved["defaultModel"], "openai/current-model");
+        assert_eq!(saved["theme"], "dark");
+        assert_eq!(saved["modelThinkingLevels"]["openai/current-model"], "low");
+        assert_eq!(
+            saved["modelThinkingLevels"]["openai/removed-model"],
+            Value::Null
+        );
+        assert_eq!(
+            saved["compaction"]["modelOverrides"]["openai/current-model"]["reserveTokens"],
+            1024
+        );
+        assert_eq!(saved["subagents"]["model"]["model"], "openai/current-model");
+        assert_eq!(
+            saved["subagents"]["roles"]["worker"]["model"],
+            "openai/current-model"
+        );
+
+        // A resolvable selection is left untouched.
+        let again = repair_saved_model_references_at(
+            &path,
+            &[("openai", "current-model")],
+            ("openai", "current-model"),
+        )?;
+        assert!(again.is_empty());
         Ok(())
     }
 
