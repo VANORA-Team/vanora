@@ -2067,10 +2067,11 @@ async fn run_with_args(
                 continue;
             }
             if !trust_dialog_open
-                && tui_plugins::dispatch_with_tab_row(
+                && tui_plugins::dispatch_with_picker_hits(
                     &mut tabs[active_tab].app,
                     &terminal_event,
                     last_rows.tab_strip_row,
+                    &last_rows.picker,
                 )
             {
                 continue;
@@ -3632,6 +3633,14 @@ async fn run_with_args(
                                             ),
                                         };
                                 }
+                                SettingsRow::Plugin(index) => {
+                                    tui_plugins::execute_settings(
+                                        &mut tabs[active_tab],
+                                        mode,
+                                        index,
+                                        &event_tx,
+                                    );
+                                }
                                 // These rows open their submenus in the key handler.
                                 SettingsRow::Warnings | SettingsRow::DefaultPermissions => {}
                             }
@@ -4299,7 +4308,7 @@ async fn run_with_args(
                 },
                 |frame| {
                     let mut rows = draw(app, &tabs, active_tab, frame, image_protocol);
-                    if app.history_search.is_none() && tui_plugins::is_open(app) {
+                    if app.history_search.is_none() && tui_plugins::is_popup_open(app) {
                         tui_plugins::draw(app, frame);
                         rows.images.clear();
                     }

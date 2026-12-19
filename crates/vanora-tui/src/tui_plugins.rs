@@ -1,6 +1,7 @@
 //! Bridges local WebAssembly frontend plugins to the active Vanora tab and the framework panel.
 
 mod script;
+mod settings;
 #[cfg(test)]
 mod tests;
 
@@ -30,8 +31,10 @@ use vanora_tui_sdk::{ComponentAddress, ListItem, Panel, PanelEvent, Widget};
 
 use self::script::{
     Command, Control, Effect, MAX_RECENT_MESSAGES_LIMIT, Operation, OperationBindings, PanelView,
-    PluginBlockedKind, Request, Script,
+    PluginBlockedKind, Presentation, Request, Script,
 };
+pub(crate) use self::settings::SettingsControl;
+use self::settings::SettingsPage;
 use crate::{
     run::{ImControl, ImTest},
     slash_commands::{CommandAccess, find_command, slash_input},
@@ -196,10 +199,12 @@ pub(crate) fn bind(tab: &mut Tab, catalog: &Arc<Catalog>) {
         return;
     }
     tab.app.tui_plugins.catalog = Some(Arc::clone(catalog));
+    refresh_settings_contributions(&mut tab.app);
 }
 
 pub(crate) fn unload(app: &mut App) {
     app.tui_plugins = TabPlugins::default();
+    refresh_settings_contributions(app);
     app.cancel_prompt_autocomplete();
 }
 
@@ -225,6 +230,36 @@ pub(crate) fn available_commands(app: &App) -> impl Iterator<Item = &Command> {
         .flat_map(|catalog| catalog.commands.keys())
         .filter_map(move |name| command(app, name).map(|(_, command, _)| command))
         .filter(move |_| CommandAccess::from(app).allows_prompt_resources())
+}
+
+pub(crate) struct SettingsContribution {
+    command: String,
+    pub(crate) label: String,
+    pub(crate) description: String,
+}
+
+pub(crate) fn settings_contributions(app: &App) -> Vec<SettingsContribution> {
+    let mut rows = available_commands(app)
+        .filter_map(|command| {
+            let label = sanitize_single_line(command.settings_label.as_deref()?);
+            (!label.is_empty()).then(|| SettingsContribution {
+                command: command.name.clone(),
+                label,
+                description: sanitize_single_line(&command.description),
+            })
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|left, right| (&left.label, &left.command).cmp(&(&right.label, &right.command)));
+    rows
+}
+
+fn refresh_settings_contributions(app: &mut App) {
+    if app.settings_picker.is_some() {
+        let contributions = settings_contributions(app);
+        if let Some(picker) = &mut app.settings_picker {
+            picker.set_contributions(contributions);
+        }
+    }
 }
 
 pub(crate) fn description(command: &Command) -> String {
@@ -300,6 +335,42 @@ pub(crate) fn execute(
     let Some((name, end)) = slash_input(prompt) else {
         return false;
     };
+    if command(&tab.app, name).is_none() {
+        return false;
+    }
+    clear_submitted_command(&mut tab.app, prompt);
+    execute_command(tab, mode, name, prompt[end..].trim(), event_tx)
+}
+
+pub(crate) fn execute_settings(
+    tab: &mut Tab,
+    mode: &SessionMode,
+    index: usize,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    let Some(row) = tab
+        .app
+        .settings_picker
+        .as_ref()
+        .and_then(|picker| picker.contributions.get(index))
+    else {
+        return;
+    };
+    let name = row.command.clone();
+    if command(&tab.app, &name).is_none_or(|(_, metadata, _)| metadata.settings_label.is_none())
+        || !execute_command(tab, mode, &name, "", event_tx)
+    {
+        tab.app.status = "Plugin setting is unavailable".to_owned();
+    }
+}
+
+fn execute_command(
+    tab: &mut Tab,
+    mode: &SessionMode,
+    name: &str,
+    arguments: &str,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) -> bool {
     let Some((has_arg_hint, script_index, catalog)) =
         command(&tab.app, name).and_then(|(_, metadata, idx)| {
             Some((
@@ -311,8 +382,6 @@ pub(crate) fn execute(
     else {
         return false;
     };
-    let arguments = prompt[end..].trim();
-    clear_submitted_command(&mut tab.app, prompt);
     tab.app.cancel_prompt_autocomplete();
 
     if !CommandAccess::from(&tab.app).allows_prompt_resources() {
@@ -394,7 +463,13 @@ pub(crate) fn with_clipboard_input<T>(
     app: &App,
     read: impl FnOnce(ComponentAddress, &str) -> T,
 ) -> Option<T> {
-    let panel = app.tui_plugins.panel.as_ref()?.panel.borrow();
+    let open = app.tui_plugins.panel.as_ref()?;
+    let panel = open.panel.borrow();
+    if let Some(page) = &open.settings {
+        let id = panel.focused()?;
+        let value = page.editor(id)?;
+        return Some(read(panel.address(id)?, value));
+    }
     let (address, value) = panel.focused_input()?;
     Some(read(address, value))
 }
@@ -406,11 +481,39 @@ pub(crate) fn blocked_status(app: &App) -> Option<ProgramStatus> {
     Some(ProgramStatus::blocked(kind, Some(&panel.title)))
 }
 
-/// Renders the cached `Panel` widget tree without invoking any Wasm plugin exports.
+pub(crate) fn is_popup_open(app: &App) -> bool {
+    app.tui_plugins
+        .panel
+        .as_ref()
+        .is_some_and(|panel| panel.settings.is_none())
+}
+
+pub(crate) fn with_settings_page<T>(
+    app: &App,
+    render: impl FnOnce(&str, &[SettingsControl], Option<&str>) -> T,
+) -> Option<T> {
+    let panel = app.tui_plugins.panel.as_ref()?;
+    let page = panel.settings.as_ref()?;
+    Some(render(
+        &panel.title,
+        &page.controls,
+        panel.panel.borrow().focused(),
+    ))
+}
+
+/// Renders the cached popup widget tree without invoking any Wasm plugin exports.
 pub(crate) fn draw(app: &App, frame: &mut Frame<'_>) {
-    if let Some(panel) = app.tui_plugins.panel.as_ref() {
+    if let Some(panel) = app.tui_plugins.panel.as_ref()
+        && panel.settings.is_none()
+    {
         let viewport = crate::draw::frame_viewport(app, frame.area());
         panel.panel.borrow_mut().draw(frame, viewport);
+    }
+}
+
+pub(crate) fn cancel(app: &mut App) {
+    if let Some(panel) = app.tui_plugins.panel.take() {
+        apply(app, panel, json!({"kind":"cancel"}), true, true);
     }
 }
 
@@ -419,6 +522,15 @@ pub(crate) fn dispatch(app: &mut App, event: &Event) -> bool {
 }
 
 pub(crate) fn dispatch_with_tab_row(app: &mut App, event: &Event, tab_strip_row: u16) -> bool {
+    dispatch_with_picker_hits(app, event, tab_strip_row, &PickerMouseHits::default())
+}
+
+pub(crate) fn dispatch_with_picker_hits(
+    app: &mut App,
+    event: &Event,
+    tab_strip_row: u16,
+    hits: &PickerMouseHits,
+) -> bool {
     let Some(mut panel) = app.tui_plugins.panel.take() else {
         return false;
     };
@@ -445,7 +557,12 @@ pub(crate) fn dispatch_with_tab_row(app: &mut App, event: &Event, tab_strip_row:
             return false;
         }
     }
-    if let Some(event) = panel.panel.get_mut().dispatch(event) {
+    let panel_event = if let Some(page) = &mut panel.settings {
+        page.dispatch(panel.panel.get_mut(), app, event, hits)
+    } else {
+        panel.panel.get_mut().dispatch(event)
+    };
+    if let Some(event) = panel_event {
         let (event, cancel) = match event {
             PanelEvent::Changed { id, value } => {
                 (json!({"kind":"change","id":id,"value":value}), false)
@@ -485,13 +602,7 @@ fn apply(app: &mut App, mut panel: OpenPanel, event: Value, cancel: bool, user_i
                     panel.state = state;
                 }
                 if let Some(view) = effect.panel {
-                    let focus = view.focus.clone();
-                    panel.title = view.title.clone();
-                    panel.blocked_kind = view.blocked_kind.map(Into::into);
-                    panel.panel.get_mut().replace(panel_widget(view));
-                    if let Some(focus) = focus {
-                        panel.panel.get_mut().focus(&focus);
-                    }
+                    panel.replace_view(view);
                     panel.pending.retain(|_, pending| {
                         let mounted = panel.panel.get_mut().accepts(&pending.address);
                         if !mounted {
@@ -1312,6 +1423,7 @@ struct OpenPanel {
     client: SessionSource,
     event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     panel: RefCell<Panel>,
+    settings: Option<SettingsPage>,
     title: String,
     blocked_kind: Option<BlockedKind>,
     state: Value,
@@ -1331,6 +1443,8 @@ impl OpenPanel {
         let focus = view.focus.clone();
         let title = view.title.clone();
         let blocked_kind = view.blocked_kind.map(Into::into);
+        let settings = (view.presentation == Presentation::Settings)
+            .then(|| SettingsPage::new(&view.controls, None));
         let mut panel = Panel::new(panel_widget(view));
         if let Some(focus) = focus {
             panel.focus(&focus);
@@ -1344,10 +1458,28 @@ impl OpenPanel {
             client,
             event_tx,
             panel: RefCell::new(panel),
+            settings,
             title,
             blocked_kind,
             state: state.unwrap_or(Value::Null),
             pending: HashMap::new(),
+        }
+    }
+
+    fn replace_view(&mut self, view: PanelView) {
+        let previous = if self.title == view.title {
+            self.settings.as_ref()
+        } else {
+            None
+        };
+        self.settings = (view.presentation == Presentation::Settings)
+            .then(|| SettingsPage::new(&view.controls, previous));
+        let focus = view.focus.clone();
+        self.title = view.title.clone();
+        self.blocked_kind = view.blocked_kind.map(Into::into);
+        self.panel.get_mut().replace(panel_widget(view));
+        if let Some(focus) = focus {
+            self.panel.get_mut().focus(&focus);
         }
     }
 
@@ -1420,13 +1552,13 @@ impl Drop for OpenPanel {
 }
 
 fn panel_widget(view: PanelView) -> Widget {
-    Widget::popup(
-        sanitize_single_line(&view.title),
-        72,
-        18,
-        Widget::column(build_widgets(view.controls, false)),
-    )
-    .style(theme::fg("border"))
+    let body = Widget::column(build_widgets(view.controls, false));
+    match view.presentation {
+        // Keep the same component mounts for focus and client operations. The dock paints the page.
+        Presentation::Settings => body,
+        Presentation::Popup => Widget::popup(sanitize_single_line(&view.title), 72, 18, body)
+            .style(theme::fg("border")),
+    }
 }
 
 fn build_widgets(controls: Vec<Control>, in_row: bool) -> Vec<Widget> {

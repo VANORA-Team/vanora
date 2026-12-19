@@ -7,7 +7,10 @@ use super::picker::{
 };
 use super::rows::{query_row_runs, runs_row};
 use crate::widgets::text;
-use crate::{App, display_width, keymap, settings_row_value, theme};
+use crate::{
+    App, SETTINGS_PAGE_SIZE, SettingsRow, display_width, keymap, settings_row_value, theme,
+    tui_plugins::{self, SettingsControl},
+};
 use ratatui::text::Line;
 
 /// The widest label column the settings list leaves before the value column.
@@ -99,7 +102,8 @@ pub(super) fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
         return PickerBlock::default();
     };
     // The settings list never shows together with the pickers it opens.
-    if app.model_picker.is_some()
+    if tui_plugins::is_open(app)
+        || app.model_picker.is_some()
         || app.theme_picker.is_some()
         || app.thinking_picker.is_some()
         || app.model_thinking_picker.is_some()
@@ -132,45 +136,22 @@ pub(super) fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
     if filtered.is_empty() {
         rows.push(dim_row("  No matching settings"));
     }
-    let label_width = settings_label_width(picker.items.iter().map(|row| row.label()));
-    const VISIBLE_PICKER_ITEMS: usize = 10;
-    let start = picker
-        .selected
-        .saturating_sub(VISIBLE_PICKER_ITEMS / 2)
-        .min(filtered.len().saturating_sub(VISIBLE_PICKER_ITEMS));
-    for (index, row) in filtered
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(VISIBLE_PICKER_ITEMS)
-    {
-        rows.push_item(
-            [settings_row(
-                row.label(),
-                &settings_row_value(app, *row),
-                label_width,
-                index == picker.selected,
-                width,
-            )],
-            index,
-            index == picker.selected,
-        );
-    }
-    if filtered.len() > VISIBLE_PICKER_ITEMS {
-        rows.push(dim_row(format!(
-            "  ({}/{})",
-            picker.selected + 1,
-            filtered.len()
-        )));
-    }
-    if let Some(row) = filtered.get(picker.selected) {
-        rows.push(blank_row());
-        let description = row.description_for(app);
-        rows.extend(
-            settings_description_lines(&description, width)
-                .into_iter()
-                .map(dim_row),
-        );
+    let label_width = settings_label_width(picker.items.iter().map(|&row| picker.label(row)));
+    push_settings_list(
+        &mut rows,
+        filtered,
+        picker.selected,
+        label_width,
+        width,
+        |index, &row| (index, picker.label(row), settings_row_value(app, row)),
+    );
+    if let Some(row) = filtered.get(picker.selected).copied() {
+        match row {
+            SettingsRow::Plugin(index) => {
+                push_description(&mut rows, &picker.contributions[index].description, width)
+            }
+            _ => push_description(&mut rows, &row.description_for(app), width),
+        }
     }
     if app.compaction_threshold_draft.is_some() {
         rows.items.clear();
@@ -185,6 +166,152 @@ pub(super) fn settings_picker_block(app: &App, width: u16) -> PickerBlock {
         usize::from(width.max(1)),
     )));
     rows
+}
+
+fn push_settings_list<'a, T, V: AsRef<str>>(
+    rows: &mut PickerBlock,
+    filtered: &'a [T],
+    selected: usize,
+    label_width: usize,
+    width: u16,
+    item: impl Fn(usize, &'a T) -> (usize, &'a str, V),
+) {
+    let start = selected
+        .saturating_sub(SETTINGS_PAGE_SIZE / 2)
+        .min(filtered.len().saturating_sub(SETTINGS_PAGE_SIZE));
+    for (index, entry) in filtered
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(SETTINGS_PAGE_SIZE)
+    {
+        let (hit, label, value) = item(index, entry);
+        rows.push_item(
+            [settings_row(
+                label,
+                value.as_ref(),
+                label_width,
+                index == selected,
+                width,
+            )],
+            hit,
+            index == selected,
+        );
+    }
+    if filtered.len() > SETTINGS_PAGE_SIZE {
+        rows.push(dim_row(format!("  ({}/{})", selected + 1, filtered.len())));
+    }
+}
+
+fn push_description(rows: &mut PickerBlock, description: &str, width: u16) {
+    if !description.is_empty() {
+        rows.push(blank_row());
+        rows.extend(
+            settings_description_lines(description, width)
+                .into_iter()
+                .map(dim_row),
+        );
+    }
+}
+
+pub(super) fn plugin_settings_block(app: &App, width: u16) -> PickerBlock {
+    tui_plugins::with_settings_page(app, |title, controls, focus| {
+        let mut rows = PickerBlock::new([header_row(crate::sanitize_single_line(title))]);
+        let mut searchable = false;
+        let mut query_empty = false;
+        let mut description = None;
+        for control in controls {
+            let focused = focus.is_some() && control.id() == focus;
+            match control {
+                SettingsControl::Text(text) => {
+                    for line in text.lines() {
+                        rows.extend(text::wrap_lines(
+                            &[dim_row(line.to_owned())],
+                            usize::from(width.max(1)),
+                        ));
+                    }
+                }
+                SettingsControl::Input { label, editor, .. } if focused => {
+                    if !label.is_empty() {
+                        rows.push(dim_row(label.clone()));
+                    }
+                    rows.push_item(
+                        [runs_row(query_row_runs(editor, width, true))],
+                        usize::MAX,
+                        true,
+                    );
+                }
+                SettingsControl::Input { label, editor, .. } => {
+                    rows.push(settings_row(
+                        label,
+                        editor,
+                        display_width(label).min(SETTINGS_LABEL_MAX_WIDTH),
+                        false,
+                        width,
+                    ));
+                }
+                SettingsControl::List(list) if focused => {
+                    searchable = true;
+                    query_empty = list.query.is_empty();
+                    let query = runs_row(query_row_runs(&list.query, width, true));
+                    if list.filtered.is_empty() {
+                        rows.push_item([query], usize::MAX, true);
+                        rows.push(dim_row("  No matching settings"));
+                    } else {
+                        rows.push(query);
+                        let label_width =
+                            settings_label_width(list.items.iter().map(|item| item.label.as_str()));
+                        push_settings_list(
+                            &mut rows,
+                            &list.filtered,
+                            list.selected,
+                            label_width,
+                            width,
+                            |_, &index| {
+                                let item = &list.items[index];
+                                (
+                                    index,
+                                    &item.label,
+                                    item.value.as_deref().unwrap_or_default(),
+                                )
+                            },
+                        );
+                        description = list.items[list.filtered[list.selected]]
+                            .description
+                            .as_deref();
+                    }
+                }
+                SettingsControl::List(_) => {}
+            }
+        }
+        if let Some(description) = description {
+            push_description(&mut rows, description, width);
+        }
+        let keymap = app.keymap.current();
+        let confirm = primary_display_keys(&keymap, keymap::SELECT_CONFIRM);
+        let cancel = primary_display_keys(&keymap, keymap::SELECT_CANCEL);
+        let mut hints = Vec::new();
+        if searchable {
+            hints.push("Type to search".to_owned());
+        }
+        if focus.is_some() {
+            let space = if query_empty { "/Space" } else { "" };
+            hints.push(format!("{confirm}{space} select"));
+        }
+        if controls
+            .iter()
+            .filter(|control| control.id().is_some())
+            .count()
+            > 1
+        {
+            hints.push("Tab next field".to_owned());
+        }
+        hints.push(format!("{cancel} back"));
+        rows.push(blank_row());
+        rows.push(dim_row(format!("  {}", hints.join(" · "))));
+        rows
+    })
+    .unwrap_or_default()
 }
 
 /// The `Warnings` submenu footer: toggle the one warning or return to settings.

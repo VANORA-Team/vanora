@@ -346,12 +346,15 @@ pub(crate) fn model_thinking_level_choices(
     choices
 }
 
+pub(crate) const SETTINGS_PAGE_SIZE: usize = 10;
+
 pub(crate) struct SettingsPicker {
     pub(crate) items: Vec<SettingsRow>,
     pub(crate) query: LineEditor,
-    /// Settings rows are small, copyable keys. Selection and mouse hits index this list directly.
+    /// Selection and mouse hits index the filtered list directly.
     pub(crate) filtered: Vec<SettingsRow>,
     pub(crate) selected: usize,
+    pub(crate) contributions: Vec<tui_plugins::SettingsContribution>,
 }
 
 impl SettingsPicker {
@@ -361,37 +364,85 @@ impl SettingsPicker {
             items,
             query: LineEditor::default(),
             selected,
+            contributions: Vec::new(),
+        }
+    }
+
+    pub(crate) fn set_contributions(
+        &mut self,
+        contributions: Vec<tui_plugins::SettingsContribution>,
+    ) {
+        self.items
+            .retain(|row| !matches!(row, SettingsRow::Plugin(_)));
+        self.items
+            .extend((0..contributions.len()).map(SettingsRow::Plugin));
+        self.contributions = contributions;
+        self.refilter();
+        self.selected = self.selected.min(self.filtered.len().saturating_sub(1));
+    }
+
+    pub(crate) fn label(&self, row: SettingsRow) -> &str {
+        match row {
+            SettingsRow::Plugin(index) => &self.contributions[index].label,
+            _ => row.label(),
         }
     }
 
     pub(crate) fn edit_query(&mut self, edit: impl FnOnce(&mut LineEditor) -> bool) {
-        if !edit(&mut self.query) {
-            return;
+        if edit(&mut self.query) {
+            self.selected = 0;
+            self.refilter();
         }
-        self.selected = 0;
-        // As in pi, each word must match the label, but the words can appear in any order.
-        let words = self
-            .query
-            .split(|ch: char| ch.is_whitespace() || ch == '/')
-            .filter(|word| !word.is_empty())
-            .collect::<Vec<_>>();
-        if words.is_empty() {
-            self.filtered.clone_from(&self.items);
-            return;
-        }
-        let mut matches = self
-            .items
-            .iter()
-            .filter_map(|&row| {
-                let score = words
-                    .iter()
-                    .map(|word| autocomplete_fuzzy_score(row.label(), word))
-                    .sum::<Option<usize>>()?;
-                Some((score, row))
-            })
-            .collect::<Vec<_>>();
-        matches.sort_by_key(|&(score, _)| score);
-        self.filtered = matches.into_iter().map(|(_, row)| row).collect();
+    }
+
+    fn refilter(&mut self) {
+        self.filtered =
+            settings_matches(&self.query, self.items.iter().map(|&row| self.label(row)))
+                .into_iter()
+                .map(|index| self.items[index])
+                .collect();
+    }
+}
+
+/// Each word must match the label, but the words can appear in any order.
+pub(crate) fn settings_matches<'a>(
+    query: &str,
+    labels: impl Iterator<Item = &'a str>,
+) -> Vec<usize> {
+    let words = query
+        .split(|ch: char| ch.is_whitespace() || ch == '/')
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>();
+    let mut matches = labels
+        .enumerate()
+        .filter_map(|(index, label)| {
+            let score = words
+                .iter()
+                .map(|word| autocomplete_fuzzy_score(label, word))
+                .sum::<Option<usize>>()?;
+            Some((score, index))
+        })
+        .collect::<Vec<_>>();
+    matches.sort_by_key(|&(score, _)| score);
+    matches.into_iter().map(|(_, index)| index).collect()
+}
+
+pub(crate) fn settings_selection(
+    key: KeyCode,
+    selected: usize,
+    len: usize,
+    query_empty: bool,
+) -> Option<usize> {
+    let last = len.saturating_sub(1);
+    match key {
+        KeyCode::Up => Some(if selected == 0 { last } else { selected - 1 }),
+        KeyCode::Down if len > 0 => Some((selected + 1) % len),
+        KeyCode::Down => Some(0),
+        KeyCode::PageUp => Some(selected.saturating_sub(SETTINGS_PAGE_SIZE)),
+        KeyCode::PageDown => Some((selected + SETTINGS_PAGE_SIZE).min(last)),
+        KeyCode::Home if query_empty => Some(0),
+        KeyCode::End if query_empty => Some(last),
+        _ => None,
     }
 }
 
@@ -554,6 +605,7 @@ pub(crate) enum PickerMouseTarget {
     Tree,
     Fork,
     Settings,
+    PluginSettings,
     Trust,
     Model,
     RoleModels,
@@ -662,6 +714,7 @@ pub(crate) enum SettingsRow {
     Mermaid,
     ModelThinking,
     CodeIndent,
+    Plugin(usize),
 }
 
 impl SettingsRow {
@@ -711,6 +764,7 @@ impl SettingsRow {
             Self::Mermaid => "Mermaid diagrams",
             Self::ModelThinking => "Default thinking level per model",
             Self::CodeIndent => "Code block indent",
+            Self::Plugin(_) => "",
         }
     }
 
@@ -806,6 +860,7 @@ impl SettingsRow {
                 "Override the default thinking level for specific models; Shift+Tab cycles in-session"
             }
             Self::CodeIndent => "Indentation in front of fenced code lines",
+            Self::Plugin(_) => "",
         }
     }
 

@@ -167,6 +167,145 @@ fn render_panel_text(app: &App, width: u16, height: u16) -> String {
 }
 
 #[tokio::test]
+async fn wasm_settings_contribution_uses_dock_search_and_returns_to_settings() {
+    init_test_theme();
+    let workspace = tempdir().unwrap();
+    let user_dir = tempdir().unwrap();
+    let cli_dir = tempdir().unwrap();
+    let view = json!({
+        "presentation": "settings",
+        "title": "Workspace options",
+        "focus": "options",
+        "controls": [
+            { "kind": "list", "id": "options", "selected": 0, "items": [
+                { "id": "history", "label": "History retention", "value": "30 days" },
+                { "id": "archive", "label": "Archive", "value": "Enabled", "description": "Keep completed records" }
+            ] },
+            { "kind": "input", "id": "filter", "label": "Archive filter", "value": "logs" }
+        ]
+    });
+    let mut selected_view = view.clone();
+    selected_view["controls"][0]["selected"] = json!(1);
+    let wasm = RoutedTuiComponent::new(json!({
+        "tuiCommands": [{
+            "name": "workspace-options",
+            "description": "Options for this workspace",
+            "settingsLabel": "Workspace preferences"
+        }]
+    }))
+    .on_init_args("", TuiReply::Json(json!({"view": view})))
+    .on_update_event_contains(
+        json!({"kind":"select","id":"options","index":1,"item":"archive"}).to_string(),
+        TuiReply::Json(json!({"view": selected_view, "status": "Archive selected"})),
+    )
+    .on_update_event_contains(
+        json!({"kind":"change","id":"filter","value":"logs!"}).to_string(),
+        TuiReply::Json(json!({"status": "Filter edited"})),
+    )
+    .on_update_event_contains(
+        json!({"kind":"submit","id":"options","value":"archive"}).to_string(),
+        TuiReply::Json(json!({"status": "Archive submitted"})),
+    )
+    .on_update_event_contains(
+        json!({"kind":"cancel"}).to_string(),
+        TuiReply::Json(json!({"status": "Workspace options closed"})),
+    )
+    .build();
+    let package = write_wasm_plugin_package(cli_dir.path(), "workspace-settings", json!({}), &wasm);
+    let (catalog, diagnostics) =
+        Catalog::load(workspace.path(), user_dir.path(), &[package], true, false);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let mut tab = make_tab(1, workspace.path());
+    bind(&mut tab, &catalog);
+    let (events, _receiver) = mpsc::unbounded_channel();
+    let paint = |tab: &Tab, height| {
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, height)).unwrap();
+        let mut frame = terminal.get_frame();
+        let hits = crate::draw::draw(
+            &tab.app,
+            std::slice::from_ref(tab),
+            0,
+            &mut frame,
+            ImageProtocol::Off,
+        );
+        let buffer = frame.buffer_mut();
+        let text = (0..height)
+            .map(|row| {
+                (0..80)
+                    .map(|col| buffer[(col, row)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        (text, hits)
+    };
+    let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+    tab.app.set_prompt("Keep this draft".to_owned());
+    open_settings_picker(&mut tab.app);
+    route_bracketed_paste(&mut tab.app, "workspace preferences");
+    let (settings, _) = paint(&tab, 24);
+    assert!(settings.contains("→ Workspace preferences"), "{settings}");
+    let Action::Settings(SettingsRow::Plugin(index)) =
+        handle_key(&mut tab.app, key(KeyCode::Enter), 80)
+    else {
+        panic!("expected to open the plugin from native settings");
+    };
+    execute_settings(&mut tab, &make_local_mode(), index, &events);
+
+    let (page, _) = paint(&tab, 24);
+    assert!(
+        page.contains("│ Workspace options") && page.contains("30 days"),
+        "{page}"
+    );
+    assert!(!page.contains("Workspace preferences"), "{page}");
+    route_bracketed_paste(&mut tab.app, "archive");
+    assert_eq!(tab.app.status, "Archive selected");
+    let (filtered, _) = paint(&tab, 24);
+    assert!(
+        filtered.contains("→ Archive")
+            && filtered.contains("Enabled")
+            && filtered.contains("Keep completed records"),
+        "{filtered}"
+    );
+    assert!(!filtered.contains("History retention"), "{filtered}");
+
+    assert!(dispatch(&mut tab.app, &Event::Key(key(KeyCode::Tab))));
+    route_bracketed_paste(&mut tab.app, "!");
+    assert_eq!(tab.app.status, "Filter edited");
+    assert!(dispatch(&mut tab.app, &Event::Key(key(KeyCode::BackTab))));
+    let (_, hits) = paint(&tab, 12);
+    let (row, _) = hits
+        .picker
+        .items
+        .iter()
+        .find(|(_, item)| item.target == PickerMouseTarget::PluginSettings)
+        .expect("selected row remains clickable in the resized dock");
+    let click = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 10,
+        row: *row,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(dispatch_with_picker_hits(
+        &mut tab.app,
+        &click,
+        hits.tab_strip_row,
+        &hits.picker
+    ));
+    assert_eq!(tab.app.status, "Archive submitted");
+    assert!(dispatch(&mut tab.app, &Event::Key(key(KeyCode::Esc))));
+    assert_eq!(tab.app.status, "Workspace options closed");
+    let (returned, _) = paint(&tab, 24);
+    assert!(
+        returned.contains("> workspace preferences")
+            && returned.contains("→ Workspace preferences"),
+        "{returned}"
+    );
+    assert_eq!(tab.app.expanded_prompt(), "Keep this draft");
+}
+
+#[tokio::test]
 async fn wasm_panel_opens_navigates_nested_widgets_and_draws_without_invoking_wasm() {
     init_test_theme();
     let workspace = tempdir().unwrap();

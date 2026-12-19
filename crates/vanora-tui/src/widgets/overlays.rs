@@ -18,7 +18,7 @@ use ratatui::text::Line;
 use role_models::role_model_picker_block;
 use scoped_models::scoped_models_editor_block;
 use session::session_picker_block;
-use settings::{settings_picker_block, warnings_picker_block};
+use settings::{plugin_settings_block, settings_picker_block, warnings_picker_block};
 use side_questions::side_question_picker_block;
 use std::ops::Range;
 use theme::theme_picker_block;
@@ -292,6 +292,15 @@ fn push_dock_blocks(
         PickerMouseTarget::Settings,
         PickerMouseActivate::Toggle,
         settings_picker_block(app, width),
+        width,
+        max_rows,
+    );
+    push_picker_block(
+        lines,
+        &mut rows,
+        PickerMouseTarget::PluginSettings,
+        PickerMouseActivate::Confirm,
+        plugin_settings_block(app, width),
         width,
         max_rows,
     );

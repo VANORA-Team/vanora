@@ -13,7 +13,7 @@ use vanora_core::wasm_host::{
 const CALLBACK_BUDGET: Duration = Duration::from_millis(40);
 const SETUP_BUDGET: Duration = Duration::from_millis(500);
 const MAX_JSON_BYTES: usize = 256 * 1024;
-const MAX_TEXT_BYTES: usize = 8 * 1024;
+pub(super) const MAX_TEXT_BYTES: usize = 8 * 1024;
 const MAX_DRAFT_BYTES: usize = 64 * 1024;
 const MAX_LABEL_BYTES: usize = 512;
 const MAX_ITEMS: usize = 1024;
@@ -39,6 +39,8 @@ pub(crate) struct Command {
     pub argument_hint: Option<String>,
     #[serde(default)]
     pub has_completion: bool,
+    #[serde(default)]
+    pub settings_label: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -307,9 +309,19 @@ pub(super) enum PluginBlockedKind {
     Login,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Presentation {
+    #[default]
+    Popup,
+    Settings,
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct PanelView {
     pub title: String,
+    #[serde(default)]
+    pub presentation: Presentation,
     #[serde(default, alias = "children")]
     pub controls: Vec<Control>,
     #[serde(default)]
@@ -347,10 +359,14 @@ pub(super) enum Control {
     },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 pub(super) struct ListItem {
     pub id: String,
     pub label: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 #[derive(Debug)]
@@ -614,7 +630,12 @@ fn parse_activation_commands(encoded: &str) -> Result<Vec<Command>> {
         );
         ensure!(
             command.description.len() <= MAX_LABEL_BYTES
-                && fits(command.argument_hint.as_deref(), MAX_LABEL_BYTES),
+                && fits(command.argument_hint.as_deref(), MAX_LABEL_BYTES)
+                && command.settings_label.as_deref().is_none_or(|label| {
+                    !label.trim().is_empty()
+                        && label.len() <= MAX_LABEL_BYTES
+                        && !label.chars().any(char::is_control)
+                }),
             "TUI command metadata exceeds its size limit"
         );
     }
@@ -769,8 +790,10 @@ fn validate_controls<'a>(
                 ensure!(
                     items.iter().all(|item| valid_id(&item.id)
                         && item_ids.insert(item.id.as_str())
-                        && item.label.len() <= MAX_LABEL_BYTES),
-                    "TUI list item IDs must be valid and unique"
+                        && item.label.len() <= MAX_LABEL_BYTES
+                        && fits(item.value.as_deref(), MAX_LABEL_BYTES)
+                        && fits(item.description.as_deref(), MAX_TEXT_BYTES)),
+                    "TUI list items must have valid and unique IDs and bounded text"
                 );
             }
             Control::Row { children } | Control::Column { children } => {

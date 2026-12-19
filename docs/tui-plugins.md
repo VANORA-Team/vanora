@@ -70,7 +70,11 @@ On load, the TUI calls `activate(config-json)` and reads slash commands from
 
 Command names must be `1..=64` characters matching `[a-z0-9_-]` (up to 64 per
 plugin) and cannot override built-ins. Plugin commands are available in idle,
-writable sessions.
+writable sessions. Add an optional `"settingsLabel"` to a command to show a
+searchable row in `/settings`. The row uses the command description and calls
+`tui-init` with empty arguments. It follows the same availability rules as the
+slash command. Closing the panel returns to the previous settings selection and
+search.
 
 ### 2. Opening a panel (`tui-init`)
 
@@ -145,8 +149,46 @@ Supported declarative controls inside `controls` / `children`:
 - `row` / `column`: `{ "kind": "row" | "column", "children": [...] }`
 
 Trees are validated on every callback (`depth <= 8`, `<= 256` total nodes,
-unique interactive control IDs). Draw frames render the cached Teahouse
-`Panel` tree without invoking Wasm exports.
+unique interactive control IDs). Draw frames use cached views without invoking
+Wasm exports.
+
+#### Native settings pages
+
+Set `"presentation": "settings"` on a view to use the same dock and row
+styles as `/settings`. Include it on each replacement view that should stay
+docked. Omitting it uses the popup presentation.
+
+```json
+{
+  "view": {
+    "presentation": "settings",
+    "title": "Review preferences",
+    "focus": "options",
+    "controls": [
+      {
+        "kind": "list",
+        "id": "options",
+        "items": [
+          {
+            "id": "show-resolved",
+            "label": "Show resolved findings",
+            "value": "Off",
+            "description": "Include resolved findings in future reviews."
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+A list item can include an optional string `value` for the aligned value
+column and `description` for the hint below the selected row. Typing while a
+list has focus searches its labels. `select` reports the original item index
+and ID even after filtering, and `submit` sends the item ID as `value`. Inputs
+send the edited text in `change` and `submit` events. Tab moves focus between
+lists and inputs. The dock lays out `row` and `column` children vertically in
+their original order.
 
 Setting `blockedKind` (`"permission"`, `"question"`, or `"login"`) emits an
 OSC 7501 `state=blocked` terminal status with that kind and panel title while

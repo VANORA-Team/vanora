@@ -3201,11 +3201,14 @@ pub(crate) fn settings_row_value(app: &App, row: SettingsRow) -> String {
         SettingsRow::CodeIndent => {
             format!("{:?}", preferences::markdown_code_block_indent())
         }
+        SettingsRow::Plugin(_) => String::new(),
     }
 }
 
 pub(crate) fn open_settings_picker(app: &mut App) {
-    app.settings_picker = Some(SettingsPicker::new(available_settings_rows(app), 0));
+    let mut picker = SettingsPicker::new(available_settings_rows(app), 0);
+    picker.set_contributions(tui_plugins::settings_contributions(app));
+    app.settings_picker = Some(picker);
     app.frame_margins_draft = None;
     app.compaction_threshold_draft = None;
     app.cancel_prompt_autocomplete();

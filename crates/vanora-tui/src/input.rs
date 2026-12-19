@@ -2327,7 +2327,7 @@ fn picker_selection(app: &mut App, target: PickerMouseTarget) -> Option<&mut usi
             .thinking_picker
             .as_mut()
             .map(|picker| &mut picker.selected),
-        PickerMouseTarget::Theme => None,
+        PickerMouseTarget::Theme | PickerMouseTarget::PluginSettings => None,
         PickerMouseTarget::Permissions => app
             .permission_preset_picker
             .as_mut()
@@ -2412,6 +2412,7 @@ fn picker_rows(app: &App, target: PickerMouseTarget) -> Option<usize> {
             .as_ref()
             .map(|picker| picker.items.len()),
         PickerMouseTarget::Theme => app.theme_picker.as_ref().map(|picker| picker.items.len()),
+        PickerMouseTarget::PluginSettings => None,
         PickerMouseTarget::Permissions => app
             .permission_preset_picker
             .as_ref()
@@ -2717,10 +2718,7 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
         return Action::HostTask(host_tasks::TaskAction::Dismiss);
     }
     if is_ctrl_c && tui_plugins::is_open(app) {
-        tui_plugins::dispatch(
-            app,
-            &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
-        );
+        tui_plugins::cancel(app);
         return Action::None;
     }
     // An open transcript search owns keys unless a higher-priority modal, picker, or pending
@@ -3819,23 +3817,13 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
             }
             code => code,
         };
+        if let Some(selected) =
+            settings_selection(code, picker.selected, len, picker.query.is_empty())
+        {
+            picker.selected = selected;
+            return Action::None;
+        }
         match code {
-            KeyCode::Up if len > 0 => {
-                picker.selected = if picker.selected == 0 {
-                    len - 1
-                } else {
-                    picker.selected - 1
-                };
-            }
-            KeyCode::Down if len > 0 => {
-                picker.selected = (picker.selected + 1) % len;
-            }
-            KeyCode::PageUp => picker.selected = picker.selected.saturating_sub(10),
-            KeyCode::PageDown => {
-                picker.selected = (picker.selected + 10).min(len.saturating_sub(1));
-            }
-            KeyCode::Home if picker.query.is_empty() => picker.selected = 0,
-            KeyCode::End if picker.query.is_empty() => picker.selected = len.saturating_sub(1),
             KeyCode::Enter => {
                 if let Some(row) = picker.filtered.get(picker.selected).copied() {
                     match row {
