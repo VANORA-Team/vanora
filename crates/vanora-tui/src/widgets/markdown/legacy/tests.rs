@@ -10,11 +10,13 @@ fn init_test_theme() {
     crate::widgets::init_test_theme();
 }
 
-/// The rows the frozen ANSI renderer produced, wrapped the way the transcript wraps them.
 /// The ANSI the transcript composes for a segment: its rows, then the fence closer it left open.
 fn rendered_ansi(text: &str, width: usize) -> String {
     let mut layout = sdk::MarkdownLayout::default();
-    let rendered = sdk::markdown_lines(text, &mut layout, width);
+    let normalized = vanora_tui_sdk::markdown::MarkdownText::new(text);
+    let rendered = sdk::MarkdownSource::new(&normalized, false)
+        .prepare(&mut layout)
+        .render(0, &mut layout, width, false);
     let mut ansi = to_ansi(&rendered.lines);
     if rendered.ends_with_newline {
         ansi.push('\n');
@@ -36,13 +38,16 @@ fn shown_rows(text: &str, width: usize) -> Vec<Line<'static>> {
 fn a_source_rendered_cut_by_cut_renders_like_one_render() {
     init_test_theme();
     let text = "See [the docs][docs] and $x$ inline.\n\n$$\na^2 + b^2\n$$\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nlet\tx = 1; /* opens\n   closes */ let y = 2;\n\nfn main() {}\n```\n\n- item\n\n[docs]: https://example.com/docs\n";
+    let normalized = vanora_tui_sdk::markdown::MarkdownText::new(text);
+    let presentation = sdk::MarkdownSource::new(&normalized, false);
     for width in [30_usize, 80] {
         let mut whole_layout = sdk::MarkdownLayout::default();
-        let whole = sdk::markdown_lines(text, &mut whole_layout, width);
+        let whole =
+            presentation
+                .prepare(&mut whole_layout)
+                .render(0, &mut whole_layout, width, false);
 
         let mut layout = sdk::MarkdownLayout::default();
-        let normalized = vanora_tui_sdk::markdown::MarkdownText::new(text);
-        let presentation = sdk::MarkdownSource::new(&normalized, false);
         let source = presentation.prepare(&mut layout);
         let mut lines = Vec::new();
         let mut first_line = 0;
@@ -534,11 +539,21 @@ fn migrated_markdown_matches_the_existing_rows() {
         "```mermaid\ngraph TD\n A[Start] --> B{Ready?}\n```\n",
     ]);
     for doc in documents {
+        let normalized = vanora_tui_sdk::markdown::MarkdownText::new(doc);
+        let presentation = sdk::MarkdownSource::new(&normalized, false);
         for width in [30_usize, 80] {
             let old = markdown_lines(doc, &mut MarkdownLayout::default(), width);
-            let new = sdk::markdown_lines(doc, &mut sdk::MarkdownLayout::default(), width);
+            let mut layout = sdk::MarkdownLayout::default();
+            let mapped = presentation
+                .prepare(&mut layout)
+                .render(0, &mut layout, width, false);
+            let painted = sdk::markdown_lines(doc, &mut sdk::MarkdownLayout::default(), width);
             assert_eq!(
-                new.ends_with_newline, old.ends_with_newline,
+                mapped.ends_with_newline, old.ends_with_newline,
+                "newline {doc:?}"
+            );
+            assert_eq!(
+                painted.ends_with_newline, mapped.ends_with_newline,
                 "newline {doc:?}"
             );
             // Compare the actual display cells, including color, links, and line breaks.
@@ -548,8 +563,13 @@ fn migrated_markdown_matches_the_existing_rows() {
                     .map(|row| crate::widgets::equivalence::buffer_from_line(row, width as u16))
                     .collect()
             };
-            let new = paint(&new.lines);
+            let new = paint(&mapped.lines);
             let old = paint(&old.lines);
+            assert_eq!(
+                paint(&painted.lines),
+                new,
+                "paint-only rows of {doc:?} at {width}"
+            );
             assert_eq!(new.len(), old.len(), "row count of {doc:?} at {width}");
             for (row, (actual, expected)) in new.iter().zip(&old).enumerate() {
                 assert_eq!(actual, expected, "row {row} of {doc:?} at {width}");

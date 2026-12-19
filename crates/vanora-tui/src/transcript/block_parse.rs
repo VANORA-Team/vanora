@@ -1,7 +1,7 @@
 //! Parsing transcript text into cached blocks.
 
 use super::*;
-use vanora_tui_sdk::markdown::{RowMapping, SourceSpan};
+use vanora_tui_sdk::markdown::RowMapping;
 
 impl Transcript {
     /// Parses the transcript text between `from` and `limit` into cached blocks.
@@ -555,13 +555,14 @@ fn push_transcript_atom(
     {
         *last = false;
     }
-    let rows = atom.rows;
-    let mappings = atom.mappings;
+    let content = BlockRows {
+        rows: atom.rows,
+        mappings: atom.mappings,
+        band,
+    };
     match open {
         None => {
             let start = start.expect("block start state is captured for a new block");
-            let mut content = BlockRows::default();
-            content.append(rows, band, mappings);
             *open = Some(OpenBlock {
                 text_start: atom.text_start,
                 text_end: atom.text_end,
@@ -586,7 +587,7 @@ fn push_transcript_atom(
                     line_offset: tool.line_offset.saturating_add(line_offset),
                     ..tool
                 }));
-            block.content.append(rows, band, mappings);
+            block.content.append(content);
             block.text_end = atom.text_end;
             block.thinking_run = block.thinking_run.or(atom.thinking_run);
             block.summary_card = block.summary_card.or(atom.summary_card);
@@ -660,72 +661,62 @@ pub(crate) fn wrap_transcript_block_lines(
     content: &BlockRows,
     width: usize,
     is_last: bool,
-) -> (Vec<Line<'static>>, Vec<bool>, Vec<Option<Arc<RowMapping>>>) {
+) -> (Vec<CachedLine>, Vec<bool>, Vec<Option<WrappedMapping>>) {
     let width = width.max(1);
     let band_width = u16::try_from(width).unwrap_or(u16::MAX);
     if content.rows.is_empty() {
         // An empty block still occupies the row its empty text painted.
-        return (vec![Line::default()], vec![false], vec![None]);
+        return (vec![CachedLine::Empty], vec![false], Vec::new());
     }
     let mut lines = Vec::with_capacity(content.rows.len());
     let mut line_band = Vec::with_capacity(content.rows.len());
-    let mut mappings = Vec::with_capacity(content.rows.len());
+    let mut mappings = Vec::new();
+    let has_mappings = !content.mappings.is_empty();
+    let mut logical_mappings = content.mappings.iter().enumerate().peekable();
+    if has_mappings {
+        mappings.reserve(content.rows.len());
+    }
     for (index, row) in content.rows.iter().enumerate() {
         if !is_last && index + 1 == content.rows.len() && widgets::text::is_blank_row(row) {
             break;
         }
         let in_band = content.band.get(index).copied().unwrap_or(false);
         let room = width.saturating_sub(usize::from(in_band));
-        let mapping = content.mappings.get(index).and_then(Option::as_ref);
-        widgets::text::wrap_line_with(row, room, |mut wrapped, column, join| {
-            mappings.push(mapping.and_then(|mapping| {
-                let painted_width = widgets::text::line_width(&wrapped);
-                if painted_width == 0 {
-                    return None;
-                }
-                if column == 0
-                    && join.is_none()
-                    && !in_band
-                    && mapping
-                        .columns
-                        .last()
-                        .is_none_or(|span| span.columns.end <= painted_width)
-                {
-                    return Some(Arc::clone(mapping));
-                }
-                let mut mapped = RowMapping {
-                    join: join.or_else(|| (column == 0).then(|| mapping.join.clone()).flatten()),
-                    ..RowMapping::default()
-                };
-                let first = mapping
-                    .columns
-                    .partition_point(|span| span.columns.end <= column);
-                mapped.columns.extend(
-                    mapping.columns[first..]
-                        .iter()
-                        .take_while(|span| span.columns.end <= column + painted_width)
-                        .cloned()
-                        .map(|mut span| {
-                            let band = usize::from(in_band);
-                            span.columns = span.columns.start.saturating_sub(column) + band
-                                ..span.columns.end - column + band;
-                            span
-                        }),
-                );
-                Some(Arc::new(mapped))
-            }));
-            if in_band {
+        let mapping = logical_mappings.next_if(|(_, (row, _))| *row == index);
+        widgets::text::wrap_line_with(row, room, mapping.is_some(), |wrapped, columns, join| {
+            if has_mappings {
+                mappings.push(mapping.and_then(|(logical_mapping, (_, logical))| {
+                    // A soft wrap can omit whitespace without painting any glyphs.
+                    let has_join = join.is_some() || (columns.start == 0 && logical.join.is_some());
+                    (!columns.is_empty() || has_join).then_some(WrappedMapping {
+                        logical_mapping,
+                        columns,
+                        padding: usize::from(in_band),
+                        join,
+                    })
+                }));
+            }
+            let visual = if in_band {
                 // A user message leaves a column between the bar and its text.
                 // Include it in the band but omit it from a selection.
+                let mut wrapped = wrapped.into_owned();
                 wrapped.spans.insert(
                     0,
                     Span::styled(" ", widgets::text::decoration(Style::default())),
                 );
-                wrapped = widgets::text::user_message_band_row(wrapped, band_width);
+                CachedLine::Owned(Box::new(widgets::text::user_message_band_row(
+                    wrapped, band_width,
+                )))
             } else {
-                wrapped.style.bg = row.style.bg;
-            }
-            lines.push(wrapped);
+                match wrapped {
+                    std::borrow::Cow::Borrowed(_) => CachedLine::Logical(index),
+                    std::borrow::Cow::Owned(mut wrapped) => {
+                        wrapped.style.bg = row.style.bg;
+                        CachedLine::Owned(Box::new(wrapped))
+                    }
+                }
+            };
+            lines.push(visual);
             line_band.push(in_band);
         });
     }
@@ -832,32 +823,10 @@ fn append_transcript_piece(
         (widgets::text::raw_rows(piece), None)
     };
     let mut byte = atom.text_start;
-    for line in text[start..cut.unwrap_or(limit)].split('\n') {
-        let mapping = if line.is_empty() || line.chars().any(char::is_control) {
-            None
-        } else {
-            let mut column = 0;
-            let columns = line
-                .grapheme_indices(true)
-                .map(|(start, grapheme)| {
-                    let end = start + grapheme.len();
-                    let right = column + grapheme_width(grapheme);
-                    let span = SourceSpan {
-                        columns: column..right,
-                        bytes: start..end,
-                        source: byte + start..byte + end,
-                        copy: true,
-                    };
-                    column = right;
-                    span
-                })
-                .collect();
-            Some(Arc::new(RowMapping {
-                columns,
-                join: None,
-            }))
-        };
-        atom.mappings.push(mapping);
+    for (row, line) in text[start..cut.unwrap_or(limit)].split('\n').enumerate() {
+        if !line.is_empty() && !line.chars().any(char::is_control) {
+            atom.mappings.push((row, RowMapping::plain(line, byte)));
+        }
         byte += line.len() + 1;
     }
     append_piece_rows(atom, content, thinking);
@@ -885,14 +854,21 @@ fn append_markdown_chunk(
 ) -> (usize, usize) {
     let rows = source.render(first_line, layout, width, stop_at_cut);
     let mut content = rows.lines;
-    atom.mappings
-        .extend(rows.mappings.into_iter().map(|mut mapping| {
-            for span in &mut mapping.columns {
-                span.source.start += source_start;
-                span.source.end += source_start;
-            }
-            (!mapping.columns.is_empty() || mapping.join.is_some()).then(|| Arc::new(mapping))
-        }));
+    atom.mappings.extend(
+        rows.mappings
+            .into_iter()
+            .enumerate()
+            .filter_map(|(row, mut mapping)| {
+                if mapping.columns.is_empty() && mapping.join.is_none() {
+                    return None;
+                }
+                for span in &mut mapping.columns {
+                    span.source.start += source_start;
+                    span.source.end += source_start;
+                }
+                Some((row, mapping))
+            }),
+    );
     if rows.ends_with_newline {
         if content.is_empty() {
             content.push(Line::default());
@@ -924,7 +900,11 @@ fn append_piece_rows(atom: &mut TranscriptAtom, mut content: Vec<Line<'static>>,
             }
         }
     }
-    atom.append(&content);
+    if atom.rows.is_empty() {
+        atom.rows = content;
+    } else {
+        atom.append(&content);
+    }
 }
 
 /// Appends the closer of a fence the markdown segment left open to the atom being parsed.

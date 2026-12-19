@@ -98,8 +98,19 @@ pub(super) fn mark_markdown_copy(
     mapping: &vanora_tui_sdk::markdown::RowMapping,
 ) {
     let columns = &mapping.columns;
-    if columns.iter().any(|span| !span.copy) {
-        let frame = columns.iter().all(|span| !span.copy);
+    let frame = !columns.is_empty() && columns.iter().all(|span| !span.copy);
+    if frame
+        && columns.iter().map(|span| span.bytes.len()).sum::<usize>()
+            == line
+                .spans
+                .iter()
+                .map(|span| span.content.len())
+                .sum::<usize>()
+    {
+        for span in &mut line.spans {
+            span.style = frame_decoration(span.style);
+        }
+    } else if columns.iter().any(|span| !span.copy) {
         let mut decorations = columns
             .chunk_by(|a, b| a.copy == b.copy && a.bytes.end == b.bytes.start)
             .filter(|chunk| !chunk[0].copy)
@@ -107,10 +118,23 @@ pub(super) fn mark_markdown_copy(
             .peekable();
         let spans = std::mem::take(&mut line.spans);
         let mut offset = 0;
-        for span in spans {
+        for mut span in spans {
             let end = offset + span.content.len();
             if decorations.peek().is_none_or(|range| range.start >= end) {
                 line.spans.push(span);
+            } else if let Some(range) = decorations
+                .peek()
+                .filter(|range| range.start <= offset && range.end >= end)
+            {
+                span.style = if frame {
+                    frame_decoration(span.style)
+                } else {
+                    decoration(span.style)
+                };
+                line.spans.push(span);
+                if range.end == end {
+                    decorations.next();
+                }
             } else {
                 let mut start = offset;
                 while let Some(range) = decorations.peek().filter(|range| range.start < end) {
@@ -343,43 +367,47 @@ type Link<'a> = (&'a str, &'a str);
 
 /// Append the wrapped rows directly to the caller's transcript buffer.
 pub(crate) fn wrap_line_into(source: &Line<'static>, width: usize, rows: &mut Vec<Line<'static>>) {
-    wrap_line_with(source, width, |line, _, _| rows.push(line));
+    wrap_line_with(source, width, false, |line, _, _| {
+        rows.push(line.into_owned())
+    });
 }
 
-/// Report the logical starting column of each visual row alongside its text.
-pub(crate) fn wrap_line_with(
-    source: &Line<'static>,
+/// Report each visual row's original display columns alongside its text.
+pub(crate) fn wrap_line_with<'a>(
+    source: &'a Line<'static>,
     width: usize,
-    mut append: impl FnMut(Line<'static>, usize, Option<String>),
+    track_join: bool,
+    mut append: impl FnMut(Cow<'a, Line<'static>>, std::ops::Range<usize>, Option<String>),
 ) {
     let width = width.max(1);
-    if fits(source, width) {
-        append(source.clone(), 0, None);
+    if let Some(columns) = fitted_width(source, width) {
+        append(Cow::Borrowed(source), 0..columns, None);
         return;
     }
 
     let (glyphs, links) = glyphs_of(source);
+    let total = glyphs.last().map_or(0, |glyph| glyph.column + glyph.width);
+    let column_at = |index: usize| glyphs.get(index).map_or(total, |glyph| glyph.column);
     let mut previous_end = 0;
     let mut emit = |first: usize, last, join: Option<bool>| {
-        let column = glyphs
-            .get(first)
-            .map_or_else(|| line_width(source), |glyph| glyph.column);
+        let visible_end = glyphs[first..last]
+            .iter()
+            .rposition(|glyph| !glyph.whitespace)
+            .map(|last| first + last + 1);
         // The wrapper drops trailing or overflowing whitespace. Keep the
         // actual omitted text for mapped rows that are copied later.
-        let omitted = join.map(|_| {
+        let omitted = join.filter(|_| track_join).map(|_| {
             glyphs[previous_end.min(first)..first]
                 .iter()
                 .filter(|glyph| !is_decoration(glyph.style))
                 .map(|glyph| glyph.text)
                 .collect()
         });
-        previous_end = glyphs[first..last]
-            .iter()
-            .rposition(|glyph| !glyph.whitespace)
-            .map_or(last, |last| first + last + 1);
+        previous_end = visible_end.unwrap_or(first);
+        let visible_end = visible_end.unwrap_or(first);
         append(
-            row_line(&glyphs[first..last], &links, join),
-            column,
+            Cow::Owned(row_line(&glyphs[first..visible_end], &links, join)),
+            column_at(first)..column_at(visible_end),
             omitted,
         );
     };
@@ -486,16 +514,14 @@ fn glyphs_of<'a>(line: &'a Line<'_>) -> (Vec<Glyph<'a>>, Vec<Link<'a>>) {
 
 /// Most rows fit unchanged. Stop measuring an oversized row as soon as
 /// it needs wrapping, especially when the open streaming tail is long.
-fn fits(line: &Line<'_>, mut remaining: usize) -> bool {
+fn fitted_width(line: &Line<'_>, width: usize) -> Option<usize> {
+    let mut remaining = width;
     for span in &line.spans {
         let content = span.content.as_ref();
         let text = link_cell(content).map_or(content, |(_, label, _)| label);
-        let Some(left) = remaining_columns(text, remaining) else {
-            return false;
-        };
-        remaining = left;
+        remaining = remaining_columns(text, remaining)?;
     }
-    true
+    Some(width - remaining)
 }
 
 /// The columns left after a run of text without escape sequences.
@@ -521,14 +547,8 @@ fn link_cell(content: &str) -> Option<(&str, &str, &str)> {
     tail.is_empty().then_some((open, label, close))
 }
 
-/// Trim trailing whitespace and paint each style or hyperlink run as one span.
-fn row_line(mut glyphs: &[Glyph<'_>], links: &[Link<'_>], join: Option<bool>) -> Line<'static> {
-    while let Some((last, rest)) = glyphs.split_last() {
-        if !last.whitespace {
-            break;
-        }
-        glyphs = rest;
-    }
+/// Paint each style or hyperlink run as one span.
+fn row_line(glyphs: &[Glyph<'_>], links: &[Link<'_>], join: Option<bool>) -> Line<'static> {
     let mut spans = Vec::new();
     if let Some(space) = join {
         spans.push(wrap_marker(space));

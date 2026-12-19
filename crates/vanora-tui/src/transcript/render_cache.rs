@@ -677,18 +677,14 @@ impl Transcript {
         );
         let mut content = BlockRows::default();
         let mut tools = Vec::new();
-        for block in &blocks {
-            for tool in &block.tools {
+        for block in blocks {
+            for tool in block.tools {
                 tools.push(CachedToolDetail {
                     line_offset: tool.line_offset + content.rows.len().saturating_sub(1),
-                    ..tool.clone()
+                    ..tool
                 });
             }
-            content.append(
-                block.content.rows.clone(),
-                block.content.band.clone(),
-                block.content.mappings.clone(),
-            );
+            content.append(block.content);
         }
         (content, tools)
     }

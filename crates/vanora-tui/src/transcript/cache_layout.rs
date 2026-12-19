@@ -1,7 +1,8 @@
 //! Cached transcript blocks, the parse state and the wrapped transcript layout.
 
 use super::*;
-use vanora_tui_sdk::markdown::RowMapping;
+use std::ops::Range;
+use vanora_tui_sdk::markdown::{RowMapping, SourceSpan};
 
 /// Where the block parser stands relative to the transcript's thinking runs.
 ///
@@ -24,7 +25,6 @@ pub(crate) enum TranscriptBlockKind {
     Thinking,
 }
 
-#[derive(Clone)]
 pub(crate) struct CachedToolDetail {
     pub(crate) id: u64,
     pub(crate) revision: u64,
@@ -56,8 +56,9 @@ pub(crate) struct CachedBlock {
     /// The block's logical rows, with the styles its producers gave them.
     pub(crate) content: BlockRows,
     /// `content` wrapped to the render width, with the user message band painted.
-    pub(crate) lines: Vec<Line<'static>>,
-    pub(crate) mappings: Vec<Option<Arc<RowMapping>>>,
+    pub(crate) lines: Vec<CachedLine>,
+    /// Indexed by visual row when this block has source mappings. Unmapped blocks leave this empty.
+    pub(crate) mappings: Vec<Option<WrappedMapping>>,
     /// Whether each of `lines` belongs to the user message band. A logical row's flag covers
     /// every line it wraps into, so this is indexed by wrapped line, not by `content` row.
     pub(crate) line_band: Vec<bool>,
@@ -97,7 +98,66 @@ pub(crate) struct OpenBlock {
     pub(crate) summary_card: Option<EntryId>,
 }
 
+/// A row that already fits is painted directly from the logical rows. Only
+/// actual wrapping or the user-message band needs an owned visual line.
+pub(crate) enum CachedLine {
+    Logical(usize),
+    Owned(Box<Line<'static>>),
+    Empty,
+}
+
+/// A painted row is a slice of the mapping already owned by its logical row.
+/// Only the visual column translation and new soft wrap are row-specific.
+pub(crate) struct WrappedMapping {
+    pub(crate) logical_mapping: usize,
+    pub(crate) columns: Range<usize>,
+    pub(crate) padding: usize,
+    pub(crate) join: Option<String>,
+}
+
+impl WrappedMapping {
+    pub(crate) fn glyph_at(&self, map: &RowMapping, column: usize) -> Option<SourceSpan> {
+        let column = self.columns.start + column.checked_sub(self.padding)?;
+        if !self.columns.contains(&column) {
+            return None;
+        }
+        let glyph = map.glyph_at(column)?;
+        (glyph.columns.end <= self.columns.end).then_some(glyph)
+    }
+
+    pub(crate) fn spans<'a>(
+        &'a self,
+        map: &'a RowMapping,
+    ) -> impl DoubleEndedIterator<Item = SourceSpan> + 'a {
+        map.spans_in_columns(&self.columns)
+            .filter(|span| span.columns.end <= self.columns.end)
+    }
+
+    pub(crate) fn visual_column(&self, column: usize) -> usize {
+        column.saturating_sub(self.columns.start) + self.padding
+    }
+
+    fn join<'a>(&'a self, map: &'a RowMapping) -> Option<&'a str> {
+        self.join.as_deref().or_else(|| {
+            (self.columns.start == 0)
+                .then_some(map.join.as_deref())
+                .flatten()
+        })
+    }
+}
+
 impl CachedBlock {
+    fn line(&self, index: usize) -> Option<&Line<'static>> {
+        match self.lines.get(index)? {
+            CachedLine::Logical(row) => self.content.rows.get(*row),
+            CachedLine::Owned(line) => Some(line),
+            CachedLine::Empty => Some(&widgets::text::EMPTY_LINE),
+        }
+    }
+    pub(crate) fn row_mapping(&self, row: usize) -> Option<(&WrappedMapping, &RowMapping)> {
+        let view = self.mappings.get(row)?.as_ref()?;
+        Some((view, &self.content.mappings[view.logical_mapping].1))
+    }
     /// The block a local notice paints at byte `offset` of the text.
     ///
     /// It covers no text, so the blocks around it keep the ranges the parser gave them.
@@ -107,9 +167,11 @@ impl CachedBlock {
         key: &RenderKey,
         is_last: bool,
     ) -> Self {
-        let mut content = BlockRows::default();
-        content.rows = rows;
-        content.band = vec![false; content.rows.len()];
+        let content = BlockRows {
+            band: vec![false; rows.len()],
+            rows,
+            ..BlockRows::default()
+        };
         let (lines, line_band, mappings) =
             wrap_transcript_block_lines(&content, key.width, is_last);
         Self {
@@ -173,10 +235,11 @@ impl OpenBlock {
 }
 
 /// The logical rows one block has accumulated, with the user message band flag of every row.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(crate) struct BlockRows {
     pub(crate) rows: Vec<Line<'static>>,
-    pub(crate) mappings: Vec<Option<Arc<RowMapping>>>,
+    /// Source mappings in logical row order, omitting rows without a map.
+    pub(crate) mappings: Vec<(usize, RowMapping)>,
     /// Whether the row is inside the user message band.
     pub(crate) band: Vec<bool>,
 }
@@ -186,57 +249,54 @@ impl BlockRows {
     ///
     /// The band paints a whole row as soon as any of its text was inside the band, so a row two
     /// atoms share keeps the flag either of them set.
-    pub(crate) fn append(
-        &mut self,
-        rows: Vec<Line<'static>>,
-        band: Vec<bool>,
-        mut mappings: Vec<Option<Arc<RowMapping>>>,
-    ) {
-        let Some((first, rest)) = rows.split_first() else {
-            return;
-        };
-        self.mappings.resize(self.rows.len(), None);
-        mappings.resize(rows.len(), None);
-        if self.rows.last().is_none_or(widgets::text::is_blank_row) {
-            self.rows.extend(rows);
-            self.band.extend(band);
-            self.mappings.extend(mappings);
+    pub(crate) fn append(&mut self, incoming: Self) {
+        if incoming.rows.is_empty() {
             return;
         }
-        if let Some(incoming) = &mappings[0] {
-            let last = self.rows.last().expect("an open row");
-            let column = widgets::text::line_width(last);
-            let bytes = line_text(last).len();
-            let current = self
-                .mappings
-                .last_mut()
-                .expect("a map slot for the open row");
-            let mapping = Arc::make_mut(current.get_or_insert_with(Arc::default));
-            mapping
-                .columns
-                .extend(incoming.columns.iter().cloned().map(|mut span| {
+        if self.rows.is_empty() {
+            *self = incoming;
+            return;
+        }
+        let continues_row = !self.rows.last().is_some_and(widgets::text::is_blank_row);
+        let row_offset = self.rows.len() - usize::from(continues_row);
+        let mut rows = incoming.rows.into_iter();
+        let mut band = incoming.band.into_iter();
+        let mut mappings = incoming.mappings.into_iter().peekable();
+        if continues_row {
+            let last = self.rows.last_mut().expect("a row is open");
+            let first = rows.next().expect("there is a row to append");
+            if let Some((0, _)) = mappings.peek() {
+                let (_, incoming) = mappings.next().expect("the first row is mapped");
+                let column = widgets::text::line_width(last);
+                let bytes = line_text(last).len();
+                if self
+                    .mappings
+                    .last()
+                    .is_none_or(|(row, _)| *row != row_offset)
+                {
+                    self.mappings.push((row_offset, RowMapping::default()));
+                }
+                let (_, mapping) = self.mappings.last_mut().expect("the open row is mapped");
+                for mut span in incoming.columns {
                     span.columns = span.columns.start + column..span.columns.end + column;
                     span.bytes = span.bytes.start + bytes..span.bytes.end + bytes;
-                    span
-                }));
+                    mapping.push(span);
+                }
+            }
+            last.spans.extend(first.spans.into_iter().map(|mut span| {
+                span.style = first.style.patch(span.style);
+                span
+            }));
+            if let Some(flag) = band.next()
+                && let Some(last) = self.band.last_mut()
+            {
+                *last |= flag;
+            }
         }
-        self.mappings.extend(mappings.into_iter().skip(1));
-        let spans = first
-            .spans
-            .iter()
-            .map(|span| Span::styled(span.content.clone(), first.style.patch(span.style)));
-        self.rows
-            .last_mut()
-            .expect("a row is open")
-            .spans
-            .extend(spans);
-        if let Some(flag) = band.first().copied()
-            && let Some(last) = self.band.last_mut()
-        {
-            *last |= flag;
-        }
-        self.rows.extend_from_slice(rest);
-        self.band.extend_from_slice(&band[1..]);
+        self.rows.extend(rows);
+        self.band.extend(band);
+        self.mappings
+            .extend(mappings.map(|(row, mapping)| (row_offset + row, mapping)));
     }
 }
 
@@ -278,7 +338,7 @@ pub(crate) struct TranscriptBlockStart {
 /// `rows` are the rows of the fragment's text, so the text is `rows.join("\n")` and a blank last
 /// row means the fragment ended with a newline.
 pub(crate) struct TranscriptAtom {
-    pub(crate) mappings: Vec<Option<Arc<RowMapping>>>,
+    pub(crate) mappings: Vec<(usize, RowMapping)>,
     pub(crate) text_start: usize,
     pub(crate) text_end: usize,
     pub(crate) kind: TranscriptBlockKind,
@@ -597,13 +657,11 @@ impl RenderedTranscript<'_> {
             .line_starts
             .partition_point(|&start| start <= index)
             .checked_sub(1)?;
-        self.blocks
+        let (view, map) = self
+            .blocks
             .get(block)?
-            .mappings
-            .get(index - self.line_starts[block])?
-            .as_ref()?
-            .join
-            .as_deref()
+            .row_mapping(index - self.line_starts[block])?;
+        view.join(map)
     }
 
     pub(crate) fn line_count(&self) -> usize {
@@ -656,8 +714,7 @@ impl RenderedTranscript<'_> {
         };
         let block = &self.blocks[block_index];
         block
-            .lines
-            .get(index.saturating_sub(self.line_starts[block_index]))
+            .line(index.saturating_sub(self.line_starts[block_index]))
             .unwrap_or(&widgets::text::EMPTY_LINE)
     }
 

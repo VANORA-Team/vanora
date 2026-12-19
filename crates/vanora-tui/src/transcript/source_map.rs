@@ -103,11 +103,8 @@ fn point_at(
     column: usize,
     revision: SourceRevision,
 ) -> Option<TranscriptSourcePoint> {
-    let map = block.mappings.get(row)?.as_ref()?;
-    let span = map
-        .columns
-        .iter()
-        .find(|span| span.copy && span.columns.contains(&column))?;
+    let (view, map) = block.row_mapping(row)?;
+    let span = view.glyph_at(map, column).filter(|span| span.copy)?;
     (!span.source.is_empty()).then_some(TranscriptSourcePoint {
         revision,
         start: span.source.start,
@@ -164,11 +161,11 @@ impl RenderedTranscript<'_> {
 
     pub(crate) fn reading_source_at(&self, row: usize) -> Option<TranscriptSourcePoint> {
         let (block, local) = block_at(self.blocks, self.line_starts, row)?;
-        let map = block.mappings.get(local)?.as_ref()?;
-        let span = map
-            .columns
-            .iter()
+        let (view, map) = block.row_mapping(local)?;
+        let span = view
+            .spans(map)
             .find(|span| span.copy && !span.source.is_empty())?;
+        let span = span.glyph_at(span.columns.start)?;
         Some(TranscriptSourcePoint {
             revision: self.source_revision,
             start: span.source.start,
@@ -185,22 +182,25 @@ impl RenderedTranscript<'_> {
             if block.text_start >= source.end {
                 break;
             }
-            for (row, mapping) in block.mappings.iter().enumerate() {
-                let Some(mapping) = mapping else { continue };
-                for span in &mapping.columns {
-                    if span.copy && span.source.start < source.end && source.start < span.source.end
-                    {
-                        let column = if end {
-                            span.columns.end.saturating_sub(1)
-                        } else {
-                            span.columns.start
-                        };
-                        let point = (self.line_starts[index] + row, column);
-                        if !end {
-                            return Some(point);
-                        }
-                        found = Some(point);
+            for row in 0..block.mappings.len() {
+                let Some((view, map)) = block.row_mapping(row) else {
+                    continue;
+                };
+                for span in view
+                    .spans(map)
+                    .filter(|span| span.copy)
+                    .filter_map(|span| span.clip_source(&source))
+                {
+                    let column = if end {
+                        span.columns.end.saturating_sub(1)
+                    } else {
+                        span.columns.start
+                    };
+                    let point = (self.line_starts[index] + row, view.visual_column(column));
+                    if !end {
+                        return Some(point);
                     }
+                    found = Some(point);
                 }
             }
         }

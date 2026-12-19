@@ -124,7 +124,7 @@ fn a_markdown_selection_copies_the_same_source_after_resize() {
     app.copy_on_select = true;
     app.transcript.begin_markdown();
     app.transcript.push_str(&format!(
-        "{}\n\nBefore **keep me** after.\n",
+        "{}\n\nBefore **alpha keep me omega** after.\n",
         "Some introductory words. ".repeat(7)
     ));
     let tabs = [test_tab(1)];
@@ -231,6 +231,47 @@ fn copying_wrapped_markdown_preserves_text_and_omits_quote_rails() {
             .as_deref(),
         Some(content)
     );
+
+    // Narrow wrapping can produce an empty visual continuation between two
+    // text rows. Its omitted whitespace still belongs to the selected source.
+    for (source, width, expected) in [
+        ("**aa  zzzzz**", 3, "aa  zzzzz"),
+        ("a\u{3000}\u{3000}b", 2, "a\u{3000}\u{3000}b"),
+    ] {
+        let mut app = test_app();
+        app.quiet_startup = true;
+        app.transcript.begin_markdown();
+        app.transcript.push_str(source);
+        let draw = |app: &App| {
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(width, 10)).unwrap();
+            draw_conversation(
+                &mut terminal.get_frame(),
+                app,
+                Vec::new(),
+                Vec::new(),
+                usize::from(width),
+                TranscriptWindow {
+                    start_row: 0,
+                    rows: 10,
+                    left_pad: 0,
+                    image_cell_size: None,
+                    selectable: true,
+                    outer_width: None,
+                    viewport_offset: (0, 0),
+                },
+            )
+        };
+        let hits = draw(&app);
+        let selection = drag_selection((0, 0), (hits.document_rows - 1, width - 1));
+        app.transcript_selection = Some(selection);
+        let hits = draw(&app);
+        assert_eq!(
+            hits.transcript.selected_text(&selection).as_deref(),
+            Some(expected),
+            "{source:?} at {width}"
+        );
+    }
 }
 
 #[test]

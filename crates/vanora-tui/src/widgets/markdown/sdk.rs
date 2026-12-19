@@ -6,7 +6,7 @@ use ratatui::{
 };
 use vanora_tui_sdk::markdown::{
     FenceRenderer, MarkdownExtensions, MarkdownOptions, MarkdownRenderer, MarkdownStyle,
-    MarkdownText, ParagraphSegment, RowMapping, TableStyle,
+    MarkdownText, ParagraphSegment, RowMapping, StatefulRows, TableStyle,
 };
 
 use super::{
@@ -131,6 +131,10 @@ impl FenceRenderer for Presentation {
 }
 
 impl MarkdownExtensions for Presentation {
+    fn separate_decoration_spans(&self) -> bool {
+        true
+    }
+
     fn math(&self, source: &str, display: bool) -> Option<String> {
         latex::render_latex(source, display)
     }
@@ -231,11 +235,16 @@ impl Prepared<'_> {
     }
 }
 
-pub(crate) fn markdown_lines(text: &str, state: &mut MarkdownLayout, width: usize) -> MarkdownRows {
-    let normalized = MarkdownText::new(text);
-    MarkdownSource::new(&normalized, false)
-        .prepare(state)
-        .render(0, state, width, false)
+pub(crate) fn markdown_lines(text: &str, state: &mut MarkdownLayout, width: usize) -> StatefulRows {
+    let presentation = Presentation::new(false);
+    let rows = presentation
+        .renderer()
+        .render_rows(text, width, state, false);
+    if presentation.hyperlinks {
+        rows.into_protocol_rows()
+    } else {
+        rows
+    }
 }
 
 pub(crate) fn close_layout(
