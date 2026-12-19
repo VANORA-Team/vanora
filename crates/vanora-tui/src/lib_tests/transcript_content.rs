@@ -882,6 +882,7 @@ fn clicking_a_summary_card_toggles_that_card() {
     app.transcript = transcript_from_snapshot(&snapshot).unwrap();
     app.copy_on_select = true;
     app.transcript_selection = Some(TranscriptSelection {
+        source: [None, None],
         dragged: false,
         ..drag_selection((4, 1), (4, 1))
     });
@@ -892,6 +893,7 @@ fn clicking_a_summary_card_toggles_that_card() {
     assert!(!app.toggled_summary_cards.contains(&branch_id));
 
     app.transcript_selection = Some(TranscriptSelection {
+        source: [None, None],
         dragged: false,
         ..drag_selection((4, 1), (4, 1))
     });

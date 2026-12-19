@@ -1662,6 +1662,37 @@ fn the_first_frame_after_each_streamed_delta_keeps_the_frozen_rows() {
 }
 
 #[test]
+fn resizing_a_scrolled_transcript_keeps_the_passage_at_the_top() {
+    init_test_theme();
+    let tabs = [test_tab(1)];
+    let mut app = test_app();
+    app.quiet_startup = true;
+    app.transcript.begin_markdown();
+    for passage in 1..=35 {
+        app.transcript.push_str(&format!(
+            "Passage {passage:02}. {}\n\n",
+            "An explanation. ".repeat(4)
+        ));
+    }
+    let mut painted = conversation::PaintedScroll::default();
+    let (_, mut bottom) = draw_rows(&app, &tabs, 100, 24);
+    conversation::after_frame(&mut app, &mut bottom, &mut painted);
+    app.set_transcript_scroll(app.document_rows - app.transcript_rows - 20);
+    let (screen, mut frozen) = draw_rows(&app, &tabs, 100, 24);
+    let top = &screen[usize::from(frozen.transcript.first_row)];
+    assert!(top.trim_start().starts_with("Passage 11."), "{top:?}");
+    conversation::after_frame(&mut app, &mut frozen, &mut painted);
+
+    let (screen, mut resized) = draw_rows(&app, &tabs, 40, 24);
+    let top = &screen[usize::from(resized.transcript.first_row)];
+    assert!(top.trim_start().starts_with("Passage 11."), "{top:?}");
+    conversation::after_frame(&mut app, &mut resized, &mut painted);
+    let (screen, restored) = draw_rows(&app, &tabs, 100, 24);
+    let top = &screen[usize::from(restored.transcript.first_row)];
+    assert!(top.trim_start().starts_with("Passage 11."), "{top:?}");
+}
+
+#[test]
 fn the_status_band_stays_while_the_terminal_has_three_rows() {
     init_test_theme();
     let tabs = vec![crate::widgets::equivalence::test_tab(
@@ -2205,6 +2236,7 @@ fn a_user_message_carries_a_margin_bar_that_a_copy_leaves_out() {
 
     let row = drawn.transcript.first_row;
     let selection = TranscriptSelection {
+        source: [None, None],
         anchor: TranscriptCell {
             document_row: usize::from(user as u16 - row) + drawn.transcript.first_line,
             column: 0,

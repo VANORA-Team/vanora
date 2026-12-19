@@ -117,6 +117,78 @@ fn a_drag_selection_keeps_its_highlight_across_frames() {
 }
 
 #[test]
+fn a_markdown_selection_copies_the_same_source_after_resize() {
+    init_test_theme();
+    let mut app = test_app();
+    app.quiet_startup = true;
+    app.copy_on_select = true;
+    app.transcript.begin_markdown();
+    app.transcript.push_str(&format!(
+        "{}\n\nBefore **keep me** after.\n",
+        "Some introductory words. ".repeat(7)
+    ));
+    let tabs = [test_tab(1)];
+    let (screen, hits) = draw_rows(&app, &tabs, 100, 30);
+    let (row, column) = screen
+        .iter()
+        .enumerate()
+        .find_map(|(row, text)| {
+            text.find("keep me")
+                .map(|column| (row as u16, column as u16))
+        })
+        .expect("the first frame shows the sentence");
+    let now = Instant::now();
+    conversation::press(
+        &mut app,
+        &hits,
+        mouse_event(MouseEventKind::Down(MouseButton::Left), row, column),
+        now,
+    );
+    conversation::drag(&mut app, &hits, left_drag(row, column + 6), now);
+    let (_, mut resized) = draw_rows(&app, &tabs, 40, 30);
+    conversation::after_frame(
+        &mut app,
+        &mut resized,
+        &mut conversation::PaintedScroll::default(),
+    );
+    assert_eq!(
+        conversation::release(&mut app, &resized, now)
+            .map(|(text, _)| text)
+            .as_deref(),
+        Some("keep me")
+    );
+
+    app.transcript.push_str("Another paragraph.\n");
+    let (_, mut appended) = draw_rows(&app, &tabs, 40, 30);
+    conversation::after_frame(
+        &mut app,
+        &mut appended,
+        &mut conversation::PaintedScroll::default(),
+    );
+    assert_eq!(
+        appended
+            .transcript
+            .selected_text(app.transcript_selection.as_ref().unwrap())
+            .as_deref(),
+        Some("keep me")
+    );
+
+    let position = app.transcript.text.find("keep me").unwrap() + 2;
+    app.transcript
+        .replace_escaped_text(position..position + 1, "x");
+    let (_, mut revised) = draw_rows(&app, &tabs, 40, 30);
+    conversation::after_frame(
+        &mut app,
+        &mut revised,
+        &mut conversation::PaintedScroll::default(),
+    );
+    assert!(
+        app.transcript_selection.is_none(),
+        "a correction inside the selection invalidates it"
+    );
+}
+
+#[test]
 fn copying_wrapped_markdown_preserves_text_and_omits_quote_rails() {
     init_test_theme();
     let mut app = test_app();
@@ -463,6 +535,7 @@ fn a_single_click_still_toggles_the_tool_detail_it_landed_on() {
     );
 
     let selection = TranscriptSelection {
+        source: [None, None],
         dragged: false,
         ..drag_selection((4, 1), (4, 1))
     };
@@ -594,6 +667,7 @@ fn scrolling_the_window_keeps_the_selection() {
     let (_, first) =
         draw_transcript_window_with(&app, &body, 20, 6, 6, 1, true, ImageProtocol::Off);
     let selection = TranscriptSelection {
+        source: [None, None],
         anchor: TranscriptCell {
             document_row: first.transcript.first_line + 1,
             column: 1,

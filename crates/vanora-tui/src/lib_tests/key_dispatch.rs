@@ -1120,6 +1120,7 @@ fn relay_diagnostic_must_be_selected_before_copying() {
 #[test]
 fn the_paste_request_a_right_click_runs_matches_ctrl_v_and_keeps_the_selection() {
     let selection = TranscriptSelection {
+        source: [None, None],
         anchor: TranscriptCell {
             document_row: 2,
             column: 4,

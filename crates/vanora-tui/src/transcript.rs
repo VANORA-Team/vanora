@@ -10,6 +10,7 @@ mod image_preview;
 mod markers;
 mod recording;
 mod render_cache;
+mod source_map;
 mod tool_render;
 
 pub(crate) use assistant_text::{AssistantText, ThinkingTags};
@@ -19,6 +20,8 @@ pub(crate) use image_preview::*;
 pub(crate) use markers::*;
 pub(crate) use recording::*;
 pub(crate) use render_cache::*;
+use source_map::SourceEdit;
+pub(crate) use source_map::{SourceRevision, TranscriptSourcePoint};
 pub(crate) use tool_render::*;
 
 /// A local notice, such as a `/goal` summary, at the point of the output that had arrived when
@@ -65,6 +68,9 @@ pub(crate) struct Transcript {
     pub(crate) detail_revisions: BTreeMap<u64, u64>,
     /// Monotonic counter for text mutations so an unchanged transcript reuses the render cache.
     pub(crate) text_revision: u64,
+    source_id: u64,
+    // In-memory edits translate positions captured before an insertion or rewrite.
+    source_edits: Vec<SourceEdit>,
     /// The laid-out transcript: blocks, their wrapped rows and the per-block line starts.
     pub(crate) layout: RefCell<Option<TranscriptLayout>>,
     /// The earliest byte rewritten or truncated since the last layout. The next layout re-parses
@@ -105,6 +111,8 @@ impl Default for Transcript {
             tool_order: Vec::new(),
             detail_revisions: BTreeMap::new(),
             text_revision: 0,
+            source_id: source_map::next_document_id(),
+            source_edits: Vec::new(),
             layout: RefCell::new(None),
             truncated_to: std::cell::Cell::new(None),
             hold_layout_width: std::cell::Cell::new(false),

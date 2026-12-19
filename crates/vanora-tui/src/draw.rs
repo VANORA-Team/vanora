@@ -484,10 +484,34 @@ pub(crate) fn draw_transcript_lines(
     };
     let mut end = total - scroll_from_bottom;
     let mut start = end.saturating_sub(output_rows);
+    let mut revealed_scroll = None;
+    let mut reading_source = None;
+    if scroll == TranscriptScroll::Transcript
+        && let (Some(rendered), Some(point)) = (rendered, app.frozen_transcript_source())
+        && let Some(source) = app
+            .transcript
+            .resolve_source(point.revision, point.start..point.end)
+        && let Some((line, _)) = rendered.find_source(source.clone(), false)
+    {
+        let top = lines.document_line(line);
+        start = top.min(max_offset);
+        end = (start + output_rows).min(total);
+        let offset = total - end;
+        if offset != scroll_from_bottom {
+            revealed_scroll = Some(offset);
+        }
+        // Keep the original reading position when a wider row includes text before it.
+        if start == top {
+            reading_source = Some(TranscriptSourcePoint {
+                revision: rendered.source_revision,
+                start: source.start,
+                end: source.end,
+            });
+        }
+    }
     // A reveal brings the focused card's first row into the window once. The frame reports the
     // offset it settled on and the frame loop adopts it and drops the reveal, so the wheel and the
     // scrollbar move the window freely afterwards instead of being pulled back to the card.
-    let mut revealed_scroll = None;
     if app.reveal_focused_tool_detail
         && matches!(scroll, TranscriptScroll::Transcript)
         && let Some(focused_line) = rendered
@@ -497,6 +521,7 @@ pub(crate) fn draw_transcript_lines(
         if focused_line < start || focused_line >= end {
             start = focused_line;
             end = (start + output_rows).min(total);
+            reading_source = None;
         }
         revealed_scroll = Some(total.saturating_sub(end));
     }
@@ -519,14 +544,49 @@ pub(crate) fn draw_transcript_lines(
             .min(total.saturating_sub(output_rows));
         end = (start + output_rows).min(total);
         revealed_scroll = Some(total.saturating_sub(end));
+        reading_source = None;
     }
     let mut hits = TranscriptHitRows {
         revealed_scroll,
         ..TranscriptHitRows::default()
     };
+    if let Some(rendered) = rendered {
+        hits.transcript.source_revision = Some(rendered.source_revision);
+        if scroll == TranscriptScroll::Transcript && end < total {
+            hits.transcript.reading_source = reading_source
+                .or_else(|| rendered.reading_source_at(start.checked_sub(lines.prefix.len())?));
+        }
+    }
+    if selectable {
+        hits.transcript.first_row = transcript_start.min(usize::from(u16::MAX)) as u16;
+        hits.transcript.first_line = start;
+        hits.transcript.prefix_rows = lines.prefix.len();
+        hits.transcript.left_pad = left_pad.min(usize::from(u16::MAX)) as u16;
+        hits.transcript.width = column_width
+            .saturating_sub(left_pad.saturating_mul(2))
+            .min(usize::from(u16::MAX)) as u16;
+    }
     let selection = app
         .transcript_selection
         .filter(|_| selectable)
+        .and_then(|selection| {
+            if selection.source.iter().all(Option::is_none) {
+                return Some(selection);
+            }
+            let projected = rendered.and_then(|rendered| {
+                rendered.project_selection(
+                    &app.transcript,
+                    selection,
+                    lines.prefix.len(),
+                    window
+                        .viewport_offset
+                        .0
+                        .saturating_add(hits.transcript.left_pad),
+                )
+            });
+            hits.transcript.projected_selection = projected;
+            projected
+        })
         .map(|mut selection| {
             // Mouse hits use screen columns, but the highlight is painted inside the viewport.
             for cell in [&mut selection.anchor, &mut selection.cursor] {
@@ -557,15 +617,6 @@ pub(crate) fn draw_transcript_lines(
         .filter(|search| !search.matches.is_empty())
         .map(|search| visible_search_highlights(search, start, end));
     let mut search_highlight = 0usize;
-    if selectable {
-        hits.transcript.first_row = transcript_start.min(usize::from(u16::MAX)) as u16;
-        hits.transcript.first_line = start;
-        hits.transcript.prefix_rows = lines.prefix.len();
-        hits.transcript.left_pad = left_pad.min(usize::from(u16::MAX)) as u16;
-        hits.transcript.width = column_width
-            .saturating_sub(left_pad.saturating_mul(2))
-            .min(usize::from(u16::MAX)) as u16;
-    }
     if let Some(rendered) = rendered {
         // A prompt jump walks the whole document, not just the rows this window painted, so a
         // prompt above or below the window is still reachable. The band paints every row of a
@@ -663,7 +714,7 @@ pub(crate) fn draw_transcript_lines(
             .map(|viewport| (selection, viewport))
     });
     let visible = end.saturating_sub(start).min(output_rows);
-    if selectable && scroll_from_bottom > 0 && visible > 0 {
+    if selectable && end < total && visible > 0 {
         hits.jump_to_latest_row = Some(transcript_start + visible - 1);
     }
     let mut row = 0;

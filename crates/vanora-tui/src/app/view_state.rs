@@ -534,6 +534,7 @@ impl App {
     pub(crate) fn follow_output(&mut self) {
         self.scroll_from_bottom = 0;
         self.transcript_frozen_row = None;
+        self.transcript_reading_source = None;
     }
 
     pub(crate) fn append_transcript_notice(&mut self, foreground: &'static str, message: String) {
@@ -584,6 +585,7 @@ impl App {
     /// under the reader never moves.
     pub(crate) fn freeze_transcript_scroll(&mut self) {
         self.transcript_frozen_row = Some(self.transcript_top_row());
+        self.transcript_reading_source = None;
     }
 
     /// Freezes the window when the reader stepped away from the end, and follows the output again
@@ -591,6 +593,7 @@ impl App {
     pub(crate) fn freeze_while_away_from_bottom(&mut self) {
         if self.scroll_from_bottom == 0 {
             self.transcript_frozen_row = None;
+            self.transcript_reading_source = None;
         } else {
             self.freeze_transcript_scroll();
         }
@@ -608,6 +611,11 @@ impl App {
         // the anchor is a new position, including a reset to follow the end.
         self.transcript_frozen_row
             .filter(|&row| self.scroll_from_bottom != 0 && row == self.transcript_top_row())
+    }
+
+    pub(crate) fn frozen_transcript_source(&self) -> Option<TranscriptSourcePoint> {
+        self.frozen_transcript_top()?;
+        self.transcript_reading_source
     }
 
     /// Resolves the window against this frame's document length and viewport before painting.

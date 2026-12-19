@@ -48,8 +48,7 @@ pub(crate) struct DrawnRows {
     pub(crate) user_prompt_rows: Vec<usize>,
     /// A selection that a frame had to drop because its window or overlay changed.
     pub(crate) selection_expired: bool,
-    /// The scroll offset a pending reveal of the focused tool card settled on, for the frame loop
-    /// to adopt; see [`TranscriptHitRows::revealed_scroll`].
+    /// The scroll offset the frame chose for a moved reading position or a card reveal.
     pub(crate) revealed_scroll: Option<usize>,
     /// The screen rows of every tool card the frame painted.
     pub(crate) tool_cards: Vec<ToolCardHit>,
@@ -330,8 +329,7 @@ pub(crate) struct TranscriptHitRows {
     pub(crate) user_prompts: Vec<usize>,
     /// A selection that a frame had to drop because its window or overlay changed.
     pub(crate) selection_expired: bool,
-    /// The scroll offset a pending reveal of the focused tool card settled on. The frame loop
-    /// adopts it and drops the reveal, so the reveal moves the window once instead of pinning it.
+    /// The scroll offset the frame chose for a moved reading position or a card reveal.
     pub(crate) revealed_scroll: Option<usize>,
     /// The screen rows of every tool card the window painted.
     pub(crate) tool_cards: Vec<ToolCardHit>,
@@ -512,6 +510,7 @@ pub(crate) struct TranscriptSelection {
     /// selects a word or row, so a click without movement keeps its tool/thinking toggle
     /// behaviour.
     pub(crate) dragged: bool,
+    pub(crate) source: [Option<TranscriptSourcePoint>; 2],
 }
 
 impl TranscriptSelection {
@@ -595,6 +594,10 @@ pub(crate) struct TranscriptRows {
     /// The plain text of every document row, set while a selection needs to copy rows outside the
     /// painted window.
     pub(crate) document: Option<TranscriptText>,
+    /// Source revision of the cached body this window painted.
+    pub(crate) source_revision: Option<SourceRevision>,
+    pub(crate) projected_selection: Option<TranscriptSelection>,
+    pub(crate) reading_source: Option<TranscriptSourcePoint>,
     /// The scrollbar the window drew beside its rows, when a press can drag it.
     pub(crate) scrollbar: Option<TranscriptScrollbar>,
 }
@@ -780,6 +783,13 @@ impl TranscriptRows {
     /// rows outside the painted window still copies from the document. The window rows stand in
     /// for a press and release that both land before the first frame with that selection.
     pub(crate) fn selected_text(&self, selection: &TranscriptSelection) -> Option<String> {
+        let selection = self
+            .projected_selection
+            .as_ref()
+            .filter(|projected| {
+                projected.source == selection.source && selection.source.iter().any(Option::is_some)
+            })
+            .unwrap_or(selection);
         match &self.document {
             Some(document) => self.selected_document_text(selection, document),
             None => self.selected_window_text(selection),

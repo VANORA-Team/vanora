@@ -85,10 +85,23 @@ pub(crate) fn after_frame(
     rows: &mut DrawnRows,
     painted: &mut PaintedScroll,
 ) -> bool {
-    // The frame dropped a selection whose overlay took the rows away.
+    // Use the selection that the frame projected onto the current layout.
     if rows.selection_expired {
         app.transcript_selection = None;
         app.transcript_autoscroll = None;
+    } else if let Some(mut selection) = rows.transcript.projected_selection {
+        // Bring both ends to the same revision before the next drag can update one of them.
+        for point in selection.source.iter_mut().flatten() {
+            if let Some(range) = app
+                .transcript
+                .resolve_source(point.revision, point.start..point.end)
+            {
+                point.start = range.start;
+                point.end = range.end;
+                point.revision = app.transcript.source_revision();
+            }
+        }
+        app.transcript_selection = Some(selection);
     }
     // The agent tab has its own viewport. Its shorter history must not clamp the session's
     // scroll position when the reader switches back.
@@ -102,6 +115,9 @@ pub(crate) fn after_frame(
         app.scroll_from_bottom = offset.min(top);
         app.reveal_focused_tool_detail = false;
         app.freeze_while_away_from_bottom();
+    }
+    if rows.transcript.source_revision.is_some() {
+        app.transcript_reading_source = rows.transcript.reading_source;
     }
     app.card_anchor = None;
     app.last_tool_cards = rows.tool_cards.clone();

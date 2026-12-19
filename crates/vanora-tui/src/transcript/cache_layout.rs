@@ -579,6 +579,7 @@ pub(crate) struct TranscriptRenderRequest<'a> {
 
 /// Borrowed view over the cached, already wrapped transcript lines.
 pub(crate) struct RenderedTranscript<'a> {
+    pub(crate) source_revision: SourceRevision,
     pub(crate) blocks: &'a [CachedBlock],
     pub(crate) line_starts: &'a [usize],
     /// The visible text of every cached row, indexed by transcript line.

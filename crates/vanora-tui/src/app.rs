@@ -371,6 +371,8 @@ pub(crate) struct App {
     /// keeps its `scrollTop` the same way and only clamps it to the new maximum, which is what
     /// keeps a scrolled-up reader from jittering as deltas land.
     pub(crate) transcript_frozen_row: Option<usize>,
+    /// Source at the top of the frozen window when the row has a source mapping.
+    pub(crate) transcript_reading_source: Option<TranscriptSourcePoint>,
     /// The transcript rows the last painted frame had room for, which is what a page step
     /// scrolls by.
     pub(crate) transcript_rows: usize,
@@ -799,6 +801,7 @@ impl App {
             show_streaming_tool_details: false,
             scroll_from_bottom: 0,
             transcript_frozen_row: None,
+            transcript_reading_source: None,
             transcript_rows: 10,
             transcript_selection: None,
             prompt_selection: None,

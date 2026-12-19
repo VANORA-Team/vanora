@@ -102,6 +102,10 @@ pub(crate) fn transcript_press_selection(
         anchor,
         cursor,
         dragged,
+        source: [
+            app.transcript.source_at(rows, anchor),
+            app.transcript.source_at(rows, cursor),
+        ],
     }
 }
 
@@ -241,6 +245,7 @@ pub(crate) fn apply_transcript_mouse_drag(
         return false;
     };
     selection.cursor = cell;
+    selection.source[1] = app.transcript.source_at(rows, cell);
     selection.dragged = true;
     // A drag ends the click sequence, so the release that follows cannot count as another click.
     app.transcript_last_click = None;
@@ -337,11 +342,13 @@ pub(crate) fn advance_transcript_autoscroll(
         document_rows.saturating_sub(next).saturating_sub(1)
     };
     let column = rows.column(document_row, state.column);
+    let cursor = TranscriptCell {
+        document_row,
+        column,
+    };
     app.transcript_selection = Some(TranscriptSelection {
-        cursor: TranscriptCell {
-            document_row,
-            column,
-        },
+        cursor,
+        source: [selection.source[0], app.transcript.source_at(rows, cursor)],
         dragged: true,
         ..selection
     });

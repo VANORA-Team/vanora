@@ -267,6 +267,7 @@ fn mouse_event(kind: MouseEventKind, row: u16, column: u16) -> MouseEvent {
 
 fn drag_selection(anchor: (usize, u16), cursor: (usize, u16)) -> TranscriptSelection {
     TranscriptSelection {
+        source: [None, None],
         anchor: TranscriptCell {
             document_row: anchor.0,
             column: anchor.1,

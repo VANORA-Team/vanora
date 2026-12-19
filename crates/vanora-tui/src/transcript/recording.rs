@@ -52,16 +52,16 @@ impl Transcript {
         for notice in &mut self.stream_notices {
             notice.offset = notice.offset.min(len);
         }
+        let removed = len..self.text.len();
         self.text.truncate(len);
-        self.note_text_rewrite(len);
+        self.note_text_rewrite(removed, 0);
     }
 
     /// Replaces an already escaped piece and reopens the affected render blocks.
     pub(crate) fn replace_escaped_text(&mut self, range: std::ops::Range<usize>, value: &str) {
-        let start = range.start;
         self.shift_notices(range.clone(), value.len());
-        self.text.replace_range(range, value);
-        self.note_text_rewrite(start);
+        self.text.replace_range(range.clone(), value);
+        self.note_text_rewrite(range, value.len());
     }
 
     /// Moves the notices past `range` the way the text around them moved.
@@ -80,8 +80,14 @@ impl Transcript {
         }
     }
 
-    fn note_text_rewrite(&mut self, len: usize) {
+    pub(super) fn note_text_rewrite(&mut self, removed: std::ops::Range<usize>, inserted: usize) {
+        let len = removed.start;
         self.note_text_change();
+        self.source_edits.push(SourceEdit {
+            revision: self.text_revision,
+            removed,
+            inserted,
+        });
         let cut = self
             .truncated_to
             .get()
@@ -932,7 +938,7 @@ impl Transcript {
             .min(MAX_TRANSCRIPT_IMAGE_PREVIEWS);
         self.shift_notices(insert_at..insert_at, history_text.len());
         self.text.insert_str(insert_at, &history_text);
-        self.note_text_change();
+        self.note_text_rewrite(insert_at..insert_at, history_text.len());
         self.drop_render_cache();
         self.rebuild_tool_order();
         anchor

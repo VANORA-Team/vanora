@@ -94,6 +94,7 @@ impl Transcript {
         let cache = self.layout.borrow();
         let cache = cache.as_ref().expect("render cache was refreshed");
         f(&RenderedTranscript {
+            source_revision: self.source_revision(),
             blocks: &cache.blocks,
             line_starts: &cache.line_starts,
             plain: &cache.plain,
@@ -691,6 +692,7 @@ impl Transcript {
         {
             return;
         }
+        let original_len = self.text.len();
         for index in 0..self.inline_previews.len() {
             let marker = transcript_image_marker(index);
             self.text = self.text.replace(&marker, "");
@@ -704,7 +706,9 @@ impl Transcript {
             detail.image_previews.clear();
         }
         self.image_preview_count = 0;
-        self.note_text_change();
+        if original_len != self.text.len() {
+            self.note_text_rewrite(0..original_len, self.text.len());
+        }
         // A card can paint the previews of its own result, and no detail revision reports their
         // removal, so the rendered rows are dropped instead of rebuilt from the cache.
         self.drop_render_cache();

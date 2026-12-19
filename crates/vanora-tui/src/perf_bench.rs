@@ -225,6 +225,7 @@ fn perf_bench_frames() {
 
     let bottom = tabs[0].app.document_rows.saturating_sub(5);
     tabs[0].app.transcript_selection = Some(TranscriptSelection {
+        source: [None, None],
         anchor: TranscriptCell {
             document_row: bottom.saturating_sub(10),
             column: 0,
