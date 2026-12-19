@@ -117,6 +117,9 @@ pub(super) fn mark_markdown_copy(
             .map(|chunk| chunk[0].bytes.start..chunk[chunk.len() - 1].bytes.end)
             .peekable();
         let spans = std::mem::take(&mut line.spans);
+        // The SDK usually separates decorations from text already. Reserve room for those
+        // spans without leaving geometric growth slack in every cached code row.
+        line.spans.reserve_exact(spans.len());
         let mut offset = 0;
         for mut span in spans {
             let end = offset + span.content.len();

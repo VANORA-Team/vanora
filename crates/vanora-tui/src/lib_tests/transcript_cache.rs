@@ -1434,6 +1434,23 @@ fn a_streamed_fence_settles_line_by_line_and_renders_like_one_parse() {
         cached_rows(&whole, 40),
         "a fence streamed line by line renders like parsing the text once"
     );
+
+    let toggled_thinking = HashSet::new();
+    let toggled_cards = HashSet::new();
+    let request = toggle_request(&expanded, &toggled_thinking, &toggled_cards, false, 160);
+    whole.with_rendered(&request, |rendered| {
+        let body = (0..rendered.line_count())
+            .map(|index| rendered.line(index))
+            .filter(|line| line_text(line).contains("fn step_"))
+            .collect::<Vec<_>>();
+        assert_eq!(body.len(), 6);
+        let used = body.iter().map(|line| line.spans.len()).sum::<usize>();
+        let reserved = body.iter().map(|line| line.spans.capacity()).sum::<usize>();
+        assert_eq!(
+            reserved, used,
+            "unwrapped code rows retain only their styled spans"
+        );
+    });
 }
 
 fn toggle_request<'a>(
