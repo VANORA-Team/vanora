@@ -748,6 +748,21 @@ impl SessionMode {
                         config = config.with_preferred_model(provider, model).await?;
                     }
                 }
+                // A saved selection that the catalog no longer offers would be
+                // resolved again on every start. Rewrite it here, where both the
+                // available models and the resolved selection are known.
+                let available: Vec<(&str, &str)> = local
+                    .model_autocomplete_items
+                    .iter()
+                    .filter_map(|item| default_model_identity(&item.value))
+                    .map(|(provider, model)| (provider.unwrap_or_default(), model))
+                    .collect();
+                let repaired = vanora_core::runtime::repair_saved_model_references_at(
+                    &crate::theme::settings_path(),
+                    &available,
+                    (config.provider.id(), &config.model),
+                )
+                .unwrap_or_default();
                 let changed =
                     config.provider.id() != local.provider.id() || config.model != local.model;
                 let mut params = NewTabParams {
@@ -768,6 +783,12 @@ impl SessionMode {
                     let mut tab = Tab::new(params);
                     if let Some(info) = info {
                         tab.app.update_model_info(&info);
+                    }
+                    for (saved, resolved) in repaired {
+                        tab.app.append_transcript_notice(
+                            "warning",
+                            format!("Saved model {saved} is no longer available; using {resolved}"),
+                        );
                     }
                     return Ok(tab);
                 }
