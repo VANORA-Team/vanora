@@ -386,17 +386,24 @@ impl LineEditor {
     }
 }
 
-/// A run of one transcript row's non-whitespace text: the bytes `text_start..text_end` of the
-/// search corpus map to the display columns `start..end` of `row`.
+/// A run of graphemes on one row with the same byte length and display width.
+/// A long run, such as a tool card's border, needs only one source mapping.
 struct SearchSpan {
     text_start: usize,
     text_end: usize,
     row: usize,
-    start: usize,
-    end: usize,
-    /// Whether one byte of the run is one display column, so a byte offset inside it maps to a
-    /// column; a wide grapheme would otherwise have to highlight its whole cell.
-    linear_columns: bool,
+    column: usize,
+    byte_stride: usize,
+    column_stride: usize,
+}
+
+impl SearchSpan {
+    /// Round a match that starts or ends inside a grapheme out to its whole cell.
+    fn match_columns(&self, start: usize, end: usize) -> std::ops::Range<usize> {
+        let first = (start.max(self.text_start) - self.text_start) / self.byte_stride;
+        let last = (end.min(self.text_end) - self.text_start).div_ceil(self.byte_stride);
+        self.column + first * self.column_stride..self.column + last * self.column_stride
+    }
 }
 
 /// The searchable text of the transcript and where each byte of it came from.
@@ -457,7 +464,7 @@ fn build_search_corpus<'a>(lines: impl Iterator<Item = &'a str>) -> SearchCorpus
             let mut index = 0usize;
             while index < bytes.len() {
                 if bytes[index] == b' ' {
-                    close_search_run(&mut spans, &text, &mut run, row, index);
+                    close_search_run(&mut spans, &text, &mut run, row);
                     if !text.is_empty() {
                         pending_separator = true;
                     }
@@ -478,7 +485,7 @@ fn build_search_corpus<'a>(lines: impl Iterator<Item = &'a str>) -> SearchCorpus
                 text.push_str(&line[index..end]);
                 index = end;
             }
-            close_search_run(&mut spans, &text, &mut run, row, bytes.len());
+            close_search_run(&mut spans, &text, &mut run, row);
             if !text.is_empty() {
                 pending_separator = true;
             }
@@ -487,7 +494,7 @@ fn build_search_corpus<'a>(lines: impl Iterator<Item = &'a str>) -> SearchCorpus
         for grapheme in line.graphemes(true) {
             let width = grapheme_width(grapheme);
             if grapheme.chars().all(char::is_whitespace) {
-                close_search_run(&mut spans, &text, &mut run, row, column);
+                close_search_run(&mut spans, &text, &mut run, row);
                 if !text.is_empty() {
                     pending_separator = true;
                 }
@@ -504,21 +511,31 @@ fn build_search_corpus<'a>(lines: impl Iterator<Item = &'a str>) -> SearchCorpus
                 }
                 text.push_str(grapheme);
             } else {
-                close_search_run(&mut spans, &text, &mut run, row, column);
+                close_search_run(&mut spans, &text, &mut run, row);
                 let text_start = text.len();
                 text.push_str(grapheme);
-                spans.push(SearchSpan {
-                    text_start,
-                    text_end: text.len(),
-                    row,
-                    start: column,
-                    end: column + width,
-                    linear_columns: grapheme.len() == width,
-                });
+                let byte_stride = grapheme.len();
+                if let Some(last) = spans.last_mut()
+                    && last.row == row
+                    && last.text_end == text_start
+                    && last.byte_stride == byte_stride
+                    && last.column_stride == width
+                {
+                    last.text_end = text.len();
+                } else {
+                    spans.push(SearchSpan {
+                        text_start,
+                        text_end: text.len(),
+                        row,
+                        column,
+                        byte_stride,
+                        column_stride: width,
+                    });
+                }
             }
             column += width;
         }
-        close_search_run(&mut spans, &text, &mut run, row, column);
+        close_search_run(&mut spans, &text, &mut run, row);
         if !text.is_empty() {
             pending_separator = true;
         }
@@ -560,24 +577,23 @@ impl SearchCorpus {
     }
 }
 
-/// Closes the current run of one-byte graphemes as one span that ends at display column `end`.
+/// Closes the current run of single-byte, single-column graphemes.
 fn close_search_run(
     spans: &mut Vec<SearchSpan>,
     text: &str,
     run: &mut Option<(usize, usize)>,
     row: usize,
-    end: usize,
 ) {
-    let Some((text_start, start)) = run.take() else {
+    let Some((text_start, column)) = run.take() else {
         return;
     };
     spans.push(SearchSpan {
         text_start,
         text_end: text.len(),
         row,
-        start,
-        end,
-        linear_columns: true,
+        column,
+        byte_stride: 1,
+        column_stride: 1,
     });
 }
 
@@ -619,26 +635,17 @@ fn search_corpus_from(
             if span.text_end <= start {
                 continue;
             }
-            let start_column = if span.linear_columns {
-                span.start + (start.max(span.text_start) - span.text_start)
-            } else {
-                span.start
-            };
-            let end_column = if span.linear_columns {
-                span.start + (end.min(span.text_end) - span.text_start)
-            } else {
-                span.end
-            };
+            let columns = span.match_columns(start, end);
             if let Some(previous) = segments.last_mut()
                 && previous.row == span.row
-                && start_column <= previous.end
+                && columns.start <= previous.end
             {
-                previous.end = previous.end.max(end_column);
+                previous.end = previous.end.max(columns.end);
             } else {
                 segments.push(SearchSegment {
                     row: span.row,
-                    start: start_column,
-                    end: end_column,
+                    start: columns.start,
+                    end: columns.end,
                 });
             }
         }
@@ -5442,6 +5449,56 @@ mod search_corpus_tests {
         let corpus = corpus(&["\u{212a}elvin kelvin KELVIN"]);
         assert_eq!(corpus.kelvin_signs, 1);
         assert_eq!(find_search_corpus_matches(&corpus, "kelvin").len(), 3);
+    }
+
+    #[test]
+    fn searching_wide_tool_cards_keeps_a_compact_index() {
+        crate::widgets::init_test_theme();
+        let mut tab = crate::widgets::equivalence::test_tab(0, "search", RunState::Editing);
+        for index in 0..32 {
+            let id = format!("call-{index}");
+            tab.app.transcript.record_tool_start(
+                id.clone(),
+                "bash".to_owned(),
+                json!({"command": "echo output"}),
+            );
+            tab.app.transcript.record_tool_end(
+                &id,
+                "界界界 a\u{301}b\u{301}c\u{301}".to_owned(),
+                false,
+                None,
+                None,
+            );
+        }
+        open_transcript_search(&mut tab.app, "\u{301}B");
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(160, 30)).unwrap();
+        let mut frame = terminal.get_frame();
+        let mut rows = draw(
+            &tab.app,
+            std::slice::from_ref(&tab),
+            0,
+            &mut frame,
+            ImageProtocol::Off,
+        );
+        conversation::after_frame(&mut tab.app, &mut rows, &mut Default::default());
+
+        let search = tab.app.search.as_ref().unwrap();
+        assert_eq!(search.matches.len(), 32);
+        for found in &search.matches {
+            let [segment] = found.segments.as_slice() else {
+                panic!("expected one highlight, got {:?}", found.segments);
+            };
+            // The rail, the three wide glyphs and the space take nine columns.
+            // A query starting and ending inside graphemes highlights both whole cells.
+            assert_eq!(segment.start..segment.end, 9..11);
+        }
+        let corpus = &search.corpus.as_ref().unwrap().corpus;
+        let geometry_bytes = corpus.spans.capacity() * std::mem::size_of::<SearchSpan>();
+        assert!(
+            geometry_bytes <= 2 * corpus.text.len(),
+            "{} bytes of search text retained {geometry_bytes} bytes of geometry",
+            corpus.text.len(),
+        );
     }
 
     fn search_for(app: &mut App, query: &str) -> usize {
