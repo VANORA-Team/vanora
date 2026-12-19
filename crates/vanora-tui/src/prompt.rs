@@ -245,50 +245,20 @@ fn prompt_grapheme_width(grapheme: &str) -> usize {
 }
 
 pub(crate) fn layout_prompt_input(prompt: &str, cursor: usize, width: usize) -> PromptLayout {
-    let width = width.max(1);
-    let graphemes = prompt.graphemes(true).collect::<Vec<_>>();
-    let cursor = cursor.min(graphemes.len());
-    let mut lines = vec![String::new()];
-    let mut line_width = 0usize;
-    let mut cursor_positions = Vec::with_capacity(graphemes.len() + 1);
+    use vanora_tui_sdk::editor::{EditorLayout, FullWidthCaret};
 
-    for grapheme in graphemes.iter().copied() {
-        if grapheme == "\n" {
-            cursor_positions.push(if line_width >= width {
-                (lines.len(), 0)
-            } else {
-                (lines.len() - 1, line_width)
-            });
-            lines.push(String::new());
-            line_width = 0;
-            continue;
-        }
-
-        let grapheme_width = prompt_grapheme_width(grapheme);
-        if line_width > 0 && line_width.saturating_add(grapheme_width) > width {
-            lines.push(String::new());
-            line_width = 0;
-        }
-        cursor_positions.push((lines.len() - 1, line_width));
-        lines
-            .last_mut()
-            .expect("prompt layout has an input line")
-            .push_str(grapheme);
-        line_width = line_width.saturating_add(grapheme_width);
-    }
-
-    if line_width >= width {
-        lines.push(String::new());
-        cursor_positions.push((lines.len() - 1, 0));
-    } else {
-        cursor_positions.push((lines.len() - 1, line_width));
-    }
-    let (cursor_row, cursor_column) = cursor_positions[cursor];
+    let layout = EditorLayout::with_grapheme_width(
+        prompt,
+        width,
+        FullWidthCaret::NextRow,
+        prompt_grapheme_width,
+    );
+    let (cursor_row, cursor_column) = layout.caret_position(cursor);
     PromptLayout {
-        lines,
+        lines: layout.lines().map(str::to_owned).collect(),
         cursor_row,
         cursor_column,
-        cursor_positions,
+        cursor_positions: layout.into_cursor_positions(),
     }
 }
 
