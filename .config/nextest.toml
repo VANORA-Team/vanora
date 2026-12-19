@@ -1,0 +1,34 @@
+# Nextest configuration for local development and CI.
+# https://nexte.st/docs/configuration/
+
+[test-groups]
+# CLI, daemon, PTY, and bridge integration suites spawn loopback servers and child `vanora`
+# binaries. Cap their concurrency to avoid port, PTY, and CPU contention while unit tests fan out.
+heavy-integration = { max-threads = 4 }
+
+[profile.default]
+failure-output = "immediate"
+status-level = "pass"
+final-status-level = "flaky"
+slow-timeout = { period = "15s", terminate-after = 8 }
+
+[[profile.default.overrides]]
+filter = 'package(vanora) & kind(test)'
+test-group = "heavy-integration"
+slow-timeout = { period = "30s", terminate-after = 6 }
+
+[[profile.default.overrides]]
+filter = 'package(vanora-core) & kind(test)'
+slow-timeout = { period = "30s", terminate-after = 6 }
+
+[profile.fast]
+failure-output = "immediate"
+status-level = "fail"
+final-status-level = "fail"
+slow-timeout = { period = "10s", terminate-after = 6 }
+
+[profile.ci]
+fail-fast = false
+failure-output = "immediate-final"
+status-level = "pass"
+final-status-level = "fail"

@@ -1,0 +1,61 @@
+# Interactive background checker and test runner configuration.
+# https://dystroy.org/bacon/
+
+default_job = "check"
+env.CARGO_TERM_COLOR = "always"
+
+[jobs.check]
+command = ["cargo", "check", "--workspace", "--locked"]
+need_stdout = false
+on_change_strategy = "kill_then_restart"
+
+[jobs.headless]
+command = ["cargo", "check", "-p", "vanora", "--no-default-features", "--locked"]
+need_stdout = false
+on_change_strategy = "kill_then_restart"
+
+[jobs.clippy]
+command = ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"]
+need_stdout = false
+on_change_strategy = "kill_then_restart"
+
+[jobs.test-fast]
+command = ["python3", "scripts/test.py", "--fast", "--color", "always"]
+need_stdout = true
+allow_warnings = true
+
+[jobs.test-affected]
+command = ["python3", "scripts/test.py", "--affected", "--color", "always"]
+need_stdout = true
+allow_warnings = true
+
+[jobs.nextest-lib]
+command = [
+    "cargo", "nextest", "run",
+    "--workspace", "--locked", "--lib",
+    "--color", "always",
+    "--failure-output", "immediate",
+]
+need_stdout = true
+allow_warnings = true
+analyzer = "nextest"
+
+[jobs.nextest-all]
+command = [
+    "cargo", "nextest", "run",
+    "--workspace", "--locked",
+    "--color", "always",
+    "--failure-output", "immediate",
+]
+need_stdout = true
+allow_warnings = true
+analyzer = "nextest"
+
+[keybindings]
+c = "job:check"
+h = "job:headless"
+l = "job:clippy"
+t = "job:test-fast"
+a = "job:test-affected"
+n = "job:nextest-lib"
+f = "job:nextest-all"
