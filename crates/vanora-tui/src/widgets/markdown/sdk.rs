@@ -29,8 +29,11 @@ pub(crate) fn style() -> MarkdownStyle {
         strong: theme::fg("text").add_modifier(Modifier::BOLD),
         strike: theme::fg("mdQuote").add_modifier(Modifier::CROSSED_OUT),
         code: theme::fg("mdCode"),
-        quote: theme::fg("mdQuote"),
+        quote: theme::fg("mdQuote").add_modifier(Modifier::ITALIC),
         marker: theme::fg("mdListBullet"),
+        quote_marker: theme::fg("mdQuoteBorder"),
+        table_border: theme::fg("mdCodeBlockBorder"),
+        table_header: theme::fg("text").add_modifier(Modifier::BOLD),
     }
 }
 
@@ -98,6 +101,7 @@ pub(crate) fn lines(text: &str, width: usize) -> Vec<Line<'static>> {
             bullet: '-',
             hyperlinks: crate::terminal_supports_hyperlinks(),
             table: TableStyle::Box,
+            ..MarkdownOptions::default()
         },
     )
     .lines
@@ -105,7 +109,24 @@ pub(crate) fn lines(text: &str, width: usize) -> Vec<Line<'static>> {
 
 /// One streamed segment: rows, the lines it consumed, and whether a late
 /// reference definition means the earlier rows have to render again.
-#[allow(dead_code)] // The transcript adopts it once the rows match the old path.
+/// The choices the transcript will make: it wraps the rows itself, keeps the
+/// heading markers the author wrote, and repeats a quote's bar.
+#[allow(dead_code)] // Waits for the transcript rows to match the old path.
+pub(crate) fn transcript_options() -> MarkdownOptions {
+    MarkdownOptions {
+        bullet: '-',
+        hyperlinks: crate::terminal_supports_hyperlinks(),
+        table: TableStyle::Box,
+        wrap: false,
+        heading_markers: true,
+        quote_rail: true,
+        quote_wrap: true,
+        list_wrap: true,
+    }
+}
+
+/// One streamed transcript segment typeset by Teahouse.
+#[allow(dead_code)] // Kept for the transcript parity work.
 pub(crate) fn stateful(
     text: &str,
     width: usize,
@@ -121,11 +142,7 @@ pub(crate) fn stateful(
         u16::try_from(width.max(1)).unwrap_or(u16::MAX),
         &style(),
         &fences,
-        MarkdownOptions {
-            bullet: '-',
-            hyperlinks: crate::terminal_supports_hyperlinks(),
-            table: TableStyle::Box,
-        },
+        transcript_options(),
         state,
         stop_at_cut,
     )

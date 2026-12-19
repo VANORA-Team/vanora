@@ -108,7 +108,11 @@ fn a_document_streamed_segment_by_segment_renders_like_one_render() {
     init_test_theme();
     let sample = "# Heading\n\nA paragraph with **strong**, *emphasis*, `code` and a [link](https://example.com/page).\n\n- first item\n- second item with enough words to wrap at a narrow width\n\n> a quote\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn main() {\n    let x = 1;\n}\n```\n\n[docs]: https://example.com/docs\n\nSee [the docs][docs].\n";
     for width in [40_usize, 80] {
-        let whole: Vec<Line<'static>> = sdk::lines(sample, width)
+        // Both sides use the adapter's streamed options, so the comparison is
+        // about the segmentation, not about two different option sets.
+        let mut whole_state = MarkdownState::default();
+        let whole: Vec<Line<'static>> = sdk::stateful(sample, width, &mut whole_state, false)
+            .lines
             .iter()
             .map(without_hyperlinks)
             .collect();
