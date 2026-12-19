@@ -133,6 +133,29 @@ fn collapsed_edit_preview_marks_removed_and_added_lines() {
 }
 
 #[test]
+fn copying_a_wrapped_edit_preview_keeps_the_logical_diff_line() {
+    init_test_theme();
+    let detail = running(tool_detail(
+        "edit",
+        json!({
+            "path": "notes.txt",
+            "oldText": "",
+            "newText": "\x1b[31mnew words keep wrapping past the edge"
+        }),
+    ));
+    let width = 24;
+    let card = render(&detail, false, false, width, None, "Ctrl+O");
+    assert!(card.iter().all(|row| text::line_width(row) <= width));
+
+    let rows = card.iter().map(text::copy_row_text).collect::<Vec<_>>();
+    let copied = text::copied_text(rows.iter().map(|row| (row.as_str(), row.clone())));
+    assert_eq!(
+        copied.trim_end(),
+        "edit notes.txt\n+new words keep wrapping past the edge"
+    );
+}
+
+#[test]
 fn expanded_read_card_shows_the_whole_highlighted_output() {
     init_test_theme();
     let body = format!(

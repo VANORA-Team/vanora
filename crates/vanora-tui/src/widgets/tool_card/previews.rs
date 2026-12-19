@@ -11,6 +11,7 @@ use crate::{
     widgets::{markdown, plan, status_line::truncate_right, text},
 };
 use vanora_core::runtime::{SessionSearchHit, SessionSearchRole};
+use vanora_tui_sdk::diff::{self, DiffStyle};
 
 use super::{details::format_size, muted_row, styled_row};
 
@@ -343,18 +344,16 @@ pub(super) fn collapsed_edit_preview(input: &Value, tool_details_key: &str) -> V
     let Some((rows, hidden)) = edit_preview_rows(input) else {
         return Vec::new();
     };
+    let style = DiffStyle {
+        added: theme::fg("toolDiffAdded"),
+        removed: theme::fg("toolDiffRemoved"),
+        context: theme::fg("toolDiffContext"),
+        metadata: theme::fg("muted"),
+    };
     let mut lines = rows
         .into_iter()
         .map(|(marker, line)| {
-            let color = match marker {
-                '+' => "toolDiffAdded",
-                '-' => "toolDiffRemoved",
-                _ => "toolDiffContext",
-            };
-            text::line(vec![text::span(
-                theme::fg(color),
-                sanitize_terminal_text(&format!("{marker}{line}")),
-            )])
+            diff::line(sanitize_terminal_text(&format!("{marker}{line}")), &style)
         })
         .collect::<Vec<_>>();
     if hidden > 0 {
