@@ -99,8 +99,10 @@ configuration changes should be validated by their own means.
   the test. When moving or removing coverage, name the test that still
   verifies the contract.
 - Cover each contract once at the strongest boundary that exposes it. Use a
-  table for distinct behaviors. Avoid equivalent cases across inputs, layers,
-  providers, platforms, themes, text directions, and viewports.
+  table for distinct behaviors (`rstest` `#[rstest]` / `#[case]` and
+  `pretty_assertions` are available in `[dev-dependencies]` for table-driven
+  cases and structured diff output). Avoid equivalent cases across inputs,
+  layers, providers, platforms, themes, text directions, and viewports.
 - Skip tests of private helpers, internal call order or counts, intermediate
   state, source text, removed features, framework behavior, UI wording, and
   literal defaults. Avoid tests that just copy fixtures through constructors
@@ -122,23 +124,41 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo check -p vanora --no-default-features --locked
 ```
 
-- Run the affected tests, including any test you add or modify. Use
-  `cargo test --locked -p <crate> <filter>` to select a test or group of tests.
+- Run the affected tests, including any test you add or modify. Prefer
+  `python3 scripts/test.py --fast` (unit tests for directly modified crates) or
+  `python3 scripts/test.py` (`--affected`, unit and integration tests for
+  modified crates and reverse dependents); both use `cargo-nextest`
+  (`.config/nextest.toml`) when installed and fall back to `cargo test`. For
+  targeted filters, use `python3 scripts/test.py -p <crate> <filter>`,
+  `cargo nextest run --locked -p <crate> -E 'test(<filter>)'`, or
+  `cargo test --locked -p <crate> <filter>`.
+- Pass `--coverage` to `python3 scripts/test.py` when checking line coverage
+  with `cargo-llvm-cov`. For interactive watch-mode checks during local
+  editing, `bacon` (`bacon.toml`) exposes `check`, headless check, Clippy,
+  affected tests, and `nextest` shortcuts without running full suites on save.
 - Keep unit tests in their module or a sibling test module, and integration
-  tests under `crates/<crate>/tests/`. Use offline fixtures, such as the provider
-  in `crates/vanora/tests/local_sessions.rs`, for provider-dependent tests.
+  tests under `crates/<crate>/tests/`. Register new integration test modules in
+  the existing consolidated binaries (`crates/vanora-core/tests/server/main.rs`,
+  `crates/vanora-core/tests/runtime/main.rs`, and
+  `crates/vanora/tests/integration/main.rs`) instead of adding standalone
+  `tests/*.rs` binaries that re-link the runtime. Use offline fixtures, such as
+  the provider in `crates/vanora/tests/local_sessions.rs`, for
+  provider-dependent tests.
 - For TUI rendering changes, run
   `cargo test --release -p vanora-tui perf_bench -- --ignored --nocapture --test-threads=1`.
 - Use `python3 scripts/build-release.py` to verify the release binary.
 
 ### CI
 
-[CI](.github/workflows/ci.yml) tests the product workspace with
-`--workspace --locked`, checks example formatting and dependencies, and runs
-macOS and Windows integration tests. Each submodule runs its own checks and
-tests in its repository. CI treats Clippy warnings as errors.
-Run the full workspace test suite locally only when the scope of the change
-warrants it or the user explicitly requests it.
+[CI](.github/workflows/ci.yml) runs `Check` and `Test` in parallel: `Check`
+verifies workspace and example formatting, headless builds, Clippy, Wasm SDK
+packaging, and dependency audits, while `Test` runs the Linux workspace suite
+with `cargo nextest run --profile ci --workspace --locked` (plus doctests) and
+scoped macOS and Windows `--lib` OS test suites. Each submodule runs its own
+checks and tests in its repository. CI treats Clippy warnings as errors.
+Run the full workspace test suite locally (`python3 scripts/test.py --all`)
+only when the scope of the change warrants it or the user explicitly requests
+it.
 
 ## Git and reviews
 
