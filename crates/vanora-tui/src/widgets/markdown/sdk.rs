@@ -71,8 +71,8 @@ pub(crate) fn lines(text: &str, width: usize) -> Vec<Line<'static>> {
         &fences,
         MarkdownOptions {
             bullet: '-',
+            hyperlinks: crate::terminal_supports_hyperlinks(),
             table: TableStyle::Box,
-            ..MarkdownOptions::default()
         },
     )
     .lines
