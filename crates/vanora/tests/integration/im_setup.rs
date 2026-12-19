@@ -1,7 +1,6 @@
 //! The setup wizard's backend against fake platform APIs and the echo adapter.
 
-#[path = "fixtures/echo_adapter.rs"]
-mod echo_adapter;
+use crate::echo_adapter;
 
 use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
 

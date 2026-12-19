@@ -1,7 +1,6 @@
 //! Channel supervisor tests driven by the echo adapter.
 
-#[path = "fixtures/echo_adapter.rs"]
-mod echo_adapter;
+use crate::echo_adapter;
 
 use std::{collections::BTreeMap, time::Duration};
 

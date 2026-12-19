@@ -8,10 +8,6 @@ version.workspace = true
 default = ["tui"]
 tui = ["dep:vanora-tui"]
 
-[[test]]
-name = "tui_draft"
-required-features = ["tui"]
-
 [dependencies]
 agent-client-protocol.workspace = true
 agent-sandbox.workspace = true

@@ -1,7 +1,6 @@
 //! End-to-end bridge tests: real server, mock model, and the echo adapter.
 
-#[path = "fixtures/echo_adapter.rs"]
-mod echo_adapter;
+use crate::echo_adapter;
 
 use std::{
     collections::VecDeque,
