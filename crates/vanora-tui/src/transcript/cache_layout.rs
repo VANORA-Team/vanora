@@ -1,7 +1,7 @@
 //! Cached transcript blocks, the parse state and the wrapped transcript layout.
 
 use super::*;
-use std::ops::Range;
+use std::{ops::Range, sync::Weak};
 use vanora_tui_sdk::markdown::{RowMapping, SourceSpan};
 
 /// Where the block parser stands relative to the transcript's thinking runs.
@@ -424,12 +424,11 @@ pub(crate) struct TranscriptLayout {
 
 /// The visible text of the laid-out rows, one entry per row.
 ///
-/// An open search and a live selection read the text of the whole document on every frame, so it
-/// is kept between frames: an unchanged document is shared, and a changed one extracts the rows
-/// from the first block that changed onwards.
+/// A search or selection keeps the document text alive between frames. The layout only borrows
+/// that ownership so it can share an unchanged snapshot or extract just the rows that changed.
 #[derive(Default)]
 pub(crate) struct PlainRows {
-    rows: Arc<PlainRowSnapshot>,
+    rows: Weak<PlainRowSnapshot>,
     /// How many leading entries of `rows` still hold the text of the rows laid out now.
     pub(crate) valid: usize,
 }
@@ -776,18 +775,20 @@ impl RenderedTranscript<'_> {
     /// since a frame last asked for it.
     pub(crate) fn plain_rows(&self) -> Arc<PlainRowSnapshot> {
         let mut plain = self.plain.borrow_mut();
-        let rows = self.line_count();
-        if plain.valid < rows || plain.rows.len() != rows {
-            let valid = plain.valid.min(rows).min(plain.rows.len());
-            Arc::make_mut(&mut plain.rows).replace_tail(
+        let mut rows = plain.rows.upgrade().unwrap_or_default();
+        let count = self.line_count();
+        if plain.valid < count || rows.len() != count {
+            let valid = plain.valid.min(count).min(rows.len());
+            Arc::make_mut(&mut rows).replace_tail(
                 valid,
-                (valid..rows).map(|index| CopyRow {
+                (valid..count).map(|index| CopyRow {
                     text: widgets::text::copy_row_text(self.line(index)),
                     join: self.row_join(index).map(str::to_owned),
                 }),
             );
-            plain.valid = rows;
+            plain.valid = count;
         }
-        Arc::clone(&plain.rows)
+        plain.rows = Arc::downgrade(&rows);
+        rows
     }
 }

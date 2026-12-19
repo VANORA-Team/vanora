@@ -1137,3 +1137,42 @@ pub(crate) fn blank_preview_cells(frame: &mut Frame, area: Rect, offset: u16) {
         buffer[(column, row)].reset();
     }
 }
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn closing_search_releases_the_document_copy() {
+        crate::widgets::init_test_theme();
+        let mut tab = crate::widgets::equivalence::test_tab(0, "search", RunState::Editing);
+        tab.app.transcript.push_str("Earlier build output\n");
+        input::open_transcript_search(&mut tab.app, "build");
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut painted = conversation::PaintedScroll::default();
+        let paint = |tab: &mut Tab, terminal: &mut Terminal<_>, painted: &mut _| {
+            let mut rows = draw(
+                &tab.app,
+                std::slice::from_ref(tab),
+                0,
+                &mut terminal.get_frame(),
+                ImageProtocol::Off,
+            );
+            conversation::after_frame(&mut tab.app, &mut rows, painted);
+        };
+        paint(&mut tab, &mut terminal, &mut painted);
+        assert_eq!(tab.app.search.as_ref().unwrap().matches.len(), 1);
+        let document = Arc::downgrade(&tab.app.last_transcript_text.cached);
+
+        handle_key(
+            &mut tab.app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            80,
+        );
+        paint(&mut tab, &mut terminal, &mut painted);
+        assert!(
+            document.upgrade().is_none(),
+            "the transcript still owns a plain copy of its rendered history"
+        );
+    }
+}
