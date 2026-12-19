@@ -38,6 +38,8 @@ jobs:
           sudo apt-get install -y gcc-${{ matrix.gnu }} g++-${{ matrix.gnu }}
           echo "CROSS_COMPILE=${{ matrix.gnu }}-" >> "$GITHUB_ENV"
           echo "RUSTFLAGS=-C linker=${{ matrix.gnu }}-gcc" >> "$GITHUB_ENV"
+      - name: Ensure LLD linker
+        run: command -v ld.lld >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends lld)
       - name: Build binary
         run: python3 scripts/build-release.py --target "$TARGET"
       - name: Package archive
@@ -149,10 +151,10 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install libclang
+      - name: Install libclang and LLD
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libclang-dev
+          sudo apt-get install -y --no-install-recommends libclang-dev lld
       - name: Build binary
         run: bash scripts/build-termux.sh "$TARGET"
       - name: Package archive

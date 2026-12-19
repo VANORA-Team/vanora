@@ -99,3 +99,61 @@ wit-component = "=0.263.0"
 wit-parser = "=0.263.0"
 yaml-rust2 = { version = "=0.13.0", default-features = false }
 zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
+
+[profile.dev]
+# Line tables keep file:line panic backtraces while avoiding ~1 GB of full DWARF per test binary.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Optimize CPU-heavy third-party dependencies once in dev/test builds so Wasm compilation,
+# QuickJS, SQLite, crypto, and terminal layout tests execute much faster without slowing edits.
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+[profile.dev.package.cranelift-frontend]
+opt-level = 2
+[profile.dev.package.image]
+opt-level = 2
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+[profile.dev.package.ratatui]
+opt-level = 2
+[profile.dev.package.ratatui-core]
+opt-level = 2
+[profile.dev.package.ratatui-widgets]
+opt-level = 2
+[profile.dev.package.regex]
+opt-level = 2
+[profile.dev.package.regex-automata]
+opt-level = 2
+[profile.dev.package.regex-syntax]
+opt-level = 2
+[profile.dev.package.ring]
+opt-level = 2
+[profile.dev.package.rquickjs-core]
+opt-level = 2
+[profile.dev.package.rquickjs-sys]
+opt-level = 2
+[profile.dev.package.rusqlite]
+opt-level = 2
+[profile.dev.package.sha1]
+opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 2
+[profile.dev.package.unicode-normalization]
+opt-level = 2
+[profile.dev.package.unicode-segmentation]
+opt-level = 2
+[profile.dev.package.unicode-width]
+opt-level = 2
+[profile.dev.package.wasmtime]
+opt-level = 2
+[profile.dev.package.wasmtime-environ]
+opt-level = 2
+[profile.dev.package.wasmtime-internal-cranelift]
+opt-level = 2
+[profile.dev.package.zstd-safe]
+opt-level = 2
+[profile.dev.package.zstd-sys]
+opt-level = 2
