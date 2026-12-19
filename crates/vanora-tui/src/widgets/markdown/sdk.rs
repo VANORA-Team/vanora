@@ -7,11 +7,15 @@
 //! those as explicit inputs is what lets the same rows serve a short side
 //! answer and a long transcript.
 
+use std::cell::RefCell;
+
 use ratatui::{
     style::Modifier,
     text::{Line, Span},
 };
-use vanora_tui_sdk::markdown::{self, FenceRenderer, MarkdownOptions, MarkdownStyle, TableStyle};
+use vanora_tui_sdk::markdown::{
+    self, FenceRenderer, MarkdownOptions, MarkdownState, MarkdownStyle, TableStyle,
+};
 
 use super::{CODE_BLOCK_CLOSE, CODE_BLOCK_RAIL, code::highlight_code_line, code_block_opening};
 use crate::{preferences, theme};
@@ -33,29 +37,49 @@ pub(crate) fn style() -> MarkdownStyle {
 /// Fences keep Vanora's rails and highlighting while Teahouse lays out the rest.
 struct Fences {
     indent: String,
+    /// Whether the fence being highlighted is inside a block comment. The trait
+    /// methods take `&self`, so the state a streaming fence carries lives here.
+    comment: RefCell<bool>,
 }
 
 impl FenceRenderer for Fences {
     fn render(&self, language: &str, source: &[&str], _: usize) -> Option<Vec<Line<'static>>> {
         let mut rows = Vec::with_capacity(source.len() + 2);
-        let mut row = vec![Span::styled(
+        if let Some(row) = self.open(language) {
+            rows.push(row);
+        }
+        for line in source {
+            if let Some(row) = self.code(language, line) {
+                rows.push(row);
+            }
+        }
+        if let Some(row) = self.close() {
+            rows.push(row);
+        }
+        Some(rows)
+    }
+
+    fn open(&self, language: &str) -> Option<Line<'static>> {
+        *self.comment.borrow_mut() = false;
+        Some(Line::from(Span::styled(
             code_block_opening(language),
             theme::fg("mdCodeBlockBorder"),
-        )];
-        row.push(Span::raw(""));
-        rows.push(Line::from(row));
-        let mut in_block_comment = false;
-        let rail = format!("{CODE_BLOCK_RAIL}{}", super::code_rail_indent(&self.indent));
-        for line in source {
-            let mut spans = vec![Span::styled(rail.clone(), theme::fg("mdCodeBlockBorder"))];
-            spans.extend(highlight_code_line(line, language, &mut in_block_comment).spans);
-            rows.push(Line::from(spans));
-        }
-        rows.push(Line::from(Span::styled(
+        )))
+    }
+
+    fn close(&self) -> Option<Line<'static>> {
+        Some(Line::from(Span::styled(
             CODE_BLOCK_CLOSE,
             theme::fg("mdCodeBlockBorder"),
-        )));
-        Some(rows)
+        )))
+    }
+
+    fn code(&self, language: &str, line: &str) -> Option<Line<'static>> {
+        let rail = format!("{CODE_BLOCK_RAIL}{}", super::code_rail_indent(&self.indent));
+        let mut spans = vec![Span::styled(rail, theme::fg("mdCodeBlockBorder"))];
+        let mut in_block_comment = self.comment.borrow_mut();
+        spans.extend(highlight_code_line(line, language, &mut in_block_comment).spans);
+        Some(Line::from(spans))
     }
 }
 
@@ -63,6 +87,7 @@ impl FenceRenderer for Fences {
 pub(crate) fn lines(text: &str, width: usize) -> Vec<Line<'static>> {
     let fences = Fences {
         indent: preferences::markdown_code_block_indent(),
+        comment: RefCell::new(false),
     };
     markdown::render_with_options(
         text,
@@ -76,6 +101,44 @@ pub(crate) fn lines(text: &str, width: usize) -> Vec<Line<'static>> {
         },
     )
     .lines
+}
+
+/// One streamed segment: rows, the lines it consumed, and whether a late
+/// reference definition means the earlier rows have to render again.
+#[allow(dead_code)] // The transcript adopts it once the rows match the old path.
+pub(crate) fn stateful(
+    text: &str,
+    width: usize,
+    state: &mut MarkdownState,
+    stop_at_cut: bool,
+) -> markdown::StatefulRows {
+    let fences = Fences {
+        indent: preferences::markdown_code_block_indent(),
+        comment: RefCell::new(false),
+    };
+    markdown::render_stateful(
+        text,
+        u16::try_from(width.max(1)).unwrap_or(u16::MAX),
+        &style(),
+        &fences,
+        MarkdownOptions {
+            bullet: '-',
+            hyperlinks: crate::terminal_supports_hyperlinks(),
+            table: TableStyle::Box,
+        },
+        state,
+        stop_at_cut,
+    )
+}
+
+/// The row that closes the fence a stream still has open.
+#[allow(dead_code)] // The transcript adopts it once the rows match the old path.
+pub(crate) fn close_open_fence(state: &MarkdownState) -> Option<Line<'static>> {
+    let fences = Fences {
+        indent: preferences::markdown_code_block_indent(),
+        comment: RefCell::new(false),
+    };
+    state.close_open_fence(&fences)
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@ use super::render::render_inline;
 use super::*;
 
 use crate::widgets::text::{to_ansi, wrap_ansi};
+use vanora_tui_sdk::markdown::MarkdownState;
 
 fn init_test_theme() {
     crate::widgets::init_test_theme();
@@ -74,6 +75,48 @@ fn a_source_rendered_cut_by_cut_renders_like_one_render() {
         // Five blank lines outside the fence, and every line from its opening to its last code
         // line inside it.
         assert!(cuts >= 10, "{cuts} cuts at {width} columns");
+    }
+}
+
+/// A row with its OSC 8 wrappers removed, keeping the styled runs they wrap.
+fn without_hyperlinks(line: &Line<'static>) -> Line<'static> {
+    Line {
+        style: line.style,
+        alignment: line.alignment,
+        spans: line
+            .spans
+            .iter()
+            .map(|span| Span::styled(strip_terminal_sequences(&span.content), span.style))
+            .collect(),
+    }
+}
+
+/// The rows a document renders to when it is streamed a blank-line-separated segment at a time.
+fn streamed_rows(text: &str, width: usize) -> Vec<Line<'static>> {
+    let mut state = MarkdownState::default();
+    let mut rows = Vec::new();
+    for segment in text.split_inclusive("\n\n") {
+        rows.extend(sdk::stateful(segment, width, &mut state, false).lines);
+    }
+    rows
+}
+
+/// A document streamed a blank-line-separated segment at a time renders what rendering it whole
+/// renders.
+#[test]
+fn a_document_streamed_segment_by_segment_renders_like_one_render() {
+    init_test_theme();
+    let sample = "# Heading\n\nA paragraph with **strong**, *emphasis*, `code` and a [link](https://example.com/page).\n\n- first item\n- second item with enough words to wrap at a narrow width\n\n> a quote\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n```rust\nfn main() {\n    let x = 1;\n}\n```\n\n[docs]: https://example.com/docs\n\nSee [the docs][docs].\n";
+    for width in [40_usize, 80] {
+        let whole: Vec<Line<'static>> = sdk::lines(sample, width)
+            .iter()
+            .map(without_hyperlinks)
+            .collect();
+        let streamed: Vec<Line<'static>> = streamed_rows(sample, width)
+            .iter()
+            .map(without_hyperlinks)
+            .collect();
+        assert_eq!(streamed, whole, "rows at {width} columns");
     }
 }
 

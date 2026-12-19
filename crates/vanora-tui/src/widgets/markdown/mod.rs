@@ -75,6 +75,7 @@ pub(crate) struct MarkdownInlineContext<'a> {
 }
 
 /// The rows one markdown segment renders to.
+#[allow(dead_code)] // Frozen-oracle path; removed in the cleanup review.
 pub(crate) struct MarkdownRows {
     pub(crate) lines: Vec<Line<'static>>,
     /// Whether the rendered markdown ends with a newline, which the block assembly splits on.
@@ -189,6 +190,7 @@ pub(crate) fn markdown_source_rows(
 /// `accumulated_ends_with_newline` is whether the rows rendered before this segment end with a
 /// newline: the closer always starts its own row, but ending the open row first leaves a blank row
 /// in front of it.
+#[allow(dead_code)] // Frozen-oracle path; removed in the cleanup review.
 pub(crate) fn close_layout(
     lines: &mut Vec<Line<'static>>,
     layout: &MarkdownLayout,
