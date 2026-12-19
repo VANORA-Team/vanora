@@ -11,24 +11,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Match OS modules and test names separately so ordinary words like
-        # "windows" in quota tests stay in Common. Tests with different
-        # assertions on each host use the _by_os suffix.
+        # Linux runs the complete workspace suite (common + Linux-specific + doctests) in a single
+        # build. macOS and Windows stay scoped to OS-specific unit tests and `_by_os` contracts.
         include:
-          - suite: Common
-            runner: ubuntu-latest
-            args: >-
-              -- --skip linux:: --skip linux_ --skip macos:: --skip macos_
-              --skip windows:: --skip windows_ --skip _by_os
           - suite: Linux
             runner: ubuntu-latest
-            args: '-- linux:: linux_ _by_os'
+            args: ''
+            doctests: true
           - suite: macOS
             runner: macos-latest
-            args: '--lib -- macos:: macos_ _by_os'
+            args: "--lib --no-tests=warn -E 'test(/macos::|macos_|_by_os/)'"
+            doctests: false
           - suite: Windows
             runner: windows-latest
-            args: '--lib -- windows:: windows_ _by_os --test-threads=1'
+            args: "--lib --no-tests=warn --test-threads=1 -E 'test(/windows::|windows_|_by_os/)'"
+            doctests: false
     steps:
       - uses: actions/checkout@v7
         with:
@@ -36,10 +33,19 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install Bubblewrap
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+          fallback: none
+      - name: Install Linux test dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap
+          sudo apt-get install -y --no-install-recommends bubblewrap lld
       - name: Run ${{ matrix.suite }} tests
-        run: cargo test --workspace --locked --no-fail-fast ${{ matrix.args }}
+        shell: bash
+        run: cargo nextest run --profile ci --workspace --locked ${{ matrix.args }}
+      - name: Run doctests
+        if: matrix.doctests
+        shell: bash
+        run: cargo test --doc --workspace --locked
