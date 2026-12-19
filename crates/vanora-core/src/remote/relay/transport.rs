@@ -3,7 +3,10 @@
 use std::{
     collections::{HashMap, HashSet},
     net::SocketAddr,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -33,7 +36,7 @@ use tokio_tungstenite::{
             HeaderMap, HeaderName, HeaderValue, Request, StatusCode,
             header::{AUTHORIZATION, SEC_WEBSOCKET_PROTOCOL},
         },
-        protocol::{WebSocketConfig, frame::coding::CloseCode},
+        protocol::{CloseFrame, WebSocketConfig, frame::coding::CloseCode},
     },
 };
 
@@ -44,6 +47,16 @@ const SUBPROTOCOL: &str = "vanora.relay.v1";
 const TLS_CHUNK: usize = 16 * 1024;
 const MAX_CONNECTIONS: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const KEEPALIVE: Duration = Duration::from_secs(20);
+const SILENCE: Duration = Duration::from_secs(60);
+/// Idle Host Data sockets kept open ahead of demand. A phone opens its HTTP
+/// connection and its session stream back to back, so two cover one device
+/// while replacements dial in the background.
+const STANDBY_TARGET: usize = 2;
+const STANDBY_RETRY: Duration = Duration::from_secs(2);
+const STANDBY_RETRY_MAX: Duration = Duration::from_secs(60);
+/// The Host Proof binding of a standby socket, which has no connection ID yet.
+const STANDBY_BINDING: &str = "standby-v1";
 const RESUME: &str = "x-vanora-device-resume";
 type RelaySocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type DeviceAllowlist = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -391,6 +404,8 @@ pub(super) fn bearer_header(token: &str) -> Result<HeaderValue> {
 enum Role<'a> {
     Control(&'a DeviceMetadata),
     Host,
+    /// A Host Data socket opened before any client needs it.
+    Standby,
     Peer,
     PairingHost,
     PairingPeer(&'a Ed25519KeyPair),
@@ -431,17 +446,18 @@ impl Endpoint {
             .pop_if_empty()
             .push("ws");
         // Relay v1 authenticates these exact role and purpose strings.
-        let (wire_role, purpose, pairing) = match role {
-            Role::Control(_) | Role::Host => ("server", "ws:server", false),
-            Role::Peer => ("client", "ws:client", false),
-            Role::PairingHost => ("server", "ws:server:pair", true),
-            Role::PairingPeer(_) => ("client", "ws:client:pair", true),
+        let (wire_role, purpose, mode) = match role {
+            Role::Control(_) | Role::Host => ("server", "ws:server", None),
+            Role::Standby => ("server", "ws:server", Some("standby")),
+            Role::Peer => ("client", "ws:client", None),
+            Role::PairingHost => ("server", "ws:server:pair", Some("pair")),
+            Role::PairingPeer(_) => ("client", "ws:client:pair", Some("pair")),
         };
         url.query_pairs_mut()
             .append_pair("role", wire_role)
             .append_pair("hostId", host_id);
-        if pairing {
-            url.query_pairs_mut().append_pair("mode", "pair");
+        if let Some(mode) = mode {
+            url.query_pairs_mut().append_pair("mode", mode);
         }
         if !connection.is_empty() {
             ensure!(
@@ -475,6 +491,7 @@ impl Endpoint {
             Role::Control(_) | Role::Host | Role::PairingHost => {
                 host_proof(headers, &self.device, host_id, connection)?;
             }
+            Role::Standby => host_proof(headers, &self.device, host_id, STANDBY_BINDING)?,
             Role::Peer | Role::PairingPeer(_) => proof(
                 headers,
                 "client",
@@ -685,8 +702,142 @@ enum Control {
     },
     #[serde(rename = "pair_invite_rejected")]
     InviteRejected,
+    /// Sent on a standby socket, never on Control, once it serves a client.
+    Bound {
+        #[serde(rename = "peerHostId")]
+        peer_host_id: Option<String>,
+    },
     #[serde(other)]
     Other,
+}
+
+/// Counts standby sockets that are dialing or waiting for a client.
+#[derive(Default)]
+struct StandbyPool {
+    idle: AtomicUsize,
+    bound: Notify,
+}
+
+/// One idle slot in the pool. Dropping it frees the slot on any exit path.
+struct IdleStandby(Arc<StandbyPool>);
+
+impl IdleStandby {
+    fn reserve(pool: &Arc<StandbyPool>) -> Self {
+        pool.idle.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(pool))
+    }
+
+    /// The socket now serves a client, so the pool wants a replacement.
+    fn bound(self) {
+        let pool = Arc::clone(&self.0);
+        drop(self);
+        pool.bound.notify_one();
+    }
+}
+
+impl Drop for IdleStandby {
+    fn drop(&mut self) {
+        self.0.idle.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// How a tunnel task ended, so Control can release what it held.
+enum Finished {
+    /// A Host Data socket dialed for one announced client.
+    Dialed(String),
+    Standby(StandbyEnd),
+}
+
+enum StandbyEnd {
+    Served,
+    /// Closed before any client arrived. Control retries after a delay.
+    Idle,
+    /// This Relay rejects the mode. Control dials per client instead.
+    Unsupported,
+}
+
+fn rejected_with(error: &anyhow::Error, status: StatusCode) -> bool {
+    matches!(
+        error.downcast_ref::<WebSocketError>(),
+        Some(WebSocketError::Http(response)) if response.status() == status
+    )
+}
+
+/// Hold one Host Data socket open until Relay binds it to a client, then carry
+/// that client's TLS stream. The client skips the wait for a fresh host dial.
+async fn standby_tunnel(
+    endpoint: Arc<Endpoint>,
+    host_id: String,
+    local: SocketAddr,
+    allow_device: DeviceAllowlist,
+    slot: IdleStandby,
+) -> StandbyEnd {
+    let mut socket = match endpoint.connect(Role::Standby, &host_id, "").await {
+        Ok(socket) => socket,
+        // A Relay that predates standby sockets answers the unknown mode with 400.
+        Err(error) if rejected_with(&error, StatusCode::BAD_REQUEST) => {
+            return StandbyEnd::Unsupported;
+        }
+        Err(_) => return StandbyEnd::Idle,
+    };
+    let mut keepalive = interval(KEEPALIVE);
+    let mut silence = Box::pin(sleep(SILENCE));
+    let peer = loop {
+        let incoming = tokio::select! {
+            _ = &mut silence => return StandbyEnd::Idle,
+            _ = keepalive.tick() => {
+                let ping = socket.send(Message::Ping(Default::default()));
+                if !matches!(timeout(CONNECT_TIMEOUT, ping).await, Ok(Ok(()))) {
+                    return StandbyEnd::Idle;
+                }
+                continue;
+            }
+            incoming = socket.next() => incoming,
+        };
+        silence
+            .as_mut()
+            .reset(tokio::time::Instant::now() + SILENCE);
+        match incoming {
+            Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
+                Ok(Control::Bound { peer_host_id }) => break peer_host_id,
+                _ => return StandbyEnd::Idle,
+            },
+            Some(Ok(Message::Ping(_))) => {
+                if !matches!(timeout(CONNECT_TIMEOUT, socket.flush()).await, Ok(Ok(()))) {
+                    return StandbyEnd::Idle;
+                }
+            }
+            Some(Ok(Message::Pong(_))) => {}
+            _ => return StandbyEnd::Idle,
+        }
+    };
+    slot.bound();
+    // Relay gives a bound socket only a few seconds to show that its host is
+    // still awake. The client's first bytes may take longer than that.
+    let alive = socket.send(Message::Pong(Default::default()));
+    if !matches!(timeout(CONNECT_TIMEOUT, alive).await, Ok(Ok(()))) {
+        return StandbyEnd::Served;
+    }
+    let permitted =
+        tokio::task::spawn_blocking(move || peer.is_some_and(|peer| allow_device(&peer)))
+            .await
+            .unwrap_or(false);
+    if !permitted {
+        // Relay reports a policy close on a bound socket as a declined client.
+        let decline = CloseFrame {
+            code: CloseCode::Policy,
+            reason: "Host declined client".into(),
+        };
+        let _ = timeout(CONNECT_TIMEOUT, socket.close(Some(decline))).await;
+        return StandbyEnd::Served;
+    }
+    let _ = async {
+        let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(local)).await??;
+        let _tunnel = Tunnel::register(&stream)?;
+        bridge(stream, socket).await
+    }
+    .await;
+    StandbyEnd::Served
 }
 
 async fn serve_control(
@@ -697,16 +848,46 @@ async fn serve_control(
     registrations: &mut mpsc::Receiver<InviteRegistration>,
     allow_device: &DeviceAllowlist,
 ) -> HostState {
-    let mut keepalive = interval(Duration::from_secs(20));
-    let mut silence = Box::pin(sleep(Duration::from_secs(60)));
+    let mut keepalive = interval(KEEPALIVE);
+    let mut silence = Box::pin(sleep(SILENCE));
     let mut active = HashSet::new();
     let mut tunnels = JoinSet::new();
     let mut registration: Option<InviteRegistration> = None;
     let mut registration_timeout = Box::pin(sleep(CONNECT_TIMEOUT));
+    // Standby sockets live and die with this Control connection. Relay closes
+    // the idle ones when Control drops, and dropping `tunnels` ends the rest.
+    let standby = Arc::new(StandbyPool::default());
+    let mut standby_asked = false;
+    let mut standby_wanted = false;
+    let mut standby_retry = STANDBY_RETRY;
+    let mut standby_due = Box::pin(sleep(Duration::ZERO));
     loop {
         let incoming = tokio::select! {
             _ = &mut silence => return HostState::Reconnecting,
             _ = &mut registration_timeout, if registration.is_some() => return HostState::Reconnecting,
+            _ = &mut standby_due, if standby_wanted
+                && standby.idle.load(Ordering::Relaxed) < STANDBY_TARGET
+                && tunnels.len() < MAX_CONNECTIONS =>
+            {
+                tunnels.spawn({
+                    let tunnel = standby_tunnel(
+                        Arc::clone(endpoint),
+                        host_id.to_owned(),
+                        local,
+                        Arc::clone(allow_device),
+                        IdleStandby::reserve(&standby),
+                    );
+                    async move { Finished::Standby(tunnel.await) }
+                });
+                // The guard above stops the refill once the pool is full.
+                standby_due.as_mut().reset(tokio::time::Instant::now());
+                continue;
+            }
+            _ = standby.bound.notified() => {
+                standby_retry = STANDBY_RETRY;
+                standby_due.as_mut().reset(tokio::time::Instant::now());
+                continue;
+            }
             Some(request) = registrations.recv(), if registration.is_none() => {
                 if request.result.is_closed() {
                     continue;
@@ -730,15 +911,27 @@ async fn serve_control(
                 }
                 continue;
             }
-            Some(Ok(id)) = tunnels.join_next(), if !tunnels.is_empty() => {
-                active.remove(&id);
+            Some(Ok(finished)) = tunnels.join_next(), if !tunnels.is_empty() => {
+                match finished {
+                    Finished::Dialed(id) => {
+                        active.remove(&id);
+                    }
+                    Finished::Standby(StandbyEnd::Served) => {}
+                    Finished::Standby(StandbyEnd::Idle) => {
+                        standby_due
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + standby_retry);
+                        standby_retry = (standby_retry * 2).min(STANDBY_RETRY_MAX);
+                    }
+                    Finished::Standby(StandbyEnd::Unsupported) => standby_wanted = false,
+                }
                 continue;
             }
             incoming = control.next() => incoming,
         };
         silence
             .as_mut()
-            .reset(tokio::time::Instant::now() + Duration::from_secs(60));
+            .reset(tokio::time::Instant::now() + SILENCE);
         let ids = match incoming {
             Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
                 Ok(Control::Connected {
@@ -753,13 +946,18 @@ async fn serve_control(
                 }) if mode == "pair" => {
                     vec![(id, Role::PairingHost, None)]
                 }
-                Ok(Control::Sync { ids, mut peers }) => ids
-                    .into_iter()
-                    .map(|id| {
-                        let peer = peers.remove(&id);
-                        (id, Role::Host, peer)
-                    })
-                    .collect(),
+                Ok(Control::Sync { ids, mut peers }) => {
+                    // Relay sends `sync` once it has attached this Control
+                    // socket. A standby socket opened earlier would find no host.
+                    standby_wanted |= !standby_asked;
+                    standby_asked = true;
+                    ids.into_iter()
+                        .map(|id| {
+                            let peer = peers.remove(&id);
+                            (id, Role::Host, peer)
+                        })
+                        .collect()
+                }
                 Ok(Control::InviteRegistered {
                     id,
                     lookup_available,
@@ -807,7 +1005,10 @@ async fn serve_control(
             _ => continue,
         };
         for (id, role, peer_host_id) in ids {
-            if id.is_empty() || active.len() >= MAX_CONNECTIONS || active.contains(&id) {
+            // Idle standby sockets are spare capacity. Only tunnels that carry
+            // a client count against the limit, whichever way they were opened.
+            let serving = tunnels.len() - standby.idle.load(Ordering::Relaxed).min(tunnels.len());
+            if id.is_empty() || serving >= MAX_CONNECTIONS || active.contains(&id) {
                 continue;
             }
             if matches!(role, Role::Host) {
@@ -843,7 +1044,7 @@ async fn serve_control(
                     bridge(stream, socket).await
                 }
                 .await;
-                id
+                Finished::Dialed(id)
             });
         }
     }
@@ -990,6 +1191,16 @@ mod tests {
         account: bool,
         resolve: RelayAccountToken,
     ) -> Result<(RelayHost, Task)> {
+        local_host_serving(app, account, resolve, None, Arc::new(|_| false)).await
+    }
+
+    async fn local_host_serving(
+        app: Router,
+        account: bool,
+        resolve: RelayAccountToken,
+        core: Option<SocketAddr>,
+        allow_device: DeviceAllowlist,
+    ) -> Result<(RelayHost, Task)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
         let url = format!("ws://{address}");
@@ -1007,11 +1218,102 @@ mod tests {
             settings,
             endpoint,
             metadata()?,
-            address,
-            Arc::new(|_| false),
+            core.unwrap_or(address),
+            allow_device,
         )
         .await?;
         Ok((host, task))
+    }
+
+    // The standby pool replaces the per-client host dial. This drives it
+    // through a Relay that only ever binds standby sockets, so a tunnel that
+    // reaches Core proves the host served it without a `connected` on Control.
+    #[tokio::test]
+    async fn standby_sockets_carry_bound_clients_and_decline_unknown_devices() -> Result<()> {
+        use axum::extract::{Query, ws::WebSocket};
+
+        let core = TcpListener::bind("127.0.0.1:0").await?;
+        let (sockets, mut standby) = mpsc::unbounded_channel::<(WebSocket, HeaderMap)>();
+        let app = Router::new().route(
+            "/ws",
+            get(
+                move |Query(query): Query<HashMap<String, String>>,
+                      headers: HeaderMap,
+                      upgrade: WebSocketUpgrade| {
+                    let sockets = sockets.clone();
+                    async move {
+                        upgrade
+                            .protocols([SUBPROTOCOL])
+                            .on_upgrade(move |mut socket| async move {
+                                if query.get("mode").is_some_and(|mode| mode == "standby") {
+                                    assert!(!query.contains_key("connectionId"));
+                                    let _ = sockets.send((socket, headers));
+                                    return;
+                                }
+                                let sync = r#"{"type":"sync","connectionIds":[]}"#;
+                                let _ = socket.send(ServerMessage::Text(sync.into())).await;
+                                while let Some(Ok(_)) = socket.recv().await {}
+                            })
+                    }
+                },
+            ),
+        );
+        let (_host, _server) = local_host_serving(
+            app,
+            false,
+            || panic!("unexpected OAuth lookup"),
+            Some(core.local_addr()?),
+            Arc::new(|peer: &str| peer == "trusted"),
+        )
+        .await?;
+        let host_id = fingerprint(&signing_key(&[2; 32])?);
+        let bound = |peer: &str| {
+            let frame = serde_json::json!({"type":"bound","connectionId":"c1","peerHostId":peer});
+            ServerMessage::Text(frame.to_string().into())
+        };
+        // The host keeps an idle socket alive with pings of its own.
+        async fn next_frame(socket: &mut WebSocket) -> Option<ServerMessage> {
+            loop {
+                match socket.recv().await?.ok()? {
+                    ServerMessage::Ping(_) => {}
+                    frame => return Some(frame),
+                }
+            }
+        }
+        // Relay drops a bound socket whose host shows no sign of life, so the
+        // host has to confirm before it does anything slower.
+        async fn confirmed(socket: &mut WebSocket) -> bool {
+            matches!(next_frame(socket).await, Some(ServerMessage::Pong(_)))
+        }
+
+        let (mut trusted, headers) = standby.recv().await.context("first standby socket")?;
+        verify_host_proof(&headers, &host_id, STANDBY_BINDING)?;
+        let (mut stranger, _) = standby.recv().await.context("second standby socket")?;
+
+        trusted.send(bound("trusted")).await?;
+        assert!(confirmed(&mut trusted).await);
+        let (mut stream, _) = core.accept().await?;
+        trusted
+            .send(ServerMessage::Binary(b"hello".to_vec().into()))
+            .await?;
+        let mut received = [0; 5];
+        stream.read_exact(&mut received).await?;
+        assert_eq!(&received, b"hello");
+        stream.write_all(b"reply").await?;
+        assert_eq!(
+            next_frame(&mut trusted).await,
+            Some(ServerMessage::Binary(b"reply".to_vec().into()))
+        );
+        // Serving a client frees a slot, and the host fills it again.
+        standby.recv().await.context("replacement standby socket")?;
+
+        stranger.send(bound("stranger")).await?;
+        assert!(confirmed(&mut stranger).await);
+        let Some(ServerMessage::Close(Some(close))) = next_frame(&mut stranger).await else {
+            bail!("expected the host to decline the unknown device");
+        };
+        assert_eq!(close.code, 1008);
+        Ok(())
     }
 
     #[tokio::test]
