@@ -1,18 +1,28 @@
-//! Decode the server's Pi-shaped stream into the events used by the TUI.
+//! Decode a Core's Pi-shaped session stream back into agent events.
+//!
+//! Every client that renders a conversation the way the agent reports it
+//! locally, the terminal UI and the text output of a headless run alike,
+//! decodes the Core's stream here.
 
+use std::collections::HashMap;
+
+use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
-use vanora_core::runtime::{AgentEvent, AssistantStreamEvent, ProviderUsage};
 
-use super::*;
+use crate::runtime::{AgentEvent, AssistantStreamEvent, ProviderUsage};
 
+/// Decodes one session stream; it keeps the turn number and the tool output
+/// already seen, which the stream's records leave out.
 #[derive(Default)]
-pub(crate) struct RemoteEventDecoder {
+pub struct RemoteEventDecoder {
     turn: usize,
     tool_output: HashMap<String, String>,
 }
 
 impl RemoteEventDecoder {
-    pub(crate) fn decode(&mut self, mut record: Value) -> Result<AgentEvent> {
+    /// Decode one event record. Records that are not agent events, such as
+    /// the Core's queue or presence updates, return an error.
+    pub fn decode(&mut self, mut record: Value) -> Result<AgentEvent> {
         let fields = record.as_object_mut().context("expected an event object")?;
         match fields.get("type").and_then(Value::as_str).unwrap_or("") {
             "agent_start" => {
@@ -225,7 +235,8 @@ fn result_text(result: &Value) -> Result<String> {
         .join("\n"))
 }
 
-fn pi_usage(value: &Value) -> Option<ProviderUsage> {
+/// Decode the usage of a Pi message.
+pub fn pi_usage(value: &Value) -> Option<ProviderUsage> {
     let count = |key: &str| value[key].as_u64().unwrap_or_default();
     Some(ProviderUsage {
         input_tokens: value["input"].as_u64()?,

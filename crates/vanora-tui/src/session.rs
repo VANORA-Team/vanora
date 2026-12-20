@@ -1,221 +1,15 @@
-//! Session settings and modes, worker parameters, config directories, project trust,
-//! and the startup model selection.
+//! The Core a tab's conversation runs in, the parameters of its connection worker, config
+//! directories and project trust.
 
 use super::*;
 use tokio::io::AsyncReadExt;
 use vanora_core::protocol::MAX_SESSION_IMPORT_BYTES;
 use vanora_core::runtime::ImageContent;
 
-pub(crate) fn load_local_mcp_config(
-    workspace: &Path,
-    trusted: bool,
-    plugins: &PluginManager,
-) -> Result<vanora_core::runtime::McpConfig> {
-    let mut mcp = if trusted {
-        vanora_core::runtime::McpConfig::load_for_project(workspace)?
-    } else {
-        vanora_core::runtime::McpConfig::load_default()?
-    };
-    for (plugin, path) in plugins.mcp_paths() {
-        match vanora_core::runtime::McpConfig::load_from_path(&path) {
-            Ok(plugin_mcp) => {
-                for (name, server) in plugin_mcp.servers {
-                    mcp.servers.insert(format!("{plugin}__{name}"), server);
-                }
-            }
-            Err(error) => eprintln!(
-                "vanora-tui: plugin {plugin} MCP config {}: {error:#}",
-                path.display()
-            ),
-        }
-    }
-    Ok(mcp)
-}
-
-#[derive(Clone)]
-pub(crate) struct SessionSettings {
-    pub(crate) workspace_trusted: bool,
-    pub(crate) plugins: Arc<PluginManager>,
-    pub(crate) provider: ProviderKind,
-    pub(crate) api: Option<ProviderApi>,
-    pub(crate) model: String,
-    pub(crate) api_key: String,
-    pub(crate) api_key_override: Option<String>,
-    pub(crate) base_url_override: Option<String>,
-    pub(crate) request_options: ProviderRequestOptions,
-    /// Only an explicit `--thinking` applies across new tabs. Each tab resolves its own defaults.
-    pub(crate) thinking_selection: ThinkingSelection,
-    pub(crate) base_url: Option<String>,
-    pub(crate) google_cloud_project: Option<String>,
-    pub(crate) google_cloud_location: Option<String>,
-    pub(crate) tool_dir: PathBuf,
-    pub(crate) agent_user_dir: PathBuf,
-    pub(crate) agent_project_dir: PathBuf,
-    /// Additional skill paths from settings.
-    pub(crate) settings_skill_paths: Vec<PathBuf>,
-    /// Additional prompt-template paths from settings.
-    pub(crate) settings_prompt_paths: Vec<PathBuf>,
-    pub(crate) store: vanora_core::runtime::SessionStore,
-    pub(crate) permission_mode: Option<PermissionModeArg>,
-    pub(crate) permission_preset: Option<vanora_core::runtime::permissions::PermissionPreset>,
-    pub(crate) sandbox_mode: Option<vanora_core::runtime::permissions::SandboxMode>,
-    pub(crate) approval_policy: Option<vanora_core::runtime::permissions::ApprovalPolicy>,
-    pub(crate) auto_review: Option<bool>,
-    pub(crate) mcp: vanora_core::runtime::McpConfig,
-    pub(crate) prompt_templates: Arc<PromptTemplates>,
-    pub(crate) skills: Arc<SkillCatalog>,
-    pub(crate) scoped_models: Vec<vanora_core::runtime::ScopedModel>,
-    pub(crate) task_completion_notification_mode: TaskCompletionNotificationMode,
-    pub(crate) settings: Arc<VanoraSettings>,
-}
-
-impl SessionSettings {
-    pub(crate) fn compaction_threshold_path(&self) -> Option<PathBuf> {
-        if self.workspace_trusted && self.settings.compaction_trigger_percent_from_project {
-            return Some(self.tool_dir.join(".vanora/settings.json"));
-        }
-        Some(self.agent_user_dir.parent()?.join("settings.json"))
-    }
-
-    pub(crate) fn run_config(&self) -> RunConfig {
-        let preferences = preferences::current();
-        RunConfig {
-            provider: self.provider.clone(),
-            api: self.api,
-            model: self.model.clone(),
-            api_key: self.api_key.clone(),
-            api_key_override: self.api_key_override.clone(),
-            base_url_override: self.base_url_override.clone(),
-            base_url: self.base_url.clone(),
-            google_cloud_project: self.google_cloud_project.clone(),
-            google_cloud_location: self.google_cloud_location.clone(),
-            tool_dir: self.tool_dir.clone(),
-            workspace_trusted: self.workspace_trusted,
-            no_context_files: false,
-            system_prompt: None,
-            append_system_prompt: Vec::new(),
-            agent_user_dir: self.agent_user_dir.clone(),
-            agent_project_dir: self.agent_project_dir.clone(),
-            request_options: self.request_options.clone(),
-            thinking_selection: self.thinking_selection,
-            permission_mode: self
-                .permission_mode
-                .map_or_else(PermissionMode::startup_default, Into::into),
-            // Even an explicit --permission-mode ask must override a saved full-access default.
-            permission_preset: self.permission_preset.or(preferences
-                .default_permissions
-                .filter(|_| self.permission_mode.is_none())),
-            sandbox_mode: self.sandbox_mode,
-            approval_policy: self.approval_policy,
-            auto_review: self.auto_review,
-            tool_execution_mode: ToolExecutionMode::Parallel,
-            mcp: self.mcp.clone(),
-            scoped_models: self.scoped_models.clone(),
-            auto_resize_images: preferences.auto_resize_images,
-        }
-    }
-
-    pub(crate) fn create_session(&self, mut config: RunConfig) -> Result<AgentSession> {
-        if config.thinking_selection == ThinkingSelection::Unspecified
-            && let Some(level) = self
-                .settings
-                .default_thinking_selection_for_model(config.provider.id(), &config.model)
-        {
-            config.thinking_selection = level;
-        }
-        let defaults = self
-            .settings
-            .session_defaults_for_model(config.provider.id(), &config.model);
-        let mut session =
-            AgentSession::create(config.with_session_defaults(defaults), self.store.clone())?;
-        session.set_settings(Arc::clone(&self.settings));
-        session.set_plugins(Arc::clone(&self.plugins));
-        session.set_prompt_templates(Arc::clone(&self.prompt_templates));
-        session.set_skill_catalog(Arc::clone(&self.skills));
-        Ok(session)
-    }
-}
-
-#[derive(Clone)]
-pub(crate) enum SessionMode {
-    Local(Box<LocalSessionMode>),
-    Remote(Box<RemoteSessionMode>),
-}
-
-#[derive(Clone)]
-pub(crate) struct LocalSessionMode {
-    pub(crate) settings: SessionSettings,
-    pub(crate) provider: ProviderKind,
-    pub(crate) api: Option<ProviderApi>,
-    pub(crate) model: String,
-    pub(crate) model_autocomplete_items: Vec<PromptAutocompleteItem>,
-    pub(crate) thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
-    pub(crate) scoped_model_options: Vec<ScopedModelOption>,
-    pub(crate) keymap: keymap::KeymapCell,
-    /// Whether `settings` holds the signed-out placeholder from startup.
-    pub(crate) signed_out: bool,
-    pub(crate) explicit_model: bool,
-    pub(crate) explicit_provider: bool,
-    pub(crate) cli_plugins: Option<Vec<PathBuf>>,
-    pub(crate) closing_sessions: Arc<ClosingLocalSessions>,
-    pub(crate) pending_sessions: Arc<PendingLocalSessions>,
-}
-
-/// A detached local worker can still persist until its shutdown finishes.
-#[derive(Default)]
-pub(crate) struct ClosingLocalSessions(Mutex<HashMap<SessionId, JoinHandle<Result<()>>>>);
-
-impl ClosingLocalSessions {
-    pub(crate) fn track(&self, id: SessionId, worker: JoinHandle<Result<()>>) {
-        let mut workers = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        workers.retain(|_, worker| !worker.is_finished());
-        workers.insert(id, worker);
-    }
-
-    pub(crate) fn check(&self, id: SessionId) -> Result<()> {
-        let mut workers = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        workers.retain(|_, worker| !worker.is_finished());
-        if workers.contains_key(&id) {
-            bail!("the previous tab is still closing. Try again after its worker stops");
-        }
-        Ok(())
-    }
-}
-
-/// A task opening a session keeps its reservation until the UI handles the result.
-#[derive(Default)]
-pub(crate) struct PendingLocalSessions(Mutex<Vec<std::sync::Weak<SessionResumeTarget>>>);
-
-impl PendingLocalSessions {
-    fn reserve(&self, target: SessionResumeTarget) -> Arc<SessionResumeTarget> {
-        let target = Arc::new(target);
-        let mut pending = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        pending.retain(|entry| entry.strong_count() > 0);
-        pending.push(Arc::downgrade(&target));
-        target
-    }
-
-    fn contains(&self, id: SessionId) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .filter_map(std::sync::Weak::upgrade)
-            .any(|target| match target.as_ref() {
-                SessionResumeTarget::Id(target_id) => *target_id == id,
-                SessionResumeTarget::Prefix(prefix) => id.to_string().starts_with(prefix),
-            })
-    }
-}
+/// Which Core runs a tab's conversation and how to reach it. Every tab is a
+/// client of a Core: the shared Core on this machine, one this process hosts,
+/// or one on a named host.
+pub(crate) type SessionMode = RemoteSessionMode;
 
 #[derive(Clone, Default)]
 pub(crate) struct RemoteModelCatalog {
@@ -230,6 +24,9 @@ pub(crate) struct RemoteSessionMode {
     pub(crate) access: RemoteAccess,
     pub(crate) model_catalog: Arc<std::sync::Mutex<Arc<RemoteModelCatalog>>>,
     pub(crate) keymap: keymap::KeymapCell,
+    /// Set when the Core runs on this machine: the shared Core or one this
+    /// process hosts. Such a Core sees the same files as this terminal.
+    pub(crate) local: Option<LocalCoreInfo>,
 }
 
 pub(crate) enum RemoteTabTarget {
@@ -293,6 +90,7 @@ impl RemoteSessionMode {
             access,
             model_catalog: Arc::new(std::sync::Mutex::new(Arc::new(model_catalog))),
             keymap,
+            local: None,
         })
     }
 
@@ -336,7 +134,12 @@ impl RemoteSessionMode {
     async fn new_session_id(&self, workspace: Option<&str>) -> Result<String> {
         match (self.access.session_id(), workspace) {
             (Some(id), _) => Ok(id.to_owned()),
-            (None, Some(workspace)) => self.peer.create_workspace_session(workspace).await,
+            (None, Some(workspace)) => {
+                let launch = self.local.as_ref().map_or(&[][..], |local| &local.launch);
+                self.peer
+                    .create_workspace_session_with_launch(workspace, launch)
+                    .await
+            }
             (None, None) => self.peer.create_session().await,
         }
     }
@@ -359,6 +162,7 @@ impl RemoteSessionMode {
                 let mut prefill = None;
                 let mut history_anchor = None;
                 let importing = matches!(&target, RemoteTabTarget::Import(_));
+                let new_conversation = matches!(&target, RemoteTabTarget::New);
                 let session_id = match target {
                     RemoteTabTarget::New => remote.new_session_id(workspace.as_deref()).await?,
                     RemoteTabTarget::Import(path) => {
@@ -415,6 +219,7 @@ impl RemoteSessionMode {
                     prefill,
                     history_anchor,
                     importing,
+                    new_conversation,
                 })
             }
             .await;
@@ -445,6 +250,8 @@ pub(crate) struct PendingRemoteTab {
     prefill: Option<BranchPrefill>,
     history_anchor: Option<EntryId>,
     importing: bool,
+    /// A conversation this tab creates, which takes the launch options.
+    new_conversation: bool,
 }
 
 impl PendingRemoteTab {
@@ -460,6 +267,7 @@ impl PendingRemoteTab {
                     RemoteModelCatalog::default(),
                 ))),
                 keymap: keymap::KeymapCell::default(),
+                local: None,
             },
             session_id: SessionId::new().to_string(),
             workspace: Some(vanora_core::protocol::workspace::WorkspaceTrustStatus {
@@ -469,6 +277,7 @@ impl PendingRemoteTab {
             prefill: None,
             history_anchor: None,
             importing: false,
+            new_conversation: false,
         }
     }
 
@@ -517,6 +326,7 @@ impl PendingRemoteTab {
             prefill: self.prefill,
             history_anchor: self.history_anchor,
             managed_task_id: None,
+            new_conversation: self.new_conversation,
         })
     }
 }
@@ -542,6 +352,9 @@ pub(crate) struct ConnectedRemoteTab {
     pub(crate) prefill: Option<BranchPrefill>,
     pub(crate) history_anchor: Option<EntryId>,
     pub(crate) managed_task_id: Option<String>,
+    /// A conversation the tab created, which takes this terminal's launch
+    /// options when its Core runs on this machine.
+    pub(crate) new_conversation: bool,
 }
 
 pub(crate) struct BranchPrefill {
@@ -571,126 +384,6 @@ impl BranchPrefill {
     }
 }
 
-pub(crate) struct LoadedLocalSession {
-    pub(crate) session: AgentSession,
-    pub(crate) settings: SessionSettings,
-    pub(crate) transcript: Transcript,
-    /// Where the entry the resume was asked to land on starts in `transcript`'s text, when it is
-    /// on the branch the session resumes.
-    pub(crate) anchor_at: Option<usize>,
-    pub(crate) prompts: Vec<String>,
-    pub(crate) provider: ProviderKind,
-    pub(crate) api: Option<ProviderApi>,
-    pub(crate) model: String,
-    /// The current model substituted for one the session recorded when it was
-    /// no longer in the catalog, as `(requested, resolved)`.
-    pub(crate) model_substitution: Option<(String, String)>,
-}
-
-impl LocalSessionMode {
-    async fn settings_for_workspace(&self, workspace: &Path) -> Result<SessionSettings> {
-        use vanora_core::runtime::{
-            workspace_resources::WorkspaceResourceOptions, workspace_trust::WorkspaceTrustStore,
-        };
-        let config_dir = self
-            .settings
-            .agent_user_dir
-            .parent()
-            .context("missing Vanora user configuration directory")?;
-        let trust = WorkspaceTrustStore::new(config_dir).status(workspace)?;
-        let mut settings = self.settings.clone();
-        let trusted = trust.allows_project_resources();
-        if trust.workspace == settings.tool_dir && trusted == settings.workspace_trusted {
-            // Both the global and per-model pickers can save defaults while this TUI is open.
-            let current = if trusted {
-                VanoraSettings::read_for_workspace(&trust.workspace, config_dir)
-            } else {
-                VanoraSettings::read_for_user(config_dir)
-            };
-            let defaults = Arc::make_mut(&mut settings.settings);
-            defaults.default_provider = current.default_provider;
-            defaults.default_model = current.default_model;
-            defaults.default_thinking_level = current.default_thinking_level;
-            defaults.model_thinking_levels = current.model_thinking_levels;
-            settings.mcp = load_local_mcp_config(&settings.tool_dir, trusted, &settings.plugins)?;
-            return Ok(settings);
-        }
-        let mut options = WorkspaceResourceOptions::new(config_dir.to_path_buf());
-        options.cli_plugins = self.cli_plugins.clone();
-        let resources = options.load_with_trust(&trust.workspace, trusted).await?;
-        settings.settings_prompt_paths = resources.prompt_paths.clone();
-        settings.settings_skill_paths = resources.skill_paths.clone();
-        settings.tool_dir = trust.workspace;
-        settings.workspace_trusted = trusted;
-        settings.agent_project_dir = settings.tool_dir.join(".vanora/agents");
-        settings.task_completion_notification_mode =
-            resources.settings.task_completion_notification_mode;
-        settings.settings = Arc::clone(&resources.settings);
-        settings.prompt_templates = Arc::clone(&resources.prompt_templates);
-        settings.skills = Arc::clone(&resources.skills);
-        settings.plugins = Arc::clone(resources.plugins());
-        settings.mcp = resources.mcp;
-        Ok(settings)
-    }
-
-    pub(crate) fn delete_session(&self, tabs: &[Tab], id: SessionId) -> Result<()> {
-        if existing_local_tab(tabs, Some(id)).is_some() {
-            bail!("close the session's tab before deleting it");
-        }
-        self.closing_sessions.check(id)?;
-        if self.pending_sessions.contains(id) {
-            bail!("the session is still opening");
-        }
-        self.settings.store.delete_session(id)?;
-        Ok(())
-    }
-
-    async fn resume_snapshot(
-        &self,
-        snapshot: vanora_core::runtime::SessionSnapshot,
-        new_branch: bool,
-        anchor: Option<EntryId>,
-    ) -> Result<LoadedLocalSession> {
-        let workspace = vanora_core::runtime::session_working_directory(&snapshot)
-            .unwrap_or_else(|| self.settings.tool_dir.clone());
-        let settings = self.settings_for_workspace(&workspace).await?;
-        let mut config = settings.run_config();
-        config.thinking_selection = ThinkingSelection::Unspecified;
-        let (config, model_substitution) =
-            vanora_core::runtime::restore_session_run_config_with_resolution(&config, &snapshot)
-                .await?;
-
-        tokio::task::spawn_blocking(move || {
-            let (provider, api, model) =
-                (config.provider.clone(), config.api, config.model.clone());
-            let (transcript, anchor_at) =
-                transcript_from_entries(snapshot.active_branch()?, anchor);
-            let prompts = user_prompts_from_snapshot(&snapshot)?;
-            let mut session = if new_branch {
-                AgentSession::start_branch(config, settings.store.clone(), snapshot)?
-            } else {
-                AgentSession::resume_with_tool_dir(config, settings.store.clone(), snapshot.id)?
-            };
-            session.set_settings(Arc::clone(&settings.settings));
-            session.set_plugins(Arc::clone(&settings.plugins));
-            session.set_prompt_templates(Arc::clone(&settings.prompt_templates));
-            session.set_skill_catalog(Arc::clone(&settings.skills));
-            Ok(LoadedLocalSession {
-                session,
-                settings,
-                provider,
-                api,
-                model,
-                transcript,
-                anchor_at,
-                prompts,
-                model_substitution,
-            })
-        })
-        .await?
-    }
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SessionResumeTarget {
     Id(SessionId),
@@ -714,188 +407,24 @@ pub(crate) fn resolve_session_prefix(
     Ok(id)
 }
 
-impl SessionMode {
-    pub(crate) fn closing_local_sessions(&self) -> Option<&ClosingLocalSessions> {
-        match self {
-            Self::Local(local) => Some(&local.closing_sessions),
-            Self::Remote(_) => None,
-        }
-    }
-
+impl RemoteSessionMode {
+    /// Open a new conversation in `workspace`, or the Core's default folder.
+    /// A Core on this machine applies this terminal's launch options to it.
     pub(crate) async fn create_tab(
         &self,
         id: usize,
-        local_workspace: Option<&Path>,
+        workspace: Option<&str>,
         event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
     ) -> Result<Tab> {
-        match self {
-            Self::Local(local) => {
-                let workspace = local_workspace.unwrap_or(&local.settings.tool_dir);
-                let settings = local.settings_for_workspace(workspace).await?;
-                let mut config = settings.run_config();
-                if !local.signed_out
-                    && !local.explicit_model
-                    && let Some((provider, model)) = settings
-                        .settings
-                        .default_model
-                        .as_deref()
-                        .and_then(default_model_identity)
-                {
-                    let provider = provider
-                        .or(settings.settings.default_provider.as_deref())
-                        .unwrap_or(local.provider.id());
-                    if !local.explicit_provider || provider == local.provider.id() {
-                        config = config.with_preferred_model(provider, model).await?;
-                    }
-                }
-                // A saved selection that the catalog no longer offers would be
-                // resolved again on every start. Rewrite it here, where both the
-                // available models and the resolved selection are known.
-                let available: Vec<(&str, &str)> = local
-                    .model_autocomplete_items
-                    .iter()
-                    .filter_map(|item| default_model_identity(&item.value))
-                    .map(|(provider, model)| (provider.unwrap_or_default(), model))
-                    .collect();
-                let repaired = vanora_core::runtime::repair_saved_model_references_at(
-                    &crate::theme::settings_path(),
-                    &available,
-                    (config.provider.id(), &config.model),
-                )
-                .unwrap_or_default();
-                let changed =
-                    config.provider.id() != local.provider.id() || config.model != local.model;
-                let mut params = NewTabParams {
-                    id,
-                    provider: config.provider.clone(),
-                    api: if changed { config.api } else { local.api },
-                    model: config.model.clone(),
-                    session: settings.create_session(config)?,
-                    settings,
-                    model_autocomplete_items: local.model_autocomplete_items.clone(),
-                    thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
-                    scoped_model_options: local.scoped_model_options.clone(),
-                    keymap: local.keymap.clone(),
-                    event_tx,
-                };
-                if !local.signed_out {
-                    let info = changed.then(|| params.session.model_info()).transpose()?;
-                    let mut tab = Tab::new(params);
-                    if let Some(info) = info {
-                        tab.app.update_model_info(&info);
-                    }
-                    for (saved, resolved) in repaired {
-                        tab.app.append_transcript_notice(
-                            "warning",
-                            format!("Saved model {saved} is no longer available; using {resolved}"),
-                        );
-                    }
-                    return Ok(tab);
-                }
-
-                // A login in another tab or process may have updated the credential store.
-                let (model_config, mut warnings) = ModelConfig::load_default_lenient();
-                let providers = vanora_core::runtime::configured_chat_models_with_diagnostics(
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(&model_config),
-                    |warning| warnings.push(warning),
-                )
-                .await?;
-                let selected = vanora_core::runtime::select_host_chat_model(
-                    &providers,
-                    &params.settings.settings,
-                )
-                .map(|(provider, model)| format!("{}/{}", provider.provider.id(), model.id));
-                for record in providers.into_iter().flat_map(|provider| provider.models) {
-                    params
-                        .model_autocomplete_items
-                        .push(PromptAutocompleteItem::from(&record));
-                    params
-                        .scoped_model_options
-                        .push(ScopedModelOption::from(&record));
-                }
-                let mut tab = Tab::new(params);
-                tab.app.enter_signed_out(selected);
-                for warning in warnings {
-                    tab.app.append_transcript_notice("warning", warning);
-                }
-                Ok(tab)
-            }
-            Self::Remote(remote) => {
-                let session_id = remote.new_session_id(None).await?;
-                remote.open_tab(id, &session_id, event_tx).await
-            }
+        let session_id = self.new_session_id(workspace).await?;
+        let tab = self.open_tab(id, &session_id, event_tx).await?;
+        if let Some(local) = &self.local {
+            local.overrides.apply(&tab);
         }
+        Ok(tab)
     }
 
-    /// Read the branch snapshot off the input loop and restore its provider and project settings.
-    /// `anchor` names the entry the tab should land on, for [`LoadedLocalSession::anchor_at`].
-    #[cfg(test)]
-    pub(crate) async fn load_resumed_session(
-        &self,
-        target: SessionResumeTarget,
-        anchor: Option<EntryId>,
-    ) -> Result<LoadedLocalSession> {
-        self.load_resumed_session_with_prompt(target, anchor, None)
-            .await
-    }
-
-    async fn load_resumed_session_with_prompt(
-        &self,
-        target: SessionResumeTarget,
-        anchor: Option<EntryId>,
-        requester: Option<(usize, &mpsc::UnboundedSender<(usize, UiEvent)>)>,
-    ) -> Result<LoadedLocalSession> {
-        let Self::Local(local) = self else {
-            bail!("resume is not available for remote tabs");
-        };
-        let store = local.settings.store.clone();
-        let closing_sessions = Arc::clone(&local.closing_sessions);
-        let snapshot = tokio::task::spawn_blocking(move || {
-            let session_id = match target {
-                SessionResumeTarget::Id(id) => id,
-                SessionResumeTarget::Prefix(prefix) => {
-                    resolve_session_prefix(&prefix, store.list_session_ids()?)?
-                }
-            };
-            closing_sessions.check(session_id)?;
-            store.load(session_id).map_err(anyhow::Error::from)
-        })
-        .await??;
-        if let Some((tab, events)) = requester {
-            let workspace = vanora_core::runtime::session_working_directory(&snapshot)
-                .unwrap_or_else(|| local.settings.tool_dir.clone());
-            let config_dir = local
-                .settings
-                .agent_user_dir
-                .parent()
-                .context("missing Vanora user configuration directory")?;
-            let store = vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(config_dir);
-            let status = store.status(&workspace)?;
-            if status.trusted.is_none() {
-                let (answer, response) = tokio::sync::oneshot::channel();
-                events
-                    .send((
-                        tab,
-                        UiEvent::LocalWorkspaceTrustRequired {
-                            workspace: status.workspace.clone(),
-                            answer,
-                        },
-                    ))
-                    .map_err(|_| {
-                        anyhow::anyhow!("the terminal closed before reviewing workspace trust")
-                    })?;
-                let trusted = response.await.context("workspace review cancelled")?;
-                store.set(&status.workspace, trusted)?;
-            }
-        }
-        local.resume_snapshot(snapshot, false, anchor).await
-    }
-
-    /// Loads a selected history or resolves an ID prefix off the input loop.
+    /// Open a saved conversation, or select the tab that already shows it.
     pub(crate) fn request_resume(
         &self,
         tabs: &mut [Tab],
@@ -907,8 +436,8 @@ impl SessionMode {
         self.request_resume_at(tabs, active_tab, target, None, next_tab_id, event_tx);
     }
 
-    /// [`SessionMode::request_resume`] that lands the new tab on entry `anchor`: its transcript
-    /// says where the entry starts, for the conversation search to move to.
+    /// [`RemoteSessionMode::request_resume`] that lands the new tab on entry
+    /// `anchor`, for the conversation search to move to.
     pub(crate) fn request_resume_at(
         &self,
         tabs: &mut [Tab],
@@ -918,98 +447,24 @@ impl SessionMode {
         next_tab_id: &mut usize,
         event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {
-        if matches!(self, Self::Local(_))
-            && let SessionResumeTarget::Id(id) = target
-            && let Some(position) = existing_local_tab(tabs, Some(id))
+        // A conversation is open in one tab at a time, as a second view of it
+        // would only repeat the first.
+        if let SessionResumeTarget::Id(id) = &target
+            && let Some(position) = tabs
+                .iter()
+                .position(|tab| tab.is_remote_session(self.host.as_deref(), &id.to_string()))
         {
             select_tab(tabs, active_tab, position, None);
             return;
         }
         let requester = &mut tabs[*active_tab];
         requester.app.status = RESUME_LOADING_STATUS.to_owned();
-        match self {
-            Self::Local(local) => {
-                let requester = requester.id;
-                let mode = self.clone();
-                let event_tx = event_tx.clone();
-                let target = match target {
-                    SessionResumeTarget::Prefix(prefix) => {
-                        SessionResumeTarget::Prefix(prefix.to_ascii_lowercase())
-                    }
-                    target => target,
-                };
-                let reservation = local.pending_sessions.reserve(target);
-                tokio::spawn(async move {
-                    let result = mode
-                        .load_resumed_session_with_prompt(
-                            reservation.as_ref().clone(),
-                            anchor,
-                            Some((requester, &event_tx)),
-                        )
-                        .await
-                        .map_err(|error| format!("{error:#}"));
-                    let _ = event_tx.send((
-                        requester,
-                        UiEvent::TabResumed {
-                            result: Box::new(result),
-                            _reservation: reservation,
-                        },
-                    ));
-                });
-            }
-            Self::Remote(remote) => remote.request_tab(
-                RemoteTabTarget::Resume { target, anchor },
-                requester,
-                next_tab_id,
-                event_tx,
-            ),
-        }
-    }
-
-    /// Builds the tab around a session that was already loaded off the event loop.
-    pub(crate) fn create_tab_from_resumed(
-        &self,
-        id: usize,
-        loaded: LoadedLocalSession,
-        event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
-    ) -> Result<Tab> {
-        match self {
-            Self::Local(local) => {
-                let model_substitution = loaded.model_substitution.clone();
-                let mut tab = Tab::new(NewTabParams {
-                    id,
-                    session: loaded.session,
-                    settings: loaded.settings,
-                    provider: loaded.provider,
-                    api: loaded.api,
-                    model: loaded.model,
-                    model_autocomplete_items: local.model_autocomplete_items.clone(),
-                    thinking_autocomplete_items: local.thinking_autocomplete_items.clone(),
-                    scoped_model_options: local.scoped_model_options.clone(),
-                    keymap: local.keymap.clone(),
-                    event_tx,
-                });
-                // The entry the resume was asked to land on keeps its place through the merge,
-                // so the conversation search can move to it once the tab is laid out.
-                tab.app.pending_search_anchor = tab
-                    .app
-                    .transcript
-                    .merge_history_after_header_at(loaded.transcript, loaded.anchor_at);
-                for prompt in loaded.prompts {
-                    tab.app.add_prompt_history(&prompt);
-                }
-                if let Some((requested, resolved)) = model_substitution {
-                    tab.app.append_transcript_notice(
-                        "warning",
-                        format!(
-                            "Model {requested} is no longer available; continuing with {resolved}"
-                        ),
-                    );
-                }
-                Ok(tab)
-            }
-            Self::Remote(_) => bail!("resume is not available for remote tabs"),
-        }
+        self.request_tab(
+            RemoteTabTarget::Resume { target, anchor },
+            requester,
+            next_tab_id,
+            event_tx,
+        );
     }
 
     pub(crate) fn request_branch(
@@ -1020,86 +475,18 @@ impl SessionMode {
         next_tab_id: &mut usize,
         event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     ) {
-        let local = match self {
-            Self::Local(local) => local,
-            Self::Remote(remote) => {
-                if remote.access.session_id().is_some() {
-                    tab.app.status = "Branching requires access to the Core host".to_owned();
-                } else {
-                    remote.request_tab(
-                        RemoteTabTarget::Branch(source_id, point),
-                        tab,
-                        next_tab_id,
-                        event_tx,
-                    );
-                }
-                return;
-            }
-        };
-        let branch_id = SessionId::new();
-        let reservations = [
-            local
-                .pending_sessions
-                .reserve(SessionResumeTarget::Id(source_id)),
-            local
-                .pending_sessions
-                .reserve(SessionResumeTarget::Id(branch_id)),
-        ];
+        if self.access.session_id().is_some() {
+            tab.app.status = "Branching requires access to the Core host".to_owned();
+            return;
+        }
         tab.app.status = "Opening branch…".to_owned();
-        let requester = tab.id;
-        let mode = self.clone();
-        let event_tx = event_tx.clone();
-        tokio::spawn(async move {
-            let result = mode
-                .create_branched_session(source_id, point, branch_id)
-                .await
-                .map_err(|error| format!("{error:#}"));
-            let _ = event_tx.send((
-                requester,
-                UiEvent::BranchedTabReady {
-                    result: Box::new(result),
-                    _reservations: reservations,
-                },
-            ));
-        });
+        self.request_tab(
+            RemoteTabTarget::Branch(source_id, point),
+            tab,
+            next_tab_id,
+            event_tx,
+        );
     }
-
-    /// The store parses and copies the session file, so the branch is created off the event loop.
-    async fn create_branched_session(
-        &self,
-        source_id: SessionId,
-        point: BranchPoint,
-        branch_id: SessionId,
-    ) -> Result<(LoadedLocalSession, BranchPrefill)> {
-        let Self::Local(local) = self else {
-            bail!("branch selection is not available for remote tabs");
-        };
-        let store = local.settings.store.clone();
-        let (branch, prefill) = tokio::task::spawn_blocking(move || {
-            use vanora_core::runtime::{SessionForkPosition, select_session_fork_target};
-            let (entry, position) = match point {
-                BranchPoint::Current => (None, SessionForkPosition::At),
-                BranchPoint::Before(entry) => (Some(entry), SessionForkPosition::Before),
-            };
-            let snapshot = store.load_shared(source_id)?;
-            let target = select_session_fork_target(&snapshot, entry, position)?;
-            let prefill = BranchPrefill::new(target.selected_text, target.selected_images)?;
-            let branch = store.prepare_branch(source_id, target.entry, branch_id, None)?;
-            Ok::<_, anyhow::Error>((branch, prefill))
-        })
-        .await??;
-        Ok((local.resume_snapshot(branch, true, None).await?, prefill))
-    }
-}
-
-/// Run the interactive terminal frontend with the process arguments.
-pub(crate) fn split_model_patterns(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|pattern| !pattern.is_empty())
-        .map(str::to_owned)
-        .collect()
 }
 
 /// What startup does about project plugin trust before any tab loads plugins.
@@ -1139,10 +526,6 @@ pub(crate) fn user_config_dir() -> Result<PathBuf> {
         .context("cannot locate the home directory for Vanora configuration")
 }
 
-pub(crate) fn user_agent_dir() -> Result<PathBuf> {
-    user_config_dir().map(|directory| directory.join("agents"))
-}
-
 pub(crate) struct RemoteSessionWorkerParams {
     pub(crate) tab_id: usize,
     pub(crate) session_id: String,
@@ -1157,12 +540,18 @@ pub(crate) struct RemoteSessionWorkerParams {
     pub(crate) interaction_rx: mpsc::UnboundedReceiver<RemoteInteractionReply>,
     pub(crate) cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
     pub(crate) event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+    /// The Core runs on this machine, so this terminal's preferences, saved
+    /// in the settings both read, also apply to the live conversation.
+    pub(crate) local_core: bool,
+    /// How to find the shared Core again after it restarted.
+    pub(crate) shared_core: Option<SharedCoreReconnect>,
 }
 
 pub(crate) struct RemoteConnectionParams<'a> {
     pub(crate) tab_id: usize,
     pub(crate) session_id: &'a str,
     pub(crate) peer: &'a RemotePeer,
+    pub(crate) local_core: bool,
     pub(crate) writer: RemoteSessionWriter,
     pub(crate) reader: RemoteSessionReader,
     pub(crate) prompt_rx: &'a mut mpsc::UnboundedReceiver<TuiPrompt>,
@@ -1195,33 +584,186 @@ pub(crate) struct RemoteConnectionParams<'a> {
     pub(crate) dequeue_channel_open: &'a mut bool,
     pub(crate) setting_channel_open: &'a mut bool,
     pub(crate) prompt_id_namespace: &'a str,
+    pub(crate) side_questions: &'a mut SideQuestionsInFlight,
 }
 
-pub(crate) struct SessionWorkerParams {
-    pub(crate) tab_id: usize,
-    pub(crate) session: AgentSession,
-    pub(crate) queue_rx: mpsc::UnboundedReceiver<QueuedInputRequest>,
-    pub(crate) dequeue_rx: mpsc::UnboundedReceiver<()>,
-    pub(crate) setting_rx: mpsc::UnboundedReceiver<SessionSettingRequest>,
-    pub(crate) cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
-    pub(crate) event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
+/// This tab's side questions the Core is answering, by the Core's question ID,
+/// with the tab's own ID and the signal that stops their cancellation watch.
+pub(crate) struct SideQuestionsInFlight {
+    pub(crate) open: HashMap<String, (u64, tokio::sync::oneshot::Sender<()>)>,
+    /// A question whose card closed, by the Core's ID, to stop on the Core.
+    pub(crate) cancel_tx: mpsc::UnboundedSender<String>,
+    pub(crate) cancel_rx: mpsc::UnboundedReceiver<String>,
 }
 
-/// Split a `defaultModel` setting into an optional provider filter and a model ID.
-///
-/// The setting accepts Pi's `provider/model` form (split at the first slash so model IDs may
-/// contain slashes) or a bare model ID, which keeps Pi's initial-provider choice.
-pub(crate) fn default_model_identity(value: &str) -> Option<(Option<&str>, &str)> {
-    let value = value.trim();
-    if value.is_empty() {
-        return None;
-    }
-    match value.split_once('/') {
-        Some((provider, model)) if !provider.is_empty() && !model.is_empty() => {
-            Some((Some(provider), model))
+impl SideQuestionsInFlight {
+    pub(crate) fn new() -> Self {
+        let (cancel_tx, cancel_rx) = mpsc::unbounded_channel();
+        Self {
+            open: HashMap::new(),
+            cancel_tx,
+            cancel_rx,
         }
-        Some(_) => None,
-        None => Some((None, value)),
+    }
+
+    /// Ask the Core a side question and stop it when its card closes.
+    pub(crate) async fn ask(
+        &mut self,
+        writer: &mut RemoteSessionWriter,
+        tab_id: usize,
+        id: u64,
+        question: String,
+        cancellation: CancellationToken,
+    ) -> Result<()> {
+        let question_id = format!("t{tab_id}-btw-{id}");
+        writer
+            .send_side_question(&vanora_core::protocol::SideQuestionControlRequest::Ask {
+                id: Some(question_id.clone()),
+                question,
+                question_id: Some(question_id.clone()),
+            })
+            .await?;
+        let (done, finished) = tokio::sync::oneshot::channel();
+        self.open.insert(question_id.clone(), (id, done));
+        let cancel_tx = self.cancel_tx.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = cancellation.cancelled() => {
+                    let _ = cancel_tx.send(question_id);
+                }
+                // The answer ended first; nothing is left to stop.
+                _ = finished => {}
+            }
+        });
+        Ok(())
+    }
+
+    /// Side-question records answer this tab's `/btw`, never the conversation:
+    /// consume them, and hand back any other record.
+    pub(crate) fn handle_record(
+        &mut self,
+        tab_id: usize,
+        session_id: &str,
+        record: RpcOutputRecord,
+        event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) -> Option<RpcOutputRecord> {
+        use vanora_core::protocol::{
+            COMMAND_ASK_SIDE_QUESTION, COMMAND_CANCEL_SIDE_QUESTION, COMMAND_GET_SIDE_QUESTIONS,
+            EVENT_SIDE_QUESTION_DELTA, EVENT_SIDE_QUESTION_END, EVENT_SIDE_QUESTION_START,
+        };
+        let send = |event: UiEvent| {
+            let _ = event_tx.send((tab_id, event));
+        };
+        match record {
+            RpcOutputRecord::Response(response)
+                if response.command == COMMAND_GET_SIDE_QUESTIONS =>
+            {
+                if response.success {
+                    let records = response
+                        .data
+                        .as_ref()
+                        .and_then(|data| data["items"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .map(|item| vanora_core::runtime::SideQuestionRecord {
+                            question: item["question"].as_str().unwrap_or_default().to_owned(),
+                            answer: item["answer"].as_str().unwrap_or_default().to_owned(),
+                            usage: item.get("usage").and_then(crate::remote_events::pi_usage),
+                            recorded_at_ms: item["recordedAtMs"].as_u64().unwrap_or_default(),
+                        })
+                        .collect();
+                    send(UiEvent::SideQuestionHistory {
+                        session: Some(session_id.to_owned()),
+                        records,
+                    });
+                }
+                None
+            }
+            RpcOutputRecord::Response(response)
+                if response.command == COMMAND_ASK_SIDE_QUESTION =>
+            {
+                if !response.success
+                    && let Some((id, _)) = response
+                        .id
+                        .as_deref()
+                        .and_then(|question_id| self.open.remove(question_id))
+                {
+                    send(UiEvent::SideQuestionFinished {
+                        id,
+                        result: Err(response
+                            .error
+                            .unwrap_or_else(|| "the Core could not ask the question".to_owned())),
+                    });
+                }
+                None
+            }
+            RpcOutputRecord::Response(response)
+                if response.command == COMMAND_CANCEL_SIDE_QUESTION =>
+            {
+                None
+            }
+            RpcOutputRecord::Event(event) => {
+                let question_id = event["questionId"].as_str().unwrap_or_default();
+                match event["type"].as_str() {
+                    Some(EVENT_SIDE_QUESTION_START) => None,
+                    Some(EVENT_SIDE_QUESTION_DELTA) => {
+                        if let Some((id, _)) = self.open.get(question_id) {
+                            send(UiEvent::SideQuestionText {
+                                id: *id,
+                                text: event["delta"].as_str().unwrap_or_default().to_owned(),
+                            });
+                        }
+                        None
+                    }
+                    Some(EVENT_SIDE_QUESTION_END) => {
+                        if let Some((id, _)) = self.open.remove(question_id) {
+                            let result = if let Some(error) = event["error"].as_str() {
+                                Err(error.to_owned())
+                            } else if event["cancelled"].as_bool() == Some(true) {
+                                Ok(None)
+                            } else {
+                                Ok(Some(vanora_core::runtime::SideAnswer {
+                                    question: event["question"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    text: event["answer"].as_str().unwrap_or_default().to_owned(),
+                                    usage: event
+                                        .get("usage")
+                                        .and_then(crate::remote_events::pi_usage),
+                                    provider: event["provider"]
+                                        .as_str()
+                                        .unwrap_or_default()
+                                        .to_owned(),
+                                    model: event["model"].as_str().unwrap_or_default().to_owned(),
+                                }))
+                            };
+                            send(UiEvent::SideQuestionFinished { id, result });
+                        }
+                        None
+                    }
+                    _ => Some(RpcOutputRecord::Event(event)),
+                }
+            }
+            record => Some(record),
+        }
+    }
+
+    /// The connection closed, and the Core stopped every answer with it.
+    pub(crate) fn connection_lost(
+        &mut self,
+        tab_id: usize,
+        event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+    ) {
+        for (_, (id, _)) in self.open.drain() {
+            let _ = event_tx.send((
+                tab_id,
+                UiEvent::SideQuestionFinished {
+                    id,
+                    result: Err("the connection to the Core was lost".to_owned()),
+                },
+            ));
+        }
     }
 }
 
@@ -1231,51 +773,3 @@ pub(crate) const SIGNED_OUT_MODEL_LABEL: &str = vanora_core::runtime::SIGNED_OUT
 /// What a signed-out tab says when it opens and when it holds a prompt back.
 pub(crate) const SIGNED_OUT_STATUS: &str =
     "Not signed in · run /login to sign in to a provider, or set a provider API key and restart";
-
-pub(crate) fn restore_session_model_selection(
-    args: &mut Args,
-    snapshot: &vanora_core::runtime::SessionSnapshot,
-) -> Result<()> {
-    if args.provider.is_some()
-        || args.model.is_some()
-        || args.api.is_some()
-        || env::var_os("VANORA_PROVIDER").is_some()
-    {
-        return Ok(());
-    }
-
-    let Some(selection) = vanora_core::runtime::persisted_model_selection(snapshot)? else {
-        return Ok(());
-    };
-    args.provider = Some(selection.provider);
-    args.model = Some(selection.model_id);
-    args.api = selection
-        .api
-        .as_deref()
-        .map(|api| api.parse::<ProviderApi>())
-        .transpose()?;
-    Ok(())
-}
-
-pub(crate) fn validate_provider_api(
-    provider: &ProviderKind,
-    api: Option<ProviderApi>,
-) -> Result<()> {
-    let apis = provider.chat_apis();
-    if apis.is_empty() {
-        bail!("provider {} does not expose a chat API", provider.id());
-    }
-    if let Some(api) = api
-        && !apis.contains(&api)
-    {
-        bail!(
-            "provider {} does not use {api}; choose from {}",
-            provider.id(),
-            apis.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    Ok(())
-}

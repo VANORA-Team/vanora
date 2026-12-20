@@ -196,15 +196,33 @@ pub(crate) async fn list_sessions(
 pub(crate) async fn create_session(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Json(request): Json<WorkspacePathRequest>,
+    Json(request): Json<crate::protocol::workspace::WorkspaceSessionRequest>,
 ) -> Result<Json<Value>, StatusCode> {
-    authorize_host_session(&headers, &state)?;
-    let path = blocking(move || canonical_directory(Path::new(&request.path))).await?;
-    let session = state
-        .sessions
-        .create_workspace_session(SessionId::new(), &path)
-        .await
-        .map_err(internal_error)?;
+    let principal = authenticate_host(&headers, &state)?;
+    // Launch options can load plugins and credentials into this Core, so they
+    // come only from the owner's own terminals.
+    if !request.launch.is_empty()
+        && !matches!(
+            principal,
+            crate::server::access::AuthenticatedPrincipal::Owner
+        )
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let requested = request.path;
+    let path = blocking(move || canonical_directory(Path::new(&requested))).await?;
+    let session = if request.launch.is_empty() {
+        state
+            .sessions
+            .create_workspace_session(SessionId::new(), &path)
+            .await
+    } else {
+        state
+            .sessions
+            .create_launched_session(SessionId::new(), &path, request.launch)
+            .await
+    }
+    .map_err(internal_error)?;
     Ok(created_session_response(session.session_id()))
 }
 

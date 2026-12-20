@@ -66,7 +66,7 @@ pub(crate) struct Manager {
 }
 
 impl Manager {
-    pub(super) fn new(store: WorkspaceTrustStore, directory: &Path) -> Result<Self> {
+    pub(crate) fn new(store: WorkspaceTrustStore, directory: &Path) -> Result<Self> {
         let mut manager = Self {
             store,
             current: resolve_workspace(directory)?,

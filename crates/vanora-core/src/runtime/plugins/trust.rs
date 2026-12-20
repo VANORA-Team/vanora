@@ -667,12 +667,21 @@ fn collect_files(root: &Path, directory: &Path, files: &mut Vec<PluginFile>) -> 
                 format!("plugin path escaped its root: {}", path.display()),
             )
         })?;
-        let relative = relative.to_str().ok_or_else(|| {
-            PluginError::new(
-                PluginErrorCode::InvalidManifest,
-                format!("plugin path is not valid UTF-8: {}", path.display()),
-            )
-        })?;
+        // Files are named the way a package names them, with `/` between
+        // folders, so the digest is the package tree hash on every platform
+        // and a Windows path separator cannot make an installed plugin
+        // differ from the one the user trusted.
+        let relative = relative
+            .components()
+            .map(|component| component.as_os_str().to_str())
+            .collect::<Option<Vec<_>>>()
+            .map(|parts| parts.join("/"))
+            .ok_or_else(|| {
+                PluginError::new(
+                    PluginErrorCode::InvalidManifest,
+                    format!("plugin path is not valid UTF-8: {}", path.display()),
+                )
+            })?;
         let metadata = entry.metadata().map_err(|error| {
             PluginError::new(
                 PluginErrorCode::Io,
@@ -680,7 +689,7 @@ fn collect_files(root: &Path, directory: &Path, files: &mut Vec<PluginFile>) -> 
             )
         })?;
         files.push(PluginFile {
-            relative: relative.to_owned(),
+            relative,
             path,
             len: metadata.len(),
             modified: metadata.modified().ok(),
@@ -749,6 +758,37 @@ mod tests {
         assert!(
             update_project_plugin_trust(workspace.path(), &settings, &tampered.plugins, true)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn declining_project_plugins_forgets_only_this_projects_names() {
+        let workspace = tempdir().unwrap();
+        let plugin = workspace.path().join(".vanora/plugins/demo");
+        fs::create_dir_all(&plugin).unwrap();
+        fs::write(
+            plugin.join("plugin.json"),
+            br#"{"apiVersion":2,"id":"demo","version":"0.1.0","runtime":{"kind":"wasm","entry":"plugin.wasm"}}"#,
+        )
+        .unwrap();
+        fs::write(plugin.join("plugin.wasm"), b"component").unwrap();
+        let settings = workspace.path().join("settings.json");
+        fs::write(
+            &settings,
+            r#"{"theme":"light","trustedPlugins":{"old":"sha256:old","demo":"sha256:stale"}}"#,
+        )
+        .unwrap();
+
+        let review = project_plugin_trust(workspace.path(), &settings).unwrap();
+        update_project_plugin_trust(workspace.path(), &settings, &review.plugins, false).unwrap();
+
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(value["theme"], "light");
+        assert_eq!(value["trustedPlugins"]["old"], "sha256:old");
+        assert!(
+            value["trustedPlugins"].get("demo").is_none(),
+            "declining removes only the current project's plugin names"
         );
     }
 

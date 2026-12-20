@@ -353,10 +353,7 @@ pub(crate) fn focused_clipboard_text(
         Target::Search => ("transcript search", &app.search.as_ref()?.editor),
         Target::WorkspaceFilter | Target::WorkspacePath => {
             let trust_prompt::WorkspaceTrustPrompt::Manage(manager) =
-                app.local_workspace_trust.as_ref()?
-            else {
-                return None;
-            };
+                app.local_workspace_trust.as_ref()?;
             let (label, editor) = manager.field()?;
             (label, &editor.query)
         }

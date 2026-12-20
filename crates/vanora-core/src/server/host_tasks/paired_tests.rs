@@ -42,6 +42,13 @@ async fn existing_lan_device_can_manage_workspaces_and_tasks() -> Result<()> {
             path: path_string(path)?,
         })
     };
+    let session_request =
+        |path: &Path| -> Result<crate::protocol::workspace::WorkspaceSessionRequest> {
+            Ok(crate::protocol::workspace::WorkspaceSessionRequest {
+                path: path_string(path)?,
+                launch: Vec::new(),
+            })
+        };
 
     let Json(opened) = crate::server::workspace::create(
         State(state.clone()),
@@ -63,7 +70,7 @@ async fn existing_lan_device_can_manage_workspaces_and_tasks() -> Result<()> {
     let Json(created) = crate::server::workspace::create_session(
         State(state.clone()),
         header.clone(),
-        Json(workspace(&target)?),
+        Json(session_request(&target)?),
     )
     .await
     .map_err(status_error)?;
@@ -144,7 +151,7 @@ async fn existing_lan_device_can_manage_workspaces_and_tasks() -> Result<()> {
         crate::server::workspace::create_session(
             State(state.clone()),
             guest.clone(),
-            Json(workspace(&target)?)
+            Json(session_request(&target)?)
         )
         .await
         .err(),

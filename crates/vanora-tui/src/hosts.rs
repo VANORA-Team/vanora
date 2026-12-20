@@ -45,10 +45,12 @@ pub struct CoreRestartPrompt {
 }
 
 impl CoreRestartPrompt {
-    pub async fn confirm(self, active_tasks: Option<usize>) -> bool {
+    /// Ask whether to restart the local Core, saying `reason`.
+    pub async fn confirm(self, active_tasks: Option<usize>, reason: &'static str) -> bool {
         let (answer, response) = tokio::sync::oneshot::channel();
         let event = UiEvent::ConfirmCoreRestart {
             active_tasks,
+            reason,
             answer,
         };
         self.events.send((self.tab, event)).is_ok() && response.await.unwrap_or(false)
@@ -90,6 +92,7 @@ pub(crate) enum HostPicker {
     ConfirmRestart {
         selected: usize,
         active_tasks: Option<usize>,
+        reason: &'static str,
         answer: tokio::sync::oneshot::Sender<bool>,
     },
     PairedDevices(Box<devices::DeviceList>),
@@ -155,10 +158,7 @@ pub(crate) fn set_switches(
         return;
     };
     tab.app.host_picker = Some(HostPicker::Switching { selected });
-    let directory = tab
-        .local_resources
-        .as_ref()
-        .map(|local| local.directory.clone());
+    let directory = tab.autocomplete_root.clone();
     let id = tab.id;
     let events = events.clone();
     tokio::spawn(async move {
@@ -669,18 +669,19 @@ pub(crate) fn render_picker(app: &App, width: u16, max_rows: usize) -> HostPicke
             rows.push(row("dim", hint));
         }
         HostPicker::Switching { .. } => rows.push(row("text", "Applying Remote settings…")),
-        HostPicker::ConfirmRestart { active_tasks, .. } => {
+        HostPicker::ConfirmRestart {
+            active_tasks,
+            reason,
+            ..
+        } => {
             rows[1] = row("accent", "── Restart the local Core? ──");
-            rows.push(row(
-                "text",
-                "This Core is too old to change Remote settings.",
-            ));
+            rows.push(row("text", reason));
             if let Some(count) = active_tasks.filter(|count| *count > 0) {
                 rows.push(row("warning", &format!("Unfinished Host tasks: {count}")));
             }
             rows.push(row(
                 "warning",
-                "Restarting disconnects clients and cancels active runs.",
+                "Restarting cancels active runs; terminals reconnect on their own.",
             ));
             rows.push(row("dim", "Y restart and retry · N/Esc cancel"));
         }
@@ -978,10 +979,7 @@ pub(crate) fn begin_hosting(
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
     requester.app.host_picker = Some(HostPicker::StartingHost(transport));
-    let directory = requester
-        .local_resources
-        .as_ref()
-        .map(|local| local.directory.clone());
+    let directory = requester.autocomplete_root.clone();
     let id = requester.id;
     let event_tx = event_tx.clone();
     tokio::spawn(async move {
@@ -1333,7 +1331,7 @@ fn load_host_purposes() -> Result<BTreeMap<String, String>> {
 
 impl Hosts {
     pub(crate) fn new(profiles: HostProfiles, primary: &Tab, mode: SessionMode) -> Self {
-        let autocomplete = autocomplete_items(&profiles, matches!(mode, SessionMode::Local(_)));
+        let autocomplete = autocomplete_items(&profiles, mode.local.is_some());
         Self {
             device_aliases: profiles
                 .iter()
@@ -1374,6 +1372,19 @@ impl Hosts {
         &self.primary_mode
     }
 
+    /// Use `peer`, the connection a tab made to the restarted shared Core, for this
+    /// terminal's own requests to it.
+    pub(crate) fn set_shared_core_peer(&mut self, peer: RemotePeer) {
+        if self
+            .primary_mode
+            .local
+            .as_ref()
+            .is_some_and(|local| local.shared.is_some())
+        {
+            self.primary_mode.peer = peer;
+        }
+    }
+
     pub(crate) fn peer_for(&self, name: &str) -> Result<RemotePeer> {
         let profile = self
             .profiles
@@ -1382,12 +1393,10 @@ impl Hosts {
         if !matches!(profile, HostProfile::Configured(_)) {
             return profile.peer(name);
         }
-        if self.primary_host.as_deref() == Some(name)
-            && let SessionMode::Remote(remote) = &self.primary_mode
-        {
-            return Ok(remote.peer.clone());
+        if self.primary_host.as_deref() == Some(name) {
+            return Ok(self.primary_mode.peer.clone());
         }
-        if let Some(SessionMode::Remote(remote)) = self.modes.get(&Some(Arc::from(name))) {
+        if let Some(remote) = self.modes.get(&Some(Arc::from(name))) {
             return Ok(remote.peer.clone());
         }
         profile.peer(name)
@@ -1437,10 +1446,8 @@ impl Hosts {
         if name.is_empty() {
             let tab = &mut tabs[*active];
             tab.app.cancel_prompt_autocomplete();
-            let can_review = tab.local_resources.is_some()
-                || (tab.remote_workspace.is_some()
-                    && matches!(self.mode(tab), SessionMode::Remote(remote)
-                    if remote.access.session_id().is_none()));
+            let can_review = tab.autocomplete_root.is_some()
+                || (tab.remote_workspace.is_some() && self.mode(tab).access.session_id().is_none());
             let mut list = directory::Picker::new(
                 self.autocomplete.iter().map(|item| item.value.clone()),
                 can_review,
@@ -1454,10 +1461,11 @@ impl Hosts {
             .map_or((name.as_str(), None), |(name, path)| {
                 (name, Some(path.trim()))
             });
-        if name == "local" && matches!(self.primary(), SessionMode::Local(_)) {
-            if let Some(selected) = tabs.iter().position(|tab| {
-                tab.app.state != RunState::Unavailable && tab.remote_session_id.is_none()
-            }) {
+        if name == "local" && self.primary().local.is_some() {
+            if let Some(selected) = tabs
+                .iter()
+                .position(|tab| tab.app.state != RunState::Unavailable && tab.host.is_none())
+            {
                 *active = selected;
                 reset_double_key_timers(&mut tabs[selected].app);
                 return;
@@ -1532,14 +1540,13 @@ impl Hosts {
         match action {
             HostWorkspaceAction::ReviewCurrent => {
                 let tab = &mut tabs[*active];
-                match self.mode(tab) {
-                    SessionMode::Local(_) => {
-                        if let Err(error) = trust_prompt::review_local_workspace(tab) {
-                            tab.app.status =
-                                sanitize_single_line(&format!("Workspace trust · {error:#}"));
-                        }
+                if tab.autocomplete_root.is_some() {
+                    if let Err(error) = trust_prompt::review_local_workspace(tab) {
+                        tab.app.status =
+                            sanitize_single_line(&format!("Workspace trust · {error:#}"));
                     }
-                    SessionMode::Remote(remote) => review_remote_workspace(tab, remote, event_tx),
+                } else {
+                    review_remote_workspace(tab, self.mode(tab), event_tx);
                 }
             }
             HostWorkspaceAction::Browse { host, path, create } => {
@@ -1583,15 +1590,14 @@ impl Hosts {
                 }
             }
             HostWorkspaceAction::TrustAttached { path, trusted } => {
-                if let SessionMode::Remote(remote) = self.mode(&tabs[*active]) {
-                    set_remote_workspace_trust(
-                        &mut tabs[*active],
-                        &remote.peer,
-                        path,
-                        Some(trusted),
-                        event_tx,
-                    );
-                }
+                let peer = self.mode(&tabs[*active]).peer.clone();
+                set_remote_workspace_trust(
+                    &mut tabs[*active],
+                    &peer,
+                    path,
+                    Some(trusted),
+                    event_tx,
+                );
             }
             HostWorkspaceAction::Resume { pending, trusted } => {
                 pending.confirm(trusted, tabs[*active].id, event_tx.clone());
@@ -1662,10 +1668,9 @@ impl Hosts {
             tab.app.host_autocomplete_items = Arc::clone(&self.autocomplete);
             let host_key = Some(name);
             if host_key == self.primary_host {
-                self.primary_mode = SessionMode::Remote(Box::new(remote));
+                self.primary_mode = remote;
             } else {
-                self.modes
-                    .insert(host_key, SessionMode::Remote(Box::new(remote)));
+                self.modes.insert(host_key, remote);
             }
             tabs.push(tab);
             if requester_is_active {
@@ -1867,6 +1872,7 @@ pub(crate) fn request_host_tab(
                 prefill: None,
                 history_anchor: None,
                 managed_task_id: None,
+                new_conversation: false,
             })
         }
         .await

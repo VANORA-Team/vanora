@@ -103,13 +103,9 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<Exit
             crate::runtime::storage::migration::migrate_if_needed(
                 &crate::runtime::resolve_agent_dir()?,
             )?;
-            start_daemon(
-                &path,
-                &["--listen".into(), "127.0.0.1:0".into()],
-                None,
-                None,
-            )
-            .await?;
+            // The same Core as every other start, so Remote can turn on later
+            // without a restart.
+            super::remote_control::start_shared_core(&path, None, None).await?;
             Ok(ExitCode::SUCCESS)
         }
         DaemonCommand::Stop => stop_daemon(&path).await,

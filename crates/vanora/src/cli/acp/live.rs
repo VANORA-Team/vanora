@@ -7,9 +7,12 @@ use std::{
     time::Duration,
 };
 
+use crate::cli::TerminalInteraction;
+use crate::cli::headless_core::HeadlessCore;
+use crate::cli::headless_prompts::{InteractionAnswers, PromptClient, RunEvents};
 use crate::runtime::{
-    AgentSession, CancellationToken, EditorBuffers, InteractionEvent, InteractionReceiver,
-    InteractionRequest, SessionId, ToolFileSystemFuture,
+    AgentSession, CancellationToken, EditorBuffers, InteractionResponse, RawImageContent,
+    RunConfig, SessionId, SessionReadHandle, ToolFileSystemFuture,
 };
 use agent_client_protocol::{
     Error, RequestCancellation, RequestCancellationHandle, UntypedMessage, v1::schema,
@@ -25,6 +28,17 @@ use super::{
     invalid, notify, respond, sessions,
 };
 
+/// The approvals and questions of a session's runs, and the editor's
+/// answers to them.
+type InteractionChannels = (mpsc::UnboundedReceiver<TerminalInteraction>, AnswerSender);
+
+/// Where the editor's answers go, by the ID of the request they answer.
+type AnswerSender = mpsc::UnboundedSender<(u64, InteractionResponse)>;
+
+/// The session's conversation in the Core, shared with the task that sends
+/// the editor's answers while no operation holds it.
+type SharedClient = Arc<AsyncMutex<Option<PromptClient>>>;
+
 pub(super) struct WorkspaceSetup {
     pub(super) cwd: PathBuf,
     pub(super) additional_directories: Vec<PathBuf>,
@@ -35,7 +49,13 @@ pub(super) struct LiveSession {
     id: SessionId,
     setup: WorkspaceSetup,
     client_events: events::ClientFeatures,
-    agent: AsyncMutex<Option<AgentSession>>,
+    /// The session's conversation in the process's Core, driven one
+    /// operation at a time.
+    client: SharedClient,
+    core: Arc<HeadlessCore>,
+    core_id: String,
+    /// Reads the conversation's saved history for a replay.
+    reader: Option<SessionReadHandle>,
     state: Mutex<State>,
     operation_settled: Notify,
     events: Arc<Mutex<events::TurnEvents>>,
@@ -45,7 +65,7 @@ pub(super) struct LiveSession {
 struct State {
     phase: Phase,
     closing: bool,
-    interactions: Option<InteractionReceiver>,
+    interactions: Option<InteractionChannels>,
     bridge: Option<InteractionBridge>,
 }
 
@@ -61,21 +81,37 @@ enum Phase {
 }
 
 impl LiveSession {
-    pub(super) fn new(
+    /// Serve the session the factory built in the process's Core. The editor
+    /// answers its approvals and questions, and its file tools read the
+    /// editor's buffers when the editor offers them.
+    pub(super) async fn serve(
         id: SessionId,
         setup: WorkspaceSetup,
         mut agent: AgentSession,
-        interactions: InteractionReceiver,
+        config: RunConfig,
+        factory: &sessions::SessionFactory,
         connection: Connection,
         client: ClientFeatures,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         if client.read_text_file {
             agent.set_editor_buffers(Arc::new(Buffers {
                 id,
                 connection: connection.clone(),
             }));
         }
-        Self {
+        let reader = agent.session_read_handle();
+        let frontend = crate::server::SessionFrontend {
+            interactive: true,
+            sandbox_review: client.events.sandbox_review,
+        };
+        let (core, core_id) = factory.serve(agent, config, frontend).await?;
+        let (requests, incoming) = mpsc::unbounded_channel();
+        let (answer_sender, answers) = mpsc::unbounded_channel();
+        let conversation = PromptClient::new(
+            core.connect_to(&core_id).await?,
+            Some(InteractionAnswers::channels(requests, answers)),
+        );
+        Ok(Self {
             id,
             events: Arc::new(Mutex::new(events::TurnEvents::new(
                 setup.cwd.clone(),
@@ -83,25 +119,29 @@ impl LiveSession {
             ))),
             setup,
             client_events: client.events,
-            agent: AsyncMutex::new(Some(agent)),
+            client: Arc::new(AsyncMutex::new(Some(conversation))),
+            core,
+            core_id,
+            reader,
             state: Mutex::new(State {
                 phase: Phase::Idle,
                 closing: false,
-                interactions: Some(interactions),
+                interactions: Some((incoming, answer_sender)),
                 bridge: None,
             }),
             operation_settled: Notify::new(),
             connection,
-        }
+        })
     }
 
     pub(super) fn start_interactions(&self) {
         let mut state = lock(&self.state);
-        if let Some(receiver) = state.interactions.take() {
+        if let Some((incoming, answers)) = state.interactions.take() {
             let (drain, barriers) = mpsc::unbounded_channel();
             let task = tokio::spawn(forward_interactions(
                 self.id,
-                receiver,
+                incoming,
+                (answers, Arc::clone(&self.client)),
                 self.connection.clone(),
                 Arc::clone(&self.events),
                 barriers,
@@ -175,8 +215,11 @@ impl LiveSession {
         while !matches!(lock(&self.state).phase, Phase::Idle) {
             self.operation_settled.notified().await;
         }
-        if let Some(agent) = self.agent.lock().await.take() {
-            sessions::close(agent).await;
+        // Closing the conversation in the Core ends its run and shuts its
+        // plugins down; the process's other sessions keep running.
+        if let Some(client) = self.client.lock().await.take() {
+            let _ = client.close().await;
+            let _ = self.core.close(&self.core_id).await;
         }
         let bridge = lock(&self.state).bridge.take();
         if let Some(bridge) = bridge {
@@ -200,9 +243,9 @@ impl LiveSession {
 
     pub(super) async fn configure(&self, id: &str, value: Value) -> RpcResult<Value> {
         let _operation = Operation(Some(self));
-        let mut active = self.agent.lock().await;
+        let mut active = self.client.lock().await;
         let result = match active.as_mut() {
-            Some(agent) => sessions::set_config(agent, id, value)
+            Some(client) => sessions::set_config(client, id, value)
                 .await
                 .map_err(invalid),
             None => Err(busy()),
@@ -236,13 +279,13 @@ impl LiveSession {
                 "close the session before changing its workspace or MCP servers",
             ));
         }
-        let active = self.agent.lock().await;
-        let agent = active.as_ref().ok_or_else(busy)?;
-        let config = sessions::config(agent).await.map_err(internal)?;
+        let mut active = self.client.lock().await;
+        let client = active.as_mut().ok_or_else(busy)?;
+        let config = sessions::live_config(client).await.map_err(internal)?;
         if cancellation.is_cancelled() {
             return Err(Error::request_cancelled());
         }
-        if replay && let Some(reader) = agent.session_read_handle() {
+        if replay && let Some(reader) = &self.reader {
             let snapshot = reader.share_snapshot().map_err(internal)?;
             for update in
                 events::replay(&snapshot, &self.setup.cwd, self.client_events).map_err(internal)?
@@ -261,15 +304,19 @@ impl LiveSession {
     ) {
         let operation = Operation(Some(self));
         let cancellation = responder.cancellation();
-        let mut active = self.agent.lock().await;
-        let Some(agent) = active.as_mut() else {
+        let mut active = self.client.lock().await;
+        let Some(client) = active.as_mut() else {
             respond(responder, Err(busy()));
             return;
         };
-        let config_before = configuration_identity(agent);
-        let mut sink = |event| {
-            for update in lock(&self.events).map(event) {
-                notify(&self.connection, self.id, update)?;
+        let config_before = sessions::live_configuration_identity(client).await;
+        let mut run_events = RunEvents::default();
+        let (turn_events, connection, id) = (&self.events, &self.connection, self.id);
+        let mut sink = |record: &Value| -> anyhow::Result<()> {
+            if let Some(event) = run_events.decode(record) {
+                for update in lock(turn_events).map(event) {
+                    notify(connection, id, update)?;
+                }
             }
             Ok(())
         };
@@ -277,12 +324,12 @@ impl LiveSession {
             token.cancel();
             Ok(())
         } else {
-            let run = agent.prompt_with_raw_images_with_cancel(
-                input.text,
-                input.images,
-                &token,
-                &mut sink,
-            );
+            let images = input
+                .images
+                .iter()
+                .map(RawImageContent::to_rpc_value)
+                .collect();
+            let run = client.prompt_with_cancel(input.text, images, Some(&token), &mut sink);
             tokio::pin!(run);
             tokio::select! {
                 result = &mut run => result,
@@ -297,8 +344,8 @@ impl LiveSession {
         for update in completion.updates {
             let _ = notify(&self.connection, self.id, update);
         }
-        if config_before != configuration_identity(agent)
-            && let Ok(config) = sessions::config(agent).await
+        if config_before != sessions::live_configuration_identity(client).await
+            && let Ok(config) = sessions::live_config(client).await
         {
             let _ = notify(
                 &self.connection,
@@ -321,16 +368,6 @@ impl LiveSession {
         };
         operation.respond(responder, result);
     }
-}
-
-fn configuration_identity(
-    agent: &AgentSession,
-) -> (Option<Value>, crate::runtime::ThinkingSelection, bool) {
-    (
-        agent.model_info().ok(),
-        agent.thinking_selection(),
-        agent.plan_state().is_active(),
-    )
 }
 
 struct Operation<'a>(Option<&'a LiveSession>);
@@ -394,15 +431,17 @@ impl EditorBuffers for Buffers {
 }
 
 struct PendingInteraction {
-    core: InteractionRequest,
     call: events::InteractionCall,
     cancel: RequestCancellationHandle,
     task: AbortHandle,
 }
 
+/// Ask the editor each approval and question of the session's runs, and
+/// send its answers back to the conversation in the Core.
 async fn forward_interactions(
     id: SessionId,
-    mut incoming: InteractionReceiver,
+    mut incoming: mpsc::UnboundedReceiver<TerminalInteraction>,
+    (answers, client): (AnswerSender, SharedClient),
     connection: Connection,
     events: Arc<Mutex<events::TurnEvents>>,
     mut barriers: mpsc::UnboundedReceiver<oneshot::Sender<()>>,
@@ -415,9 +454,9 @@ async fn forward_interactions(
             biased;
             _ = connection.incoming_closed() => break,
             event = incoming.recv() => match event {
-                Some(InteractionEvent::Request(core)) if core.is_pending() => {
-                    let key = core.id();
-                    let interaction = lock(&events).interaction(&id_text, &core);
+                Some(TerminalInteraction::Request(request)) => {
+                    let key = request.id;
+                    let interaction = lock(&events).interaction(&id_text, &request);
                     for update in interaction.updates { let _ = notify(&connection, id, update); }
                     if let Some(call) = interaction.call
                         && let Ok(message) = UntypedMessage::new(call.method, &call.params)
@@ -425,11 +464,10 @@ async fn forward_interactions(
                         let request = connection.send_request(message);
                         let cancel = request.cancellation_handle();
                         let task = responses.spawn(async move { (key, request.block_task().await) });
-                        pending.insert(key, PendingInteraction { core, call, cancel, task });
+                        pending.insert(key, PendingInteraction { call, cancel, task });
                     }
                 }
-                Some(InteractionEvent::Request(_)) => {}
-                Some(InteractionEvent::Withdrawn(key)) => {
+                Some(TerminalInteraction::Withdrawn(key)) => {
                     if let Some(interaction) = pending.remove(&key) {
                         let _ = interaction.cancel.cancel();
                         interaction.task.abort();
@@ -445,7 +483,18 @@ async fn forward_interactions(
                     && let Some(interaction) = pending.remove(&key)
                 {
                     let response = interaction.call.resolve(result.as_ref().ok());
-                    let accepted = response.is_some_and(|response| interaction.core.respond(response).is_ok());
+                    let accepted = response.is_some_and(|response| answers.send((key, response)).is_ok());
+                    if accepted {
+                        // A turn in progress sends the answer itself; once the
+                        // session is idle, as after a turn that left a question
+                        // open, this sends it without waiting for the next one.
+                        let client = Arc::clone(&client);
+                        tokio::spawn(async move {
+                            if let Some(client) = client.lock().await.as_mut() {
+                                let _ = client.flush_answers().await;
+                            }
+                        });
+                    }
                     if let Some(update) = interaction.call.finish(accepted) {
                         let _ = notify(&connection, id, update);
                     }

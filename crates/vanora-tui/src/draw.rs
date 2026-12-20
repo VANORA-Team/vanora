@@ -1189,30 +1189,13 @@ fn draw_inner(
     let pending_room = usize::from(safe_height).saturating_sub(
         3 + band_rows + bottom_border_rows + working_rows + tip_rows + panel_minimum,
     );
-    let (pending_lines, queue_details) = tabs
-        .get(active_tab)
-        .and_then(|tab| tab.queue_control.as_ref())
-        .map(|queue| queue.snapshot())
-        .map_or_else(
-            || {
-                widgets::composer::pending_layout(
-                    app,
-                    &app.remote_queue_steering,
-                    &app.remote_queue_follow_up,
-                    safe_width,
-                    pending_room,
-                )
-            },
-            |queued| {
-                widgets::composer::pending_layout(
-                    app,
-                    &queued.steering,
-                    &queued.follow_up,
-                    safe_width,
-                    pending_room,
-                )
-            },
-        );
+    let (pending_lines, queue_details) = widgets::composer::pending_layout(
+        app,
+        &app.remote_queue_steering,
+        &app.remote_queue_follow_up,
+        safe_width,
+        pending_room,
+    );
     let pending_rows = pending_lines.len();
     // Nothing sits below the composer's bottom border but its autocomplete menu.
     let footer_start_row = usize::from(safe_height);

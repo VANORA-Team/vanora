@@ -6,13 +6,14 @@ use crate::*;
 
 mod session_tree;
 
-pub(crate) use session_tree::{
-    flatten_session_tree, handle_tui_tree_command, install_branch_tree, refresh_branch_picker_tree,
-    request_branch_tree, session_tree_fold_or_up, session_tree_state_from_values,
-    session_tree_unfold_or_down, tree_nearest_visible_index,
-};
 #[cfg(test)]
-pub(crate) use session_tree::{session_tree_entry_text, session_tree_state_from_entries};
+pub(crate) use session_tree::{
+    flatten_session_tree, session_tree_entry_text, session_tree_state_from_values,
+};
+pub(crate) use session_tree::{
+    handle_tui_tree_command, install_session_tree, refresh_branch_picker_tree,
+    session_tree_fold_or_up, session_tree_unfold_or_down,
+};
 
 pub(crate) fn handle_tui_image_command(app: &mut App, prompt: &str) -> bool {
     let trimmed = prompt.trim();
@@ -295,9 +296,7 @@ pub(crate) fn handle_tui_todos_command(app: &mut App, prompt: &str) -> bool {
 /// the dispatcher to say what the command takes.
 pub(crate) fn handle_tui_btw_command(
     app: &mut App,
-    tab_id: usize,
     setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     prompt: &str,
     argument: &str,
 ) -> bool {
@@ -313,7 +312,7 @@ pub(crate) fn handle_tui_btw_command(
         clear_submitted_command(app, prompt);
         return true;
     }
-    app.status = match ask_side_question(app, tab_id, setting_tx, event_tx, question) {
+    app.status = match ask_side_question(app, setting_tx, question) {
         Ok(()) => "Side question · Esc close".to_owned(),
         Err(reason) => reason.to_owned(),
     };
@@ -390,47 +389,24 @@ pub(crate) fn handle_tui_team_command(
         }
     } else if verb.eq_ignore_ascii_case("join") || verb.eq_ignore_ascii_case("leave") {
         // A session is in no team until it joins one: its workspace's, or a team it names, which
-        // sessions in other workspaces can join too. A local tab joins through the session's own
-        // handle on its team; a remote one asks its Core, which answers with the team.
+        // sessions in other workspaces can join too. The Core answers with the team.
         let join = verb.eq_ignore_ascii_case("join");
         let team = rest.trim();
-        let Some(control) = app.subagent_control.clone() else {
-            let request = if join {
-                SessionSettingRequest::TeamJoin {
-                    team: (!team.is_empty()).then(|| team.to_owned()),
-                }
-            } else {
-                SessionSettingRequest::TeamLeave
-            };
-            let sent = setting_tx.is_some_and(|tx| tx.send(request).is_ok());
-            app.status = match (sent, join) {
-                (true, true) => "Joining the team…".to_owned(),
-                (true, false) => "Leaving the team…".to_owned(),
-                (false, _) => "Team control is unavailable in this view.".to_owned(),
-            };
-            clear_submitted_command(app, prompt);
-            return true;
-        };
-        if join {
-            match control.join_team((!team.is_empty()).then_some(team)) {
-                Ok(team) => {
-                    app.status = sanitize_terminal_text(&format!(
-                        "Joined team {team} · its other sessions show in the sidebar (Ctrl+B)"
-                    ));
-                }
-                Err(error) => {
-                    app.status =
-                        sanitize_terminal_text(&format!("Could not join a team: {error:#}"));
-                }
+        let request = if join {
+            SessionSettingRequest::TeamJoin {
+                team: (!team.is_empty()).then(|| team.to_owned()),
             }
         } else {
-            app.status = match control.leave_team() {
-                Ok(Some(team)) => sanitize_terminal_text(&format!("Left team {team}")),
-                Ok(None) => "This session is in no team".to_owned(),
-                Err(error) => sanitize_terminal_text(&format!("Could not leave: {error:#}")),
-            };
-        }
-        app.team_stale = true;
+            SessionSettingRequest::TeamLeave
+        };
+        let sent = setting_tx.is_some_and(|tx| tx.send(request).is_ok());
+        app.status = match (sent, join) {
+            (true, true) => "Joining the team…".to_owned(),
+            (true, false) => "Leaving the team…".to_owned(),
+            (false, _) => "Team control is unavailable in this view.".to_owned(),
+        };
+        clear_submitted_command(app, prompt);
+        return true;
     } else if argument.eq_ignore_ascii_case("close") {
         app.show_team = false;
         app.team_scroll_from_bottom = 0;
@@ -773,40 +749,6 @@ pub(crate) fn handle_tui_goal_command(
     true
 }
 
-/// `/import <path>`: load an exported session file into this project's store and resume it.
-pub(crate) fn handle_tui_import_command(app: &mut App, store: &SessionStore, prompt: &str) -> bool {
-    let trimmed = prompt.trim();
-    let Some(argument) = trimmed.strip_prefix("/import") else {
-        return false;
-    };
-    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
-        return false;
-    }
-    let path = argument.trim();
-    if path.is_empty() {
-        app.status = "Use /import <session-export.jsonl>".to_owned();
-        clear_submitted_command(app, prompt);
-        return true;
-    }
-    let imported = std::fs::File::open(path)
-        .map_err(anyhow::Error::from)
-        .and_then(|file| store.import_jsonl(file).map_err(anyhow::Error::from));
-    match imported {
-        Ok(snapshot) => {
-            app.pending_resume_session = Some(SessionResumeTarget::Id(snapshot.id));
-            app.status = format!("Imported session {}…", snapshot.id);
-        }
-        Err(error) => {
-            app.status = format!(
-                "Could not import session: {}",
-                sanitize_terminal_text(&format!("{error:#}"))
-            );
-        }
-    }
-    clear_submitted_command(app, prompt);
-    true
-}
-
 /// The status `/resume` shows until its session listing arrives.
 const SESSION_PICKER_LOADING_STATUS: &str = "Loading sessions…";
 
@@ -836,71 +778,19 @@ pub(crate) fn open_session_picker(
     app.status = "Resume session".to_owned();
 }
 
-/// List sessions off the event loop: every session file is parsed, so the rows are built on the
-/// blocking pool and delivered as [`UiEvent::SessionsLoaded`] for `request_id`.
-fn request_session_picker(
-    tab_id: usize,
-    store: SessionStore,
-    request_id: u64,
-    current_dir: Option<PathBuf>,
-    current_session: Option<SessionId>,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-) {
-    let event_tx = event_tx.clone();
-    tokio::spawn(async move {
-        let listed = tokio::task::spawn_blocking(move || {
-            store
-                .list_sessions()
-                .map(|summaries| {
-                    summaries
-                        .into_iter()
-                        .filter(|summary| {
-                            summary.last_message_at_ms.is_some()
-                                || host_tasks::has_approved_origin(summary.id)
-                        })
-                        .map(|summary| SessionPickerItem {
-                            id: summary.id,
-                            name: session_title(
-                                summary.display_name.clone(),
-                                summary.first_message_preview,
-                            ),
-                            display_name: summary.display_name,
-                            entries: summary.entry_count,
-                            cwd: summary.cwd.map(PathBuf::from),
-                            last_message_at_ms: summary.last_message_at_ms,
-                            path: Some(store.session_path(summary.id)),
-                            parent_session: summary.parent_session,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .map_err(|error| format!("{error:#}"))
-        })
-        .await;
-        let result =
-            listed.unwrap_or_else(|error| Err(format!("session listing task failed: {error}")));
-        let _ = event_tx.send((
-            tab_id,
-            UiEvent::SessionsLoaded {
-                request_id,
-                current_dir,
-                current_session,
-                result,
-            },
-        ));
-    });
-}
-
-/// Where `/resume` lists sessions from: this machine's store or a server.
-pub(crate) enum ResumeListSource<'a> {
-    Local(&'a SessionStore),
-    Remote(&'a RemotePeer, Option<&'a str>),
+/// Where `/resume` lists sessions from. A tab on this machine's Core lists every session it
+/// saved, scoped to the tab's folder until the reader widens the scope; a tab on another host
+/// lists the sessions of its workspace there.
+pub(crate) struct ResumeListSource<'a> {
+    pub(crate) peer: &'a RemotePeer,
+    pub(crate) workspace: Option<&'a str>,
+    pub(crate) current_dir: Option<PathBuf>,
 }
 
 pub(crate) fn handle_tui_resume_command(
     app: &mut App,
     tab_id: usize,
     source: ResumeListSource<'_>,
-    current_dir: Option<PathBuf>,
     current_session: Option<SessionId>,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     prompt: &str,
@@ -923,34 +813,31 @@ pub(crate) fn handle_tui_resume_command(
     }
     app.session_picker_request_id = app.session_picker_request_id.wrapping_add(1).max(1);
     app.status = SESSION_PICKER_LOADING_STATUS.to_owned();
-    match source {
-        ResumeListSource::Local(store) => request_session_picker(
-            tab_id,
-            store.clone(),
-            app.session_picker_request_id,
-            current_dir,
-            current_session,
-            event_tx,
-        ),
-        ResumeListSource::Remote(peer, workspace) => request_remote_session_picker(
-            tab_id,
-            peer.clone(),
-            workspace.map(str::to_owned),
-            app.session_picker_request_id,
-            current_session,
-            event_tx,
-        ),
-    }
+    request_session_picker(
+        tab_id,
+        source.peer.clone(),
+        source
+            .current_dir
+            .is_none()
+            .then(|| source.workspace.map(str::to_owned))
+            .flatten(),
+        app.session_picker_request_id,
+        source.current_dir,
+        current_session,
+        event_tx,
+    );
     clear_submitted_command(app, prompt);
     true
 }
 
-/// Lists the server's sessions for the `/resume` picker off the event loop.
-fn request_remote_session_picker(
+/// Lists the Core's sessions for the `/resume` picker off the event loop: a workspace's, or
+/// every session when `workspace` is `None`.
+fn request_session_picker(
     tab_id: usize,
     peer: RemotePeer,
     workspace: Option<String>,
     request_id: u64,
+    current_dir: Option<PathBuf>,
     current_session: Option<SessionId>,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
@@ -980,7 +867,7 @@ fn request_remote_session_picker(
                             ),
                             display_name: item.session_name,
                             entries: item.entry_count,
-                            cwd: None,
+                            cwd: item.cwd.map(PathBuf::from),
                             last_message_at_ms: item.last_message_at_ms,
                             path: None,
                             parent_session: item.parent_session,
@@ -993,7 +880,7 @@ fn request_remote_session_picker(
             tab_id,
             UiEvent::SessionsLoaded {
                 request_id,
-                current_dir: None,
+                current_dir,
                 current_session,
                 result: listed,
             },
@@ -1025,11 +912,7 @@ pub(crate) fn handle_tui_clone_command(tab: &mut Tab, prompt: &str) -> bool {
     true
 }
 
-pub(crate) fn handle_tui_fork_command(
-    tab: &mut Tab,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-    prompt: &str,
-) -> bool {
+pub(crate) fn handle_tui_fork_command(tab: &mut Tab, prompt: &str) -> bool {
     let trimmed = prompt.trim();
     let Some(argument) = trimmed.strip_prefix("/fork") else {
         return false;
@@ -1056,25 +939,7 @@ pub(crate) fn handle_tui_fork_command(
         return true;
     }
     tab.app.status = "Loading fork points…".to_owned();
-    if let Some(reader) = tab.session_reader.clone() {
-        let tab_id = tab.id;
-        let event_tx = event_tx.clone();
-        tokio::spawn(async move {
-            let messages =
-                tokio::task::spawn_blocking(move || reader.load_fork_message_choices(true, false))
-                    .await
-                    .map_err(anyhow::Error::from)
-                    .and_then(|result| result)
-                    .map_err(|error| format!("Could not load fork points: {error:#}"));
-            let _ = event_tx.send((
-                tab_id,
-                UiEvent::ForkTargetsLoaded {
-                    session_id,
-                    messages,
-                },
-            ));
-        });
-    } else if tab
+    if tab
         .setting_tx
         .send(SessionSettingRequest::LoadForkTargets(session_id))
         .is_err()
@@ -2343,7 +2208,6 @@ pub(crate) fn copy_tab_last_assistant(
 ) -> bool {
     handle_tui_copy_command(
         &mut tab.app,
-        tab.session_reader.as_ref(),
         tab.remote_session_id.as_ref().map(|_| &tab.setting_tx),
         prompt,
         tab.id,
@@ -2351,9 +2215,10 @@ pub(crate) fn copy_tab_last_assistant(
     )
 }
 
+/// `/copy` copies the last assistant message. The Core reads it from the
+/// conversation; a tab without one copies the text it last showed.
 pub(crate) fn handle_tui_copy_command(
     app: &mut App,
-    session_reader: Option<&SessionReadHandle>,
     remote: Option<&mpsc::UnboundedSender<SessionSettingRequest>>,
     prompt: &str,
     tab_id: usize,
@@ -2374,33 +2239,16 @@ pub(crate) fn handle_tui_copy_command(
         };
         return true;
     }
-    let cached_text = app.last_assistant_text.clone();
-    let Some(reader) = session_reader else {
-        if let Some(text) = cached_text.filter(|text| !text.trim().is_empty()) {
-            app.status = "Copying last assistant message…".to_owned();
-            finish_last_assistant_copy(event_tx, tab_id, Ok(Some(text)));
-        } else {
-            app.status = "No assistant message to copy".to_owned();
-        }
-        return true;
-    };
-    // The reader parses the whole session file for one message, so the read runs off
-    // the event loop and the copy starts from the reply.
-    let reader = reader.clone();
-    let event_tx = event_tx.clone();
-    app.status = "Reading the last assistant message…".to_owned();
-    tokio::spawn(async move {
-        let read = tokio::task::spawn_blocking(move || reader.load_last_assistant_text()).await;
-        let result = match read {
-            Ok(result) => result.map_err(|error| format!("{error:#}")),
-            Err(error) => Err(format!("session reader task failed: {error}")),
-        };
-        let result = match result {
-            Err(_) if cached_text.is_some() => Ok(cached_text),
-            result => result,
-        };
-        finish_last_assistant_copy(&event_tx, tab_id, result);
-    });
+    if let Some(text) = app
+        .last_assistant_text
+        .clone()
+        .filter(|text| !text.trim().is_empty())
+    {
+        app.status = "Copying last assistant message…".to_owned();
+        finish_last_assistant_copy(event_tx, tab_id, Ok(Some(text)));
+    } else {
+        app.status = "No assistant message to copy".to_owned();
+    }
     true
 }
 
@@ -2601,38 +2449,6 @@ fn markdown_table_cell(text: &str) -> String {
     text.replace('|', "\\|")
 }
 
-pub(crate) fn handle_tui_trust_command(app: &mut App, settings_path: &Path, prompt: &str) -> bool {
-    let trimmed = prompt.trim();
-    let Some(argument) = trimmed.strip_prefix("/trust") else {
-        return false;
-    };
-    if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
-        return false;
-    }
-    if !argument.trim().is_empty() {
-        app.status = "Use /trust without arguments".to_owned();
-        clear_submitted_command(app, prompt);
-        return true;
-    }
-    let Some(workspace) = app.workspace_root.as_deref() else {
-        app.status = "No project workspace to trust".to_owned();
-        clear_submitted_command(app, prompt);
-        return true;
-    };
-    let workspace = workspace.to_path_buf();
-    match vanora_core::runtime::plugins::project_plugin_trust(&workspace, settings_path) {
-        Ok(snapshot) => open_project_plugin_trust_picker(app, workspace, snapshot),
-        Err(error) => {
-            app.status = format!(
-                "Could not read project trust: {}",
-                sanitize_terminal_text(&format!("{error:#}"))
-            );
-        }
-    }
-    clear_submitted_command(app, prompt);
-    true
-}
-
 pub(crate) fn open_project_plugin_trust_picker(
     app: &mut App,
     workspace: PathBuf,
@@ -2702,7 +2518,6 @@ pub(crate) fn handle_tui_sandbox_command(
     app: &mut App,
     tab_id: usize,
     remote: Option<(&RemotePeer, &str)>,
-    reader: Option<&SessionReadHandle>,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     prompt: &str,
 ) -> bool {
@@ -2753,57 +2568,19 @@ pub(crate) fn handle_tui_sandbox_command(
         }
         return true;
     }
-    let workspace = app
-        .workspace_root
-        .clone()
-        .or_else(|| std::env::current_dir().ok());
-    let Some(workspace) = workspace else {
-        app.status = "No workspace folder for /sandbox status".to_owned();
-        clear_submitted_command(app, prompt);
-        return true;
-    };
-    app.sandbox_command_pending = true;
-    app.status = "Checking the sandbox…".to_owned();
+    app.status = "No connected Core session for /sandbox status".to_owned();
     clear_submitted_command(app, prompt);
-    let event_tx = event_tx.clone();
-    let reader = reader.cloned();
-    tokio::spawn(async move {
-        let (markdown, status) = local_sandbox_status(&workspace, reader.as_ref()).await;
-        let _ = event_tx.send((tab_id, UiEvent::SandboxCommandFinished { markdown, status }));
-    });
     true
-}
-
-async fn local_sandbox_status(
-    workspace: &Path,
-    reader: Option<&SessionReadHandle>,
-) -> (Option<String>, String) {
-    match vanora_core::runtime::sandbox_admin::SandboxAdmin::from_environment() {
-        Ok(admin) => {
-            let status = admin.status(workspace).await;
-            let report = status.session_report(
-                reader
-                    .and_then(SessionReadHandle::sandbox_capabilities)
-                    .as_ref(),
-            );
-            (Some(report.markdown), report.headline)
-        }
-        Err(error) => (
-            Some(format!(
-                "**Reading the sandbox settings failed**\n\n```text\n{error:#}\n```"
-            )),
-            "Reading the sandbox settings failed".to_owned(),
-        ),
-    }
 }
 
 pub(crate) fn is_jsonl_export_path(output_path: &str) -> bool {
     output_path.to_ascii_lowercase().ends_with(".jsonl")
 }
 
-pub(crate) enum SessionExportSource {
-    Local(SessionReadHandle),
-    Remote { peer: RemotePeer, id: SessionId },
+/// The conversation `/export`, `/share` and bug reports read, through the Core that runs it.
+pub(crate) struct SessionExportSource {
+    pub(crate) peer: RemotePeer,
+    pub(crate) id: SessionId,
 }
 
 pub(crate) fn handle_tui_export_command(
@@ -2838,22 +2615,9 @@ pub(crate) fn handle_tui_export_command(
         vanora_core::runtime::SessionExportFormat::Html
     };
     tokio::spawn(async move {
-        use vanora_core::runtime::SessionExportFormat;
-        let result = match source {
-            SessionExportSource::Local(reader) => {
-                tokio::task::spawn_blocking(move || match format {
-                    SessionExportFormat::Html => reader.export_html(output_path.as_deref()),
-                    SessionExportFormat::Jsonl => reader.export_jsonl(output_path.as_deref()),
-                })
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(std::convert::identity)
-            }
-            SessionExportSource::Remote { peer, id } => {
-                export_remote_session(peer, id, output_path, format).await
-            }
-        }
-        .map_err(|error| format!("{error:#}"));
+        let result = export_remote_session(source.peer, source.id, output_path, format)
+            .await
+            .map_err(|error| format!("{error:#}"));
         let _ = event_tx.send((tab_id, UiEvent::ExportFinished { format, result }));
     });
     true
@@ -3033,7 +2797,7 @@ pub(crate) fn available_settings_rows(app: &App) -> Vec<SettingsRow> {
         SettingsRow::ModelThinking,
         SettingsRow::CodeIndent,
     ];
-    if app.remote_access.is_some() {
+    if app.on_remote_host() {
         rows.retain(|row| {
             !matches!(
                 row,
@@ -3902,7 +3666,6 @@ pub(crate) fn durable_detail_fields(detail: &DurableTaskDetail) -> Vec<(&'static
 
 pub(crate) fn handle_tui_queue_mode_command(
     app: &mut App,
-    queue: Option<&AgentQueueHandle>,
     setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
     mode: QueueInputMode,
     value: QueueMode,
@@ -3912,18 +3675,6 @@ pub(crate) fn handle_tui_queue_mode_command(
             "View-only guest · {} batch size changes are disabled",
             mode.label()
         );
-        return true;
-    }
-    if let Some(queue) = queue {
-        match mode {
-            QueueInputMode::Steer => queue.set_steering_mode(value),
-            QueueInputMode::FollowUp => queue.set_follow_up_mode(value),
-        }
-        let status = queue.status();
-        app.steering_mode = status.steering_mode;
-        app.follow_up_mode = status.follow_up_mode;
-        app.queue_modes_initialized = true;
-        app.status = format!("{} batch size · {}", mode.label(), queue_mode_label(value));
         return true;
     }
     match setting_tx.send(SessionSettingRequest::QueueMode { mode, value }) {
@@ -3940,53 +3691,45 @@ pub(crate) fn handle_tui_queue_mode_command(
     true
 }
 
-#[cfg(test)]
-pub(crate) fn discover_prompt_resources(
-    tool_dir: &Path,
-    agent_user_dir: &Path,
-    settings_prompt_paths: &[PathBuf],
-    settings_skill_paths: &[PathBuf],
-) -> (Arc<PromptTemplates>, Arc<SkillCatalog>) {
-    vanora_core::runtime::workspace_resources::discover_workspace_catalogs(
-        tool_dir,
-        agent_user_dir.parent(),
-        true,
-        true,
-        settings_prompt_paths,
-        settings_skill_paths,
-    )
-}
-
-/// The resource groups the startup header lists. Each name list is sorted and deduplicated;
-/// callers cap what one line shows.
-#[cfg(test)]
-pub(crate) fn startup_resources(
-    tool_dir: &Path,
-    templates: &PromptTemplates,
-    skills: &SkillCatalog,
-) -> Vec<(String, Vec<String>)> {
-    startup_resources_with_trust(Some(tool_dir), templates, skills)
-}
-
-pub(crate) fn startup_resources_with_trust(
-    project_dir: Option<&Path>,
-    templates: &PromptTemplates,
-    skills: &SkillCatalog,
-) -> Vec<(String, Vec<String>)> {
-    let context: Vec<String> = ["AGENTS.md", "CLAUDE.md"]
+/// The context files of `directory` that a session loads into its instructions, which the
+/// startup header lists. An untrusted workspace loads none.
+pub(crate) fn startup_context_files(directory: Option<&Path>) -> Vec<String> {
+    ["AGENTS.md", "CLAUDE.md"]
         .into_iter()
-        .filter(|name| project_dir.is_some_and(|dir| dir.join(name).is_file()))
+        .filter(|name| directory.is_some_and(|dir| dir.join(name).is_file()))
         .map(str::to_owned)
-        .collect();
-    let skill_names: Vec<String> = skills.iter().map(|skill| skill.name.clone()).collect();
-    let prompt_names: Vec<String> = templates
-        .commands()
-        .map(|command| command.name.clone())
-        .collect();
+        .collect()
+}
+
+/// The resource groups the startup header lists: the context files the session loads and the
+/// skills and prompt templates of the Core's command catalog. Each name list is sorted and
+/// deduplicated; callers cap what one line shows.
+pub(crate) fn startup_resources(context: &[String], catalog: &Value) -> Vec<(String, Vec<String>)> {
+    let mut skills = Vec::new();
+    let mut prompts = Vec::new();
+    for command in catalog
+        .get("commands")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(name) = command
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        match command.get("source").and_then(Value::as_str) {
+            Some("skill") => skills.push(name.strip_prefix("skill:").unwrap_or(name).to_owned()),
+            Some("prompt") | None => prompts.push(name.to_owned()),
+            Some(_) => {}
+        }
+    }
     [
-        ("Context".to_owned(), context),
-        ("Skills".to_owned(), skill_names),
-        ("Prompts".to_owned(), prompt_names),
+        ("Context".to_owned(), context.to_vec()),
+        ("Skills".to_owned(), skills),
+        ("Prompts".to_owned(), prompts),
         ("Themes".to_owned(), theme::available_settings()),
     ]
     .into_iter()
@@ -4029,11 +3772,7 @@ pub(crate) fn reload_warning_summary(warnings: &[String]) -> String {
     }
 }
 
-pub(crate) fn handle_tui_reload_command(
-    tab: &mut Tab,
-    mode: &mut SessionMode,
-    prompt: &str,
-) -> bool {
+pub(crate) fn handle_tui_reload_command(tab: &mut Tab, prompt: &str) -> bool {
     let trimmed = prompt.trim();
     let Some(argument) = trimmed.strip_prefix("/reload") else {
         return false;
@@ -4082,56 +3821,12 @@ pub(crate) fn handle_tui_reload_command(
         reload_warning_summary(&warnings)
     );
     let app = &mut tab.app;
-    let (request, summary) = match mode {
-        SessionMode::Local(local) => {
-            let Some(resources) = tab.local_resources.as_mut() else {
-                app.status = "Project resources are unavailable for this tab".to_owned();
-                clear_submitted_command(app, prompt);
-                return true;
-            };
-            let (templates, skills) =
-                vanora_core::runtime::workspace_resources::discover_workspace_catalogs_with_trust(
-                    resources
-                        .workspace_trusted
-                        .then_some(resources.directory.as_path()),
-                    resources.agent_user_dir.parent(),
-                    true,
-                    true,
-                    &resources.prompt_paths,
-                    &resources.skill_paths,
-                );
-            let template_count = templates.commands().count();
-            let skill_count = skills.iter().count();
-            resources.templates = Arc::clone(&templates);
-            resources.skills = Arc::clone(&skills);
-            app.prompt_resource_items = resources.autocomplete_items(app.enable_skill_commands);
-            let autocomplete_count = app.prompt_resource_items.len();
-            if resources.directory == local.settings.tool_dir
-                && resources.workspace_trusted == local.settings.workspace_trusted
-            {
-                local.settings.prompt_templates = Arc::clone(&templates);
-                local.settings.skills = Arc::clone(&skills);
-            }
-            app.startup_resources = startup_resources_with_trust(
-                resources
-                    .workspace_trusted
-                    .then_some(resources.directory.as_path()),
-                &templates,
-                &skills,
-            );
-            (
-                SessionSettingRequest::ReloadResources { templates, skills },
-                format!(
-                    "Reloaded {template_count} prompt template(s) · {skill_count} skill(s) · {autocomplete_count} autocomplete command(s) · {frontend_summary}"
-                ),
-            )
-        }
-        SessionMode::Remote(_) => (
-            SessionSettingRequest::ReloadWorkspaceResources,
-            frontend_summary,
-        ),
-    };
-    if tab.setting_tx.send(request).is_ok() {
+    let summary = frontend_summary;
+    if tab
+        .setting_tx
+        .send(SessionSettingRequest::ReloadWorkspaceResources)
+        .is_ok()
+    {
         app.status = format!("Refreshing workspace resources… · {summary}");
         app.reload_status_pending = Some(summary);
     } else {
@@ -4156,8 +3851,10 @@ pub(crate) fn parse_tui_session_name_command(prompt: &str) -> Option<SessionName
 }
 
 pub(crate) fn prepare_init_prompt(tab: &mut Tab) -> Option<&'static str> {
-    if let Some(resources) = &tab.local_resources {
-        match std::fs::symlink_metadata(resources.directory.join("AGENTS.md")) {
+    // A folder on this machine is checked here; the prompt asks the agent to
+    // check one on another host.
+    if let Some(directory) = &tab.autocomplete_root {
+        match std::fs::symlink_metadata(directory.join("AGENTS.md")) {
             Ok(_) => {
                 tab.app.status = "AGENTS.md already exists in the working directory".to_owned();
                 return None;
@@ -4204,10 +3901,7 @@ fn normalize_session_name(name: &str) -> (String, bool) {
 
 pub(crate) fn handle_tui_session_info_command(
     app: &mut App,
-    tab_id: usize,
-    reader: Option<SessionReadHandle>,
     setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     prompt: &str,
 ) -> bool {
     if prompt.trim() != "/session" {
@@ -4219,73 +3913,29 @@ pub(crate) fn handle_tui_session_info_command(
         clear_submitted_command(app, prompt);
         return true;
     }
-
     let request = SessionInfoRequest {
         session_name: app.session_name.clone(),
     };
-    if let Some(reader) = reader {
-        let event_tx = event_tx.clone();
-        let session_file = reader.session_file();
-        app.session_info_pending = true;
-        clear_submitted_command(app, prompt);
-        tokio::spawn(async move {
-            let result = tokio::task::spawn_blocking(move || reader.load_flat()).await;
-            let event = match result {
-                Ok(Ok(snapshot)) => UiEvent::SessionInfoFinished {
-                    session_name: snapshot.session_name,
-                    session_file,
-                    stats: Some(snapshot.stats),
-                    error: None,
-                    uncertain: false,
-                },
-                Ok(Err(error)) => UiEvent::SessionInfoFinished {
-                    session_name: None,
-                    session_file,
-                    stats: None,
-                    error: Some(format!("{error:#}")),
-                    uncertain: false,
-                },
-                Err(error) => UiEvent::SessionInfoFinished {
-                    session_name: None,
-                    session_file,
-                    stats: None,
-                    error: Some(format!("session reader task failed: {error}")),
-                    uncertain: false,
-                },
-            };
-            let _ = event_tx.send((tab_id, event));
-        });
-    } else {
-        match setting_tx.send(SessionSettingRequest::SessionInfo(request)) {
-            Ok(()) => {
-                app.session_info_pending = true;
-                clear_submitted_command(app, prompt);
-            }
-            Err(_) => {
-                app.finish_session_page(
-                    None,
-                    None,
-                    None,
-                    Some("the session is unavailable, so the request was not sent".to_owned()),
-                );
-            }
+    match setting_tx.send(SessionSettingRequest::SessionInfo(request)) {
+        Ok(()) => {
+            app.session_info_pending = true;
+            clear_submitted_command(app, prompt);
+        }
+        Err(_) => {
+            app.finish_session_page(
+                None,
+                None,
+                None,
+                Some("the session is unavailable, so the request was not sent".to_owned()),
+            );
         }
     }
     true
 }
 
-/// A local session's own handle on its name, with what reports a change made through it the way
-/// the session's worker reports one.
-pub(crate) struct LiveSessionName<'a> {
-    pub(crate) control: &'a vanora_core::runtime::SessionNameHandle,
-    pub(crate) tab_id: usize,
-    pub(crate) event_tx: &'a mpsc::UnboundedSender<(usize, UiEvent)>,
-}
-
 pub(crate) fn handle_tui_session_name_command(
     app: &mut App,
     setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
-    live: Option<LiveSessionName<'_>>,
     prompt: &str,
 ) -> bool {
     let Some(request) = parse_tui_session_name_command(prompt) else {
@@ -4312,29 +3962,8 @@ pub(crate) fn handle_tui_session_name_command(
         }
         return true;
     };
-    // A local session's worker reads no request while its run goes on, so set the name through
-    // the session's own handle, which keeps the change in order with what the run saves. A remote
-    // session's Core answers at once, run or not.
-    if app.state != RunState::Editing
-        && let Some(live) = live
-    {
-        let (name, error) = match live.control.set(name) {
-            Ok(()) => (live.control.get(), None),
-            Err(error) => (None, Some(format!("{error:#}"))),
-        };
-        app.rename_prefill = false;
-        let _ = live.event_tx.send((
-            live.tab_id,
-            UiEvent::SessionNameFinished {
-                command: request.command,
-                name,
-                error,
-                uncertain: false,
-                changed: true,
-            },
-        ));
-        return true;
-    }
+    // The Core answers at once, while a run goes on too.
+    let _ = name;
     match setting_tx.send(SessionSettingRequest::Name(request)) {
         Ok(()) => {
             app.rename_prefill = false;
@@ -5404,7 +5033,6 @@ pub(crate) fn handle_tui_queue_input_command(
     queue_tx: &mpsc::UnboundedSender<QueuedInputRequest>,
     prompt: &str,
     arguments: &str,
-    remote: bool,
     mode: QueueInputMode,
 ) -> bool {
     if app.state != RunState::Running {
@@ -5420,51 +5048,41 @@ pub(crate) fn handle_tui_queue_input_command(
         );
         return true;
     }
-    send_tui_queued_input(
-        app,
-        queue_tx,
-        remote,
-        mode,
-        message.to_owned(),
-        prompt.to_owned(),
-    )
+    send_tui_queued_input(app, queue_tx, mode, message.to_owned(), prompt.to_owned())
 }
 
 pub(crate) fn send_tui_queued_input(
     app: &mut App,
     queue_tx: &mpsc::UnboundedSender<QueuedInputRequest>,
-    remote: bool,
     mode: QueueInputMode,
     message: String,
     command: String,
 ) -> bool {
-    if remote {
-        if message.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
-            app.status = format!(
-                "Remote queued input exceeds the {} MiB WebSocket request limit; shorten it or remove attachments.",
-                MAX_WEBSOCKET_MESSAGE_BYTES / (1024 * 1024)
-            );
-            return true;
-        }
-        let id = Some("x".repeat(MAX_TUI_RPC_CORRELATION_ID_BYTES));
-        let images = rpc_image_values(&app.pending_images);
-        let command = match mode {
-            QueueInputMode::Steer => RpcCommand::Steer {
-                id,
-                message: message.clone(),
-                images,
-            },
-            QueueInputMode::FollowUp => RpcCommand::FollowUp {
-                id,
-                message: message.clone(),
-                images,
-                intent: None,
-            },
-        };
-        if let Some(error) = remote_record_size_error(&RpcInputRecord::Command(command)) {
-            app.status = error;
-            return true;
-        }
+    if message.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
+        app.status = format!(
+            "Queued input exceeds the {} MiB WebSocket request limit; shorten it or remove attachments.",
+            MAX_WEBSOCKET_MESSAGE_BYTES / (1024 * 1024)
+        );
+        return true;
+    }
+    let id = Some("x".repeat(MAX_TUI_RPC_CORRELATION_ID_BYTES));
+    let images = rpc_image_values(&app.pending_images);
+    let measured = match mode {
+        QueueInputMode::Steer => RpcCommand::Steer {
+            id,
+            message: message.clone(),
+            images,
+        },
+        QueueInputMode::FollowUp => RpcCommand::FollowUp {
+            id,
+            message: message.clone(),
+            images,
+            intent: None,
+        },
+    };
+    if let Some(error) = remote_record_size_error(&RpcInputRecord::Command(measured)) {
+        app.status = error;
+        return true;
     }
     let request = QueuedInputRequest {
         mode,
@@ -5501,7 +5119,6 @@ pub(crate) fn send_tui_queued_input(
 pub(crate) fn queue_follow_up_prompt(
     app: &mut App,
     queue_tx: &mpsc::UnboundedSender<QueuedInputRequest>,
-    remote: bool,
 ) -> bool {
     if app.state != RunState::Running {
         return false;
@@ -5514,7 +5131,6 @@ pub(crate) fn queue_follow_up_prompt(
     send_tui_queued_input(
         app,
         queue_tx,
-        remote,
         QueueInputMode::FollowUp,
         message.clone(),
         message,
@@ -5525,7 +5141,6 @@ pub(crate) fn queue_follow_up_prompt(
 pub(crate) fn queue_steer_prompt(
     app: &mut App,
     queue_tx: &mpsc::UnboundedSender<QueuedInputRequest>,
-    remote: bool,
 ) -> bool {
     if app.state != RunState::Running {
         return false;
@@ -5538,7 +5153,6 @@ pub(crate) fn queue_steer_prompt(
     send_tui_queued_input(
         app,
         queue_tx,
-        remote,
         QueueInputMode::Steer,
         message.clone(),
         message,

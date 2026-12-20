@@ -3,20 +3,29 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
+use crate::protocol::{
+    ModelDefaultThinking, RpcCommand, RpcResponse, RpcThinkingChoice, RpcThinkingLevel,
+};
 use crate::runtime::McpServerConfig;
 use crate::runtime::{
-    AgentSession, InteractionClient, SessionId, SessionSnapshot, SessionStore, ThinkingSelection,
-    is_signed_out_model, session_additional_workspace_directories, session_working_directory,
+    AgentSession, PromptTemplates, RunConfig, SessionDefaults, SessionId, SessionSnapshot,
+    SessionStore, SkillCatalog, ThinkingSelection, is_signed_out_model, plugins::PluginManager,
+    session_additional_workspace_directories, session_working_directory,
 };
+use crate::server::SessionFrontend;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::cli::{
-    RunConfigMode, RuntimeArgs, build_run_config, refresh_model_catalog_for_run_config,
-    restore_session_model_selection, rpc, user_config_dir, workspace_resource_options,
+    RunConfigMode, RuntimeArgs, build_run_config,
+    headless_core::{HeadlessCore, HeadlessResources},
+    headless_prompts::PromptClient,
+    refresh_model_catalog_for_run_config, restore_session_model_selection, user_config_dir,
+    workspace_resource_options,
 };
 
 const PAGE_SIZE: usize = 50;
@@ -39,6 +48,8 @@ impl std::error::Error for OpenError {}
 pub(super) struct SessionFactory {
     runtime: RuntimeArgs,
     store: SessionStore,
+    /// The Core this process's sessions run in, started with the first.
+    core: tokio::sync::Mutex<Option<Arc<HeadlessCore>>>,
 }
 
 pub(super) struct SessionPage {
@@ -80,11 +91,53 @@ pub(super) struct OpenedSession {
     pub(super) agent: AgentSession,
     pub(super) cwd: PathBuf,
     pub(super) additional_directories: Vec<PathBuf>,
+    /// The configuration the session was built with, which starts the
+    /// process's Core when it is the first.
+    pub(super) config: RunConfig,
 }
 
 impl SessionFactory {
     pub(super) fn new(runtime: RuntimeArgs, store: SessionStore) -> Self {
-        Self { runtime, store }
+        Self {
+            runtime,
+            store,
+            core: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// Serve `agent` in this process's Core, starting the Core with the first
+    /// session, and return the Core with the ID it addresses the session by.
+    pub(super) async fn serve(
+        &self,
+        agent: AgentSession,
+        config: RunConfig,
+        frontend: SessionFrontend,
+    ) -> Result<(Arc<HeadlessCore>, String)> {
+        let mut core = self.core.lock().await;
+        if let Some(core) = core.as_ref() {
+            return Ok((Arc::clone(core), core.register(agent, frontend)?));
+        }
+        let resources = HeadlessResources {
+            store: self.store.clone(),
+            config,
+            templates: Arc::new(PromptTemplates::default()),
+            skills: Arc::new(SkillCatalog::default()),
+            plugins: Arc::new(PluginManager::empty()),
+            resource_options: workspace_resource_options(&self.runtime, user_config_dir()?),
+            session_defaults: SessionDefaults::default(),
+        };
+        let started = Arc::new(HeadlessCore::start(resources, agent, frontend).await?);
+        let id = started.session_id().to_owned();
+        *core = Some(Arc::clone(&started));
+        Ok((started, id))
+    }
+
+    /// Stop the process's Core once its sessions are closed.
+    pub(super) async fn stop(&self) {
+        let core = self.core.lock().await.take();
+        if let Some(core) = core.and_then(Arc::into_inner) {
+            let _ = core.stop().await;
+        }
     }
 
     pub(super) async fn open(
@@ -93,7 +146,6 @@ impl SessionFactory {
         additional_directories: Vec<PathBuf>,
         forwarded_servers: Vec<ForwardedMcpServer>,
         id: Option<SessionId>,
-        interaction: InteractionClient,
     ) -> Result<OpenedSession> {
         let cwd = canonical_directory(&cwd)?;
         let mut additional_directories = canonical_roots(&cwd, additional_directories)?;
@@ -149,6 +201,7 @@ impl SessionFactory {
         let defaults = resources
             .settings
             .session_defaults_for_model(config.provider.id(), &config.model);
+        let core_config = config.clone();
         let mut agent = if let Some(id) = id {
             AgentSession::resume_with_exclusive_writer(config, self.store.clone(), id)?
         } else if args.no_session {
@@ -164,11 +217,11 @@ impl SessionFactory {
         agent.set_additional_workspace_directories(additional_directories.clone())?;
         agent.set_workspace_resource_options(options);
         agent.enable_session_search();
-        agent.set_interaction_client(interaction);
         Ok(OpenedSession {
             agent,
             cwd,
             additional_directories,
+            config: core_config,
         })
     }
 
@@ -347,17 +400,106 @@ fn unique_fields(fields: Vec<NamedValue>) -> Result<BTreeMap<String, String>> {
     Ok(configured)
 }
 
-pub(super) async fn close(mut agent: AgentSession) {
-    rpc::settle_outgoing_session(&mut agent).await;
+/// What a session's configuration options show.
+struct ConfigState {
+    model: Value,
+    available_models: Vec<Value>,
+    thinking: String,
+    thinking_levels: Vec<String>,
+    planning: bool,
 }
 
+/// The configuration options of a session about to run in the Core.
 pub(super) async fn config(agent: &AgentSession) -> Result<Vec<Value>> {
-    let model = agent.model_info()?;
+    config_options(ConfigState {
+        model: agent.model_info()?,
+        available_models: agent.available_models().await?,
+        thinking: match agent.thinking_selection() {
+            ThinkingSelection::Unspecified => "default".to_owned(),
+            ThinkingSelection::Off => "off".to_owned(),
+            ThinkingSelection::Persistent => "persistent".to_owned(),
+            ThinkingSelection::Level(level) => {
+                serde_json::from_value(serde_json::to_value(level)?)?
+            }
+        },
+        thinking_levels: agent.available_thinking_levels()?,
+        planning: agent.plan_state().is_active(),
+    })
+}
+
+/// The data of a successful reply.
+fn reply_data(response: RpcResponse) -> Result<Value> {
+    if !response.success {
+        bail!(
+            "{}",
+            response
+                .error
+                .unwrap_or_else(|| format!("{} failed", response.command))
+        );
+    }
+    Ok(response.data.unwrap_or_default())
+}
+
+/// The configuration options of a session running in the Core.
+pub(super) async fn live_config(client: &mut PromptClient) -> Result<Vec<Value>> {
+    let state = reply_data(client.request(|id| RpcCommand::GetState { id }).await?)?;
+    let models = reply_data(
+        client
+            .request(|id| RpcCommand::GetAvailableModels { id })
+            .await?,
+    )?;
+    let levels = reply_data(
+        client
+            .request(|id| RpcCommand::GetAvailableThinkingLevels { id })
+            .await?,
+    )?;
+    config_options(ConfigState {
+        model: state["model"].clone(),
+        // A model scope lists the scoped models first; every available model
+        // is a choice.
+        available_models: models
+            .get("available")
+            .or_else(|| models.get("models"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        thinking: state["thinkingLevel"]
+            .as_str()
+            .unwrap_or("default")
+            .to_owned(),
+        thinking_levels: serde_json::from_value(levels["levels"].clone()).unwrap_or_default(),
+        planning: state["plan"]["active"] == true,
+    })
+}
+
+/// What a session's model, thinking level and mode are, to tell whether a
+/// turn changed them.
+pub(super) async fn live_configuration_identity(client: &mut PromptClient) -> Option<Value> {
+    let state = reply_data(
+        client
+            .request(|id| RpcCommand::GetState { id })
+            .await
+            .ok()?,
+    )
+    .ok()?;
+    Some(json!([
+        state["model"],
+        state["thinkingLevel"],
+        state["plan"]["active"]
+    ]))
+}
+
+fn config_options(state: ConfigState) -> Result<Vec<Value>> {
+    let ConfigState {
+        model,
+        available_models,
+        thinking: current_thinking,
+        thinking_levels,
+        planning,
+    } = state;
     let current_model =
         model_value(&model).context("active model does not have a provider and ID")?;
-    let mut model_choices = agent
-        .available_models()
-        .await?
+    let mut model_choices = available_models
         .iter()
         .filter_map(model_choice)
         .collect::<Vec<_>>();
@@ -368,16 +510,9 @@ pub(super) async fn config(agent: &AgentSession) -> Result<Vec<Value>> {
     {
         model_choices.insert(0, choice);
     }
-    let current_thinking = match agent.thinking_selection() {
-        ThinkingSelection::Unspecified => "default".to_owned(),
-        ThinkingSelection::Off => "off".to_owned(),
-        ThinkingSelection::Persistent => "persistent".to_owned(),
-        ThinkingSelection::Level(level) => serde_json::from_value(serde_json::to_value(level)?)?,
-    };
     let mut thinking_choices = vec![json!({"value": "default", "name": "Default"})];
     thinking_choices.extend(
-        agent
-            .available_thinking_levels()?
+        thinking_levels
             .into_iter()
             .map(|level| json!({"value": level, "name": level})),
     );
@@ -400,11 +535,7 @@ pub(super) async fn config(agent: &AgentSession) -> Result<Vec<Value>> {
             "mode",
             "Mode",
             "mode",
-            if agent.plan_state().is_active() {
-                "plan"
-            } else {
-                "code"
-            },
+            if planning { "plan" } else { "code" },
             vec![
                 json!({"value": "code", "name": "Code"}),
                 json!({"value": "plan", "name": "Plan"}),
@@ -438,35 +569,52 @@ fn option(id: &str, name: &str, category: &str, current: &str, choices: Vec<Valu
     json!({"id": id, "name": name, "category": category, "type": "select", "currentValue": current, "options": choices})
 }
 
+/// Change one configuration option of a session running in the Core and
+/// return the options it has then.
 pub(super) async fn set_config(
-    agent: &mut AgentSession,
+    client: &mut PromptClient,
     id: &str,
     value: Value,
 ) -> Result<Vec<Value>> {
     let value = value
         .as_str()
         .context("configuration option value must be a string")?;
-    match id {
+    let request_id = client.next_request_id();
+    let command = match id {
         "model" => {
             let (provider, model) = value.split_once('/').context("invalid model selection")?;
-            agent.set_model(provider, model).await?;
+            RpcCommand::SetModel {
+                id: Some(request_id.clone()),
+                provider: provider.to_owned(),
+                model_id: model.to_owned(),
+                fast: None,
+            }
         }
         "thought_level" => {
-            let selection = match value {
-                "default" => ThinkingSelection::Unspecified,
-                "off" => ThinkingSelection::Off,
-                "persistent" => ThinkingSelection::Persistent,
-                level
-                    if agent
-                        .available_thinking_levels()?
-                        .iter()
-                        .any(|item| item == level) =>
-                {
-                    ThinkingSelection::Level(serde_json::from_value(json!(level))?)
+            let level = match value {
+                "default" => RpcThinkingChoice::ModelDefault(ModelDefaultThinking::Default),
+                "off" => RpcThinkingLevel::Off.into(),
+                "persistent" => RpcThinkingLevel::Persistent.into(),
+                level => {
+                    let levels = reply_data(
+                        client
+                            .request(|id| RpcCommand::GetAvailableThinkingLevels { id })
+                            .await?,
+                    )?;
+                    let available = levels["levels"]
+                        .as_array()
+                        .is_some_and(|levels| levels.iter().any(|item| item == level));
+                    ensure!(
+                        available,
+                        "thinking level is not available for the active model"
+                    );
+                    serde_json::from_value::<RpcThinkingLevel>(json!(level))?.into()
                 }
-                _ => bail!("thinking level is not available for the active model"),
             };
-            agent.set_thinking_selection(selection)?;
+            RpcCommand::SetThinkingLevel {
+                id: Some(request_id.clone()),
+                level,
+            }
         }
         "mode" => {
             let action = match value {
@@ -474,9 +622,13 @@ pub(super) async fn set_config(
                 "plan" => "on",
                 _ => bail!("unknown session mode"),
             };
-            agent.apply_plan_action(&json!({"action": action}))?;
+            RpcCommand::SetPlan {
+                id: Some(request_id.clone()),
+                input: json!({"action": action}),
+            }
         }
         _ => bail!("unknown session configuration option"),
-    }
-    config(agent).await
+    };
+    reply_data(client.request_with_id(&request_id, command).await?)?;
+    live_config(client).await
 }

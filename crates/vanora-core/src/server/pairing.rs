@@ -30,6 +30,7 @@ use crate::server::{
     sync::mutex_lock,
 };
 
+pub(crate) mod listeners;
 mod relay;
 pub(crate) mod remote;
 
@@ -68,6 +69,7 @@ pub(crate) fn routes(router: Router<ServerState>) -> Router<ServerState> {
                 get(sealed_invitation).delete(revoke_invitation),
             )
             .route("/v2/lan/pair", post(pair))
+            .route("/v2/lan/listeners", get(lan_listeners))
             .route("/v2/lan/devices", get(list))
             .route("/v2/lan/devices/{id}", delete(revoke)),
     )
@@ -222,8 +224,15 @@ fn insert_device(
 }
 
 pub(crate) struct PairingDiscovery {
+    /// The listener the Core started with. Relay tunnels and peer
+    /// connections reach the Core through it.
     address: SocketAddr,
-    lan_ips: Vec<IpAddr>,
+    /// The private addresses paired devices can reach now, primary first. A
+    /// Core started on a private address has them for its lifetime; one
+    /// started on loopback gains them while Remote is on.
+    lan: Mutex<Vec<SocketAddr>>,
+    /// Opens and closes the LAN listeners of a Core started on loopback.
+    listeners: std::sync::OnceLock<listeners::LanListeners>,
     state: Mutex<DiscoveryState>,
     relay: relay::RelayPairing,
     remote: remote::Remote,
@@ -277,16 +286,72 @@ impl PairingDiscovery {
         additional_ips: impl IntoIterator<Item = IpAddr>,
         grants_database: &FsPath,
         certificate: String,
+        reports: Arc<crate::remote::relay::TaskReports>,
     ) -> Result<Self> {
+        let lan = if is_direct_ip(address.ip()) {
+            std::iter::once(address.ip())
+                .chain(additional_ips)
+                .map(|ip| SocketAddr::new(ip, address.port()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             address,
-            lan_ips: std::iter::once(address.ip())
-                .chain(additional_ips)
-                .collect(),
+            lan: Mutex::new(lan),
+            listeners: std::sync::OnceLock::new(),
             state: Mutex::default(),
-            relay: relay::RelayPairing::default(),
+            relay: relay::RelayPairing {
+                reports,
+                ..relay::RelayPairing::default()
+            },
             remote: remote::Remote::new(grants_database, certificate)?,
         })
+    }
+
+    /// The private addresses paired devices can reach now, primary first.
+    pub(crate) fn lan_addresses(&self) -> Vec<SocketAddr> {
+        mutex_lock(&self.lan).clone()
+    }
+
+    /// Whether `ip` is one of this Core's own listening addresses, so a
+    /// connection from it comes from this computer.
+    fn is_own_ip(&self, ip: IpAddr) -> bool {
+        ip == self.address.ip() || mutex_lock(&self.lan).iter().any(|lan| lan.ip() == ip)
+    }
+
+    /// Installs the LAN listeners of a Core started on loopback and opens
+    /// them when Remote is already on.
+    pub(crate) fn install_listeners(&self, listeners: listeners::LanListeners) {
+        if is_direct_ip(self.address.ip()) || self.listeners.set(listeners).is_err() {
+            return;
+        }
+        if self.remote.enabled()
+            && let Err(error) = self.open_lan()
+        {
+            eprintln!("vanora: Remote is on, but the Core cannot listen on the LAN: {error:#}");
+        }
+    }
+
+    /// Listens on the LAN for a Core started on loopback. A Core started on
+    /// a private address already does.
+    fn open_lan(&self) -> Result<()> {
+        let Some(listeners) = self.listeners.get() else {
+            return Ok(());
+        };
+        let mut lan = mutex_lock(&self.lan);
+        if lan.is_empty() {
+            *lan = listeners.open()?;
+        }
+        Ok(())
+    }
+
+    /// Stops listening on the LAN, for a Core started on loopback.
+    pub(crate) fn close_lan(&self) {
+        if let Some(listeners) = self.listeners.get() {
+            listeners.close();
+            mutex_lock(&self.lan).clear();
+        }
     }
 
     fn advertise(
@@ -297,7 +362,17 @@ impl PairingDiscovery {
     ) -> Result<()> {
         let request = registration.advertisement;
         let mut invitations = registration.additional_invitations;
-        invitations.insert(self.address, request.sealed_invitation);
+        // A device fetches its invitation through the listener it reached: a
+        // Relay invitation names the Core's own listener, a LAN invitation the
+        // primary LAN address.
+        let primary = match &relay {
+            Some(_) => self.address,
+            None => mutex_lock(&self.lan)
+                .first()
+                .copied()
+                .unwrap_or(self.address),
+        };
+        invitations.insert(primary, request.sealed_invitation);
         let mut state = mutex_lock(&self.state);
         anyhow::ensure!(self.remote.enabled(), "Remote is off");
         if let Some(invite) = &relay {
@@ -314,8 +389,8 @@ impl PairingDiscovery {
 
         // If multicast is unavailable, the same invitation still works
         // through a QR link that carries the address.
-        let ips = invitations.keys().map(SocketAddr::ip).collect::<Vec<_>>();
-        let fullname = self.publish_address(&mut state, &request.locator, &ips);
+        let addresses = invitations.keys().copied().collect::<Vec<_>>();
+        let fullname = self.publish_address(&mut state, &request.locator, &addresses);
         let discovery = Arc::downgrade(self);
         let expired_locator = request.locator.clone();
         let expires = tokio::spawn(async move {
@@ -345,21 +420,21 @@ impl PairingDiscovery {
         &self,
         state: &mut DiscoveryState,
         locator: &str,
-        ips: &[IpAddr],
+        addresses: &[SocketAddr],
     ) -> Option<String> {
-        if !is_direct_ip(self.address.ip()) {
-            return None;
-        }
+        // Only private addresses are announced; a Relay-only Core has none.
+        let direct = addresses
+            .iter()
+            .filter(|address| is_direct_ip(address.ip()))
+            .collect::<Vec<_>>();
+        let port = direct.first()?.port();
+        let ips = direct
+            .iter()
+            .map(|address| address.ip())
+            .collect::<Vec<_>>();
         let host = format!("vanora-{locator}.local.");
-        let mut service = ServiceInfo::new(
-            PAIRING_SERVICE,
-            locator,
-            &host,
-            ips,
-            self.address.port(),
-            None,
-        )
-        .ok()?;
+        let mut service =
+            ServiceInfo::new(PAIRING_SERVICE, locator, &host, ips.as_slice(), port, None).ok()?;
         // Each DNS instance uses a fresh random locator.
         service.set_requires_probe(false);
         let fullname = service.get_fullname().to_owned();
@@ -427,8 +502,11 @@ async fn advertise_invite(
             .additional_invitations
             .iter()
             .any(|(address, sealed)| {
-                address.port() != discovery.address.port()
-                    || !discovery.lan_ips[1..].contains(&address.ip())
+                !discovery
+                    .lan_addresses()
+                    .iter()
+                    .skip(1)
+                    .any(|lan| lan == address)
                     || !valid_sealed(sealed)
             })
     {
@@ -530,6 +608,20 @@ async fn pair(
     .await?
     .ok_or(StatusCode::UNAUTHORIZED)?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)))
+}
+
+/// The private addresses paired devices can reach this Core on now, primary
+/// first, for the owner's LAN invitations. Empty while a Core started on
+/// loopback has Remote off.
+async fn lan_listeners(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<crate::protocol::lan::LanListeners>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(crate::protocol::lan::LanListeners {
+        addresses: discovery.lan_addresses(),
+    }))
 }
 
 async fn list(

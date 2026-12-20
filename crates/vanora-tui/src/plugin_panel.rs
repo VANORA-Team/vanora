@@ -1,10 +1,9 @@
-//! In-TUI management of local plugin packages and a connected Core catalog.
+//! In-TUI management of this machine's plugin packages and a connected Core catalog.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use serde::Deserialize;
-use vanora_core::runtime::plugins::{PluginLoadConfig, PluginManager};
 
 use super::*;
 
@@ -12,6 +11,7 @@ static NEXT_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 enum Target {
+    /// The packages of this machine's workspace, which a tab on this machine's Core loads.
     Local(Box<LocalTarget>),
     Remote(RemotePeer),
 }
@@ -20,9 +20,6 @@ enum Target {
 struct LocalTarget {
     workspace: PathBuf,
     config_dir: PathBuf,
-    workspace_trusted: bool,
-    plugin_paths: Option<Vec<PathBuf>>,
-    manager: Option<Arc<PluginManager>>,
 }
 
 #[derive(Deserialize)]
@@ -44,7 +41,9 @@ struct PluginRow {
 
 pub(crate) struct Snapshot {
     list: PluginList,
-    commands: Option<Vec<PromptAutocompleteItem>>,
+    /// A package change on this machine, which the tab's Core loads once it reloads its
+    /// workspace resources.
+    reload: bool,
 }
 
 enum Operation {
@@ -81,34 +80,22 @@ pub(crate) fn open(
         tab.app.status = "Use /plugins without arguments".to_owned();
         return true;
     }
-    let target = match ctx.mode {
-        SessionMode::Local(local) => {
-            let Some(resources) = &tab.local_resources else {
-                tab.app.status = "Plugin workspace is unavailable".to_owned();
+    if !matches!(ctx.mode.access, RemoteAccess::Owner) {
+        tab.app.status = "Managing Core plugins requires owner access".to_owned();
+        return true;
+    }
+    let target = match tab.autocomplete_root.clone() {
+        Some(workspace) => match user_config_dir() {
+            Ok(config_dir) => Target::Local(Box::new(LocalTarget {
+                workspace,
+                config_dir,
+            })),
+            Err(error) => {
+                tab.app.status = sanitize_single_line(&format!("{error:#}"));
                 return true;
-            };
-            let config_dir = resources
-                .agent_user_dir
-                .parent()
-                .unwrap_or(&resources.agent_user_dir);
-            Target::Local(Box::new(LocalTarget {
-                workspace: resources.directory.clone(),
-                config_dir: config_dir.to_path_buf(),
-                workspace_trusted: resources.workspace_trusted,
-                plugin_paths: local.cli_plugins.clone(),
-                manager: tab
-                    .queue_control
-                    .as_ref()
-                    .and_then(|queue| queue.plugin_manager()),
-            }))
-        }
-        SessionMode::Remote(remote) if matches!(remote.access, RemoteAccess::Owner) => {
-            Target::Remote(remote.peer.clone())
-        }
-        SessionMode::Remote(_) => {
-            tab.app.status = "Managing Core plugins requires owner access".to_owned();
-            return true;
-        }
+            }
+        },
+        None => Target::Remote(ctx.mode.peer.clone()),
     };
     let mut panel = Panel {
         target,
@@ -182,7 +169,7 @@ impl Target {
                 };
                 Ok(Snapshot {
                     list: serde_json::from_value(value)?,
-                    commands: None,
+                    reload: false,
                 })
             }
         }
@@ -215,31 +202,11 @@ impl LocalTarget {
                 .await?;
             }
         }
-        let mut list: PluginList = serde_json::from_value(self.cli("list", false, None).await?)?;
-        let mut commands = None;
-        if reloading
-            && let (Some(manager), Some(plugin_paths)) = (&self.manager, &self.plugin_paths)
-        {
-            let settings = if self.workspace_trusted {
-                VanoraSettings::read_for_workspace(&self.workspace, &self.config_dir)
-            } else {
-                VanoraSettings::read_for_user(&self.config_dir)
-            };
-            let errors = manager
-                .reload_from_config(&PluginLoadConfig {
-                    workspace: &self.workspace,
-                    user_config_dir: &self.config_dir,
-                    settings: &settings,
-                    cli_plugins: plugin_paths,
-                    workspace_trusted: self.workspace_trusted,
-                    trust_project: false,
-                })
-                .await;
-            list.errors
-                .extend(errors.into_iter().map(|error| error.to_string()));
-            commands = Some(plugin_prompt_autocomplete_items(manager.commands()));
-        }
-        Ok(Snapshot { list, commands })
+        let list: PluginList = serde_json::from_value(self.cli("list", false, None).await?)?;
+        Ok(Snapshot {
+            list,
+            reload: reloading,
+        })
     }
 
     async fn cli(&self, action: &str, project: bool, argument: Option<&str>) -> Result<Value> {
@@ -299,12 +266,14 @@ pub(crate) fn deliver(tab: &mut Tab, request: u64, result: std::result::Result<S
                 .errors
                 .first()
                 .map_or_else(String::new, |error| sanitize_terminal_text(error));
-            if let Some(commands) = snapshot.commands
-                && let Some(resources) = &mut tab.local_resources
+            // The Core reloads the session's plugins and answers with the refreshed commands.
+            if snapshot.reload
+                && tab
+                    .setting_tx
+                    .send(SessionSettingRequest::ReloadWorkspaceResources)
+                    .is_err()
             {
-                resources.plugin_commands = commands;
-                tab.app.prompt_resource_items =
-                    resources.autocomplete_items(tab.app.enable_skill_commands);
+                panel.status = "Session unavailable · plugins were not reloaded".to_owned();
             }
         }
         Err(error) => panel.status = sanitize_terminal_text(&error),

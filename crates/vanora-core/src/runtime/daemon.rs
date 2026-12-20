@@ -295,11 +295,6 @@ pub fn stop_requested() -> std::io::Result<impl std::future::Future<Output = ()>
     windows::stop_requested()
 }
 
-#[cfg(all(test, windows))]
-pub(crate) fn process_image_for_smoke(pid: u32) -> Result<PathBuf> {
-    windows::live_image_path(pid).map(PathBuf::from)
-}
-
 #[cfg(windows)]
 mod windows {
     use std::{
@@ -345,18 +340,6 @@ mod windows {
             (Some(image), Some(current)) => image.eq_ignore_ascii_case(current),
             _ => true,
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn live_image_path(pid: u32) -> Result<std::ffi::OsString> {
-        let process = open_process(pid).with_context(|| format!("open Windows process {pid}"))?;
-        let image = image_path(&process)
-            .with_context(|| format!("read the executable path of Windows process {pid}"))?;
-        anyhow::ensure!(
-            process_is_live(&process),
-            "Windows process {pid} is not live"
-        );
-        Ok(image)
     }
 
     fn open_process(pid: u32) -> io::Result<OwnedHandle> {

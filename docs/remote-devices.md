@@ -7,7 +7,12 @@ changes. Never choose another computer on connection failure.
 
 ## Identity and LAN discovery
 
-Remote and Relay both start off. Enabling Remote starts LAN discovery.
+Remote and Relay both start off. The Core always runs and listens on
+loopback; enabling Remote makes the running Core also listen on the
+computer's LAN addresses and starts LAN discovery, and disabling Remote
+closes those listeners. Neither restarts the Core. `GET /v2/lan/listeners`
+with the local owner token returns `{"addresses":["<ip>:<port>",...]}`, the
+LAN addresses the Core is listening on, empty while Remote is off.
 The optional Relay setting belongs to this computer and survives account
 changes. With Relay off, skip cloud discovery, code lookups and Relay
 connections. Local network pairing and cached account keys work offline.
@@ -131,8 +136,8 @@ path. Fall back to an enabled matching Relay route. Reopen the original
 session with its cursor. Retry only safe reads and connection establishment.
 
 `POST /v2/remote/disable` with an owner, account or paired Core bearer
-returns 204. This stops remote access and discovery, preserving tasks and
-manual grants. For offline OAuth hosts, `POST /peers/{hostId}/disable`
+returns 204. This closes the LAN listeners and stops remote access and
+discovery, preserving tasks and manual grants. For offline OAuth hosts, `POST /peers/{hostId}/disable`
 returns 204. An offline LAN-only host can only be forgotten locally.
 
 Relay close 1008 `Remote disabled` or a handshake 403 with
@@ -152,3 +157,57 @@ The local launcher uses `PUT /v2/remote/settings` with its local owner token.
 The body contains `switches` (`enabled` and `relay`), `name`, and `settings`
 (`null` when Relay is off, otherwise `{url,token?}`). Only this computer
 can enable access. Do not persist a static Relay token in the switch file.
+
+## Task notifications
+
+An OAuth Relay host reports two events on its Control WS: a run that
+settled in Core, and a request that waits for the user. Relay passes each
+report to the account's other devices, either inside a foreground app or as
+a push. See the
+[Relay notification protocol](https://github.com/VANORA-Team/vanora-relay/blob/main/docs/protocol.md#6-task-notifications).
+The phone decides whether to show a report. Static-token Relays and
+LAN-only setups send no reports. Sessions that run inside a local TUI tab,
+rather than in Core, keep their desktop notifications only.
+
+- **Settled runs** (`task_completed`) follow `notifications.taskCompletion`.
+  `off` sends no reports, while `background` and `always` report every run
+  that a prompt or a goal started. Silent runs and runs that only handle
+  background input, such as a finished job, send no report.
+- **Input requests** (`input_required`) follow `notifications.inputRequest`
+  with the same values and default. Core reports an `ask` question as
+  `question`, a tool call waiting for permission as `approval`, a request
+  that only the owner may grant, such as extra sandbox access, as
+  `authorization`, and a plan waiting for approval as `plan`. Questions
+  addressed to another participant of a shared session and Host task
+  coordination send no report.
+
+Core reports every event these settings allow. Each phone tells Relay
+which conversations it has opened, and Relay notifies a phone only about
+those. Desktop notifications on the computer keep their own rules.
+
+The report `id` is the first 32 characters of
+`hex(hash(lines(context, hostId, sessionId, eventId)))`. A settled run uses
+`vanora-task-completion-v1` and the run ID from `session_settled`. An input
+request uses `vanora-input-request-v1` and the decimal interaction ID from
+`interaction_request`. A phone that saw the same event on a session it
+watches derives the same ID for its own alert. It drops whichever copy
+arrives second, and Android replaces a notification that has the same tag.
+
+`outcome` is `completed`, `aborted`, `failed` or `incomplete`. `incomplete`
+means the reply stopped at the output limit, and an interrupted run counts
+as `failed`. The summaries are encrypted for the account's devices. Relay
+and FCM never see them.
+
+1. Derive `K = HKDF-SHA256(ikm = account device key, salt = empty, info = "vanora task notification v1", length = 32)`.
+2. Encrypt UTF-8 JSON with AES-256-GCM under `K`, a fresh 12-byte nonce and
+   `AAD = lines("vanora-task-notification-v1", hostId, id)`. A settled run
+   seals `{"task"?: string, "result"?: string, "session"?: string}`. An
+   input request seals `{"request"?: string, "session"?: string}`, where
+   `request` is the first question, the tool and its command (or, without
+   one, the reason Core gives for the request), or the start of the plan.
+   Each text is at most 180 bytes, like desktop notifications. `session`
+   is the session name.
+3. Send `sealed = base64url(nonce || ciphertext || tag)` without padding.
+
+Core keeps up to 32 unacknowledged reports for up to 10 minutes. It sends
+them again after a reconnect until Relay accepts them.

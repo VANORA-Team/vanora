@@ -1104,7 +1104,13 @@ fn resumed_user_messages_fill_the_prompt_history_oldest_first() {
     };
 
     assert_eq!(
-        crate::session_transcript::user_prompts_from_snapshot(&snapshot).unwrap(),
+        crate::session_transcript::user_prompts_from_messages(
+            snapshot
+                .active_branch()
+                .unwrap()
+                .into_iter()
+                .map(|entry| &entry.data)
+        ),
         ["first question", "second question"],
         "only the messages the user typed seed the history, oldest first"
     );
@@ -1216,7 +1222,7 @@ fn reopened_markdown_previews_resolve_relative_paths_and_keep_literal_examples()
         data: json!({"type": "assistant", "payload": {"text": source}}),
     };
     let (history, _) = transcript_from_entries([&entry], None);
-    app.transcript.replace_history_after_header(history);
+    app.transcript.merge_history_after_header(history);
 
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 56)).unwrap();
     let mut frame = terminal.get_frame();

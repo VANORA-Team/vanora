@@ -1419,6 +1419,25 @@ impl AgentSession {
         }
     }
 
+    /// Images resized for this session's model the way a prompt resizes
+    /// them, so a frontend can send images larger than a Core's prompt
+    /// accepts and the model still receives what it would have.
+    pub fn resize_prompt_images(
+        &self,
+        images: &[crate::runtime::RawImageContent],
+    ) -> anyhow::Result<Vec<crate::runtime::RawImageContent>> {
+        use base64::Engine as _;
+        crate::runtime::model::normalize_raw_images(images, self.image_resize_options())?
+            .into_iter()
+            .map(|image| {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(image.data)
+                    .map_err(anyhow::Error::from)?;
+                crate::runtime::RawImageContent::from_image_bytes(&bytes)
+            })
+            .collect()
+    }
+
     /// Enable or disable automatic context compaction for this session.
     pub fn set_auto_compaction_enabled(&mut self, enabled: bool) -> Result<()> {
         if self.queue.snapshot().running {

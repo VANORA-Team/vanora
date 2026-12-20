@@ -40,7 +40,11 @@ use tokio_tungstenite::{
     },
 };
 
-use super::{RelayAccountToken, RelaySettings, peers::DeviceMetadata};
+use super::{
+    RelayAccountToken, RelaySettings,
+    peers::DeviceMetadata,
+    task_reports::{ActiveReports, TaskReports},
+};
 use crate::remote::{build_websocket_tls_config, lan_discovery::fill_random};
 
 const SUBPROTOCOL: &str = "vanora.relay.v1";
@@ -174,6 +178,7 @@ struct InviteRegistration {
 }
 
 impl RelayHost {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn start(
         settings: RelaySettings,
         identity: RelayHostIdentity,
@@ -182,10 +187,11 @@ impl RelayHost {
         allow_device: DeviceAllowlist,
         name: String,
         certificate: String,
+        reports: Arc<TaskReports>,
     ) -> Result<Self> {
         let endpoint = Endpoint::new(&settings, &identity.device_seed, resolve_account_token)?;
         let metadata = DeviceMetadata { name, certificate };
-        Self::start_on(settings, endpoint, metadata, local, allow_device).await
+        Self::start_on(settings, endpoint, metadata, local, allow_device, reports).await
     }
 
     async fn start_on(
@@ -194,6 +200,7 @@ impl RelayHost {
         metadata: DeviceMetadata,
         local: SocketAddr,
         allow_device: DeviceAllowlist,
+        reports: Arc<TaskReports>,
     ) -> Result<Self> {
         let endpoint = Arc::new(endpoint);
         let host_id = fingerprint(&endpoint.device);
@@ -204,7 +211,12 @@ impl RelayHost {
         };
         let (status_tx, status) = watch::channel(initial);
         let (registrations, mut registration_rx) = mpsc::channel(1);
+        // Only an account route has other devices to notify. The guard lives
+        // in the task, so stopping the host stops taking reports.
+        let active = matches!(endpoint.authorization, Authorization::Account(_))
+            .then(|| reports.activate(&host_id));
         let task = tokio::spawn(async move {
+            let reports = active.as_ref().map(ActiveReports::reports);
             loop {
                 let next = serve_control(
                     &endpoint,
@@ -213,6 +225,7 @@ impl RelayHost {
                     control,
                     &mut registration_rx,
                     &allow_device,
+                    reports,
                 )
                 .await;
                 status_tx.send_modify(|status| status.state = next);
@@ -702,6 +715,13 @@ enum Control {
     },
     #[serde(rename = "pair_invite_rejected")]
     InviteRejected,
+    #[serde(rename = "report_accepted")]
+    TaskAccepted { id: String },
+    #[serde(rename = "report_rejected")]
+    TaskRejected {
+        #[serde(default)]
+        id: Option<String>,
+    },
     /// Sent on a standby socket, never on Control, once it serves a client.
     Bound {
         #[serde(rename = "peerHostId")]
@@ -847,7 +867,16 @@ async fn serve_control(
     mut control: RelaySocket,
     registrations: &mut mpsc::Receiver<InviteRegistration>,
     allow_device: &DeviceAllowlist,
+    reports: Option<&TaskReports>,
 ) -> HostState {
+    // Relay remembers accepted reports, so a report it took just before the
+    // previous connection dropped is safe to send again.
+    if let Some(reports) = reports {
+        reports.reconnected();
+    }
+    if !send_reports(&mut control, reports, host_id).await {
+        return HostState::Reconnecting;
+    }
     let mut keepalive = interval(KEEPALIVE);
     let mut silence = Box::pin(sleep(SILENCE));
     let mut active = HashSet::new();
@@ -907,6 +936,12 @@ async fn serve_control(
             }
             _ = keepalive.tick() => {
                 if !matches!(timeout(CONNECT_TIMEOUT, control.send(Message::Ping(Default::default()))).await, Ok(Ok(()))) {
+                    return HostState::Reconnecting;
+                }
+                continue;
+            }
+            () = reports_queued(reports) => {
+                if !send_reports(&mut control, reports, host_id).await {
                     return HostState::Reconnecting;
                 }
                 continue;
@@ -986,6 +1021,13 @@ async fn serve_control(
                     }
                     continue;
                 }
+                // A refused report would be refused again, so it is dropped too.
+                Ok(Control::TaskAccepted { id } | Control::TaskRejected { id: Some(id) }) => {
+                    if let Some(reports) = reports {
+                        reports.settled(&id);
+                    }
+                    continue;
+                }
                 _ => continue,
             },
             Some(Ok(Message::Ping(_))) => {
@@ -1048,6 +1090,32 @@ async fn serve_control(
             });
         }
     }
+}
+
+async fn reports_queued(reports: Option<&TaskReports>) {
+    match reports {
+        Some(reports) => reports.queued().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Send every report Relay has not seen on this connection.
+async fn send_reports(
+    control: &mut RelaySocket,
+    reports: Option<&TaskReports>,
+    host_id: &str,
+) -> bool {
+    let Some(reports) = reports else {
+        return true;
+    };
+    for (id, report) in reports.unsent() {
+        let command = reports.command(host_id, &id, &report).await;
+        let send = control.send(Message::text(command.to_string()));
+        if !matches!(timeout(CONNECT_TIMEOUT, send).await, Ok(Ok(()))) {
+            return false;
+        }
+    }
+    true
 }
 
 async fn bridge(local: TcpStream, remote: RelaySocket) -> Result<()> {
@@ -1191,7 +1259,15 @@ mod tests {
         account: bool,
         resolve: RelayAccountToken,
     ) -> Result<(RelayHost, Task)> {
-        local_host_serving(app, account, resolve, None, Arc::new(|_| false)).await
+        local_host_serving(
+            app,
+            account,
+            resolve,
+            None,
+            Arc::new(|_| false),
+            Arc::default(),
+        )
+        .await
     }
 
     async fn local_host_serving(
@@ -1200,6 +1276,7 @@ mod tests {
         resolve: RelayAccountToken,
         core: Option<SocketAddr>,
         allow_device: DeviceAllowlist,
+        reports: Arc<TaskReports>,
     ) -> Result<(RelayHost, Task)> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let address = listener.local_addr()?;
@@ -1220,9 +1297,156 @@ mod tests {
             metadata()?,
             core.unwrap_or(address),
             allow_device,
+            reports,
         )
         .await?;
         Ok((host, task))
+    }
+
+    // A report stays queued until Relay answers. One sent just before the
+    // connection dropped goes out again on the next one, sealed for the
+    // account's devices, and an accepted report is not sent again.
+    #[tokio::test]
+    async fn account_control_resends_task_reports_until_relay_accepts_them() -> Result<()> {
+        use crate::remote::relay::{InputRequestKind, InputRequestReport, TaskCompletionReport};
+        use crate::runtime::{TaskCompletionOutcome, TaskCompletionSummary};
+        use ring::aead;
+
+        // Known-answer values computed independently with Node's crypto module.
+        assert_eq!(
+            super::super::task_reports::report_id(
+                &"a".repeat(64),
+                "6a1f1f0e-8c1e-4a5e-9a51-0d1d6a2f3b4c",
+                "0f4c3a3e-1b2d-4c5e-8f6a-7b8c9d0e1f2a",
+            ),
+            "242903860a7bc0dce16b6ec469057db9"
+        );
+        assert_eq!(
+            super::super::task_reports::input_request_id(
+                &"a".repeat(64),
+                "6a1f1f0e-8c1e-4a5e-9a51-0d1d6a2f3b4c",
+                4_503_599_627_370_497,
+            ),
+            "7251e31622c4d5505219fb482f381554"
+        );
+        let derived_key =
+            HEXLOWER.decode(b"2d633f26a78568e74704603b596b21cb9b64e8d916d5039f11d9f0795d09fe27")?;
+
+        let (commands_tx, mut commands) = mpsc::unbounded_channel::<(usize, serde_json::Value)>();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/ws",
+            get(move |upgrade: WebSocketUpgrade| {
+                let commands_tx = commands_tx.clone();
+                let connections = Arc::clone(&connections);
+                async move {
+                    upgrade
+                        .protocols([SUBPROTOCOL])
+                        .on_upgrade(move |mut socket| async move {
+                            let connection = connections.fetch_add(1, Ordering::SeqCst);
+                            let sync = r#"{"type":"sync","connectionIds":[]}"#;
+                            let _ = socket.send(ServerMessage::Text(sync.into())).await;
+                            while let Some(Ok(message)) = socket.recv().await {
+                                let ServerMessage::Text(text) = message else {
+                                    continue;
+                                };
+                                let command: serde_json::Value =
+                                    serde_json::from_str(&text).expect("Control commands are JSON");
+                                let accepted = serde_json::json!({
+                                    "type": "report_accepted", "id": command["id"],
+                                });
+                                let _ = commands_tx.send((connection, command));
+                                // The first connection drops before it answers.
+                                if connection == 0 {
+                                    return;
+                                }
+                                let _ = socket
+                                    .send(ServerMessage::Text(accepted.to_string().into()))
+                                    .await;
+                            }
+                        })
+                }
+            }),
+        );
+        let reports = Arc::new(TaskReports::new(|| Some([7; 32])));
+        let (host, _server) = local_host_serving(
+            app,
+            true,
+            || Box::pin(async { Ok("account".into()) }),
+            None,
+            Arc::new(|_| false),
+            Arc::clone(&reports),
+        )
+        .await?;
+        let report = |run_id: &str| TaskCompletionReport {
+            session_id: "6a1f1f0e-8c1e-4a5e-9a51-0d1d6a2f3b4c".into(),
+            run_id: run_id.into(),
+            outcome: TaskCompletionOutcome::Incomplete,
+            summary: TaskCompletionSummary {
+                task: Some("Summarize the README".into()),
+                result: None,
+            },
+            session_name: Some("Docs".into()),
+        };
+        reports.submit(report("run-1"));
+        let (connection, sent) = commands.recv().await.context("first report")?;
+        assert_eq!(connection, 0);
+        let (connection, resent) = commands.recv().await.context("resent report")?;
+        assert_eq!(connection, 1);
+        assert_eq!(resent["type"], "task_completed");
+        assert_eq!(resent["id"], sent["id"]);
+        assert_eq!(resent["sessionId"], "6a1f1f0e-8c1e-4a5e-9a51-0d1d6a2f3b4c");
+        assert_eq!(resent["outcome"], "incomplete");
+
+        let id = resent["id"].as_str().context("report ID")?;
+        let mut sealed = URL_SAFE_NO_PAD.decode(resent["sealed"].as_str().context("sealed")?)?;
+        let (nonce, ciphertext) = sealed.split_at_mut(aead::NONCE_LEN);
+        let key = aead::LessSafeKey::new(
+            aead::UnboundKey::new(&aead::AES_256_GCM, &derived_key)
+                .map_err(|_| anyhow::anyhow!("derived key"))?,
+        );
+        let aad = format!("vanora-task-notification-v1\n{}\n{id}", host.route.host_id);
+        let plaintext = key
+            .open_in_place(
+                aead::Nonce::try_assume_unique_for_key(nonce)
+                    .map_err(|_| anyhow::anyhow!("nonce"))?,
+                aead::Aad::from(aad.as_bytes()),
+                ciphertext,
+            )
+            .map_err(|_| anyhow::anyhow!("open the sealed report"))?;
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(plaintext)?,
+            serde_json::json!({"task": "Summarize the README", "session": "Docs"})
+        );
+
+        reports.submit(report("run-2"));
+        let (connection, next) = commands.recv().await.context("second report")?;
+        assert_eq!(connection, 1);
+        assert_ne!(next["id"], sent["id"]);
+
+        // A waiting question goes out on the same queue with its own type.
+        reports.submit(InputRequestReport {
+            session_id: "6a1f1f0e-8c1e-4a5e-9a51-0d1d6a2f3b4c".into(),
+            interaction_id: 4_503_599_627_370_497,
+            kind: InputRequestKind::Question,
+            request: Some("Which database should I use?".into()),
+            session_name: None,
+        });
+        let (_, question) = commands.recv().await.context("input request")?;
+        assert_eq!(
+            (&question["type"], &question["kind"], &question["id"]),
+            (
+                &serde_json::json!("input_required"),
+                &serde_json::json!("question"),
+                &serde_json::json!(super::super::task_reports::input_request_id(
+                    &host.route.host_id,
+                    "6a1f1f0e-8c1e-4a5e-9a51-0d1d6a2f3b4c",
+                    4_503_599_627_370_497,
+                )),
+            )
+        );
+        assert!(question.get("outcome").is_none());
+        Ok(())
     }
 
     // The standby pool replaces the per-client host dial. This drives it
@@ -1264,6 +1488,7 @@ mod tests {
             || panic!("unexpected OAuth lookup"),
             Some(core.local_addr()?),
             Arc::new(|peer: &str| peer == "trusted"),
+            Arc::default(),
         )
         .await?;
         let host_id = fingerprint(&signing_key(&[2; 32])?);

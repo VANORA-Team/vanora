@@ -10,6 +10,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+use super::AgentEvent;
+
 const MAX_SUMMARY_LENGTH: usize = 180;
 const PROGRAM_NAME: &str = "Vanora";
 
@@ -64,11 +66,165 @@ pub enum TaskCompletionOutcome {
     Incomplete,
 }
 
+impl TaskCompletionOutcome {
+    /// The wire name used in Relay task reports.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Aborted => "aborted",
+            Self::Failed => "failed",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
+
 /// Content sent to a native or terminal notification backend.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TaskCompletionNotification {
     pub title: String,
     pub message: String,
+}
+
+/// The bounded task and result lines of a notification, before any fallback
+/// text is added. A remote device adds its own localized labels.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TaskCompletionSummary {
+    pub task: Option<String>,
+    pub result: Option<String>,
+}
+
+/// Summarize the submitted task and the final answer, or the error of a run
+/// that failed or was stopped. An incomplete reply has no meaningful result.
+pub fn task_completion_summary(
+    prompt: Option<&str>,
+    assistant_text: Option<&str>,
+    error: Option<&str>,
+    outcome: TaskCompletionOutcome,
+) -> TaskCompletionSummary {
+    let result = match outcome {
+        TaskCompletionOutcome::Aborted | TaskCompletionOutcome::Failed => {
+            summarize(error).or_else(|| summarize(assistant_text))
+        }
+        TaskCompletionOutcome::Incomplete => None,
+        TaskCompletionOutcome::Completed => summarize(assistant_text),
+    };
+    TaskCompletionSummary {
+        task: summarize(prompt),
+        result,
+    }
+}
+
+/// Follows a run's events to describe its result once it settles.
+#[derive(Debug, Default)]
+pub struct TaskCompletionTracker {
+    assistant_text: Option<String>,
+    error: Option<String>,
+    stop_reason: Option<String>,
+}
+
+impl TaskCompletionTracker {
+    pub fn observe(&mut self, event: &AgentEvent) {
+        match event {
+            AgentEvent::AgentStart => {
+                self.assistant_text = None;
+                self.error = None;
+                self.stop_reason = None;
+            }
+            AgentEvent::TextDelta { text } => {
+                self.assistant_text
+                    .get_or_insert_with(String::new)
+                    .push_str(text);
+            }
+            AgentEvent::MessageEnd { message }
+                if message.get("role").and_then(serde_json::Value::as_str) == Some("assistant") =>
+            {
+                if let Some(text) = assistant_message_text(message) {
+                    self.assistant_text = Some(text);
+                }
+            }
+            AgentEvent::TurnEnd {
+                stop_reason,
+                error_message,
+                message,
+                ..
+            } => {
+                self.stop_reason = stop_reason.clone();
+                self.error = error_message.clone();
+                if self.assistant_text.is_none()
+                    && let Some(message) = message
+                    && let Some(text) = assistant_message_text(message)
+                {
+                    self.assistant_text = Some(text);
+                }
+            }
+            AgentEvent::AgentError { message } => {
+                self.error = Some(message.clone());
+            }
+            _ => {}
+        }
+    }
+
+    /// Classify the settled run. `aborted` comes from `AgentSettled`.
+    pub fn outcome(&self, aborted: bool) -> TaskCompletionOutcome {
+        if aborted || self.stop_reason.as_deref() == Some("aborted") {
+            TaskCompletionOutcome::Aborted
+        } else if self.stop_reason.as_deref() == Some("error") || self.error.is_some() {
+            TaskCompletionOutcome::Failed
+        } else if self.stopped_at_output_limit() {
+            TaskCompletionOutcome::Incomplete
+        } else {
+            TaskCompletionOutcome::Completed
+        }
+    }
+
+    /// The last turn ended because the reply reached the output limit.
+    pub fn stopped_at_output_limit(&self) -> bool {
+        self.stop_reason.as_deref() == Some("length")
+    }
+
+    pub fn assistant_text(&self) -> Option<&str> {
+        self.assistant_text.as_deref()
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Send the desktop notification for a settled run.
+    pub fn notify(
+        &self,
+        prompt: Option<&str>,
+        mode: TaskCompletionNotificationMode,
+        aborted: bool,
+        background: bool,
+    ) {
+        notify_task_completion(
+            mode,
+            background,
+            prompt,
+            self.assistant_text(),
+            self.error(),
+            self.outcome(aborted),
+            false,
+        );
+    }
+}
+
+fn assistant_message_text(message: &serde_json::Value) -> Option<String> {
+    let text = message
+        .get("content")
+        .and_then(serde_json::Value::as_array)
+        .map(|content| {
+            content
+                .iter()
+                .filter(|block| {
+                    block.get("type").and_then(serde_json::Value::as_str) == Some("text")
+                })
+                .filter_map(|block| block.get("text").and_then(serde_json::Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })?;
+    (!text.trim().is_empty()).then_some(text)
 }
 
 /// Build a compact notification from the submitted task and the final answer.
@@ -78,7 +234,8 @@ pub fn task_completion_notification(
     error: Option<&str>,
     outcome: TaskCompletionOutcome,
 ) -> TaskCompletionNotification {
-    let task = summarize(prompt).unwrap_or_else(|| "Agent run".to_owned());
+    let summary = task_completion_summary(prompt, assistant_text, error, outcome);
+    let task = summary.task.unwrap_or_else(|| "Agent run".to_owned());
     let (label, fallback) = match outcome {
         TaskCompletionOutcome::Completed => (
             "Task completed",
@@ -93,14 +250,7 @@ pub fn task_completion_notification(
             "The response was truncated at the model output limit.",
         ),
     };
-    let result = match outcome {
-        TaskCompletionOutcome::Aborted | TaskCompletionOutcome::Failed => {
-            summarize(error).or_else(|| summarize(assistant_text))
-        }
-        TaskCompletionOutcome::Incomplete => None,
-        TaskCompletionOutcome::Completed => summarize(assistant_text),
-    }
-    .unwrap_or_else(|| fallback.to_owned());
+    let result = summary.result.unwrap_or_else(|| fallback.to_owned());
 
     TaskCompletionNotification {
         title: format!("{PROGRAM_NAME} · {label}"),
@@ -135,7 +285,8 @@ pub fn notify_task_completion(
     send_terminal_notification(&notification);
 }
 
-fn summarize(text: Option<&str>) -> Option<String> {
+/// Collapse whitespace and bound the text to the notification summary length.
+pub(crate) fn summarize(text: Option<&str>) -> Option<String> {
     let text = text?;
     let normalized = text
         .replace(['\r', '\n'], " ")

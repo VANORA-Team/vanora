@@ -388,6 +388,13 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::SwitchSession { .. }
             | RpcCommand::SetPermissionPreset { .. }
             | RpcCommand::SetPermissions { .. }
+            // The owner's preferences and account quota, which only the owner's own clients reach.
+            | RpcCommand::SetSubagentRoleModel { .. }
+            | RpcCommand::SetTransport { .. }
+            | RpcCommand::SetInstallTelemetry { .. }
+            | RpcCommand::SetCompactionTrigger { .. }
+            | RpcCommand::GetPlanQuota { .. }
+            | RpcCommand::EnableAutomaticTitle { .. }
             | RpcCommand::SetImageAutoResize {
                 save_default: true,
                 ..
@@ -450,6 +457,12 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::SetAutoCompaction { .. }
             | RpcCommand::SetAutoRetry { .. }
             | RpcCommand::SetImageAutoResize { .. }
+            | RpcCommand::SetSubagentRoleModel { .. }
+            | RpcCommand::SetTransport { .. }
+            | RpcCommand::SetInstallTelemetry { .. }
+            | RpcCommand::SetCompactionTrigger { .. }
+            | RpcCommand::GetPlanQuota { .. }
+            | RpcCommand::EnableAutomaticTitle { .. }
             | RpcCommand::AbortRetry { .. }
             | RpcCommand::ReplyInteraction { .. }
             | RpcCommand::Bash { .. }

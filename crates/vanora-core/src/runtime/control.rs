@@ -64,7 +64,8 @@ impl CancellationToken {
         *self.cancelled.borrow()
     }
 
-    pub(crate) async fn cancelled(&self) {
+    /// Wait until cancellation is requested.
+    pub async fn cancelled(&self) {
         let mut receiver = self.cancelled.subscribe();
         loop {
             if *receiver.borrow_and_update() {

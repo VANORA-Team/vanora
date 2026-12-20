@@ -40,11 +40,22 @@ use tokio::{
 
 use crate::cli::{
     Args, RunConfigMode, RuntimeArgs, assistant_message_text, build_run_config,
+    headless_core::{HeadlessCore, HeadlessResources},
+    headless_prompts::{PromptClient, RunEvents},
     load_workspace_settings, refresh_model_catalog_for_run_config, restore_session_model_selection,
-    rpc, user_config_dir, workspace_resource_options,
+    user_config_dir, workspace_resource_options,
+};
+use crate::runtime::{
+    PromptTemplates, RunConfig, SessionDefaults, SkillCatalog, plugins::PluginManager,
 };
 
 const MAX_HOT_SESSIONS: usize = 16;
+
+/// Nobody can answer a tool call's questions or approvals, so they fail closed.
+const TOOL_CALL_FRONTEND: crate::server::SessionFrontend = crate::server::SessionFrontend {
+    interactive: false,
+    sandbox_review: false,
+};
 
 const MCP_HEADLESS_INSTRUCTIONS: &str = "Running inside a non-interactive MCP tool call. Do not \
 call the `ask` tool; when a requirement is ambiguous or blocked by permissions, state the \
@@ -83,6 +94,7 @@ pub(super) async fn run(args: Args) -> Result<ExitCode> {
         store,
         nested_mcp_depth: env::var_os(MCP_SERVER_DEPTH_ENV).is_some_and(|value| !value.is_empty()),
         pool: Mutex::new(SessionPool::default()),
+        core: AsyncMutex::new(None),
     });
 
     let stdin = spawn_stdin_reader();
@@ -142,6 +154,8 @@ struct CliMcpBackend {
     store: SessionStore,
     nested_mcp_depth: bool,
     pool: Mutex<SessionPool>,
+    /// The Core this server's conversations run in, started with the first.
+    core: AsyncMutex<Option<Arc<HeadlessCore>>>,
 }
 
 #[derive(Default)]
@@ -194,17 +208,22 @@ struct LiveMcpSession {
     cwd: PathBuf,
     busy: AtomicBool,
     closed: AtomicBool,
-    agent: AsyncMutex<Option<AgentSession>>,
+    client: AsyncMutex<Option<PromptClient>>,
+    /// The Core the conversation runs in, and the ID it is addressed by there.
+    core: Arc<HeadlessCore>,
+    core_id: String,
 }
 
 impl LiveMcpSession {
-    fn new_busy(id: SessionId, cwd: PathBuf, agent: AgentSession) -> Arc<Self> {
+    fn new_busy(id: SessionId, cwd: PathBuf, served: ServedConversation) -> Arc<Self> {
         Arc::new(Self {
             id,
             cwd,
             busy: AtomicBool::new(true),
             closed: AtomicBool::new(false),
-            agent: AsyncMutex::new(Some(agent)),
+            client: AsyncMutex::new(Some(served.client)),
+            core: served.core,
+            core_id: served.core_id,
         })
     }
 
@@ -238,12 +257,22 @@ impl LiveMcpSession {
         true
     }
 
+    /// End the conversation's run, if any, and release it: closing it in the
+    /// Core shuts its plugins down and frees its session file.
     async fn close(&self) {
         self.closed.store(true, Ordering::Release);
-        if let Some(mut agent) = self.agent.lock().await.take() {
-            rpc::settle_outgoing_session(&mut agent).await;
+        if let Some(client) = self.client.lock().await.take() {
+            let _ = client.close().await;
+            let _ = self.core.close(&self.core_id).await;
         }
     }
+}
+
+/// A conversation this server built, served in its Core.
+struct ServedConversation {
+    client: PromptClient,
+    core: Arc<HeadlessCore>,
+    core_id: String,
 }
 
 struct TurnLease(Arc<LiveMcpSession>);
@@ -306,10 +335,14 @@ impl McpAgentBackend for CliMcpBackend {
                 )
                 .await
                 .map_err(|error| format!("{error:#}"))?;
+            let served = self
+                .serve(opened.agent, opened.config)
+                .await
+                .map_err(|error| format!("{error:#}"))?;
 
             let (live, evicted) = {
                 let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
-                let live = LiveMcpSession::new_busy(opened.id, opened.cwd, opened.agent);
+                let live = LiveMcpSession::new_busy(opened.id, opened.cwd, served);
                 let evicted = pool.insert_busy(Arc::clone(&live));
                 (live, evicted)
             };
@@ -381,9 +414,13 @@ impl McpAgentBackend for CliMcpBackend {
                         .rehydrate_session(id)
                         .await
                         .map_err(|error| format!("{error:#}"))?;
+                    let served = self
+                        .serve(opened.agent, opened.config)
+                        .await
+                        .map_err(|error| format!("{error:#}"))?;
                     let (live, evicted) = {
                         let mut pool = self.pool.lock().unwrap_or_else(PoisonError::into_inner);
-                        let live = LiveMcpSession::new_busy(opened.id, opened.cwd, opened.agent);
+                        let live = LiveMcpSession::new_busy(opened.id, opened.cwd, served);
                         let evicted = pool.insert_busy(Arc::clone(&live));
                         (live, evicted)
                     };
@@ -408,6 +445,10 @@ impl McpAgentBackend for CliMcpBackend {
             for session in sessions {
                 session.close().await;
             }
+            let core = self.core.lock().await.take();
+            if let Some(core) = core.and_then(Arc::into_inner) {
+                let _ = core.stop().await;
+            }
         })
     }
 }
@@ -416,9 +457,43 @@ struct OpenedMcpSession {
     id: SessionId,
     cwd: PathBuf,
     agent: AgentSession,
+    /// The configuration the conversation was built with, which starts the
+    /// server's Core when it is the first.
+    config: RunConfig,
 }
 
 impl CliMcpBackend {
+    /// Serve `agent` in this server's Core, starting the Core with the first
+    /// conversation. Nobody can answer a tool call's questions or approvals,
+    /// so they fail closed.
+    async fn serve(&self, agent: AgentSession, config: RunConfig) -> Result<ServedConversation> {
+        let mut core = self.core.lock().await;
+        let (core, core_id) = match core.as_ref() {
+            Some(core) => (Arc::clone(core), core.register(agent, TOOL_CALL_FRONTEND)?),
+            None => {
+                let resources = HeadlessResources {
+                    store: self.store.clone(),
+                    config,
+                    templates: Arc::new(PromptTemplates::default()),
+                    skills: Arc::new(SkillCatalog::default()),
+                    plugins: Arc::new(PluginManager::empty()),
+                    resource_options: workspace_resource_options(&self.runtime, user_config_dir()?),
+                    session_defaults: SessionDefaults::default(),
+                };
+                let started =
+                    Arc::new(HeadlessCore::start(resources, agent, TOOL_CALL_FRONTEND).await?);
+                let id = started.session_id().to_owned();
+                *core = Some(Arc::clone(&started));
+                (started, id)
+            }
+        };
+        let client = PromptClient::new(core.connect_to(&core_id).await?, None);
+        Ok(ServedConversation {
+            client,
+            core,
+            core_id,
+        })
+    }
     async fn open_new_session(
         &self,
         cwd: PathBuf,
@@ -461,6 +536,7 @@ impl CliMcpBackend {
         let defaults = resources
             .settings
             .session_defaults_for_model(&active_provider, &active_model);
+        let core_config = config.clone();
         let mut agent = if args.no_session {
             AgentSession::new(config.with_session_defaults(defaults))?
         } else {
@@ -482,7 +558,12 @@ impl CliMcpBackend {
         }
 
         let id = agent.session_id().unwrap_or_else(SessionId::new);
-        Ok(OpenedMcpSession { id, cwd, agent })
+        Ok(OpenedMcpSession {
+            id,
+            cwd,
+            agent,
+            config: core_config,
+        })
     }
 
     async fn rehydrate_session(&self, id: SessionId) -> Result<OpenedMcpSession> {
@@ -522,6 +603,7 @@ impl CliMcpBackend {
         sanitize_nested_mcp_config(&mut config.mcp, self.nested_mcp_depth);
         refresh_model_catalog_for_run_config(&config).await;
 
+        let core_config = config.clone();
         let mut agent = AgentSession::resume_with_exclusive_writer(config, self.store.clone(), id)?;
         // Clamp any restored session whose saved sandbox was wider than this
         // server's startup ceiling.
@@ -537,7 +619,12 @@ impl CliMcpBackend {
         agent.set_workspace_resource_options(options);
         agent.enable_session_search();
 
-        Ok(OpenedMcpSession { id, cwd, agent })
+        Ok(OpenedMcpSession {
+            id,
+            cwd,
+            agent,
+            config: core_config,
+        })
     }
 
     fn session_runtime_args(&self, cwd: &Path, sandbox: Option<SandboxMode>) -> RuntimeArgs {
@@ -667,20 +754,23 @@ async fn execute_turn(
     prompt: String,
     context: &McpCallContext,
 ) -> McpToolOutcome {
-    let mut guard = live.agent.lock().await;
-    let Some(agent) = guard.as_mut() else {
+    let mut guard = live.client.lock().await;
+    let Some(client) = guard.as_mut() else {
         return Err(format!("session {} is closed", live.id));
     };
 
     let mut observer = TurnObserver::default();
+    let mut run_events = RunEvents::default();
     let session_id = live.id;
-    let mut sink = |event: AgentEvent| -> Result<()> {
-        observer.observe(&event, session_id, context);
+    let mut sink = |record: &serde_json::Value| -> Result<()> {
+        if let Some(event) = run_events.decode(record) {
+            observer.observe(&event, session_id, context);
+        }
         Ok(())
     };
 
-    let outcome = agent
-        .prompt_with_raw_images_with_cancel(prompt, Vec::new(), context.cancellation(), &mut sink)
+    let outcome = client
+        .prompt_with_cancel(prompt, Vec::new(), Some(context.cancellation()), &mut sink)
         .await;
 
     if context.cancellation().is_cancelled() {

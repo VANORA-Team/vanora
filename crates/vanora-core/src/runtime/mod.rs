@@ -191,7 +191,8 @@ pub use model_selection::{PersistedModelSelection, persisted_model_selection};
 pub(crate) use model_selection::{UnavailableModel, apply_thinking_selection};
 pub use notification::{
     TaskCompletionNotification, TaskCompletionNotificationMode, TaskCompletionOutcome,
-    notify_task_completion, task_completion_notification,
+    TaskCompletionSummary, TaskCompletionTracker, notify_task_completion,
+    task_completion_notification, task_completion_summary,
 };
 pub use path_completion::complete_workspace_paths;
 pub(crate) use persistence::{
@@ -362,11 +363,14 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
+/// The most image source bytes one prompt carries over RPC, all images together.
+pub const MAX_PROMPT_IMAGE_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Parse bounded Pi-style RPC image content while retaining the original
 /// source bytes until the active model's image limits are available.
 pub fn parse_image_contents(values: &[Value]) -> Result<Vec<RawImageContent>> {
     const MAX_IMAGES: usize = 16;
-    const MAX_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_SOURCE_BYTES: usize = MAX_PROMPT_IMAGE_SOURCE_BYTES;
     const MAX_NORMALIZED_BASE64_BYTES: usize = 16 * 1024 * 1024;
     const MAX_SINGLE_BASE64_BYTES: usize = MAX_SOURCE_BYTES.div_ceil(3) * 4;
     // Separate base64 strings can each carry up to two padding bytes, so the

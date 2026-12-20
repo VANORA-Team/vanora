@@ -7,8 +7,8 @@ use std::{
 
 use crate::protocol::ask::AskAnswer;
 use crate::runtime::{
-    AgentEvent, AssistantStreamEvent, InteractionKind, InteractionRequest, InteractionResponse,
-    PermissionDecision, PlanDecision, SessionSnapshot, TodoStatus,
+    AgentEvent, AssistantStreamEvent, InteractionKind, InteractionResponse, PermissionDecision,
+    PlanDecision, SessionSnapshot, TodoStatus,
 };
 use anyhow::Result;
 use serde_json::{Map, Value, json};
@@ -252,13 +252,13 @@ impl TurnEvents {
     pub(super) fn interaction(
         &mut self,
         session_id: &str,
-        request: &InteractionRequest,
+        request: &crate::protocol::InteractionRequestMessage,
     ) -> Interaction {
-        let parent_id = request.tool_call_id().map(|id| self.tool_id(id));
+        let parent_id = request.tool_call_id.as_deref().map(|id| self.tool_id(id));
         let id = parent_id
             .filter(|id| self.tools.contains_key(id))
-            .unwrap_or_else(|| format!("vanora-interaction-{}", request.id()));
-        match request.kind() {
+            .unwrap_or_else(|| format!("vanora-interaction-{}", request.id));
+        match &request.kind {
             InteractionKind::Permission {
                 tool_name,
                 input,
@@ -266,7 +266,7 @@ impl TurnEvents {
                 prefix_rule,
                 ..
             } => {
-                let kind = request.kind();
+                let kind = &request.kind;
                 if !self.client.sandbox_review
                     && (kind.is_resource_request() || kind.is_scoped_permission())
                 {
@@ -358,7 +358,7 @@ impl TurnEvents {
             }
             InteractionKind::Question { .. } if self.client.elicitation_form => {
                 let questions = request
-                    .kind()
+                    .kind
                     .questions()
                     .expect("question interaction has questions");
                 let mut properties = Map::new();
@@ -808,8 +808,6 @@ mod tests {
 
     #[tokio::test]
     async fn permission_replies_are_limited_to_the_options_for_the_request() {
-        use crate::runtime::{InteractionClient, InteractionEvent};
-
         for (tool, once_only, options) in [
             ("bash", true, vec!["once", "deny"]),
             (
@@ -837,11 +835,15 @@ mod tests {
                 once_only,
             };
             let mut events = TurnEvents::new(PathBuf::from("/project"), ClientFeatures::default());
-            let (client, mut incoming) = InteractionClient::channel();
-            let (response, ()) = tokio::try_join!(client.request(kind), async {
-                let Some(InteractionEvent::Request(request)) = incoming.recv().await else {
-                    panic!("missing permission request");
-                };
+            let request = crate::protocol::InteractionRequestMessage {
+                message_type: crate::protocol::InteractionRequestType::Request,
+                id: 1,
+                kind,
+                deferred: false,
+                submission_ref: None,
+                tool_call_id: None,
+            };
+            {
                 if tool == "request_permissions" {
                     assert!(events.interaction("session", &request).call.is_none());
                     events.client.sandbox_review = true;
@@ -880,13 +882,11 @@ mod tests {
                         InteractionResponse::Permission(PermissionDecision::AllowResourcesSession)
                     );
                 }
-                request.respond(select("session"))
-            })
-            .unwrap();
-            assert_eq!(
-                response,
-                InteractionResponse::Permission(PermissionDecision::Deny)
-            );
+                assert_eq!(
+                    select("session"),
+                    InteractionResponse::Permission(PermissionDecision::Deny)
+                );
+            }
         }
     }
 
@@ -916,10 +916,16 @@ mod tests {
             .filter(|block| block["type"] == "diff")
             .collect::<Vec<_>>();
         assert_eq!(diffs.len(), 2, "{content:?}");
-        assert_eq!(diffs[0]["path"], json!("/work/src/main.rs"));
+        assert_eq!(
+            diffs[0]["path"],
+            json!(Path::new("/work").join("src/main.rs"))
+        );
         assert_eq!(diffs[0]["oldText"], json!("old\n"));
         assert_eq!(diffs[0]["newText"], json!("new\n"));
-        assert_eq!(diffs[1]["path"], json!("/work/src/gone.rs"));
+        assert_eq!(
+            diffs[1]["path"],
+            json!(Path::new("/work").join("src/gone.rs"))
+        );
         assert_eq!(diffs[1]["newText"], json!(""));
         assert!(
             content
@@ -935,7 +941,10 @@ mod tests {
         let locations = patch_locations(Path::new("/work"), &details);
         assert_eq!(
             locations,
-            [json!({"path": "/work/a.rs"}), json!({"path": "/work/b.rs"})]
+            [
+                json!({"path": Path::new("/work").join("a.rs")}),
+                json!({"path": Path::new("/work").join("b.rs")})
+            ]
         );
     }
 }

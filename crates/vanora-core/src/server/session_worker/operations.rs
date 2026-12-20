@@ -214,7 +214,12 @@ pub(super) async fn run_bash(params: RunBashParams<'_>) {
                             | RpcCommand::GetAvailableThinkingLevels { .. }
                         )) => send_response(
                             request.response,
-                            model_read_response(&command, model_snapshot).await
+                            model_read_response(
+                                &command,
+                                model_snapshot,
+                                caller_auth.history_format,
+                            )
+                            .await
                                 .or_else(|| {
                                     session_read_response(
                                         &command,
@@ -222,6 +227,7 @@ pub(super) async fn run_bash(params: RunBashParams<'_>) {
                                         queue,
                                         events,
                                         None,
+                                        caller_auth.history_format,
                                     )
                                 })
                                 .expect("matched session read command"),
@@ -311,7 +317,7 @@ pub(super) async fn run_compact(params: RunCompactParams<'_>) {
         .filter(|id| id.len() <= RPC_ACTIVITY_ID_BYTES)
         .cloned();
     let mut compaction = CompactionEvents::default();
-    let mut mapper = PiJsonEventMapper::default();
+    let mut mapper = PiJsonEventMapper::with_vanora_extensions();
     let mut sink = |event: AgentEvent| {
         emit_compaction_event(
             events,
@@ -438,7 +444,8 @@ pub(super) async fn run_compact(params: RunCompactParams<'_>) {
                         | RpcCommand::GetAvailableThinkingLevels { .. }
                     )) => send_response(
                         request.response,
-                        model_read_response(&command, model_snapshot).await
+                        model_read_response(&command, model_snapshot, caller_auth.history_format)
+                            .await
                             .or_else(|| {
                                 session_read_response(
                                     &command,
@@ -446,6 +453,7 @@ pub(super) async fn run_compact(params: RunCompactParams<'_>) {
                                     queue,
                                     events,
                                     None,
+                                    caller_auth.history_format,
                                 )
                             })
                             .expect("matched session read command"),

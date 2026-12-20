@@ -23,7 +23,9 @@ Authorized HTTP clients can fetch previews via
 ## Remote hosts and pairing
 
 On the computer you want to control, open `/remote` and turn on **Remote**.
-This starts Core with HTTPS and LAN discovery. **Relay** is optional. Both
+The running Core then listens on this computer's private addresses with HTTPS
+and LAN discovery, without restarting; turning Remote off closes them again.
+**Relay** is optional. Both
 switches start off and are saved on this computer across sign-ins. With
 Relay off, discovery stays on the local network. A phone acts as a controller.
 
@@ -98,8 +100,8 @@ LAN addresses Core successfully bound.
 
 To limit access to one network, select its interface and choose **Save**.
 This also lets you select a mesh VPN in `100.64.0.0/10` explicitly.
-Changing the bound address requires restarting Core with `vanora daemon stop`
-after any active tasks finish.
+A saved address applies the next time Remote turns on; turn Remote off and on
+to move a Core that is already listening.
 
 ### Headless pairing
 
@@ -223,9 +225,15 @@ without authenticated providers so you can pair and sign in afterward.
 ### Background host daemon (`remote-control`)
 
 `vanora remote-control start` (or `enable`) launches the user-level Core
-daemon and enables LAN access. `status` prints the switches, URL and PID.
-`stop` (or `disable`) turns off managed Remote access. `vanora daemon stop`
-ends Core itself. For a custom listener, provide `VANORA_SERVER_TOKEN` and TLS.
+daemon if it is not running and turns on Remote in it, which opens its LAN
+listeners; the Core is the same one `vanora daemon start` and every terminal
+start. Only a Core started by an older Vanora is replaced, after it asks;
+running turns end and terminals reconnect by themselves. `status` prints the
+switches, URL, PID and the LAN addresses Remote listens on. `stop` (or
+`disable`) turns Remote off and leaves the Core running. `vanora daemon stop`
+ends Core itself. `--listen`, `--url` or `--tls-cert` start a Core fixed to
+that listener instead; for a custom listener, provide `VANORA_SERVER_TOKEN` and
+TLS.
 
 ```sh
 vanora remote-control start --tool-dir /srv/vanora \
@@ -386,8 +394,15 @@ async fn read_remote_session(
 vanora daemon start    # detached server on 127.0.0.1:0
 vanora daemon status   # print URL and PID; exit 1 if stopped
 vanora daemon stop     # graceful shutdown (10 s wait)
-vanora --daemon        # attach TUI, starting daemon if needed
+vanora                 # attach TUI, starting daemon if needed
+vanora --daemon        # same, but fail instead of running a private Core
+vanora --no-daemon     # run a private Core inside this TUI process
 ```
+
+The TUI is always a client of a Core. By default it uses this shared daemon, so
+every terminal and paired device sees the same conversations live. See
+[architecture.md](architecture.md) for the options that need a private Core and
+for how terminals reconnect after the daemon restarts.
 
 `vanora daemon start` writes `url`, `token`, and `pid` atomically to
 `$VANORA_DAEMON_FILE` (default `~/.vanora/run/daemon.json`, mode `0600` on Unix)
@@ -397,11 +412,17 @@ via `SIGTERM`; on Windows via a named shutdown event (with executable validation
 against PID reuse). Pass `--daemon-file <path>` to `vanora serve` to publish the
 same file under an external supervisor.
 
-`vanora --daemon` opens a new session unless `--session <id>` is given and
-cannot be combined with `--server`, `--server-token`, local provider flags, or
-`--resume`. Disconnecting leaves active runs and automatic goal continuation
-running. Linux, macOS and Windows default to `--permission-mode ask`. A
-failed sandbox startup blocks restricted commands. Hosts without a command
+`vanora` opens a new session in the shared daemon unless `--session <id>` or
+`--resume <id>` names one. Options that configure a whole Core, such as
+`--api-key` or `--plugin`, are sent with each conversation the terminal opens,
+and the daemon configures that conversation from them. `--daemon` cannot be
+combined with `--no-daemon`, `--server` or `--host`; without it, a daemon of
+another Vanora version, which keeps running until `vanora daemon stop`, makes
+the terminal run a private Core instead. Private Cores run alongside the
+daemon. The daemon inherits the environment of the terminal that started it.
+Disconnecting leaves active runs and automatic goal continuation running.
+Linux, macOS and Windows default to `--permission-mode ask`. A failed sandbox
+startup blocks restricted commands. Hosts without a command
 sandbox, including Android, default to `full-access` (see [sandbox.md](sandbox.md)).
 For unattended full access, start with
 `vanora serve --daemon-file <path> --permission-mode allow`.
@@ -417,7 +438,7 @@ identity headers). Responses carry `protocolVersion: 4`.
 | `GET` | `/v2/health` | Public | Health status and `protocolVersion`. |
 | `GET` | `/v2/access` | Owner, paired, grant | Return authenticated principal (`owner`, `paired`, or grant details). |
 | `GET` | `/v2/models` | Owner, paired, `full` | List currently authenticated provider models (credential-free metadata). |
-| `GET` | `/v2/sessions` | Owner, paired, grant | List active sessions (`sessions` + `sessionSummaries`; grants see only their session). |
+| `GET` | `/v2/sessions` | Owner, paired, grant | List active sessions (`sessions` + `sessionSummaries`, each with its Core-host `cwd`; grants see only their session). |
 | `GET` | `/v2/sessions?archived=true` | Owner, paired | List archived sessions (includes `archivedAtMs`). |
 | `POST` | `/v2/sessions` | Owner, paired | Start a session with server startup configuration. |
 | `POST` | `/v2/session-requests` | Owner, paired | Idempotently create or fork a session by `requestId`. |
@@ -681,6 +702,8 @@ invalid fields return an uncorrelated `command: "parse"` failure.
     `{"type":"set_thinking_level","level":"persistent"}` to enable time-budgeted
     reasoning. `cycle_thinking_level` skips this choice. Select a fixed level to
     leave it. Unsupported models reject an explicit Persistent request.
+    `{"type":"set_thinking_level","level":"default"}` returns to the model's
+    own level, which then follows the model when it changes.
   - Idle `set_model` / `set_thinking_level` apply immediately and emit
     `session_model_changed` / `session_thinking_level_changed`. Reselecting the
     active model refreshes provider credentials without emitting an event.
@@ -723,7 +746,18 @@ invalid fields return an uncorrelated `command: "parse"` failure.
   see [Prompt templates](json-mode.md#prompt-templates) and
   [Skills](json-mode.md#skills)), `reload_workspace_resources` (emits
   `workspace_resources_reloaded`; TUI `/reload` also reloads local themes and
-  keybindings).
+  keybindings), `get_plan_quota` (owner and paired devices; `data.quota` is the
+  subscription quota of the session's provider account, or null; waits for a
+  running turn to end).
+- **Preferences** (owner and paired devices; wait for a running turn to end):
+  `set_transport` (`transport`: `sse`, `websocket`, `websocket-cached` or
+  `auto`), `set_install_telemetry` (`enabled`), `set_compaction_trigger`
+  (`percent` 1–100, or omitted for the default) and `set_subagent_role_model`
+  (`role`, optional `model`).
+- **Titles:** `enable_automatic_title` (owner and paired devices) has the Core
+  title the conversation from its first message, as described in
+  [Automatic session titles](side-questions.md#automatic-session-titles). The
+  terminal sends it for conversations on its own machine; RPC mode rejects it.
 - **Interactions:** `reply_interaction` (`interactionId`, `response`) returns
   `data.status` of `accepted` (`success: true`), `not_pending`, or `wrong_kind`
   (keeps pending). See [Asking the user](ask.md#protocol) for `ask` payloads.
@@ -872,8 +906,18 @@ replayed events wrap as:
 
 Treat `cursor` as opaque and monotonic per in-memory worker (randomized base per
 worker). Reconnect with `?after=<cursor>` to replay missed events;
-`server_event_stream_ready` announces the starting cursor. All authorized peer
-roles (`owner`, paired, `view`, `message`, `full`) receive session events.
+`server_event_stream_ready` announces the starting cursor. A stream opened
+without `after` during a run first receives that run's `agent_start`,
+`turn_start` and the output not yet in the saved history, as plain events
+without a cursor, then the pending interactions. All authorized peer roles
+(`owner`, paired, `view`, `message`, `full`) receive session events. An
+interaction request a tool call made carries that call's `toolCallId`.
+
+Two connect options serve clients that report a conversation the way Pi's
+JSONL RPC does, such as `vanora --mode rpc`: `?vanoraExtensions=true` also
+sends runtime `warning` and `tool_execution_preview` events, live only and
+without a cursor, and `?piHistory=true` encodes messages, session entries and
+`get_state` in Pi's form.
 
 - **Liveness:** server and `RemoteSessionCoordinator` send WebSocket `Ping`
   after 15 s idle and drop the socket after 30 s silence. Rust transport timeouts:
@@ -889,7 +933,7 @@ roles (`owner`, paired, `view`, `message`, `full`) receive session events.
 - **Snapshot fields (`GET …/snapshot`):**
   - `contextUsage` (when available on full and recent snapshots) reports `tokens`, `contextWindow`, and `percent`. During a run, follow `context_usage` events with `tokens` and `context_window`. After compaction, the count and percentage can be null until the next response.
   - `entries` (flat append-ordered list of `{ id, parent_id, created_at_ms, kind, data }`) and `leafId`.
-  - `activeRun`: `{ runId, promptId?, turn?, events, truncated? }` (up to 2,048 events / 1 MiB / 256 KiB per event).
+  - `activeRun`: `{ runId, promptId?, turn?, events, truncated? }` (up to 2,048 events / 1 MiB / 256 KiB per event). The events cover what the run did after its last saved entry, so they can start or finish a tool call that a message in `entries` already holds: match tool events to calls by `toolCallId` instead of showing the call twice.
   - `lastRun`: `{ runId, outcome }` (persisted across restart; unfinished markers report `interrupted`).
   - `activeBash` / `lastBash`: start metadata + latest 64 KiB output (8 KiB command preview, `commandTruncated`/`truncated`), terminal summary (`executionId`, `success`, `cancelled`, `exitCode`/`error`, optional `id` up to 1,024 bytes; in-memory only).
   - `activeCompaction` / `lastCompaction`: `compactionId`, `reason` (`manual`/`threshold`/`overflow`), `commandId`/`runId`, terminal `outcome` (in-memory only; committed checkpoints persist as `compaction` entries in the session JSONL, including opaque Responses and Codex checkpoints under `details`).

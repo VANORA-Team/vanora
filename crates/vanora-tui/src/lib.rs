@@ -1,8 +1,10 @@
 //! Terminal frontend for the headless Vanora runtime.
 //!
-//! A persistent `AgentSession` lives in a background task. This frontend edits
-//! prompts, streams agent events into a scrollable transcript, and keeps the
-//! conversation open until the user closes the screen.
+//! Every conversation runs in a Core: the shared one on this machine, a
+//! private one this process hosts (`--no-daemon`), or one on a named host.
+//! This frontend is a client of it like any other: it edits prompts, streams
+//! the Core's events into a scrollable transcript, and answers the Core's
+//! approvals and questions. See `docs/architecture.md`.
 //!
 //! The Vanora CLI hands interactive invocations to [`run`].
 
@@ -29,6 +31,7 @@ mod input;
 mod keymap;
 #[cfg(test)]
 mod legacy_wrap;
+mod local_core;
 mod login;
 mod mcp_picker;
 mod options;
@@ -41,7 +44,7 @@ mod preferences;
 mod program_status;
 mod prompt;
 mod remote_access;
-mod remote_events;
+use vanora_core::remote::events as remote_events;
 mod role_models;
 mod run;
 mod selection;
@@ -74,7 +77,7 @@ use std::{
     io::{self, Cursor, IsTerminal, Read, Write},
     ops::Deref,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -97,6 +100,7 @@ use image_protocol::{ImageCellSize, ImagePainter, ImagePlacement, ImageProtocol,
 use input::*;
 #[cfg(test)]
 use legacy_wrap::*;
+use local_core::*;
 use options::*;
 use panels::*;
 use paste::*;
@@ -133,23 +137,18 @@ use vanora_core::remote::{
     RemoteSessionGrant, RemoteSessionReader, RemoteSessionWriter, serialized_record_size,
 };
 use vanora_core::runtime::{
-    AgentEvent, AgentQueueHandle, AgentSession, AssistantStreamEvent, BRANCH_SUMMARY_ENTRY_KIND,
-    BackgroundProcessSnapshot, BackgroundProcessStatus, BackgroundSubagentSnapshot,
-    BackgroundSubagentStatus, BashControlHandle, BashExecutionResult, BranchSummaryData,
-    COMPACTION_ENTRY_KIND, CancellationToken, CompactionEntryData, CompactionReason,
-    DEFAULT_HTTP_IDLE_TIMEOUT_MS, EntryId, Goal, GoalState, GoalStatus, ModelConfig,
-    ModelCycleDirection, ModelSpeed, NavigateTreeOptions, PermissionMode, PreferredTransport,
-    PromptTemplateCommand, PromptTemplates, ProviderApi, ProviderKind, ProviderRequestOptions,
-    QueueMode, RawImageContent, RunConfig, ScopedModel, SessionId, SessionReadHandle, SessionStore,
-    Skill, SkillCatalog, TaskCompletionNotificationMode, TaskCompletionOutcome, TeamSession,
-    TeamTask, ThinkingLevel, ThinkingSelection, TodoItem, TodoState, TodoStatus, ToolExecutionMode,
-    VanoraSettings, WorkflowRunSnapshot, format_http_idle_timeout,
-    interaction::{
-        InteractionClient, InteractionEvent, InteractionKind, InteractionReceiver,
-        InteractionRequest, InteractionResponse, PermissionDecision, PlanDecision,
-    },
+    AgentEvent, AssistantStreamEvent, BRANCH_SUMMARY_ENTRY_KIND, BackgroundProcessSnapshot,
+    BackgroundProcessStatus, BackgroundSubagentSnapshot, BackgroundSubagentStatus,
+    BashExecutionResult, BranchSummaryData, COMPACTION_ENTRY_KIND, CancellationToken,
+    CompactionEntryData, CompactionReason, DEFAULT_HTTP_IDLE_TIMEOUT_MS, EntryId, Goal, GoalState,
+    GoalStatus, ModelConfig, ModelCycleDirection, ModelSpeed, NavigateTreeOptions, PermissionMode,
+    PreferredTransport, ProviderApi, QueueMode, RawImageContent, ScopedModel, SessionId,
+    SessionStore, TaskCompletionNotificationMode, TaskCompletionOutcome, TeamSession, TeamTask,
+    ThinkingLevel, ThinkingSelection, TodoItem, TodoState, TodoStatus, VanoraSettings,
+    WorkflowRunSnapshot, format_http_idle_timeout,
+    interaction::{InteractionKind, InteractionResponse, PermissionDecision, PlanDecision},
     permissions::PermissionPreset,
-    plugins::{PluginCommandSpec, PluginLoadConfig, PluginManager, load_plugins},
+    plugins::PluginLoadConfig,
 };
 use vanora_tui_sdk::{FrameClock, main_screen};
 use widgets::{markdown::MarkdownLayout, status::SearchButton, text};
@@ -160,7 +159,8 @@ pub use hosts::{
     CoreRestartPrompt, HostTransport, LocalPairingAdmin, PairingInvite, SetRemoteSwitches,
     StartHost,
 };
-pub(crate) use pickers::{permission_settings, permission_settings_description};
+pub use local_core::{EmbeddedCore, StartEmbeddedCore};
+pub(crate) use pickers::permission_settings_description;
 pub use run::{RemoteCallbacks, resume_local_session, run};
 /// Whether `grapheme` is one of the characters that keep a double-click selection in one word.
 pub(crate) use selection::*;

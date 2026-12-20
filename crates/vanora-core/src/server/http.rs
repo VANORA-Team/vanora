@@ -133,6 +133,7 @@ pub(crate) fn lan_state_for_test(
 ) -> Result<ServerState> {
     let core = sessions.supervisor.core_database(grants_database)?;
     let (grant_revocations, _) = broadcast::channel(32);
+    let task_reports = sessions.supervisor.task_reports();
     Ok(ServerState {
         im: None,
         sessions,
@@ -146,6 +147,7 @@ pub(crate) fn lan_state_for_test(
             rcgen::generate_simple_self_signed(vec!["192.168.1.1".into()])?
                 .cert
                 .pem(),
+            task_reports,
         )?)),
         grants: Arc::new(SessionGrantStore::open_in(core)?),
         provider_auth: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -294,6 +296,9 @@ pub async fn serve_lan(
     .await
 }
 
+/// A future whose completion stops a Core.
+pub type ShutdownTrigger = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
 /// What [`serve_inner`] starts beyond the bound listener.
 #[derive(Default)]
 pub struct ServeOptions {
@@ -305,6 +310,13 @@ pub struct ServeOptions {
     pub lan_pairing: bool,
     /// Additional LAN listeners sharing the Core's port.
     pub lan_listeners: Vec<TcpListener>,
+    /// Stop when this completes instead of on the process's stop signals.
+    ///
+    /// A Core embedded in another program, such as the terminal UI's
+    /// `--no-daemon` mode, stops with that program. It must not take the
+    /// program's Ctrl+C, nor answer `vanora daemon stop`, which is meant for
+    /// the shared Core.
+    pub shutdown: Option<ShutdownTrigger>,
 }
 
 /// Start the Core server on an already-bound listener with explicit options.
@@ -324,6 +336,7 @@ pub async fn serve_inner(
         tls,
         lan_pairing,
         lan_listeners,
+        shutdown,
     } = options;
     let address = listener
         .local_addr()
@@ -386,6 +399,7 @@ pub async fn serve_inner(
     } else {
         None
     };
+    let task_reports = sessions.supervisor.task_reports();
     let state = ServerState {
         im: im.clone(),
         sessions,
@@ -398,6 +412,7 @@ pub async fn serve_inner(
                 additional_ips,
                 grants_database,
                 tls.as_ref().context("LAN pairing requires TLS")?.1.clone(),
+                task_reports,
             )?))
         } else {
             None
@@ -407,7 +422,10 @@ pub async fn serve_inner(
         grant_revocations,
         saved_sessions: Arc::new(Mutex::new(SavedSessionCache::default())),
     };
-    let shutdown_signal = shutdown_signal()?;
+    let shutdown_signal: ShutdownTrigger = match shutdown {
+        Some(trigger) => trigger,
+        None => Box::pin(shutdown_signal()?),
+    };
     let mut app = Router::new()
         .route("/v2/health", get(health))
         .route(
@@ -545,10 +563,19 @@ pub async fn serve_inner(
     } else {
         None
     };
+    let discovery = state.lan_pairing.clone();
     let app = app.with_state(state);
     let (durable_shutdown, durable_shutdown_rx) = tokio::sync::watch::channel(false);
     let server: Pin<Box<dyn Future<Output = Result<()>> + Send>> = match tls {
         Some(tls) => {
+            // A Core started on loopback listens on the LAN while Remote is on,
+            // including right away when it restarts with Remote already on.
+            if let Some(discovery) = &discovery {
+                discovery.install_listeners(crate::server::pairing::listeners::LanListeners::new(
+                    app.clone(),
+                    tls.0.clone(),
+                ));
+            }
             let handle = axum_server::Handle::new();
             let mut servers = Vec::new();
             for listener in std::iter::once(listener).chain(lan_listeners) {
@@ -567,6 +594,9 @@ pub async fn serve_inner(
                     result = &mut server => result,
                     _ = shutdown_signal => {
                         handle.graceful_shutdown(Some(SERVER_SHUTDOWN_GRACE));
+                        if let Some(discovery) = &discovery {
+                            discovery.close_lan();
+                        }
                         server.await
                     }
                 };

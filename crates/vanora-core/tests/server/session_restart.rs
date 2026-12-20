@@ -29,7 +29,7 @@ async fn set_thinking(session: &SessionHandle, level: RpcThinkingLevel) {
     let response = session
         .request(RpcInputRecord::Command(RpcCommand::SetThinkingLevel {
             id: Some("thinking".to_owned()),
-            level,
+            level: level.into(),
         }))
         .await
         .expect("set_thinking_level request");

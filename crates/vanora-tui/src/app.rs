@@ -116,6 +116,9 @@ pub(crate) struct App {
     /// A `provider/model` the main loop switches this tab to, set when a login finishes while
     /// the tab is signed out.
     pub(crate) pending_login_model: Option<String>,
+    /// The model switch in progress was started by a login, so finishing it is the sign-in,
+    /// whichever arrives first: its reply or the Core's own report of the new model.
+    pub(crate) signing_in: bool,
     /// The model chosen with `/model` while the agent worked, which the main loop switches to
     /// once the run ends.
     pub(crate) next_run_model: Option<NextRunModel>,
@@ -191,6 +194,9 @@ pub(crate) struct App {
     pub(crate) wheel_accelerator: WheelScrollAccelerator,
     /// The resource groups the startup header lists, in Context/Skills/Prompts/Themes order.
     pub(crate) startup_resources: Vec<(String, Vec<String>)>,
+    /// The context files a conversation on this machine's Core loads, which the startup header
+    /// lists with the Core's skills and prompts. A conversation on another host lists none.
+    pub(crate) startup_context: Option<Vec<String>>,
     /// Thinking runs whose visibility is flipped from `show_thinking_blocks`, by run index.
     pub(crate) toggled_thinking_runs: HashSet<usize>,
     /// Whether summary cards start expanded; the expand key flips this default with the tool
@@ -227,6 +233,9 @@ pub(crate) struct App {
     /// The per-model thinking levels loaded with the session settings.
     pub(crate) model_thinking_levels: BTreeMap<String, ThinkingSelection>,
     pub(crate) prompt_resource_items: Vec<PromptAutocompleteItem>,
+    /// The Core's `get_commands` reply, from which `prompt_resource_items` is
+    /// drawn as the skill-commands preference allows.
+    pub(crate) command_catalog: Value,
     pub(crate) current_model_value: Option<String>,
     /// The `defaultModel` setting last read from or written to the user settings file.
     pub(crate) default_model_value: Option<String>,
@@ -337,9 +346,6 @@ pub(crate) struct App {
     pub(crate) card_autoscroll: Option<(u64, i8, Instant)>,
     /// A copy-on-select copy queued by the release that made the selection.
     pub(crate) pending_selection_copy: Option<PendingSelectionCopy>,
-    /// What `/btw` asks with; `None` until the session worker offers it, and always for a remote
-    /// session.
-    pub(crate) side_question_source: Option<Arc<vanora_core::runtime::SideQuestionSource>>,
     /// The tab's side questions, oldest first: the ones asked here and the ones its session kept.
     pub(crate) side_questions: Vec<SideQuestion>,
     /// The side question the card above the editor shows, until Esc closes it.
@@ -440,6 +446,9 @@ pub(crate) struct App {
     /// Forms put aside while another interaction shows first, kept until they show again.
     pub(crate) stashed_ask_forms: Vec<AskForm>,
     pub(crate) remote_access: Option<RemoteAccess>,
+    /// The conversation runs on this machine's Core, so the tab reads and saves this machine's
+    /// settings and behaves as a terminal running its own sessions did.
+    pub(crate) local_core: bool,
     pub(crate) remote_provider_auth: Option<super::login::RemoteProviderAuth>,
     pub(crate) access_panel: Option<AccessPanel>,
     pub(crate) model_picker: Option<ModelPicker>,
@@ -507,9 +516,6 @@ pub(crate) struct App {
     pub(crate) subagent_steer: Option<SubagentSteer>,
     /// The agent page's scroll, in rows from its bottom.
     pub(crate) sidebar_preview_scroll_from_bottom: usize,
-    /// The local session's handle on its runs, which steers and stops them at once, even
-    /// during a turn. A remote tab sends those requests to its Core instead.
-    pub(crate) subagent_control: Option<vanora_core::runtime::SubagentControl>,
     /// The run a first stop key asked to stop, and when.
     pub(crate) stop_armed: Option<(String, Instant)>,
     /// The last sidebar entry clicked, and when, which a second click opens.
@@ -549,9 +555,6 @@ pub(crate) struct App {
     pub(crate) show_team: bool,
     pub(crate) team_scroll_from_bottom: usize,
     pub(crate) tree_label_edit: Option<TreeLabelEditor>,
-    /// The newest post-navigation transcript re-read; snapshots from a superseded
-    /// read are dropped instead of replacing fresher history.
-    pub(crate) transcript_refresh_id: u64,
     pub(crate) pending_branch: Option<(SessionId, BranchPoint)>,
     pub(crate) rename_prefill: bool,
     pub(crate) reload_status_pending: Option<String>,
@@ -630,6 +633,7 @@ impl App {
             model_switch_uncertain: false,
             needs_login: false,
             pending_login_model: None,
+            signing_in: false,
             next_run_model: None,
             next_run_thinking: None,
             thinking_selection: ThinkingSelection::Unspecified,
@@ -688,6 +692,7 @@ impl App {
             wheel_scroll_lines: tui_preferences.fullscreen_wheel_scroll_lines,
             wheel_accelerator: WheelScrollAccelerator::default(),
             startup_resources: Vec::new(),
+            startup_context: None,
             toggled_thinking_runs: HashSet::new(),
             summary_cards_expanded: false,
             toggled_summary_cards: HashSet::new(),
@@ -718,6 +723,7 @@ impl App {
             thinking_autocomplete_items: Vec::new(),
             model_thinking_levels: BTreeMap::new(),
             prompt_resource_items: Vec::new(),
+            command_catalog: Value::Null,
             current_model_value: None,
             default_model_value: None,
             last_assistant_text: None,
@@ -786,7 +792,6 @@ impl App {
             card_scrollbar_drag: None,
             card_autoscroll: None,
             pending_selection_copy: None,
-            side_question_source: None,
             side_questions: Vec::new(),
             shown_side_question_id: None,
             side_question_picker: None,
@@ -833,6 +838,7 @@ impl App {
             ask_form: AskForm::default(),
             stashed_ask_forms: Vec::new(),
             remote_access: None,
+            local_core: false,
             remote_provider_auth: None,
             access_panel: None,
             model_picker: None,
@@ -885,7 +891,6 @@ impl App {
             agent_tabs: Default::default(),
             agent_view: None,
             subagent_steer: None,
-            subagent_control: None,
             stop_armed: None,
             sidebar_last_click: None,
             sidebar_scroll: 0,
@@ -908,7 +913,6 @@ impl App {
             show_team: false,
             team_scroll_from_bottom: 0,
             tree_label_edit: None,
-            transcript_refresh_id: 0,
             pending_branch: None,
             rename_prefill: false,
             reload_status_pending: None,
@@ -935,6 +939,12 @@ impl App {
         self.remote_access
             .as_ref()
             .is_some_and(RemoteAccess::is_view_only)
+    }
+
+    /// Whether the conversation runs on another host's Core, which owns its settings and
+    /// sign-ins, rather than on this machine's.
+    pub(crate) fn on_remote_host(&self) -> bool {
+        self.remote_access.is_some() && !self.local_core
     }
 
     pub(crate) fn is_message_only(&self) -> bool {
@@ -1060,7 +1070,8 @@ impl App {
         self.current_model_value = None;
         self.thinking_autocomplete_items = prompt_model_thinking_items(false, None, false);
         self.status = self.signed_out_status().to_owned();
-        if self.remote_access.is_some() && self.remote_provider_auth.is_none() {
+        // Sign-in happens on the Core, which only a client with host access can reach.
+        if self.remote_provider_auth.is_none() {
             return;
         }
         match login_model {
@@ -1154,13 +1165,13 @@ impl App {
                 }
             }
         }
-        if self.remote_access.is_none()
+        if !self.on_remote_host()
             && let Some(provider) = provider
         {
             self.provider_label = sanitize_single_line(provider);
         }
         if let Some(model) = model {
-            let model_label = if self.remote_access.is_some() {
+            let model_label = if self.on_remote_host() {
                 match provider {
                     Some(provider) => format!("{provider}/{model}"),
                     None => model.to_owned(),

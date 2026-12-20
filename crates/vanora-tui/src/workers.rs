@@ -58,14 +58,6 @@ impl GoalReplyKind {
             },
         }
     }
-
-    fn local(self, result: anyhow::Result<vanora_core::runtime::GoalActionResult>) -> UiEvent {
-        self.event(
-            result
-                .map(|result| (result.message, result.objective_text))
-                .map_err(|error| format!("{error:#}")),
-        )
-    }
 }
 
 fn decode_remote_model_scope(
@@ -96,7 +88,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
         tab_id,
         session_id,
         history_anchor,
-        peer,
+        mut peer,
         writer,
         reader,
         mut prompt_rx,
@@ -106,6 +98,8 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
         mut interaction_rx,
         mut cancel_rx,
         event_tx,
+        local_core,
+        shared_core,
     } = params;
     const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(250);
     const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
@@ -135,6 +129,8 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
     let mut dequeue_channel_open = true;
     let mut reconnecting = false;
     let mut reconnect_delay = INITIAL_RECONNECT_DELAY;
+    let mut failed_attempts = 0_u32;
+    let mut side_questions = SideQuestionsInFlight::new();
 
     loop {
         let (writer, reader) = if let Some(connection) = connection.take() {
@@ -172,6 +168,30 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                 }
             }
 
+            // A restarted shared Core publishes a new endpoint and owner token.
+            let mut refreshed = false;
+            if reconnecting && let Some(shared) = &shared_core {
+                match shared.peer(failed_attempts).await {
+                    Ok(fresh) => {
+                        peer = fresh;
+                        refreshed = true;
+                    }
+                    Err(error) => {
+                        failed_attempts += 1;
+                        let status = remote_reconnect_status(
+                            &active_prompt,
+                            format!(
+                                "waiting for the shared Core · {}",
+                                sanitize_terminal_text(&format!("{error:#}"))
+                            ),
+                        );
+                        let _ = event_tx.send((tab_id, UiEvent::RemoteReconnecting(status)));
+                        reconnect_delay =
+                            reconnect_delay.saturating_mul(2).min(MAX_RECONNECT_DELAY);
+                        continue;
+                    }
+                }
+            }
             let connect = peer.connect_session_with_subagents(
                 &session_id,
                 event_cursors.get(&session_id).copied(),
@@ -205,6 +225,11 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
             };
             match connection {
                 Ok(connection) => {
+                    failed_attempts = 0;
+                    if refreshed {
+                        let _ =
+                            event_tx.send((tab_id, UiEvent::SharedCorePeerChanged(peer.clone())));
+                    }
                     if reconnecting {
                         let has_uncertain_prompt =
                             active_prompt.id.is_some() && !active_prompt.failure_reported;
@@ -228,8 +253,15 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                     connection.into_parts()
                 }
                 Err(error) => {
+                    failed_attempts += 1;
                     let protocol_mismatch = is_remote_protocol_version_mismatch(&error);
-                    if is_remote_authentication_failure(&error) || protocol_mismatch {
+                    // A restarted shared Core rejects the old owner token; the next attempt
+                    // reads the new one.
+                    let stale_shared_token =
+                        shared_core.is_some() && is_remote_authentication_failure(&error);
+                    if (is_remote_authentication_failure(&error) || protocol_mismatch)
+                        && !stale_shared_token
+                    {
                         let message = format!("{error:#}");
                         let event = if protocol_mismatch {
                             UiEvent::RemoteProtocolMismatch(message)
@@ -269,6 +301,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
             tab_id,
             session_id: &session_id,
             peer: &peer,
+            local_core,
             writer,
             reader,
             prompt_rx: &mut prompt_rx,
@@ -301,6 +334,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
             dequeue_channel_open: &mut dequeue_channel_open,
             setting_channel_open: &mut setting_channel_open,
             prompt_id_namespace: &prompt_id_namespace,
+            side_questions: &mut side_questions,
         })
         .await
         {
@@ -319,12 +353,10 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                 if std::mem::take(&mut queue_clear_uncertain) {
                     let _ = event_tx.send((tab_id, UiEvent::QueueClearUncertain));
                 }
+                side_questions.connection_lost(tab_id, &event_tx);
                 for (_, request) in pending_settings.drain() {
                     match request {
-                        // Remote tabs submit prompts on their own channel.
-                        SessionSettingRequest::Prompt(_)
-                        | SessionSettingRequest::RecordSideQuestion(_)
-                        | SessionSettingRequest::RecordSessionTitle(_) => {}
+                        SessionSettingRequest::AskSideQuestion { .. } => {}
                         SessionSettingRequest::Workflows
                         | SessionSettingRequest::StopWorkflow { .. }
                         | SessionSettingRequest::Processes
@@ -438,7 +470,8 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                                     .to_owned(),
                             }));
                         }
-                        SessionSettingRequest::PermissionPreset(_) => {
+                        SessionSettingRequest::PermissionPreset(_)
+                        | SessionSettingRequest::LaunchPermissions(_) => {
                             let _ = event_tx.send((tab_id, UiEvent::PermissionPresetChangeFailed {
                                 message: "connection was lost while changing the permission preset; the session state will be refreshed after reconnect"
                                     .to_owned(),
@@ -617,8 +650,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                                 },
                             ));
                         }
-                        SessionSettingRequest::ReloadResources { .. }
-                        | SessionSettingRequest::SubagentRoleModel { .. }
+                        SessionSettingRequest::SubagentRoleModel { .. }
                         | SessionSettingRequest::Transport(_)
                         | SessionSettingRequest::CompactionTriggerPercent(_)
                         | SessionSettingRequest::InstallTelemetry(_) => {}
@@ -851,6 +883,33 @@ async fn request_remote_prompt_commands(
     Ok(id)
 }
 
+/// Ask the Core for the account quota of the session's provider. The request's number is the
+/// fetch token, so the tab drops a reply that a newer fetch or a live report superseded.
+async fn request_plan_quota(
+    tab_id: usize,
+    writer: &mut RemoteSessionWriter,
+    next_command_id: &mut u64,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) -> Result<()> {
+    let token = *next_command_id;
+    *next_command_id += 1;
+    let _ = event_tx.send((tab_id, UiEvent::PlanQuotaFetchStarted(token)));
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::GetPlanQuota {
+            id: Some(format!("t{tab_id}-quota-{token}")),
+        }))
+        .await?;
+    Ok(())
+}
+
+/// The fetch token of a plan quota reply, read back from its request ID.
+fn plan_quota_token(tab_id: usize, response_id: Option<&str>) -> Option<u64> {
+    response_id?
+        .strip_prefix(&format!("t{tab_id}-quota-"))?
+        .parse()
+        .ok()
+}
+
 pub(crate) async fn request_remote_session_stats(
     tab_id: usize,
     writer: &mut RemoteSessionWriter,
@@ -929,6 +988,7 @@ pub(crate) async fn run_remote_session_connection(
         tab_id,
         session_id,
         peer,
+        local_core,
         mut writer,
         mut reader,
         prompt_rx,
@@ -961,6 +1021,7 @@ pub(crate) async fn run_remote_session_connection(
         dequeue_channel_open,
         setting_channel_open,
         prompt_id_namespace,
+        side_questions,
     } = params;
     let mut reconciling_after_reconnect = *history_loaded_once;
     let mut reconnect_prompt_id = reconciling_after_reconnect
@@ -1021,6 +1082,15 @@ pub(crate) async fn run_remote_session_connection(
             }))
             .await?;
     }
+    // `/btw` lists the questions the conversation kept. The tab keeps its own
+    // list when this one is the conversation it already loaded.
+    writer
+        .send_side_question(
+            &vanora_core::protocol::SideQuestionControlRequest::GetHistory {
+                id: Some(format!("t{tab_id}-side-questions")),
+            },
+        )
+        .await?;
     let initial_state_id = format!("t{tab_id}-{}", *next_command_id);
     *next_command_id += 1;
     let mut goal_snapshot_request = Some(initial_state_id.clone());
@@ -1051,6 +1121,17 @@ pub(crate) async fn run_remote_session_connection(
     }
     request_remote_session_stats(tab_id, &mut writer, next_command_id, &mut latest_stats_id)
         .await?;
+    // The quota of this machine's own provider account shows in the status band, and a new
+    // conversation takes its title from its first message, as when the terminal ran the
+    // session itself.
+    if local_core {
+        request_plan_quota(tab_id, &mut writer, next_command_id, event_tx).await?;
+        writer
+            .send_record(RpcInputRecord::Command(RpcCommand::EnableAutomaticTitle {
+                id: None,
+            }))
+            .await?;
+    }
     let mut latest_commands_id =
         request_remote_prompt_commands(tab_id, &mut writer, next_command_id).await?;
     let mut history_loaded = false;
@@ -1140,6 +1221,18 @@ pub(crate) async fn run_remote_session_connection(
                     intent: None,
                 })).await?;
             }
+            Some(question_id) = side_questions.cancel_rx.recv() => {
+                if side_questions.open.contains_key(&question_id) {
+                    writer
+                        .send_side_question(
+                            &vanora_core::protocol::SideQuestionControlRequest::Cancel {
+                                id: None,
+                                question_id: Some(question_id),
+                            },
+                        )
+                        .await?;
+                }
+            }
             setting = async {
                 match tree_navigation_after_abort.take() {
                     Some(id) => pending_settings.remove(&id),
@@ -1150,10 +1243,15 @@ pub(crate) async fn run_remote_session_connection(
                     let id = format!("t{tab_id}-set-{}", *next_command_id);
                     *next_command_id += 1;
                     match setting {
-                        // Remote tabs submit prompts on their own channel.
-                        SessionSettingRequest::Prompt(_)
-                        | SessionSettingRequest::RecordSideQuestion(_)
-                        | SessionSettingRequest::RecordSessionTitle(_) => {}
+                        SessionSettingRequest::AskSideQuestion {
+                            id,
+                            question,
+                            cancellation,
+                        } => {
+                            side_questions
+                                .ask(&mut writer, tab_id, id, question, cancellation)
+                                .await?;
+                        }
                         request @ (SessionSettingRequest::Workflows
                         | SessionSettingRequest::StopWorkflow { .. }
                         | SessionSettingRequest::Processes
@@ -1336,7 +1434,7 @@ pub(crate) async fn run_remote_session_connection(
                             writer
                                 .send_record(RpcInputRecord::Command(RpcCommand::SetThinkingLevel {
                                     id: Some(id),
-                                    level,
+                                    level: level.into(),
                                 }))
                                 .await?;
                         }
@@ -1392,6 +1490,18 @@ pub(crate) async fn run_remote_session_connection(
                                 ))
                                 .await?;
                         }
+                        SessionSettingRequest::LaunchPermissions(permissions) => {
+                            let command = RpcCommand::SetPermissions {
+                                id: Some(id.clone()),
+                                preset: permissions.preset,
+                                sandbox_mode: permissions.sandbox_mode,
+                                approval_policy: permissions.approval_policy,
+                                auto_review: permissions.auto_review,
+                            };
+                            pending_settings
+                                .insert(id, SessionSettingRequest::LaunchPermissions(permissions));
+                            writer.send_record(RpcInputRecord::Command(command)).await?;
+                        }
                         SessionSettingRequest::QueueMode { mode, value } => {
                             pending_settings.insert(
                                 id.clone(),
@@ -1411,21 +1521,53 @@ pub(crate) async fn run_remote_session_connection(
                                 .send_record(RpcInputRecord::Command(command))
                                 .await?;
                         }
-                        SessionSettingRequest::ReloadResources { .. } => {
-                            let _ = event_tx.send((tab_id, UiEvent::QueueModesInfo {
-                                steering: None,
-                                follow_up: None,
-                                error: Some(
-                                    "local resource reload is not available for remote tabs".to_owned(),
-                                ),
-                                announce: true,
-                            }));
-                        }
                         SessionSettingRequest::LoadScopedModels => {
                             pending_settings.insert(id.clone(), SessionSettingRequest::LoadScopedModels);
                             writer.send_record(RpcInputRecord::Command(RpcCommand::GetScopedModels { id: Some(id) })).await?;
                         }
-                        SessionSettingRequest::SubagentRoleModel { .. } => {}
+                        // A Core on another machine reads its own settings, so
+                        // this terminal's preferences only reach a Core on this
+                        // machine, which reads the same settings.
+                        SessionSettingRequest::SubagentRoleModel { .. }
+                        | SessionSettingRequest::Transport(_)
+                        | SessionSettingRequest::CompactionTriggerPercent(_)
+                        | SessionSettingRequest::InstallTelemetry(_)
+                            if !local_core => {}
+                        SessionSettingRequest::SubagentRoleModel { role, model } => {
+                            let command = RpcCommand::SetSubagentRoleModel {
+                                id: Some(id.clone()),
+                                role: role.clone(),
+                                model: model.clone(),
+                            };
+                            pending_settings
+                                .insert(id, SessionSettingRequest::SubagentRoleModel { role, model });
+                            writer.send_record(RpcInputRecord::Command(command)).await?;
+                        }
+                        SessionSettingRequest::Transport(transport) => {
+                            let command = RpcCommand::SetTransport {
+                                id: Some(id.clone()),
+                                transport: rpc_transport(transport),
+                            };
+                            pending_settings.insert(id, SessionSettingRequest::Transport(transport));
+                            writer.send_record(RpcInputRecord::Command(command)).await?;
+                        }
+                        SessionSettingRequest::CompactionTriggerPercent(percent) => {
+                            let command = RpcCommand::SetCompactionTrigger {
+                                id: Some(id.clone()),
+                                percent,
+                            };
+                            pending_settings
+                                .insert(id, SessionSettingRequest::CompactionTriggerPercent(percent));
+                            writer.send_record(RpcInputRecord::Command(command)).await?;
+                        }
+                        SessionSettingRequest::InstallTelemetry(enabled) => {
+                            let command = RpcCommand::SetInstallTelemetry {
+                                id: Some(id.clone()),
+                                enabled,
+                            };
+                            pending_settings.insert(id, SessionSettingRequest::InstallTelemetry(enabled));
+                            writer.send_record(RpcInputRecord::Command(command)).await?;
+                        }
                         SessionSettingRequest::ScopedModels { models, save_default } => {
                             let command = RpcCommand::SetScopedModels {
                                 id: Some(id.clone()),
@@ -1435,13 +1577,6 @@ pub(crate) async fn run_remote_session_connection(
                             pending_settings.insert(id, SessionSettingRequest::ScopedModels { models, save_default });
                             writer.send_record(RpcInputRecord::Command(command)).await?;
                         }
-                        // The TUI persists the transport locally for remote tabs
-                        // and never asks their server session to change it.
-                        SessionSettingRequest::Transport(_) => {}
-                        SessionSettingRequest::CompactionTriggerPercent(_) => {}
-                        // The TUI persists install telemetry locally for remote
-                        // tabs and never asks their server session to change it.
-                        SessionSettingRequest::InstallTelemetry(_) => {}
                         request @ SessionSettingRequest::ImageAutoResize { enabled, save_default } => {
                             pending_settings.insert(id.clone(), request);
                             writer.send_record(RpcInputRecord::Command(RpcCommand::SetImageAutoResize {
@@ -1593,6 +1728,11 @@ pub(crate) async fn run_remote_session_connection(
                     .context("remote server sent an invalid or unsupported protocol record")?;
                 let Some(record) = record else {
                     bail!("remote session WebSocket closed");
+                };
+                let Some(record) =
+                    side_questions.handle_record(tab_id, session_id, record, event_tx)
+                else {
+                    continue;
                 };
                 let record = match record {
                     RpcOutputRecord::SessionEvent(envelope) => {
@@ -1844,7 +1984,11 @@ pub(crate) async fn run_remote_session_connection(
                             match response.data.as_ref() {
                                 Some(data) => remote_history_messages(peer, session_id, data)
                                     .await
-                                    .map(|messages| (remote_transcript_from_messages(&messages), None)),
+                                    .map(|messages| (
+                                        remote_transcript_from_messages(&messages),
+                                        None,
+                                        user_prompts_from_messages(&messages),
+                                    )),
                                 None => Err(anyhow::anyhow!(
                                     "server returned an unsupported get_messages response"
                                 )),
@@ -1857,8 +2001,8 @@ pub(crate) async fn run_remote_session_connection(
                         };
                         let recovery_history_succeeded = history.is_ok();
                         let history_event = match history {
-                            Ok((history, _)) if *history_loaded_once => UiEvent::RemoteHistoryReloaded(history),
-                            Ok((history, anchor_at)) => UiEvent::RemoteHistoryLoaded { history, anchor_at },
+                            Ok((history, _, _)) if *history_loaded_once => UiEvent::RemoteHistoryReloaded(history),
+                            Ok((history, anchor_at, prompts)) => UiEvent::RemoteHistoryLoaded { history, anchor_at, prompts },
                             Err(error) => UiEvent::RemoteHistoryFailed(format!("{error:#}")),
                         };
                         event_tx
@@ -1905,9 +2049,7 @@ pub(crate) async fn run_remote_session_connection(
                     {
                         if response.id.as_deref() == Some(latest_commands_id.as_str()) {
                             let event = if response.success {
-                                UiEvent::PromptCommandsLoaded(
-                                    response.data.as_ref().map(prompt_resource_commands_from_rpc_metadata).unwrap_or_default()
-                                )
+                                UiEvent::PromptCommandsLoaded(response.data.unwrap_or_default())
                             } else {
                                 UiEvent::CommandRefreshFailed(format!(
                                     "Could not load remote commands · {}",
@@ -2313,6 +2455,61 @@ pub(crate) async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
+                        if matches!(
+                            response.command.as_str(),
+                            vanora_core::protocol::COMMAND_SET_SUBAGENT_ROLE_MODEL
+                                | vanora_core::protocol::COMMAND_SET_TRANSPORT
+                                | vanora_core::protocol::COMMAND_SET_INSTALL_TELEMETRY
+                                | vanora_core::protocol::COMMAND_SET_COMPACTION_TRIGGER
+                        ) =>
+                    {
+                        let request = response
+                            .id
+                            .as_deref()
+                            .and_then(|id| pending_settings.remove(id));
+                        let event = match (response.success, request) {
+                            (false, Some(_)) => Some(UiEvent::SessionRuntimeError(
+                                response.error.unwrap_or_else(|| {
+                                    format!("the Core refused {}", response.command)
+                                }),
+                            )),
+                            (true, Some(SessionSettingRequest::Transport(transport))) => {
+                                Some(UiEvent::TransportFinished { transport })
+                            }
+                            (true, Some(SessionSettingRequest::InstallTelemetry(enabled))) => {
+                                Some(UiEvent::InstallTelemetryFinished { enabled })
+                            }
+                            _ => None,
+                        };
+                        if let Some(event) = event {
+                            event_tx
+                                .send((tab_id, event))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    // The Core publishes the resulting permissions with the
+                    // session state, so only a refusal needs reporting.
+                    RpcOutputRecord::Response(response)
+                        if response.command == "set_permissions" =>
+                    {
+                        if let Some(id) = response.id.as_deref()
+                            && let Some(SessionSettingRequest::LaunchPermissions(_)) =
+                                pending_settings.remove(id)
+                            && !response.success
+                        {
+                            event_tx
+                                .send((
+                                    tab_id,
+                                    UiEvent::PermissionPresetChangeFailed {
+                                        message: response.error.unwrap_or_else(|| {
+                                            "the Core refused the permission options".to_owned()
+                                        }),
+                                    },
+                                ))
+                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
                         if response.command == "set_permission_preset" =>
                     {
                         if let Some(id) = response.id.as_deref()
@@ -2368,6 +2565,9 @@ pub(crate) async fn run_remote_session_connection(
                                     })),
                                 )
                             };
+                            let switched = model_info
+                                .as_ref()
+                                .is_some_and(|info| info["pending"].as_bool() != Some(true));
                             event_tx
                                 .send((tab_id, UiEvent::ModelSwitchFinished {
                                     command: request.command,
@@ -2376,6 +2576,22 @@ pub(crate) async fn run_remote_session_connection(
                                     uncertain: false,
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            if local_core && switched {
+                                request_plan_quota(tab_id, &mut writer, next_command_id, event_tx)
+                                    .await?;
+                            }
+                        }
+                    }
+                    RpcOutputRecord::Response(response)
+                        if response.command == vanora_core::protocol::COMMAND_GET_PLAN_QUOTA =>
+                    {
+                        if let Some(token) = plan_quota_token(tab_id, response.id.as_deref())
+                            && response.success
+                            && let Some(quota) = response
+                                .data
+                                .and_then(|data| serde_json::from_value(data["quota"].clone()).ok())
+                        {
+                            let _ = event_tx.send((tab_id, UiEvent::PlanQuotaFetched { token, quota }));
                         }
                     }
                     RpcOutputRecord::Response(response)
@@ -2439,6 +2655,7 @@ pub(crate) async fn run_remote_session_connection(
                                     })),
                                 )
                             };
+                            let switched = model_info.is_some();
                             event_tx
                                 .send((tab_id, UiEvent::ModelCycleFinished {
                                     model_info,
@@ -2447,6 +2664,10 @@ pub(crate) async fn run_remote_session_connection(
                                     uncertain: false,
                                 }))
                                 .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                            if local_core && switched {
+                                request_plan_quota(tab_id, &mut writer, next_command_id, event_tx)
+                                    .await?;
+                            }
                         }
                     }
                     RpcOutputRecord::Response(response)
@@ -3078,7 +3299,7 @@ async fn remote_history_at(
     peer: &RemotePeer,
     session_id: &str,
     anchor: EntryId,
-) -> Result<(Transcript, Option<usize>)> {
+) -> Result<(Transcript, Option<usize>, Vec<String>)> {
     let recent = peer
         .session_snapshot_recent(session_id, MAX_SESSION_HISTORY_PAGE_ENTRIES)
         .await?;
@@ -3097,7 +3318,14 @@ async fn remote_history_at(
         .flatten()
         .map(serde_json::from_value::<vanora_core::runtime::SessionEntry>)
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(transcript_from_entries(&entries, Some(anchor)))
+    let prompts = user_prompts_from_messages(
+        entries
+            .iter()
+            .filter(|entry| entry.kind == "message")
+            .map(|entry| &entry.data),
+    );
+    let (transcript, anchor_at) = transcript_from_entries(&entries, Some(anchor));
+    Ok((transcript, anchor_at, prompts))
 }
 
 /// Read the active-branch transcript, fetching older pages while the server
@@ -3520,6 +3748,18 @@ pub(crate) fn handle_remote_record(
                 }
                 return Ok(());
             }
+            // Another client renamed the conversation, or the Core titled it
+            // from its first message. The tab follows, as it would its own rename.
+            if event_type == "session_info_changed" {
+                let name = event
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                event_tx
+                    .send((tab_id, UiEvent::SessionNameInfo(name)))
+                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
+                return Ok(());
+            }
             if event_type == "session_queue_changed" {
                 let steering = event
                     .get("steeringCount")
@@ -3792,1229 +4032,6 @@ pub(crate) fn handle_remote_record(
     Ok(())
 }
 
-pub(crate) fn compact_result_from_core(
-    result: vanora_core::runtime::ManualCompactionResult,
-) -> CompactResult {
-    let usage = result.usage.map(|usage| {
-        json!({
-            "inputTokens": usage.input_tokens,
-            "outputTokens": usage.output_tokens,
-            "cacheReadTokens": usage.cache_read_tokens,
-            "cacheWriteTokens": usage.cache_write_tokens,
-            "totalTokens": usage.total_tokens,
-            "cost": usage.cost,
-            "cacheWrite1hTokens": usage.cache_write_1h_tokens,
-            "reasoningTokens": usage.reasoning_tokens,
-        })
-    });
-    CompactResult {
-        summary: result.summary,
-        tokens_before: result.tokens_before,
-        estimated_tokens_after: result.estimated_tokens_after,
-        first_kept_entry_id: result.first_kept_entry_id,
-        retained_messages: result.retained_messages,
-        usage,
-    }
-}
-
-/// One unit of work the local session worker can start.
-enum SessionRun {
-    Prompt(TuiPrompt),
-    Goal,
-    Background(vanora_core::runtime::BackgroundInput),
-}
-
-/// The shortest gap between two run lists the worker forwards to the tab.
-const SUBAGENT_RUNS_INTERVAL: Duration = Duration::from_millis(100);
-
-/// Forwards the session's subagent runs to its tab, during turns as well as between them, and at
-/// most once per [`SUBAGENT_RUNS_INTERVAL`]: a run republishes on every turn and tool call of
-/// every agent in it, while the sidebar only needs to keep up with a reader.
-struct SubagentRunsForwarder {
-    control: vanora_core::runtime::SubagentControl,
-    receiver: tokio::sync::watch::Receiver<Vec<BackgroundSubagentSnapshot>>,
-    open: bool,
-    /// A change arrived that the tab has not seen yet.
-    pending: bool,
-    next_send: tokio::time::Instant,
-}
-
-impl SubagentRunsForwarder {
-    fn new(control: vanora_core::runtime::SubagentControl) -> Self {
-        let receiver = control.subscribe();
-        Self {
-            control,
-            receiver,
-            open: true,
-            pending: true,
-            next_send: tokio::time::Instant::now(),
-        }
-    }
-
-    fn changed(&mut self, changed: Result<(), tokio::sync::watch::error::RecvError>) {
-        if changed.is_ok() {
-            self.pending = true;
-        } else {
-            self.open = false;
-        }
-    }
-
-    fn send(
-        &mut self,
-        tab_id: usize,
-        event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-    ) -> Result<()> {
-        self.pending = false;
-        self.next_send = tokio::time::Instant::now() + SUBAGENT_RUNS_INTERVAL;
-        let runs = self.control.own(self.receiver.borrow_and_update().clone());
-        event_tx
-            .send((tab_id, UiEvent::SubagentRuns(runs)))
-            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
-    }
-}
-
-/// Steer, queue a follow-up for, or stop a local subagent run, as the status line reports it.
-pub(crate) fn local_subagent_request(
-    control: &vanora_core::runtime::SubagentControl,
-    request: SessionSettingRequest,
-) -> Option<String> {
-    use vanora_core::runtime::BackgroundSubagentMessageOutcome as Outcome;
-    Some(match request {
-        SessionSettingRequest::SubagentMessage {
-            task_id,
-            message,
-            follow_up,
-        } => {
-            let behavior = if follow_up {
-                vanora_core::runtime::PromptBehavior::FollowUp
-            } else {
-                vanora_core::runtime::PromptBehavior::Steer
-            };
-            match control.message(&task_id, message, behavior) {
-                Ok(Outcome::Accepted) if follow_up => {
-                    "Follow-up queued for the subagent".to_owned()
-                }
-                Ok(Outcome::Accepted) => "Steering sent to the subagent".to_owned(),
-                Ok(Outcome::NotRunning(status)) => {
-                    format!("The subagent run is {}", run_status_label(status))
-                }
-                Ok(Outcome::Interrupted) => "The subagent run was interrupted".to_owned(),
-                Err(error) => format!("Subagent message failed: {error:#}"),
-            }
-        }
-        SessionSettingRequest::StopSubagent { task_id } => match control.stop(&task_id) {
-            Ok(snapshot) if snapshot.status == BackgroundSubagentStatus::Cancelling => {
-                "Stopping the subagent run…".to_owned()
-            }
-            Ok(snapshot) => format!("The subagent run is {}", run_status_label(snapshot.status)),
-            Err(error) => format!("Stopping the subagent failed: {error:#}"),
-        },
-        SessionSettingRequest::StopWorkflow { run_id } => match control.stop_workflow(&run_id) {
-            Ok(true) => "Workflow cancelled.".to_owned(),
-            Ok(false) => "The workflow has already finished.".to_owned(),
-            Err(error) => format!("Stopping the workflow failed: {error:#}"),
-        },
-        _ => return None,
-    })
-}
-
-/// Read a page of a local agent's history.
-pub(crate) fn local_subagent_history(
-    control: &vanora_core::runtime::SubagentControl,
-    task_id: &str,
-    step: usize,
-    after: Option<u64>,
-) -> Result<vanora_core::runtime::SubagentHistoryPage, String> {
-    control
-        .history(task_id, step, after)
-        .map_err(|error| format!("{error:#}"))
-}
-
-fn permission_change_event(result: Result<PermissionPreset>) -> UiEvent {
-    match result {
-        Ok(preset) => UiEvent::PermissionPresetChanged {
-            preset,
-            message: format!(
-                "Permission preset set to {}",
-                permission_preset_label(preset)
-            ),
-        },
-        Err(error) => UiEvent::PermissionPresetChangeFailed {
-            message: format!("{error:#}"),
-        },
-    }
-}
-
-fn handle_live_setting(
-    request: Option<SessionSettingRequest>,
-    control: &vanora_core::runtime::SessionPermissionControl,
-    deferred: &mut std::collections::VecDeque<SessionSettingRequest>,
-    settings_open: &mut bool,
-    tab_id: usize,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-) -> Result<()> {
-    match request {
-        Some(SessionSettingRequest::PermissionPreset(preset)) => {
-            let event = permission_change_event(
-                control.update(|_| preset.axes()).map(|(preset, _)| preset),
-            );
-            event_tx
-                .send((tab_id, event))
-                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-        }
-        Some(other) => deferred.push_back(other),
-        None => *settings_open = false,
-    }
-    Ok(())
-}
-
-pub(crate) async fn run_session_worker(params: SessionWorkerParams) -> Result<()> {
-    let SessionWorkerParams {
-        tab_id,
-        mut session,
-        queue_rx,
-        dequeue_rx,
-        setting_rx,
-        cancel_rx,
-        event_tx,
-    } = params;
-    let result = run_session_worker_loop(
-        tab_id,
-        &mut session,
-        queue_rx,
-        dequeue_rx,
-        setting_rx,
-        cancel_rx,
-        event_tx,
-    )
-    .await;
-    session.shutdown_plugins().await;
-    result
-}
-
-async fn run_session_worker_loop(
-    tab_id: usize,
-    session: &mut AgentSession,
-    mut queue_rx: mpsc::UnboundedReceiver<QueuedInputRequest>,
-    mut dequeue_rx: mpsc::UnboundedReceiver<()>,
-    mut setting_rx: mpsc::UnboundedReceiver<SessionSettingRequest>,
-    mut cancel_rx: tokio::sync::watch::Receiver<CancelCommand>,
-    event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
-) -> Result<()> {
-    let background_queue = session.queue_handle();
-    background_queue.enable_background_input();
-    send_agent_state(tab_id, session, &event_tx)?;
-    let subagent_control = session.subagent_control();
-    event_tx
-        .send((tab_id, UiEvent::SubagentControl(subagent_control.clone())))
-        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-    let mut runs = SubagentRunsForwarder::new(subagent_control.clone());
-    runs.send(tab_id, &event_tx)?;
-    let mut tracked_queue_inputs = Vec::<QueuedInputRequest>::new();
-    let mut queue_channel_open = true;
-    let mut dequeue_channel_open = true;
-    let mut setting_channel_open = true;
-    let mut deferred_settings = std::collections::VecDeque::new();
-    loop {
-        let run = tokio::select! {
-            changed = cancel_rx.changed() => {
-                if changed.is_err() {
-                    return Ok(());
-                }
-                match *cancel_rx.borrow_and_update() {
-                    CancelCommand::Shutdown => return Ok(()),
-                    CancelCommand::User => {
-                        deferred_settings.retain(|request| {
-                            !matches!(request, SessionSettingRequest::Prompt(_))
-                        });
-                        event_tx
-                            .send((tab_id, UiEvent::Interrupted))
-                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                    }
-                    CancelCommand::Idle => {}
-                }
-                None
-            },
-            text = background_queue.next_background_input() => Some(SessionRun::Background(text)),
-            changed = runs.receiver.changed(), if runs.open && !runs.pending => {
-                runs.changed(changed);
-                None
-            },
-            () = tokio::time::sleep_until(runs.next_send), if runs.pending => {
-                runs.send(tab_id, &event_tx)?;
-                None
-            },
-            request = queue_rx.recv(), if queue_channel_open => {
-                if let Some(request) = request {
-                    let queue = session.queue_handle();
-                    let event = queue_local_input(&queue, request).await;
-                    track_successful_queue_input(&mut tracked_queue_inputs, &event);
-                    event_tx
-                        .send((tab_id, event))
-                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                } else {
-                    queue_channel_open = false;
-                }
-                None
-            },
-            request = dequeue_rx.recv(), if dequeue_channel_open => {
-                if request.is_some() {
-                    let restore = clear_local_queue(
-                        &session.queue_handle(),
-                        &mut tracked_queue_inputs,
-                        QueueRestoreReason::Dequeue,
-                    );
-                    event_tx
-                        .send((tab_id, UiEvent::QueueDraftRestored(restore)))
-                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                } else {
-                    dequeue_channel_open = false;
-                }
-                None
-            },
-            request = async {
-                match deferred_settings.pop_front() {
-                    Some(request) => Some(request),
-                    None => setting_rx.recv().await,
-                }
-            }, if setting_channel_open || !deferred_settings.is_empty() => {
-                if let Some(request) = request {
-                    let mut start_goal = false;
-                    let mut queued_prompt = None;
-                    match request {
-                        SessionSettingRequest::Prompt(prompt) => {
-                            queued_prompt = Some(prompt);
-                        }
-                        SessionSettingRequest::RecordSideQuestion(answer) => {
-                            // A record that cannot be written costs only the spend's accuracy;
-                            // the answer was already shown.
-                            if session.record_side_question(&answer).is_ok() {
-                                event_tx
-                                    .send((
-                                        tab_id,
-                                        UiEvent::SessionStats(Some(session.session_stats())),
-                                    ))
-                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                            }
-                        }
-                        // Likewise for an automatic title, which already named the session.
-                        SessionSettingRequest::RecordSessionTitle(usage) => {
-                            if usage.record(session).unwrap_or(false) {
-                                event_tx
-                                    .send((
-                                        tab_id,
-                                        UiEvent::SessionStats(Some(session.session_stats())),
-                                    ))
-                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                            }
-                        }
-                        SessionSettingRequest::Workflows => {
-                            let runs = session.workflow_runs();
-                            event_tx
-                                .send((tab_id, UiEvent::WorkflowRuns(runs)))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::Processes => {
-                            let processes = session.background_processes();
-                            event_tx
-                                .send((tab_id, UiEvent::BackgroundProcesses(processes)))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::Team => {
-                            let snapshot = session.team_snapshot();
-                            event_tx
-                                .send((tab_id, UiEvent::TeamSnapshot(snapshot)))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::TeamJoin { team } => {
-                            if let Err(error) = session.join_team(team.as_deref()) {
-                                event_tx
-                                    .send((tab_id, UiEvent::SessionMessageResult(format!(
-                                        "Could not join a team: {error:#}"
-                                    ))))
-                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                            }
-                            event_tx
-                                .send((tab_id, UiEvent::TeamSnapshot(session.team_snapshot())))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::TeamLeave => {
-                            session.leave_team();
-                            event_tx
-                                .send((tab_id, UiEvent::TeamSnapshot(session.team_snapshot())))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::TeamMessage {
-                            session: target,
-                            message,
-                            mode,
-                        } => {
-                            let result = session.team_message_receipt(&target, &message, &mode)
-                                .unwrap_or_else(|error| format!("Team message failed: {error:#}"));
-                            event_tx
-                                .send((tab_id, UiEvent::SessionMessageResult(result)))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        request @ (SessionSettingRequest::SubagentMessage { .. }
-                        | SessionSettingRequest::StopSubagent { .. }
-                        | SessionSettingRequest::StopWorkflow { .. }) => {
-                            if let Some(result) = local_subagent_request(&subagent_control, request) {
-                                event_tx
-                                    .send((tab_id, UiEvent::SessionMessageResult(result)))
-                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                            }
-                        }
-                        SessionSettingRequest::SubagentHistory { task_id, step, after } => {
-                            let result = local_subagent_history(&subagent_control, &task_id, step, after);
-                            event_tx
-                                .send((tab_id, UiEvent::SubagentHistory { task_id, step, result }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::TeamHistory { session, known } => {
-                            let result = subagent_control
-                                .team_history(&session, known)
-                                .map_err(|error| format!("{error:#}"));
-                            event_tx
-                                .send((tab_id, UiEvent::TeamHistory { session, result }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::Name(request) => {
-                            let changed = request.name.is_some();
-                            let result = if let Some(name) = request.name.as_deref() {
-                                session
-                                    .set_session_name(name)
-                                    .map(|()| Some(name.to_owned()))
-                            } else {
-                                Ok(session.session_name())
-                            };
-                            let (name, error) = match result {
-                                Ok(name) => (name, None),
-                                Err(error) => (None, Some(format!("{error:#}"))),
-                            };
-                            event_tx
-                                .send((tab_id, UiEvent::SessionNameFinished {
-                                    command: request.command,
-                                    name,
-                                    error,
-                                    uncertain: false,
-                                    changed,
-                                }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::Goal(input) => {
-                            let result = session.apply_goal_action(&input);
-                            if let Ok(result) = &result && result.objective_text.is_none() {
-                                start_goal = vanora_core::runtime::goal_action_starts_run(&input)
-                                    && result.goal.active().is_some()
-                                    && !session.plan_state().is_active();
-                                event_tx.send((tab_id, UiEvent::Agent(AgentEvent::GoalTodoStateChanged {
-                                    goal: result.goal.clone(),
-                                    todos: session.todo_state().clone(),
-                                }))).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                            }
-                            let event = GoalReplyKind::from_input(&input).local(result);
-                            event_tx
-                                .send((tab_id, event))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::Plan(input) => {
-                            let event = match session.apply_plan_action(&input) {
-                                Ok(plan) => UiEvent::PlanChanged {
-                                    active: plan.is_active(),
-                                    message: if plan.is_active() {
-                                        "Plan mode on · read-only research".to_owned()
-                                    } else {
-                                        "Plan mode off".to_owned()
-                                    },
-                                },
-                                Err(error) => UiEvent::PlanChangeFailed {
-                                    message: format!("{error:#}"),
-                                },
-                            };
-                            event_tx
-                                .send((tab_id, event))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::PermissionPreset(preset) => {
-                            let event = permission_change_event(session.set_permission_preset(preset).map(|()| session.permission_preset()));
-                            event_tx
-                                .send((tab_id, event))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::EntryLabel { target, label } => {
-                            let result = session.set_entry_label_with_result(target, label);
-                            let (stored_label, label_timestamp, error) = match result {
-                                Ok(result) => (result.label, result.label_timestamp, None),
-                                Err(error) => (None, None, Some(format!("{error:#}"))),
-                            };
-                            event_tx
-                                .send((tab_id, UiEvent::EntryLabelFinished {
-                                    target,
-                                    label: stored_label,
-                                    label_timestamp,
-                                    error,
-                                }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::NavigateTree {
-                            target,
-                            summarize,
-                            custom_instructions,
-                            ..
-                        } => {
-                            let result = session
-                                .navigate_tree(
-                                    target,
-                                    NavigateTreeOptions {
-                                        summarize,
-                                        custom_instructions,
-                                        ..NavigateTreeOptions::default()
-                                    },
-                                )
-                                .await;
-                            let (editor_text, error) = match result {
-                                Ok(result) => (result.editor_text, None),
-                                Err(error) => (None, Some(format!("{error:#}"))),
-                            };
-                            let succeeded = error.is_none();
-                            event_tx
-                                .send((tab_id, UiEvent::TreeNavigationFinished {
-                                    editor_text,
-                                    error,
-                                }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                            if succeeded {
-                                send_agent_state(tab_id, session, &event_tx)?;
-                            }
-                        }
-                        SessionSettingRequest::LoadTree
-                        | SessionSettingRequest::LoadForkTargets(_)
-                        | SessionSettingRequest::CopyLastAssistant => {}
-                        SessionSettingRequest::Checkpoint(request) => {
-                            let result = session.checkpoint(request.clone()).await
-                                .map_err(|error| format!("{error:#}"));
-                            event_tx
-                                .send((tab_id, UiEvent::CheckpointFinished { request, result }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::SessionInfo(_request) => {
-                            let reader = session.session_read_handle();
-                            let session_file = reader
-                                .as_ref()
-                                .and_then(|reader| reader.session_file());
-                            let result = reader.map(|reader| reader.load_flat()).unwrap_or_else(|| {
-                                Err(anyhow::anyhow!("session reader is unavailable"))
-                            });
-                            let (session_name, stats, error) = match result {
-                                Ok(snapshot) => {
-                                    (snapshot.session_name, Some(session.session_stats()), None)
-                                }
-                                Err(error) => (None, None, Some(format!("{error:#}"))),
-                            };
-                            event_tx
-                                .send((tab_id, UiEvent::SessionInfoFinished {
-                                    session_name,
-                                    session_file,
-                                    stats,
-                                    error,
-                                    uncertain: false,
-                                }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::Model(request) => {
-                            let command = request.command.clone();
-                            let result = session
-                                .set_model_with_speed(&request.provider, &request.model_id, request.speed)
-                                .await;
-                            let switched = result.is_ok();
-                            let (model_info, error) = match result {
-                                Ok(model_info) => (Some(model_info), None),
-                                Err(error) => (None, Some(format!("{error:#}"))),
-                            };
-                            event_tx
-                                .send((tab_id, UiEvent::ModelSwitchFinished {
-                                    command,
-                                    model_info,
-                                    error,
-                                    uncertain: false,
-                                }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                            if switched {
-                                spawn_plan_quota_fetch(tab_id, session, &event_tx);
-                            }
-                        }
-                        SessionSettingRequest::Thinking(request) => {
-                            let command = request.command.clone();
-                            let selection = request.selection;
-                            let result = session.set_thinking_selection(selection);
-                            let (selection, error) = match result {
-                                Ok(()) => (Some(session.thinking_selection()), None),
-                                Err(error) => (None, Some(format!("{error:#}"))),
-                            };
-                            event_tx
-                                .send((tab_id, UiEvent::ThinkingLevelFinished {
-                                    command,
-                                    selection,
-                                    error,
-                                    uncertain: false,
-                                }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::CycleModel(direction) => {
-                            let result = session.cycle_model_with_direction(direction).await;
-                            let (model_info, thinking_level, error) = match result {
-                                Ok(Some(value)) => (
-                                    value.get("model").cloned(),
-                                    value
-                                        .get("thinkingLevel")
-                                        .and_then(serde_json::Value::as_str)
-                                        .map(str::to_owned),
-                                    None,
-                                ),
-                                Ok(None) => (None, None, None),
-                                Err(error) => (None, None, Some(format!("{error:#}"))),
-                            };
-                            let switched = model_info.is_some();
-                            event_tx
-                                .send((tab_id, UiEvent::ModelCycleFinished {
-                                    model_info,
-                                    thinking_level,
-                                    error,
-                                    uncertain: false,
-                                }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                            if switched {
-                                spawn_plan_quota_fetch(tab_id, session, &event_tx);
-                            }
-                        }
-                        SessionSettingRequest::CycleThinkingLevel => {
-                            let result = session.cycle_thinking_level();
-                            let (level, error) = match result {
-                                Ok(Some(level)) => (Some(level), None),
-                                Ok(None) => (None, None),
-                                Err(error) => (None, Some(format!("{error:#}"))),
-                            };
-                            event_tx
-                                .send((tab_id, UiEvent::ThinkingCycleFinished {
-                                    level,
-                                    error,
-                                    uncertain: false,
-                                }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::AbortBash => {
-                            session.bash_control_handle().abort_bash();
-                        }
-                        SessionSettingRequest::Bash {
-                            command,
-                            exclude_from_context,
-                        } => {
-                            let _ = event_tx.send((tab_id, UiEvent::BashStarted {
-                                command: command.clone(),
-                                exclude_from_context,
-                            }));
-                            let output_tx = event_tx.clone();
-                            let mut on_output = |chunk: &str| -> anyhow::Result<()> {
-                                output_tx
-                                    .send((tab_id, UiEvent::BashOutput {
-                                        chunk: chunk.to_owned(),
-                                    }))
-                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
-                            };
-                            let mut sink = |event: AgentEvent| {
-                                event_tx
-                                    .send((tab_id, UiEvent::Agent(event)))
-                                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
-                            };
-                            let bash_control = session.bash_control_handle();
-                            let permission_control = session.begin_live_permissions();
-                            let mut bash_future = Box::pin(session.execute_bash_rpc(
-                                &command,
-                                exclude_from_context,
-                                &mut on_output,
-                                &mut sink,
-                            ));
-                            let result = loop {
-                                tokio::select! {
-                                    biased;
-                                    result = &mut bash_future => break result,
-                                    changed = runs.receiver.changed(), if runs.open && !runs.pending => {
-                                        runs.changed(changed);
-                                    }
-                                    () = tokio::time::sleep_until(runs.next_send), if runs.pending => {
-                                        runs.send(tab_id, &event_tx)?;
-                                    }
-                                    request = setting_rx.recv(), if setting_channel_open => {
-                                        handle_live_setting(request, &permission_control, &mut deferred_settings, &mut setting_channel_open, tab_id, &event_tx)?;
-                                    }
-                                    command = cancel_rx.changed() => {
-                                        let command = if command.is_ok() {
-                                            *cancel_rx.borrow_and_update()
-                                        } else {
-                                            CancelCommand::Shutdown
-                                        };
-                                        match command {
-                                            // Abort and keep waiting so the caller still
-                                            // receives `BashFinished` for an interrupt.
-                                            CancelCommand::User => bash_control.abort_bash(),
-                                            // Dropping the future kills the command's
-                                            // process group, so shutdown does not wait
-                                            // for the shell to finish.
-                                            CancelCommand::Shutdown => {
-                                                bash_control.abort_bash();
-                                                return Ok(());
-                                            }
-                                            CancelCommand::Idle => {}
-                                        }
-                                    }
-                                }
-                            };
-                            drop(bash_future);
-                            session.finish_live_permissions();
-                            let (result, error) = match result {
-                                Ok(result) => (Some(result), None),
-                                Err(error) => (None, Some(format!("{error:#}"))),
-                            };
-                            event_tx
-                                .send((tab_id, UiEvent::BashFinished {
-                                    command,
-                                    result,
-                                    error,
-                                }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::Agent(request) => {
-                            let result = match request.setting {
-                                AutoAgentSetting::Compaction => {
-                                    session.set_auto_compaction_enabled(request.enabled)
-                                }
-                                AutoAgentSetting::Retry => {
-                                    session.set_auto_retry_enabled(request.enabled)
-                                }
-                            };
-                            let (enabled, error) = match result {
-                                Ok(()) => (Some(request.enabled), None),
-                                Err(error) => (None, Some(format!("{error:#}"))),
-                            };
-                            event_tx
-                                .send((tab_id, UiEvent::AgentSettingFinished {
-                                    command: request.command,
-                                    sync_id: request.sync_id,
-                                    setting: request.setting,
-                                    enabled,
-                                    error,
-                                    uncertain: false,
-                                }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::RefreshAgentSettings { sync_id } => {
-                            event_tx
-                                .send((
-                                    tab_id,
-                                    UiEvent::AgentSettingsInfo {
-                                        auto_compaction_enabled: session
-                                            .auto_compaction_enabled(),
-                                        auto_retry_enabled: session.auto_retry_enabled(),
-                                        refresh_sync_id: Some(sync_id),
-                                    },
-                                ))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::Compact(request) => {
-                            let queue = session.queue_handle();
-                            let permission_control = session.begin_live_permissions();
-                            let mut compact_future =
-                                Box::pin(session.compact(request.custom_instructions.as_deref()));
-                            let result = loop {
-                                tokio::select! {
-                                    biased;
-                                    result = &mut compact_future => break result,
-                                    request = setting_rx.recv(), if setting_channel_open => {
-                                        handle_live_setting(request, &permission_control, &mut deferred_settings, &mut setting_channel_open, tab_id, &event_tx)?;
-                                    }
-                                    command = cancel_rx.changed() => {
-                                        let command = if command.is_ok() {
-                                            *cancel_rx.borrow_and_update()
-                                        } else {
-                                            CancelCommand::Shutdown
-                                        };
-                                        match command {
-                                            CancelCommand::User => queue.abort(),
-                                            CancelCommand::Shutdown => {
-                                                queue.abort();
-                                                let _ = compact_future.as_mut().await;
-                                                return Ok(());
-                                            }
-                                            CancelCommand::Idle => {}
-                                        }
-                                    }
-                                }
-                            };
-                            drop(compact_future);
-                            session.finish_live_permissions();
-                            let (result, error) = match result {
-                                Ok(result) => (Some(compact_result_from_core(result)), None),
-                                Err(error) => (None, Some(format!("{error:#}"))),
-                            };
-                            event_tx
-                                .send((tab_id, UiEvent::ManualCompactionFinished {
-                                    result,
-                                    error,
-                                    uncertain: false,
-                                }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                            send_agent_state(tab_id, session, &event_tx)?;
-                        }
-                        SessionSettingRequest::QueueInput(request) => {
-                            let queue = session.queue_handle();
-                            let event = queue_local_input(&queue, request).await;
-                            track_successful_queue_input(&mut tracked_queue_inputs, &event);
-                            event_tx
-                                .send((tab_id, event))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::QueueMode { mode, value } => {
-                            let queue = session.queue_handle();
-                            match mode {
-                                QueueInputMode::Steer => queue.set_steering_mode(value),
-                                QueueInputMode::FollowUp => queue.set_follow_up_mode(value),
-                            }
-                            let status = queue.status();
-                            event_tx
-                                .send((tab_id, UiEvent::QueueModesInfo {
-                                    steering: Some(status.steering_mode),
-                                    follow_up: Some(status.follow_up_mode),
-                                    error: None,
-                                    announce: true,
-                                }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::ReloadResources { templates, skills } => {
-                            let (changed, error) = match session.reload_prompt_resources(templates, skills) {
-                                Ok(changed) => (changed, None),
-                                Err(error) => (false, Some(format!("{error:#}"))),
-                            };
-                            event_tx
-                                .send((tab_id, UiEvent::ContextReloadFinished { changed, error }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::ReloadWorkspaceResources
-                        | SessionSettingRequest::ImageAutoResize { .. }
-                        | SessionSettingRequest::LoadScopedModels => {}
-                        SessionSettingRequest::Transport(transport) => {
-                            session.set_preferred_transport(transport);
-                            event_tx
-                                .send((tab_id, UiEvent::TransportFinished { transport }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::CompactionTriggerPercent(percent) => {
-                            session.set_compaction_trigger_percent(percent);
-                        }
-                        SessionSettingRequest::InstallTelemetry(enabled) => {
-                            session.set_install_telemetry(enabled);
-                            event_tx
-                                .send((tab_id, UiEvent::InstallTelemetryFinished { enabled }))
-                                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        SessionSettingRequest::ScopedModels { models, .. } => {
-                            session.set_scoped_models(models);
-                        }
-                        SessionSettingRequest::SubagentRoleModel { role, model } => {
-                            session.set_user_subagent_role_model(&role, model.as_deref());
-                        }
-                    }
-                    if start_goal {
-                        Some(SessionRun::Goal)
-                    } else {
-                        queued_prompt.map(SessionRun::Prompt)
-                    }
-                } else {
-                    setting_channel_open = false;
-                    None
-                }
-            }
-        };
-        let Some(run) = run else {
-            continue;
-        };
-        if *cancel_rx.borrow_and_update() == CancelCommand::Shutdown {
-            return Ok(());
-        }
-        // The run borrows the session until it ends, so `/btw` asks with what the session holds
-        // as the run starts.
-        send_side_question_source(tab_id, session, &event_tx)?;
-        // The first message of an unnamed session names it. The title is asked for beside the
-        // turn, so the turn waits for nothing.
-        if let SessionRun::Prompt(prompt) = &run
-            && let Some(source) = session.session_title_source()
-        {
-            spawn_session_title(tab_id, source, prompt.text.clone(), event_tx.clone());
-        }
-        let sink_tx = event_tx.clone();
-        let mut sink = move |event| {
-            sink_tx
-                .send((tab_id, UiEvent::Agent(event)))
-                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
-        };
-        let cancellation = CancellationToken::new();
-        let prompt_queue = session.queue_handle();
-        let permission_control = session.begin_live_permissions();
-        let goal_control = session.begin_live_goals();
-        let is_automatic_run = matches!(run, SessionRun::Goal | SessionRun::Background(_));
-        let mut prompt_future: std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<()>> + Send + '_>,
-        > = match run {
-            SessionRun::Prompt(prompt) => Box::pin(async {
-                session
-                    .prompt_with_raw_images_with_cancel(
-                        prompt.text,
-                        prompt.images,
-                        &cancellation,
-                        &mut sink,
-                    )
-                    .await
-            }),
-            SessionRun::Goal => Box::pin(async {
-                session
-                    .continue_goal(&cancellation, &mut sink)
-                    .await
-                    .map(|_| ())
-            }),
-            SessionRun::Background(text) => Box::pin(async {
-                session
-                    .prompt_from_background(text, &cancellation, &mut sink)
-                    .await
-            }),
-        };
-        let mut queue_admissions = tokio::task::JoinSet::new();
-        let mut user_cancelled = false;
-        let result = loop {
-            tokio::select! {
-                result = &mut prompt_future => break Some(result),
-                // The turn often waits on the very runs the sidebar shows.
-                changed = runs.receiver.changed(), if runs.open && !runs.pending => {
-                    runs.changed(changed);
-                }
-                () = tokio::time::sleep_until(runs.next_send), if runs.pending => {
-                    runs.send(tab_id, &event_tx)?;
-                }
-                request = setting_rx.recv(), if setting_channel_open => {
-                    match request {
-                        Some(SessionSettingRequest::Goal(input)) => {
-                            let event_tx = event_tx.clone();
-                            let kind = GoalReplyKind::from_input(&input);
-                            goal_control.submit(input, move |result| {
-                                let event = kind.local(result);
-                                event_tx.send((tab_id, event)).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))
-                            });
-                        }
-                        Some(SessionSettingRequest::Checkpoint(request)) => {
-                            event_tx.send((tab_id, UiEvent::CheckpointFinished {
-                                request,
-                                result: Err("Wait for the current turn to finish before using checkpoints".into()),
-                            })).map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                        }
-                        Some(request @ SessionSettingRequest::NavigateTree { .. }) => {
-                            deferred_settings.push_back(request);
-                            user_cancelled = true;
-                            cancellation.cancel();
-                            break None;
-                        }
-                        request => handle_live_setting(request, &permission_control, &mut deferred_settings, &mut setting_channel_open, tab_id, &event_tx)?,
-                    }
-                }
-                Some(admission) = queue_admissions.join_next(), if !queue_admissions.is_empty() => {
-                    let (admission_tab_id, event) = admission
-                        .context("queued image admission task failed")?;
-                    track_successful_queue_input(&mut tracked_queue_inputs, &event);
-                    event_tx
-                        .send((admission_tab_id, event))
-                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                }
-                request = queue_rx.recv(), if queue_channel_open => {
-                    if let Some(request) = request {
-                        let queue = prompt_queue.clone();
-                        queue_admissions.spawn(async move {
-                            let event = queue_local_input(&queue, request).await;
-                            (tab_id, event)
-                        });
-                    } else {
-                        queue_channel_open = false;
-                    }
-                }
-                request = dequeue_rx.recv(), if dequeue_channel_open => {
-                    if request.is_some() {
-                        let restore = clear_local_queue(
-                            &prompt_queue,
-                            &mut tracked_queue_inputs,
-                            QueueRestoreReason::Dequeue,
-                        );
-                        event_tx
-                            .send((tab_id, UiEvent::QueueDraftRestored(restore)))
-                            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                    } else {
-                        dequeue_channel_open = false;
-                    }
-                }
-                command = cancel_rx.changed() => {
-                    let command = if command.is_ok() {
-                        *cancel_rx.borrow_and_update()
-                    } else {
-                        CancelCommand::Shutdown
-                    };
-                    match command {
-                        CancelCommand::User => {
-                            user_cancelled = true;
-                            cancellation.cancel();
-                            break None;
-                        }
-                        CancelCommand::Shutdown => {
-                            cancellation.cancel();
-                            // Let the agent observe cancellation and persist its aborted turn
-                            // before the tab drops the session.
-                            let _ = prompt_future.as_mut().await;
-                            return Ok(());
-                        }
-                        CancelCommand::Idle => {}
-                    }
-                }
-            }
-        };
-        while let Some(admission) = queue_admissions.join_next().await {
-            let (admission_tab_id, event) =
-                admission.context("queued image admission task failed")?;
-            track_successful_queue_input(&mut tracked_queue_inputs, &event);
-            event_tx
-                .send((admission_tab_id, event))
-                .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-        }
-        if user_cancelled {
-            while let Ok(request) = queue_rx.try_recv() {
-                let event = queue_local_input(&prompt_queue, request).await;
-                track_successful_queue_input(&mut tracked_queue_inputs, &event);
-                event_tx
-                    .send((tab_id, event))
-                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-            }
-        }
-        let outcome = match result {
-            Some(result) => PromptOutcome::Finished(result),
-            None => {
-                let _ = prompt_future.as_mut().await;
-                PromptOutcome::Interrupted
-            }
-        };
-        drop(prompt_future);
-        drop(goal_control);
-        session.finish_live_permissions();
-        drop(sink);
-
-        let queue_restore = if user_cancelled {
-            let cleared = prompt_queue.clear_queue();
-            Some(restore_queue_draft(
-                &tracked_queue_inputs,
-                &cleared.steering,
-                &cleared.follow_up,
-                QueueRestoreReason::Interrupted,
-            ))
-        } else {
-            None
-        };
-        if !matches!(&outcome, PromptOutcome::Finished(Err(_))) {
-            let snapshot = session.queue_handle().snapshot();
-            if let Some(remaining) = retain_queue_inputs_for_snapshot(
-                &tracked_queue_inputs,
-                &snapshot.steering,
-                &snapshot.follow_up,
-            ) {
-                tracked_queue_inputs = remaining;
-            }
-        }
-
-        match outcome {
-            PromptOutcome::Finished(Ok(())) => {
-                let prompt_waiting = is_automatic_run
-                    && deferred_settings
-                        .iter()
-                        .any(|request| matches!(request, SessionSettingRequest::Prompt(_)));
-                if !prompt_waiting {
-                    event_tx
-                        .send((tab_id, UiEvent::PromptFinished { error: None }))
-                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                }
-            }
-            PromptOutcome::Finished(Err(error)) => {
-                let message = format!("{error:#}");
-                let queue_snapshot = session.queue_handle().snapshot();
-                let queued_to_preserve = retain_queue_inputs_for_snapshot(
-                    &tracked_queue_inputs,
-                    &queue_snapshot.steering,
-                    &queue_snapshot.follow_up,
-                );
-                let mut uncertain_queue_inputs = Vec::new();
-                let mut preserved_queue_inputs = Vec::new();
-                let mut failed_queue_inputs = Vec::new();
-                if let Some(queued_to_preserve) = queued_to_preserve {
-                    let queue = session.queue_handle();
-                    for request in queued_to_preserve {
-                        let result = match request.mode {
-                            QueueInputMode::Steer => {
-                                queue
-                                    .steer_with_raw_images(
-                                        request.message.clone(),
-                                        request.images.clone(),
-                                    )
-                                    .await
-                            }
-                            QueueInputMode::FollowUp => {
-                                queue
-                                    .follow_up_with_raw_images(
-                                        request.message.clone(),
-                                        request.images.clone(),
-                                    )
-                                    .await
-                            }
-                        };
-                        if let Err(error) = result {
-                            failed_queue_inputs.push((request, format!("{error:#}")));
-                        } else {
-                            preserved_queue_inputs.push(request);
-                        }
-                    }
-                    tracked_queue_inputs = preserved_queue_inputs.clone();
-                } else {
-                    uncertain_queue_inputs = std::mem::take(&mut tracked_queue_inputs);
-                }
-                event_tx
-                    .send((
-                        tab_id,
-                        UiEvent::PromptFinished {
-                            error: Some(message),
-                        },
-                    ))
-                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                for request in preserved_queue_inputs {
-                    event_tx
-                        .send((
-                            tab_id,
-                            UiEvent::QueueInputFinished {
-                                request,
-                                error: None,
-                                uncertain: false,
-                            },
-                        ))
-                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                }
-                for request in uncertain_queue_inputs {
-                    event_tx
-                        .send((
-                            tab_id,
-                            UiEvent::QueueInputFinished {
-                                request,
-                                error: Some(
-                                    "the failed turn's remaining queue could not be reconciled"
-                                        .to_owned(),
-                                ),
-                                uncertain: true,
-                            },
-                        ))
-                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                }
-                for (request, error) in failed_queue_inputs {
-                    event_tx
-                        .send((
-                            tab_id,
-                            UiEvent::QueueInputFinished {
-                                request,
-                                error: Some(format!("could not preserve queued input: {error}")),
-                                uncertain: false,
-                            },
-                        ))
-                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                }
-            }
-            PromptOutcome::Interrupted => {
-                event_tx
-                    .send((tab_id, UiEvent::Interrupted))
-                    .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                if let Some(restore) = queue_restore
-                    && (!restore.messages.is_empty() || !restore.images.is_empty())
-                {
-                    event_tx
-                        .send((tab_id, UiEvent::QueueDraftRestored(restore)))
-                        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-                }
-            }
-        }
-        send_agent_state(tab_id, session, &event_tx)?;
-    }
-}
-
-pub(crate) async fn queue_local_input(
-    queue: &AgentQueueHandle,
-    request: QueuedInputRequest,
-) -> UiEvent {
-    let result = match request.mode {
-        QueueInputMode::Steer => queue
-            .steer_with_raw_images(request.message.clone(), request.images.clone())
-            .await
-            .map(|_| ()),
-        QueueInputMode::FollowUp => queue
-            .follow_up_with_raw_images(request.message.clone(), request.images.clone())
-            .await
-            .map(|_| ()),
-    };
-    UiEvent::QueueInputFinished {
-        request,
-        error: result.err().map(|error| format!("{error:#}")),
-        uncertain: false,
-    }
-}
-
-pub(crate) fn track_successful_queue_input(tracked: &mut Vec<QueuedInputRequest>, event: &UiEvent) {
-    if let UiEvent::QueueInputFinished {
-        request,
-        error: None,
-        ..
-    } = event
-    {
-        tracked.push(request.clone());
-    }
-}
-
-pub(crate) fn retain_queue_inputs_for_snapshot(
-    tracked: &[QueuedInputRequest],
-    steering: &[String],
-    follow_up: &[String],
-) -> Option<Vec<QueuedInputRequest>> {
-    fn retain_mode(
-        tracked: &[QueuedInputRequest],
-        mode: QueueInputMode,
-        pending: &[String],
-    ) -> Option<Vec<QueuedInputRequest>> {
-        let inputs = tracked
-            .iter()
-            .filter(|request| request.mode == mode)
-            .collect::<Vec<_>>();
-        if pending.len() > inputs.len() {
-            return None;
-        }
-        let suffix = &inputs[inputs.len().saturating_sub(pending.len())..];
-        if suffix
-            .iter()
-            .zip(pending)
-            .any(|(request, message)| request.message.as_str() != message.as_str())
-        {
-            return None;
-        }
-        Some(suffix.iter().map(|request| (**request).clone()).collect())
-    }
-
-    let mut retained = retain_mode(tracked, QueueInputMode::Steer, steering)?;
-    retained.extend(retain_mode(tracked, QueueInputMode::FollowUp, follow_up)?);
-    Some(retained)
-}
-
 pub(crate) fn restore_queue_draft(
     tracked: &[QueuedInputRequest],
     steering: &[String],
@@ -5072,126 +4089,5 @@ pub(crate) fn restore_queue_draft(
         image_source_bytes,
         unmatched_messages,
         reason,
-    }
-}
-
-pub(crate) fn clear_local_queue(
-    queue: &AgentQueueHandle,
-    tracked: &mut Vec<QueuedInputRequest>,
-    reason: QueueRestoreReason,
-) -> QueueDraftRestore {
-    let cleared = queue.clear_queue();
-    let restore = restore_queue_draft(tracked, &cleared.steering, &cleared.follow_up, reason);
-    tracked.clear();
-    restore
-}
-
-/// How long an automatic title may take before the session goes without one.
-const SESSION_TITLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// Asks the session's model for a title of `first_message` in a task of its own, names the
-/// session with it, and tells the tab. A request that fails or takes too long leaves the session
-/// as it was: the tab already reads the first message as its title.
-fn spawn_session_title(
-    tab_id: usize,
-    source: vanora_core::runtime::SessionTitleSource,
-    first_message: String,
-    event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
-) {
-    tokio::spawn(async move {
-        let cancellation = CancellationToken::new();
-        let Ok(Ok(Some(title))) = tokio::time::timeout(
-            SESSION_TITLE_TIMEOUT,
-            source.generate(&first_message, &cancellation),
-        )
-        .await
-        else {
-            cancellation.cancel();
-            return;
-        };
-        let _ = source.apply(&title);
-        let _ = event_tx.send((
-            tab_id,
-            UiEvent::SessionTitled(Arc::new(source.pending_usage(title))),
-        ));
-    });
-}
-
-/// Hands the tab what `/btw` asks with. A session that cannot build it (its tools failed to
-/// load) leaves the tab's last one, or none, and `/btw` says so when asked.
-pub(crate) fn send_side_question_source(
-    tab_id: usize,
-    session: &AgentSession,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-) -> Result<()> {
-    if let Ok(source) = session.side_question_source() {
-        event_tx
-            .send((tab_id, UiEvent::SideQuestionSource(Arc::new(source))))
-            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-    }
-    Ok(())
-}
-
-pub(crate) fn send_agent_state(
-    tab_id: usize,
-    session: &AgentSession,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-) -> Result<()> {
-    event_tx
-        .send((
-            tab_id,
-            UiEvent::AgentState {
-                goal_and_todos: Some((session.goal_state().clone(), session.todo_state().clone())),
-                plan_active: session.plan_state().is_active(),
-                permission_preset: Some(session.permission_preset()),
-                permission: Some(crate::permission_settings(session.permission_axes())),
-            },
-        ))
-        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-    if let Ok(model_info) = session.model_info() {
-        event_tx
-            .send((tab_id, UiEvent::ModelInfo(model_info)))
-            .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-    }
-    let stats = Some(session.session_stats());
-    event_tx
-        .send((tab_id, UiEvent::SessionStats(stats)))
-        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-    send_side_question_source(tab_id, session, event_tx)?;
-    event_tx
-        .send((
-            tab_id,
-            UiEvent::SideQuestionHistory {
-                session: session.session_id().map(|id| id.to_string()),
-                records: session.side_question_history(),
-            },
-        ))
-        .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
-    // The plan's quota shows as soon as the session opens rather than after the first message:
-    // a provider that reads it from an endpoint of its own fetches it now, off the worker's loop.
-    spawn_plan_quota_fetch(tab_id, session, event_tx);
-    Ok(())
-}
-
-fn spawn_plan_quota_fetch(
-    tab_id: usize,
-    session: &AgentSession,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT_FETCH: AtomicU64 = AtomicU64::new(0);
-
-    // Invalidate the previous fetch even when the new account has no quota endpoint.
-    let token = NEXT_FETCH.fetch_add(1, Ordering::Relaxed);
-    let _ = event_tx.send((tab_id, UiEvent::PlanQuotaFetchStarted(token)));
-    if let Some(fetch) = session.plan_quota_fetch()
-        && let Ok(runtime) = tokio::runtime::Handle::try_current()
-    {
-        let event_tx = event_tx.clone();
-        runtime.spawn(async move {
-            if let Some(quota) = fetch.await {
-                let _ = event_tx.send((tab_id, UiEvent::PlanQuotaFetched { token, quota }));
-            }
-        });
     }
 }

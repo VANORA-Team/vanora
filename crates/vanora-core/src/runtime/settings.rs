@@ -110,10 +110,17 @@ pub struct VanoraSettings {
     pub subagent_notify_parent: bool,
     /// Project plugin trust hashes keyed by plugin name.
     pub trusted_plugins: BTreeMap<String, String>,
+    /// The user's `defaultProjectTrust: "always"`: treat project plugins as
+    /// trusted without recording their hashes. Only user settings set it, so a
+    /// project cannot trust its own plugins.
+    pub trust_project_plugins: bool,
     pub session_defaults: SessionDefaults,
     pub provider_retry: ProviderRetrySettings,
     /// When to report a settled task through the desktop notification adapter.
     pub task_completion_notification_mode: TaskCompletionNotificationMode,
+    /// Whether Core tells the account's other devices that a session waits for
+    /// the user (`notifications.inputRequest`). Only `off` stops the reports.
+    pub input_request_notification_mode: TaskCompletionNotificationMode,
     /// Process-wide CodeMode worker limit from `codemode.workers`, bounded to
     /// 1..=16. `VANORA_CODEMODE_WORKERS` supplies the default when unset.
     pub codemode_workers: Option<usize>,
@@ -163,9 +170,11 @@ impl Default for VanoraSettings {
             plugins: None,
             plugins_from_project: false,
             trusted_plugins: BTreeMap::new(),
+            trust_project_plugins: false,
             session_defaults: SessionDefaults::default(),
             provider_retry: ProviderRetrySettings::default(),
             task_completion_notification_mode: TaskCompletionNotificationMode::default(),
+            input_request_notification_mode: TaskCompletionNotificationMode::default(),
             subagents: SubagentModels::default(),
             subagent_notify_parent: false,
             codemode_workers: None,
@@ -614,6 +623,11 @@ impl VanoraSettings {
             self.load_subagent_models(path, subagents, workspace.is_some());
         }
         if workspace.is_none()
+            && let Some(mode) = fields.get("defaultProjectTrust").and_then(Value::as_str)
+        {
+            self.trust_project_plugins = mode == "always";
+        }
+        if workspace.is_none()
             && let Some(trusted) = fields.get("trustedPlugins")
         {
             match trusted.as_object() {
@@ -756,8 +770,13 @@ impl VanoraSettings {
         if let Some(provider_retry) = read_provider_retry(path, &fields) {
             self.provider_retry.merge(provider_retry);
         }
-        if let Some(mode) = read_task_completion_notification_mode(path, &fields) {
-            self.task_completion_notification_mode = mode;
+        if let Some(notifications) = read_notifications(path, &fields) {
+            if let Some(mode) = read_notification_mode(path, notifications, "taskCompletion") {
+                self.task_completion_notification_mode = mode;
+            }
+            if let Some(mode) = read_notification_mode(path, notifications, "inputRequest") {
+                self.input_request_notification_mode = mode;
+            }
         }
         if let Some(full) = read_setting(
             path,
@@ -809,27 +828,30 @@ impl VanoraSettings {
     }
 }
 
-fn read_task_completion_notification_mode(
+fn read_notifications<'a>(
     path: &Path,
-    fields: &Map<String, Value>,
+    fields: &'a Map<String, Value>,
+) -> Option<&'a Map<String, Value>> {
+    let value = fields.get("notifications")?;
+    let notifications = value.as_object();
+    if notifications.is_none() {
+        log::warn!(
+            "vanora: invalid setting notifications in {}. Expected an object.",
+            path.display()
+        );
+    }
+    notifications
+}
+
+fn read_notification_mode(
+    path: &Path,
+    notifications: &Map<String, Value>,
+    key: &str,
 ) -> Option<TaskCompletionNotificationMode> {
-    let notifications = {
-        let value = fields.get("notifications")?;
-        match value.as_object() {
-            Some(value) => value,
-            None => {
-                log::warn!(
-                    "vanora: invalid setting notifications in {}. Expected an object.",
-                    path.display()
-                );
-                return None;
-            }
-        }
-    };
     read_setting(
         path,
-        "notifications.taskCompletion",
-        notifications.get("taskCompletion"),
+        &format!("notifications.{key}"),
+        notifications.get(key),
         "always, background, or off",
         |value| {
             value

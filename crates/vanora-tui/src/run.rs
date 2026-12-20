@@ -210,19 +210,19 @@ impl StartupDraft {
 }
 
 fn prompt_path_source(tab: &Tab, hosts: &hosts::Hosts) -> Option<PathAutocompleteSource> {
-    match hosts.mode(tab) {
-        SessionMode::Local(_) => tab
-            .autocomplete_root
-            .clone()
-            .map(PathAutocompleteSource::Local),
-        SessionMode::Remote(remote) if !remote.access.is_view_only() => {
-            Some(PathAutocompleteSource::Remote {
-                peer: remote.peer.clone(),
-                session_id: tab.remote_session_id.clone()?,
-            })
-        }
-        SessionMode::Remote(_) => None,
+    // A Core on this machine works in a folder this terminal reads directly,
+    // which is faster than asking the Core.
+    if let Some(root) = &tab.autocomplete_root {
+        return Some(PathAutocompleteSource::Local(root.clone()));
     }
+    let remote = hosts.mode(tab);
+    if remote.access.is_view_only() {
+        return None;
+    }
+    Some(PathAutocompleteSource::Remote {
+        peer: remote.peer.clone(),
+        session_id: tab.remote_session_id.clone()?,
+    })
 }
 
 /// The most worker events one loop iteration applies before it reads terminal input
@@ -250,33 +250,20 @@ pub(crate) fn drain_worker_events(
     !deferred.is_empty() || !event_rx.is_empty()
 }
 
-/// Hands a prompt to the session. A local session takes it on the same ordered channel as
-/// the settings, so a setting submitted earlier is applied before the prompt starts a turn;
-/// a remote tab sends it on its own channel, which is already ordered by request id.
-pub(crate) fn send_prompt(tab: &Tab, remote: bool, prompt: TuiPrompt) -> bool {
-    if remote {
-        return tab
-            .prompt_tx
-            .as_ref()
-            .is_some_and(|tx| tx.send(prompt).is_ok());
-    }
-    tab.setting_tx
-        .send(SessionSettingRequest::Prompt(prompt))
-        .is_ok()
+/// Hands a prompt to the tab's Core connection, on its own channel; the Core orders it with
+/// the settings by request id.
+pub(crate) fn send_prompt(tab: &Tab, prompt: TuiPrompt) -> bool {
+    tab.prompt_tx
+        .as_ref()
+        .is_some_and(|tx| tx.send(prompt).is_ok())
 }
 
 /// Start a prompt while leaving the editor draft and attachments alone. Callers that
 /// submit the draft clear it after the session accepted the prompt.
-pub(crate) fn start_prompt(
-    tab: &mut Tab,
-    remote: bool,
-    prompt: &str,
-    images: Vec<RawImageContent>,
-) -> bool {
+pub(crate) fn start_prompt(tab: &mut Tab, prompt: &str, images: Vec<RawImageContent>) -> bool {
     let image_count = images.len();
     if !send_prompt(
         tab,
-        remote,
         TuiPrompt {
             text: prompt.to_owned(),
             images,
@@ -289,12 +276,10 @@ pub(crate) fn start_prompt(
     tab.app.notification_prompt = Some(prompt.to_owned());
     tab.app.notification_assistant_text = None;
     tab.app.uncertain_queue_drafts.clear();
-    if remote {
-        tab.app.pending_remote_prompt = Some(PendingRemotePrompt {
-            text: prompt.to_owned(),
-            image_count,
-        });
-    }
+    tab.app.pending_remote_prompt = Some(PendingRemotePrompt {
+        text: prompt.to_owned(),
+        image_count,
+    });
     let attached = if image_count == 0 {
         String::new()
     } else {
@@ -322,175 +307,35 @@ pub(crate) fn start_prompt(
     true
 }
 
-/// Send a subagent request from the tab. A local session's runs, workflow cells and team answer
-/// at once through the tab's handle on them, even while the session runs a turn; a remote tab
-/// asks its Core, which answers these right away as well.
+/// Send a subagent request from the tab to its Core, which answers these right away, even
+/// while the session runs a turn.
 pub(crate) fn send_subagent_request(tab: &mut Tab, request: SessionSettingRequest) {
-    if let Some(control) = tab.app.subagent_control.clone() {
-        match request {
-            SessionSettingRequest::SubagentHistory {
-                task_id,
-                step,
-                after,
-            } => {
-                let result =
-                    crate::workers::local_subagent_history(&control, &task_id, step, after);
-                tab.app.apply_agent_history(task_id, step, result);
-                return;
-            }
-            SessionSettingRequest::Workflows => {
-                tab.app.apply_workflow_runs(control.workflow_runs());
-                return;
-            }
-            SessionSettingRequest::Processes => {
-                tab.app
-                    .apply_background_processes(control.background_processes());
-                return;
-            }
-            SessionSettingRequest::Team => {
-                match control.team_snapshot() {
-                    Ok(team) => tab.app.apply_team_snapshot(team),
-                    Err(error) => {
-                        tab.app.status = sanitize_terminal_text(&format!(
-                            "The team could not be read: {error:#}"
-                        ));
-                    }
-                }
-                return;
-            }
-            SessionSettingRequest::TeamHistory { session, known } => {
-                let result = control
-                    .team_history(&session, known)
-                    .map_err(|error| format!("{error:#}"));
-                tab.app.apply_team_history(session, result);
-                return;
-            }
-            SessionSettingRequest::TeamJoin { team } => {
-                if let Err(error) = control.join_team(team.as_deref()) {
-                    tab.app.status =
-                        sanitize_terminal_text(&format!("Could not join a team: {error:#}"));
-                }
-                if let Ok(team) = control.team_snapshot() {
-                    tab.app.apply_team_snapshot(team);
-                }
-                return;
-            }
-            SessionSettingRequest::TeamLeave => {
-                let _ = control.leave_team();
-                if let Ok(team) = control.team_snapshot() {
-                    tab.app.apply_team_snapshot(team);
-                }
-                return;
-            }
-            request @ (SessionSettingRequest::SubagentMessage { .. }
-            | SessionSettingRequest::StopSubagent { .. }
-            | SessionSettingRequest::StopWorkflow { .. }) => {
-                let refresh_workflows =
-                    matches!(request, SessionSettingRequest::StopWorkflow { .. });
-                if let Some(status) = crate::workers::local_subagent_request(&control, request) {
-                    tab.app.status = status;
-                }
-                if refresh_workflows {
-                    tab.app.apply_workflow_runs(control.workflow_runs());
-                }
-                return;
-            }
-            request => {
-                if tab.setting_tx.send(request).is_err() {
-                    tab.app.status = "Session unavailable · the request was not sent".to_owned();
-                }
-                return;
-            }
-        }
-    }
     if tab.setting_tx.send(request).is_err() {
         tab.app.status = "Session unavailable · the request was not sent".to_owned();
     }
 }
 
-/// Refresh background shell status for the working row and tool cards, the agent or team
-/// history shown on the open page, the workflow cells while one runs or when the agent
-/// started one; and the team sessions when the sidebar asked for them. A local session answers
-/// at once, so a long history arrives in a few reads here. Returns whether there is something new
-/// to show.
-pub(crate) fn sync_agent_requests(tab: &mut Tab) -> bool {
+/// Ask the Core for background shell status for the working row and tool cards, the agent or
+/// team history shown on the open page, the workflow cells while one runs or when the agent
+/// started one, and the team sessions when the sidebar asked for them. The answers arrive as
+/// worker events, which redraw the tab.
+pub(crate) fn sync_agent_requests(tab: &mut Tab) {
     let now = Instant::now();
-    let read = |app: &App| {
-        let agent = app
-            .viewed_agent_history()
-            .map(|history| (history.revision, history.loaded, history.error.is_some()));
-        let team = match &app.agent_view {
-            Some(crate::AgentKey::Team(id)) => app.team_histories.get(id).map(|read| {
-                (
-                    read.history.revision,
-                    read.history.loaded,
-                    read.history.error.is_some(),
-                )
-            }),
-            _ => None,
-        };
-        (
-            agent,
-            team,
-            app.workflow_runs.len(),
-            app.background_processes.len(),
-            app.team_sessions.len(),
-        )
-    };
-    let before = read(&tab.app);
-    let local = tab.app.subagent_control.is_some();
-    for _ in 0..8 {
-        let Some(request) = tab.app.agent_history_request(now) else {
-            break;
-        };
+    if let Some(request) = tab.app.agent_history_request(now) {
         send_subagent_request(tab, request);
-        if !local {
-            break;
-        }
     }
     if let Some(request) = tab.app.team_history_request(now) {
         send_subagent_request(tab, request);
     }
-    let mut workflows_moved = false;
     if tab.app.workflows_due(now) {
-        // A local read lands at once; a running workflow's phase and time move with every one.
-        let runs_before = local.then(|| tab.app.workflow_runs.clone());
         send_subagent_request(tab, SessionSettingRequest::Workflows);
-        workflows_moved = runs_before.is_some_and(|before| {
-            before.len() != tab.app.workflow_runs.len()
-                || before.iter().zip(&tab.app.workflow_runs).any(|(old, new)| {
-                    old.queued != new.queued
-                        || old.running != new.running
-                        || old.failed != new.failed
-                        || old.cancelled != new.cancelled
-                        || old.output.len() != new.output.len()
-                        || old.elapsed_ms / 1_000 != new.elapsed_ms / 1_000
-                })
-        });
     }
-    let mut processes_moved = false;
     if tab.app.processes_due(now) {
-        let processes_before = local.then(|| tab.app.background_processes.clone());
-        let now_ms = crate::widgets::agents::now_ms();
         send_subagent_request(tab, SessionSettingRequest::Processes);
-        processes_moved = processes_before.is_some_and(|before| {
-            before.len() != tab.app.background_processes.len()
-                || before
-                    .iter()
-                    .zip(&tab.app.background_processes)
-                    .any(|(old, new)| {
-                        old.status != new.status
-                            || old.exit_code != new.exit_code
-                            || old.timed_out != new.timed_out
-                            || old.output_preview.len() != new.output_preview.len()
-                            || old.elapsed_ms(now_ms) / 1_000 != new.elapsed_ms(now_ms) / 1_000
-                    })
-        });
     }
     if tab.app.team_due(now) {
         send_subagent_request(tab, SessionSettingRequest::Team);
     }
-    workflows_moved || processes_moved || read(&tab.app) != before
 }
 
 /// Regular mode uses the offscreen frame cursor to position the input method. Setting
@@ -560,11 +405,11 @@ pub(crate) fn set_http_idle_timeout(app: &mut App, settings_path: &Path, timeout
     }
 }
 
-/// Persist one transport choice and apply it to the local session.
+/// Persist one transport choice and apply it to a conversation on this machine's Core.
 ///
 /// A failed save reports the error and leaves the settings row value unchanged.
-/// Remote tabs persist the choice without applying it to their server-side
-/// session, so the row keeps showing the transport the remote session uses.
+/// A tab on another host saves the choice without applying it to that host's
+/// session, so the row keeps showing the transport the host's session uses.
 pub(crate) fn set_preferred_transport(
     app: &mut App,
     settings_path: &Path,
@@ -593,11 +438,11 @@ pub(crate) fn set_preferred_transport(
     }
 }
 
-/// Persist one install telemetry choice and apply it to the local session.
+/// Persist one install telemetry choice and apply it to a conversation on this machine's Core.
 ///
 /// A failed save reports the error and leaves the settings row value unchanged.
-/// Remote tabs persist the choice without applying it to their server-side
-/// session, so the row keeps showing what the remote session sends.
+/// A tab on another host saves the choice without applying it to that host's
+/// session, so the row keeps showing what the host's session sends.
 pub(crate) fn set_install_telemetry(
     app: &mut App,
     settings_path: &Path,
@@ -626,12 +471,7 @@ pub(crate) fn set_install_telemetry(
     }
 }
 
-fn save_compaction_threshold(
-    tabs: &mut [Tab],
-    active_tab: usize,
-    mode: &mut SessionMode,
-    percent: Option<u8>,
-) {
+fn save_compaction_threshold(tabs: &mut [Tab], active_tab: usize, percent: Option<u8>) {
     let active = &mut tabs[active_tab];
     let Some(path) = active.app.compaction_threshold_path.clone() else {
         active.app.status = "Compaction settings unavailable for this session".to_owned();
@@ -652,11 +492,6 @@ fn save_compaction_threshold(
         return;
     }
 
-    if let SessionMode::Local(local) = mode
-        && local.settings.compaction_threshold_path().as_ref() == Some(&path)
-    {
-        Arc::make_mut(&mut local.settings.settings).compaction_trigger_percent = percent;
-    }
     for tab in tabs.iter_mut() {
         if tab.app.compaction_threshold_path.as_ref() == Some(&path)
             && tab
@@ -673,63 +508,6 @@ fn save_compaction_threshold(
         "Auto-compact threshold saved · {}",
         compaction_threshold_value(percent),
     );
-}
-
-/// Rewrites `--daemon` into the remote path it stands for: the daemon's URL and
-/// owner token as `--server` and `--server-token`, with a new session unless the
-/// user chose one.
-fn attach_to_daemon(args: &mut Args) -> Result<()> {
-    if args.server.is_some() || args.server_token.is_some() {
-        bail!("--daemon cannot be combined with --server or --server-token");
-    }
-    if args.provider.is_some()
-        || args.model.is_some()
-        || args.base_url.is_some()
-        || args.google_cloud_project.is_some()
-        || args.google_cloud_location.is_some()
-        || args.api.is_some()
-        || args.thinking.is_some()
-        || args.api_key.is_some()
-        || args.resume.is_some()
-    {
-        bail!("local provider and --resume options cannot be combined with --daemon");
-    }
-    let endpoint = resolve_daemon_endpoint()?;
-    args.server = Some(endpoint.url);
-    args.server_token = Some(endpoint.token);
-    if args.session.is_none() {
-        args.new_session = true;
-    }
-    Ok(())
-}
-
-/// Reads the daemon's published endpoint, starting the daemon when the
-/// discovery file is missing or names a process that is gone.
-fn resolve_daemon_endpoint() -> Result<vanora_core::runtime::daemon::DaemonEndpoint> {
-    let path = vanora_core::runtime::daemon::daemon_file_path()?;
-    if let Ok(Some(endpoint)) = vanora_core::runtime::daemon::read_daemon_endpoint(&path)
-        && vanora_core::runtime::daemon::endpoint_is_live(endpoint.pid)
-    {
-        return Ok(endpoint);
-    }
-    // `vanora daemon start` waits for the endpoint and reports its own log on
-    // failure, so this needs no second wait loop.
-    let executable = env::current_exe().context("locate the vanora executable")?;
-    let output = std::process::Command::new(executable)
-        .env_remove(vanora_core::runtime::OSC7577_TOKEN_ENV)
-        .arg("daemon")
-        .arg("start")
-        .output()
-        .context("start the Vanora daemon")?;
-    if !output.status.success() {
-        bail!(
-            "could not start the Vanora daemon: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    vanora_core::runtime::daemon::read_daemon_endpoint(&path)?
-        .filter(|endpoint| vanora_core::runtime::daemon::endpoint_is_live(endpoint.pid))
-        .context("the Vanora daemon did not publish its endpoint")
 }
 
 type RestoreRemote =
@@ -759,6 +537,8 @@ pub struct RemoteCallbacks {
     pub set_switches: hosts::SetRemoteSwitches,
     pub pairing_admin: LocalPairingAdmin,
     pub owner: fn() -> Result<RemotePeer>,
+    /// Starts a Core inside this process for `--no-daemon`.
+    pub embedded: StartEmbeddedCore,
 }
 
 pub async fn run(remote: RemoteCallbacks) -> Result<()> {
@@ -791,6 +571,7 @@ async fn run_with_args(
         set_switches: set_remote_switches,
         pairing_admin: local_pairing_admin,
         owner,
+        embedded: start_embedded,
     } = remote;
     let _clipboard_owner = SystemClipboard::acquire();
     if let Some(agent_dir) = args.agent_dir.clone() {
@@ -808,9 +589,6 @@ async fn run_with_args(
         && let Err(error) = im_control(true, args.tool_dir.clone()).await
     {
         eprintln!("vanora: could not restore IM accounts: {error:#}");
-    }
-    if args.daemon {
-        attach_to_daemon(&mut args)?;
     }
     let keyboard_support = theme::initialize_for_terminal(args.use_theme.as_deref())?;
     preferences::initialize(theme::settings_path());
@@ -857,9 +635,9 @@ async fn run_with_args(
     let mut startup = StartupDraft::new(terminal_options, keyboard_support);
     let mut startup_warnings = Vec::new();
     let initial_tab_id = 1;
-    let (mode, mut initial_tab, resumed_transcript, resumed_prompts) = if args.server.is_some()
-        || args.host.is_some()
-    {
+    // A Core this process hosts for `--no-daemon`. It stops after the tabs.
+    let mut embedded_core: Option<EmbeddedCore> = None;
+    let (mode, mut initial_tab) = if args.server.is_some() || args.host.is_some() {
         if args.provider.is_some()
             || args.model.is_some()
             || args.base_url.is_some()
@@ -872,9 +650,7 @@ async fn run_with_args(
         {
             bail!("local provider and --resume options cannot be combined with --server or --host");
         }
-        let mut peer = if args.daemon {
-            owner()?
-        } else if let Some(name) = args.host.as_deref() {
+        let mut peer = if let Some(name) = args.host.as_deref() {
             host_profiles
                 .get(name)
                 .with_context(|| format!("unknown host {name:?} in the host profiles"))?
@@ -962,10 +738,10 @@ async fn run_with_args(
         let tab = remote
             .open_tab(initial_tab_id, &session_id, event_tx.clone())
             .await?;
-        (SessionMode::Remote(Box::new(remote)), tab, None, Vec::new())
+        (remote, tab)
     } else {
-        if args.server_token.is_some() || args.new_session || args.remote_workspace.is_some() {
-            bail!("--server-token, --new-session, and --workspace require --server or --host");
+        if args.server_token.is_some() {
+            bail!("--server-token requires --server");
         }
         if let Some(raw_session) = args.session.take() {
             if args.resume.is_some() {
@@ -979,27 +755,32 @@ async fn run_with_args(
                 })?;
             args.resume = Some(session_id);
         }
+        if args.resume.is_some() && args.new_session {
+            bail!("choose either --session or --new-session");
+        }
+        if let Some(workspace) = args.remote_workspace.take() {
+            if args.tool_dir.is_some() {
+                bail!("--workspace cannot be combined with --tool-dir");
+            }
+            args.tool_dir = Some(PathBuf::from(workspace));
+        }
         let explicit_tool_dir = args.tool_dir_is_explicit();
         let mut tool_dir = args.tool_dir();
         let user_config_dir = user_config_dir()?;
         let workspace_trust =
             vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(&user_config_dir);
         let mut trust = workspace_trust.status(&tool_dir)?;
-        let mut vanora_settings = if trust.allows_project_resources() {
-            VanoraSettings::load(&trust.workspace, &user_config_dir)
-        } else {
-            VanoraSettings::load_user(&user_config_dir)
-        };
-        let mut store = vanora_settings
+        if let Some(id) = args.resume {
+            // A resumed conversation runs in the folder it recorded unless
+            // --tool-dir names another. That folder's trust is settled here,
+            // before any Core loads its project resources.
+            let store = if trust.allows_project_resources() {
+                VanoraSettings::load(&trust.workspace, &user_config_dir)
+            } else {
+                VanoraSettings::load_user(&user_config_dir)
+            }
             .session_store()
             .context("locate the session store")?;
-        // A resumed model belongs to the restored tab. Only launch options constrain new tabs.
-        let explicit_model = args.model.is_some();
-        let explicit_provider = args.provider.is_some() || env::var_os("VANORA_PROVIDER").is_some();
-        let mut resumed_snapshot = None;
-        if let Some(id) = args.resume {
-            // One read serves the working directory, the model selection, and the transcript the
-            // tab starts from, instead of parsing the same session three times.
             let mut snapshot = store.load(id);
             if matches!(
                 snapshot,
@@ -1018,10 +799,11 @@ async fn run_with_args(
                 };
                 trust = workspace_trust.set_reviewed(&trust.workspace, trusted)?;
                 if trust.allows_project_resources() {
-                    store = VanoraSettings::read_for_workspace(&trust.workspace, &user_config_dir)
-                        .session_store()
-                        .context("locate the project session store")?;
-                    snapshot = store.load(id);
+                    snapshot =
+                        VanoraSettings::read_for_workspace(&trust.workspace, &user_config_dir)
+                            .session_store()
+                            .context("locate the project session store")?
+                            .load(id);
                 }
             }
             let snapshot = snapshot.with_context(|| format!("load session {id}"))?;
@@ -1029,11 +811,8 @@ async fn run_with_args(
                 && let Some(cwd) = vanora_core::runtime::session_working_directory(&snapshot)
             {
                 tool_dir = cwd;
-                args.tool_dir = Some(tool_dir.clone());
                 trust = workspace_trust.status(&tool_dir)?;
             }
-            restore_session_model_selection(&mut args, &snapshot)?;
-            resumed_snapshot = Some((id, snapshot));
         }
         if interactive && trust.trusted.is_none() {
             let Some(trusted) = trust_prompt::prompt_workspace(
@@ -1049,551 +828,108 @@ async fn run_with_args(
         let workspace_trusted = trust.allows_project_resources();
         tool_dir = trust.workspace;
         args.tool_dir = Some(tool_dir.clone());
-        vanora_settings = if workspace_trusted {
-            VanoraSettings::load(&tool_dir, &user_config_dir)
-        } else {
-            VanoraSettings::load_user(&user_config_dir)
-        };
-        let store = if resumed_snapshot.is_some() {
-            store
-        } else {
-            vanora_settings
-                .session_store()
-                .context("locate the session store")?
-        };
-        // Resolve project plugin trust before any tab loads plugins. This runs
-        // while the terminal is still on the normal screen, so an Ask prompt
-        // can use plain stdout and temporary raw mode.
-        match project_trust_decision(
+        // Project plugins the user approves now are recorded in the settings
+        // every Core reads. A Core that already loaded this folder reloads it
+        // for the conversation once it opens.
+        let mut plugin_trust_changed = false;
+        if project_trust_decision(
             preferences::current().default_project_trust,
             interactive,
             args.trust_project,
             args.no_plugins || !workspace_trusted,
-        ) {
-            ProjectTrustDecision::Trust => args.trust_project = true,
-            ProjectTrustDecision::Skip => {}
-            ProjectTrustDecision::Prompt => {
-                match trust_prompt::untrusted_project_plugins(
-                    &tool_dir,
-                    &vanora_settings.trusted_plugins,
-                ) {
-                    Ok(entries) if entries.is_empty() => {}
-                    Ok(entries) => match trust_prompt::prompt(&entries) {
-                        Ok(trust_prompt::TrustPromptChoice::Trust) => {
-                            if let Err(error) = preferences::merge_trusted_plugins(
-                                theme::settings_path().as_path(),
-                                &entries,
-                            ) {
-                                eprintln!(
-                                    "vanora-tui: could not save project plugin trust: {error:#}"
-                                );
-                            }
-                            // Record only the hashes the user approved so vanora-core still
-                            // verifies every project plugin's uncached hash before loading it.
-                            vanora_settings.trusted_plugins.extend(entries);
+        ) == ProjectTrustDecision::Prompt
+        {
+            let vanora_settings = VanoraSettings::load(&tool_dir, &user_config_dir);
+            match trust_prompt::untrusted_project_plugins(
+                &tool_dir,
+                &vanora_settings.trusted_plugins,
+            ) {
+                Ok(entries) if entries.is_empty() => {}
+                Ok(entries) => match trust_prompt::prompt(&entries) {
+                    Ok(trust_prompt::TrustPromptChoice::Trust) => {
+                        match preferences::merge_trusted_plugins(
+                            theme::settings_path().as_path(),
+                            &entries,
+                        ) {
+                            Ok(()) => plugin_trust_changed = true,
+                            Err(error) => eprintln!(
+                                "vanora-tui: could not save project plugin trust: {error:#}"
+                            ),
                         }
-                        Ok(trust_prompt::TrustPromptChoice::Skip) => {}
-                        Err(error) => {
-                            eprintln!("vanora-tui: project plugin trust prompt: {error}");
-                        }
-                    },
-                    Err(error) => {
-                        eprintln!("vanora-tui: could not hash project plugins: {error:#}");
                     }
+                    Ok(trust_prompt::TrustPromptChoice::Skip) => {}
+                    Err(error) => {
+                        eprintln!("vanora-tui: project plugin trust prompt: {error}");
+                    }
+                },
+                Err(error) => {
+                    eprintln!("vanora-tui: could not hash project plugins: {error:#}");
                 }
             }
         }
-        let provider_name = args
-            .provider
-            .clone()
-            .or_else(|| env::var("VANORA_PROVIDER").ok());
-        vanora_core::runtime::restore_cached_model_catalogs();
-        let (model_config, model_config_warnings) = ModelConfig::load_default_lenient();
-        startup_warnings.extend(model_config_warnings);
-        let requested_provider = provider_name
-            .as_deref()
-            .map(|provider| {
-                model_config.provider_kind(provider)?.with_context(|| {
-                    format!(
-                        "unknown Vanora provider {provider:?}; define it in ~/.vanora/models.json"
-                    )
-                })
-            })
-            .transpose()?;
-        if requested_provider.is_none()
-            && (args.model.is_some()
-                || args.api_key.is_some()
-                || args.base_url.is_some()
-                || args.google_cloud_project.is_some()
-                || args.google_cloud_location.is_some())
-        {
-            bail!(
-                "--model, --api-key, and provider-specific endpoint options require --provider or VANORA_PROVIDER"
-            );
-        }
-        let scope_patterns = args
-            .models
-            .last()
-            .map(|patterns| split_model_patterns(patterns))
-            .or_else(|| vanora_settings.enabled_models.clone())
-            .unwrap_or_default();
+        let overrides = LaunchOverrides::from_args(&args)?;
+        let core_args = &args;
+        let workspace_path = tool_dir.to_string_lossy().into_owned();
         let init = async {
-            let mut explicit_scope_records = None;
-            let mut signed_out = false;
-            let (provider, model, auth, autocomplete_models) = if let Some(model) =
-                args.model.as_ref()
-            {
-                let provider = requested_provider
-                    .context("select a provider with --provider or VANORA_PROVIDER")?;
-                validate_provider_api(&provider, args.api)?;
-                let mut auth = vanora_core::runtime::check_provider_auth(
-                    provider.clone(),
-                    args.api_key.clone(),
-                    args.base_url.as_deref(),
-                    true,
-                )
-                .await?;
-                if provider.id() == "vanora"
-                    && auth.configured
-                    && vanora_core::runtime::configured_chat_models_for_provider(
-                        &provider, &auth, args.api,
-                    )
-                    .is_empty()
-                {
-                    auth = vanora_core::runtime::resolve_provider_auth(
-                        provider.clone(),
-                        args.api_key.clone(),
-                        args.base_url.as_deref(),
-                        true,
-                    )
-                    .await?;
-                }
-                if !scope_patterns.is_empty() {
-                    explicit_scope_records =
-                        Some(vanora_core::runtime::configured_chat_models_for_provider(
-                            &provider, &auth, args.api,
-                        ));
-                }
-                let auth =
-                    vanora_core::runtime::apply_configured_model_auth(&provider, model, auth)
-                        .await?;
-                let mut autocomplete_models = model_config.chat_models(provider.id())?;
-                if let Some(api) = args.api {
-                    autocomplete_models.retain(|candidate| candidate.api == api.as_str());
-                }
-                (provider, model.clone(), auth, autocomplete_models)
-            } else {
-                let mut candidates = vanora_core::runtime::configured_chat_models_with_diagnostics(
-                    requested_provider.clone(),
-                    args.api,
-                    args.api_key.clone(),
-                    args.base_url.as_deref(),
-                    Some(model_config.as_ref()),
-                    |warning| startup_warnings.push(warning),
-                )
-                .await?;
-                if requested_provider.is_none()
-                    && vanora_settings
-                        .default_model
-                        .as_deref()
-                        .is_some_and(|default| default.starts_with("vanora/"))
-                    && !candidates
-                        .iter()
-                        .any(|candidate| candidate.provider.id() == "vanora")
-                    && let Ok(vanora_provider) = "vanora".parse::<ProviderKind>()
-                {
-                    let vanora_candidates =
-                        vanora_core::runtime::configured_chat_models_with_diagnostics(
-                            Some(vanora_provider),
-                            args.api,
-                            None,
-                            args.base_url.as_deref(),
-                            Some(model_config.as_ref()),
-                            |warning| startup_warnings.push(warning),
-                        )
-                        .await;
-                    match vanora_candidates {
-                        Ok(extra) => candidates.extend(extra),
-                        Err(error) => startup_warnings
-                            .push(format!("cannot resolve Vanora API credentials: {error:#}")),
-                    }
-                }
-                let autocomplete_models = candidates
-                    .iter()
-                    .flat_map(|provider| provider.models.iter().cloned())
-                    .collect::<Vec<_>>();
-                let selected =
-                    vanora_core::runtime::select_host_chat_model(&candidates, &vanora_settings);
-                match selected {
-                    Some((selected_provider, selected_model)) => {
-                        let auth = vanora_core::runtime::apply_configured_model_auth(
-                            &selected_provider.provider,
-                            &selected_model.id,
-                            selected_provider.auth.clone(),
-                        )
-                        .await?;
-                        if args.api.is_some() {
-                            validate_provider_api(&selected_provider.provider, args.api)?;
-                        }
-                        (
-                            selected_provider.provider.clone(),
-                            selected_model.id.clone(),
-                            auth,
-                            autocomplete_models,
-                        )
-                    }
-                    // An explicit provider or API is a selection the user made, so finding nothing for
-                    // it stays an error instead of a session on some other provider.
-                    None if requested_provider.is_some() || args.api.is_some() => {
-                        match &requested_provider {
-                            Some(requested_provider) => bail!(
-                                "no authenticated chat model is available for provider {}; pass --model to select one explicitly",
-                                requested_provider.id()
-                            ),
-                            None => bail!(
-                                "no authenticated provider chat model uses the requested API; configure provider auth or pass --provider and --model"
-                            ),
-                        }
-                    }
-                    // Nothing is signed in yet: open the TUI anyway so `/login` can fix that.
-                    None => {
-                        signed_out = true;
-                        let (provider, model) =
-                            vanora_core::runtime::signed_out_placeholder_model()?;
-                        (
-                            provider,
-                            model,
-                            vanora_core::runtime::ResolvedProviderAuth::default(),
-                            autocomplete_models,
-                        )
-                    }
+            let core = start_local_core(core_args, &tool_dir, owner, start_embedded).await?;
+            let mut peer = core.peer.clone();
+            if let Some(name) = core_args.participant_name.as_deref() {
+                peer = peer.with_participant_name(name)?;
+            }
+            let remote = RemoteSessionMode::connect(peer, None, keymap.clone()).await?;
+            let session_id = match core_args.resume {
+                Some(id) => id.to_string(),
+                None => {
+                    remote
+                        .peer
+                        .create_workspace_session_with_launch(&workspace_path, &core.launch)
+                        .await?
                 }
             };
-            Ok((
-                provider,
-                model,
-                auth,
-                autocomplete_models,
-                explicit_scope_records,
-                signed_out,
-            ))
+            let connection = remote
+                .peer
+                .connect_session_with_subagents(&session_id, None)
+                .await?;
+            let workspace = remote.workspace_for_session(&session_id).await?;
+            Ok((core, remote, session_id, connection, workspace))
         };
-        let Some((provider, model, auth, autocomplete_models, explicit_scope_records, signed_out)) =
-            startup
-                .wait_for_models(init, interactive, &prompt, &keymap)
-                .await?
+        let Some((core, mut remote, session_id, connection, workspace)) = startup
+            .wait_for_models(init, interactive, &prompt, &keymap)
+            .await?
         else {
             return Ok(());
         };
         startup.set_status("Starting session…")?;
-        let model_record = autocomplete_models
-            .iter()
-            .find(|record| record.provider == provider.id() && record.id == model)
-            .cloned()
-            .or_else(|| vanora_core::runtime::model_catalog::find_model(provider.id(), &model));
-        let thinking_autocomplete_items = model_record.as_ref().map_or_else(
-            || prompt_model_thinking_items(false, None, false),
-            |record| {
-                prompt_model_thinking_items(
-                    record.capabilities.reasoning,
-                    record.thinking_level_map.as_ref(),
-                    record.supports_persistent(),
-                )
-            },
-        );
-        let mut model_autocomplete_items = autocomplete_models
-            .iter()
-            .map(PromptAutocompleteItem::from)
-            .collect::<Vec<_>>();
-        let current_model_item = model_record.as_ref().map_or_else(
-            || prompt_model_autocomplete_item(provider.id(), &model, None),
-            PromptAutocompleteItem::from,
-        );
-        if !signed_out
-            && !model_autocomplete_items
-                .iter()
-                .any(|candidate| candidate.value == current_model_item.value)
-        {
-            model_autocomplete_items.push(current_model_item);
-        }
-        let mut scoped_model_options = autocomplete_models
-            .iter()
-            .map(ScopedModelOption::from)
-            .collect::<Vec<_>>();
-        let current_scope_option = ScopedModelOption {
-            provider: provider.id().to_owned(),
-            model_id: model.clone(),
-            label: model_record
-                .as_ref()
-                .and_then(|model| model.label().map(str::to_owned)),
-            name: model_record
-                .as_ref()
-                .map_or_else(|| model.clone(), |record| record.name.clone()),
-        };
-        if !signed_out
-            && !scoped_model_options
-                .iter()
-                .any(|option| option.key() == current_scope_option.key())
-        {
-            scoped_model_options.push(current_scope_option);
-        }
-        let base_url = args.base_url.clone().or(auth.base_url);
-        let api_key = auth.api_key;
-        let mut request_options = auth.request_options;
-        vanora_settings.apply_provider_retry_options(&mut request_options);
-        if provider.is_builtin() {
-            // Startup selected from static and cached catalogs; refresh the
-            // active built-in provider's remote catalog in the background.
-            let catalog_provider = provider.id().to_owned();
-            let catalog_key = (!api_key.is_empty()).then(|| api_key.clone());
-            let catalog_base = base_url.clone();
-            let sink = ModelCatalogRefreshSink {
-                tab_id: initial_tab_id,
-                event_tx: event_tx.clone(),
-            };
-            tokio::spawn(async move {
-                if let Err(error) =
-                    vanora_core::runtime::refresh_provider_model_catalog_with_diagnostics(
-                        &catalog_provider,
-                        catalog_key.as_deref(),
-                        catalog_base.as_deref(),
-                        Duration::from_millis(
-                            vanora_core::runtime::MODEL_CATALOG_REFRESH_TIMEOUT_MS,
-                        ),
-                        |warning| sink.report_warning(warning),
-                    )
-                    .await
-                {
-                    sink.report_warning(format!(
-                        "Model catalog refresh for {catalog_provider} failed: {error:#}"
-                    ));
-                }
-                if matches!(catalog_provider.as_str(), "vanora" | "openai-codex")
-                    && let Ok(items) = cached_model_items(&catalog_provider)
-                {
-                    let _ = sink.event_tx.send((
-                        sink.tab_id,
-                        UiEvent::ModelSpeedsRefreshed {
-                            provider: catalog_provider,
-                            items,
-                        },
-                    ));
-                }
-            });
-        }
-        let project_agent_dir = tool_dir.join(".vanora").join("agents");
-        let agent_user_dir = user_agent_dir()?;
-        let mut plugin_manager = PluginManager::empty();
-        if !args.no_plugins {
-            let plugin_config = PluginLoadConfig {
-                workspace: &tool_dir,
-                user_config_dir: &user_config_dir,
-                settings: &vanora_settings,
-                cli_plugins: &args.plugins,
-                workspace_trusted,
-                trust_project: args.trust_project,
-            };
-            for error in load_plugins(&mut plugin_manager, &plugin_config).await {
-                startup_warnings.push(format!("plugin: {error}"));
-            }
-        }
-        let plugin_manager = Arc::new(plugin_manager);
-        let mut settings_prompt_paths = vanora_settings.prompt_paths();
-        let mut settings_skill_paths = vanora_settings.skill_paths();
-        settings_prompt_paths.extend(
-            plugin_manager
-                .prompt_paths()
-                .into_iter()
-                .map(|(_, path)| path),
-        );
-        settings_skill_paths.extend(
-            plugin_manager
-                .skill_roots()
-                .into_iter()
-                .map(|(_, path)| path),
-        );
-        let (prompt_templates, skills) =
-            vanora_core::runtime::workspace_resources::discover_workspace_catalogs_with_trust(
-                workspace_trusted.then_some(tool_dir.as_path()),
-                agent_user_dir.parent(),
-                true,
-                true,
-                &settings_prompt_paths,
-                &settings_skill_paths,
-            );
-        let scoped_models = if scope_patterns.is_empty() {
-            Vec::new()
-        } else {
-            let scope_records = explicit_scope_records
-                .as_deref()
-                .unwrap_or(&autocomplete_models);
-            let resolved =
-                vanora_core::runtime::resolve_model_scope(&scope_patterns, scope_records);
-            for diagnostic in &resolved.diagnostics {
-                startup_warnings.push(diagnostic.message.clone());
-            }
-            resolved.models
-        };
-        let mcp = load_local_mcp_config(&tool_dir, workspace_trusted, &plugin_manager)?;
-        let settings = SessionSettings {
-            provider: provider.clone(),
-            api: args.api,
-            model: model.clone(),
-            api_key,
-            api_key_override: args.api_key.clone(),
-            base_url_override: args.base_url.clone(),
-            request_options: request_options.clone(),
-            thinking_selection: args
-                .thinking
-                .map(ThinkingArg::selection)
-                .unwrap_or(ThinkingSelection::Unspecified),
-            base_url,
-            google_cloud_project: args
-                .google_cloud_project
-                .clone()
-                .filter(|value| !value.is_empty())
-                .or_else(|| {
-                    request_options
-                        .env
-                        .as_ref()
-                        .and_then(|values| values.get("GOOGLE_CLOUD_PROJECT"))
-                        .cloned()
-                        .filter(|value| !value.is_empty())
-                })
-                .or_else(|| {
-                    request_options
-                        .env
-                        .as_ref()
-                        .and_then(|values| values.get("GCLOUD_PROJECT"))
-                        .cloned()
-                        .filter(|value| !value.is_empty())
-                })
-                .or_else(|| {
-                    env::var("GOOGLE_CLOUD_PROJECT")
-                        .ok()
-                        .filter(|value| !value.is_empty())
-                })
-                .or_else(|| {
-                    env::var("GCLOUD_PROJECT")
-                        .ok()
-                        .filter(|value| !value.is_empty())
-                }),
-            google_cloud_location: args
-                .google_cloud_location
-                .clone()
-                .filter(|value| !value.is_empty())
-                .or_else(|| {
-                    request_options
-                        .env
-                        .as_ref()
-                        .and_then(|values| values.get("GOOGLE_CLOUD_LOCATION"))
-                        .cloned()
-                        .filter(|value| !value.is_empty())
-                })
-                .or_else(|| {
-                    env::var("GOOGLE_CLOUD_LOCATION")
-                        .ok()
-                        .filter(|value| !value.is_empty())
-                }),
-            tool_dir: tool_dir.clone(),
-            workspace_trusted,
-            plugins: plugin_manager,
-            agent_user_dir,
-            agent_project_dir: project_agent_dir,
-            settings_skill_paths,
-            settings_prompt_paths,
-            store: store.clone(),
-            permission_mode: args.permission_mode,
-            permission_preset: args
-                .permission_preset
-                .as_deref()
-                .map(str::parse)
-                .transpose()
-                .map_err(|error| anyhow::anyhow!("{error}"))?,
-            sandbox_mode: args
-                .sandbox_mode
-                .as_deref()
-                .map(str::parse)
-                .transpose()
-                .map_err(|error| anyhow::anyhow!("{error}"))?,
-            approval_policy: args.approval_policy,
-            auto_review: args.auto_review.then_some(true),
-            mcp,
-            prompt_templates,
-            skills,
-            scoped_models,
-            task_completion_notification_mode: vanora_settings.task_completion_notification_mode,
-            settings: Arc::new(vanora_settings.clone()),
-        };
-        let display_api = args
-            .api
-            .or_else(|| model_record.as_ref()?.api.parse::<ProviderApi>().ok())
-            .or_else(|| provider.chat_apis().first().copied());
-        let (mut session, resumed_transcript, resumed_prompts) = match args.resume {
-            Some(id) => {
-                let config = settings.run_config();
-                let session = AgentSession::resume_with_tool_dir(config, store.clone(), id)?;
-                // A session picked from the history search lands on the picked match's entry.
-                let anchor = search
-                    .as_ref()
-                    .filter(|pick| pick.session_id == id)
-                    .map(|pick| pick.entry_id);
-                let (transcript, prompts) = match &resumed_snapshot {
-                    Some((snapshot_id, snapshot)) if *snapshot_id == id => (
-                        transcript_from_entries(snapshot.active_branch()?, anchor),
-                        user_prompts_from_snapshot(snapshot)?,
-                    ),
-                    _ => {
-                        let snapshot = store.load(id)?;
-                        (
-                            transcript_from_entries(snapshot.active_branch()?, anchor),
-                            user_prompts_from_snapshot(&snapshot)?,
-                        )
-                    }
-                };
-                (session, Some(transcript), prompts)
-            }
-            None => (
-                settings.create_session(settings.run_config())?,
-                None,
-                Vec::new(),
-            ),
-        };
-        session.set_plugins(Arc::clone(&settings.plugins));
-        let tab = Tab::new(NewTabParams {
-            id: initial_tab_id,
-            session,
-            settings: settings.clone(),
-            provider: provider.clone(),
-            api: display_api,
-            model: model.clone(),
-            model_autocomplete_items: model_autocomplete_items.clone(),
-            thinking_autocomplete_items: thinking_autocomplete_items.clone(),
-            scoped_model_options: scoped_model_options.clone(),
-            keymap: keymap.clone(),
-            event_tx: event_tx.clone(),
+        startup_warnings.extend(core.notice.clone());
+        remote.local = Some(LocalCoreInfo {
+            shared: core.embedded.is_none().then(|| SharedCoreReconnect {
+                owner,
+                participant_name: args.participant_name.clone(),
+            }),
+            overrides: overrides.clone(),
+            launch: core.launch.clone(),
         });
-        (
-            SessionMode::Local(Box::new(LocalSessionMode {
-                settings,
-                provider,
-                api: display_api,
-                model,
-                model_autocomplete_items,
-                thinking_autocomplete_items,
-                scoped_model_options,
-                keymap,
-                signed_out,
-                explicit_provider,
-                explicit_model,
-                cli_plugins: (!args.no_plugins).then(|| args.plugins.clone()),
-                closing_sessions: Arc::default(),
-                pending_sessions: Arc::default(),
-            })),
-            tab,
-            resumed_transcript,
-            resumed_prompts,
-        )
+        embedded_core = core.embedded;
+        // A conversation picked in the history search lands on the picked match.
+        let history_anchor = search
+            .as_ref()
+            .filter(|pick| pick.session_id.to_string() == session_id)
+            .map(|pick| pick.entry_id);
+        let tab = Tab::new_remote(
+            initial_tab_id,
+            connection,
+            &remote,
+            workspace,
+            history_anchor,
+            event_tx.clone(),
+        );
+        overrides.apply(&tab);
+        if plugin_trust_changed {
+            let _ = tab
+                .setting_tx
+                .send(SessionSettingRequest::ReloadWorkspaceResources);
+        }
+        (remote, tab)
     };
     let tui_plugin_workspace = args.tool_dir();
     let tui_plugin_config_dir = if args.no_plugins {
@@ -1644,22 +980,12 @@ async fn run_with_args(
     let terminal_io = session.terminal_io();
     let mut tabs = vec![initial_tab];
     tabs[0].app.host_autocomplete_items = Arc::clone(&hosts.autocomplete);
-    if let Some((transcript, anchor_at)) = resumed_transcript {
-        tabs[0].app.pending_search_anchor = tabs[0]
-            .app
-            .transcript
-            .merge_history_after_header_at(transcript, anchor_at);
-        // A match picked in the history search opens its session with the conversation search on
-        // the query, moved to the match once the first frame lays the transcript out.
-        if let Some(pick) = search
-            .as_ref()
-            .filter(|pick| tabs[0].session_id == Some(pick.session_id))
-        {
-            input::open_transcript_search(&mut tabs[0].app, &pick.query);
-        }
-    }
-    for prompt in resumed_prompts {
-        tabs[0].app.add_prompt_history(&prompt);
+    // A match picked in the history search opens its conversation with the search on the query.
+    // The history load moves it to the match once the transcript is laid out.
+    if let Some(pick) = search.as_ref().filter(|pick| {
+        tabs[0].remote_session_id.as_deref() == Some(pick.session_id.to_string().as_str())
+    }) {
+        input::open_transcript_search(&mut tabs[0].app, &pick.query);
     }
     if showed_startup_draft {
         // Writing to stderr would move the cursor underneath the frame renderer.
@@ -1718,22 +1044,14 @@ async fn run_with_args(
         let more_worker_events =
             drain_worker_events(&mut deferred_events, &mut event_rx, |tab_id, event| {
                 sync_clipboard_tab(&mut tabs, active_tab, &mut clipboard_tab_id);
-                if let UiEvent::TabResumed { result, .. } = event {
-                    place_loaded_resume(
-                        &mut tabs,
-                        &mut active_tab,
-                        &mut next_tab_id,
-                        hosts.primary(),
-                        &event_tx,
-                        tab_id,
-                        *result,
-                    );
-                } else if let UiEvent::HostTask(next) = event {
+                if let UiEvent::HostTask(next) = event {
                     host_tasks::receive(tab_id, *next, &mut tabs, &hosts, &event_tx);
                 } else if let UiEvent::RemoteTabReady { result } = event {
                     place_remote_tab(&mut tabs, &mut active_tab, tab_id, *result, &event_tx);
                 } else if let UiEvent::HostDirectory(update) = event {
                     hosts.update_directory(tab_id, *update, &mut tabs);
+                } else if let UiEvent::SharedCorePeerChanged(peer) = event {
+                    hosts.set_shared_core_peer(peer);
                 } else if let UiEvent::HostTabOpened { name, path, result } = event {
                     hosts.finish_open(
                         (name, path),
@@ -1742,16 +1060,6 @@ async fn run_with_args(
                         &mut tabs,
                         &mut active_tab,
                         &event_tx,
-                    );
-                } else if let UiEvent::BranchedTabReady { result, .. } = event {
-                    place_branched_tab(
-                        &mut tabs,
-                        &mut active_tab,
-                        &mut next_tab_id,
-                        hosts.primary(),
-                        &event_tx,
-                        tab_id,
-                        *result,
                     );
                 } else if let UiEvent::Interaction(request) = event {
                     let is_background_tab = tabs
@@ -1765,7 +1073,6 @@ async fn run_with_args(
                             tab_id,
                             UiEvent::Interaction(request),
                             is_background_tab || !terminal_io.is_terminal_focused(),
-                            &event_tx,
                         );
                     }
                 } else {
@@ -1777,7 +1084,6 @@ async fn run_with_args(
                         tab_id,
                         event,
                         is_background_tab || !terminal_io.is_terminal_focused(),
-                        &event_tx,
                     );
                 }
                 changed = true;
@@ -1809,6 +1115,7 @@ async fn run_with_args(
                 && let Some(model) = tab.app.pending_login_model.take()
             {
                 select_tui_model(&mut tab.app, &tab.setting_tx, &model, ModelSpeed::Standard);
+                tab.app.signing_in = tab.app.model_switch_pending;
                 changed = true;
             }
             // A model chosen while the agent worked takes over once the run has ended. The editor
@@ -1942,7 +1249,6 @@ async fn run_with_args(
                 tab_id,
                 event,
                 is_background_tab || !terminal_io.is_terminal_focused(),
-                &event_tx,
             );
             // These settings events are generated here rather than received from a
             // worker channel, so nothing else marks the frame dirty.
@@ -2028,13 +1334,11 @@ async fn run_with_args(
                         // for that tab to come back to. A session already open in a tab is shown
                         // there, with the search open on the query.
                         let search_tab = tabs[active_tab].id;
-                        let existing = if tabs[active_tab].remote_session_id.is_some() {
+                        let existing = {
                             let host = tabs[active_tab].host.as_deref();
                             let session = pick.session_id.to_string();
                             tabs.iter()
                                 .position(|tab| tab.is_remote_session(host, &session))
-                        } else {
-                            existing_local_tab(&tabs, Some(pick.session_id))
                         };
                         if let Some(position) = existing {
                             tabs[active_tab].app.search_open = Some(pick);
@@ -2112,7 +1416,7 @@ async fn run_with_args(
                             .current()
                             .matches(&key, keymap::HISTORY_SEARCH)
                     {
-                        history_search::open(tab, Some(hosts.mode(tab)), &event_tx, "");
+                        history_search::open(tab, hosts.mode(tab), &event_tx, "");
                         continue;
                     }
                     if !Arc::ptr_eq(
@@ -2266,6 +1570,20 @@ async fn run_with_args(
                         continue;
                     }
                     if let Action::SetRemoteSwitches(switches) = action {
+                        // Remote reaches the shared Core. A terminal that runs its own Core
+                        // keeps its conversations to itself, so it says so when Remote turns on.
+                        if switches.enabled
+                            && hosts
+                                .primary()
+                                .local
+                                .as_ref()
+                                .is_some_and(|local| local.shared.is_none())
+                        {
+                            tabs[active_tab].app.set_flash(
+                                "Remote reaches the shared Core · this terminal runs its own Core, so its conversations stay here".to_owned(),
+                                Duration::from_secs(6),
+                            );
+                        }
                         hosts::set_switches(
                             &mut tabs[active_tab],
                             switches,
@@ -2427,12 +1745,10 @@ async fn run_with_args(
                                 app.status = app.signed_out_status().to_owned();
                             } else if tabs[active_tab].app.state == RunState::Running {
                                 if tabs[active_tab].app.is_multi_user() {
-                                    let remote = matches!(mode, SessionMode::Remote(_));
                                     let tab = &mut tabs[active_tab];
                                     let _ = send_tui_queued_input(
                                         &mut tab.app,
                                         &tab.queue_tx,
-                                        remote,
                                         QueueInputMode::FollowUp,
                                         prompt.to_owned(),
                                         prompt.to_owned(),
@@ -2443,23 +1759,16 @@ async fn run_with_args(
                                             .to_owned();
                                 }
                                 tabs[active_tab].app.follow_output();
-                            } else if matches!(mode, SessionMode::Remote(_))
-                                && let Some(error) = remote_prompt_size_error(
-                                    prompt,
-                                    &tabs[active_tab].app.pending_images,
-                                )
-                            {
+                            } else if let Some(error) = remote_prompt_size_error(
+                                prompt,
+                                &tabs[active_tab].app.pending_images,
+                            ) {
                                 tabs[active_tab].app.status = error;
                                 tabs[active_tab].app.follow_output();
                             } else {
                                 let tab = &mut tabs[active_tab];
                                 let pending_images = tab.app.pending_images.clone();
-                                if start_prompt(
-                                    tab,
-                                    matches!(mode, SessionMode::Remote(_)),
-                                    prompt,
-                                    pending_images,
-                                ) {
+                                if start_prompt(tab, prompt, pending_images) {
                                     tab.app.pending_images.clear();
                                     tab.app.pending_image_source_bytes = 0;
                                     tab.app.clear_prompt_text();
@@ -2526,16 +1835,10 @@ async fn run_with_args(
                                     "Message-only guest · cancellation is disabled".to_owned();
                             } else if !host_tasks::cancel_managed_task(tab, mode, &event_tx) {
                                 if tab.app.bash_running {
-                                    let sent = match mode {
-                                        SessionMode::Local(_) => {
-                                            tab.bash_control.abort_bash();
-                                            true
-                                        }
-                                        SessionMode::Remote(_) => tab
-                                            .setting_tx
-                                            .send(SessionSettingRequest::AbortBash)
-                                            .is_ok(),
-                                    };
+                                    let sent = tab
+                                        .setting_tx
+                                        .send(SessionSettingRequest::AbortBash)
+                                        .is_ok();
                                     tab.app.status = if sent {
                                         "Interrupting command · Ctrl+C again to exit".to_owned()
                                     } else {
@@ -2727,64 +2030,42 @@ async fn run_with_args(
                             }
                         }
                         Action::SaveRemoteProjectPluginTrust(update) => {
-                            if let SessionMode::Remote(remote) = &*mode {
-                                request_remote_project_plugin_trust(
+                            request_remote_project_plugin_trust(
+                                &mut tabs[active_tab],
+                                &mode.peer,
+                                Some(update),
+                                &event_tx,
+                            );
+                        }
+                        Action::RenameSession { session_id, name } => {
+                            request_remote_saved_session_mutation(
+                                &mut tabs[active_tab],
+                                &mode.peer,
+                                session_id,
+                                SavedSessionMutation::Rename(name),
+                                &event_tx,
+                            );
+                        }
+                        Action::DeleteSession(session_id) => {
+                            let id = session_id.to_string();
+                            if tabs
+                                .iter()
+                                .any(|tab| tab.is_remote_session(mode.host.as_deref(), &id))
+                            {
+                                report_resume_error(
+                                    &mut tabs[active_tab].app,
+                                    "Close the session's tab before deleting it",
+                                );
+                            } else {
+                                request_remote_saved_session_mutation(
                                     &mut tabs[active_tab],
-                                    &remote.peer,
-                                    Some(update),
+                                    &mode.peer,
+                                    session_id,
+                                    SavedSessionMutation::Delete,
                                     &event_tx,
                                 );
                             }
                         }
-                        Action::RenameSession { session_id, name } => match &*mode {
-                            SessionMode::Local(local) => rename_picked_session(
-                                &mut tabs,
-                                active_tab,
-                                &local.settings.store,
-                                session_id,
-                                &name,
-                            ),
-                            SessionMode::Remote(remote) => request_remote_saved_session_mutation(
-                                &mut tabs[active_tab],
-                                &remote.peer,
-                                session_id,
-                                SavedSessionMutation::Rename(name),
-                                &event_tx,
-                            ),
-                        },
-                        Action::DeleteSession(session_id) => match &*mode {
-                            SessionMode::Local(local) => {
-                                let result = local
-                                    .delete_session(&tabs, session_id)
-                                    .map_err(|error| format!("{error:#}"));
-                                finish_saved_session_mutation(
-                                    &mut tabs[active_tab].app,
-                                    session_id,
-                                    SavedSessionMutation::Delete,
-                                    result,
-                                );
-                            }
-                            SessionMode::Remote(remote) => {
-                                let id = session_id.to_string();
-                                if tabs
-                                    .iter()
-                                    .any(|tab| tab.is_remote_session(remote.host.as_deref(), &id))
-                                {
-                                    report_resume_error(
-                                        &mut tabs[active_tab].app,
-                                        "Close the session's tab before deleting it",
-                                    );
-                                } else {
-                                    request_remote_saved_session_mutation(
-                                        &mut tabs[active_tab],
-                                        &remote.peer,
-                                        session_id,
-                                        SavedSessionMutation::Delete,
-                                        &event_tx,
-                                    );
-                                }
-                            }
-                        },
                         Action::SetTreeLabel { target, label } => {
                             if tabs[active_tab]
                                 .setting_tx
@@ -2847,37 +2128,18 @@ async fn run_with_args(
                             }
                         }
                         Action::OpenTree => {
-                            let session_id = tabs[active_tab].session_id;
-                            let tab_id = tabs[active_tab].id;
-                            match &*mode {
-                                SessionMode::Local(_) => {
-                                    let reader = tabs[active_tab].session_reader.clone();
-                                    request_branch_tree(
-                                        &mut tabs[active_tab].app,
-                                        tab_id,
-                                        reader,
-                                        session_id,
-                                        &event_tx,
-                                    );
-                                }
-                                SessionMode::Remote(_) => {
-                                    if tabs[active_tab]
-                                        .setting_tx
-                                        .send(SessionSettingRequest::LoadTree)
-                                        .is_ok()
-                                    {
-                                        tabs[active_tab].app.status =
-                                            "Loading remote session tree…".to_owned();
-                                    } else {
-                                        tabs[active_tab].app.status =
-                                            "Remote session unavailable · tree was not requested"
-                                                .to_owned();
-                                    }
-                                }
-                            }
+                            tabs[active_tab].app.status = if tabs[active_tab]
+                                .setting_tx
+                                .send(SessionSettingRequest::LoadTree)
+                                .is_ok()
+                            {
+                                "Loading session tree…".to_owned()
+                            } else {
+                                "Session unavailable · tree was not requested".to_owned()
+                            };
                         }
                         Action::OpenFork => {
-                            handle_tui_fork_command(&mut tabs[active_tab], &event_tx, "/fork");
+                            handle_tui_fork_command(&mut tabs[active_tab], "/fork");
                         }
                         Action::OpenResume => {
                             let tab = &tabs[active_tab];
@@ -2890,15 +2152,11 @@ async fn run_with_args(
                             handle_tui_resume_command(
                                 &mut tabs[active_tab].app,
                                 tab_id,
-                                match &*mode {
-                                    SessionMode::Local(local) => {
-                                        ResumeListSource::Local(&local.settings.store)
-                                    }
-                                    SessionMode::Remote(remote) => {
-                                        ResumeListSource::Remote(&remote.peer, workspace.as_deref())
-                                    }
+                                ResumeListSource {
+                                    peer: &mode.peer,
+                                    workspace: workspace.as_deref(),
+                                    current_dir,
                                 },
-                                current_dir,
                                 session_id,
                                 &event_tx,
                                 "/resume",
@@ -2971,11 +2229,10 @@ async fn run_with_args(
                             };
                         }
                         Action::SaveCompactionThreshold(percent) => {
-                            save_compaction_threshold(&mut tabs, active_tab, mode, percent);
+                            save_compaction_threshold(&mut tabs, active_tab, percent);
                         }
                         Action::Settings(row) => {
                             let setting_tx = tabs[active_tab].setting_tx.clone();
-                            let queue_control = tabs[active_tab].queue_control.clone();
                             match row {
                                 SettingsRow::Model => {
                                     open_model_picker(&mut tabs[active_tab].app);
@@ -3149,7 +2406,6 @@ async fn run_with_args(
                                     let value = next_queue_mode(tabs[active_tab].app.steering_mode);
                                     handle_tui_queue_mode_command(
                                         &mut tabs[active_tab].app,
-                                        queue_control.as_ref(),
                                         &setting_tx,
                                         QueueInputMode::Steer,
                                         value,
@@ -3160,7 +2416,6 @@ async fn run_with_args(
                                         next_queue_mode(tabs[active_tab].app.follow_up_mode);
                                     handle_tui_queue_mode_command(
                                         &mut tabs[active_tab].app,
-                                        queue_control.as_ref(),
                                         &setting_tx,
                                         QueueInputMode::FollowUp,
                                         value,
@@ -3169,8 +2424,7 @@ async fn run_with_args(
                                 SettingsRow::Transport => {
                                     let value =
                                         next_transport(tabs[active_tab].app.preferred_transport);
-                                    let local_session =
-                                        tabs[active_tab].remote_session_id.is_none();
+                                    let local_session = tabs[active_tab].app.local_core;
                                     set_preferred_transport(
                                         &mut tabs[active_tab].app,
                                         &theme::settings_path(),
@@ -3181,8 +2435,7 @@ async fn run_with_args(
                                 }
                                 SettingsRow::InstallTelemetry => {
                                     let value = !tabs[active_tab].app.install_telemetry;
-                                    let local_session =
-                                        tabs[active_tab].remote_session_id.is_none();
+                                    let local_session = tabs[active_tab].app.local_core;
                                     set_install_telemetry(
                                         &mut tabs[active_tab].app,
                                         &theme::settings_path(),
@@ -3414,10 +2667,7 @@ async fn run_with_args(
                                         .next_enable_skill_commands();
                                     let tab = &mut tabs[active_tab];
                                     tab.app.enable_skill_commands = value;
-                                    if let Some(resources) = tab.local_resources.as_ref() {
-                                        tab.app.prompt_resource_items =
-                                            resources.autocomplete_items(value);
-                                    }
+                                    tab.app.refresh_prompt_resource_items();
                                     tab.app.status =
                                         match preferences::set_enable_skill_commands(value) {
                                             Ok(()) => {
@@ -3460,45 +2710,26 @@ async fn run_with_args(
                                     };
                                 }
                                 SettingsRow::AutoResizeImages => {
-                                    let tab = &mut tabs[active_tab];
-                                    let app = &mut tab.app;
+                                    let app = &mut tabs[active_tab].app;
                                     let value = app_tui_preferences(app).next_auto_resize_images();
-                                    if let Some(access) = &app.remote_access {
-                                        app.status = if access.is_view_only()
-                                            || !app.remote_image_auto_resize_known
+                                    let access = app.remote_access.clone();
+                                    app.status = match access {
+                                        Some(access)
+                                            if !access.is_view_only()
+                                                && app.remote_image_auto_resize_known =>
                                         {
-                                            "Auto-resize images: unavailable".to_owned()
-                                        } else if send_image_auto_resize_request(
-                                            &setting_tx,
-                                            value,
-                                            access.session_id().is_none(),
-                                        ) {
-                                            "Updating auto-resize images…".to_owned()
-                                        } else {
-                                            "Auto-resize images: session unavailable".to_owned()
-                                        };
-                                    } else {
-                                        app.auto_resize_images = value;
-                                        let saved = preferences::set_auto_resize_images(value);
-                                        let applied =
-                                            tab.session_reader.as_ref().is_some_and(|reader| {
-                                                reader.image_auto_resize().set(value, false).is_ok()
-                                            });
-                                        app.status = match (saved, applied) {
-                                            (Ok(()), true) => {
-                                                format!("Auto-resize images: {}", bool_value(value))
+                                            if send_image_auto_resize_request(
+                                                &setting_tx,
+                                                value,
+                                                access.session_id().is_none(),
+                                            ) {
+                                                "Updating auto-resize images…".to_owned()
+                                            } else {
+                                                "Auto-resize images: session unavailable".to_owned()
                                             }
-                                            (Ok(()), false) => format!(
-                                                "Auto-resize images: {} · session unavailable",
-                                                bool_value(value)
-                                            ),
-                                            (Err(error), _) => format!(
-                                                "Auto-resize images: {} · could not save: {}",
-                                                bool_value(value),
-                                                sanitize_terminal_text(&format!("{error:#}"))
-                                            ),
-                                        };
-                                    }
+                                        }
+                                        _ => "Auto-resize images: unavailable".to_owned(),
+                                    };
                                 }
                                 SettingsRow::BlockImages => {
                                     let value = app_tui_preferences(&tabs[active_tab].app)
@@ -3650,7 +2881,7 @@ async fn run_with_args(
                             select_tui_model(&mut tabs[active_tab].app, &setting_tx, &value, speed);
                         }
                         Action::SaveRoleModel(model) => {
-                            role_models::save(mode, &mut tabs, active_tab, model);
+                            role_models::save(&mut tabs, active_tab, model);
                         }
                         Action::PasteClipboard => {
                             let tab_id = tabs[active_tab].id;
@@ -3687,19 +2918,11 @@ async fn run_with_args(
                         }
                         Action::QueueSteer => {
                             let queue_tx = tabs[active_tab].queue_tx.clone();
-                            queue_steer_prompt(
-                                &mut tabs[active_tab].app,
-                                &queue_tx,
-                                matches!(mode, SessionMode::Remote(_)),
-                            );
+                            queue_steer_prompt(&mut tabs[active_tab].app, &queue_tx);
                         }
                         Action::QueueFollowUp => {
                             let queue_tx = tabs[active_tab].queue_tx.clone();
-                            queue_follow_up_prompt(
-                                &mut tabs[active_tab].app,
-                                &queue_tx,
-                                matches!(mode, SessionMode::Remote(_)),
-                            );
+                            queue_follow_up_prompt(&mut tabs[active_tab].app, &queue_tx);
                         }
                         Action::Dequeue => {
                             let tab = &mut tabs[active_tab];
@@ -3737,39 +2960,29 @@ async fn run_with_args(
                         Action::CollapseFocusedToolDetail => {
                             tabs[active_tab].app.set_focused_tool_detail_expanded(false);
                         }
-                        Action::ToggleAccess => match &*mode {
-                            SessionMode::Remote(remote) => {
-                                let session_id = tabs[active_tab]
-                                    .remote_session_id
-                                    .clone()
-                                    .context("remote tab has no session ID")?;
-                                let panel = open_access_panel(
-                                    &remote.peer,
-                                    remote.access.clone(),
-                                    session_id,
-                                    tabs[active_tab].app.participants.clone(),
-                                )
-                                .await;
-                                tabs[active_tab].app.access_panel = Some(panel);
-                            }
-                            SessionMode::Local(_) => {
-                                tabs[active_tab].app.status =
-                                    "Sharing controls require --server mode".to_owned();
-                            }
-                        },
+                        Action::ToggleAccess => {
+                            let session_id = tabs[active_tab]
+                                .remote_session_id
+                                .clone()
+                                .context("the tab has no session ID")?;
+                            let panel = open_access_panel(
+                                &mode.peer,
+                                mode.access.clone(),
+                                session_id,
+                                tabs[active_tab].app.participants.clone(),
+                            )
+                            .await;
+                            tabs[active_tab].app.access_panel = Some(panel);
+                        }
                         Action::Access(access_action) => match access_action {
                             AccessAction::Close => {
                                 tabs[active_tab].app.access_panel = None;
                             }
-                            action => match &*mode {
-                                SessionMode::Remote(remote) => {
-                                    if let Some(panel) = tabs[active_tab].app.access_panel.as_mut()
-                                    {
-                                        handle_access_action(panel, action, &remote.peer).await;
-                                    }
+                            action => {
+                                if let Some(panel) = tabs[active_tab].app.access_panel.as_mut() {
+                                    handle_access_action(panel, action, &mode.peer).await;
                                 }
-                                SessionMode::Local(_) => {}
-                            },
+                            }
                         },
                         Action::ApplyScopedModels(models) => {
                             let tab = &mut tabs[active_tab];
@@ -3792,47 +3005,25 @@ async fn run_with_args(
                                 ScopedModelsSave::Clear => Vec::new(),
                                 ScopedModelsSave::Persist(models) => models,
                             };
-                            if app.remote_access.is_some() {
-                                if !app.can_save_model_scope() {
-                                    app.status = "Model scope applies to this session".to_owned();
-                                } else if tab
-                                    .setting_tx
-                                    .send(SessionSettingRequest::ScopedModels {
-                                        models,
-                                        save_default: true,
-                                    })
-                                    .is_ok()
-                                {
-                                    app.status =
-                                        "Saving model scope on the connected Core…".to_owned();
-                                } else {
-                                    app.status = "Session unavailable · model scope was not saved"
-                                        .to_owned();
-                                }
+                            if !app.can_save_model_scope() {
+                                app.status = "Model scope applies to this session".to_owned();
+                            } else if tab
+                                .setting_tx
+                                .send(SessionSettingRequest::ScopedModels {
+                                    models,
+                                    save_default: true,
+                                })
+                                .is_ok()
+                            {
+                                app.status = "Saving model scope on the Core…".to_owned();
                             } else {
-                                let result = if models.is_empty() {
-                                    vanora_core::runtime::clear_enabled_models()
-                                } else {
-                                    vanora_core::runtime::persist_enabled_models(
-                                        &vanora_core::runtime::scoped_model_patterns(&models),
-                                    )
-                                };
-                                if result.is_ok()
-                                    && let SessionMode::Local(local) = mode
-                                {
-                                    local.settings.scoped_models = models.clone();
-                                }
-                                app.handle_worker_event(UiEvent::ScopedModelsFinished {
-                                    result: result.map_err(|error| format!("{error:#}")),
-                                    saved: Some(models),
-                                });
+                                app.status =
+                                    "Session unavailable · model scope was not saved".to_owned();
                             }
                         }
-                        Action::Durable(action) => match &*mode {
-                            SessionMode::Remote(remote)
-                                if matches!(&remote.access, RemoteAccess::Owner) =>
-                            {
-                                let peer = remote.peer.clone();
+                        Action::Durable(action) => match &mode.access {
+                            RemoteAccess::Owner => {
+                                let peer = mode.peer.clone();
                                 match action {
                                     DurableAction::Refresh => request_durable_tasks(
                                         peer,
@@ -4022,7 +3213,7 @@ async fn run_with_args(
                                 .is_some_and(|(start, end)| (start..=end).contains(&mouse.column))
                         {
                             let tab = &mut tabs[active_tab];
-                            history_search::open(tab, Some(hosts.mode(tab)), &event_tx, "");
+                            history_search::open(tab, hosts.mode(tab), &event_tx, "");
                         } else if mouse.row == last_rows.tab_strip_row
                             && last_rows
                                 .new_tab
@@ -4265,9 +3456,7 @@ async fn run_with_args(
             changed = true;
         }
         // The open agent page reads what its agent did while the agent works.
-        if sync_agent_requests(&mut tabs[active_tab]) {
-            changed = true;
-        }
+        sync_agent_requests(&mut tabs[active_tab]);
         if changed {
             dirty = true;
         }
@@ -4452,34 +3641,16 @@ async fn run_with_args(
             event = event_rx.recv() => {
                 if let Some((tab_id, event)) = event {
                     sync_clipboard_tab(&mut tabs, active_tab, &mut clipboard_tab_id);
-                    if let UiEvent::TabResumed { result, .. } = event {
-                        place_loaded_resume(
-                            &mut tabs,
-                            &mut active_tab,
-                            &mut next_tab_id,
-                            hosts.primary(),
-                            &event_tx,
-                            tab_id,
-                            *result,
-                        );
-                    } else if let UiEvent::HostTask(next) = event {
+                    if let UiEvent::HostTask(next) = event {
                         host_tasks::receive(tab_id, *next, &mut tabs, &hosts, &event_tx);
                     } else if let UiEvent::RemoteTabReady { result } = event {
                         place_remote_tab(&mut tabs, &mut active_tab, tab_id, *result, &event_tx);
                     } else if let UiEvent::HostDirectory(update) = event {
                         hosts.update_directory(tab_id, *update, &mut tabs);
+                    } else if let UiEvent::SharedCorePeerChanged(peer) = event {
+                        hosts.set_shared_core_peer(peer);
                     } else if let UiEvent::HostTabOpened { name, path, result } = event {
                         hosts.finish_open((name, path), tab_id, *result, &mut tabs, &mut active_tab, &event_tx);
-                    } else if let UiEvent::BranchedTabReady { result, .. } = event {
-                        place_branched_tab(
-                            &mut tabs,
-                            &mut active_tab,
-                            &mut next_tab_id,
-                            hosts.primary(),
-                            &event_tx,
-                            tab_id,
-                            *result,
-                        );
                     } else if let UiEvent::Interaction(request) = event {
                         let is_background_tab =
                             tabs.get(active_tab).is_none_or(|active| active.id != tab_id);
@@ -4491,7 +3662,6 @@ async fn run_with_args(
                                 tab_id,
                                 UiEvent::Interaction(request),
                                 is_background_tab || !terminal_io.is_terminal_focused(),
-                                &event_tx,
                             );
                         }
                     } else {
@@ -4502,7 +3672,6 @@ async fn run_with_args(
                             tab_id,
                             event,
                             is_background_tab || !terminal_io.is_terminal_focused(),
-                            &event_tx,
                         );
                     }
                     dirty = true;
@@ -4540,6 +3709,11 @@ async fn run_with_args(
     for tab in tabs {
         shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
     }
+    // A Core this process hosts stops after its clients, so its session workers
+    // save what the closed tabs left them.
+    if let Some(core) = embedded_core.take() {
+        core.shutdown().await;
+    }
     // The screen is restored and every tab had its grace window, so leave now instead of dropping
     // the runtime: a sandboxed `!` command runs in a blocking task the runtime cannot cancel, and
     // dropping it would keep the process alive until that command finishes.
@@ -4562,10 +3736,11 @@ fn resume_argv_for_tab(args: &Args, tab: &Tab) -> Option<Vec<String>> {
         argv.push("--keybindings".to_owned());
         argv.push(keybindings.to_string_lossy().into_owned());
     }
-    if let Some(remote_id) = tab.remote_session_id.as_deref() {
-        if args.daemon && tab.host.is_none() {
-            argv.push("--daemon".to_owned());
-        } else if let Some(host) = tab.host.as_deref().or(args.host.as_deref()) {
+    // A conversation on another Core reopens through that Core.
+    if let Some(remote_id) = tab.remote_session_id.as_deref()
+        && (tab.host.is_some() || args.host.is_some() || args.server.is_some())
+    {
+        if let Some(host) = tab.host.as_deref().or(args.host.as_deref()) {
             argv.push("--host".to_owned());
             argv.push(host.to_owned());
         } else {
@@ -4578,11 +3753,18 @@ fn resume_argv_for_tab(args: &Args, tab: &Tab) -> Option<Vec<String>> {
         return Some(argv);
     }
 
+    // A conversation on this machine's Core reopens with the options that
+    // started this terminal.
     let session_id = tab.session_id?;
+    if args.no_daemon {
+        argv.push("--no-daemon".to_owned());
+    } else if args.daemon {
+        argv.push("--daemon".to_owned());
+    }
     if let Some(tool_dir) = args
         .tool_dir
         .as_deref()
-        .or_else(|| tab.local_resources.as_ref().map(|r| r.directory.as_path()))
+        .or(tab.autocomplete_root.as_deref())
     {
         argv.push("--tool-dir".to_owned());
         argv.push(tool_dir.to_string_lossy().into_owned());

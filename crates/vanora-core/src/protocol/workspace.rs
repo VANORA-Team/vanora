@@ -31,6 +31,17 @@ pub struct WorkspacePathRequest {
     pub path: String,
 }
 
+/// `POST /v2/workspaces/sessions`: open a conversation in a folder.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WorkspaceSessionRequest {
+    pub path: String,
+    /// The `vanora serve` options that configure this conversation as they
+    /// would configure a whole Core, such as `--api-key` or `--plugin`. Only
+    /// the owner may send them; an empty list opens an ordinary conversation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch: Vec<String>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct WorkspaceTrustUpdate {
     pub path: String,

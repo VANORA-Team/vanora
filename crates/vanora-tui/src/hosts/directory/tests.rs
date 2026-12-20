@@ -14,13 +14,14 @@ fn fixture(profiles: HostProfiles) -> (Hosts, Tab) {
     init_test_theme();
     let mut tab = test_tab(1, "Current session", RunState::Editing);
     tab.host = Some("origin".into());
-    let mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+    let mode = RemoteSessionMode {
         host: tab.host.clone(),
         peer: RemotePeer::new("http://127.0.0.1:7717", "fixture").unwrap(),
         access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: tab.app.keymap.clone(),
-    }));
+        local: None,
+    };
     (Hosts::new(profiles, &tab, mode), tab)
 }
 

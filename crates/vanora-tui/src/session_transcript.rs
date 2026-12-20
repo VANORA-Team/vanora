@@ -17,33 +17,23 @@ pub(crate) fn displayed_tool(name: &str, input: Value) -> (String, Value) {
     (name.to_owned(), input)
 }
 
-pub(crate) fn transcript_from_session(
-    store: &vanora_core::runtime::SessionStore,
-    id: vanora_core::runtime::SessionId,
-) -> Result<Transcript> {
-    let snapshot = store.load(id)?;
-    transcript_from_snapshot(&snapshot)
-}
-
-/// The text of every user message on the active branch, oldest first. Pi fills the editor history
-/// from the rendered user messages when it restores a session, so Up walks the sent messages of
-/// the session, not only the ones submitted in this process. Skill invocations are skipped: their
-/// body is a system payload, not a message the user typed.
-pub(crate) fn user_prompts_from_snapshot(
-    snapshot: &vanora_core::runtime::SessionSnapshot,
-) -> Result<Vec<String>> {
+/// The text of every user message in `messages`, the active branch's message records oldest
+/// first. Pi fills the editor history from the rendered user messages when it restores a
+/// session, so Up walks the sent messages of the session, not only the ones submitted in this
+/// process. Skill invocations are skipped: their body is a system payload, not a message the
+/// user typed.
+pub(crate) fn user_prompts_from_messages<'a>(
+    messages: impl IntoIterator<Item = &'a serde_json::Value>,
+) -> Vec<String> {
     let mut prompts = Vec::new();
-    for entry in snapshot.active_branch()? {
-        if entry.kind != "message" {
-            continue;
-        }
-        let Some(kind) = entry.data.get("type").and_then(serde_json::Value::as_str) else {
+    for message in messages {
+        let Some(kind) = message.get("type").and_then(serde_json::Value::as_str) else {
             continue;
         };
         if !matches!(kind, "user" | "user_with_images" | "user_at") {
             continue;
         }
-        let payload = entry.data.get("payload");
+        let payload = message.get("payload");
         let text = payload
             .and_then(serde_json::Value::as_str)
             .or_else(|| {
@@ -58,13 +48,7 @@ pub(crate) fn user_prompts_from_snapshot(
         }
         prompts.push(text);
     }
-    Ok(prompts)
-}
-
-pub(crate) fn transcript_from_snapshot(
-    snapshot: &vanora_core::runtime::SessionSnapshot,
-) -> Result<Transcript> {
-    Ok(transcript_from_entries(snapshot.active_branch()?, None).0)
+    prompts
 }
 
 /// The transcript of `entries`, a branch in order, laid out the way a resumed session shows it,

@@ -1,13 +1,10 @@
 //! `/login` and `/logout` commands, provider/account pickers, masked API-key input, and the
-//! background login worker that talks to `vanora_core`.
+//! background worker that runs sign-in on the tab's Core, which keeps the credentials.
 
 use std::{
     collections::BTreeSet,
     future::Future,
-    sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex, PoisonError},
 };
 
 use anyhow::{Result, bail};
@@ -21,17 +18,15 @@ use unicode_segmentation::UnicodeSegmentation;
 use vanora_core::protocol::provider_auth::ProviderAuthEvent;
 use vanora_core::remote::{RemoteModel, RemotePeer};
 use vanora_core::runtime::{
-    CancellationToken, LoginAuthType, LoginInteraction, LoginNotice, LoginOptions, LoginOutcome,
-    LoginPrompt, LoginProviderInfo, ModelRecord, login_device_id, login_provider_models,
-    login_provider_name, login_providers, match_login_provider, perform_login,
-    remove_provider_credential,
+    CancellationToken, LoginAuthType, LoginNotice, LoginOutcome, LoginPrompt, LoginProviderInfo,
+    VanoraSettings, login_provider_name, login_providers, match_login_provider,
 };
 
 use super::{
     App, PickerMouseHits, PickerMouseTarget, PromptAutocompleteItem, RemoteModelCatalog,
-    ScopedModelOption, clear_submitted_command, input::LineEditor, input::autocomplete_fuzzy_score,
-    keymap, normalize_bracketed_paste, remote_model_catalog, sanitize_single_line,
-    sanitize_terminal_text, widgets::text,
+    clear_submitted_command, input::LineEditor, input::autocomplete_fuzzy_score, keymap,
+    normalize_bracketed_paste, remote_model_catalog, sanitize_single_line, sanitize_terminal_text,
+    widgets::text,
 };
 
 const MAX_NOTICE_LINES: usize = 12;
@@ -142,7 +137,7 @@ struct ActivePrompt {
 enum LoginEvent {
     Prompt { id: u64, prompt: LoginPrompt },
     Notice(LoginNotice),
-    Finished(Box<LoginCompletion>),
+    Failed(String),
     Catalog(CatalogAction, Result<Vec<LoginProviderInfo>>),
     LoggedOut(Result<bool>, Option<Vec<RemoteModel>>),
     RemoteLoggedIn(LoginOutcome, Result<Vec<RemoteModel>>),
@@ -163,13 +158,6 @@ impl NoticeLine {
             url: None,
         }
     }
-}
-
-struct LoginCompletion {
-    outcome: Option<LoginOutcome>,
-    models: Vec<ModelRecord>,
-    error: Option<String>,
-    refresh_error: Option<String>,
 }
 
 struct LoginInput {
@@ -201,8 +189,7 @@ pub(super) fn handle_login_command(app: &mut App, prompt: &str) -> bool {
 
 pub(super) fn credential_command_ready(app: &mut App, prompt: &str) -> bool {
     clear_submitted_command(app, prompt);
-    if app.remote_access.is_some() && app.remote_provider_auth.is_none() {
-        app.status = "Provider credentials require host access".to_owned();
+    if credential_core(app).is_none() {
         return false;
     }
     if app.login.is_some() {
@@ -262,25 +249,34 @@ pub(crate) fn blocked_status(app: &App) -> Option<crate::ProgramStatus> {
     }
 }
 
-fn load_catalog(app: &mut App, action: CatalogAction) {
-    if let Some(peer) = app
+/// The Core that keeps this tab's provider credentials. Every conversation runs on a Core, so
+/// sign-in, the credential list and sign-out all happen there; a tab without host access has
+/// none and says so.
+fn credential_core(app: &mut App) -> Option<RemotePeer> {
+    let peer = app
         .remote_provider_auth
         .as_ref()
-        .map(|auth| auth.peer.clone())
-    {
-        spawn_worker(
-            app,
-            "Core host",
-            AuthOperation::Catalog,
-            "Loading provider credentials…",
-            move |events, _, _| async move {
-                let result = peer.provider_login_catalog().await;
-                let _ = events.send(LoginEvent::Catalog(action, result));
-            },
-        );
-    } else {
-        show_catalog(app, action, login_providers(None));
+        .map(|auth| auth.peer.clone());
+    if peer.is_none() {
+        app.status = "Provider credentials require host access".to_owned();
     }
+    peer
+}
+
+fn load_catalog(app: &mut App, action: CatalogAction) {
+    let Some(peer) = credential_core(app) else {
+        return;
+    };
+    spawn_worker(
+        app,
+        "Core host",
+        AuthOperation::Catalog,
+        "Loading provider credentials…",
+        move |events, _, _| async move {
+            let result = peer.provider_login_catalog().await;
+            let _ = events.send(LoginEvent::Catalog(action, result));
+        },
+    );
 }
 
 fn show_catalog(app: &mut App, action: CatalogAction, result: Result<Vec<LoginProviderInfo>>) {
@@ -478,87 +474,41 @@ fn show_logout_picker(app: &mut App, providers: Vec<LoginProviderInfo>) {
 }
 
 fn start_login(app: &mut App, provider_id: String, auth_type: LoginAuthType) {
-    let name = sanitize_single_line(login_provider_name(&provider_id).unwrap_or(&provider_id));
-    if let Some(peer) = app
-        .remote_provider_auth
-        .as_ref()
-        .map(|auth| auth.peer.clone())
-    {
-        spawn_worker(
-            app,
-            &name,
-            AuthOperation::Login,
-            "Starting login on the Core host…",
-            move |events, inputs, _| async move {
-                if let Err(error) =
-                    run_remote_login(peer, &provider_id, auth_type, &events, inputs).await
-                {
-                    let _ = events.send(LoginEvent::Finished(Box::new(LoginCompletion {
-                        outcome: None,
-                        models: Vec::new(),
-                        error: Some(format!("{error:#}")),
-                        refresh_error: None,
-                    })));
-                }
-            },
-        );
+    let Some(peer) = credential_core(app) else {
         return;
-    }
-
-    let device_id = if provider_id == "openai" && auth_type == LoginAuthType::OAuth {
-        match login_device_id() {
-            Ok(device_id) => Some(device_id),
-            Err(error) => {
-                show_login_error(
-                    app,
-                    format!("Could not prepare the OpenAI device ID: {error:#}"),
-                );
-                return;
-            }
-        }
-    } else {
-        None
     };
+    let name = sanitize_single_line(login_provider_name(&provider_id).unwrap_or(&provider_id));
     spawn_worker(
         app,
         &name,
         AuthOperation::Login,
-        "Starting login…",
-        move |events, inputs, cancel| {
-            run_login_worker(
-                provider_id,
-                auth_type,
-                device_id,
-                events,
-                Arc::new(tokio::sync::Mutex::new(inputs)),
-                cancel,
-            )
+        "Starting login on the Core host…",
+        move |events, inputs, _| async move {
+            if let Err(error) =
+                run_remote_login(peer, &provider_id, auth_type, &events, inputs).await
+            {
+                let _ = events.send(LoginEvent::Failed(format!("{error:#}")));
+            }
         },
     );
 }
 
 pub(super) fn start_logout(app: &mut App, provider_id: String) {
+    let Some(peer) = credential_core(app) else {
+        return;
+    };
     let name = sanitize_single_line(login_provider_name(&provider_id).unwrap_or(&provider_id));
-    let peer = app
-        .remote_provider_auth
-        .as_ref()
-        .map(|auth| auth.peer.clone());
     spawn_worker(
         app,
         &name,
         AuthOperation::Logout,
         "Removing stored credentials…",
         move |events, _, _| async move {
-            let (result, models) = if let Some(peer) = peer {
-                let result = peer.logout_provider(&provider_id).await;
-                let models = if matches!(result, Ok(true)) {
-                    peer.list_models().await.ok()
-                } else {
-                    None
-                };
-                (result, models)
+            let result = peer.logout_provider(&provider_id).await;
+            let models = if matches!(result, Ok(true)) {
+                peer.list_models().await.ok()
             } else {
-                (remove_provider_credential(&provider_id).await, None)
+                None
             };
             let _ = events.send(LoginEvent::LoggedOut(result, models));
         },
@@ -636,91 +586,6 @@ async fn run_remote_login(
     }
 }
 
-async fn run_login_worker(
-    provider_id: String,
-    auth_type: LoginAuthType,
-    device_id: Option<String>,
-    events: mpsc::UnboundedSender<LoginEvent>,
-    inputs: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<LoginInput>>>,
-    cancel: CancellationToken,
-) {
-    static PROMPT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-    let prompt_events = events.clone();
-    let prompt_inputs = inputs.clone();
-    let notify_events = events.clone();
-    let interaction = LoginInteraction::new(
-        cancel,
-        move |prompt| {
-            let events = prompt_events.clone();
-            let inputs = prompt_inputs.clone();
-            let id = PROMPT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            async move {
-                events
-                    .send(LoginEvent::Prompt { id, prompt })
-                    .map_err(|_| anyhow::anyhow!("login UI closed"))?;
-                let mut inputs = inputs.lock().await;
-                loop {
-                    match inputs.recv().await {
-                        Some(LoginInput {
-                            id: answer_id,
-                            value,
-                        }) if answer_id == id => return Ok(value),
-                        Some(LoginInput { .. }) => continue,
-                        None => bail!("Login cancelled"),
-                    }
-                }
-            }
-        },
-        move |notice| {
-            let _ = notify_events.send(LoginEvent::Notice(notice));
-        },
-    );
-    let options = LoginOptions {
-        device_id,
-        open_browser: crate::hyperlinks::can_open_browser_locally(),
-        ..LoginOptions::default()
-    };
-    let result = perform_login(&provider_id, auth_type, &interaction, &options).await;
-    let completion = match result {
-        Ok(outcome) => {
-            let _ = events.send(LoginEvent::Notice(LoginNotice::progress(
-                "Refreshing the authenticated model catalog...",
-            )));
-            // The Vanora provider remembers its catalog during sign-in; refreshing it here would
-            // re-enter the catalog refresh path that calls login_provider_models.
-            if provider_id != "vanora" {
-                let _ = vanora_core::runtime::refresh_provider_model_catalog_with_diagnostics(
-                    &provider_id,
-                    None,
-                    None,
-                    std::time::Duration::from_millis(
-                        vanora_core::runtime::MODEL_CATALOG_REFRESH_TIMEOUT_MS,
-                    ),
-                    |warning| log::warn!("vanora: {warning}"),
-                )
-                .await;
-            }
-            let (models, refresh_error) = match login_provider_models(&provider_id).await {
-                Ok(models) => (models, None),
-                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
-            };
-            LoginCompletion {
-                outcome: Some(outcome),
-                models,
-                error: None,
-                refresh_error,
-            }
-        }
-        Err(error) => LoginCompletion {
-            outcome: None,
-            models: Vec::new(),
-            error: Some(format!("{error:#}")),
-            refresh_error: None,
-        },
-    };
-    let _ = events.send(LoginEvent::Finished(Box::new(completion)));
-}
-
 /// Drain login events. Called once per TUI loop iteration.
 pub(super) fn poll(app: &mut App) {
     apply_remote_model_catalog(app);
@@ -790,23 +655,20 @@ pub(super) fn poll(app: &mut App) {
                     finish_remote_login(app, outcome, models);
                     break;
                 }
-                Ok(LoginEvent::Finished(completion)) => {
+                Ok(LoginEvent::Failed(error)) => {
                     keep = false;
-                    finish(app, &login.provider, *completion);
+                    show_login_error(app, format!("Login to {} failed: {error}", login.provider));
                     break;
                 }
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     keep = false;
-                    finish(
+                    show_login_error(
                         app,
-                        &login.provider,
-                        LoginCompletion {
-                            outcome: None,
-                            models: Vec::new(),
-                            error: Some("login worker stopped unexpectedly".to_owned()),
-                            refresh_error: None,
-                        },
+                        format!(
+                            "Login to {} failed: login worker stopped unexpectedly",
+                            login.provider
+                        ),
                     );
                     break;
                 }
@@ -846,8 +708,17 @@ fn finish_remote_login(app: &mut App, outcome: LoginOutcome, models: Result<Vec<
     };
     app.status = match models {
         Ok(models) => {
+            // A conversation on this machine's Core takes the default the user saved, as every
+            // session the Core opens after the sign-in does.
+            let saved_default = app
+                .workspace_root
+                .as_deref()
+                .filter(|_| app.local_core)
+                .and_then(crate::tabs::local_settings)
+                .and_then(|settings| saved_default_model(&settings, &outcome.provider_id));
             let selected = login_model_after_auth(
                 app.current_model_value.as_deref(),
+                saved_default.as_deref(),
                 &outcome.provider_id,
                 models
                     .iter()
@@ -868,6 +739,7 @@ fn finish_remote_login(app: &mut App, outcome: LoginOutcome, models: Result<Vec<
             // authenticated provider still has to adopt the new credential.
             if let Some(model) = login_model_after_auth(
                 app.current_model_value.as_deref(),
+                None,
                 &outcome.provider_id,
                 std::iter::empty(),
             ) {
@@ -887,9 +759,11 @@ fn finish_remote_login(app: &mut App, outcome: LoginOutcome, models: Result<Vec<
 ///
 /// Keep the model the session already uses when it belongs to that provider so
 /// a re-login refreshes its credential without changing the user's selection.
-/// Otherwise take the first model the refreshed catalog lists for the provider.
+/// Otherwise take `preferred` when the refreshed catalog lists it, and the first
+/// model the catalog lists for the provider when it does not.
 fn login_model_after_auth<'a>(
     current: Option<&str>,
+    preferred: Option<&str>,
     provider_id: &str,
     models: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) -> Option<String> {
@@ -900,81 +774,37 @@ fn login_model_after_auth<'a>(
     {
         return Some(current.to_owned());
     }
-    models
-        .into_iter()
-        .find(|(provider, model)| *provider == provider_id && !model.is_empty())
-        .map(|(provider, model)| format!("{provider}/{model}"))
+    let mut first = None;
+    for (provider, model) in models {
+        if provider != provider_id || model.is_empty() {
+            continue;
+        }
+        let value = format!("{provider}/{model}");
+        if preferred == Some(value.as_str()) {
+            return Some(value);
+        }
+        first.get_or_insert(value);
+    }
+    first
 }
 
-/// Add the just-refreshed provider models to the pickers that list them.
-fn merge_login_models(app: &mut App, provider_id: &str, models: &[ModelRecord]) {
-    for model in models.iter().filter(|model| model.provider == provider_id) {
-        let item = PromptAutocompleteItem::from(model);
-        if let Some(existing) = app
-            .model_autocomplete_items
-            .iter_mut()
-            .find(|candidate| candidate.value == item.value)
-        {
-            *existing = item;
-        } else {
-            app.model_autocomplete_items.push(item);
-        }
-        if !app
-            .scoped_model_options
-            .iter()
-            .any(|option| option.provider == model.provider && option.model_id == model.id)
-        {
-            app.scoped_model_options
-                .push(ScopedModelOption::from(model));
-        }
+/// The `provider/model` value the saved default names for `provider_id`, read as the Core reads
+/// it for a new session: a qualified value, or a bare model ID of the saved default provider.
+fn saved_default_model(settings: &VanoraSettings, provider_id: &str) -> Option<String> {
+    let value = settings.default_model.as_deref()?;
+    if value
+        .split_once('/')
+        .is_some_and(|(provider, _)| provider == provider_id)
+    {
+        return Some(value.to_owned());
     }
+    (settings.default_provider.as_deref() == Some(provider_id))
+        .then(|| format!("{provider_id}/{value}"))
 }
 
 fn show_login_error(app: &mut App, message: String) {
     app.status.clear();
     app.append_transcript_notice("error", message);
-}
-
-fn finish(app: &mut App, provider: &str, completion: LoginCompletion) {
-    if let Some(error) = completion.error {
-        show_login_error(app, format!("Login to {provider} failed: {error}"));
-        return;
-    }
-    let Some(outcome) = completion.outcome else {
-        show_login_error(app, "Login finished without a credential".to_owned());
-        return;
-    };
-    let selected = login_model_after_auth(
-        app.current_model_value.as_deref(),
-        &outcome.provider_id,
-        completion
-            .models
-            .iter()
-            .map(|model| (model.provider.as_str(), model.id.as_str())),
-    );
-    if let Some(model) = selected {
-        app.pending_login_model = Some(model);
-    }
-    merge_login_models(app, &outcome.provider_id, &completion.models);
-    let auth = match outcome.auth_type {
-        LoginAuthType::OAuth => "account",
-        LoginAuthType::ApiKey => "API key",
-    };
-    let mut status = format!(
-        "Logged in to {} with an {auth} · {} model(s) available",
-        outcome.provider_name,
-        completion.models.len()
-    );
-    if let Some(model) = completion.models.first() {
-        status.push_str(&format!(" · {}", sanitize_single_line(&model.id)));
-    }
-    if let Some(error) = completion.refresh_error {
-        app.append_transcript_notice(
-            "warning",
-            format!("Model catalog refresh after login failed: {error}"),
-        );
-    }
-    app.status = status;
 }
 
 fn push_notice(notices: &mut Vec<NoticeLine>, sign_in: &mut Option<SignIn>, notice: LoginNotice) {
@@ -2215,6 +2045,12 @@ fn status_label(provider: &LoginProviderInfo) -> String {
     }
 }
 
+/// Opens the provider search of `/logout` as a Core with no stored credentials answers it.
+#[cfg(test)]
+pub(super) fn open_test_provider_panel(app: &mut App) {
+    show_logout_picker(app, Vec::new());
+}
+
 /// Opens a login panel with a fixed set of auth options, so a test can cover the panel without
 /// reading the stored credentials of the machine it runs on.
 #[cfg(test)]
@@ -2354,15 +2190,44 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn bare_logout_opens_the_picker_and_named_logout_stays_with_commands() {
+    #[tokio::test]
+    async fn bare_logout_opens_the_picker_and_named_logout_stays_with_commands() {
         init_theme();
         let mut app = App::new("OpenAI", None, "gpt", String::new(), None);
+        app.remote_access = Some(vanora_core::remote::RemoteAccess::Owner);
+        app.remote_provider_auth = Some(RemoteProviderAuth::new(
+            RemotePeer::new("http://127.0.0.1:1", "test-owner").unwrap(),
+            Default::default(),
+            Default::default(),
+        ));
         assert!(!handle_login_command(&mut app, "/logout openai"));
         assert!(!handle_login_command(&mut app, "/logouts"));
         assert!(app.login.is_none());
 
+        // The bare command asks the Core for the credentials it keeps...
         assert!(handle_login_command(&mut app, "  /logout  "));
+        assert!(matches!(
+            app.login
+                .as_ref()
+                .and_then(|login| login.worker.as_ref())
+                .map(|worker| worker.operation),
+            Some(AuthOperation::Catalog)
+        ));
+        // ...and its answer lists the stored ones for removal.
+        app.login = None;
+        spawn_worker(
+            &mut app,
+            "Core host",
+            AuthOperation::Catalog,
+            "Loading provider credentials…",
+            |events, _, _| async move {
+                let providers = login_providers(None);
+                let _ = events.send(LoginEvent::Catalog(CatalogAction::Logout, providers));
+            },
+        );
+        let worker = app.login.as_mut().unwrap().worker.as_mut().unwrap();
+        (&mut worker.task).await.unwrap();
+        poll(&mut app);
         let Some(LoginUi {
             phase: Phase::Providers { mode, items, .. },
             ..
@@ -2436,12 +2301,7 @@ mod tests {
             "Starting login…",
             |events, _, _| async move {
                 let error = "decode Vanora API /v1/config response: error decoding response body";
-                let _ = events.send(LoginEvent::Finished(Box::new(LoginCompletion {
-                    outcome: None,
-                    models: Vec::new(),
-                    error: Some(error.to_owned()),
-                    refresh_error: None,
-                })));
+                let _ = events.send(LoginEvent::Failed(error.to_owned()));
             },
         );
         let worker = app.login.as_mut().unwrap().worker.as_mut().unwrap();

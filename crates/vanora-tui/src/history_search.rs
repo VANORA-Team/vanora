@@ -428,10 +428,11 @@ impl Browser {
 
 /// Whether the active tab can search saved sessions on its Core.
 pub(crate) fn available(tab: &Tab) -> bool {
-    match &tab.app.remote_access {
-        Some(access) => access.session_id().is_none() && tab.remote_session_id.is_some(),
-        None => tab.session_store.is_some() && tab.app.workspace_root.is_some(),
-    }
+    tab.app
+        .remote_access
+        .as_ref()
+        .is_some_and(|access| access.session_id().is_none())
+        && tab.remote_session_id.is_some()
 }
 
 /// History search stays on the session tab while a sibling agent tab is selected.
@@ -444,7 +445,7 @@ pub(crate) fn visible(app: &App) -> Option<&Browser> {
 /// Open the history search over the tab, searching a non-empty query immediately.
 pub(crate) fn open(
     tab: &mut Tab,
-    mode: Option<&SessionMode>,
+    remote: &SessionMode,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     query: &str,
 ) {
@@ -455,16 +456,19 @@ pub(crate) fn open(
     let ready = move || {
         let _ = event_tx.send((tab_id, UiEvent::HistorySearchReady));
     };
-    let browser = if let (Some(SessionMode::Remote(remote)), Some(session_id)) =
-        (mode, &tab.remote_session_id)
-    {
-        let scope = tab.host.as_deref().unwrap_or("Core host").to_owned();
-        Browser::remote(remote.peer.clone(), session_id.clone(), scope, ready)
-    } else if let (Some(store), Some(directory)) = (&tab.session_store, &tab.app.workspace_root) {
-        Browser::new(store.clone(), directory.clone(), ready)
-    } else {
+    let Some(session_id) = &tab.remote_session_id else {
         return;
     };
+    let scope = tab
+        .host
+        .as_deref()
+        .unwrap_or(if remote.local.is_some() {
+            "this computer"
+        } else {
+            "Core host"
+        })
+        .to_owned();
+    let browser = Browser::remote(remote.peer.clone(), session_id.clone(), scope, ready);
     match browser {
         Ok(mut browser) => {
             tab.app.blur_agents();
@@ -498,9 +502,9 @@ pub(crate) fn handle_command(
 ) -> bool {
     clear_submitted_command(&mut tab.app, prompt);
     if available(tab) {
-        open(tab, Some(mode), event_tx, query);
+        open(tab, mode, event_tx, query);
     } else {
-        tab.app.status = "History search requires a saved-session store or host access".to_owned();
+        tab.app.status = "History search requires host access".to_owned();
     }
     true
 }

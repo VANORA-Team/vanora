@@ -10,7 +10,6 @@ fn remote_copy_reads_the_core_even_when_a_reply_is_cached() {
     app.last_assistant_text = Some("A reply from the previous branch".to_owned());
     assert!(handle_tui_copy_command(
         &mut app,
-        None,
         Some(&setting_tx),
         "/copy",
         4,
@@ -84,7 +83,7 @@ fn rpc_prompt_command_metadata_maps_templates_and_skills() {
             {"name": "", "description": "ignored", "source": "prompt"}
         ]
     });
-    let items = prompt_resource_commands_from_rpc_metadata(&metadata);
+    let items = prompt_resource_commands_from_rpc_metadata(&metadata, true);
     assert_eq!(items.len(), 2);
     assert_eq!(items[0].value, "plan");
     assert_eq!(items[1].value, "skill:review");
@@ -104,13 +103,7 @@ async fn shutdown_tab_detaches_a_worker_that_is_still_busy() {
         app: test_app(),
         autocomplete_root: None,
         git_branch: None,
-        session_reader: None,
-        session_name_control: None,
-        local_resources: None,
-        session_store: None,
         session_id: None,
-        bash_control: BashControlHandle::default(),
-        queue_control: None,
         host: None,
         remote_session_id: None,
         remote_workspace: None,
@@ -470,18 +463,6 @@ fn tree_navigation_finished_reports_errors_without_touching_the_editor() {
 }
 
 #[test]
-fn replacing_a_transcript_drops_the_old_session_id_header() {
-    let mut transcript = Transcript::default();
-    transcript.push_str("[session id: old-session]\n\nold text\n");
-    let mut history = Transcript::default();
-    history.push_str("new text\n");
-
-    transcript.replace_history_after_header(history);
-
-    assert_eq!(transcript.text, "new text\n");
-}
-
-#[test]
 fn selecting_the_current_leaf_does_not_create_a_branch() {
     let leaf = EntryId::new();
     for (data, editable) in [
@@ -492,9 +473,8 @@ fn selecting_the_current_leaf_does_not_create_a_branch() {
             false,
         ),
     ] {
-        let tree = session_tree_state_from_entries(
+        let tree = session_tree_state_from_values(
             &[json!({"kind":"message","id":leaf,"data":data})],
-            &HashMap::new(),
             Some(&leaf.to_string()),
         )
         .unwrap();
@@ -1267,10 +1247,8 @@ fn session_picker_rename_dispatches_for_the_selected_session() {
 
 #[test]
 fn session_picker_keeps_failed_rename_and_refilters_after_retry() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = SessionStore::project(directory.path());
     let id = SessionId::new();
-    let mut tabs = [test_tab(1)];
+    let mut app = test_app();
     let mut picker = SessionPicker::new(vec![session_item(id, "old", None)], None, None);
     picker.query = LineEditor::at_end("old");
     picker.refilter();
@@ -1278,10 +1256,15 @@ fn session_picker_keeps_failed_rename_and_refilters_after_retry() {
         session_id: id,
         name: LineEditor::at("renamed", 3),
     });
-    tabs[0].app.session_picker = Some(picker);
+    app.session_picker = Some(picker);
+    let renamed = |result| UiEvent::SavedSessionMutationFinished {
+        session_id: id,
+        mutation: SavedSessionMutation::Rename("renamed".to_owned()),
+        result,
+    };
 
-    rename_picked_session(&mut tabs, 0, &store, id, "renamed");
-    let app = &tabs[0].app;
+    // The Core could not rename it: the draft stays for another try.
+    app.handle_worker_event(renamed(Err("session not found".to_owned())));
     let picker = app.session_picker.as_ref().unwrap();
     assert!(app.status.contains("Could not rename session"));
     let draft = &picker.rename_editor().unwrap().name;
@@ -1289,15 +1272,11 @@ fn session_picker_keeps_failed_rename_and_refilters_after_retry() {
     assert_eq!(draft.cursor, 3);
     assert_eq!(picker.query.as_str(), "old");
 
-    store
-        .create_with_id(id, vanora_core::runtime::SessionMetadata::default(), None)
-        .unwrap();
-    rename_picked_session(&mut tabs, 0, &store, id, "renamed");
-    let picker = tabs[0].app.session_picker.as_ref().unwrap();
+    app.handle_worker_event(renamed(Ok(())));
+    let picker = app.session_picker.as_ref().unwrap();
     assert!(picker.rename_editor().is_none());
     assert!(picker.filtered.is_empty());
     assert_eq!(picker.items[0].display_name.as_deref(), Some("renamed"));
-    assert_eq!(store.load(id).unwrap().display_name(), Some("renamed"));
 }
 
 fn threaded_item(id: SessionId, name: &str, parent: Option<SessionId>) -> SessionPickerItem {
@@ -1307,105 +1286,92 @@ fn threaded_item(id: SessionId, name: &str, parent: Option<SessionId>) -> Sessio
     }
 }
 
-#[test]
-fn resume_lists_sessions_off_the_event_loop_and_opens_the_picker() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("runtime");
+#[tokio::test]
+async fn resume_lists_the_cores_sessions_off_the_event_loop_and_opens_the_picker() {
+    use axum::{Json, Router, routing::get};
+
     let directory = tempfile::tempdir().unwrap();
-    let store = SessionStore::project(directory.path());
-    let mut created = Vec::new();
-    for name in ["older", "newer"] {
-        let metadata = vanora_core::runtime::SessionMetadata::new(json!({
-            "provider": "openai",
-            "api": "openai-responses",
-            "model": "gpt-4o-mini",
-            "cwd": directory.path(),
-        }));
-        let session = store.create(metadata).unwrap();
-        store
-            .append(
-                session.id,
-                "message",
-                json!({"type": "user", "payload": name}),
-            )
-            .unwrap();
-        store.set_display_name(session.id, name).unwrap();
-        created.push(session.id);
-    }
-    let empty = store
-        .create(vanora_core::runtime::SessionMetadata::default())
-        .unwrap();
-    let setup_only = store
-        .create_with_id(
-            SessionId::new(),
-            vanora_core::runtime::SessionMetadata::new(json!({"name": "Named but empty"})),
-            Some(("model_change".into(), json!({"modelId": "gpt-4o-mini"}))),
-        )
-        .unwrap();
+    let older = SessionId::new();
+    let newer = SessionId::new();
+    let empty = SessionId::new();
+    let listing = json!({
+        "protocolVersion": vanora_core::protocol::PROTOCOL_VERSION,
+        "sessions": [older.to_string(), newer.to_string(), empty.to_string()],
+        "sessionSummaries": [
+            {
+                "sessionId": older.to_string(),
+                "createdAtMs": 1,
+                "sessionName": "older",
+                "lastMessageAtMs": 10,
+                "entryCount": 1,
+                "cwd": directory.path(),
+            },
+            {
+                "sessionId": newer.to_string(),
+                "createdAtMs": 2,
+                "sessionName": "newer",
+                "lastMessageAtMs": 20,
+                "entryCount": 3,
+                "cwd": "/elsewhere",
+            },
+            // A conversation nobody wrote in yet is not offered.
+            {"sessionId": empty.to_string(), "createdAtMs": 3, "entryCount": 0},
+        ],
+    });
+    let router = Router::new().route("/v2/sessions", get(move || async move { Json(listing) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let peer = RemotePeer::new(&format!("http://{address}"), "owner").unwrap();
 
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let mut app = test_app();
     app.prompt = "/resume".to_owned();
     app.cursor = app.prompt.graphemes(true).count();
-    runtime.block_on(async {
-        assert!(handle_tui_resume_command(
-            &mut app,
-            3,
-            ResumeListSource::Local(&store),
-            Some(directory.path().to_path_buf()),
-            Some(created[0]),
-            &event_tx,
-            "/resume",
-        ));
-    });
+    // A tab on this machine's Core lists every saved session, scoped to its folder.
+    assert!(handle_tui_resume_command(
+        &mut app,
+        3,
+        ResumeListSource {
+            peer: &peer,
+            workspace: None,
+            current_dir: Some(directory.path().to_path_buf()),
+        },
+        Some(older),
+        &event_tx,
+        "/resume",
+    ));
     assert_eq!(app.status, "Loading sessions…");
     assert!(app.session_picker.is_none());
     assert_eq!(app.session_picker_request_id, 1);
 
-    let (tab_id, event) = runtime
-        .block_on(event_rx.recv())
-        .expect("the listing is delivered");
+    let (tab_id, event) = event_rx.recv().await.expect("the listing is delivered");
     assert_eq!(tab_id, 3);
     app.handle_worker_event(event);
+    server.abort();
 
     let picker = app.session_picker.as_ref().expect("the picker opens");
-    let summaries = store.list_sessions().unwrap();
-    assert_eq!(picker.items.len(), created.len());
-    assert!(
+    assert_eq!(picker.items.len(), 2);
+    assert!(picker.items.iter().all(|item| item.id != empty));
+    let row = |id| {
         picker
             .items
             .iter()
-            .all(|item| item.id != empty.id && item.id != setup_only.id)
-    );
-    for summary in summaries
-        .iter()
-        .filter(|summary| created.contains(&summary.id))
-    {
-        let item = picker
-            .items
-            .iter()
-            .find(|item| item.id == summary.id)
-            .expect("every listed session has a row");
-        assert_eq!(item.display_name, summary.display_name);
-        assert_eq!(item.name, summary.display_name.clone().unwrap());
-        assert_eq!(item.entries, summary.entry_count);
-        assert_eq!(item.cwd, summary.cwd.clone().map(PathBuf::from));
-        assert_eq!(item.path, Some(store.session_path(summary.id)));
-        assert_eq!(item.parent_session, summary.parent_session);
-    }
-    assert_eq!(picker.selected, 0);
-    assert_eq!(picker.scope, SessionScope::All);
-    assert_eq!(picker.sort, SessionSort::Threaded);
+            .find(|item| item.id == id)
+            .expect("every listed session has a row")
+    };
+    assert_eq!(row(older).name, "older");
+    assert_eq!(row(older).cwd.as_deref(), Some(directory.path()));
+    assert_eq!(row(newer).entries, 3);
+    assert_eq!(row(newer).cwd, Some(PathBuf::from("/elsewhere")));
     assert_eq!(picker.current_dir, Some(directory.path().to_path_buf()));
-    assert_eq!(picker.current_session, Some(created[0]));
+    assert_eq!(picker.current_session, Some(older));
     assert_eq!(app.status, "Resume session");
 }
 
 #[test]
 fn resume_passes_explicit_uuids_and_prefixes_to_the_loader() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = SessionStore::project(directory.path());
+    let peer = RemotePeer::new("http://127.0.0.1:1", "owner").unwrap();
     let (event_tx, _) = mpsc::unbounded_channel();
     let id = SessionId::new();
     for (argument, expected) in [
@@ -1421,8 +1387,11 @@ fn resume_passes_explicit_uuids_and_prefixes_to_the_loader() {
         assert!(handle_tui_resume_command(
             &mut app,
             3,
-            ResumeListSource::Local(&store),
-            None,
+            ResumeListSource {
+                peer: &peer,
+                workspace: None,
+                current_dir: None,
+            },
             None,
             &event_tx,
             &command,
@@ -1480,444 +1449,6 @@ fn an_empty_or_failed_resume_listing_flashes_on_the_requesting_tab() {
 }
 
 #[test]
-fn a_loaded_resume_becomes_one_active_tab_with_the_next_id() {
-    let mut tabs = vec![test_tab(3), test_tab(7)];
-    tabs[1].app.status = RESUME_LOADING_STATUS.to_owned();
-    let mut active_tab = 0;
-    let mut next_tab_id = 8;
-
-    place_resumed_tab(
-        &mut tabs,
-        &mut active_tab,
-        &mut next_tab_id,
-        7,
-        Ok(test_tab(8)),
-    );
-
-    assert_eq!(tabs.len(), 3, "the resume adds exactly one tab");
-    assert_eq!(tabs[2].id, 8, "the new tab takes the next tab id");
-    assert_eq!(active_tab, 2, "the frame follows the resumed tab");
-    assert_eq!(next_tab_id, 9);
-    assert_eq!(
-        tabs[1].app.status, "",
-        "the requester's loading status ends with the load"
-    );
-}
-
-fn local_session_mode(workspace: &Path, store: &SessionStore, model: &str) -> SessionMode {
-    let provider = "openai".parse::<ProviderKind>().unwrap();
-    SessionMode::Local(Box::new(LocalSessionMode {
-        provider: provider.clone(),
-        api: Some(ProviderApi::OpenAiResponses),
-        model: model.to_owned(),
-        model_autocomplete_items: Vec::new(),
-        thinking_autocomplete_items: Vec::new(),
-        scoped_model_options: Vec::new(),
-        keymap: keymap::KeymapCell::new(None),
-        signed_out: false,
-        explicit_provider: false,
-        explicit_model: false,
-        cli_plugins: None,
-        closing_sessions: Arc::default(),
-        pending_sessions: Arc::default(),
-        settings: SessionSettings {
-            workspace_trusted: false,
-            plugins: Arc::new(PluginManager::empty()),
-            provider,
-            api: Some(ProviderApi::OpenAiResponses),
-            model: model.to_owned(),
-            api_key: "test-key".to_owned(),
-            api_key_override: Some("test-key".to_owned()),
-            base_url_override: Some("http://127.0.0.1:1".to_owned()),
-            request_options: Default::default(),
-            thinking_selection: ThinkingSelection::Unspecified,
-            base_url: Some("http://127.0.0.1:1".to_owned()),
-            google_cloud_project: None,
-            google_cloud_location: None,
-            tool_dir: workspace.to_path_buf(),
-            agent_user_dir: workspace.join("user-agents"),
-            agent_project_dir: workspace.join(".vanora/agents"),
-            settings_skill_paths: Vec::new(),
-            settings_prompt_paths: Vec::new(),
-            store: store.clone(),
-            permission_mode: None,
-            permission_preset: None,
-            sandbox_mode: None,
-            approval_policy: None,
-            auto_review: None,
-            mcp: Default::default(),
-            prompt_templates: Arc::new(PromptTemplates::default()),
-            skills: Arc::new(SkillCatalog::default()),
-            scoped_models: Vec::new(),
-            task_completion_notification_mode: TaskCompletionNotificationMode::default(),
-            settings: Arc::new(VanoraSettings::default()),
-        },
-    }))
-}
-
-// The picker write alone cannot tell whether a running TUI uses it for the next session.
-#[tokio::test]
-async fn saved_model_applies_to_new_tabs_without_changing_resumed_sessions() -> Result<()> {
-    widgets::init_test_theme();
-    let workspace = tempfile::tempdir()?;
-    let root = workspace.path();
-    let store = SessionStore::project(root);
-    let mode = local_session_mode(root, &store, "gpt-6.3-astra");
-    let mut app = test_app();
-    save_default_model_value(&mut app, &root.join("settings.json"), "openai/gpt-4o-mini");
-
-    let (events, mut receiver) = mpsc::unbounded_channel();
-    let tab = mode.create_tab(1, None, events).await?;
-    let (model, _) = tab
-        .session_reader
-        .as_ref()
-        .unwrap()
-        .active_model_selection()?
-        .unwrap();
-    let displayed = tab.app.current_model_value.clone();
-    shutdown_tab(tab, &mut receiver, &mut VecDeque::new()).await;
-    assert_eq!(model["id"], "gpt-4o-mini");
-    assert_eq!(displayed.as_deref(), Some("openai/gpt-4o-mini"));
-
-    let original = store.create(vanora_core::runtime::SessionMetadata::new(json!({
-        "provider": "openai", "api": "openai-responses", "model": "gpt-6.3-astra", "cwd": root,
-    })))?;
-    let resumed = mode
-        .load_resumed_session(SessionResumeTarget::Id(original.id), None)
-        .await?;
-    assert_eq!(resumed.session.model_info()?["id"], "gpt-6.3-astra");
-    Ok(())
-}
-
-#[tokio::test]
-async fn saved_thinking_applies_to_new_tabs_and_sessions_missing_a_level() -> Result<()> {
-    widgets::init_test_theme();
-    let workspace = tempfile::tempdir()?;
-    let root = workspace.path();
-    let store = SessionStore::project(root);
-    let model = "gpt-6.3-astra";
-    let mode = local_session_mode(root, &store, model);
-    let settings = root.join("settings.json");
-    let max = ThinkingSelection::Level(ThinkingLevel::Max);
-    thinking_save_status(max, &settings);
-
-    let (events, mut receiver) = mpsc::unbounded_channel();
-    let tab = mode.create_tab(1, None, events).await?;
-    let new_level = tab.app.thinking_selection;
-    shutdown_tab(tab, &mut receiver, &mut VecDeque::new()).await;
-
-    let original = store.create(vanora_core::runtime::SessionMetadata::new(json!({
-        "provider": "openai", "api": "openai-responses", "model": model, "cwd": root,
-    })))?;
-    let target = SessionResumeTarget::Id(original.id);
-    let resumed = mode.load_resumed_session(target.clone(), None).await?;
-    assert_eq!(store.load(original.id)?, original);
-    assert_eq!(
-        (new_level, resumed.session.thinking_selection()),
-        (max, max)
-    );
-
-    // This model has no `off` level. Only a valid session choice takes priority over `max`.
-    for (saved, expected) in [
-        ("off", max),
-        ("low", ThinkingSelection::Level(ThinkingLevel::Low)),
-    ] {
-        store.append(
-            original.id,
-            "thinking_level_change",
-            json!({"thinkingLevel": saved}),
-        )?;
-        let resumed = mode.load_resumed_session(target.clone(), None).await?;
-        assert_eq!(resumed.session.thinking_selection(), expected);
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn resume_uses_saved_model_and_workdir_and_reuses_the_open_tab() {
-    widgets::init_test_theme();
-    let workspace = tempfile::tempdir().unwrap();
-    let previous = tempfile::tempdir().unwrap();
-    let store = SessionStore::project(workspace.path());
-    let session = store
-        .create(vanora_core::runtime::SessionMetadata::new(json!({
-            "provider": "openai",
-            "api": "openai-responses",
-            "model": "gpt-4o-mini",
-            "cwd": previous.path(),
-        })))
-        .unwrap();
-    let template_dir = previous.path().join(".vanora/prompts");
-    std::fs::create_dir_all(&template_dir).unwrap();
-    std::fs::write(
-        template_dir.join("resumed-project.md"),
-        "Use the old project",
-    )
-    .unwrap();
-    let mode = local_session_mode(workspace.path(), &store, "gpt-4.1-mini");
-    let restricted = mode
-        .load_resumed_session(SessionResumeTarget::Id(session.id), None)
-        .await
-        .unwrap();
-    assert!(!restricted.settings.workspace_trusted);
-    assert!(
-        restricted
-            .settings
-            .prompt_templates
-            .commands()
-            .next()
-            .is_none()
-    );
-
-    vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(workspace.path())
-        .set(previous.path(), true)
-        .unwrap();
-    let loaded = mode
-        .load_resumed_session(SessionResumeTarget::Id(session.id), None)
-        .await
-        .unwrap();
-    assert_eq!(loaded.session.model_info().unwrap()["id"], "gpt-4o-mini");
-    assert_eq!(
-        loaded.settings.tool_dir,
-        vanora_core::runtime::workspace_trust::resolve_workspace(previous.path()).unwrap()
-    );
-    assert!(
-        loaded
-            .settings
-            .prompt_templates
-            .commands()
-            .any(|command| command.name == "resumed-project")
-    );
-
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    let mut tabs = vec![test_tab(1)];
-    let (mut active, mut next) = (0, 2);
-    place_loaded_resume(
-        &mut tabs,
-        &mut active,
-        &mut next,
-        &mode,
-        &event_tx,
-        1,
-        Ok(loaded),
-    );
-    // The tab resolves its root, so it names the saved directory by its canonical path: Windows
-    // adds the `\\?\` prefix and macOS resolves the temporary directory's symlink.
-    assert_eq!(
-        tabs[active].autocomplete_root.as_deref(),
-        Some(previous.path().canonicalize().unwrap().as_path())
-    );
-    assert_eq!(tabs[active].app.model_label, "gpt-4o-mini");
-
-    // A working session is renamed through its own handle on its name, which keeps the change in
-    // order with what the run saves: from its own tab as from another.
-    tabs[active].app.state = RunState::Running;
-    rename_picked_session(
-        &mut tabs,
-        active,
-        &store,
-        session.id,
-        "renamed while running",
-    );
-    assert_eq!(
-        store.load(session.id).unwrap().display_name(),
-        Some("renamed while running")
-    );
-    rename_picked_session(&mut tabs, 0, &store, session.id, "renamed from another tab");
-    assert_eq!(
-        tabs[active].app.session_name.as_deref(),
-        Some("renamed from another tab")
-    );
-    assert_eq!(
-        store.load(session.id).unwrap().display_name(),
-        Some("renamed from another tab")
-    );
-    tabs[active].app.state = RunState::Editing;
-
-    let loaded_again = mode
-        .load_resumed_session(SessionResumeTarget::Id(session.id), None)
-        .await
-        .unwrap();
-    active = 0;
-    place_loaded_resume(
-        &mut tabs,
-        &mut active,
-        &mut next,
-        &mode,
-        &event_tx,
-        1,
-        Ok(loaded_again),
-    );
-    assert_eq!(tabs.len(), 2);
-    assert_eq!(active, 1);
-    assert_eq!(next, 3);
-
-    active = 0;
-    mode.request_resume(
-        &mut tabs,
-        &mut active,
-        SessionResumeTarget::Id(session.id),
-        &mut next,
-        &event_tx,
-    );
-    assert_eq!(active, 1);
-    assert_eq!(next, 3);
-
-    let SessionMode::Local(local) = &mode else {
-        unreachable!();
-    };
-    assert!(local.delete_session(&tabs, session.id).is_err());
-    assert!(store.load(session.id).is_ok());
-
-    let mut closing = tabs.pop().unwrap();
-    let (finish_worker, worker_shutdown) = tokio::sync::oneshot::channel();
-    closing.worker = Some(tokio::spawn(async move {
-        worker_shutdown.await?;
-        Ok(())
-    }));
-    let worker = closing.worker.as_ref().unwrap().abort_handle();
-    detach_tab(
-        closing,
-        mode.closing_local_sessions(),
-        &mut event_rx,
-        &mut VecDeque::new(),
-    );
-    let error = mode
-        .load_resumed_session(SessionResumeTarget::Id(session.id), None)
-        .await
-        .err()
-        .expect("a detached worker still owns the session");
-    assert!(error.to_string().contains("still closing"));
-    assert!(local.delete_session(&tabs, session.id).is_err());
-
-    finish_worker.send(()).unwrap();
-    time::timeout(Duration::from_secs(1), async {
-        while !worker.is_finished() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let prefix = session.id.to_string()[..8].to_ascii_uppercase();
-    active = 0;
-    mode.request_resume(
-        &mut tabs,
-        &mut active,
-        SessionResumeTarget::Prefix(prefix),
-        &mut next,
-        &event_tx,
-    );
-    assert!(local.delete_session(&tabs, session.id).is_err());
-    let (_, response) = time::timeout(Duration::from_secs(2), async {
-        loop {
-            let event = event_rx.recv().await.unwrap();
-            if matches!(event.1, UiEvent::TabResumed { .. }) {
-                return event;
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert!(local.delete_session(&tabs, session.id).is_err());
-    let UiEvent::TabResumed {
-        result,
-        _reservation: reservation,
-    } = response
-    else {
-        unreachable!("waited for a resume reply");
-    };
-    place_loaded_resume(
-        &mut tabs,
-        &mut active,
-        &mut next,
-        &mode,
-        &event_tx,
-        1,
-        *result,
-    );
-    drop(reservation);
-
-    open_new_tab(&mut tabs, &mut active, &mode, &event_tx, &mut next).await;
-    assert_eq!(tabs.len(), 3);
-    let expected_workspace =
-        vanora_core::runtime::workspace_trust::resolve_workspace(previous.path()).unwrap();
-    let draft = tabs.pop().unwrap();
-    assert_eq!(
-        draft.local_resources.as_ref().unwrap().directory,
-        expected_workspace
-    );
-
-    let mut last_tab = vec![draft];
-    let mut deferred = VecDeque::new();
-    assert!(
-        !close_tab_at(
-            0,
-            &mut last_tab,
-            &mut active,
-            &mode,
-            &event_tx,
-            &mut event_rx,
-            &mut deferred,
-            &mut next,
-        )
-        .await
-        .unwrap()
-    );
-    let replacement = last_tab.pop().unwrap();
-    assert_eq!(
-        replacement.local_resources.as_ref().unwrap().directory,
-        expected_workspace
-    );
-    shutdown_tab(replacement, &mut event_rx, &mut deferred).await;
-
-    let closing = tabs.pop().unwrap();
-    let worker = closing.worker.as_ref().unwrap().abort_handle();
-    detach_tab(
-        closing,
-        mode.closing_local_sessions(),
-        &mut event_rx,
-        &mut VecDeque::new(),
-    );
-    time::timeout(Duration::from_secs(1), async {
-        while !worker.is_finished() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the actual idle worker stops after detaching");
-    local.delete_session(&tabs, session.id).unwrap();
-    assert!(store.load(session.id).is_err());
-}
-
-#[test]
-fn a_failed_resume_reports_on_the_requesting_tab_and_pushes_nothing() {
-    let mut tabs = vec![test_tab(3), test_tab(7)];
-    let mut active_tab = 0;
-    let mut next_tab_id = 8;
-
-    place_resumed_tab(
-        &mut tabs,
-        &mut active_tab,
-        &mut next_tab_id,
-        7,
-        Err("session file is unreadable".to_owned()),
-    );
-
-    assert_eq!(tabs.len(), 2, "a failed load leaves the tab list alone");
-    assert_eq!(tabs[0].app.status, "", "another tab keeps its status");
-    assert_eq!(
-        tabs[1].app.status, "Could not resume session: session file is unreadable",
-        "the event names the tab by id, not by its position"
-    );
-    assert_eq!(
-        tabs[1].app.flash.as_ref().unwrap().message,
-        "Could not resume session: session file is unreadable",
-    );
-    assert_eq!(active_tab, 0, "the frame stays on the tab that asked");
-    assert_eq!(next_tab_id, 8, "a failed load does not use a tab id");
-}
-
-#[test]
 fn a_failed_remote_resume_flashes_without_opening_a_tab() {
     let mut tabs = vec![test_tab(7)];
     let mut active_tab = 0;
@@ -1944,88 +1475,16 @@ fn remote_updates_only_reach_tabs_on_the_same_host_and_session() {
         tab.host = Some(Arc::from(host));
         tab.remote_session_id = Some("same-session-id".to_owned());
     }
-    let (event_tx, _) = mpsc::unbounded_channel();
     dispatch_worker_event_with_notification(
         &mut tabs,
         1,
         UiEvent::SessionNameInfo(Some("Build result".to_owned())),
         false,
-        &event_tx,
     );
     assert_eq!(tabs[0].app.session_name.as_deref(), Some("Build result"));
     assert_eq!(tabs[1].app.session_name.as_deref(), Some("Build result"));
     assert_eq!(tabs[2].app.session_name, None);
     assert!(tabs[1].title.starts_with("build · "));
-}
-
-#[test]
-fn an_automatic_title_names_the_tab_and_its_tokens_are_recorded() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut session = test_local_session(directory.path());
-    let control = session.session_name_control_handle();
-    let source = session.session_title_source().unwrap();
-    let mut tabs = vec![test_tab(1)];
-    tabs[0].session_name_control = Some(control.clone());
-    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
-    tabs[0].setting_tx = setting_tx;
-    let (event_tx, _) = mpsc::unbounded_channel();
-    let title = vanora_core::runtime::SessionTitle {
-        title: "Fix the flaky retry test".to_owned(),
-        usage: None,
-        provider: "openai".to_owned(),
-        model: "gpt-5".to_owned(),
-    };
-    let usage = Arc::new(source.pending_usage(title.clone()));
-    control.set(&title.title).unwrap();
-    dispatch_worker_event_with_notification(
-        &mut tabs,
-        1,
-        UiEvent::SessionTitled(Arc::clone(&usage)),
-        false,
-        &event_tx,
-    );
-    assert_eq!(
-        tabs[0].app.session_name.as_deref(),
-        Some("Fix the flaky retry test")
-    );
-    // The tab strip shows the start of it.
-    assert!(
-        tabs[0].title.starts_with("Fix the flaky"),
-        "{}",
-        tabs[0].title
-    );
-    assert!(matches!(
-        setting_rx.try_recv(),
-        Ok(SessionSettingRequest::RecordSessionTitle(recorded)) if Arc::ptr_eq(&usage, &recorded)
-    ));
-
-    // A manual rename between generation and UI dispatch takes precedence.
-    control.set("Mine").unwrap();
-    dispatch_worker_event_with_notification(
-        &mut tabs,
-        1,
-        UiEvent::SessionTitled(Arc::clone(&usage)),
-        false,
-        &event_tx,
-    );
-    assert_eq!(tabs[0].app.session_name.as_deref(), Some("Mine"));
-    assert!(matches!(
-        setting_rx.try_recv(),
-        Ok(SessionSettingRequest::RecordSessionTitle(_))
-    ));
-    session.new_session(None).unwrap();
-    dispatch_worker_event_with_notification(
-        &mut tabs,
-        1,
-        UiEvent::SessionTitled(usage),
-        false,
-        &event_tx,
-    );
-    assert!(
-        setting_rx.try_recv().is_err(),
-        "a stale title is not billed to the current session"
-    );
-    assert_eq!(tabs[0].app.session_name.as_deref(), Some("Mine"));
 }
 
 #[test]
@@ -2790,131 +2249,26 @@ fn session_picker_toggles_only_apply_while_the_picker_is_open() {
 }
 
 #[test]
-fn remote_tree_command_requests_get_tree_through_the_session_task() {
+fn tree_command_requests_get_tree_through_the_session_task() {
     let mut app = test_app();
     let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
-    let (event_tx, _event_rx) = mpsc::unbounded_channel();
-    assert!(handle_tui_tree_command(
-        &mut app,
-        1,
-        None,
-        None,
-        true,
-        &setting_tx,
-        &event_tx,
-        "/tree"
-    ));
+    assert!(handle_tui_tree_command(&mut app, &setting_tx, "/tree"));
     assert!(matches!(
         setting_rx.try_recv(),
         Ok(SessionSettingRequest::LoadTree)
     ));
 }
 
-/// A stored session with one user message, plus the read handle `/tree`, `/fork`, `/copy`
-/// and `/export` use. Nothing here may run on the event loop.
-fn stored_session_reader(directory: &Path) -> (SessionReadHandle, SessionId, SessionStore) {
-    let store = SessionStore::project(directory);
-    let metadata = vanora_core::runtime::SessionMetadata::new(json!({
-        "provider": "openai",
-        "api": "openai-responses",
-        "model": "gpt-4o-mini",
-        "cwd": directory,
-    }));
-    let created = store.create(metadata).unwrap();
-    store
-        .append(
-            created.id,
-            "message",
-            json!({"type": "user", "payload": "first"}),
-        )
-        .unwrap();
-    let config = vanora_core::runtime::RunConfig {
-        provider: "openai".parse().unwrap(),
-        api: Some(vanora_core::runtime::ProviderApi::OpenAiResponses),
-        model: "gpt-4o-mini".into(),
-        api_key: "test-key".into(),
-        api_key_override: None,
-        base_url_override: None,
-        base_url: None,
-        google_cloud_project: None,
-        google_cloud_location: None,
-        tool_dir: directory.to_path_buf(),
-        workspace_trusted: true,
-        no_context_files: true,
-        system_prompt: None,
-        append_system_prompt: Vec::new(),
-        agent_user_dir: directory.join("user-agents"),
-        agent_project_dir: directory.join("project-agents"),
-        request_options: Default::default(),
-        thinking_selection: ThinkingSelection::Unspecified,
-        permission_mode: Default::default(),
-        permission_preset: None,
-        sandbox_mode: None,
-        approval_policy: None,
-        auto_review: None,
-        tool_execution_mode: Default::default(),
-        mcp: Default::default(),
-        scoped_models: Vec::new(),
-        auto_resize_images: true,
-    };
-    let session = AgentSession::resume(config, store.clone(), created.id).unwrap();
-    let reader = session.session_read_handle().expect("persistent session");
-    (reader, created.id, store)
-}
-
-fn test_runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-}
-
 #[test]
-fn local_tree_command_loads_the_session_off_the_event_loop() {
-    let directory = tempfile::tempdir().unwrap();
-    let (reader, session_id, _store) = stored_session_reader(directory.path());
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    let (setting_tx, _setting_rx) = mpsc::unbounded_channel();
+fn a_failed_tree_read_leaves_the_tree_closed() {
     let mut app = test_app();
-    let runtime = test_runtime();
-    assert!(runtime.block_on(async {
-        handle_tui_tree_command(
-            &mut app,
-            2,
-            Some(&reader),
-            Some(session_id),
-            false,
-            &setting_tx,
-            &event_tx,
-            "/tree",
-        )
-    }));
-    assert!(
-        app.branch_picker.is_none(),
-        "the picker waits for the reply, so the loop never parses the file"
-    );
-
-    let (tab_id, event) = runtime
-        .block_on(event_rx.recv())
-        .expect("the session tree is delivered");
-    assert_eq!(tab_id, 2);
-    app.handle_worker_event(event);
-
-    let picker = app.branch_picker.as_ref().expect("the picker opens");
-    assert!(matches!(picker.kind, BranchPickerKind::Tree));
-    assert_eq!(picker.session_id, session_id);
-    assert!(picker.tree.is_some());
-    assert!(!picker.items.is_empty());
-}
-
-#[test]
-fn a_failed_session_read_leaves_the_tree_closed() {
-    let mut app = test_app();
-    app.handle_worker_event(UiEvent::LocalTreeLoaded {
-        session_id: SessionId::new(),
-        snapshot: Err("Could not load session: gone".to_owned()),
+    app.handle_worker_event(UiEvent::RemoteTreeLoaded {
+        tree: Vec::new(),
+        leaf_id: None,
+        error: Some("session is gone".to_owned()),
     });
     assert!(app.branch_picker.is_none());
+    assert!(app.status.contains("session is gone"), "{}", app.status);
 }
 
 #[test]
@@ -2941,63 +2295,6 @@ fn fork_targets_install_from_core_choices() {
         &picker.items[0].row,
         BranchPickerRow::Fork(text) if text == "first"
     ));
-}
-
-#[test]
-fn export_writes_the_session_off_the_event_loop() {
-    let directory = tempfile::tempdir().unwrap();
-    let (reader, _session_id, _store) = stored_session_reader(directory.path());
-    let target = directory.path().join("export #1.html");
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    let mut app = test_app();
-    app.prompt = format!("/export {}", target.display());
-    let runtime = test_runtime();
-    assert!(runtime.block_on(async {
-        handle_tui_export_command(
-            &mut app,
-            3,
-            Some(SessionExportSource::Local(reader)),
-            &event_tx,
-            &format!("/export {}", target.display()),
-        )
-    }));
-    assert!(app.prompt.is_empty(), "the command leaves the editor");
-    assert!(!target.exists(), "the write waits for the blocking pool");
-
-    let (tab_id, event) = runtime
-        .block_on(async { time::timeout(Duration::from_secs(5), event_rx.recv()).await })
-        .expect("the export finishes")
-        .expect("the channel is open");
-    assert_eq!(tab_id, 3);
-    app.handle_worker_event(event);
-
-    assert!(target.exists());
-    let target = widgets::status_line::strip_verbatim_prefix(&target.canonicalize().unwrap());
-    let (_, rows) = draw_rows(&app, &[], 26, 24);
-    assert!(rows.hyperlinks.len() > 1, "the path wraps across rows");
-    for hit in rows.hyperlinks {
-        assert!(hit.url.ends_with("/export%20%231.html"));
-        assert!(app.transcript.export_links.contains(&hit.url));
-        assert_eq!(
-            url::Url::parse(&hit.url).unwrap().to_file_path().unwrap(),
-            target
-        );
-    }
-
-    // A jsonl export shows its path as plain text, without a hyperlink.
-    let mut app = test_app();
-    let path = std::env::current_dir().unwrap().join("export.jsonl");
-    app.handle_worker_event(UiEvent::ExportFinished {
-        format: vanora_core::runtime::SessionExportFormat::Jsonl,
-        result: Ok(path.clone()),
-    });
-    let (_, rows) = draw_rows(&app, &[], 80, 24);
-    assert!(rows.hyperlinks.is_empty());
-    assert!(
-        app.transcript
-            .text
-            .contains(&format!("[session exported: {}]", path.display()))
-    );
 }
 
 #[tokio::test]
@@ -3060,32 +2357,6 @@ async fn remote_export_replaces_the_destination_only_after_a_complete_download()
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
         server.await.expect("finish export response");
     }
-}
-
-#[test]
-fn a_superseded_transcript_refresh_keeps_the_newer_history() {
-    let mut app = test_app();
-    app.transcript.push_str("current");
-    let superseded = app.transcript_refresh_id;
-    let current = app.begin_transcript_refresh();
-
-    let mut stale = Transcript::default();
-    stale.push_str("stale");
-    app.handle_worker_event(UiEvent::TranscriptRefreshed {
-        id: superseded,
-        result: Ok(stale),
-    });
-    assert_eq!(app.transcript.text, "current");
-
-    app.append_streaming_text("<thinking>Pending before navigation");
-    let mut fresh = Transcript::default();
-    fresh.push_str("fresh");
-    app.handle_worker_event(UiEvent::TranscriptRefreshed {
-        id: current,
-        result: Ok(fresh),
-    });
-    app.finish_assistant_markdown();
-    assert_eq!(app.transcript.text, "fresh");
 }
 
 #[test]
@@ -3269,9 +2540,9 @@ fn two_steering_submissions_are_accepted_before_the_first_is_acknowledged() {
     let mut app = test_app();
     app.state = RunState::Running;
     app.set_prompt("first".to_owned());
-    assert!(queue_steer_prompt(&mut app, &queue_tx, false));
+    assert!(queue_steer_prompt(&mut app, &queue_tx));
     app.set_prompt("second".to_owned());
-    assert!(queue_steer_prompt(&mut app, &queue_tx, false));
+    assert!(queue_steer_prompt(&mut app, &queue_tx));
 
     assert_eq!(app.pending_queue_inputs.len(), 2);
     assert!(app.prompt.is_empty(), "both submissions leave the editor");
@@ -3289,9 +2560,9 @@ fn only_the_acknowledged_request_leaves_the_pending_list() {
     let mut app = test_app();
     app.state = RunState::Running;
     app.set_prompt("first".to_owned());
-    assert!(queue_steer_prompt(&mut app, &queue_tx, false));
+    assert!(queue_steer_prompt(&mut app, &queue_tx));
     app.set_prompt("second".to_owned());
-    assert!(queue_steer_prompt(&mut app, &queue_tx, false));
+    assert!(queue_steer_prompt(&mut app, &queue_tx));
     let acknowledged = app.pending_queue_inputs[0].clone();
 
     app.handle_worker_event(UiEvent::QueueInputFinished {
@@ -3314,9 +2585,9 @@ fn queued_steering_and_follow_up_render_in_transcript_without_duplicating_submit
     app.state = RunState::Running;
 
     app.set_prompt("steer message".to_owned());
-    assert!(queue_steer_prompt(&mut app, &queue_tx, false));
+    assert!(queue_steer_prompt(&mut app, &queue_tx));
     app.set_prompt("follow-up message".to_owned());
-    assert!(queue_follow_up_prompt(&mut app, &queue_tx, false));
+    assert!(queue_follow_up_prompt(&mut app, &queue_tx));
     assert!(
         !app.transcript.text.contains("steer message")
             && !app.transcript.text.contains("follow-up message"),
@@ -3487,7 +2758,7 @@ fn remote_queue_changed_event_clears_empty_queue_without_protocol_error() {
 }
 
 #[test]
-fn a_local_prompt_takes_the_settings_channel_and_a_remote_prompt_does_not() {
+fn a_prompt_goes_to_the_core_on_its_own_channel() {
     let mut tab = test_tab(3);
     let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
     tab.setting_tx = setting_tx;
@@ -3496,42 +2767,18 @@ fn a_local_prompt_takes_the_settings_channel_and_a_remote_prompt_does_not() {
 
     assert!(crate::run::send_prompt(
         &tab,
-        false,
         TuiPrompt {
-            text: "local".to_owned(),
-            images: Vec::new(),
-        },
-    ));
-    let submitted = setting_rx
-        .try_recv()
-        .expect("a local prompt arrives on the ordered submission channel");
-    assert!(matches!(
-        submitted,
-        SessionSettingRequest::Prompt(TuiPrompt { ref text, .. }) if text == "local"
-    ));
-    assert!(
-        prompt_rx.try_recv().is_err(),
-        "the local tab has no prompt channel"
-    );
-
-    assert!(crate::run::send_prompt(
-        &tab,
-        true,
-        TuiPrompt {
-            text: "remote".to_owned(),
+            text: "hello".to_owned(),
             images: Vec::new(),
         },
     ));
     assert_eq!(
-        prompt_rx
-            .try_recv()
-            .expect("the remote prompt is sent")
-            .text,
-        "remote"
+        prompt_rx.try_recv().expect("the prompt is sent").text,
+        "hello"
     );
     assert!(
         setting_rx.try_recv().is_err(),
-        "a remote prompt does not use the settings channel"
+        "a prompt does not use the settings channel"
     );
 }
 
@@ -3762,9 +3009,16 @@ fn session_tree_no_tools_filter_hides_real_formatted_tool_entries() {
         }),
     ];
 
-    let mut state =
-        session_tree_state_from_entries(&entries, &HashMap::new(), Some(&assistant_id.to_string()))
-            .expect("build tree state");
+    // The Core sends the tree nested: each node holds the entries that follow it.
+    let tree = entries
+        .into_iter()
+        .rev()
+        .fold(None::<Value>, |child, entry| {
+            Some(json!({ "entry": entry, "children": child.into_iter().collect::<Vec<_>>() }))
+        })
+        .expect("a root entry");
+    let mut state = session_tree_state_from_values(&[tree], Some(&assistant_id.to_string()))
+        .expect("build tree state");
 
     assert_eq!(state.nodes[&read_result_id].text, "[read: src/lib.rs]");
     assert_eq!(state.nodes[&bash_result_id].text, "[bash: cargo test]");
@@ -3791,49 +3045,4 @@ fn session_tree_no_tools_filter_hides_real_formatted_tool_entries() {
     state.filter = SessionTreeFilter::NoTools;
     let no_tools_ids = ids(&flatten_session_tree(&state));
     assert_eq!(no_tools_ids, vec![user_id, call_id, assistant_id]);
-}
-
-#[tokio::test]
-async fn resuming_a_session_with_a_removed_model_reports_the_fallback() {
-    widgets::init_test_theme();
-    let workspace = tempfile::tempdir().unwrap();
-    let store = SessionStore::project(workspace.path());
-    let session = store
-        .create(vanora_core::runtime::SessionMetadata::new(json!({
-            "provider": "openai",
-            "api": "openai-responses",
-            "model": "gpt-removed-model",
-            "cwd": workspace.path(),
-        })))
-        .unwrap();
-    let mode = local_session_mode(workspace.path(), &store, "gpt-4.1-mini");
-
-    let loaded = mode
-        .load_resumed_session(SessionResumeTarget::Id(session.id), None)
-        .await
-        .unwrap();
-
-    assert_eq!(
-        loaded.model_substitution,
-        Some(("gpt-removed-model".to_owned(), "gpt-4.1-mini".to_owned()))
-    );
-    assert_eq!(loaded.session.model_info().unwrap()["id"], "gpt-4.1-mini");
-
-    let (event_tx, _event_rx) = mpsc::unbounded_channel();
-    let mut tabs = vec![test_tab(1)];
-    let (mut active, mut next) = (0, 2);
-    place_loaded_resume(
-        &mut tabs,
-        &mut active,
-        &mut next,
-        &mode,
-        &event_tx,
-        1,
-        Ok(loaded),
-    );
-
-    let text = &tabs[active].app.transcript.text;
-    assert!(text.contains("gpt-removed-model"), "{text:?}");
-    assert!(text.contains("gpt-4.1-mini"), "{text:?}");
-    assert!(text.contains("no longer available"), "{text:?}");
 }

@@ -173,12 +173,13 @@ pub(super) fn session_read_response(
     queue: &AgentQueueHandle,
     events: &SessionEventHub,
     context_usage: Option<serde_json::Value>,
+    format: SessionHistoryFormat,
 ) -> Option<RpcResponse> {
     let (id, command_name, result) = match command {
         RpcCommand::GetCommands { id } => (
             id.clone(),
             "get_commands",
-            Ok(queue.prompt_command_metadata(false)),
+            Ok(queue.prompt_command_metadata(format == SessionHistoryFormat::PiJsonl)),
         ),
         RpcCommand::GetState { id } => (
             id.clone(),
@@ -188,6 +189,44 @@ pub(super) fn session_read_response(
                 let queue = queue.snapshot();
                 events.publish_queue_state(queue_status_from_snapshot(&queue));
                 let permissions = events.permissions();
+                if format == SessionHistoryFormat::PiJsonl {
+                    let (permission_preset, permission) = permissions;
+                    let thinking_level = crate::runtime::session_rpc::pi_thinking_level(
+                        snapshot.thinking_selection,
+                        snapshot.model.as_ref(),
+                    );
+                    return Ok(serde_json::to_value(
+                        crate::runtime::session_rpc::PiSessionState {
+                            model: snapshot.model,
+                            thinking_level,
+                            is_streaming: queue.streaming,
+                            is_compacting: events.is_compacting() || reader.is_compacting(),
+                            steering_mode: super::rpc_queue_mode(queue.steering_mode),
+                            follow_up_mode: super::rpc_queue_mode(queue.follow_up_mode),
+                            session_id: snapshot.session_id.map(|id| id.to_string()),
+                            session_file: reader
+                                .session_file()
+                                .map(|path| path.to_string_lossy().into_owned()),
+                            session_name: snapshot.session_name,
+                            auto_compaction_enabled: snapshot.auto_compaction_enabled,
+                            message_count: snapshot.message_count,
+                            pending_message_count: queue
+                                .steering
+                                .len()
+                                .saturating_add(queue.follow_up.len()),
+                            is_busy: queue.running
+                                || !queue.steering.is_empty()
+                                || !queue.follow_up.is_empty(),
+                            auto_retry_enabled: snapshot.auto_retry_enabled,
+                            auto_resize_images: reader.image_auto_resize().enabled(),
+                            goal: snapshot.goal,
+                            todos: snapshot.todos,
+                            permission_preset,
+                            permission,
+                            sandbox_capabilities: reader.sandbox_capabilities(),
+                        },
+                    )?);
+                }
                 Ok(serde_json::to_value(session_state_from_snapshot(
                     &snapshot,
                     Some(&queue),
@@ -201,12 +240,7 @@ pub(super) fn session_read_response(
             }),
         ),
         _ => {
-            return session_history_response(
-                command,
-                reader,
-                context_usage,
-                SessionHistoryFormat::VanoraWebSocket,
-            );
+            return session_history_response(command, reader, context_usage, format);
         }
     };
     Some(match result {

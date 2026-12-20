@@ -1956,6 +1956,52 @@ fn merging_history_renames_each_marker_once_when_the_id_ranges_overlap() {
 }
 
 #[test]
+fn merging_history_keeps_one_card_for_a_call_the_run_replay_already_started() {
+    init_test_theme();
+    // A tab opening a running conversation: the run replay starts the tool that the saved
+    // message called before the saved history arrives.
+    let mut transcript = Transcript::default();
+    let input = json!({ "command": "slow command" });
+    transcript.record_tool_start("call-1".to_owned(), "bash".to_owned(), input.clone());
+    let mut history = Transcript::default();
+    history.push_str("the saved prompt\n\n");
+    history.record_tool_start("call-1".to_owned(), "bash".to_owned(), input);
+    transcript.merge_history_after_header(history);
+    transcript.record_tool_end(
+        "call-1",
+        "finished output\n".to_owned(),
+        false,
+        Some(120),
+        None,
+    );
+
+    let texts = cached_rows(&transcript, 60)
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>();
+    let cards = texts
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.contains("$ slow command"))
+        .map(|(row, _)| row)
+        .collect::<Vec<_>>();
+    assert_eq!(cards.len(), 1, "the call has one card: {texts:?}");
+    let prompt = texts
+        .iter()
+        .position(|row| row.contains("the saved prompt"))
+        .unwrap_or_else(|| panic!("the saved prompt is rendered: {texts:?}"));
+    assert!(
+        prompt < cards[0],
+        "the card follows the saved prompt: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|row| row.contains("finished output")),
+        "the card shows the result that arrived after the merge: {texts:?}"
+    );
+    render_cache_assert_matches_legacy(&transcript, &HashSet::new(), None, 60, false);
+}
+
+#[test]
 fn merge_history_after_header_preserves_and_renumbers_bash_blocks() {
     init_test_theme();
     let mut live = Transcript::default();

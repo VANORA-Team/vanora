@@ -32,6 +32,50 @@ pub(crate) struct SessionEventHub {
     journal: Arc<Mutex<EventJournal>>,
     persistence: Option<SessionRuntimeStore>,
     participants: Arc<Mutex<Vec<crate::protocol::SessionParticipant>>>,
+    pub(crate) side_questions: Arc<SideQuestionState>,
+    /// A client asked the Core to name this conversation from its first
+    /// message, as a terminal named the sessions it ran itself.
+    pub(crate) automatic_title: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// What side questions (`/btw`) are asked with, and the answers waiting to be
+/// recorded with the conversation.
+///
+/// A side question can be asked while a turn runs and owns the session, so
+/// the worker keeps the last snapshot of the session's model, prompt, and
+/// tools here, and records answers once the session is idle again.
+#[derive(Default)]
+pub(crate) struct SideQuestionState {
+    source: Mutex<Option<Arc<crate::runtime::SideQuestionSource>>>,
+    answers: Mutex<Vec<crate::runtime::SideAnswer>>,
+}
+
+impl SideQuestionState {
+    pub(crate) fn set_source(&self, source: crate::runtime::SideQuestionSource) {
+        *mutex_lock(&self.source) = Some(Arc::new(source));
+    }
+
+    pub(crate) fn source(&self) -> Option<Arc<crate::runtime::SideQuestionSource>> {
+        mutex_lock(&self.source).clone()
+    }
+
+    pub(crate) fn push_answer(&self, answer: crate::runtime::SideAnswer) {
+        mutex_lock(&self.answers).push(answer);
+    }
+
+    /// Answers not yet in the conversation, oldest first.
+    pub(crate) fn unrecorded(&self) -> Vec<crate::runtime::SideAnswer> {
+        mutex_lock(&self.answers).clone()
+    }
+
+    /// Record the waiting answers with an idle session.
+    pub(crate) fn record(&self, agent: &mut crate::runtime::AgentSession) {
+        for answer in std::mem::take(&mut *mutex_lock(&self.answers)) {
+            if let Err(error) = agent.record_side_question(&answer) {
+                log::warn!("vanora: could not record a side question: {error:#}");
+            }
+        }
+    }
 }
 
 /// One session event with an optional replay cursor.
@@ -157,6 +201,8 @@ pub(super) struct EventJournalSnapshot {
     pub(super) events: VecDeque<PublishedSessionEvent>,
     pub(super) cursor: u64,
     pub(super) gap: bool,
+    /// For a subscriber without a cursor, the run in progress at `cursor`.
+    pub(super) active_run: Vec<Arc<SharedEvent>>,
 }
 
 impl SessionEventHub {
@@ -185,6 +231,8 @@ impl SessionEventHub {
             })),
             persistence,
             participants: Arc::new(Mutex::new(Vec::new())),
+            side_questions: Arc::default(),
+            automatic_title: Arc::default(),
         })
     }
 
@@ -534,6 +582,12 @@ impl SessionEventHub {
         // boundary gap-free.
         let receiver = self.events.subscribe();
         let cursor = journal.cursor;
+        // A subscriber that has seen nothing yet joins a run in progress with
+        // the output it missed, read under the same lock as the cursor.
+        let active_run = match (after, journal.active_run.as_ref()) {
+            (None, Some(run)) => run.replay(),
+            _ => Vec::new(),
+        };
         let after = after.unwrap_or(cursor);
         let mut gap = after > cursor;
         let mut expected = after.checked_add(1);
@@ -563,6 +617,7 @@ impl SessionEventHub {
             events,
             cursor,
             gap,
+            active_run,
         }
     }
 }

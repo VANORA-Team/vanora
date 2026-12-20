@@ -64,36 +64,6 @@ fn the_same_model_id_from_another_provider_has_no_speed_picker() {
 }
 
 #[test]
-fn default_model_setting_splits_provider_and_model() {
-    assert_eq!(
-        default_model_identity("openai/gpt-6.1-sol"),
-        Some((Some("openai"), "gpt-6.1-sol"))
-    );
-    assert_eq!(
-        default_model_identity("openrouter/moonshotai/kimi-k2.7-code"),
-        Some((Some("openrouter"), "moonshotai/kimi-k2.7-code")),
-        "the provider is only the part before the first slash"
-    );
-    assert_eq!(
-        default_model_identity("gpt-6.1-sol"),
-        Some((None, "gpt-6.1-sol")),
-        "a bare model ID keeps Pi's provider choice"
-    );
-    assert_eq!(default_model_identity("  "), None);
-    assert_eq!(default_model_identity("openai/"), None);
-    assert_eq!(default_model_identity("/gpt-6.1-sol"), None);
-}
-
-#[test]
-fn model_scope_patterns_split_on_commas_and_trim() {
-    assert_eq!(
-        split_model_patterns(" openai/gpt-5 , anthropic/*,,"),
-        vec!["openai/gpt-5".to_owned(), "anthropic/*".to_owned()]
-    );
-    assert!(split_model_patterns(" , ").is_empty());
-}
-
-#[test]
 fn model_picker_filter_matches_provider_id_and_name() {
     let items = vec![
         prompt_model_autocomplete_item("anthropic", "claude-sonnet", Some("Claude Sonnet")),

@@ -824,6 +824,7 @@ impl App {
     }
 
     /// The history the page shows, as far as the tab has read it.
+    #[cfg(test)]
     pub(crate) fn viewed_agent_history(&self) -> Option<&AgentHistory> {
         let key = self.viewed_history()?;
         self.agent_histories.get(&key)

@@ -207,7 +207,7 @@ fn a_non_blocking_form_keeps_its_drafts_after_the_turn_ends() {
     handle_key(&mut app, key(KeyCode::Enter), 80);
     type_text(&mut app, "all of them");
     app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentEnd));
-    app.handle_worker_event(UiEvent::PromptFinished { error: None });
+    app.handle_worker_event(UiEvent::RemotePromptSucceeded);
 
     assert_eq!(app.state, RunState::AwaitingInteraction);
     assert_eq!(app.ask_form.current, 1);
@@ -238,7 +238,7 @@ fn esc_dismisses_a_non_blocking_question_and_cancels_a_blocking_one() {
     app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentStart));
     asking(&mut app, 60, form(), true);
     app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentEnd));
-    app.handle_worker_event(UiEvent::PromptFinished { error: None });
+    app.handle_worker_event(UiEvent::RemotePromptSucceeded);
     assert_eq!(app.state, RunState::AwaitingInteraction);
     assert!(matches!(
         handle_key(&mut app, key(KeyCode::Esc), 80),

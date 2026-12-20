@@ -1610,25 +1610,22 @@ fn higher_priority_modals_and_interactions_preempt_open_transcript_search() {
     input::open_transcript_search(&mut app, "needle");
     assert!(input::search_owns_input(&app));
 
-    // Async local workspace trust prompt receives Esc instead of transcript search.
-    let (answer_tx, mut answer_rx) = tokio::sync::oneshot::channel();
-    app.local_workspace_trust = Some(trust_prompt::WorkspaceTrustPrompt::Open {
-        workspace: std::path::PathBuf::from("/tmp/example"),
-        answer: answer_tx,
-        selected: false,
-    });
+    // The local workspace trust manager receives Esc instead of transcript search.
+    let trust_dir = tempfile::tempdir().unwrap();
+    app.local_workspace_trust = Some(trust_prompt::WorkspaceTrustPrompt::Manage(Box::new(
+        trust_prompt::manager::Manager::new(
+            vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(trust_dir.path()),
+            trust_dir.path(),
+        )
+        .unwrap(),
+    )));
     assert!(!input::search_owns_input(&app));
-    assert_eq!(
-        paste::bracketed_paste_target(&app),
-        paste::BracketedPasteTarget::Ignored
-    );
     let action = handle_key(
         &mut app,
         KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
         80,
     );
     assert!(matches!(action, Action::None));
-    assert_eq!(answer_rx.try_recv().ok(), Some(false));
     assert!(app.local_workspace_trust.is_none());
     assert!(
         app.search.is_some(),

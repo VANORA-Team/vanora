@@ -27,6 +27,7 @@ fn init_test_theme() {
     });
 }
 
+/// A tab on this machine's Core; nothing sends on its channels.
 fn make_tab(id: usize, workspace: &Path) -> Tab {
     init_test_theme();
     let (prompt_tx, _) = mpsc::unbounded_channel();
@@ -37,28 +38,15 @@ fn make_tab(id: usize, workspace: &Path) -> Tab {
     let mut app = App::new("test-provider", None, "test-model", String::new(), None);
     app.state = RunState::Editing;
     app.workspace_root = Some(workspace.to_path_buf());
+    app.remote_access = Some(RemoteAccess::Owner);
+    app.local_core = true;
     Tab {
         id,
         title: format!("Tab {id}"),
         app,
         autocomplete_root: Some(workspace.to_path_buf()),
         git_branch: None,
-        local_resources: Some(LocalTabResources {
-            directory: workspace.to_path_buf(),
-            workspace_trusted: true,
-            agent_user_dir: workspace.to_path_buf(),
-            prompt_paths: Vec::new(),
-            skill_paths: Vec::new(),
-            templates: Arc::new(PromptTemplates::default()),
-            skills: Arc::new(SkillCatalog::default()),
-            plugin_commands: Vec::new(),
-        }),
-        session_reader: None,
-        session_name_control: None,
-        session_store: None,
         session_id: None,
-        bash_control: BashControlHandle::default(),
-        queue_control: None,
         host: None,
         remote_workspace: None,
         remote_session_id: None,
@@ -73,56 +61,20 @@ fn make_tab(id: usize, workspace: &Path) -> Tab {
     }
 }
 
+/// This machine's Core, at an address nothing answers on.
 fn make_local_mode() -> SessionMode {
-    let dir = std::env::temp_dir().join("vanora-tui-plugin-test-mode");
-    let provider: ProviderKind = "openai".parse().unwrap();
-    SessionMode::Local(Box::new(LocalSessionMode {
-        settings: SessionSettings {
-            workspace_trusted: true,
-            plugins: Arc::new(PluginManager::empty()),
-            provider: provider.clone(),
-            api: None,
-            model: "gpt-4o-mini".to_owned(),
-            api_key: "test".to_owned(),
-            api_key_override: None,
-            base_url_override: None,
-            request_options: Default::default(),
-            thinking_selection: ThinkingSelection::Unspecified,
-            base_url: None,
-            google_cloud_project: None,
-            google_cloud_location: None,
-            tool_dir: dir.clone(),
-            agent_user_dir: dir.join("user-agents"),
-            agent_project_dir: dir.join("project-agents"),
-            settings_skill_paths: Vec::new(),
-            settings_prompt_paths: Vec::new(),
-            store: SessionStore::from_sessions_dir(dir.join("sessions")),
-            permission_mode: Default::default(),
-            permission_preset: None,
-            sandbox_mode: None,
-            approval_policy: None,
-            auto_review: None,
-            mcp: Default::default(),
-            prompt_templates: Arc::new(PromptTemplates::default()),
-            skills: Arc::new(SkillCatalog::default()),
-            scoped_models: Vec::new(),
-            task_completion_notification_mode: Default::default(),
-            settings: Arc::new(VanoraSettings::default()),
-        },
-        provider,
-        api: None,
-        model: "gpt-4o-mini".to_owned(),
-        model_autocomplete_items: Vec::new(),
-        thinking_autocomplete_items: Vec::new(),
-        scoped_model_options: Vec::new(),
+    RemoteSessionMode {
+        host: None,
+        peer: RemotePeer::new("http://127.0.0.1:1", "test-owner").unwrap(),
+        access: RemoteAccess::Owner,
+        model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
-        signed_out: false,
-        explicit_provider: false,
-        explicit_model: false,
-        cli_plugins: None,
-        closing_sessions: Arc::new(ClosingLocalSessions::default()),
-        pending_sessions: Arc::new(PendingLocalSessions::default()),
-    }))
+        local: Some(LocalCoreInfo {
+            shared: None,
+            overrides: LaunchOverrides::default(),
+            launch: Vec::new(),
+        }),
+    }
 }
 
 fn write_wasm_plugin_package(
@@ -532,7 +484,7 @@ async fn wasm_panel_opens_navigates_nested_widgets_and_draws_without_invoking_wa
 }
 
 #[tokio::test]
-async fn session_queries_and_recent_messages_work_locally_and_remotely_with_caps_and_permissions() {
+async fn session_queries_and_recent_messages_go_through_the_core_with_caps_and_permissions() {
     init_test_theme();
     let workspace = tempdir().unwrap();
     let user_dir = tempdir().unwrap();
@@ -621,6 +573,70 @@ async fn session_queries_and_recent_messages_work_locally_and_remotely_with_caps
     .on_update_default(TuiReply::EchoEventAsState)
     .build();
 
+    // The conversation runs in a Core, which serves its list and its export.
+    let mut exported_jsonl = Vec::new();
+    store.export_jsonl(session_id, &mut exported_jsonl).unwrap();
+    let core_sid = session_id.to_string();
+    let app_router = Router::new()
+        .route(
+            "/v2/sessions/{id}/export.jsonl",
+            get(
+                |AxumPath(id): AxumPath<String>,
+                 AxumState((expected_id, body)): AxumState<(String, Vec<u8>)>| async move {
+                    if id != expected_id {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, "application/x-ndjson"),
+                            (
+                                header::CONTENT_DISPOSITION,
+                                "attachment; filename=\"session.jsonl\"",
+                            ),
+                        ],
+                        body,
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/v2/sessions",
+            get(
+                |AxumState((expected_id, _)): AxumState<(String, Vec<u8>)>| async move {
+                    Json(json!({
+                        "protocolVersion": vanora_core::protocol::PROTOCOL_VERSION,
+                        "sessions": [expected_id],
+                        "sessionSummaries": [{
+                            "sessionId": expected_id,
+                            "createdAtMs": 0,
+                            "sessionName": "Review Session",
+                            "entryCount": 61
+                        }]
+                    }))
+                },
+            ),
+        )
+        .with_state((core_sid.clone(), exported_jsonl));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app_router).await;
+    });
+    let mode = RemoteSessionMode {
+        host: None,
+        peer: RemotePeer::new(&format!("http://{addr}"), "test-token").unwrap(),
+        access: RemoteAccess::Owner,
+        model_catalog: Default::default(),
+        keymap: keymap::KeymapCell::new(None),
+        local: Some(LocalCoreInfo {
+            shared: None,
+            overrides: LaunchOverrides::default(),
+            launch: Vec::new(),
+        }),
+    };
+
     // 1) Permission-denied check when `session.recentMessages` is NOT granted:
     let denied_pkg = write_wasm_plugin_package(
         cli_dir.path(),
@@ -637,13 +653,11 @@ async fn session_queries_and_recent_messages_work_locally_and_remotely_with_caps
     );
     assert!(diag.is_empty(), "{diag:?}");
     let mut tab = make_tab(1, workspace.path());
-    tab.session_store = Some(store.clone());
-    tab.session_id = Some(session_id);
-    let local_mode = make_local_mode();
+    tab.remote_session_id = Some(core_sid);
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     bind(&mut tab, &denied_catalog);
 
-    assert!(execute(&mut tab, &local_mode, "/inspect-recent", &event_tx));
+    assert!(execute(&mut tab, &mode, "/inspect-recent", &event_tx));
     assert!(!is_open(&tab.app));
     assert!(
         tab.app.status.contains("session.recentMessages"),
@@ -678,12 +692,7 @@ async fn session_queries_and_recent_messages_work_locally_and_remotely_with_caps
     bind(&mut tab, &allowed_catalog);
 
     // Test `getSession` + `listSessions`:
-    assert!(execute(
-        &mut tab,
-        &local_mode,
-        "/inspect-session",
-        &event_tx
-    ));
+    assert!(execute(&mut tab, &mode, "/inspect-session", &event_tx));
     assert!(is_open(&tab.app));
     let mut seen_ids = Vec::new();
     for _ in 0..2 {
@@ -708,8 +717,8 @@ async fn session_queries_and_recent_messages_work_locally_and_remotely_with_caps
     seen_ids.sort();
     assert_eq!(seen_ids, vec!["all", "cur"]);
 
-    // Test local `recentMessages`:
-    assert!(execute(&mut tab, &local_mode, "/inspect-recent", &event_tx));
+    // Test `recentMessages`:
+    assert!(execute(&mut tab, &mode, "/inspect-recent", &event_tx));
     let (_, UiEvent::TuiPluginResult(res)) = time::timeout(Duration::from_secs(5), event_rx.recv())
         .await
         .unwrap()
@@ -748,97 +757,6 @@ async fn session_queries_and_recent_messages_work_locally_and_remotely_with_caps
             .starts_with("assistant-29"),
         "most recent message must be at the end in chronological order"
     );
-
-    // 3) Test remote `recentMessages` over `RemotePeer` against an in-process Axum server!
-    let mut exported_jsonl = Vec::new();
-    store.export_jsonl(session_id, &mut exported_jsonl).unwrap();
-    let remote_sid = session_id.to_string();
-    let app_router = Router::new()
-        .route(
-            "/v2/sessions/{id}/export.jsonl",
-            get(
-                |AxumPath(id): AxumPath<String>,
-                 AxumState((expected_id, body)): AxumState<(String, Vec<u8>)>| async move {
-                    if id != expected_id {
-                        return StatusCode::NOT_FOUND.into_response();
-                    }
-                    (
-                        StatusCode::OK,
-                        [
-                            (header::CONTENT_TYPE, "application/x-ndjson"),
-                            (
-                                header::CONTENT_DISPOSITION,
-                                "attachment; filename=\"session.jsonl\"",
-                            ),
-                        ],
-                        body,
-                    )
-                        .into_response()
-                },
-            ),
-        )
-        .route(
-            "/v2/sessions",
-            get(
-                |AxumState((expected_id, _)): AxumState<(String, Vec<u8>)>| async move {
-                    Json(json!({
-                        "sessions": [{
-                            "sessionId": expected_id,
-                            "sessionName": "Remote Session",
-                            "entryCount": 61
-                        }]
-                    }))
-                },
-            ),
-        )
-        .with_state((remote_sid.clone(), exported_jsonl));
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_task = tokio::spawn(async move {
-        let _ = axum::serve(listener, app_router).await;
-    });
-
-    let peer = RemotePeer::new(&format!("http://{addr}"), "test-token").unwrap();
-    let remote_mode = SessionMode::Remote(Box::new(RemoteSessionMode {
-        host: Some(Arc::from("prod-box")),
-        peer,
-        access: RemoteAccess::Owner,
-        model_catalog: Default::default(),
-        keymap: keymap::KeymapCell::new(None),
-    }));
-
-    let mut remote_tab = make_tab(2, workspace.path());
-    remote_tab.session_id = None;
-    remote_tab.remote_session_id = Some(remote_sid);
-    remote_tab.host = Some(Arc::from("prod-box"));
-    bind(&mut remote_tab, &allowed_catalog);
-
-    assert!(execute(
-        &mut remote_tab,
-        &remote_mode,
-        "/inspect-recent",
-        &event_tx
-    ));
-    let (_, UiEvent::TuiPluginResult(remote_res)) =
-        time::timeout(Duration::from_secs(5), event_rx.recv())
-            .await
-            .unwrap()
-            .unwrap()
-    else {
-        panic!("expected remote TuiPluginResult");
-    };
-    deliver(&mut remote_tab.app, *remote_res);
-    let remote_state = &remote_tab.app.tui_plugins.panel.as_ref().unwrap().state;
-    assert_eq!(remote_state["ok"], true, "{remote_state}");
-    let remote_msgs = remote_state["value"].as_array().unwrap();
-    assert_eq!(remote_msgs.len(), messages.len());
-    assert!(
-        remote_msgs.last().unwrap()["text"]
-            .as_str()
-            .unwrap()
-            .starts_with("assistant-29")
-    );
     server_task.abort();
 }
 
@@ -847,13 +765,11 @@ async fn draft_insert_sanitizes_on_user_actions_and_blocks_background_or_view_on
     let workspace = tempdir().unwrap();
     let user_dir = tempdir().unwrap();
     let cli_dir = tempdir().unwrap();
-    let store_dir = tempdir().unwrap();
-    let store = SessionStore::from_sessions_dir(store_dir.path());
-    let session_id = store.create(SessionMetadata::new(json!({}))).unwrap().id;
+    let session_id = SessionId::new();
 
     let mut tab = make_tab(1, workspace.path());
-    tab.session_store = Some(store);
     tab.session_id = Some(session_id);
+    tab.remote_session_id = Some(session_id.to_string());
     let wasm = RoutedTuiComponent::new(json!({
         "tuiCommands": [
             { "name": "quick-quote", "description": "Insert immediately", "argumentHint": "[mode]" },
@@ -1053,16 +969,23 @@ async fn infinite_loop_timeout_40ms_recovers_without_freezing_tui_and_reload_inv
         "{diagnostics:?}"
     );
 
-    // 2) Approve project plugin via `/trust` picker and reload `Catalog::load`.
+    // 2) Approve the project plugin in the `/trust` picker the Core's snapshot opens, save the
+    // choice the way the Core does, and reload `Catalog::load`.
     let mut tab = make_tab(1, workspace.path());
-    assert!(handle_tui_trust_command(
-        &mut tab.app,
-        &settings_path,
-        "/trust"
-    ));
+    let snapshot =
+        vanora_core::runtime::plugins::project_plugin_trust(workspace.path(), &settings_path)
+            .unwrap();
+    open_project_plugin_trust_picker(&mut tab.app, workspace.path().to_path_buf(), snapshot);
     let mut picker = tab.app.trust_picker.take().expect("trust picker opened");
     picker.selected = 0;
-    picker.save(&settings_path).unwrap();
+    let update = picker.update();
+    vanora_core::runtime::plugins::update_project_plugin_trust(
+        workspace.path(),
+        &settings_path,
+        &update.reviewed,
+        update.trusted,
+    )
+    .unwrap();
 
     let (catalog, diagnostics) = Catalog::load(workspace.path(), user_dir.path(), &[], true, false);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");

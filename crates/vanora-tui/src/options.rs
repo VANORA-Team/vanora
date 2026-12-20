@@ -112,10 +112,17 @@ pub(crate) struct Args {
     #[arg(long = "participant-name", value_name = "NAME")]
     pub(crate) participant_name: Option<String>,
 
-    /// Attach to the user-level Vanora daemon, starting it when it is not
-    /// running. Uses a new session unless --session is given.
-    #[arg(long)]
+    /// Attach to the shared Vanora Core, starting it when it is not running.
+    /// This is the default; with the flag, a shared Core that cannot be used
+    /// is an error instead of a reason to run a private one.
+    #[arg(long, conflicts_with = "no_daemon")]
     pub(crate) daemon: bool,
+
+    /// Run conversations in a Core inside this process instead of the shared
+    /// Core. Its conversations are not visible to other terminals or devices,
+    /// and its commands see this terminal's environment.
+    #[arg(long, conflicts_with_all = ["server", "host"])]
+    pub(crate) no_daemon: bool,
 
     /// Attach to this remote session ID instead of choosing from the server list.
     #[arg(long, conflicts_with = "new_session")]

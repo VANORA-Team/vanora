@@ -128,6 +128,32 @@ pub(crate) fn argument_suggestions(prefix: &str) -> Vec<PromptAutocompleteItem> 
     )
 }
 
+/// Where the picker reads this machine's subagent roles and their saved models.
+struct RoleSource {
+    directory: PathBuf,
+    user_config: PathBuf,
+    workspace_trusted: bool,
+}
+
+impl RoleSource {
+    fn for_tab(tab: &Tab) -> Result<Self> {
+        let directory = tab
+            .autocomplete_root
+            .clone()
+            .context("Role models are saved on this machine; open a tab on this machine's Core")?;
+        let user_config = user_config_dir()?;
+        let workspace_trusted =
+            vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(user_config.clone())
+                .status(&directory)?
+                .allows_project_resources();
+        Ok(Self {
+            directory,
+            user_config,
+            workspace_trusted,
+        })
+    }
+}
+
 pub(crate) fn handle_command(ctx: &mut CommandContext<'_>, prompt: &str, argument: &str) -> bool {
     let tab = &mut ctx.tabs[ctx.active_tab];
     let argument = argument.trim();
@@ -135,10 +161,7 @@ pub(crate) fn handle_command(ctx: &mut CommandContext<'_>, prompt: &str, argumen
     let result = if argument.split_whitespace().count() > 1 {
         Err(anyhow::anyhow!("Use /role-models or /role-models <role>"))
     } else {
-        tab.local_resources
-            .as_ref()
-            .context("Session is unavailable")
-            .and_then(|resources| open_picker(&mut tab.app, resources, role))
+        RoleSource::for_tab(tab).and_then(|source| open_picker(&mut tab.app, &source, role))
     };
     if let Err(error) = result {
         tab.app.status = sanitize_single_line(&format!("{error:#}"));
@@ -147,23 +170,20 @@ pub(crate) fn handle_command(ctx: &mut CommandContext<'_>, prompt: &str, argumen
     true
 }
 
-fn open_picker(app: &mut App, resources: &LocalTabResources, role: Option<&str>) -> Result<()> {
-    let user_config = resources
-        .agent_user_dir
-        .parent()
-        .context("User settings directory is unavailable")?;
+fn open_picker(app: &mut App, source: &RoleSource, role: Option<&str>) -> Result<()> {
+    let user_config = source.user_config.as_path();
     let user_models = VanoraSettings::read_for_user(user_config).subagents;
-    let (effective_models, scope) = if resources.workspace_trusted {
+    let (effective_models, scope) = if source.workspace_trusted {
         (
-            VanoraSettings::read_for_workspace(&resources.directory, user_config).subagents,
+            VanoraSettings::read_for_workspace(&source.directory, user_config).subagents,
             AgentScope::Both,
         )
     } else {
         (user_models.clone(), AgentScope::User)
     };
     let mut definitions = vanora_core::runtime::discover_agents(
-        &resources.agent_user_dir,
-        resources.directory.join(".vanora/agents"),
+        user_config.join("agents"),
+        source.directory.join(".vanora/agents"),
         scope,
     )?;
     definitions.retain(|definition| selectable_role(&definition.id));
@@ -247,10 +267,7 @@ pub(crate) fn handle_key(app: &mut App, keymap: &keymap::Keymap, key: KeyEvent) 
     action
 }
 
-pub(crate) fn save(mode: &mut SessionMode, tabs: &mut [Tab], active: usize, model: Option<String>) {
-    let SessionMode::Local(local) = mode else {
-        return;
-    };
+pub(crate) fn save(tabs: &mut [Tab], active: usize, model: Option<String>) {
     let tab = &mut tabs[active];
     let Some(picker) = &mut tab.app.role_model_picker else {
         return;
@@ -269,10 +286,9 @@ pub(crate) fn save(mode: &mut SessionMode, tabs: &mut [Tab], active: usize, mode
         .unwrap_or(&tab.app.model_label);
     tab.app.status = format!("{role} · {}", picker.role_model_label(&role, parent));
 
-    Arc::make_mut(&mut local.settings.settings)
-        .subagents
-        .set_user_role_model(&role, model.as_deref());
-    for tab in tabs.iter().filter(|tab| tab.local_resources.is_some()) {
+    // The open sessions on this machine's Core take the saved choice now; the Core reads it
+    // from the settings for sessions it opens later.
+    for tab in tabs.iter().filter(|tab| tab.autocomplete_root.is_some()) {
         let _ = tab
             .setting_tx
             .send(SessionSettingRequest::SubagentRoleModel {
@@ -286,16 +302,11 @@ pub(crate) fn save(mode: &mut SessionMode, tabs: &mut [Tab], active: usize, mode
 mod tests {
     use super::*;
 
-    fn resources(directory: &Path) -> LocalTabResources {
-        LocalTabResources {
+    fn resources(directory: &Path) -> RoleSource {
+        RoleSource {
             directory: directory.to_path_buf(),
+            user_config: directory.to_path_buf(),
             workspace_trusted: false,
-            agent_user_dir: directory.join("agents"),
-            prompt_paths: Vec::new(),
-            skill_paths: Vec::new(),
-            templates: Arc::default(),
-            skills: Arc::default(),
-            plugin_commands: Vec::new(),
         }
     }
 

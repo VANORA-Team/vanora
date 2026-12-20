@@ -3,6 +3,18 @@
 use super::*;
 
 impl App {
+    /// Offer the Core's prompt templates, and its skills while skill commands
+    /// are on, as slash commands.
+    pub(crate) fn refresh_prompt_resource_items(&mut self) {
+        self.prompt_resource_items = prompt_resource_commands_from_rpc_metadata(
+            &self.command_catalog,
+            self.enable_skill_commands,
+        );
+        if let Some(context) = &self.startup_context {
+            self.startup_resources = startup_resources(context, &self.command_catalog);
+        }
+    }
+
     pub(super) fn update_goal_state(&mut self, state: GoalState, snapshot: bool) {
         let goal = state.current();
         if self
@@ -92,28 +104,21 @@ impl App {
             }
             UiEvent::TuiPluginResult(result) => tui_plugins::deliver(self, *result),
             UiEvent::PluginPanelLoaded(..) => {}
-            UiEvent::LocalWorkspaceTrustRequired { workspace, answer } => {
-                self.cancel_prompt_autocomplete();
-                self.local_workspace_trust = Some(trust_prompt::WorkspaceTrustPrompt::Open {
-                    workspace,
-                    answer,
-                    selected: false,
-                });
-            }
-            // The event loop turns a loaded session into a tab; a single tab has nowhere to put it.
-            UiEvent::TabResumed { .. } => {}
             UiEvent::RemoteTabReady { .. }
             | UiEvent::HostTabOpened { .. }
             | UiEvent::HostTask(_)
-            | UiEvent::HostDirectory(_) => {}
+            | UiEvent::HostDirectory(_)
+            | UiEvent::SharedCorePeerChanged(_) => {}
             UiEvent::ConfirmCoreRestart {
                 active_tasks,
+                reason,
                 answer,
             } => {
                 if let Some(hosts::HostPicker::Switching { selected }) = self.host_picker {
                     self.host_picker = Some(hosts::HostPicker::ConfirmRestart {
                         selected,
                         active_tasks,
+                        reason,
                         answer,
                     });
                 }
@@ -166,7 +171,6 @@ impl App {
             } => {
                 hosts::finish_relay_decision(self, invitation_id, result);
             }
-            UiEvent::BranchedTabReady { .. } => {}
             UiEvent::PromptAutocompleteResults {
                 request_id,
                 key,
@@ -180,7 +184,10 @@ impl App {
                     self.apply_prompt_autocomplete_results(&key, items, explicit_tab);
                 }
             }
-            UiEvent::PromptCommandsLoaded(items) => self.prompt_resource_items = items,
+            UiEvent::PromptCommandsLoaded(catalog) => {
+                self.command_catalog = catalog;
+                self.refresh_prompt_resource_items();
+            }
             UiEvent::SessionsLoaded {
                 request_id,
                 current_dir,
@@ -202,25 +209,6 @@ impl App {
             }
             UiEvent::ModelCatalogWarning(message) => {
                 self.append_transcript_notice("warning", message);
-            }
-            UiEvent::ModelSpeedsRefreshed { provider, items } => {
-                // Startup may finish after a login or an interactive refresh took over.
-                if self.remote_access.is_none()
-                    && self.model_catalog_refresh.is_none()
-                    && self
-                        .current_model_value
-                        .as_deref()
-                        .and_then(|v| v.split_once('/'))
-                        .is_some_and(|(id, _)| id == provider)
-                {
-                    for item in &mut self.model_autocomplete_items {
-                        if let Some(updated) =
-                            items.iter().find(|updated| updated.value == item.value)
-                        {
-                            item.fast_description.clone_from(&updated.fast_description);
-                        }
-                    }
-                }
             }
             UiEvent::ModelCatalogRefreshed {
                 request_id,
@@ -325,7 +313,6 @@ impl App {
                 self.subagent_runs = runs;
                 self.prune_agent_histories();
             }
-            UiEvent::SubagentControl(control) => self.subagent_control = Some(control),
             UiEvent::SubagentHistory {
                 task_id,
                 step,
@@ -470,10 +457,6 @@ impl App {
                 });
                 self.finish_session_page(session_name, session_file, stats, error);
             }
-            UiEvent::SideQuestionSource(source) => self.side_question_source = Some(source),
-            // The tab takes the title as its name where the event is dispatched, with the tabs
-            // that show the same session.
-            UiEvent::SessionTitled(_) => {}
             UiEvent::SideQuestionHistory { session, records } => {
                 self.load_side_question_history(session, records);
             }
@@ -662,74 +645,23 @@ impl App {
                     self.follow_stream_output();
                 }
             }
-            UiEvent::LocalTreeLoaded {
-                session_id,
-                snapshot,
-            } => install_branch_tree(self, session_id, snapshot),
             UiEvent::ForkTargetsLoaded {
                 session_id,
                 messages,
             } => install_fork_targets(self, session_id, messages),
-            UiEvent::TranscriptRefreshed { id, result } => {
-                if id != self.transcript_refresh_id {
-                    return;
-                }
-                match result {
-                    Ok(history) => {
-                        self.reset_transcript_stream();
-                        self.transcript.replace_history_after_header(history);
-                    }
-                    Err(error) => {
-                        self.status = format!(
-                            "Navigated to selected point · transcript refresh failed: {}",
-                            sanitize_terminal_text(&error)
-                        );
-                    }
-                }
-            }
             UiEvent::RemoteTreeLoaded {
                 tree,
                 leaf_id,
                 error,
-            } => {
-                if let Some(error) = error {
+            } => match error {
+                Some(error) => {
                     self.status = format!(
-                        "Could not load remote session tree: {}",
+                        "Could not load the session tree: {}",
                         sanitize_terminal_text(&error)
                     );
-                } else {
-                    match session_tree_state_from_values(&tree, leaf_id.as_deref()) {
-                        Ok(tree) => {
-                            let items = flatten_session_tree(&tree);
-                            if items.is_empty() {
-                                self.status = "No session entries to show".to_owned();
-                            } else {
-                                let selected = crate::commands::tree_nearest_visible_index(
-                                    &tree, &items, tree.leaf,
-                                )
-                                .unwrap_or(items.len().saturating_sub(1));
-                                let last_selected =
-                                    items.get(selected).and_then(|item| item.entry_id);
-                                self.branch_picker = Some(BranchPicker {
-                                    session_id: SessionId::new(),
-                                    kind: BranchPickerKind::Tree,
-                                    items,
-                                    selected,
-                                    last_selected,
-                                    tree: Some(tree),
-                                });
-                                self.status = "Session tree (remote, read-only)".to_owned();
-                            }
-                        }
-                        Err(error) => {
-                            self.status = format!(
-                                "Could not read remote session tree: {}",
-                                sanitize_terminal_text(&error)
-                            );
-                        }
-                    }
                 }
-            }
+                None => install_session_tree(self, &tree, leaf_id.as_deref()),
+            },
             UiEvent::RemoteProjectPluginTrustLoaded(result) => match result {
                 Ok(snapshot) => {
                     self.status.clear();
@@ -759,8 +691,8 @@ impl App {
             }
             UiEvent::RemoteWorkspaceReloadFinished(result) => match result {
                 Ok(result) => {
-                    self.prompt_resource_items =
-                        prompt_resource_commands_from_rpc_metadata(&result.command_catalog);
+                    self.command_catalog = result.command_catalog.clone();
+                    self.refresh_prompt_resource_items();
                     let prefix = self.reload_status_pending.take().unwrap_or_default();
                     self.reload_status_pending = Some(format!(
                         "Reloaded host catalogs · {} command(s) available · {prefix}",
@@ -823,6 +755,7 @@ impl App {
                 uncertain,
             } => {
                 self.model_switch_pending = false;
+                let signing_in = std::mem::take(&mut self.signing_in);
                 if let Some(model_info) = model_info {
                     self.model_switch_uncertain = false;
                     if model_info["pending"].as_bool() == Some(true) {
@@ -835,13 +768,13 @@ impl App {
                     self.plan_quota = None;
                     self.plan_quota_window = None;
                     // The session only accepts a switch to a model it found a credential for.
-                    let was_signed_out = std::mem::take(&mut self.needs_login);
+                    let was_signed_out = std::mem::take(&mut self.needs_login) || signing_in;
                     self.update_model_info(&model_info);
                     let model = model_info
                         .get("id")
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("selected model");
-                    self.status = if self.remote_access.is_some() {
+                    self.status = if self.on_remote_host() {
                         format!(
                             "Selected {} · other tabs on this remote session share the model",
                             sanitize_terminal_text(model)
@@ -895,7 +828,7 @@ impl App {
                 self.thinking_switch_pending = false;
                 if let Some(selection) = selection {
                     self.update_thinking_selection(selection);
-                    self.status = if self.remote_access.is_some() {
+                    self.status = if self.on_remote_host() {
                         format!(
                             "Thinking level set to {} · other tabs on this remote session share it",
                             thinking_selection_label(selection)
@@ -1133,7 +1066,7 @@ impl App {
                             setting.label(),
                             if enabled { "on" } else { "off" }
                         );
-                        if self.remote_access.is_some() {
+                        if self.on_remote_host() {
                             self.status
                                 .push_str(" · shared with other tabs on this remote session");
                         }
@@ -1458,17 +1391,19 @@ impl App {
                 self.session_cost = stats.as_ref().map_or(0.0, session_cost);
             }
             UiEvent::Interaction(request) => {
-                if self.is_view_only() && request.remote_id().is_some() {
+                if self.is_view_only() {
                     self.status = "View-only guest · you cannot answer this request".to_owned();
                     return;
                 }
-                if request.remote_id().is_some_and(|id| {
-                    self.pending_interactions
-                        .iter()
-                        .any(|pending| pending.remote_id() == Some(id))
-                }) {
+                if self
+                    .pending_interactions
+                    .iter()
+                    .any(|pending| pending.id() == request.id())
+                {
                     return;
                 }
+                // An unavailable tab leaves the request to the Core, which offers it again
+                // when the tab attaches.
                 if self.state != RunState::Unavailable {
                     let index = if request.is_deferred() {
                         self.pending_interactions.len()
@@ -1486,46 +1421,9 @@ impl App {
                         // with whatever the reader had typed, and clears the editor for it.
                         self.update_interaction_status();
                     }
-                } else {
-                    deny_or_drop_interaction(request);
-                }
-            }
-            UiEvent::PromptFinished { error } => {
-                self.finish_turn_interactions();
-                // The submitted prompt left the editor when it was sent; what the editor holds now
-                // is a draft the reader typed while the agent worked, which stays for them to send.
-                self.state = RunState::Editing;
-                self.program_outcome = match &error {
-                    Some(message) => ProgramOutcome::error(message),
-                    None => ProgramOutcome::Done,
-                };
-                if error.is_some() {
-                    let turn_failure_already_rendered =
-                        self.status.starts_with("Turn ") && self.status.ends_with(" failed");
-                    if !turn_failure_already_rendered && let Some(message) = &error {
-                        self.transcript.push_str(&format!(
-                            "\n[request failed] {}\n",
-                            sanitize_terminal_text(message)
-                        ));
-                    }
-                }
-                self.status = match error {
-                    Some(_) => "Request failed · enter another prompt".to_owned(),
-                    None => Self::completed_status(),
-                };
-            }
-            UiEvent::Interrupted => {
-                self.finish_turn_interactions();
-                self.state = RunState::Editing;
-                // An interrupted run has no outcome worth reporting.
-                self.program_outcome = ProgramOutcome::Idle;
-                if !self.status.starts_with("Interrupted · queued") && !self.queue_input_uncertain
-                {
-                    self.status = "Interrupted · enter another prompt".to_owned();
                 }
             }
             UiEvent::RemoteInteractionResolved(id) => self.resolve_remote_interaction(id),
-            UiEvent::InteractionWithdrawn(id) => self.resolve_local_interaction(id),
             UiEvent::ClipboardPasteFinished {
                 target,
                 focus_version,
@@ -1568,7 +1466,14 @@ impl App {
                     self.report_clipboard_copy(status, delivery);
                 }
             }
-            UiEvent::RemoteHistoryLoaded { history, anchor_at } => {
+            UiEvent::RemoteHistoryLoaded {
+                history,
+                anchor_at,
+                prompts,
+            } => {
+                for prompt in prompts {
+                    self.add_prompt_history(&prompt);
+                }
                 self.processes_stale |= !history.process_commands.is_empty();
                 let insert_at = self.transcript.history_insert_offset();
                 let previous_len = self.transcript.text.len();

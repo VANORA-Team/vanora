@@ -69,17 +69,17 @@ question while an answer is streaming cancels it and drops it from history.
 
 ## Limits
 
-- Local sessions only.
+- Asking needs owner, paired-device or full access to the conversation.
 - One active side question per tab at a time.
 - Card text is not included in transcript selection copy.
 
 ## Automatic session titles
 
-When you send the first message in an unnamed local session, the TUI sends a
-parallel request with the first 2,000 characters (no tools, history, or
-reasoning effort) to generate a short title. Until it arrives, the tab shows
-the start of your message; once returned, the title is saved as if set with
-`/rename`. A manual rename takes precedence, and requests that fail or exceed
-one minute leave the session unnamed. Title and usage always attach to the
-originating session (even if you switch conversations or close a saved tab;
-closing an unsaved draft discards it).
+When an unnamed conversation open in a terminal on this machine receives its
+first message, from any client, the Core sends a parallel request with the
+first 2,000 characters (no tools, history, or reasoning effort) to generate a
+short title. Until it arrives, the tab shows the start of your message; once
+returned, the title is saved as if set with `/rename` and every client shows
+it. A manual rename takes precedence, and requests that fail or exceed one
+minute leave the conversation unnamed. The title's usage is recorded with the
+conversation it names.

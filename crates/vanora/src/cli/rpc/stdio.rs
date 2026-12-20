@@ -11,7 +11,7 @@ use crate::protocol::{
     commands::{is_known_stdio_record_type, unknown_record_correlation},
     parse_stdio_input, serialize_jsonl_record,
 };
-use crate::runtime::{BashExecutionResult, SideAnswer};
+
 use anyhow::{Context, Result};
 use serde::Serialize;
 use tokio::sync::mpsc;
@@ -28,20 +28,10 @@ pub(super) enum InputRecord {
     Record(RpcInputRecord),
     Browser(BrowserControlRequest),
     SideQuestion(SideQuestionControlRequest),
-    SideQuestionFinished {
-        question_id: String,
-        generation: u64,
-        cancelled_flag: bool,
-        result: std::result::Result<Option<SideAnswer>, String>,
-    },
     /// A syntactically valid command object whose `type` is not supported.
     UnknownCommand {
         id: Option<String>,
         command: String,
-    },
-    BashFinished {
-        id: Option<String>,
-        result: std::result::Result<BashExecutionResult, String>,
     },
     ParseError(String),
     ReadError(String),

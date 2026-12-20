@@ -73,6 +73,14 @@ pub struct PairedDevice {
     pub name: String,
 }
 
+/// The private addresses paired devices can reach a Core on now, primary
+/// first (`GET /v2/lan/listeners`).
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanListeners {
+    pub addresses: Vec<std::net::SocketAddr>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingResponse {

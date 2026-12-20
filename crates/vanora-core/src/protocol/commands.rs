@@ -44,6 +44,12 @@ rpc_command_names! {
     SetAutoCompaction => COMMAND_SET_AUTO_COMPACTION,
     SetAutoRetry => COMMAND_SET_AUTO_RETRY,
     SetImageAutoResize => COMMAND_SET_IMAGE_AUTO_RESIZE,
+    SetSubagentRoleModel => COMMAND_SET_SUBAGENT_ROLE_MODEL,
+    SetTransport => COMMAND_SET_TRANSPORT,
+    SetInstallTelemetry => COMMAND_SET_INSTALL_TELEMETRY,
+    SetCompactionTrigger => COMMAND_SET_COMPACTION_TRIGGER,
+    GetPlanQuota => COMMAND_GET_PLAN_QUOTA,
+    EnableAutomaticTitle => COMMAND_ENABLE_AUTOMATIC_TITLE,
     AbortRetry => COMMAND_ABORT_RETRY,
     ReplyInteraction => COMMAND_REPLY_INTERACTION,
     Bash => COMMAND_BASH,
@@ -114,11 +120,18 @@ pub fn is_known_stdio_record_type(record_type: &str) -> bool {
     ) || is_known_input_record_type(record_type)
 }
 
-/// Whether a WebSocket input record type is understood: a JSONL input record
-/// or an idempotent request envelope, including the isolated-prompt envelope.
+/// Whether a WebSocket input record type is understood: a JSONL input record,
+/// an idempotent request envelope, including the isolated-prompt envelope, or
+/// a side question.
 pub fn is_known_websocket_record_type(record_type: &str) -> bool {
     record_type == RPC_REQUEST_RECORD_TYPE
         || record_type == RPC_ISOLATED_PROMPT_RECORD_TYPE
+        || matches!(
+            record_type,
+            crate::protocol::COMMAND_ASK_SIDE_QUESTION
+                | crate::protocol::COMMAND_CANCEL_SIDE_QUESTION
+                | crate::protocol::COMMAND_GET_SIDE_QUESTIONS
+        )
         || is_known_input_record_type(record_type)
 }
 

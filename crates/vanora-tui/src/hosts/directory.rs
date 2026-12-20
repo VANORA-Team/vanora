@@ -132,10 +132,7 @@ impl Hosts {
     }
 
     fn refresh_autocomplete(&mut self) {
-        self.autocomplete = autocomplete_items(
-            &self.profiles,
-            matches!(self.primary(), SessionMode::Local(_)),
-        );
+        self.autocomplete = autocomplete_items(&self.profiles, self.primary().local.is_some());
     }
 
     pub(crate) fn update_directory(&mut self, requester: usize, update: Update, tabs: &mut [Tab]) {

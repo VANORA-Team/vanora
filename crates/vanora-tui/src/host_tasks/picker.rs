@@ -406,7 +406,6 @@ pub(super) fn receive(tab: &mut Tab, hosts: &hosts::Hosts, event: Event) {
                 Some(requester) => reply(tab, requester, Ok(selection.response())),
                 None => handoff(
                     tab,
-                    hosts,
                     manual_task.expect("a manual selection has a task"),
                     &selection,
                 ),
@@ -424,7 +423,7 @@ pub(super) fn manual_prompt_available(tab: &Tab) -> bool {
         && !tab.app.has_pending_session_operation()
 }
 
-fn handoff(tab: &mut Tab, hosts: &hosts::Hosts, task: String, selection: &Selection) -> bool {
+fn handoff(tab: &mut Tab, task: String, selection: &Selection) -> bool {
     if !manual_prompt_available(tab) {
         report(
             &mut tab.app,
@@ -440,12 +439,11 @@ fn handoff(tab: &mut Tab, hosts: &hosts::Hosts, task: String, selection: &Select
          Do not transfer or sync files as part of dispatch.",
         selection.response(),
     );
-    let remote = matches!(hosts.mode(tab), SessionMode::Remote(_));
-    if remote && let Some(error) = remote_prompt_size_error(&prompt, &[]) {
+    if let Some(error) = remote_prompt_size_error(&prompt, &[]) {
         report(&mut tab.app, &error);
         return false;
     }
-    crate::run::start_prompt(tab, remote, &prompt, Vec::new())
+    crate::run::start_prompt(tab, &prompt, Vec::new())
 }
 
 fn evidence(source: HostTaskCodeProbe, destination: HostTaskCodeProbe) -> serde_json::Value {
@@ -637,7 +635,11 @@ mod tests {
                     host: "local".to_owned(),
                     session: "session".to_owned(),
                 },
-                source: Source::Local(std::path::PathBuf::from("/source")),
+                source: Source::Remote {
+                    peer: RemotePeer::new("http://127.0.0.1:1", "token").unwrap(),
+                    session: "session".to_owned(),
+                    workspace: Some("/source".to_owned()),
+                },
             },
             targets: (0..10)
                 .map(|index| Target {

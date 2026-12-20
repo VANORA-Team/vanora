@@ -1,6 +1,6 @@
 //! Pi JSON event mapping shared with the headless server.
 
-pub(crate) use crate::runtime::pi_events::{PiJsonEventMapper, pi_usage};
+pub(crate) use crate::runtime::pi_events::PiJsonEventMapper;
 
 #[cfg(test)]
 mod tests {

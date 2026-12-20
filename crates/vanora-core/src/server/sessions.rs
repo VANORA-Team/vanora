@@ -158,6 +158,7 @@ pub(crate) struct SessionWorker {
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     idle_since: Option<Instant>,
+    in_place_sessions: bool,
 }
 
 impl SessionWorker {
@@ -220,6 +221,39 @@ pub(crate) enum WorkerRequest {
         recent_limit: Option<NonZeroUsize>,
         reply: oneshot::Sender<Result<SessionSnapshotResponse>>,
     },
+    /// What a side question asks with: fresh from an idle session, otherwise
+    /// the snapshot taken when the running turn started.
+    SideQuestionSource {
+        reply: oneshot::Sender<Result<Arc<crate::runtime::SideQuestionSource>>>,
+    },
+    /// The side questions the conversation kept, with answers still waiting
+    /// to be recorded.
+    SideQuestionHistory {
+        reply: oneshot::Sender<Result<Vec<crate::runtime::SideQuestionRecord>>>,
+    },
+    /// An answer joined [`SessionEventHub::side_questions`]; an idle worker
+    /// records it now, a busy one when its turn ends.
+    SideQuestionAnswered,
+}
+
+/// How the client of a session its embedder registered answers it.
+#[derive(Clone, Copy, Debug)]
+pub struct SessionFrontend {
+    /// Whether a client answers the session's approvals and questions.
+    /// Without one they fail closed, and the model receives a tool error.
+    pub interactive: bool,
+    /// Whether the client can review a request to run a command outside the
+    /// sandbox. Without that, the agent offers no sandbox escalation.
+    pub sandbox_review: bool,
+}
+
+impl Default for SessionFrontend {
+    fn default() -> Self {
+        Self {
+            interactive: true,
+            sandbox_review: true,
+        }
+    }
 }
 
 /// Verified caller identity attached to one RPC request entering a worker.
@@ -227,6 +261,10 @@ pub(crate) enum WorkerRequest {
 pub(crate) struct WorkerRequestAuth {
     pub(crate) author: Option<crate::protocol::MessageAuthor>,
     pub(crate) is_owner: bool,
+    /// How the caller's connection encodes messages and session entries in
+    /// replies: Vanora's WebSocket form, or Pi's, which `vanora --mode rpc`
+    /// writes to its standard output.
+    pub(crate) history_format: crate::runtime::session_rpc::SessionHistoryFormat,
 }
 
 impl Default for WorkerRequestAuth {
@@ -234,6 +272,7 @@ impl Default for WorkerRequestAuth {
         Self {
             author: None,
             is_owner: true,
+            history_format: crate::runtime::session_rpc::SessionHistoryFormat::VanoraWebSocket,
         }
     }
 }
@@ -276,6 +315,44 @@ impl WorkerRequest {
                 }
                 None
             }
+            Self::SideQuestionSource { reply } => {
+                // An idle session may have changed model, prompt, or tools
+                // since the last snapshot, so it answers with a fresh one.
+                if let Some(agent) = idle_agent
+                    && let Ok(source) = agent.side_question_source()
+                {
+                    events.side_questions.set_source(source);
+                }
+                let _ = reply.send(
+                    events
+                        .side_questions
+                        .source()
+                        .context("side questions are not ready while the session starts"),
+                );
+                None
+            }
+            Self::SideQuestionHistory { reply } => {
+                let result = reader
+                    .context("the session has no saved conversation")
+                    .and_then(SessionReadHandle::side_question_history)
+                    .map(|mut records| {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+                        records.extend(events.side_questions.unrecorded().into_iter().map(
+                            |answer| crate::runtime::SideQuestionRecord {
+                                question: answer.question,
+                                answer: answer.text,
+                                usage: answer.usage,
+                                recorded_at_ms: now_ms,
+                            },
+                        ));
+                        records
+                    });
+                let _ = reply.send(result);
+                None
+            }
+            Self::SideQuestionAnswered => None,
         }
     }
 }
@@ -343,9 +420,15 @@ pub struct SessionSupervisor {
     shutting_down: Arc<AtomicBool>,
     rpc_request_store: Option<RpcRequestStoreFactory>,
     model_scope_defaults: Option<Arc<crate::runtime::ScopedModelDefaults>>,
+    /// Settled runs for the account's other devices. The account Relay host sends them.
+    task_reports: Arc<crate::remote::relay::TaskReports>,
 }
 
 impl SessionSupervisor {
+    pub(crate) fn task_reports(&self) -> Arc<crate::remote::relay::TaskReports> {
+        Arc::clone(&self.task_reports)
+    }
+
     fn with_rpc_request_store(database_path: PathBuf, user_settings: PathBuf) -> Self {
         Self {
             rpc_request_store: Some(RpcRequestStoreFactory::new(database_path)),
@@ -453,6 +536,26 @@ impl SessionSupervisor {
         let session_id = agent
             .session_id()
             .context("server sessions need a session ID")?;
+        self.register_worker_as(
+            agent,
+            session_id,
+            reclaim_idle,
+            SessionFrontend::default(),
+            false,
+        )
+    }
+
+    /// Start a worker for `agent` under `session_id`, the ID clients address
+    /// it by. An unsaved session has no ID of its own, so its embedder picks
+    /// one; the session still reports that it has none.
+    fn register_worker_as(
+        &self,
+        agent: AgentSession,
+        session_id: SessionId,
+        reclaim_idle: bool,
+        frontend: SessionFrontend,
+        in_place_sessions: bool,
+    ) -> Result<SessionHandle> {
         let (command_tx, command_rx) = mpsc::channel(COMMAND_CAPACITY);
         let persistence = self
             .rpc_request_store
@@ -534,6 +637,7 @@ impl SessionSupervisor {
             redactor: Arc::clone(&redactor),
             participants: Arc::clone(&participants),
             shutdown: shutdown_receiver.clone(),
+            in_place_sessions,
         };
         let bash_control = agent.bash_control_handle();
         let task = runtime.spawn(run_worker(
@@ -547,6 +651,10 @@ impl SessionSupervisor {
                 retirement,
                 model_scope_defaults: self.model_scope_defaults.clone(),
                 host_coordination: Arc::clone(&host_coordination.available),
+                task_reports: Arc::clone(&self.task_reports),
+                interactive: frontend.interactive,
+                sandbox_review: frontend.sandbox_review,
+                in_place_sessions,
             },
         ));
         sessions.insert(
@@ -569,6 +677,7 @@ impl SessionSupervisor {
                 shutdown,
                 task,
                 idle_since: None,
+                in_place_sessions,
             },
         );
         Ok(handle)
@@ -599,6 +708,7 @@ impl SessionSupervisor {
             redactor: Arc::clone(&worker.redactor),
             participants: Arc::clone(&worker.participants),
             shutdown: worker.shutdown.subscribe(),
+            in_place_sessions: worker.in_place_sessions,
         })
     }
 
@@ -736,13 +846,41 @@ pub struct SessionManager {
     pub(crate) store: SessionStore,
     config: Arc<RunConfig>,
     refresh_provider_auth: bool,
+    /// New sessions take the saved default model, as it is when they open,
+    /// rather than the model the server started with.
+    follow_default_model: bool,
+    /// Sessions in the startup workspace read its resources when they open,
+    /// as sessions in any other workspace do, rather than keeping the ones
+    /// the server was configured with.
+    live_startup_resources: bool,
     prompt_templates: Arc<PromptTemplates>,
     skills: Arc<SkillCatalog>,
     plugins: Arc<crate::runtime::plugins::PluginManager>,
     session_defaults: SessionDefaults,
     settings: Arc<VanoraSettings>,
     workspace_resource_options: WorkspaceResourceOptions,
+    launcher: Option<SessionLauncher>,
     workspace_gate: Arc<AsyncMutex<()>>,
+}
+
+/// Builds a conversation's run configuration and resource options from the
+/// `vanora serve` options a terminal would otherwise start a Core of its own
+/// with, so options that configure a whole Core, such as `--api-key` or
+/// `--plugin`, apply to the conversations that terminal opens in the shared
+/// one. The arguments are the options and the conversation's workspace.
+pub type SessionLauncher = Arc<
+    dyn Fn(
+            Vec<String>,
+            PathBuf,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<SessionLaunch>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// What a [`SessionLauncher`] builds for one conversation.
+pub struct SessionLaunch {
+    pub config: RunConfig,
+    pub resource_options: WorkspaceResourceOptions,
 }
 
 fn user_data_directory() -> PathBuf {
@@ -883,6 +1021,8 @@ impl SessionManager {
             store,
             config: Arc::new(config),
             refresh_provider_auth: false,
+            follow_default_model: false,
+            live_startup_resources: false,
             prompt_templates,
             skills,
             plugins: crate::runtime::plugins::global_plugins()
@@ -890,6 +1030,7 @@ impl SessionManager {
             session_defaults: SessionDefaults::default(),
             settings,
             workspace_resource_options: WorkspaceResourceOptions::new(user_config_dir),
+            launcher: None,
             workspace_gate: Arc::new(AsyncMutex::new(())),
         }
     }
@@ -903,6 +1044,33 @@ impl SessionManager {
     /// Resolve provider credentials again when starting workers from host configuration.
     pub fn with_live_provider_auth(mut self) -> Self {
         self.refresh_provider_auth = true;
+        self
+    }
+
+    /// Open new sessions on the saved `defaultModel` of their workspace, read
+    /// when each opens. A shared Core started without a model choice outlives
+    /// the terminals using it, so a default the user saved since applies to
+    /// their next conversation.
+    pub fn with_live_default_model(mut self) -> Self {
+        self.follow_default_model = true;
+        self
+    }
+
+    /// Read the startup workspace's settings, MCP servers, plugins and
+    /// catalogs when a session opens there, through the workspace resource
+    /// options, instead of keeping the resources this manager was built
+    /// with. A shared Core outlives the terminals that use it, so what a user
+    /// changed since it started applies to their next conversation, as it did
+    /// when each terminal ran its own sessions.
+    pub fn with_live_startup_resources(mut self) -> Self {
+        self.live_startup_resources = true;
+        self
+    }
+
+    /// Let the owner open conversations with launch options; see
+    /// [`SessionLauncher`].
+    pub fn with_session_launcher(mut self, launcher: SessionLauncher) -> Self {
+        self.launcher = Some(launcher);
         self
     }
 
@@ -953,7 +1121,9 @@ impl SessionManager {
             settings: &settings,
             cli_plugins,
             workspace_trusted,
-            trust_project: false,
+            trust_project: self
+                .workspace_resource_options
+                .trusts_project_plugins(&settings),
         };
         self.plugins.reload_from_config(&load_config).await
     }
@@ -1038,19 +1208,32 @@ impl SessionManager {
                     ))
                 }
             })?;
-        if same_workspace(self.default_workspace(), workspace)
+        let startup = same_workspace(self.default_workspace(), workspace);
+        if startup
+            && !self.live_startup_resources
             && decision
                 .trusted
                 .is_none_or(|trusted| trusted == self.config.workspace_trusted)
         {
-            // The startup workspace already has the CLI-selected resources.
-            Ok(None)
-        } else {
-            self.workspace_resource_options
-                .load_with_trust(workspace, decision.allows_project_resources())
-                .await
-                .map(Some)
+            // The startup workspace already has the resources this manager
+            // was built with.
+            return Ok(None);
         }
+        // A workspace reads its settings, MCP servers, plugins and catalogs
+        // when a session opens there (see `with_live_startup_resources` for
+        // the startup one). The options keep what the Core was started with,
+        // such as `--plugin` or `--no-plugins`. The startup workspace keeps
+        // the trust the Core was started with until the user reviews it, as
+        // `--trust-project` decides it for that run without saving a
+        // decision.
+        let trusted = match decision.trusted {
+            None if startup => self.config.workspace_trusted,
+            _ => decision.allows_project_resources(),
+        };
+        self.workspace_resource_options
+            .load_with_trust(workspace, trusted)
+            .await
+            .map(Some)
     }
 
     async fn scoped_workspace_resources(
@@ -1104,6 +1287,12 @@ impl SessionManager {
                 config.refresh_provider_auth().await?;
             }
         }
+        if self.follow_default_model
+            && !signed_in
+            && let Some((provider, model)) = saved_default_model(settings, &config)
+        {
+            config = config.with_preferred_model(&provider, &model).await?;
+        }
         let defaults = if signed_in || resources.is_some() {
             settings.session_defaults_for_model(config.provider.id(), &config.model)
         } else {
@@ -1131,6 +1320,32 @@ impl SessionManager {
         }
         agent.set_workspace_resource_options(self.workspace_resource_options.clone());
         self.supervisor.register_worker(agent, reclaim_idle)
+    }
+
+    /// Serve a session that its embedder built, such as the conversation of a
+    /// headless `vanora` run, which configures it from its own options before
+    /// handing it to the Core it runs in. Its resources stay the ones the
+    /// embedder installed, and the worker stays while the Core runs.
+    ///
+    /// The session is served under a new ID that addresses it only here: its
+    /// conversation can change in place (`new_session`, `fork`, `clone`), and
+    /// an unsaved one (`--no-session`) has no ID of its own. It still reports
+    /// the ID of the conversation it holds, if any. `frontend` says how its
+    /// client answers it.
+    pub fn register_session(
+        &self,
+        agent: AgentSession,
+        frontend: SessionFrontend,
+    ) -> Result<SessionHandle> {
+        self.supervisor.ensure_rpc_request_store()?;
+        self.supervisor
+            .register_worker_as(agent, SessionId::new(), false, frontend, true)
+    }
+
+    /// Stop serving a session its embedder registered: its run ends, its
+    /// plugins shut down, and its conversation is released.
+    pub async fn close_session(&self, session_id: SessionId) {
+        self.supervisor.stop_session(session_id).await;
     }
 
     /// Stop all in-process session workers before shutting down the server.
@@ -1220,6 +1435,47 @@ impl SessionManager {
             .start_config(self.workspace_run_config(workspace), resources.as_ref())
             .await?;
         self.start_worker(session_id, parent_session, config, resources)
+    }
+
+    /// Start a conversation in `workspace` configured by `launch`, the options
+    /// a terminal would otherwise start a Core of its own with. The launch
+    /// decides the model and its credentials, so the saved default does not
+    /// replace them; the conversation keeps its own resource options when it
+    /// reloads them.
+    pub(crate) async fn create_launched_session(
+        &self,
+        session_id: SessionId,
+        workspace: &Path,
+        launch: Vec<String>,
+    ) -> Result<SessionHandle> {
+        let launcher = self
+            .launcher
+            .clone()
+            .context("this Core cannot open a conversation with launch options")?;
+        let SessionLaunch {
+            mut config,
+            resource_options,
+        } = launcher(launch, workspace.to_path_buf()).await?;
+        let _change = self.workspace_gate.lock().await;
+        let trusted = self
+            .workspace_trust_store()
+            .status(workspace)?
+            .allows_project_resources();
+        let resources = resource_options.load_with_trust(workspace, trusted).await?;
+        resources.configure(&mut config);
+        let defaults = resources
+            .settings
+            .session_defaults_for_model(config.provider.id(), &config.model);
+        self.supervisor.ensure_rpc_request_store()?;
+        let mut agent = AgentSession::create_with_parent_and_id(
+            config.with_session_defaults(defaults),
+            self.store.clone(),
+            None,
+            session_id,
+        )?;
+        resources.install(&mut agent);
+        agent.set_workspace_resource_options(resource_options);
+        self.supervisor.register_worker(agent, true)
     }
 
     fn workspace_run_config(&self, workspace: &Path) -> RunConfig {
@@ -2131,6 +2387,29 @@ fn same_workspace(path: &Path, workspace: &Path) -> bool {
         })
 }
 
+/// The provider and model a `defaultModel` setting names: `provider/model`,
+/// or a model ID of `defaultProvider` or else of the session's provider.
+fn saved_default_model(settings: &VanoraSettings, config: &RunConfig) -> Option<(String, String)> {
+    let value = settings.default_model.as_deref()?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    // The provider is the part before the first slash; model IDs may contain more.
+    match value.split_once('/') {
+        Some((provider, model)) if !provider.is_empty() && !model.is_empty() => {
+            Some((provider.to_owned(), model.to_owned()))
+        }
+        Some(_) => None,
+        None => Some((
+            settings
+                .default_provider
+                .clone()
+                .unwrap_or_else(|| config.provider.id().to_owned()),
+            value.to_owned(),
+        )),
+    }
+}
+
 fn session_list_item(
     summary: crate::runtime::SessionSummary,
     archived_at_ms: Option<u64>,
@@ -2150,6 +2429,7 @@ fn session_list_item(
         entry_count: summary.entry_count,
         active_leaf: summary.active_leaf.map(|entry_id| entry_id.to_string()),
         archived_at_ms,
+        cwd: summary.cwd,
     }
 }
 
@@ -2352,6 +2632,9 @@ pub struct SessionHandle {
     pub(crate) redactor: Arc<crate::runtime::SecretRedactor>,
     pub(crate) participants: Arc<crate::server::participants::SessionParticipants>,
     pub(crate) shutdown: watch::Receiver<bool>,
+    /// Whether `new_session`, `fork` and `clone` replace the conversation in
+    /// the worker instead of moving the connection to another session.
+    pub(crate) in_place_sessions: bool,
 }
 
 /// Ordered event subscription with pending interactions and an initial replay.
@@ -2553,6 +2836,17 @@ impl SessionHandle {
                 "server_resync_required",
             ));
         } else {
+            // The run's output comes first, so a request about one of its
+            // tools follows that tool's card.
+            records.extend(
+                std::mem::take(&mut replay.active_run)
+                    .into_iter()
+                    .map(|event| PublishedSessionEvent {
+                        cursor: None,
+                        replayed: false,
+                        record: PublishedRecord::Event(event),
+                    }),
+            );
             records.extend(pending_records);
         }
         if include_cursor_controls && !replay.gap {
@@ -2596,6 +2890,43 @@ impl SessionHandle {
     /// Capture state, history, and the event cursor at one point in the worker.
     pub async fn snapshot(&self) -> Result<SessionSnapshotResponse> {
         self.snapshot_with_history_limit(None).await
+    }
+
+    /// What a side question (`/btw`) on this conversation asks with.
+    pub(crate) async fn side_question_source(
+        &self,
+    ) -> Result<Arc<crate::runtime::SideQuestionSource>> {
+        let (reply, source) = oneshot::channel();
+        self.commands
+            .send(WorkerRequest::SideQuestionSource { reply })
+            .await
+            .context("session worker is no longer available")?;
+        source
+            .await
+            .context("session worker dropped the side question request")?
+    }
+
+    /// Keep a side question's answer with the conversation, so it counts
+    /// toward the session's spend and stays in `/btw`'s history.
+    pub(crate) fn record_side_question(&self, answer: crate::runtime::SideAnswer) {
+        self.events.side_questions.push_answer(answer);
+        // A full queue means the worker is busy and records the answer after
+        // the request it handles next.
+        let _ = self.commands.try_send(WorkerRequest::SideQuestionAnswered);
+    }
+
+    /// The side questions this conversation kept, oldest first.
+    pub(crate) async fn side_question_history(
+        &self,
+    ) -> Result<Vec<crate::runtime::SideQuestionRecord>> {
+        let (reply, history) = oneshot::channel();
+        self.commands
+            .send(WorkerRequest::SideQuestionHistory { reply })
+            .await
+            .context("session worker is no longer available")?;
+        history
+            .await
+            .context("session worker dropped the side question history request")?
     }
 
     pub(crate) async fn snapshot_with_history_limit(
@@ -2770,6 +3101,35 @@ mod tests {
             .expect("worker is still attached");
         let snapshot = active.snapshot().await.expect("read active run");
         assert!(snapshot.active_run.is_some());
+
+        // A client that opens the stream now, without a cursor, joins the run in progress:
+        // its start comes first, before the stream is ready. One that resumes from a cursor
+        // replays the journal instead and gets no second start.
+        let event_type = |event: &PublishedSessionEvent| match &event.record {
+            PublishedRecord::Event(event) => event.value()["type"].as_str().map(str::to_owned),
+            PublishedRecord::Record(RpcOutputRecord::Event(event)) => {
+                event["type"].as_str().map(str::to_owned)
+            }
+            PublishedRecord::Record(_) => None,
+        };
+        let joined = active.subscribe_from(None);
+        let first = joined
+            .pending
+            .front()
+            .expect("the joining client is caught up");
+        assert_eq!(first.cursor, None);
+        assert_eq!(event_type(first).as_deref(), Some("agent_start"));
+        assert_eq!(
+            joined.pending.back().and_then(event_type).as_deref(),
+            Some("server_event_stream_ready")
+        );
+        let resumed = active.subscribe_from(Some(joined.base_cursor));
+        assert!(
+            resumed
+                .pending
+                .iter()
+                .all(|event| event_type(event).as_deref() != Some("agent_start"))
+        );
         manager.shutdown_workers().await.expect("shutdown");
         model.abort();
     }

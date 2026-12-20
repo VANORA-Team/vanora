@@ -201,6 +201,7 @@ async fn serve(
         closing.spawn(async move { session.close().await });
     }
     while closing.join_next().await.is_some() {}
+    factory.stop().await;
 }
 
 fn initialize(client: &mut Option<ClientFeatures>, params: Value) -> RpcResult<Value> {
@@ -449,19 +450,18 @@ async fn open(
     previous_id: Option<SessionId>,
     replay: bool,
 ) -> RpcResult<Opened> {
-    let (interaction, receiver) = crate::runtime::InteractionClient::channel();
     let mcp_servers = params.mcp_servers.clone();
     let sessions::OpenedSession {
         agent,
         cwd,
         additional_directories,
+        config: run_config,
     } = factory
         .open(
             params.cwd,
             params.additional_directories,
             params.mcp_servers,
             previous_id,
-            interaction.with_sandbox_review(client.events.sandbox_review),
         )
         .await
         .map_err(open_error)?;
@@ -486,7 +486,17 @@ async fn open(
         Vec::new()
     };
     let commands = agent.queue_handle().prompt_command_metadata(false);
-    let session = LiveSession::new(id, setup, agent, receiver, connection.clone(), client);
+    let session = LiveSession::serve(
+        id,
+        setup,
+        agent,
+        run_config,
+        factory,
+        connection.clone(),
+        client,
+    )
+    .await
+    .map_err(internal)?;
     Ok(Opened {
         id,
         session: Arc::new(session),

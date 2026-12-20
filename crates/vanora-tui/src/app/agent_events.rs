@@ -1174,12 +1174,6 @@ impl App {
         self.transcript.end_theme_style();
         self.assistant_needs_spacer = true;
     }
-
-    /// Claims the next post-navigation transcript re-read, dropping older replies.
-    pub(crate) fn begin_transcript_refresh(&mut self) -> u64 {
-        self.transcript_refresh_id = self.transcript_refresh_id.wrapping_add(1).max(1);
-        self.transcript_refresh_id
-    }
 }
 
 /// The string value of one field in a JSON object whose text is still streaming, once its closing

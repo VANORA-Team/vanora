@@ -39,6 +39,7 @@ pub mod devices;
 use device_route::{SessionSocket, SocketAccess};
 pub use devices::{HostTransport, PairingInvite};
 mod durable;
+pub mod events;
 mod history;
 mod host_capacity;
 mod host_task;
@@ -304,6 +305,8 @@ pub struct RemotePeer {
     relay: Option<Arc<relay::Forwarder>>,
     host_coordination: bool,
     participant_name: Option<String>,
+    vanora_extensions: bool,
+    pi_history: bool,
 }
 
 /// Historical name for a remote peer.
@@ -359,6 +362,8 @@ impl RemotePeer {
             relay: None,
             host_coordination: false,
             participant_name: None,
+            vanora_extensions: false,
+            pi_history: false,
         })
     }
 
@@ -392,6 +397,8 @@ impl RemotePeer {
             relay: self.relay.clone(),
             host_coordination: false,
             participant_name: None,
+            vanora_extensions: self.vanora_extensions,
+            pi_history: self.pi_history,
         })
     }
 
@@ -964,6 +971,20 @@ impl RemotePeer {
         self
     }
 
+    /// Also receive Vanora's extensions to the Pi stream on session
+    /// connections: runtime warnings and edit previews.
+    pub fn with_vanora_extensions(mut self) -> Self {
+        self.vanora_extensions = true;
+        self
+    }
+
+    /// Receive messages and session entries in replies the way Pi's JSONL
+    /// RPC encodes them, as `vanora --mode rpc` writes them.
+    pub fn with_pi_history(mut self) -> Self {
+        self.pi_history = true;
+        self
+    }
+
     /// Supply a participant display name for multi-user WebSocket connections.
     /// Grants with a server-bound participant name take precedence on the server.
     pub fn with_participant_name(mut self, name: impl AsRef<str>) -> Result<Self> {
@@ -1024,6 +1045,16 @@ impl RemotePeer {
             websocket_url
                 .query_pairs_mut()
                 .append_pair("hostDispatchV1", "true");
+        }
+        if self.vanora_extensions {
+            websocket_url
+                .query_pairs_mut()
+                .append_pair("vanoraExtensions", "true");
+        }
+        if self.pi_history {
+            websocket_url
+                .query_pairs_mut()
+                .append_pair("piHistory", "true");
         }
         if let Some(participant_name) = &self.participant_name {
             websocket_url
@@ -1752,6 +1783,26 @@ impl RemoteSessionWriter {
     ) -> Result<()> {
         self.send_envelope(RpcRequestEnvelope::new(request_id, command))
             .await
+    }
+
+    /// Ask, stop, or list side questions (`/btw`). Their answers come back on
+    /// this connection only.
+    pub async fn send_side_question(
+        &mut self,
+        request: &crate::protocol::SideQuestionControlRequest,
+    ) -> Result<()> {
+        let size = serialized_json_size(request).context("measure Vanora side question")?;
+        if size > MAX_WEBSOCKET_MESSAGE_BYTES {
+            bail!(
+                "Vanora side question is {size} bytes; limit is {MAX_WEBSOCKET_MESSAGE_BYTES} bytes"
+            );
+        }
+        let record = serde_json::to_string(request).context("serialize Vanora side question")?;
+        websocket_write(
+            self.socket.send(Message::Text(record.into())),
+            "send Vanora side question",
+        )
+        .await
     }
 
     /// Write a typed envelope once, including one for a member's isolated prompt.

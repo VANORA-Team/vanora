@@ -85,6 +85,15 @@ pub struct PiJsonEventMapper {
     include_vanora_extensions: bool,
 }
 
+/// Whether `record` is one that only a mapper with Vanora extensions emits:
+/// a runtime warning or an edit preview. Strict Pi streams leave them out.
+pub fn is_vanora_extension_record(record: &Value) -> bool {
+    matches!(
+        record.get("type").and_then(Value::as_str),
+        Some("warning" | "tool_execution_preview")
+    )
+}
+
 impl Default for PiJsonEventMapper {
     fn default() -> Self {
         Self {

@@ -293,6 +293,15 @@ impl RemotePeer {
         Ok(())
     }
 
+    /// The private addresses paired devices can reach the Core on now,
+    /// primary first; empty while its Remote is off.
+    pub async fn lan_listeners(&self) -> Result<Vec<std::net::SocketAddr>> {
+        let url = self.endpoint(&["v2", "lan", "listeners"])?;
+        let listeners: crate::protocol::lan::LanListeners =
+            self.get_json(self.http.get(url)).await?;
+        Ok(listeners.addresses)
+    }
+
     pub async fn list_lan_devices(&self) -> Result<Vec<PairedDevice>> {
         let url = self.endpoint(&["v2", "lan", "devices"])?;
         self.get_json(self.http.get(url)).await

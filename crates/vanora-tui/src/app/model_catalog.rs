@@ -122,7 +122,7 @@ impl App {
     }
 
     pub(crate) fn begin_model_catalog_refresh(&mut self) -> Option<ModelCatalogRefreshRequest> {
-        if self.remote_access.is_some() {
+        if self.on_remote_host() {
             return None;
         }
         let provider = self.model_catalog_refresh_provider()?;

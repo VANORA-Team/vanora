@@ -78,7 +78,7 @@ pub(super) fn trust_picker_block(app: &App, width: u16) -> PickerBlock {
             ),
             columns,
         )),
-        if app.remote_access.is_some() {
+        if app.on_remote_host() {
             muted_row("Core plugin trust is checked when plugins load")
         } else {
             muted_row(text::clip_text(
@@ -86,7 +86,7 @@ pub(super) fn trust_picker_block(app: &App, width: u16) -> PickerBlock {
                 columns,
             ))
         },
-        dim_row(if app.remote_access.is_some() {
+        dim_row(if app.on_remote_host() {
             "Restart the Core to refresh startup plugins."
         } else {
             "Changes apply to future sessions."

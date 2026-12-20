@@ -2,25 +2,21 @@
 
 use super::*;
 
+/// One conversation, shown and driven through the Core that runs it.
 pub(crate) struct Tab {
     pub(crate) id: usize,
     pub(crate) title: String,
     pub(crate) app: App,
+    /// The conversation's folder, when its Core runs on this machine, for
+    /// path completion and the status line.
     pub(crate) autocomplete_root: Option<PathBuf>,
     pub(crate) git_branch: Option<String>,
-    pub(crate) local_resources: Option<LocalTabResources>,
-    pub(crate) session_reader: Option<SessionReadHandle>,
-    pub(crate) session_name_control: Option<vanora_core::runtime::SessionNameHandle>,
-    pub(crate) session_store: Option<SessionStore>,
+    /// The conversation's ID, when its Core shares this machine's session store.
     pub(crate) session_id: Option<SessionId>,
-    pub(crate) bash_control: BashControlHandle,
-    pub(crate) queue_control: Option<AgentQueueHandle>,
     pub(crate) host: Option<Arc<str>>,
-    /// Canonical working directory reported by the remote Core.
+    /// Canonical working directory reported by the Core.
     pub(crate) remote_workspace: Option<Arc<str>>,
     pub(crate) remote_session_id: Option<String>,
-    /// Remote tabs send prompts here; a local session takes them on `setting_tx` so prompts
-    /// and settings keep one order, and has no prompt channel.
     pub(crate) prompt_tx: Option<mpsc::UnboundedSender<TuiPrompt>>,
     pub(crate) queue_tx: mpsc::UnboundedSender<QueuedInputRequest>,
     pub(crate) dequeue_tx: mpsc::UnboundedSender<()>,
@@ -31,218 +27,13 @@ pub(crate) struct Tab {
     pub(crate) interaction_worker: Option<JoinHandle<()>>,
 }
 
-pub(crate) struct LocalTabResources {
-    pub(crate) directory: PathBuf,
-    pub(crate) workspace_trusted: bool,
-    pub(crate) agent_user_dir: PathBuf,
-    pub(crate) prompt_paths: Vec<PathBuf>,
-    pub(crate) skill_paths: Vec<PathBuf>,
-    pub(crate) templates: Arc<PromptTemplates>,
-    pub(crate) skills: Arc<SkillCatalog>,
-    pub(crate) plugin_commands: Vec<PromptAutocompleteItem>,
-}
-
-impl LocalTabResources {
-    pub(crate) fn autocomplete_items(
-        &self,
-        enable_skill_commands: bool,
-    ) -> Vec<PromptAutocompleteItem> {
-        let mut items = prompt_resource_autocomplete_items(
-            self.templates.commands(),
-            self.skills.iter(),
-            enable_skill_commands,
-        );
-        items.extend(self.plugin_commands.iter().cloned());
-        items
-    }
-}
-
-pub(crate) struct NewTabParams {
-    pub(crate) id: usize,
-    pub(crate) session: AgentSession,
-    pub(crate) settings: SessionSettings,
-    pub(crate) provider: ProviderKind,
-    pub(crate) api: Option<ProviderApi>,
-    pub(crate) model: String,
-    pub(crate) model_autocomplete_items: Vec<PromptAutocompleteItem>,
-    pub(crate) thinking_autocomplete_items: Vec<PromptAutocompleteItem>,
-    pub(crate) scoped_model_options: Vec<ScopedModelOption>,
-    pub(crate) keymap: keymap::KeymapCell,
-    pub(crate) event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
-}
-
 impl Tab {
-    fn local_workspace(&self) -> Option<&Path> {
-        self.local_resources
-            .as_ref()
-            .map(|resources| resources.directory.as_path())
-    }
-
     pub(crate) fn branch_source_id(&self) -> Option<SessionId> {
         self.session_id.or_else(|| {
             self.remote_session_id
                 .as_deref()
                 .and_then(|id| id.parse().ok())
         })
-    }
-
-    pub(crate) fn new(params: NewTabParams) -> Self {
-        let NewTabParams {
-            id,
-            mut session,
-            settings,
-            provider,
-            api,
-            model,
-            model_autocomplete_items,
-            thinking_autocomplete_items,
-            scoped_model_options,
-            keymap,
-            event_tx,
-        } = params;
-        let autocomplete_root = settings.tool_dir.canonicalize().ok();
-        let git_branch = read_git_branch(&settings.tool_dir);
-        let session_store = Some(settings.store.clone());
-        session.enable_session_search();
-        session.set_prompt_templates(Arc::clone(&settings.prompt_templates));
-        session.set_skill_catalog(Arc::clone(&settings.skills));
-        let resources = LocalTabResources {
-            directory: settings.tool_dir.clone(),
-            workspace_trusted: settings.workspace_trusted,
-            agent_user_dir: settings.agent_user_dir.clone(),
-            prompt_paths: settings.settings_prompt_paths.clone(),
-            skill_paths: settings.settings_skill_paths.clone(),
-            templates: settings.prompt_templates.clone(),
-            skills: settings.skills.clone(),
-            plugin_commands: plugin_prompt_autocomplete_items(session.plugins().commands()),
-        };
-        let prompt_resource_items =
-            resources.autocomplete_items(preferences::current().enable_skill_commands);
-        let session_reader = session.session_read_handle();
-        let session_name_control = Some(session.session_name_control_handle());
-        let bash_control = session.bash_control_handle();
-        session.enable_browser_control();
-        let computer_use = session.computer_use_control();
-        computer_use.enable_local_target_selection();
-        let queue_control = Some(session.queue_handle());
-        let session_id_value = session.session_id();
-        let session_id = session_id_value.map(|id| id.to_string());
-        let (interaction_client, interaction_receiver) = InteractionClient::channel();
-        session.set_interaction_client(
-            interaction_client
-                .clone()
-                .with_host_coordination(Arc::new(std::sync::atomic::AtomicBool::new(true))),
-        );
-        let session_name = session.session_name();
-        let mut app = App::new(
-            provider.name(),
-            api.map(|api| api.to_string()),
-            &model,
-            String::new(),
-            session_id,
-        );
-        app.startup_resources = startup_resources_with_trust(
-            settings
-                .workspace_trusted
-                .then_some(settings.tool_dir.as_path()),
-            &settings.prompt_templates,
-            &settings.skills,
-        );
-        if !settings.workspace_trusted {
-            app.status = format!(
-                "Restricted workspace · {} · Workspace trust in the Host menu",
-                sanitize_terminal_text(&settings.tool_dir.to_string_lossy()),
-            );
-        }
-        app.keymap = keymap;
-        if !app.keymap.current().diagnostics().is_empty() {
-            app.status = format!(
-                "{} · Keybindings: {}",
-                app.status,
-                app.keymap.current().diagnostics().join(" · ")
-            );
-        }
-        app.model_autocomplete_items = model_autocomplete_items;
-        app.model_catalog_refresh_sink = Some(ModelCatalogRefreshSink {
-            tab_id: id,
-            event_tx: event_tx.clone(),
-        });
-        app.task_completion_notification_mode = settings.task_completion_notification_mode;
-        app.http_idle_timeout_ms = settings.settings.http_idle_timeout_ms;
-        app.preferred_transport = settings.settings.preferred_transport;
-        app.install_telemetry = settings.settings.enable_install_telemetry;
-        app.anthropic_extra_usage_warning = settings.settings.anthropic_extra_usage_warning;
-        app.branch_summary_skip_prompt = settings.settings.branch_summary_skip_prompt;
-        app.thinking_autocomplete_items = thinking_autocomplete_items;
-        app.model_thinking_levels = settings.settings.model_thinking_levels.clone();
-        app.scoped_model_options = scoped_model_options;
-        app.scoped_models = session.scoped_models().to_vec();
-        app.prompt_resource_items = prompt_resource_items;
-        app.current_model_value = Some(format!("{}/{}", provider.id(), model));
-        app.session_name = session_name.clone();
-        app.workspace_root = settings
-            .tool_dir
-            .canonicalize()
-            .ok()
-            .or_else(|| Some(settings.tool_dir.clone()));
-        let queue_status = session.queue_handle().status();
-        app.steering_mode = queue_status.steering_mode;
-        app.follow_up_mode = queue_status.follow_up_mode;
-        app.update_thinking_selection(session.thinking_selection());
-        app.auto_resize_images = session.auto_resize_images();
-        app.update_agent_settings(
-            session.auto_compaction_enabled(),
-            session.auto_retry_enabled(),
-        );
-        app.compaction_trigger_percent = settings.settings.compaction_trigger_percent;
-        app.compaction_threshold_path = settings.compaction_threshold_path();
-        app.permission_preset = Some(session.permission_preset());
-        let (queue_tx, queue_rx) = mpsc::unbounded_channel::<QueuedInputRequest>();
-        let (dequeue_tx, dequeue_rx) = mpsc::unbounded_channel::<()>();
-        let (setting_tx, setting_rx) = mpsc::unbounded_channel::<SessionSettingRequest>();
-        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(CancelCommand::Idle);
-        let interaction_worker = tokio::spawn(forward_interactions(
-            id,
-            interaction_receiver,
-            event_tx.clone(),
-        ));
-        let worker = tokio::spawn(run_session_worker(SessionWorkerParams {
-            tab_id: id,
-            session,
-            queue_rx,
-            dequeue_rx,
-            setting_rx,
-            cancel_rx,
-            event_tx,
-        }));
-        Self {
-            id,
-            title: session_name
-                .as_deref()
-                .map(|name| tab_title(name, id))
-                .unwrap_or_else(|| format!("Session {id}")),
-            app,
-            autocomplete_root,
-            git_branch,
-            local_resources: Some(resources),
-            session_reader,
-            session_name_control,
-            session_store,
-            session_id: session_id_value,
-            bash_control,
-            queue_control,
-            host: None,
-            remote_workspace: None,
-            remote_session_id: None,
-            prompt_tx: None,
-            queue_tx,
-            dequeue_tx,
-            setting_tx,
-            remote_interaction_tx: None,
-            cancel_tx,
-            worker: Some(worker),
-            interaction_worker: Some(interaction_worker),
-        }
     }
 
     pub(crate) fn new_remote(
@@ -281,8 +72,11 @@ impl Tab {
             ));
         }
         app.remote_access = Some(remote.access.clone());
+        // A folder on this machine was reviewed in the terminal before the Core opened it, and
+        // `/workspace-trust` manages it; only another host's folder is reviewed here.
         if let Some(workspace) = &workspace
             && workspace.trusted.is_none()
+            && remote.local.is_none()
         {
             hosts::review_attached_workspace(&mut app, remote.host.clone(), &workspace.path);
         }
@@ -316,8 +110,21 @@ impl Tab {
             setting_rx,
             interaction_rx: remote_interaction_rx,
             cancel_rx,
-            event_tx,
+            event_tx: event_tx.clone(),
+            local_core: remote.local.is_some(),
+            shared_core: remote.local.as_ref().and_then(|local| local.shared.clone()),
         }));
+        // A Core on this machine works in folders this terminal can read, so
+        // the prompt completes their paths and the status line shows their
+        // branch directly, as it did when the terminal ran the session.
+        let local_folder = remote
+            .local
+            .as_ref()
+            .and(workspace.as_ref())
+            .map(|workspace| PathBuf::from(&workspace.path));
+        if let Some(folder) = &local_folder {
+            apply_local_settings(&mut app, id, folder, &event_tx);
+        }
         Self {
             id,
             title: host_tab_title(
@@ -326,15 +133,9 @@ impl Tab {
                 format!("Session {id}"),
             ),
             app,
-            autocomplete_root: None,
-            git_branch: None,
-            local_resources: None,
-            session_reader: None,
-            session_name_control: None,
-            session_store: None,
-            session_id: None,
-            bash_control: BashControlHandle::default(),
-            queue_control: None,
+            git_branch: local_folder.as_deref().and_then(read_git_branch),
+            autocomplete_root: local_folder,
+            session_id: remote.local.as_ref().and_then(|_| session_id.parse().ok()),
             host: remote.host.clone(),
             remote_workspace: workspace.map(|workspace| Arc::from(workspace.path)),
             remote_session_id: Some(session_id),
@@ -360,6 +161,68 @@ impl Tab {
             tab_title(name, self.id),
         );
     }
+}
+
+/// Apply this machine's settings for `directory` to a conversation on this machine's Core,
+/// as when the terminal ran the session itself: the settings page shows them, tool cards show
+/// paths relative to the folder, and the startup header lists what the session loads.
+fn apply_local_settings(
+    app: &mut App,
+    tab_id: usize,
+    directory: &Path,
+    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
+) {
+    app.local_core = true;
+    let Ok(user_config) = user_config_dir() else {
+        return;
+    };
+    let (settings, trusted) = read_local_settings(directory, &user_config);
+    app.workspace_root = directory
+        .canonicalize()
+        .ok()
+        .or_else(|| Some(directory.to_path_buf()));
+    app.model_catalog_refresh_sink = Some(ModelCatalogRefreshSink {
+        tab_id,
+        event_tx: event_tx.clone(),
+    });
+    app.http_idle_timeout_ms = settings.http_idle_timeout_ms;
+    app.preferred_transport = settings.preferred_transport;
+    app.install_telemetry = settings.enable_install_telemetry;
+    app.anthropic_extra_usage_warning = settings.anthropic_extra_usage_warning;
+    app.branch_summary_skip_prompt = settings.branch_summary_skip_prompt;
+    app.model_thinking_levels = settings.model_thinking_levels.clone();
+    app.compaction_trigger_percent = settings.compaction_trigger_percent;
+    app.compaction_threshold_path = Some(
+        if trusted && settings.compaction_trigger_percent_from_project {
+            directory.join(".vanora/settings.json")
+        } else {
+            user_config.join("settings.json")
+        },
+    );
+    app.startup_context = Some(startup_context_files(trusted.then_some(directory)));
+    app.refresh_prompt_resource_items();
+}
+
+/// This machine's settings for conversations in `directory`, as its Core reads them for a new
+/// session there.
+pub(crate) fn local_settings(directory: &Path) -> Option<VanoraSettings> {
+    let user_config = user_config_dir().ok()?;
+    Some(read_local_settings(directory, &user_config).0)
+}
+
+/// The folder's project settings join the user's only once the folder is trusted; the flag says
+/// whether they did.
+fn read_local_settings(directory: &Path, user_config: &Path) -> (VanoraSettings, bool) {
+    let trusted =
+        vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(user_config.to_path_buf())
+            .status(directory)
+            .is_ok_and(|status| status.allows_project_resources());
+    let settings = if trusted {
+        VanoraSettings::read_for_workspace(directory, user_config)
+    } else {
+        VanoraSettings::read_for_user(user_config)
+    };
+    (settings, trusted)
 }
 
 fn host_tab_title(host: Option<&str>, workspace: Option<&str>, title: String) -> String {
@@ -390,12 +253,7 @@ pub(crate) fn send_image_auto_resize_request(
         .is_ok()
 }
 
-fn dispatch_worker_event(
-    tabs: &mut [Tab],
-    tab_id: usize,
-    event: UiEvent,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-) {
+fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
     let source = tabs.iter().find(|tab| tab.id == tab_id);
     let host = source.and_then(|tab| tab.host.clone());
     let remote_session_id = source.and_then(|tab| tab.remote_session_id.clone());
@@ -405,23 +263,6 @@ fn dispatch_worker_event(
         UiEvent::SessionNameFinished {
             name, error: None, ..
         } => Some(name.clone()),
-        UiEvent::SessionTitled(usage) => {
-            let Some(tab) = source else {
-                return;
-            };
-            let Some(control) = tab
-                .session_name_control
-                .as_ref()
-                .filter(|control| control.session_id() == usage.session_id())
-            else {
-                return;
-            };
-            let _ = tab
-                .setting_tx
-                .send(SessionSettingRequest::RecordSessionTitle(Arc::clone(usage)));
-            // A manual rename may have landed since the model finished.
-            Some(control.get())
-        }
         _ => None,
     };
     let model_info = match &event {
@@ -474,58 +315,13 @@ fn dispatch_worker_event(
         _ => None,
     };
 
-    let history_changed = matches!(
-        &event,
-        UiEvent::TreeNavigationFinished { error: None, .. }
-            | UiEvent::CheckpointFinished {
-                result: Ok(vanora_core::protocol::CheckpointReply::Applied { .. }),
-                ..
-            }
-    );
-
     if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id) {
-        if matches!(&event, UiEvent::ModelSpeedsRefreshed {provider,..} | UiEvent::ModelCatalogRefreshed {provider,..} if provider=="vanora")
-            && let Some(reader) = &tab.session_reader
-            && let Ok(Some((model, selection))) = reader.active_model_selection()
-            && model["provider"] == "vanora"
-        {
-            tab.app.update_model_info(&model);
-            tab.app.update_thinking_selection(selection);
-        }
         match event {
             UiEvent::PluginPanelLoaded(request, result) => {
                 crate::plugin_panel::deliver(tab, request, result)
             }
             event => tab.app.handle_worker_event(event),
         }
-    }
-    if history_changed
-        && let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id)
-        && let Some(reader) = tab.session_reader.clone()
-    {
-        // The store parses the whole session file, so the re-read runs off the event
-        // loop; the reply replaces the history the navigation invalidated.
-        let id = tab.app.begin_transcript_refresh();
-        let saved = tab.session_store.clone().zip(tab.session_id);
-        let event_tx = event_tx.clone();
-        tokio::spawn(async move {
-            let result = tokio::task::spawn_blocking(move || {
-                let transcript = if let Some((store, session_id)) = saved {
-                    transcript_from_session(&store, session_id)
-                } else {
-                    reader
-                        .share_snapshot()
-                        .and_then(|snapshot| transcript_from_snapshot(&snapshot))
-                };
-                transcript.map_err(|error| format!("{error:#}"))
-            })
-            .await;
-            let result = match result {
-                Ok(result) => result,
-                Err(error) => Err(format!("transcript refresh task failed: {error}")),
-            };
-            let _ = event_tx.send((tab_id, UiEvent::TranscriptRefreshed { id, result }));
-        });
     }
 
     if let Some(name) = session_name_update {
@@ -657,21 +453,14 @@ pub(crate) fn dispatch_worker_event_with_notification(
     tab_id: usize,
     event: UiEvent,
     background: bool,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
 ) {
     let notification_outcome = match &event {
-        UiEvent::PromptFinished { error, .. } => Some(if error.is_some() {
-            TaskCompletionOutcome::Failed
-        } else {
-            TaskCompletionOutcome::Completed
-        }),
-        UiEvent::Interrupted => Some(TaskCompletionOutcome::Aborted),
         UiEvent::RemotePromptSucceeded => Some(TaskCompletionOutcome::Completed),
         UiEvent::RemotePromptFailed(_) => Some(TaskCompletionOutcome::Failed),
         UiEvent::RemoteTurnInterrupted => Some(TaskCompletionOutcome::Aborted),
         _ => None,
     };
-    dispatch_worker_event(tabs, tab_id, event, event_tx);
+    dispatch_worker_event(tabs, tab_id, event);
     let Some(outcome) = notification_outcome else {
         return;
     };
@@ -717,43 +506,6 @@ pub(crate) fn dispatch_worker_event_with_notification(
 pub(crate) const RESUME_LOADING_STATUS: &str = "Resuming session…";
 pub(crate) const IMPORT_LOADING_STATUS: &str = "Importing session…";
 
-/// Only one local worker can own a session's live conversation state.
-pub(crate) fn place_loaded_resume(
-    tabs: &mut Vec<Tab>,
-    active_tab: &mut usize,
-    next_tab_id: &mut usize,
-    mode: &SessionMode,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-    requester: usize,
-    loaded: ResumedSessionResult,
-) {
-    if let Ok(loaded) = loaded.as_ref()
-        && let Some(position) = existing_local_tab(tabs, loaded.session.session_id())
-    {
-        finish_resume_loading(tabs, requester);
-        select_tab(tabs, active_tab, position, None);
-        open_search_pick(tabs, requester, position, false);
-        return;
-    }
-
-    let placed = loaded.and_then(|loaded| {
-        if let Some(closing) = mode.closing_local_sessions()
-            && let Some(id) = loaded.session.session_id()
-        {
-            closing.check(id).map_err(|error| format!("{error:#}"))?;
-        }
-        mode.create_tab_from_resumed(*next_tab_id, loaded, event_tx.clone())
-            .map_err(|error| format!("{error:#}"))
-    });
-    let opened = placed.is_ok();
-    place_resumed_tab(tabs, active_tab, next_tab_id, requester, placed);
-    if opened {
-        open_search_pick(tabs, requester, *active_tab, true);
-    } else if let Some(requesting) = tabs.iter_mut().find(|tab| tab.id == requester) {
-        requesting.app.search_open = None;
-    }
-}
-
 /// Opens the conversation search of the tab at `position` on the history search match the tab
 /// `requester` picked, when that tab is the pick's session. The search lands on the match once
 /// the tab is laid out (see `App::pending_search_anchor`). A tab opened for the pick goes back to
@@ -766,52 +518,16 @@ pub(crate) fn open_search_pick(tabs: &mut [Tab], requester: usize, position: usi
         return;
     };
     let host = requesting.host.clone();
-    let remote = requesting.remote_session_id.is_some();
     let Some(tab) = tabs.get_mut(position) else {
         return;
     };
-    let matches = if remote {
-        tab.is_remote_session(host.as_deref(), &pick.session_id.to_string())
-    } else {
-        tab.session_id == Some(pick.session_id)
-    };
-    if !matches {
+    if !tab.is_remote_session(host.as_deref(), &pick.session_id.to_string()) {
         return;
     }
     input::open_transcript_search(&mut tab.app, &pick.query);
     if opened {
         tab.app.return_to_search = Some(requester);
     }
-}
-
-pub(crate) fn existing_local_tab(tabs: &[Tab], id: Option<SessionId>) -> Option<usize> {
-    let id = id?;
-    tabs.iter()
-        .position(|tab| tab.remote_session_id.is_none() && tab.session_id == Some(id))
-}
-
-pub(crate) fn rename_picked_session(
-    tabs: &mut [Tab],
-    active_tab: usize,
-    store: &SessionStore,
-    id: SessionId,
-    name: &str,
-) {
-    let result = match existing_local_tab(tabs, Some(id)) {
-        Some(position) => {
-            let target = &mut tabs[position];
-            rename_open_session(target, name, position == active_tab)
-        }
-        None => store
-            .set_display_name(id, name)
-            .map_err(anyhow::Error::from),
-    };
-    finish_saved_session_mutation(
-        &mut tabs[active_tab].app,
-        id,
-        SavedSessionMutation::Rename(name.to_owned()),
-        result.map_err(|error| format!("{error:#}")),
-    );
 }
 
 pub(crate) fn finish_saved_session_mutation(
@@ -892,21 +608,6 @@ pub(crate) fn request_remote_saved_session_mutation(
     });
 }
 
-fn rename_open_session(tab: &mut Tab, name: &str, is_active: bool) -> Result<()> {
-    if tab.app.session_name_pending || (is_active && tab.app.has_pending_session_operation()) {
-        bail!("wait for the current session operation to finish before changing its name");
-    }
-    // The session's handle on its name keeps the change in order with what a running turn
-    // saves, so a session that is working can be renamed too.
-    tab.session_name_control
-        .as_ref()
-        .context("session is unavailable")?
-        .set(name)?;
-    tab.app.session_name = Some(name.to_owned());
-    tab.title = tab_title(name, tab.id);
-    Ok(())
-}
-
 fn finish_resume_loading(tabs: &mut [Tab], requester: usize) {
     if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester)
         && matches!(
@@ -915,73 +616,6 @@ fn finish_resume_loading(tabs: &mut [Tab], requester: usize) {
         )
     {
         tab.app.status.clear();
-    }
-}
-
-/// Builds the tab a branch created off the event loop, or reports why it could not open.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn place_branched_tab(
-    tabs: &mut Vec<Tab>,
-    active_tab: &mut usize,
-    next_tab_id: &mut usize,
-    mode: &SessionMode,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-    requester: usize,
-    result: BranchedSessionResult,
-) {
-    match result {
-        Ok((loaded, prefill)) => {
-            match mode.create_tab_from_resumed(*next_tab_id, loaded, event_tx.clone()) {
-                Ok(mut tab) => {
-                    prefill.install(&mut tab.app);
-                    finish_branch_loading(tabs, requester);
-                    let requester_is_active = tabs[*active_tab].id == requester;
-                    tabs.push(tab);
-                    if requester_is_active {
-                        *active_tab = tabs.len() - 1;
-                    }
-                    *next_tab_id += 1;
-                }
-                Err(error) => {
-                    if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
-                        tab.app.status = format!("Could not open branch: {error:#}");
-                    }
-                }
-            }
-        }
-        Err(error) => {
-            if let Some(tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
-                tab.app.status = format!("Could not open branch: {error}");
-            }
-        }
-    }
-}
-
-/// Makes the one tab a resume built the active tab, or reports the failure on the tab that asked
-/// for the resume and leaves the tab list alone.
-pub(crate) fn place_resumed_tab(
-    tabs: &mut Vec<Tab>,
-    active_tab: &mut usize,
-    next_tab_id: &mut usize,
-    requester: usize,
-    placed: std::result::Result<Tab, String>,
-) {
-    match placed {
-        Ok(tab) => {
-            finish_resume_loading(tabs, requester);
-            tabs.push(tab);
-            *active_tab = tabs.len() - 1;
-            *next_tab_id += 1;
-        }
-        // Events name the tab by id, which is not its position once another tab has closed.
-        Err(error) => {
-            if let Some(requesting_tab) = tabs.iter_mut().find(|tab| tab.id == requester) {
-                report_resume_error(
-                    &mut requesting_tab.app,
-                    &format!("Could not resume session: {error}"),
-                );
-            }
-        }
     }
 }
 
@@ -1002,6 +636,7 @@ pub(crate) fn place_remote_tab(
             prefill,
             history_anchor,
             managed_task_id,
+            new_conversation,
         }) => {
             let mut tab = Tab::new_remote(
                 id,
@@ -1011,6 +646,9 @@ pub(crate) fn place_remote_tab(
                 history_anchor,
                 event_tx.clone(),
             );
+            if new_conversation && let Some(local) = &remote.local {
+                local.overrides.apply(&tab);
+            }
             tab.app.host_tasks.managed_task_id = managed_task_id;
             if let Some(prefill) = prefill {
                 prefill.install(&mut tab.app);
@@ -1220,17 +858,10 @@ fn begin_tab_shutdown(tab: Tab) -> TabWorkers {
 /// loop does not wait: a worker parked in a long tool call must not hold a frame back.
 pub(crate) fn detach_tab(
     tab: Tab,
-    closing_local_sessions: Option<&ClosingLocalSessions>,
     event_rx: &mut mpsc::UnboundedReceiver<(usize, UiEvent)>,
     deferred_events: &mut VecDeque<(usize, UiEvent)>,
 ) {
-    let session_id = tab.session_id;
-    let (tab_id, mut worker, interaction_worker) = begin_tab_shutdown(tab);
-    if let Some((closing, id)) = closing_local_sessions.zip(session_id)
-        && let Some(worker) = worker.take()
-    {
-        closing.track(id, worker);
-    }
+    let (tab_id, worker, interaction_worker) = begin_tab_shutdown(tab);
     tokio::spawn(async move {
         if let Some(worker) = worker {
             let _ = time::timeout(SHUTDOWN_WORKER_GRACE, worker).await;
@@ -1258,68 +889,17 @@ pub(crate) async fn shutdown_tab(
     drain_tab_events(tab_id, event_rx, deferred_events);
 }
 
-/// Drops the queued events that name a tab that no longer exists.
+/// Drops the queued events that name a tab that no longer exists. The Core keeps any request
+/// they carried and offers it again to the next client that opens the conversation.
 fn drain_tab_events(
     tab_id: usize,
     event_rx: &mut mpsc::UnboundedReceiver<(usize, UiEvent)>,
     deferred_events: &mut VecDeque<(usize, UiEvent)>,
 ) {
-    let mut deferred = VecDeque::new();
-    while let Some((event_tab_id, event)) = deferred_events.pop_front() {
-        if event_tab_id == tab_id {
-            reject_shutdown_event(event);
-        } else {
-            deferred.push_back((event_tab_id, event));
-        }
-    }
-    *deferred_events = deferred;
-
+    deferred_events.retain(|(event_tab_id, _)| *event_tab_id != tab_id);
     while let Ok((event_tab_id, event)) = event_rx.try_recv() {
-        if event_tab_id == tab_id {
-            reject_shutdown_event(event);
-        } else {
+        if event_tab_id != tab_id {
             deferred_events.push_back((event_tab_id, event));
-        }
-    }
-}
-
-fn reject_shutdown_event(event: UiEvent) {
-    if let UiEvent::Interaction(request) = event {
-        deny_or_drop_interaction(request);
-    }
-}
-
-pub(crate) fn deny_or_drop_interaction(request: UiInteractionRequest) {
-    // Remote interactions are left unresolved when this tab detaches.
-    let UiInteractionRequest::Local(request) = request else {
-        return;
-    };
-    let denial = match request.kind() {
-        InteractionKind::Permission { .. } => {
-            Some(InteractionResponse::Permission(PermissionDecision::Deny))
-        }
-        InteractionKind::PlanApproval { .. } => Some(InteractionResponse::Plan(PlanDecision::Deny)),
-        InteractionKind::Question { .. } | InteractionKind::HostCoordination { .. } => None,
-    };
-    if let Some(denial) = denial {
-        let _ = request.respond(denial);
-    }
-}
-
-async fn forward_interactions(
-    tab_id: usize,
-    mut receiver: InteractionReceiver,
-    event_tx: mpsc::UnboundedSender<(usize, UiEvent)>,
-) {
-    while let Some(event) = receiver.recv().await {
-        let event = match event {
-            InteractionEvent::Request(request) => {
-                UiEvent::Interaction(UiInteractionRequest::Local(request))
-            }
-            InteractionEvent::Withdrawn(id) => UiEvent::InteractionWithdrawn(id),
-        };
-        if event_tx.send((tab_id, event)).is_err() {
-            break;
         }
     }
 }
@@ -1327,41 +907,18 @@ async fn forward_interactions(
 /// Opens a new session in a tab of its own: the new-tab key and the tab strip's `+` both land
 /// here.
 ///
-/// A local session opens at once and becomes the active tab. A remote host opens it in the
-/// background, and the tab arrives once the host answers; the requesting tab shows the wait.
+/// The Core opens it in the background, and the tab arrives once the Core answers; the
+/// requesting tab shows the wait.
 pub(crate) async fn open_new_tab(
-    tabs: &mut Vec<Tab>,
+    tabs: &mut [Tab],
     active_tab: &mut usize,
     mode: &SessionMode,
     event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     next_tab_id: &mut usize,
 ) {
-    match mode {
-        SessionMode::Remote(remote) => {
-            let tab = &mut tabs[*active_tab];
-            tab.app.status = RESUME_LOADING_STATUS.to_owned();
-            remote.request_tab(RemoteTabTarget::New, tab, next_tab_id, event_tx);
-        }
-        SessionMode::Local(_) => {
-            let workspace = tabs[*active_tab].local_workspace();
-            match mode
-                .create_tab(*next_tab_id, workspace, event_tx.clone())
-                .await
-            {
-                Ok(tab) => {
-                    tabs.push(tab);
-                    *active_tab = tabs.len() - 1;
-                    *next_tab_id += 1;
-                }
-                Err(error) => {
-                    tabs[*active_tab].app.status = format!(
-                        "Could not open session · {}",
-                        sanitize_terminal_text(&format!("{error:#}"))
-                    );
-                }
-            }
-        }
-    }
+    let tab = &mut tabs[*active_tab];
+    tab.app.status = RESUME_LOADING_STATUS.to_owned();
+    mode.request_tab(RemoteTabTarget::New, tab, next_tab_id, event_tx);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1379,22 +936,23 @@ pub(crate) async fn close_tab_at(
         return Ok(false);
     }
     *active_tab = index.min(tabs.len() - 1);
-    let closing_local_sessions = mode.closing_local_sessions();
-
     if tabs.len() == 1 {
-        if matches!(&mode, SessionMode::Remote(_)) {
+        // A terminal working on this machine keeps a fresh conversation open
+        // in the same folder, as it always did; a named host's last tab ends
+        // the client.
+        if mode.local.is_none() {
             let tab = tabs.remove(*active_tab);
-            detach_tab(tab, closing_local_sessions, event_rx, deferred_events);
+            detach_tab(tab, event_rx, deferred_events);
             return Ok(true);
         }
-        let workspace = tabs[*active_tab].local_workspace();
+        let workspace = tabs[*active_tab].remote_workspace.clone();
         match mode
-            .create_tab(*next_tab_id, workspace, event_tx.clone())
+            .create_tab(*next_tab_id, workspace.as_deref(), event_tx.clone())
             .await
         {
             Ok(replacement) => {
                 let old_tab = tabs.remove(*active_tab);
-                detach_tab(old_tab, closing_local_sessions, event_rx, deferred_events);
+                detach_tab(old_tab, event_rx, deferred_events);
                 tabs.push(replacement);
                 *next_tab_id += 1;
                 *active_tab = 0;
@@ -1416,7 +974,7 @@ pub(crate) async fn close_tab_at(
             .app
             .pending_remote_agent_setting()
             .filter(|pending| pending.owner_tab_id == tab.id);
-        detach_tab(tab, closing_local_sessions, event_rx, deferred_events);
+        detach_tab(tab, event_rx, deferred_events);
         if let (Some(session_id), Some(pending)) = (remote_session_id.as_deref(), pending_setting) {
             for sibling in tabs
                 .iter_mut()

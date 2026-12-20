@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{self, IsTerminal},
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
@@ -77,6 +77,94 @@ struct ServeArgs {
     lan_listen: Vec<IpAddr>,
 }
 
+/// The pieces of a Core built from `vanora serve` options, before it serves.
+struct PreparedCore {
+    sessions: crate::server::SessionManager,
+    durable: Option<crate::server::DurableManager>,
+    plugin_manager: Arc<PluginManager>,
+    user_config_dir: PathBuf,
+    startup_session_id: Option<SessionId>,
+    resume_config: Option<crate::runtime::RunConfig>,
+}
+
+/// A Core running inside this process for the terminal UI's `--no-daemon`
+/// mode. It serves only on a loopback port with an owner token that never
+/// leaves the process, so no other program can reach its sessions.
+#[cfg(feature = "tui")]
+pub(crate) struct EmbeddedCore {
+    pub(crate) url: String,
+    pub(crate) owner_token: String,
+    pub(crate) stop: tokio::sync::oneshot::Sender<()>,
+    pub(crate) stopped: tokio::task::JoinHandle<Result<()>>,
+}
+
+/// Start a Core inside this process from `vanora serve` options.
+///
+/// The terminal UI runs its conversations here when it does not share the
+/// background Core. The options are the ones the shared Core would take, so
+/// both modes build sessions the same way; only the listener, the owner
+/// token, and the lifecycle differ.
+#[cfg(feature = "tui")]
+pub(crate) async fn start_embedded(argv: Vec<OsString>) -> Result<EmbeddedCore> {
+    let mut args =
+        ServeArgs::parse_from(std::iter::once(OsString::from("vanora serve")).chain(argv));
+    // The terminal UI already applied its own agent directory. An embedded
+    // Core must not reset an override that the UI set.
+    if args.runtime.agent_dir.is_some() {
+        crate::runtime::set_agent_dir_override(args.runtime.agent_dir.clone());
+    }
+    anyhow::ensure!(
+        !args.runtime.no_session,
+        "an embedded Core requires saved sessions"
+    );
+    // An embedded Core takes no paired devices or share grants, so it keeps
+    // its Core state in a database of its own. The shared Core and other
+    // terminals' embedded Cores each own theirs, so they all run side by
+    // side over the same saved conversations.
+    let state = tempfile::Builder::new()
+        .prefix("vanora-core-")
+        .tempdir()
+        .context("create the embedded Core's state directory")?;
+    let prepared = prepare(&mut args, true, Some(state.path())).await?;
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .context("bind the embedded Core to a loopback port")?;
+    let address = listener
+        .local_addr()
+        .context("read the embedded Core address")?;
+    let owner_token = SessionId::new().to_string();
+    let (stop, stop_requested) = tokio::sync::oneshot::channel::<()>();
+    let grants_database = crate::runtime::storage::state_path(state.path());
+    let token = owner_token.clone();
+    let stopped = tokio::spawn(async move {
+        // The state directory lives as long as the Core that uses it.
+        let _state = state;
+        crate::server::serve_inner(
+            listener,
+            prepared.sessions,
+            prepared.durable,
+            token,
+            grants_database,
+            crate::server::ServeOptions {
+                shutdown: Some(Box::pin(async move {
+                    // A dropped sender stops the Core as well, so an
+                    // embedding program that exits early never leaves it
+                    // serving.
+                    let _ = stop_requested.await;
+                })),
+                ..crate::server::ServeOptions::default()
+            },
+        )
+        .await
+    });
+    Ok(EmbeddedCore {
+        url: format!("http://{address}"),
+        owner_token,
+        stop,
+        stopped,
+    })
+}
+
 pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> {
     let mut args = ServeArgs::parse_from(argv);
     crate::runtime::set_agent_dir_override(args.runtime.agent_dir.clone());
@@ -112,6 +200,94 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
         _ => bail!("--tls-cert and --tls-key must be provided together"),
     };
 
+    let PreparedCore {
+        sessions,
+        durable,
+        plugin_manager,
+        user_config_dir,
+        startup_session_id,
+        resume_config,
+    } = prepare(&mut args, false, None).await?;
+    serve_prepared(
+        args,
+        ServeRun {
+            sessions,
+            durable,
+            plugin_manager,
+            user_config_dir,
+            startup_session_id,
+            resume_config,
+            owner_token,
+            generated_token,
+            daemon_url,
+            im_config,
+            tls,
+        },
+    )
+    .await
+}
+
+/// What `vanora serve` adds to a prepared Core before serving it.
+struct ServeRun {
+    sessions: crate::server::SessionManager,
+    durable: Option<crate::server::DurableManager>,
+    plugin_manager: Arc<PluginManager>,
+    user_config_dir: PathBuf,
+    startup_session_id: Option<SessionId>,
+    resume_config: Option<crate::runtime::RunConfig>,
+    owner_token: String,
+    generated_token: bool,
+    daemon_url: Option<String>,
+    im_config: Option<crate::im::ImConfig>,
+    tls: Option<crate::server::TlsConfig>,
+}
+
+/// Build the session manager and its resources from `vanora serve` options.
+/// Builds a conversation from the options a terminal would have started a Core
+/// of its own with, the way [`prepare`] builds a Core's startup configuration
+/// from them. The conversation's workspace replaces their `--tool-dir`, and an
+/// `--agent-dir` among them is ignored: a terminal with another agent
+/// directory reaches the shared Core of that directory.
+fn session_launcher() -> crate::server::SessionLauncher {
+    Arc::new(|launch: Vec<String>, workspace: PathBuf| {
+        Box::pin(async move {
+            let mut args =
+                ServeArgs::try_parse_from(std::iter::once("vanora serve".to_owned()).chain(launch))
+                    .map_err(|error| anyhow::anyhow!("invalid launch options: {error}"))?;
+            args.runtime.tool_dir = Some(workspace);
+            let user_config_dir = user_config_dir()?;
+            let (mut settings, workspace_trusted) =
+                load_workspace_settings(&args.runtime.tool_dir(), &user_config_dir)?;
+            args.runtime.configure_action_review(&mut settings);
+            let mut config = build_run_config(
+                &args.runtime,
+                &settings,
+                &user_config_dir,
+                workspace_trusted,
+                RunConfigMode::CoreHost,
+            )
+            .await?;
+            if config.thinking_selection == ThinkingSelection::Unspecified
+                && let Some(selection) = settings
+                    .default_thinking_selection_for_model(config.provider.id(), &config.model)
+            {
+                config.thinking_selection = selection;
+            }
+            Ok(crate::server::SessionLaunch {
+                config,
+                resource_options: workspace_resource_options(&args.runtime, user_config_dir),
+            })
+        })
+    })
+}
+
+/// `state_directory` holds the Core's own state database (owner requests,
+/// grants); `None` keeps it with the user's configuration.
+async fn prepare(
+    args: &mut ServeArgs,
+    refresh_catalog_in_background: bool,
+    state_directory: Option<&Path>,
+) -> Result<PreparedCore> {
     let user_config_dir = user_config_dir()?;
     let (startup_settings, _) =
         load_workspace_settings(&args.runtime.tool_dir(), &user_config_dir)?;
@@ -147,7 +323,10 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
             settings: &settings,
             cli_plugins: &args.runtime.plugins,
             workspace_trusted,
-            trust_project: args.runtime.trust_project,
+            // A Core loads plugins for every client, so the user's choice to
+            // always trust project plugins applies here as it did in the
+            // terminal UI before conversations ran in a Core.
+            trust_project: args.runtime.trust_project || settings.trust_project_plugins,
         };
         for error in load_plugins(&mut plugin_manager, &plugin_config).await {
             eprintln!("vanora: plugin: {error}");
@@ -179,7 +358,14 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
             ),
         }
     }
-    refresh_model_catalog_for_run_config(&config).await;
+    if refresh_catalog_in_background {
+        // The terminal UI opens before the catalog arrives; a session reads
+        // the refreshed catalog the next time it lists models.
+        let catalog_config = config.clone();
+        tokio::spawn(async move { refresh_model_catalog_for_run_config(&catalog_config).await });
+    } else {
+        refresh_model_catalog_for_run_config(&config).await;
+    }
     let resume_config =
         (explicit_model_selection || args.runtime.thinking.is_some()).then(|| config.clone());
     if config.thinking_selection == ThinkingSelection::Unspecified
@@ -203,6 +389,68 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
             None
         }
     };
+    let templates = runtime_prompt_templates(
+        &args.runtime,
+        &settings,
+        Some(&config.agent_user_dir),
+        Some(plugin_manager.as_ref()),
+        workspace_trusted,
+    );
+    let skills = runtime_skill_catalog(
+        &args.runtime,
+        &settings,
+        Some(&config.agent_user_dir),
+        Some(plugin_manager.as_ref()),
+        workspace_trusted,
+    );
+    let session_defaults = settings.session_defaults_for_model(config.provider.id(), &config.model);
+    let resource_options = workspace_resource_options(&args.runtime, user_config_dir.clone());
+    let mut sessions = crate::server::SessionManager::with_prompt_resources_at(
+        store,
+        state_directory.map_or_else(|| user_config_dir.clone(), Path::to_path_buf),
+        config,
+        templates,
+        skills,
+    )
+    .with_plugins(Arc::clone(&plugin_manager))
+    .with_workspace_resource_options(resource_options)
+    .with_session_defaults(session_defaults)
+    .with_live_provider_auth()
+    .with_live_startup_resources()
+    .with_session_launcher(session_launcher());
+    if !explicit_model_selection {
+        sessions = sessions.with_live_default_model();
+    }
+    if let Some(id) = startup_session_id
+        && !sessions.session_ids()?.contains(&id)
+    {
+        bail!("session {id} does not exist");
+    }
+    Ok(PreparedCore {
+        sessions,
+        durable,
+        plugin_manager,
+        user_config_dir,
+        startup_session_id,
+        resume_config,
+    })
+}
+
+/// Bind, publish, and serve a prepared Core with its startup session.
+async fn serve_prepared(args: ServeArgs, run: ServeRun) -> Result<()> {
+    let ServeRun {
+        sessions,
+        durable,
+        plugin_manager,
+        user_config_dir,
+        startup_session_id,
+        resume_config,
+        owner_token,
+        generated_token,
+        daemon_url,
+        im_config,
+        tls,
+    } = run;
     let listener = tokio::net::TcpListener::bind(args.listen)
         .await
         .with_context(|| format!("bind Vanora server to {}", args.listen))?;
@@ -220,38 +468,6 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
             Ok(listener) => lan_listeners.push(listener),
             Err(error) => eprintln!("vanora: skipping unavailable LAN address {extra}: {error}"),
         }
-    }
-    let templates = runtime_prompt_templates(
-        &args.runtime,
-        &settings,
-        Some(&config.agent_user_dir),
-        Some(plugin_manager.as_ref()),
-        workspace_trusted,
-    );
-    let skills = runtime_skill_catalog(
-        &args.runtime,
-        &settings,
-        Some(&config.agent_user_dir),
-        Some(plugin_manager.as_ref()),
-        workspace_trusted,
-    );
-    let session_defaults = settings.session_defaults_for_model(config.provider.id(), &config.model);
-    let resource_options = workspace_resource_options(&args.runtime, user_config_dir.clone());
-    let sessions = crate::server::SessionManager::with_prompt_resources_at(
-        store,
-        user_config_dir.clone(),
-        config,
-        templates,
-        skills,
-    )
-    .with_plugins(Arc::clone(&plugin_manager))
-    .with_workspace_resource_options(resource_options)
-    .with_session_defaults(session_defaults)
-    .with_live_provider_auth();
-    if let Some(id) = startup_session_id
-        && !sessions.session_ids()?.contains(&id)
-    {
-        bail!("session {id} does not exist");
     }
     let session = if let Some(id) = startup_session_id {
         let restored = match resume_config {
@@ -360,6 +576,7 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<()> 
             tls,
             lan_pairing: args.lan_pairing,
             lan_listeners,
+            shutdown: None,
         },
     )
     .await;

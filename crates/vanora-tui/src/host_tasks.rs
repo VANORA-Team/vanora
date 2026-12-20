@@ -17,7 +17,7 @@ use vanora_core::protocol::{
     },
 };
 use vanora_core::remote::RemoteServerHttpError;
-use vanora_core::runtime::{host_capacity, host_task_files};
+use vanora_core::runtime::host_task_files;
 
 use super::*;
 
@@ -81,11 +81,7 @@ impl TaskUi {
     pub(crate) fn invalidate_remote_proposal(&mut self) {
         self.selection = None;
         self.last_select = None;
-        if self
-            .proposal
-            .as_ref()
-            .is_some_and(|request| request.remote_id().is_some())
-        {
+        if self.proposal.is_some() {
             self.finish_proposal();
         }
     }
@@ -104,11 +100,9 @@ impl TaskUi {
     }
 }
 
+/// The Core's ID of the interaction that proposed a Host task.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
-pub(crate) enum ProposalId {
-    Local(u64),
-    Remote(u64),
-}
+pub(crate) struct ProposalId(pub(crate) u64);
 
 enum Panel {
     Loading(&'static str),
@@ -143,7 +137,6 @@ struct Target {
 
 #[derive(Clone)]
 enum Source {
-    Local(PathBuf),
     Remote {
         peer: RemotePeer,
         session: String,
@@ -151,57 +144,27 @@ enum Source {
     },
 }
 
-enum RetainOrigin {
-    Local(SessionReadHandle),
-    Remote(RemotePeer, String),
-}
+/// The conversation a Host task starts from, kept by its Core until the task ends.
+struct RetainOrigin(RemotePeer, String);
 
 impl RetainOrigin {
     fn from_tab(tab: &Tab, hosts: &hosts::Hosts) -> Result<Self> {
-        match hosts.mode(tab) {
-            SessionMode::Local(_) => Ok(Self::Local(
-                tab.session_reader
-                    .clone()
-                    .context("local session is unavailable")?,
-            )),
-            SessionMode::Remote(remote) => Ok(Self::Remote(
-                remote.peer.clone(),
-                tab.remote_session_id
-                    .clone()
-                    .context("remote session is unavailable")?,
-            )),
-        }
+        Ok(Self(
+            hosts.mode(tab).peer.clone(),
+            tab.remote_session_id
+                .clone()
+                .context("the session is unavailable")?,
+        ))
     }
 
     async fn retain(&self) -> Result<()> {
-        match self {
-            Self::Local(reader) => {
-                let reader = reader.clone();
-                tokio::task::spawn_blocking(move || reader.persist_draft()).await?
-            }
-            Self::Remote(peer, id) => peer.retain_host_task_origin(id).await,
-        }
+        self.0.retain_host_task_origin(&self.1).await
     }
 }
 
 impl Source {
     async fn code(self) -> HostTaskCodeProbe {
         let result = match self {
-            Self::Local(directory) => {
-                async {
-                    static PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-                    let permit = PROBES.try_acquire().context("local code probes are busy")?;
-                    let probe = tokio::task::spawn_blocking(move || {
-                        let _permit = permit;
-                        host_task_files::probe_code(&directory)
-                    });
-                    tokio::time::timeout(Duration::from_secs(5), probe)
-                        .await
-                        .context("timed out reading source code evidence")?
-                        .context("read source code evidence")
-                }
-                .await
-            }
             Self::Remote { peer, session, .. } => peer.host_task_source_code(&session).await,
         };
         result.unwrap_or_else(|error| HostTaskCodeProbe::unknown(format!("{error:#}")))
@@ -209,7 +172,6 @@ impl Source {
 
     async fn capacity(self) -> Result<HostCapacity> {
         match self {
-            Self::Local(directory) => Ok(host_capacity::sample(&directory).await),
             Self::Remote {
                 peer, workspace, ..
             } => peer.host_capacity(workspace.as_deref()).await,
@@ -481,38 +443,29 @@ fn origin(tab: &Tab, hosts: &hosts::Hosts) -> Result<Origin> {
         .branch_source_id()
         .context("source session is unavailable")?
         .to_string();
-    match hosts.mode(tab) {
-        SessionMode::Local(_) => {
-            let local = tab
-                .local_resources
-                .as_ref()
-                .context("local workspace is unavailable")?;
-            Ok(Origin {
-                id: OriginId {
-                    host: "local".to_owned(),
-                    session,
-                },
-                source: Source::Local(local.directory.clone()),
-            })
-        }
-        SessionMode::Remote(remote) => {
-            ensure!(
-                remote.access.session_id().is_none(),
-                "Host tasks require access to the source Core"
-            );
-            Ok(Origin {
-                source: Source::Remote {
-                    peer: remote.peer.clone(),
-                    session: session.clone(),
-                    workspace: tab.remote_workspace.as_deref().map(str::to_owned),
-                },
-                id: OriginId {
-                    host: tab.host.as_deref().unwrap_or("connected-core").to_owned(),
-                    session,
-                },
-            })
-        }
-    }
+    let remote = hosts.mode(tab);
+    ensure!(
+        remote.access.session_id().is_none(),
+        "Host tasks require access to the source Core"
+    );
+    // A task from this machine's Core is identified as "local", as it was when
+    // the terminal ran the source conversation itself.
+    let host = match (tab.host.as_deref(), &remote.local) {
+        (Some(host), _) => host,
+        (None, Some(_)) => "local",
+        (None, None) => "connected-core",
+    };
+    Ok(Origin {
+        source: Source::Remote {
+            peer: remote.peer.clone(),
+            session: session.clone(),
+            workspace: tab.remote_workspace.as_deref().map(str::to_owned),
+        },
+        id: OriginId {
+            host: host.to_owned(),
+            session,
+        },
+    })
 }
 
 fn configured_targets(tab: &Tab, hosts: &hosts::Hosts) -> Vec<Target> {
@@ -535,12 +488,10 @@ fn event(tx: EventTx, id: usize, job: impl Future<Output = Event> + Send + 'stat
 }
 
 pub(crate) fn cancel_managed_task(tab: &mut Tab, mode: &SessionMode, event_tx: &EventTx) -> bool {
-    let (Some(id), SessionMode::Remote(remote)) =
-        (tab.app.host_tasks.managed_task_id.clone(), mode)
-    else {
+    let Some(id) = tab.app.host_tasks.managed_task_id.clone() else {
         return false;
     };
-    let peer = remote.peer.clone();
+    let peer = mode.peer.clone();
     // The destination worker withdraws the prompt when cancellation takes effect.
     tab.app
         .set_flash("Cancelling Host task…".to_owned(), Duration::from_secs(4));
@@ -576,7 +527,6 @@ fn read_capacity(
     event(event_tx.clone(), tab.id, async move {
         let source = tokio::spawn(async move {
             let workspace = match &origin.source {
-                Source::Local(directory) => Some(directory.display().to_string()),
                 Source::Remote { workspace, .. } => workspace.clone(),
             };
             let target = Target {
@@ -642,9 +592,6 @@ pub(crate) fn coordinate(
     let InteractionKind::HostCoordination { request } = requester.kind() else {
         return;
     };
-    if !requester.is_pending() {
-        return;
-    }
     let proposal = proposal_id(&requester);
     let ui = &tab.app.host_tasks;
     if ui.proposal.as_ref().map(proposal_id) == Some(proposal) || ui.submitting.contains(&proposal)
@@ -753,10 +700,7 @@ fn delegate(
     }
     let proposal = proposal_id(&requester);
     let ui = &mut tab.app.host_tasks;
-    let id = match proposal {
-        ProposalId::Local(_) => uuid::Uuid::new_v4().to_string(),
-        ProposalId::Remote(id) => replay_task_id(&origin, id),
-    };
+    let id = replay_task_id(&origin, proposal.0);
     if ui.selection_for(&origin, &delegation.selection).is_some() {
         if ui.is_open() {
             reply(
@@ -778,11 +722,11 @@ fn delegate(
             first_row: 0,
         });
         tab.app.cancel_prompt_autocomplete();
-    } else if matches!(proposal, ProposalId::Remote(_)) {
+    } else {
+        // The Core offers a request again after a reconnect; one this tab approved before
+        // resumes its submission.
         ui.submitting.insert(proposal);
         resume_approved(tab, origin, id, requester, delegation, event_tx);
-    } else {
-        reply(tab, requester, Err(selection_required()));
     }
 }
 
@@ -834,11 +778,7 @@ fn resume_approved(
 }
 
 fn proposal_id(requester: &UiInteractionRequest) -> ProposalId {
-    requester
-        .local_id()
-        .map(ProposalId::Local)
-        .or_else(|| requester.remote_id().map(ProposalId::Remote))
-        .expect("each interaction has a local or remote ID")
+    ProposalId(requester.id())
 }
 
 fn reply(tab: &Tab, requester: UiInteractionRequest, result: Result<serde_json::Value>) -> bool {
@@ -848,14 +788,9 @@ fn reply(tab: &Tab, requester: UiInteractionRequest, result: Result<serde_json::
         Err(error) => (None, Some(format!("{error:#}"))),
     };
     let response = InteractionResponse::HostCoordination(HostCoordinationResponse { value, error });
-    match requester.respond(response) {
-        Ok(None) => true,
-        Ok(Some(remote)) => tab
-            .remote_interaction_tx
-            .as_ref()
-            .is_some_and(|sender| sender.send(remote).is_ok()),
-        Err(_) => false,
-    }
+    tab.remote_interaction_tx
+        .as_ref()
+        .is_some_and(|sender| sender.send(requester.respond(response)).is_ok())
 }
 
 pub(crate) fn perform(
@@ -1092,13 +1027,7 @@ fn confirm(
     trust_workspace: bool,
     event_tx: &EventTx,
 ) {
-    let Some(requester) = tab
-        .app
-        .host_tasks
-        .proposal
-        .take()
-        .filter(UiInteractionRequest::is_pending)
-    else {
+    let Some(requester) = tab.app.host_tasks.proposal.take() else {
         return;
     };
     if !origin(tab, hosts).is_ok_and(|origin| origin.id.owns(&approval.request)) {
@@ -1114,28 +1043,38 @@ fn confirm(
     let generation = tab.app.host_tasks.next_request();
     let retain = RetainOrigin::from_tab(tab, hosts);
     let proposal = proposal_id(&requester);
-    let acknowledgement = requester.remote_id().map(|id| {
+    let id = requester.id();
+    let acknowledgement = (|| {
         let (ack, accepted) = tokio::sync::oneshot::channel();
-        let scope = requester.host_scope().context("the source connection changed")?;
+        let scope = requester
+            .host_scope()
+            .context("the source connection changed")?;
         let packet = RemoteInteractionReply {
             id,
-            response: RpcInteractionResponse::HostCoordination(vanora_core::protocol::host_task::HostCoordinationResponse {
-                value: Some(serde_json::json!({
-                    "id": approval.id,
-                    "host": approval.destination.host,
-                    "execution": approval.request.execution,
-                    "status": "approved",
-                    "note": "Submission to the destination follows this acknowledgement. The TUI will report its actual status."
-                })),
-                error: None,
-            }),
+            response: RpcInteractionResponse::HostCoordination(
+                vanora_core::protocol::host_task::HostCoordinationResponse {
+                    value: Some(serde_json::json!({
+                        "id": approval.id,
+                        "host": approval.destination.host,
+                        "execution": approval.request.execution,
+                        "status": "approved",
+                        "note": "Submission to the destination follows this acknowledgement. The TUI will report its actual status."
+                    })),
+                    error: None,
+                },
+            ),
             host_scope: Some(scope),
             ack: Some(ack),
         };
-        let sender = tab.remote_interaction_tx.as_ref().context("the source connection is unavailable")?;
-        sender.send(packet).map_err(|_| anyhow::anyhow!("the source connection was closed"))?;
+        let sender = tab
+            .remote_interaction_tx
+            .as_ref()
+            .context("the source connection is unavailable")?;
+        sender
+            .send(packet)
+            .map_err(|_| anyhow::anyhow!("the source connection was closed"))?;
         Ok::<_, anyhow::Error>(accepted)
-    });
+    })();
     let receipt = Receipt {
         id: approval.id,
         target_host: approval.destination.host,
@@ -1148,22 +1087,20 @@ fn confirm(
         delivered: false,
     };
     event(event_tx.clone(), tab.id, async move {
-        if let Some(acknowledgement) = acknowledgement {
-            let accepted = async {
-                tokio::time::timeout(Duration::from_secs(8), acknowledgement?)
-                    .await
-                    .context("the source did not acknowledge the approval in time")?
-                    .context("the source connection was interrupted")?
-                    .map_err(anyhow::Error::msg)
-            }
-            .await;
-            if let Err(error) = accepted {
-                return Event::ApprovalFailed {
-                    generation,
-                    proposal,
-                    error,
-                };
-            }
+        let accepted = async {
+            tokio::time::timeout(Duration::from_secs(8), acknowledgement?)
+                .await
+                .context("the source did not acknowledge the approval in time")?
+                .context("the source connection was interrupted")?
+                .map_err(anyhow::Error::msg)
+        }
+        .await;
+        if let Err(error) = accepted {
+            return Event::ApprovalFailed {
+                generation,
+                proposal,
+                error,
+            };
         }
         let row = submit(receipt, Ok(approval.destination.peer), retain).await;
         Event::Submitted {
@@ -1519,6 +1456,7 @@ fn open_task_session(
                     prefill: None,
                     history_anchor: None,
                     managed_task_id: Some(managed_task_id),
+                    new_conversation: false,
                 },
             ))
         }
@@ -1553,8 +1491,8 @@ fn resolve_download_directory(tab: &Tab, directory: &str) -> Result<PathBuf> {
     if directory.is_absolute() {
         return Ok(directory);
     }
-    if let Some(local) = &tab.local_resources {
-        return Ok(local.directory.join(directory));
+    if let Some(folder) = &tab.autocomplete_root {
+        return Ok(folder.join(directory));
     }
     Ok(std::env::current_dir()?.join(directory))
 }
@@ -1665,22 +1603,6 @@ pub(crate) fn receive(
                     .host_tasks
                     .submitting
                     .remove(&proposal_id(&requester));
-                if requester.remote_id().is_none() {
-                    let result = if let Some(error) = &row.error {
-                        Err(anyhow::anyhow!(
-                            "Check the approved task with /host-task. {error}"
-                        ))
-                    } else {
-                        Ok(serde_json::json!({
-                            "id": row.id(),
-                            "host": row.host,
-                            "workingDirectory": row.record.as_ref().and_then(|record| record.working_directory.as_deref()),
-                            "execution": row.request().execution,
-                            "status": status,
-                        }))
-                    };
-                    reply(tab, requester, result);
-                }
             }
             let finished_before_poll = fresh
                 && row
@@ -2005,7 +1927,6 @@ fn deliver_completion(
         changes_available: row.can_download(),
     };
     let destination = RetainOrigin::from_tab(tab, hosts);
-    let queue = tab.queue_control.clone();
     let stored = row
         .receipt
         .as_ref()
@@ -2022,14 +1943,8 @@ fn deliver_completion(
             } else {
                 None
             };
-            match destination? {
-                RetainOrigin::Local(_) => queue
-                    .context("source session has no agent queue")?
-                    .send_background_input(completion.background_message())?,
-                RetainOrigin::Remote(peer, id) => {
-                    peer.publish_host_task_completion(&id, &completion).await?;
-                }
-            }
+            let RetainOrigin(peer, id) = destination?;
+            peer.publish_host_task_completion(&id, &completion).await?;
             if let Some(directory) = stored {
                 tokio::task::spawn_blocking(move || {
                     write_new(&directory, "model-result.delivered", b"")

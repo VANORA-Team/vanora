@@ -4152,6 +4152,7 @@ mod tests {
             once_only: false,
         };
         let req_a = InteractionRequestMessage {
+            tool_call_id: None,
             message_type: crate::protocol::InteractionRequestType::Request,
             id: 101,
             kind: kind_a,
@@ -4159,6 +4160,7 @@ mod tests {
             submission_ref: Some(origin_ref.clone()),
         };
         let req_b = InteractionRequestMessage {
+            tool_call_id: None,
             message_type: crate::protocol::InteractionRequestType::Request,
             id: 102,
             kind: kind_b,
@@ -4172,6 +4174,7 @@ mod tests {
         ] {
             actor
                 .on_interaction_request(InteractionRequestMessage {
+                    tool_call_id: None,
                     submission_ref,
                     ..req_a.clone()
                 })
@@ -4276,6 +4279,7 @@ mod tests {
         );
         let origin_ref = stage_origin_prompt(&mut actor);
         let approval = InteractionRequestMessage {
+            tool_call_id: None,
             message_type: crate::protocol::InteractionRequestType::Request,
             id: 301,
             kind: InteractionKind::PlanApproval {
@@ -4307,6 +4311,7 @@ mod tests {
         actor.capabilities.buttons.supported = false;
         actor
             .on_interaction_request(InteractionRequestMessage {
+                tool_call_id: None,
                 id: 302,
                 ..approval
             })
@@ -4345,6 +4350,7 @@ mod tests {
 
         let origin_ref = stage_origin_prompt(&mut actor);
         let request = InteractionRequestMessage {
+            tool_call_id: None,
             message_type: crate::protocol::InteractionRequestType::Request,
             id: 201,
             submission_ref: Some(origin_ref),
@@ -4499,6 +4505,7 @@ mod tests {
 
         let origin_ref = stage_origin_prompt(&mut actor);
         let request = InteractionRequestMessage {
+            tool_call_id: None,
             message_type: crate::protocol::InteractionRequestType::Request,
             id: 301,
             submission_ref: Some(origin_ref.clone()),

@@ -489,6 +489,106 @@ async fn editor_approval_rejection_and_cancellation_leave_files_unchanged() {
     client.close_process().await;
 }
 
+/// A question the model asks without waiting can be answered after its turn
+/// has ended: the answer reaches the conversation at once and resumes it,
+/// without the editor sending another prompt.
+#[tokio::test]
+async fn an_answer_given_after_its_turn_resumes_the_conversation() {
+    let project = TempDir::new().unwrap();
+    let home = TempDir::new().unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let models = test_models(project.path(), &listener);
+    // The model calls `ask` directly instead of loading it first.
+    std::fs::create_dir(home.path().join(".vanora")).unwrap();
+    std::fs::write(
+        home.path().join(".vanora/settings.json"),
+        r#"{"toolExposure":"full"}"#,
+    )
+    .unwrap();
+    let mut client = Client::start(home.path(), &models);
+    client.init(json!({"elicitation": {"form": {}}})).await;
+    client
+        .request(
+            "new",
+            "session/new",
+            json!({"cwd":project.path(),"mcpServers":[]}),
+        )
+        .await;
+    let session = client.result("new").await["sessionId"].clone();
+    client
+        .request(
+            "ask",
+            "session/prompt",
+            json!({"sessionId":session,"prompt":[{"type":"text","text":"Ask me for a color"}]}),
+        )
+        .await;
+
+    // The model asks without waiting for the answer, then ends its turn.
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    request_body(&mut socket).await;
+    reply(
+        &mut socket,
+        vec![tool_delta(
+            "ask-color",
+            "ask",
+            json!({"questions":[{"question":"Which color?"}],"blocking":false}),
+        )],
+        "tool_calls",
+    )
+    .await;
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    request_body(&mut socket).await;
+    reply(
+        &mut socket,
+        vec![json!({"role":"assistant","content":"I asked."})],
+        "stop",
+    )
+    .await;
+
+    // The editor answers only once the turn is over.
+    let mut question = None;
+    let mut done = None;
+    while question.is_none() || done.is_none() {
+        let frame = client.next().await;
+        if frame["method"] == "elicitation/create" {
+            question = Some(frame);
+        } else if frame["id"] == "ask" {
+            done = Some(frame);
+        } else {
+            assert_eq!(frame["method"], "session/update", "{frame}");
+        }
+    }
+    let done = done.unwrap();
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+    client
+        .send(json!({"jsonrpc":"2.0","id":question.unwrap()["id"],
+            "result":{"action":"accept","content":{"answer0":"blue"}}}))
+        .await;
+
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
+        .await
+        .expect("the answer did not resume the conversation")
+        .unwrap();
+    let resumed = request_body(&mut socket).await;
+    assert!(
+        resumed["messages"].to_string().contains("blue"),
+        "{resumed}"
+    );
+    reply(
+        &mut socket,
+        vec![json!({"role":"assistant","content":"Blue it is."})],
+        "stop",
+    )
+    .await;
+    client.close_process().await;
+}
+
 // Approval options are opaque to an ACP client. Exercise separate handshakes
 // against a trusted workspace so ordinary permission support cannot opt it in.
 #[cfg(target_os = "linux")]

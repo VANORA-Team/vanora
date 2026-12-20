@@ -22,6 +22,9 @@ pub struct WorkspaceResourceOptions {
     pub default_skills: bool,
     pub extra_prompt_paths: Vec<PathBuf>,
     pub extra_skill_paths: Vec<PathBuf>,
+    /// `--trust-project`: trust project plugins in every workspace this
+    /// process opens, without recording their hashes.
+    pub trust_project: bool,
 }
 
 impl WorkspaceResourceOptions {
@@ -33,7 +36,14 @@ impl WorkspaceResourceOptions {
             default_skills: true,
             extra_prompt_paths: Vec::new(),
             extra_skill_paths: Vec::new(),
+            trust_project: false,
         }
+    }
+
+    /// Whether project plugins load without a recorded hash: the process was
+    /// started with `--trust-project`, or the user always trusts them.
+    pub fn trusts_project_plugins(&self, settings: &VanoraSettings) -> bool {
+        self.trust_project || settings.trust_project_plugins
     }
 
     /// Load resources for a workspace whose project trust must be evaluated independently.
@@ -83,7 +93,7 @@ impl WorkspaceResourceOptions {
                 settings: &settings,
                 cli_plugins,
                 workspace_trusted: trusted,
-                trust_project: false,
+                trust_project: self.trusts_project_plugins(&settings),
             };
             for error in load_plugins(&mut plugins, &config).await {
                 log::warn!("vanora: plugin: {error}");

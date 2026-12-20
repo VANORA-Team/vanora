@@ -19,8 +19,75 @@ use crate::runtime::{
     ProviderUsage, SessionReadHandle, SessionReadSnapshot, SessionTreeOrder, pi_iso_timestamp,
 };
 
+/// The state `get_state` reports to a client reading Pi's JSONL RPC, such
+/// as `vanora --mode rpc`: Pi's fields with Vanora's additions.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PiSessionState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<Value>,
+    pub thinking_level: crate::protocol::RpcThinkingLevel,
+    pub is_streaming: bool,
+    pub is_compacting: bool,
+    pub steering_mode: crate::protocol::RpcQueueMode,
+    pub follow_up_mode: crate::protocol::RpcQueueMode,
+    /// An unsaved session has no identifier; Pi's field stays, as null.
+    pub session_id: Option<String>,
+    /// Absolute JSONL path of a saved session; omitted for an unsaved one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
+    pub auto_compaction_enabled: bool,
+    pub message_count: usize,
+    pub pending_message_count: usize,
+    // Vanora's additions, which existing clients read.
+    pub is_busy: bool,
+    pub auto_retry_enabled: bool,
+    pub auto_resize_images: bool,
+    pub goal: Value,
+    pub todos: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_preset: Option<crate::protocol::PermissionPreset>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission: Option<crate::protocol::PermissionSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_capabilities: Option<Value>,
+}
+
+/// The thinking level Pi reports for `selection`: an unspecified one is the
+/// default medium level when `model` supports reasoning, and off otherwise.
+pub fn pi_thinking_level(
+    selection: crate::runtime::ThinkingSelection,
+    model: Option<&Value>,
+) -> crate::protocol::RpcThinkingLevel {
+    use crate::protocol::RpcThinkingLevel;
+    use crate::runtime::{ThinkingLevel, ThinkingSelection};
+    match selection {
+        ThinkingSelection::Unspecified => {
+            if model
+                .and_then(|model| model.get("reasoning"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                RpcThinkingLevel::Medium
+            } else {
+                RpcThinkingLevel::Off
+            }
+        }
+        ThinkingSelection::Off => RpcThinkingLevel::Off,
+        ThinkingSelection::Persistent => RpcThinkingLevel::Persistent,
+        ThinkingSelection::Level(ThinkingLevel::Minimal) => RpcThinkingLevel::Minimal,
+        ThinkingSelection::Level(ThinkingLevel::Low) => RpcThinkingLevel::Low,
+        ThinkingSelection::Level(ThinkingLevel::Medium) => RpcThinkingLevel::Medium,
+        ThinkingSelection::Level(ThinkingLevel::High) => RpcThinkingLevel::High,
+        ThinkingSelection::Level(ThinkingLevel::Xhigh) => RpcThinkingLevel::Xhigh,
+        ThinkingSelection::Level(ThinkingLevel::Max) => RpcThinkingLevel::Max,
+    }
+}
+
 /// The wire representation of messages, entries, and absent fields on each transport.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionHistoryFormat {
     PiJsonl,
     VanoraWebSocket,
@@ -214,6 +281,12 @@ pub fn is_session_runtime_request(command: &RpcCommand) -> bool {
             | RpcCommand::GetWorkflows { .. }
             | RpcCommand::GetProcesses { .. }
             | RpcCommand::SendTeamMessage { .. }
+            // A preference change applies from the next turn, like it did
+            // when a terminal ran the session itself.
+            | RpcCommand::SetSubagentRoleModel { .. }
+            | RpcCommand::SetTransport { .. }
+            | RpcCommand::SetInstallTelemetry { .. }
+            | RpcCommand::SetCompactionTrigger { .. }
     )
 }
 
@@ -429,6 +502,63 @@ pub fn session_runtime_response(
         Ok(data) => RpcResponse::success(id, name, Some(data)),
         Err(error) => RpcResponse::failure(id, name, format!("{error:#}")),
     })
+}
+
+/// Apply a preference the user changed in a client to this session.
+///
+/// Clients save the preference themselves; this makes the live session use it
+/// from its next provider request, as a session the client ran itself would.
+/// Frontends hold these commands while a turn runs.
+pub fn session_preference_response(
+    command: &RpcCommand,
+    session: &mut crate::runtime::AgentSession,
+) -> Option<RpcResponse> {
+    match command {
+        RpcCommand::SetSubagentRoleModel { role, model, .. } => {
+            session.set_user_subagent_role_model(role, model.as_deref());
+        }
+        RpcCommand::SetTransport { transport, .. } => {
+            use crate::protocol::RpcTransport;
+            use crate::runtime::provider::request::PreferredTransport;
+            session.set_preferred_transport(match transport {
+                RpcTransport::Sse => PreferredTransport::Sse,
+                RpcTransport::Websocket => PreferredTransport::Websocket,
+                RpcTransport::WebsocketCached => PreferredTransport::WebsocketCached,
+                RpcTransport::Auto => PreferredTransport::Auto,
+            });
+        }
+        RpcCommand::SetInstallTelemetry { enabled, .. } => {
+            session.set_install_telemetry(*enabled);
+        }
+        RpcCommand::SetCompactionTrigger { percent, .. } => {
+            if percent.is_some_and(|value| !(1..=100).contains(&value)) {
+                return Some(RpcResponse::failure(
+                    command.id().map(str::to_owned),
+                    command.command_name(),
+                    "the compaction threshold must be a percentage from 1 to 100",
+                ));
+            }
+            session.set_compaction_trigger_percent(*percent);
+        }
+        _ => return None,
+    }
+    Some(RpcResponse::success(
+        command.id().map(str::to_owned),
+        command.command_name(),
+        None,
+    ))
+}
+
+/// Whether a command changes a user preference for one session; see
+/// [`session_preference_response`].
+pub fn is_session_preference_request(command: &RpcCommand) -> bool {
+    matches!(
+        command,
+        RpcCommand::SetSubagentRoleModel { .. }
+            | RpcCommand::SetTransport { .. }
+            | RpcCommand::SetInstallTelemetry { .. }
+            | RpcCommand::SetCompactionTrigger { .. }
+    )
 }
 
 /// Publish the effect of a committed tree mutation to other session observers.
@@ -1216,5 +1346,27 @@ mod tests {
         let mapped = pi_session_entry(&without_boundary);
         assert_eq!(mapped["type"], json!("compaction"));
         assert_eq!(mapped["firstKeptEntryId"], json!(id.to_string()));
+    }
+
+    // Moved from the stdio frontend with the state it reports: an
+    // unspecified level follows whether the model can reason.
+    #[test]
+    fn unspecified_thinking_uses_the_model_effective_level() {
+        use crate::protocol::RpcThinkingLevel;
+        use crate::runtime::ThinkingSelection;
+        assert_eq!(
+            pi_thinking_level(
+                ThinkingSelection::Unspecified,
+                Some(&json!({"reasoning": false}))
+            ),
+            RpcThinkingLevel::Off
+        );
+        assert_eq!(
+            pi_thinking_level(
+                ThinkingSelection::Unspecified,
+                Some(&json!({"reasoning": true}))
+            ),
+            RpcThinkingLevel::Medium
+        );
     }
 }

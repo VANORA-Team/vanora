@@ -1,19 +1,12 @@
-//! Resolves and swaps the active session for a stdio RPC connection.
+//! Builds the conversation a stdio RPC client switches to from its session file.
 
 use std::{path::Path, sync::Arc};
 
-use crate::protocol::{RpcOutputRecord, RpcResponse, SwitchSessionResult};
 use crate::runtime::{
     AgentSession, RunConfig, ScopedModel, SessionId, SessionStore, TaskCompletionNotificationMode,
     VanoraSettings,
 };
 use anyhow::{Context, Result};
-
-use super::{
-    QueueUpdateEmitter, effective_thinking_level,
-    stdio::{Output, write_failure, write_record, write_response},
-    thinking_level_changed_event, write_session_info_changed,
-};
 
 /// Runtime inputs needed to rebuild an [`AgentSession`] from a session file.
 #[derive(Clone)]
@@ -28,11 +21,6 @@ pub(crate) struct SessionSwitchContext {
 pub(super) struct SwitchTarget {
     store: SessionStore,
     id: SessionId,
-}
-
-pub(super) struct PendingSwitchSession {
-    pub(super) id: Option<String>,
-    pub(super) target: SwitchTarget,
 }
 
 pub(super) fn resolve_switch_target(session_path: &str) -> Result<SwitchTarget> {
@@ -68,7 +56,7 @@ pub(super) fn resolve_switch_target(session_path: &str) -> Result<SwitchTarget> 
     })
 }
 
-async fn prepare_switched_agent(
+pub(super) async fn prepare_switched_agent(
     context: &SessionSwitchContext,
     target: &SwitchTarget,
     scoped_models: Vec<ScopedModel>,
@@ -123,74 +111,6 @@ async fn prepare_switched_agent(
         agent.set_action_review_mode(mode);
     }
     Ok(agent)
-}
-
-pub(crate) async fn settle_outgoing_session(agent: &mut AgentSession) {
-    let queue = agent.queue_handle();
-    queue.abort();
-    queue.clear_queue();
-    queue.wait_for_idle().await;
-    let bash_control = agent.bash_control_handle();
-    bash_control.abort_bash();
-    bash_control.wait_for_idle().await;
-    agent.shutdown_plugins().await;
-}
-
-pub(super) async fn complete_switch_session(
-    agent: &mut AgentSession,
-    context: &SessionSwitchContext,
-    output: &Output,
-    id: Option<String>,
-    target: &SwitchTarget,
-    cancelled: bool,
-    scoped_models: Vec<ScopedModel>,
-) -> Result<bool> {
-    let new_agent = match prepare_switched_agent(context, target, scoped_models).await {
-        Ok(agent) => agent,
-        Err(error) => {
-            write_failure(output, id, "switch_session", format!("{error:#}"))?;
-            return Ok(false);
-        }
-    };
-    let previous_thinking = effective_thinking_level(agent);
-    settle_outgoing_session(agent).await;
-    *agent = new_agent;
-    write_session_info_changed(output, agent.session_name())?;
-    let thinking_level = effective_thinking_level(agent);
-    if previous_thinking != thinking_level {
-        write_record(
-            output,
-            &RpcOutputRecord::Event(thinking_level_changed_event(thinking_level)),
-        )?;
-    }
-    QueueUpdateEmitter::new(agent.queue_handle()).emit_if_changed(output, true)?;
-    write_response(
-        output,
-        RpcResponse::success(
-            id,
-            "switch_session",
-            Some(serde_json::to_value(SwitchSessionResult { cancelled })?),
-        ),
-    )?;
-    Ok(true)
-}
-
-pub(super) async fn respond_switch_session(
-    agent: &mut AgentSession,
-    context: &SessionSwitchContext,
-    output: &Output,
-    id: Option<String>,
-    session_path: &str,
-    scoped_models: Vec<ScopedModel>,
-) -> Result<bool> {
-    let target = match resolve_switch_target(session_path) {
-        Ok(target) => target,
-        Err(error) => {
-            write_failure(output, id, "switch_session", format!("{error:#}"))?;
-            return Ok(false);
-        }
-    };
-    complete_switch_session(agent, context, output, id, &target, false, scoped_models).await
 }
 
 #[cfg(test)]

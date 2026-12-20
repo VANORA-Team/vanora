@@ -54,24 +54,19 @@ pub(crate) fn share(ctx: &mut CommandContext<'_>, prompt: &str, argument: &str) 
 pub(crate) async fn load_session_snapshot(
     source: SessionExportSource,
 ) -> Result<Arc<SessionSnapshot>> {
-    match source {
-        SessionExportSource::Local(reader) => {
-            tokio::task::spawn_blocking(move || reader.share_snapshot()).await?
-        }
-        SessionExportSource::Remote { peer, id } => {
-            use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
+    use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 
-            let file = tokio::task::spawn_blocking(tempfile::tempfile).await??;
-            let mut file = tokio::fs::File::from_std(file);
-            peer.download_session_jsonl(&id.to_string(), &mut file)
-                .await?;
-            file.flush().await?;
-            file.rewind().await?;
-            let file = file.into_std().await;
-            tokio::task::spawn_blocking(move || {
-                Ok(Arc::new(SessionImport::read_jsonl(file)?.into_snapshot()))
-            })
-            .await?
-        }
-    }
+    let file = tokio::task::spawn_blocking(tempfile::tempfile).await??;
+    let mut file = tokio::fs::File::from_std(file);
+    source
+        .peer
+        .download_session_jsonl(&source.id.to_string(), &mut file)
+        .await?;
+    file.flush().await?;
+    file.rewind().await?;
+    let file = file.into_std().await;
+    tokio::task::spawn_blocking(move || {
+        Ok(Arc::new(SessionImport::read_jsonl(file)?.into_snapshot()))
+    })
+    .await?
 }

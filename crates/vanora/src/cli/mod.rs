@@ -15,13 +15,11 @@ use std::{
 };
 
 use crate::runtime::{
-    ActionReviewMode, AgentEvent, AgentSession, DEFAULT_SESSION_SEARCH_LIMIT, InteractionClient,
-    InteractionEvent, InteractionKind, InteractionReceiver, InteractionResponse, McpConfig,
-    ModelConfig, PermissionDecision, PermissionMode, PlanDecision, PromptTemplates, ProviderApi,
-    RawImageContent, RunConfig, SessionId, SessionStore, SkillCatalog,
-    TaskCompletionNotificationMode, TaskCompletionOutcome, ThinkingLevel, ThinkingSelection,
-    ToolExecutionMode, VanoraSettings, authenticated_provider_ids, environment_limit_from,
-    login_providers, notify_task_completion,
+    ActionReviewMode, AgentEvent, AgentSession, DEFAULT_SESSION_SEARCH_LIMIT, InteractionKind,
+    InteractionResponse, McpConfig, ModelConfig, PermissionDecision, PermissionMode, PlanDecision,
+    PromptTemplates, ProviderApi, RawImageContent, RunConfig, SessionId, SessionStore,
+    SkillCatalog, TaskCompletionTracker, ThinkingLevel, ThinkingSelection, ToolExecutionMode,
+    VanoraSettings, authenticated_provider_ids, environment_limit_from, login_providers,
     plugins::{PluginLoadConfig, PluginManager, load_plugins},
     search_session_history,
 };
@@ -33,6 +31,8 @@ mod acp;
 mod computer_use;
 mod daemon;
 mod diagnostics;
+mod headless_core;
+mod headless_prompts;
 mod json_admin;
 mod json_events;
 mod mcp;
@@ -974,6 +974,17 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
         task_completion_notification_mode: settings.task_completion_notification_mode,
         workspace_resources: workspace_resource_options(&args.runtime, user_config_dir.clone()),
     };
+    // The run's Core configures conversations it creates later, such as an
+    // RPC client's `new_session`, the way the run configured its own.
+    let core_resources = headless_core::HeadlessResources {
+        store: session_store.clone(),
+        config: config.clone(),
+        templates: Arc::clone(&templates),
+        skills: Arc::clone(&skills),
+        plugins: Arc::clone(&plugin_manager),
+        resource_options: switch_context.workspace_resources.clone(),
+        session_defaults,
+    };
     let mut agent = if args.runtime.no_session {
         AgentSession::new(config.with_session_defaults(session_defaults))?
     } else if let Some(id) = session_id {
@@ -1001,19 +1012,100 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
         agent.set_session_name(name)?;
     }
     if rpc_mode {
-        let result = rpc::run(&mut agent, switch_context).await;
-        agent.shutdown_plugins().await;
+        // The RPC client answers the conversation's approvals and questions.
+        let controls = rpc::ConversationControls::take(&mut agent);
+        let startup_scoped_models = agent.scoped_models().to_vec();
+        let core = headless_core::HeadlessCore::start(
+            core_resources,
+            agent,
+            crate::server::SessionFrontend::default(),
+        )
+        .await?;
+        let result = rpc::run_bridge(&core, controls, &switch_context, startup_scoped_models).await;
+        let stopped = core.stop().await;
         result?;
+        stopped?;
         return Ok(ExitCode::SUCCESS);
     }
-    let interaction_worker = if io::stdin().is_terminal() {
-        let (client, receiver) = InteractionClient::channel();
-        agent.set_interaction_client(client);
-        Some(spawn_interaction_worker(receiver))
+    // The conversation runs in a Core inside this process. Approvals and
+    // questions go to the terminal when there is one, and fail closed when
+    // there is not.
+    let interactive = io::stdin().is_terminal();
+    let saved_session_id = agent.session_id();
+    // A Core takes at most 16 MiB of images with a prompt, but `--image` takes
+    // more; larger images are resized here for the model, as the prompt would
+    // have resized them anyway.
+    let source_bytes = images
+        .iter()
+        .map(|image| image.as_bytes().len())
+        .fold(0usize, usize::saturating_add);
+    let images = if source_bytes > crate::runtime::MAX_PROMPT_IMAGE_SOURCE_BYTES {
+        agent.resize_prompt_images(&images)?
     } else {
-        None
+        images
     };
-    if let Some(id) = agent.session_id() {
+    let frontend = crate::server::SessionFrontend {
+        interactive,
+        ..crate::server::SessionFrontend::default()
+    };
+    let core = headless_core::HeadlessCore::start(core_resources, agent, frontend).await?;
+    let result = run_headless_prompts(
+        &core,
+        interactive,
+        HeadlessPrompts {
+            prompts: prompt_input
+                .initial
+                .into_iter()
+                .chain(prompt_input.remaining)
+                .collect(),
+            images,
+            saved_session_id,
+            json_mode,
+            print_mode,
+            notification_mode: settings.task_completion_notification_mode,
+            store: &session_store,
+            tool_dir: &args.runtime.tool_dir(),
+        },
+    )
+    .await;
+    let stopped = core.stop().await;
+    let exit = result?;
+    stopped?;
+    Ok(exit)
+}
+
+/// What a text or JSON headless run sends and how it writes the replies.
+struct HeadlessPrompts<'a> {
+    prompts: Vec<String>,
+    images: Vec<RawImageContent>,
+    saved_session_id: Option<SessionId>,
+    json_mode: bool,
+    print_mode: bool,
+    notification_mode: crate::runtime::TaskCompletionNotificationMode,
+    store: &'a SessionStore,
+    tool_dir: &'a Path,
+}
+
+/// Send a text or JSON run's prompts to its conversation in `core` and write
+/// the replies.
+async fn run_headless_prompts(
+    core: &headless_core::HeadlessCore,
+    interactive: bool,
+    run: HeadlessPrompts<'_>,
+) -> Result<ExitCode> {
+    let HeadlessPrompts {
+        prompts,
+        images,
+        saved_session_id,
+        json_mode,
+        print_mode,
+        notification_mode,
+        store,
+        tool_dir,
+    } = run;
+    let terminal = interactive.then(headless_prompts::InteractionAnswers::terminal);
+    let mut client = headless_prompts::PromptClient::new(core.connect().await?, terminal);
+    if let Some(id) = saved_session_id {
         eprintln!("session: {id}");
     }
     let mut stdout = io::stdout();
@@ -1022,47 +1114,49 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
         final_only: print_mode,
         ..TextPromptOutput::default()
     };
-    let mut json_event_mapper = json_events::PiJsonEventMapper::default();
+    let mut run_events = headless_prompts::RunEvents::default();
     if json_mode {
         write_json_line(
             &mut stdout,
-            &json_session_header(agent.session_id(), &session_store, &args.runtime.tool_dir())?,
+            &json_session_header(saved_session_id, store, tool_dir)?,
         )?;
     }
-    let mut prompts = prompt_input
-        .initial
-        .into_iter()
-        .chain(prompt_input.remaining)
-        .collect::<Vec<_>>()
-        .into_iter();
     let mut result = Ok(());
     let mut next_images = Some(images);
-    for prompt in prompts.by_ref() {
-        let images = next_images.take().unwrap_or_default();
+    for prompt in prompts {
+        let images = next_images
+            .take()
+            .unwrap_or_default()
+            .iter()
+            .map(RawImageContent::to_rpc_value)
+            .collect();
         let notification_prompt = prompt.clone();
-        let mut notification = TaskNotificationTracker::default();
-        let notification_mode = settings.task_completion_notification_mode;
-        let mut sink = |event: AgentEvent| -> Result<()> {
-            notification.observe(&event);
-            if let AgentEvent::AgentSettled { aborted } = &event {
-                notification.notify(
-                    Some(&notification_prompt),
-                    notification_mode,
-                    *aborted,
-                    true,
-                );
+        let mut notification = TaskCompletionTracker::default();
+        let mut sink = |record: &serde_json::Value| -> Result<()> {
+            let event = run_events.decode(record);
+            if let Some(event) = &event {
+                notification.observe(event);
+                if let AgentEvent::AgentSettled { aborted } = event {
+                    notification.notify(
+                        Some(&notification_prompt),
+                        notification_mode,
+                        *aborted,
+                        true,
+                    );
+                }
             }
             if json_mode {
-                for record in json_event_mapper.map(event)? {
+                if let Some(record) = headless_prompts::json_mode_record(record) {
                     write_json_line(&mut stdout, &record)?;
                 }
                 return Ok(());
             }
-            text_output.on_event(event, &mut stdout, &mut stderr)
+            match event {
+                Some(event) => text_output.on_event(event, &mut stdout, &mut stderr),
+                None => Ok(()),
+            }
         };
-        result = agent
-            .prompt_with_raw_images(prompt, images, &mut sink)
-            .await;
+        result = client.prompt(prompt, images, &mut sink).await;
         if result.is_err() {
             break;
         }
@@ -1073,96 +1167,13 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
             }
         }
     }
-    agent.shutdown_plugins().await;
-    drop(agent);
-    if let Some(worker) = interaction_worker
-        && worker.join().is_err()
-        && result.is_ok()
-    {
-        bail!("interaction worker exited unexpectedly");
-    }
+    let closed = client.close().await;
     result?;
+    closed?;
     if json_mode {
         Ok(ExitCode::SUCCESS)
     } else {
         text_output.finish(&mut stdout, &mut stderr)
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct TaskNotificationTracker {
-    assistant_text: Option<String>,
-    error: Option<String>,
-    stop_reason: Option<String>,
-}
-
-impl TaskNotificationTracker {
-    fn observe(&mut self, event: &AgentEvent) {
-        match event {
-            AgentEvent::AgentStart => {
-                self.assistant_text = None;
-                self.error = None;
-                self.stop_reason = None;
-            }
-            AgentEvent::TextDelta { text } => {
-                self.assistant_text
-                    .get_or_insert_with(String::new)
-                    .push_str(text);
-            }
-            AgentEvent::MessageEnd { message }
-                if message.get("role").and_then(serde_json::Value::as_str) == Some("assistant") =>
-            {
-                if let Some(text) = assistant_message_text(message) {
-                    self.assistant_text = Some(text);
-                }
-            }
-            AgentEvent::TurnEnd {
-                stop_reason,
-                error_message,
-                message,
-                ..
-            } => {
-                self.stop_reason = stop_reason.clone();
-                self.error = error_message.clone();
-                if self.assistant_text.is_none()
-                    && let Some(message) = message
-                    && let Some(text) = assistant_message_text(message)
-                {
-                    self.assistant_text = Some(text);
-                }
-            }
-            AgentEvent::AgentError { message } => {
-                self.error = Some(message.clone());
-            }
-            _ => {}
-        }
-    }
-
-    fn notify(
-        &self,
-        prompt: Option<&str>,
-        mode: TaskCompletionNotificationMode,
-        aborted: bool,
-        background: bool,
-    ) {
-        let outcome = if aborted || self.stop_reason.as_deref() == Some("aborted") {
-            TaskCompletionOutcome::Aborted
-        } else if self.stop_reason.as_deref() == Some("error") || self.error.is_some() {
-            TaskCompletionOutcome::Failed
-        } else if self.stop_reason.as_deref() == Some("length") {
-            TaskCompletionOutcome::Incomplete
-        } else {
-            TaskCompletionOutcome::Completed
-        };
-        notify_task_completion(
-            mode,
-            background,
-            prompt,
-            self.assistant_text.as_deref(),
-            self.error.as_deref(),
-            outcome,
-            false,
-        );
     }
 }
 
@@ -1849,6 +1860,7 @@ fn workspace_resource_options(
         default_skills: !args.no_skills,
         extra_prompt_paths: args.prompt_templates.clone(),
         extra_skill_paths: args.skills.clone(),
+        trust_project: args.trust_project,
         ..crate::runtime::workspace_resources::WorkspaceResourceOptions::new(user_config_dir)
     }
 }
@@ -1906,7 +1918,19 @@ fn runtime_skill_catalog(
     ))
 }
 
-fn spawn_interaction_worker(mut receiver: InteractionReceiver) -> thread::JoinHandle<()> {
+/// An approval or question the conversation asks the terminal, or the
+/// withdrawal of one that another answer or the run's end settled.
+enum TerminalInteraction {
+    Request(Box<crate::protocol::InteractionRequestMessage>),
+    Withdrawn(u64),
+}
+
+/// Ask the terminal each request from `receiver` and send its answer, with
+/// the request's ID, to `answers`.
+fn spawn_interaction_worker(
+    mut receiver: tokio::sync::mpsc::UnboundedReceiver<TerminalInteraction>,
+    answers: tokio::sync::mpsc::UnboundedSender<(u64, InteractionResponse)>,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1937,30 +1961,32 @@ fn spawn_interaction_worker(mut receiver: InteractionReceiver) -> thread::JoinHa
                 // Drop lines typed for a prompt that was already answered or
                 // withdrawn; they are not answers to the next prompt.
                 while line_receiver.try_recv().is_ok() {}
-                let request = match queued.pop_front() {
+                let (request_id, kind) = match queued.pop_front() {
                     Some(request) => request,
                     None => match receiver.recv().await {
-                        Some(InteractionEvent::Request(request)) => request,
-                        Some(InteractionEvent::Withdrawn(_)) => continue,
+                        Some(TerminalInteraction::Request(request)) => (request.id, request.kind),
+                        Some(TerminalInteraction::Withdrawn(_)) => continue,
                         None => break,
                     },
                 };
                 // A form asks its questions one line at a time.
                 let mut lines = Vec::new();
-                for step in 0..interaction_prompt_steps(request.kind()) {
-                    if !print_interaction_prompt(request.kind(), step) {
+                for step in 0..interaction_prompt_steps(&kind) {
+                    if !print_interaction_prompt(&kind, step) {
                         break 'requests;
                     }
                     let input = loop {
                         tokio::select! {
                             event = receiver.recv() => match event {
-                                Some(InteractionEvent::Request(next)) => queued.push_back(next),
-                                Some(InteractionEvent::Withdrawn(id)) if id == request.id() => {
+                                Some(TerminalInteraction::Request(request)) => {
+                                    queued.push_back((request.id, request.kind));
+                                }
+                                Some(TerminalInteraction::Withdrawn(id)) if id == request_id => {
                                     eprintln!("\n[prompt withdrawn]");
                                     break None;
                                 }
-                                Some(InteractionEvent::Withdrawn(id)) => {
-                                    queued.retain(|pending| pending.id() != id);
+                                Some(TerminalInteraction::Withdrawn(id)) => {
+                                    queued.retain(|(pending, _)| *pending != id);
                                 }
                                 None => break None,
                             },
@@ -1975,9 +2001,10 @@ fn spawn_interaction_worker(mut receiver: InteractionReceiver) -> thread::JoinHa
                     };
                     lines.push(input);
                 }
-                let response = build_interaction_response(request.kind(), &lines);
-                if let Err(error) = request.respond(response) {
-                    eprintln!("vanora: could not deliver interaction response: {error:#}");
+                let response = build_interaction_response(&kind, &lines);
+                if answers.send((request_id, response)).is_err() {
+                    eprintln!("vanora: could not deliver interaction response: the run ended");
+                    break;
                 }
             }
         });

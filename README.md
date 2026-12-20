@@ -143,7 +143,7 @@ _[TUI plugins](docs/tui-plugins.md) · [TUI SDK](docs/tui-sdk.md) · [Examples](
 
 ## One shared Rust runtime, _every surface_.
 
-The root Cargo workspace has four members. The default application, `vanora`, provides the CLI and enables `vanora-tui` by default. Both use `vanora-core` for sessions, the server, and the IM bridge. Plugins use `vanora-plugin-sdk`. Product builds use the root `Cargo.lock`, exact direct dependency versions, `ring` for TLS, and three pinned Git submodules. [Plugin and adapter examples](examples/Cargo.toml) have their own workspace and lockfile.
+The root Cargo workspace has four members. The default application, `vanora`, provides the CLI and enables `vanora-tui` by default. Both use `vanora-core` for sessions, the server, and the IM bridge. Every conversation runs in a Core that the terminal, the phone and other terminals reach as clients, so each shows the same live state ([architecture](docs/architecture.md)). Plugins use `vanora-plugin-sdk`. Product builds use the root `Cargo.lock`, exact direct dependency versions, `ring` for TLS, and three pinned Git submodules. [Plugin and adapter examples](examples/Cargo.toml) have their own workspace and lockfile.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/diagrams/architecture-overview-dark.svg" />

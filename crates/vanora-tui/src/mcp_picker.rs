@@ -258,10 +258,7 @@ pub(super) fn open(tab: &mut Tab, prompt: &str, argument: &str) -> bool {
         "project" => Scope::Project,
         _ => return false,
     };
-    let workspace = tab
-        .local_resources
-        .as_ref()
-        .map(|resources| resources.directory.clone());
+    let workspace = tab.autocomplete_root.clone();
     clear_submitted_command(&mut tab.app, prompt);
     tab.app.mcp_picker = Some(McpPicker::new(workspace, scope));
     tab.app.cancel_prompt_autocomplete();

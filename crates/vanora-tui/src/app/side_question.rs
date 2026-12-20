@@ -279,48 +279,22 @@ impl App {
     }
 }
 
-/// Asks `question` with what the session worker last offered, showing it in the card. The answer
-/// streams back to tab `tab_id` as events; once answered, the worker records it with the session.
-/// Reports why it could not ask, when it could not.
+/// Asks `question` of the Core running the conversation, showing it in the card. The answer
+/// streams back to this tab alone as events, and the Core records the answered question with
+/// the session. Reports why it could not ask, when it could not.
 pub(crate) fn ask_side_question(
     app: &mut App,
-    tab_id: usize,
     setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     question: &str,
 ) -> std::result::Result<(), &'static str> {
-    let Some(source) = app.side_question_source.clone() else {
-        return Err("/btw is not ready yet: the session is still starting");
-    };
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return Err("/btw needs the session runtime");
-    };
+    if setting_tx.is_closed() {
+        return Err("/btw is unavailable: the session has stopped");
+    }
     let (id, cancellation) = app.open_side_question(question);
-    let question = question.trim().to_owned();
-    let setting_tx = setting_tx.clone();
-    let event_tx = event_tx.clone();
-    runtime.spawn(async move {
-        let text_tx = event_tx.clone();
-        let mut on_text = |text: &str| {
-            let _ = text_tx.send((
-                tab_id,
-                UiEvent::SideQuestionText {
-                    id,
-                    text: text.to_owned(),
-                },
-            ));
-        };
-        let result = match source.ask(&question, &cancellation, &mut on_text).await {
-            Ok(answer) => {
-                if let Some(answer) = &answer {
-                    let _ =
-                        setting_tx.send(SessionSettingRequest::RecordSideQuestion(answer.clone()));
-                }
-                Ok(answer)
-            }
-            Err(error) => Err(format!("{error:#}")),
-        };
-        let _ = event_tx.send((tab_id, UiEvent::SideQuestionFinished { id, result }));
+    let _ = setting_tx.send(SessionSettingRequest::AskSideQuestion {
+        id,
+        question: question.trim().to_owned(),
+        cancellation,
     });
     Ok(())
 }

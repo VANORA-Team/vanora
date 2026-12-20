@@ -104,13 +104,26 @@ fn the_session_page_leaves_the_welcome_block_to_the_transcript() {
     );
 }
 
-#[test]
-fn local_history_button_opens_a_separate_page_and_preserves_the_draft() {
+#[tokio::test]
+async fn local_history_button_opens_a_separate_page_and_preserves_the_draft() {
     init_test_theme();
     let directory = tempfile::tempdir().unwrap();
     let mut tab = test_tab(1);
     tab.app.workspace_root = Some(directory.path().to_path_buf());
-    tab.session_store = Some(SessionStore::project(directory.path()));
+    tab.app.remote_access = Some(RemoteAccess::Owner);
+    tab.remote_session_id = Some(SessionId::new().to_string());
+    let mode = RemoteSessionMode {
+        host: None,
+        peer: RemotePeer::new("http://127.0.0.1:1", "test-owner").unwrap(),
+        access: RemoteAccess::Owner,
+        model_catalog: Default::default(),
+        keymap: keymap::KeymapCell::default(),
+        local: Some(LocalCoreInfo {
+            shared: None,
+            overrides: LaunchOverrides::default(),
+            launch: Vec::new(),
+        }),
+    };
     tab.app.prompt = "Keep this draft".to_owned();
     let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
     let mut frame = terminal.get_frame();
@@ -129,7 +142,7 @@ fn local_history_button_opens_a_separate_page_and_preserves_the_draft() {
     );
 
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
-    history_search::open(&mut tab, None, &event_tx, "");
+    history_search::open(&mut tab, &mode, &event_tx, "");
     let mut frame = terminal.get_frame();
     let drawn = draw(
         &tab.app,
@@ -2572,16 +2585,19 @@ fn modal_overlays_unfocus_composer_and_suppress_hardware_caret() {
 
     let mut trust_app = test_app();
     trust_app.set_prompt("draft".to_owned());
-    trust_app.local_workspace_trust = Some(trust_prompt::WorkspaceTrustPrompt::Open {
-        workspace: std::path::PathBuf::from("/tmp/example"),
-        answer: tokio::sync::oneshot::channel().0,
-        selected: false,
-    });
+    let trust_dir = tempfile::tempdir().unwrap();
+    trust_app.local_workspace_trust = Some(trust_prompt::WorkspaceTrustPrompt::Manage(Box::new(
+        trust_prompt::manager::Manager::new(
+            vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(trust_dir.path()),
+            trust_dir.path(),
+        )
+        .unwrap(),
+    )));
     assert!(widgets::composer::composer_unfocused(&trust_app));
     let (_, drawn) = draw_rows(&trust_app, &tabs, 80, 24);
     assert_eq!(
         drawn.caret, None,
-        "local workspace trust prompt must suppress editor caret"
+        "local workspace trust manager must suppress editor caret"
     );
 
     let mut mcp_tabs = vec![crate::widgets::equivalence::test_tab(

@@ -17,13 +17,14 @@ fn model_item(value: &str) -> PromptAutocompleteItem {
 
 /// Presses `target` on tab `tabs[0]`, the way a click on the band does.
 fn press(tabs: &mut [Tab], target: BandTarget) {
-    let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+    let mut mode = RemoteSessionMode {
         host: None,
         peer: RemotePeer::new("http://127.0.0.1:1", "test").unwrap(),
         access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
-    }));
+        local: None,
+    };
     let (event_tx, _) = mpsc::unbounded_channel();
     let mut sync_id = 1;
     press_band_target(

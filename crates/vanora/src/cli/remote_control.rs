@@ -4,7 +4,7 @@ use std::{
     ffi::OsString,
     fs,
     io::{self, IsTerminal, Write},
-    net::{IpAddr, SocketAddr, UdpSocket},
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -15,7 +15,7 @@ use crate::client::{
     relay::{RelayInviteOptions, RelayPairingDecision, RelaySettings},
     validate_pairing_name,
 };
-use crate::protocol::lan::{INVITE_TTL_SECONDS, is_direct_ip, is_lan_ip};
+use crate::protocol::lan::{INVITE_TTL_SECONDS, is_direct_ip};
 use crate::remote::devices::pair_device;
 use crate::remote::{PairingInvite, RemoteOptions};
 use crate::runtime::daemon::{DaemonEndpoint, daemon_file_path};
@@ -150,7 +150,16 @@ pub(super) async fn run(args: RemoteControlArgs) -> Result<ExitCode> {
             let switches = RemoteSwitches::load()?;
             println!("remote: {}", switches.enabled);
             println!("relay: {}", switches.enabled && switches.relay);
-            daemon_status(&path)
+            let status = daemon_status(&path)?;
+            // A Core on loopback lists the LAN listeners it opened for Remote.
+            if let Ok((endpoint, _, client)) = pairing_admin(&path)
+                && host_ip(&Url::parse(&endpoint.url)?).is_ok_and(|ip| ip.is_loopback())
+            {
+                for address in client.lan_listeners().await.unwrap_or_default() {
+                    println!("lan: https://{address}");
+                }
+            }
+            Ok(status)
         }
         Command::Stop => {
             set_remote_switches(RemoteSwitches::default(), None, Restart::Cli).await?;
@@ -238,6 +247,16 @@ pub(super) fn tui_callbacks() -> crate::tui::RemoteCallbacks {
         },
         pairing_admin: local_pairing_admin,
         owner: local_owner_client,
+        embedded: |argv| {
+            Box::pin(async move {
+                let core = super::serve::start_embedded(argv).await?;
+                Ok(crate::tui::EmbeddedCore {
+                    peer: RemoteServerClient::new(&core.url, core.owner_token)?,
+                    stop: core.stop,
+                    stopped: core.stopped,
+                })
+            })
+        },
     }
 }
 
@@ -247,42 +266,49 @@ async fn restore_if_enabled(tool_dir: Option<PathBuf>) -> Result<()> {
         return Ok(());
     }
     let path = daemon_file_path()?;
-    let running = live_daemon_endpoint(&path)?.is_some();
     let options = RemoteOptions::load()?;
     let args = StartArgs {
         tool_dir,
         relay: switches.relay,
         ..StartArgs::default()
     };
-    if running {
-        restart_outdated_core(&path, args).await?;
-    } else {
-        ensure_managed_core(&path, &args, &options).await?;
+    match live_daemon_endpoint(&path)? {
+        // The shared Core restores Remote from its own saved state as it starts.
+        None => ensure_managed_core(&path, &args, &options).await?,
+        // A Core without Remote support is replaced from /remote, after
+        // confirmation.
+        Some(endpoint) if managed_certificate(&path, &endpoint)?.is_none() => return Ok(()),
+        Some(_) => restart_outdated_core(&path, args).await?,
     }
-    if switches.relay {
+    // A Relay with a token only this process reads needs it sent again; the
+    // Core restores a Relay of the Vanora account itself.
+    let relay = if switches.relay {
         match RelaySettings::from_configured_url(options.relay_url.as_deref()) {
-            Ok(settings)
-                if !settings.uses_vanora_account() && RemoteSwitches::load()? == switches =>
-            {
-                let (endpoint, _, client) = pairing_admin(&path)?;
-                let name = pairing_name(options.hostname, &endpoint.url)?;
-                if let Err(error) = client
-                    .set_remote_switches(switches, name, Some(settings))
-                    .await
-                {
-                    if client.legacy_remote_settings(&error).await {
-                        anyhow::bail!(
-                            "Open /remote to restart the outdated local Core and restore Relay."
-                        );
-                    }
-                    return Err(error).context("update Remote access on the local Core");
-                }
+            Ok(settings) if !settings.uses_vanora_account() => Some(settings),
+            Ok(_) => None,
+            Err(error) => {
+                eprintln!("vanora: Remote is on, but Relay could not be restored: {error:#}");
+                return Ok(());
             }
-            Err(error) if !running => {
-                eprintln!("vanora: LAN is enabled, but Relay could not be restored: {error:#}");
-            }
-            _ => {}
         }
+    } else {
+        None
+    };
+    let (endpoint, _, client) = pairing_admin(&path)?;
+    // A Core that lost its switches (one an older Vanora started) has Remote
+    // off although the switches say on: it listens nowhere on the LAN.
+    let lost = !switches.relay
+        && host_ip(&Url::parse(&endpoint.url)?).is_ok_and(|ip| ip.is_loopback())
+        && client.lan_listeners().await.unwrap_or_default().is_empty();
+    if (relay.is_none() && !lost) || RemoteSwitches::load()? != switches {
+        return Ok(());
+    }
+    let name = pairing_name(options.hostname, &endpoint.url)?;
+    if let Err(error) = client.set_remote_switches(switches, name, relay).await {
+        if client.legacy_remote_settings(&error).await {
+            anyhow::bail!("Open /remote to restart the outdated local Core and restore Remote.");
+        }
+        return Err(error).context("update Remote access on the local Core");
     }
     Ok(())
 }
@@ -293,8 +319,29 @@ enum Restart {
     Tui(crate::tui::CoreRestartPrompt),
 }
 
+/// Why the local Core has to restart before Remote settings apply.
+#[derive(Clone, Copy)]
+enum RestartReason {
+    /// The Core predates the settings route.
+    TooOld,
+    /// A Core started by an older Vanora, or with plain loopback HTTP, cannot
+    /// accept paired devices; the shared Core replaces it.
+    Plain,
+}
+
+impl RestartReason {
+    fn message(self) -> &'static str {
+        match self {
+            Self::TooOld => "This Core is too old to change Remote settings.",
+            Self::Plain => {
+                "This Core was started without Remote support, so it has to restart once."
+            }
+        }
+    }
+}
+
 impl Restart {
-    async fn confirm(self, client: &RemoteServerClient) -> Result<bool> {
+    async fn confirm(self, client: &RemoteServerClient, reason: RestartReason) -> Result<bool> {
         let active_tasks = client.host_tasks(None).await.ok().map(|tasks| {
             tasks
                 .iter()
@@ -303,13 +350,14 @@ impl Restart {
         });
         #[cfg(feature = "tui")]
         if let Self::Tui(prompt) = self {
-            return Ok(prompt.confirm(active_tasks).await);
+            return Ok(prompt.confirm(active_tasks, reason.message()).await);
         }
         ensure!(
             io::stdin().is_terminal() && io::stderr().is_terminal(),
-            "The local Core is too old to change Remote settings. After active tasks finish, run `vanora daemon stop` and retry."
+            "{} After active tasks finish, run `vanora daemon stop` and retry.",
+            reason.message()
         );
-        eprintln!("This Core is too old to change Remote settings.");
+        eprintln!("{}", reason.message());
         if let Some(count) = active_tasks.filter(|count| *count > 0) {
             eprintln!("Unfinished Host tasks: {count}");
         }
@@ -354,6 +402,33 @@ async fn configure_remote(
         if let Some(name) = options.hostname.as_deref() {
             validate_pairing_name(name)?;
         }
+        // Every shared Core takes Remote without a restart. One that cannot,
+        // started by an older Vanora or with plain loopback HTTP, is replaced
+        // once, after confirmation; terminals reconnect to the shared Core
+        // and reopen their conversations, which stay saved.
+        if let Some(endpoint) = live_daemon_endpoint(path)?
+            && managed_certificate(path, &endpoint)?.is_none()
+        {
+            let client = RemoteServerClient::new(&endpoint.url, endpoint.token.as_str())?;
+            let saved = RemoteSwitches::load()?;
+            if !restart.confirm(&client, RestartReason::Plain).await? {
+                return Ok(());
+            }
+            ensure!(
+                RemoteSwitches::load()? == saved,
+                "Remote settings changed. Review them and try again."
+            );
+            drop(client);
+            start_shared_core(path, args.tool_dir.take(), Some(&endpoint))
+                .await
+                .context("replace the local Core")?;
+            let (endpoint, _, client) = pairing_admin(path)?;
+            let name = pairing_name(options.hostname, &endpoint.url)?;
+            return client
+                .set_remote_switches(switches, name, settings)
+                .await
+                .context("update Remote access on the local Core");
+        }
         ensure_managed_core(path, &args, &options).await?;
         let (endpoint, _, client) = pairing_admin(path)?;
         let name = pairing_name(options.hostname, &endpoint.url)?;
@@ -381,7 +456,7 @@ async fn configure_remote(
         return Err(error).context("update Remote access on the local Core");
     }
     let saved = RemoteSwitches::load()?;
-    if !restart.confirm(&client).await? {
+    if !restart.confirm(&client, RestartReason::TooOld).await? {
         return Ok(());
     }
     ensure!(
@@ -402,13 +477,21 @@ async fn configure_remote(
 }
 
 async fn ensure_managed_core(path: &Path, args: &StartArgs, options: &RemoteOptions) -> Result<()> {
-    let mut args = args.clone();
-    if args.listen.is_none() {
-        args.listen = options.listen_address()?;
-    }
+    // A listener, URL or certificate given on the command line asks for a
+    // Core fixed to them; otherwise the shared Core takes Remote as it is.
+    let explicit = args.listen.is_some() || args.url.is_some() || args.tls_cert.is_some();
     if let Some(endpoint) = live_daemon_endpoint(path)? {
-        if let Some(address) = args.listen {
-            let actual = Url::parse(&endpoint.url)?;
+        let actual = Url::parse(&endpoint.url)?;
+        // A Core on loopback opens its LAN listeners where the Remote
+        // settings say when Remote turns on.
+        if host_ip(&actual).is_ok_and(|ip| ip.is_loopback()) {
+            ensure!(
+                args.listen.is_none(),
+                "The local Core is running and listens on the LAN where the Remote settings say. Change the listen address in /remote, or after active tasks finish use `vanora daemon stop` before listening elsewhere"
+            );
+            return Ok(());
+        }
+        if let Some(address) = args.listen.or(options.listen_address()?) {
             ensure!(
                 endpoint.additional_lan_addresses.is_empty()
                     && host_ip(&actual)? == address.ip()
@@ -423,10 +506,14 @@ async fn ensure_managed_core(path: &Path, args: &StartArgs, options: &RemoteOpti
                 }
             );
         }
-        return restart_outdated_core(path, args).await;
+        return restart_outdated_core(path, args.clone()).await;
     }
-    args.lan = true;
-    start(path, args, None).await
+    if explicit {
+        let mut args = args.clone();
+        args.lan = true;
+        return start(path, args, None).await;
+    }
+    start_shared_core(path, args.tool_dir.clone(), None).await
 }
 
 async fn restart_outdated_core(path: &Path, mut args: StartArgs) -> Result<()> {
@@ -525,19 +612,77 @@ async fn create_invitation(
             Err(error) => eprintln!("Relay is unavailable, creating a LAN invitation. {error:#}"),
         }
     }
+    let (url, additional) = lan_invitation_addresses(&endpoint, &client).await?;
     client
-        .create_lan_pairing_invitation_on(
-            name,
-            endpoint.url,
-            certificate,
-            &endpoint.additional_lan_addresses,
-        )
+        .create_lan_pairing_invitation_on(name, url, certificate, &additional)
         .await
         .map(PairingInvite::Lan)
 }
 
-async fn start(path: &Path, mut args: StartArgs, replace: Option<&DaemonEndpoint>) -> Result<()> {
-    let (listen, additional_ips) = if let Some(endpoint) = replace {
+/// Where a LAN invitation sends a device: the private address a Core started
+/// on, or the LAN listeners a Core on loopback opens while Remote is on.
+async fn lan_invitation_addresses(
+    endpoint: &DaemonEndpoint,
+    client: &RemoteServerClient,
+) -> Result<(String, Vec<SocketAddr>)> {
+    if host_ip(&Url::parse(&endpoint.url)?).is_ok_and(is_direct_ip) {
+        return Ok((
+            endpoint.url.clone(),
+            endpoint.additional_lan_addresses.clone(),
+        ));
+    }
+    let listeners = client.lan_listeners().await?;
+    let (primary, others) = listeners.split_first().context(
+        "The Core is not listening on the LAN. Check the listen address in /remote, or pair through Relay.",
+    )?;
+    Ok((format!("https://{primary}"), others.to_vec()))
+}
+
+async fn start(path: &Path, args: StartArgs, replace: Option<&DaemonEndpoint>) -> Result<()> {
+    start_with(path, args, replace, replace).await
+}
+
+/// Starts the shared Core unless one is running: on loopback, and able to take
+/// Remote, which then opens its LAN listeners and Relay without a restart.
+/// Every way of starting the shared Core starts this one, so Vanora runs the
+/// same way whether Remote is on or off. `replace` names a Core without that
+/// ability to stop first.
+pub(super) async fn start_shared_core(
+    path: &Path,
+    tool_dir: Option<PathBuf>,
+    replace: Option<&DaemonEndpoint>,
+) -> Result<()> {
+    let args = StartArgs {
+        lan: true,
+        listen: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        tool_dir,
+        ..StartArgs::default()
+    };
+    let (forwarded, _) = core_arguments(path, args, None)?;
+    start_daemon(path, &forwarded, None, replace).await
+}
+
+/// Starts a Core, stopping `replace` first under the daemon lifecycle lock so
+/// no other process starts a Core in between. A replacement keeps the
+/// listeners of `keep_listeners` when given; otherwise it listens where
+/// `args` say.
+async fn start_with(
+    path: &Path,
+    args: StartArgs,
+    keep_listeners: Option<&DaemonEndpoint>,
+    replace: Option<&DaemonEndpoint>,
+) -> Result<()> {
+    let (forwarded, expected) = core_arguments(path, args, keep_listeners)?;
+    start_daemon(path, &forwarded, Some(&expected), replace).await
+}
+
+/// The `vanora serve` arguments for a Core and the URL it will publish.
+fn core_arguments(
+    path: &Path,
+    mut args: StartArgs,
+    keep_listeners: Option<&DaemonEndpoint>,
+) -> Result<(Vec<OsString>, String)> {
+    let (listen, additional_ips) = if let Some(endpoint) = keep_listeners {
         // An upgrade must not expose a previously restricted Core on new interfaces.
         let url = Url::parse(&endpoint.url)?;
         let port = url.port_or_known_default().context("missing Core port")?;
@@ -560,10 +705,9 @@ async fn start(path: &Path, mut args: StartArgs, replace: Option<&DaemonEndpoint
         }
     };
     if args.lan {
+        // A Core on loopback listens on the LAN itself while Remote is on.
         ensure!(
-            is_direct_ip(listen.ip())
-                || ((args.relay || replace.is_some())
-                    && listen.ip() == IpAddr::from([127, 0, 0, 1])),
+            is_direct_ip(listen.ip()) || listen.ip() == IpAddr::from([127, 0, 0, 1]),
             "LAN hosting needs a private IP address in --listen"
         );
         let identity = lan_identity(path, listen.ip())?;
@@ -615,7 +759,7 @@ async fn start(path: &Path, mut args: StartArgs, replace: Option<&DaemonEndpoint
             forwarded.extend([flag.into(), value]);
         }
     }
-    start_daemon(path, &forwarded, Some(&expected), replace).await
+    Ok((forwarded, expected))
 }
 
 fn pairing_name(name: Option<String>, url: &str) -> Result<String> {
@@ -690,41 +834,12 @@ fn default_pair_name(ip: IpAddr) -> String {
     }
 }
 
-fn preferred_lan_ip() -> Option<IpAddr> {
-    // A UDP connect selects the route without sending any datagram.
-    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("192.0.2.1:9").ok()?;
-    Some(socket.local_addr().ok()?.ip())
-}
-
 fn default_lan_listeners() -> Result<(SocketAddr, Vec<IpAddr>)> {
-    let interfaces = if_addrs::get_if_addrs().context("list host interfaces")?;
-    lan_listeners(
-        interfaces
-            .iter()
-            .filter(|item| item.is_oper_up())
-            .map(|item| item.ip()),
-        preferred_lan_ip(),
-    )
-}
-
-fn lan_listeners(
-    interfaces: impl Iterator<Item = IpAddr>,
-    preferred: Option<IpAddr>,
-) -> Result<(SocketAddr, Vec<IpAddr>)> {
-    let mut addresses = interfaces.filter(|ip| is_lan_ip(*ip)).collect::<Vec<_>>();
-    let primary = addresses
-        .iter()
-        .copied()
-        .min_by_key(|ip| {
-            let link_local = matches!(ip, IpAddr::V4(ip) if ip.is_link_local());
-            (Some(*ip) != preferred, link_local, ip.is_ipv6())
-        })
+    let addresses = crate::remote::options::default_lan_addresses()?;
+    let (primary, others) = addresses
+        .split_first()
         .context("no active private address was found for LAN pairing")?;
-    addresses.retain(|ip| *ip != primary);
-    addresses.sort_unstable();
-    addresses.dedup();
-    Ok((SocketAddr::new(primary, 7717), addresses))
+    Ok((*primary, others.iter().map(SocketAddr::ip).collect()))
 }
 
 fn host_ip(url: &Url) -> Result<IpAddr> {
@@ -976,32 +1091,6 @@ mod tests {
             let args = RemoteControlArgs::try_parse_from(["remote-control", command]).unwrap();
             assert!(matches!(args.command, Command::Stop));
         }
-    }
-
-    #[test]
-    fn all_lan_addresses_are_used_even_when_a_tunnel_owns_the_default_route() -> Result<()> {
-        let wifi = IpAddr::from([192, 168, 1, 20]);
-        let ethernet = IpAddr::from([10, 1, 2, 3]);
-        let tunnel = IpAddr::from([198, 18, 0, 1]);
-        let local = IpAddr::from([169, 254, 1, 2]);
-        let ula = "fd00::1234".parse()?;
-        let excluded = [
-            tunnel,
-            IpAddr::from([127, 0, 0, 1]),
-            IpAddr::from([100, 64, 1, 2]),
-            "2001:db8::1".parse()?,
-        ];
-        let addresses = [local, ula, wifi, ethernet, wifi]
-            .into_iter()
-            .chain(excluded);
-        let (primary, extra) = lan_listeners(addresses.clone(), Some(tunnel))?;
-        assert_eq!(primary, SocketAddr::new(wifi, 7717));
-        assert_eq!(extra, [ethernet, local, ula]);
-        let (primary, extra) = lan_listeners(addresses, Some(ethernet))?;
-        assert_eq!(primary, SocketAddr::new(ethernet, 7717));
-        assert_eq!(extra, [local, wifi, ula]);
-        assert!(lan_listeners(excluded.into_iter(), Some(wifi)).is_err());
-        Ok(())
     }
 
     #[test]

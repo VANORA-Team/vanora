@@ -312,13 +312,8 @@ async fn lan_remote_default_pairs_once_across_multiple_interfaces() -> anyhow::R
 
     let project = TestProject::new();
     let core = Core(&project);
+    // The shared Core stays on loopback and opens its LAN listeners for Remote.
     let endpoint = core.start_lan(None)?;
-    let primary = reqwest::Url::parse(&endpoint.url)?.socket_addrs(|| None)?[0];
-    let status = successful_stdout(core.command().args(["remote-control", "status"]).output()?);
-    assert!(status.contains(&endpoint.url));
-    for address in &endpoint.additional_lan_addresses {
-        assert!(status.contains(&format!("lan: https://{address}")));
-    }
     let invitation = LanInvitation::decode(&successful_stdout(
         core.command().args(["remote-control", "pair"]).output()?,
     ))?;
@@ -327,12 +322,21 @@ async fn lan_remote_default_pairs_once_across_multiple_interfaces() -> anyhow::R
         &endpoint.token,
         &invitation.certificate,
     )?;
+    let lan = admin.lan_listeners().await?;
+    let (primary, additional) = lan.split_first().context("Remote opened no LAN listener")?;
+    let primary = *primary;
+    let status = successful_stdout(core.command().args(["remote-control", "status"]).output()?);
+    assert!(status.contains(&endpoint.url));
+    for address in &lan {
+        assert!(status.contains(&format!("lan: https://{address}")));
+    }
+    assert_eq!(invitation.url, format!("https://{primary}"));
     let pairing = admin
         .create_lan_pairing_invitation_on(
             invitation.name,
-            endpoint.url.clone(),
+            format!("https://{primary}"),
             invitation.certificate,
-            &endpoint.additional_lan_addresses,
+            additional,
         )
         .await?;
     let link = |address: SocketAddr| {
@@ -353,7 +357,7 @@ async fn lan_remote_default_pairs_once_across_multiple_interfaces() -> anyhow::R
             continue;
         }
         let address = SocketAddr::new(ip, primary.port());
-        assert!(endpoint.additional_lan_addresses.contains(&address));
+        assert!(additional.contains(&address));
         let invite = LanInvitation::from_pairing_input(&link(address))
             .await
             .with_context(|| format!("fetch invitation from {address}"))?;
@@ -379,6 +383,143 @@ async fn lan_remote_default_pairs_once_across_multiple_interfaces() -> anyhow::R
         .output()?;
     assert!(!narrowed.status.success());
     assert!(String::from_utf8(narrowed.stderr)?.contains("vanora daemon stop"));
+    Ok(())
+}
+
+/// Turning Remote on and off changes only the running shared Core's
+/// listeners, so the terminals and runs using it carry on. Binding a private
+/// address asks a Windows or macOS user for firewall permission, so this runs
+/// on Linux, where CI runs the integration tests.
+#[cfg(target_os = "linux")]
+#[test]
+fn remote_turns_on_and_off_in_the_running_shared_core() -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    let ip = vanora::remote::options::default_lan_addresses()
+        .context("test needs an active private address")?[0]
+        .ip();
+    let project = TestProject::new();
+    let core = Core(&project);
+    // Port 0 keeps the test off the default LAN port.
+    let settings = project.1.join(".vanora");
+    fs::create_dir_all(&settings)?;
+    fs::write(
+        settings.join("settings.json"),
+        json!({"remote": {"listen": format!("{ip}:0")}}).to_string(),
+    )?;
+    let endpoint = || {
+        vanora::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
+            .context("the shared Core published no endpoint")
+    };
+    let status = || -> anyhow::Result<Vec<String>> {
+        let output = core.command().args(["remote-control", "status"]).output()?;
+        Ok(successful_stdout(output)
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    };
+
+    successful_stdout(core.command().args(["daemon", "start"]).output()?);
+    let started = endpoint()?;
+    let url = reqwest::Url::parse(&started.url)?;
+    assert_eq!((url.scheme(), url.host_str()), ("https", Some("127.0.0.1")));
+
+    successful_stdout(core.command().args(["remote-control", "start"]).output()?);
+    let on = status()?;
+    assert!(on.iter().any(|line| line == "remote: true"), "{on:?}");
+    let lan = format!("lan: https://{ip}:");
+    assert!(on.iter().any(|line| line.starts_with(&lan)), "{on:?}");
+    assert_eq!(endpoint()?.pid, started.pid);
+
+    successful_stdout(core.command().args(["remote-control", "stop"]).output()?);
+    let off = status()?;
+    assert!(off.iter().any(|line| line == "remote: false"), "{off:?}");
+    assert!(!off.iter().any(|line| line.starts_with("lan:")), "{off:?}");
+    assert_eq!(endpoint()?.pid, started.pid);
+    Ok(())
+}
+
+/// A terminal launched with options that configure a whole Core, such as
+/// `--base-url` and `--api-key`, still uses the running shared Core: the Core
+/// configures each conversation the terminal opens from them.
+#[tokio::test]
+async fn whole_core_options_configure_a_conversation_in_the_running_core() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use axum::{Json, Router, http::HeaderMap, routing::post};
+    use vanora::protocol::{RpcCommand, RpcInputRecord};
+
+    let project = TestProject::new();
+    let core = Core(&project);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let base = format!("http://{}/v1", listener.local_addr()?);
+    let (requests, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |headers: HeaderMap, Json(request): Json<Value>| async move {
+            let authorization = headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let _ = requests.send((authorization, request));
+            (
+                [("content-type", "text/event-stream")],
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    // The Core's own configuration of this provider has another key and an
+    // unreachable address, so only the launch options reach the fixture.
+    let models = project.write_model_config_at("http://127.0.0.1:9/v1");
+    let status = core
+        .command()
+        .env("VANORA_MODELS_PATH", &models)
+        .args([
+            "remote-control",
+            "start",
+            "--listen",
+            "127.0.0.1:0",
+            "--tool-dir",
+        ])
+        .arg(&project.0)
+        .stdout(Stdio::null())
+        .status()?;
+    assert!(status.success(), "the Core did not start");
+    let endpoint = vanora::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
+        .context("the Core published no endpoint")?;
+    let owner = vanora::remote::RemotePeer::new(&endpoint.url, endpoint.token)?;
+
+    let launch = [
+        "--provider",
+        PROVIDER,
+        "--model",
+        MODEL,
+        "--base-url",
+        &base,
+        "--api-key",
+        "launch-key",
+    ]
+    .map(str::to_owned);
+    let session = owner
+        .create_workspace_session_with_launch(&project.0.to_string_lossy(), &launch)
+        .await?;
+    let (mut writer, _reader) = owner.connect_session(&session).await?.into_parts();
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::Prompt {
+            id: Some("prompt".to_owned()),
+            message: "hello".to_owned(),
+            images: Vec::new(),
+            streaming_behavior: None,
+            intent: None,
+        }))
+        .await?;
+    let (authorization, request) = tokio::time::timeout(Duration::from_secs(30), received.recv())
+        .await
+        .context("the conversation never reached the launch options' address")?
+        .context("the model fixture stopped")?;
+    assert_eq!(authorization.as_deref(), Some("Bearer launch-key"));
+    assert_eq!(request["model"], MODEL);
+    server.abort();
     Ok(())
 }
 
@@ -2796,6 +2937,78 @@ async fn llama_cpp_discovers_the_router_before_the_first_request() -> anyhow::Re
         })
     );
     assert!(request.get("reasoning_effort").is_none());
+    Ok(())
+}
+
+/// `--image` takes more image data than a Core takes with one prompt. The run
+/// resizes such images for the model, as the prompt would have resized them,
+/// and the model receives the picture instead of the run failing.
+#[tokio::test]
+async fn json_sends_images_larger_than_a_core_prompt_takes() -> anyhow::Result<()> {
+    let project = TestProject::new();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let models = project.0.join("image-models.json");
+    fs::write(
+        &models,
+        json!({"providers": {(PROVIDER): {
+            "api": "openai-completions",
+            "apiKey": "session-fixture-key",
+            "baseUrl": format!("http://{}/v1", listener.local_addr()?),
+            "models": [{"id": MODEL, "input": ["text", "image"]}],
+        }}})
+        .to_string(),
+    )?;
+    // Noise does not compress, so this PNG is larger than 16 MiB.
+    let mut state = 0x9e37_79b9_u32;
+    let picture = image::RgbImage::from_fn(2600, 2600, |_, _| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let [red, green, blue, _] = state.to_le_bytes();
+        image::Rgb([red, green, blue])
+    });
+    let path = project.0.join("large.png");
+    picture.save(&path)?;
+    assert!(fs::metadata(&path)?.len() > 16 * 1024 * 1024);
+
+    let mut command = tokio::process::Command::from(project.command());
+    command
+        .env("VANORA_MODELS_PATH", &models)
+        .args([
+            "--mode",
+            "json",
+            "--no-session",
+            "--provider",
+            PROVIDER,
+            "--model",
+            MODEL,
+        ])
+        .arg("--image")
+        .arg(&path)
+        .arg("Describe the picture.")
+        .kill_on_drop(true);
+    let output = command.output();
+    tokio::pin!(output);
+    let (mut socket, _) = tokio::select! {
+        result = listener.accept() => result?,
+        result = &mut output => panic!("the run ended before asking the model: {:?}", result?),
+    };
+    let request = read_fixture_request(&mut socket).await;
+    assert!(
+        request["messages"].to_string().contains("data:image/"),
+        "the model received no picture"
+    );
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Noise.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+    successful_stdout(output.await?);
     Ok(())
 }
 

@@ -244,14 +244,6 @@ pub(crate) fn permission_preset_label(preset: PermissionPreset) -> &'static str 
     }
 }
 
-/// Convert the session's permission axes into the protocol payload the TUI
-/// carries alongside the preset label.
-pub(crate) fn permission_settings(
-    axes: vanora_core::runtime::permissions::PermissionAxes,
-) -> RpcPermissionSettings {
-    vanora_core::runtime::session_rpc::permissions::rpc_permission_settings(axes)
-}
-
 /// Human-readable axes shown under the `/permissions` picker.
 pub(crate) fn permission_settings_description(settings: &RpcPermissionSettings) -> String {
     let sandbox = match settings.sandbox_mode {
@@ -536,25 +528,6 @@ impl TrustPicker {
             TrustSavedDecision::Untrusted => index == 1,
             TrustSavedDecision::Partial => false,
         }
-    }
-
-    /// Save the selected option and return the receipt for the status row.
-    pub(crate) fn save(&self, settings_path: &Path) -> Result<String> {
-        let update = self.update();
-        let count = vanora_core::runtime::plugins::update_project_plugin_trust(
-            &self.workspace,
-            settings_path,
-            &update.reviewed,
-            update.trusted,
-        )?;
-        let label = if update.trusted {
-            "Trusted"
-        } else {
-            "Untrusted"
-        };
-        Ok(format!(
-            "{label} {count} project plugin(s) for future sessions"
-        ))
     }
 
     pub(crate) fn update(&self) -> vanora_core::protocol::ProjectPluginTrustUpdate {

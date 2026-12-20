@@ -410,7 +410,15 @@ directory for configuration, credentials, and sessions.
   CLI, and RPC), `always`, or `off`. Uses `notify-send`/`kdialog`/`zenity` on
   Linux, `osascript` on macOS, and Windows toast APIs via PowerShell.
   On [Termux](termux.md), Vanora runs `termux-notification` and tries
-  `termux-toast` if the notification command cannot start.
+  `termux-toast` if the notification command cannot start. With Remote and
+  the official Relay on, Core also reports finished runs to your other
+  signed-in devices unless the setting is `off`. See
+  [task notifications](remote-devices.md#task-notifications).
+- **`notifications.inputRequest`:** `background` (default), `always`, or
+  `off`. With Remote and the official Relay on, Core tells your other
+  signed-in devices when a session waits for an answer, an approval, or a
+  plan decision. `off` stops these reports. See
+  [task notifications](remote-devices.md#task-notifications).
 - **`retry.provider`:** HTTP-level retries and timeouts (`maxRetries >= 0`,
   `maxRetryDelayMs >= 0` where `0` disables the 60,000 ms cap,
   `timeoutMs > 0`), independent of agent-level `retry.enabled`.

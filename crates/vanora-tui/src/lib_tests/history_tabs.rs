@@ -98,7 +98,7 @@ fn a_pick_opens_the_search_in_the_tab_that_shows_its_session() {
         query: "footer gap".to_owned(),
     };
     let mut tabs = vec![test_tab(1), test_tab(2)];
-    tabs[1].session_id = Some(session);
+    tabs[1].remote_session_id = Some(session.to_string());
 
     // A tab opened for the pick goes back to the search's tab.
     tabs[0].app.search_open = Some(pick.clone());
@@ -123,7 +123,7 @@ fn a_pick_opens_the_search_in_the_tab_that_shows_its_session() {
     assert_eq!(tabs[1].app.return_to_search, None);
 
     // A tab showing another session is left alone.
-    tabs[1].session_id = Some(SessionId::new());
+    tabs[1].remote_session_id = Some(SessionId::new().to_string());
     tabs[1].app.search = None;
     tabs[0].app.search_open = Some(pick);
     open_search_pick(&mut tabs, 1, 1, true);

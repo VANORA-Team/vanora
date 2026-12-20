@@ -121,6 +121,29 @@ async fn next_name_event(reader: &mut RemoteSessionReader, name: &str) -> Sessio
 
 #[tokio::test]
 async fn sandbox_host_status_uses_the_attached_workspace_and_requires_host_credentials() {
+    // The Core reads sandbox settings from the user's home folder, so the test runs in a
+    // process of its own with an empty one rather than with the settings of whoever runs it.
+    const ISOLATED: &str = "VANORA_TEST_SANDBOX_STATUS_ISOLATED";
+    if std::env::var_os(ISOLATED).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let name = format!(
+            "{}::sandbox_host_status_uses_the_attached_workspace_and_requires_host_credentials",
+            module_path!()
+                .split_once("::")
+                .expect("module path names the crate")
+                .1
+        );
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--nocapture"])
+            .env(ISOLATED, "1")
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env_remove("VANORA_AGENT_DIR")
+            .status()
+            .unwrap();
+        assert!(status.success(), "the isolated run failed: {status}");
+        return;
+    }
     let server = TestServer::start().await;
     let directory = server.directory.path();
     let workspace = directory.join("separate-sandbox-workspace");

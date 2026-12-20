@@ -290,9 +290,12 @@ impl PairingDiscovery {
     }
 
     fn advertise_device(&self) {
-        if !crate::protocol::lan::is_direct_ip(self.address.ip()) {
+        // Only a Core listening on the LAN is announced there.
+        let lan = self.lan_addresses();
+        let Some(port) = lan.first().map(std::net::SocketAddr::port) else {
             return;
-        }
+        };
+        let ips = lan.iter().map(std::net::SocketAddr::ip).collect::<Vec<_>>();
         let mut state = mutex_lock(&self.state);
         let current = mutex_lock(&self.remote.current);
         if !current.enabled || current.restoring || state.device.is_some() {
@@ -304,8 +307,8 @@ impl PairingDiscovery {
             "_vanora._tcp.local.",
             &instance,
             &format!("{instance}.local."),
-            self.lan_ips.as_slice(),
-            self.address.port(),
+            ips.as_slice(),
+            port,
             &[("v", "1"), ("id", id)][..],
         ) else {
             return;
@@ -405,7 +408,7 @@ impl PairingDiscovery {
                         [fingerprint], |row| row.get::<_, bool>(0),
                     )?)
                 }).unwrap_or(false)
-            }), info.name.clone(), info.certificate).await;
+            }), info.name.clone(), info.certificate, Arc::clone(&self.relay.reports)).await;
         let current = mutex_lock(&self.remote.current);
         ensure!(
             current.enabled && current.revision == revision,
@@ -469,6 +472,19 @@ impl PairingDiscovery {
         let switches = update
             .as_ref()
             .map_or_else(RemoteSwitches::default, |update| update.switches);
+        // A Core started on loopback listens on the LAN only while Remote is
+        // on. Relay needs no LAN listener, so it still works when the Core
+        // cannot listen; without Relay, Remote cannot work and nothing changes.
+        if switches.enabled
+            && let Err(error) = self.open_lan()
+        {
+            if !switches.relay {
+                return Err(error.context("listen on the LAN for paired devices"));
+            }
+            eprintln!(
+                "vanora: Remote is on through Relay; the Core cannot listen on the LAN: {error:#}"
+            );
+        }
         let name = update
             .as_ref()
             .map_or_else(|| current.info.name.clone(), |update| update.name.clone());
@@ -515,6 +531,7 @@ impl PairingDiscovery {
             current.connections.send_replace(());
             current.account = Account::default();
             state.clear();
+            self.close_lan();
             if let Some(fullname) = state.device.take()
                 && let Some(daemon) = state.daemon.as_ref()
             {
@@ -580,7 +597,7 @@ async fn admission(
         return Err(StatusCode::FORBIDDEN);
     }
     let local_owner = tunnel.is_none()
-        && peer.is_some_and(|peer| peer.ip().is_loopback() || peer.ip() == discovery.address.ip())
+        && peer.is_some_and(|peer| peer.ip().is_loopback() || discovery.is_own_ip(peer.ip()))
         && authorize(request.headers(), &state.owner_token).is_ok();
     if let Some(tunnel) = tunnel {
         request.extensions_mut().insert(ReplyTunnel(tunnel));

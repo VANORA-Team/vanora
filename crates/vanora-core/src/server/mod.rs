@@ -27,6 +27,7 @@ mod session_requests;
 mod session_search;
 mod session_worker;
 mod sessions;
+mod side_questions;
 mod store_thread;
 mod sync;
 mod workspace;
@@ -36,11 +37,12 @@ pub use durable::{
 };
 pub use host_tasks::read_local_host_tasks;
 pub use http::{
-    ServeOptions, TlsConfig, serve, serve_inner, serve_lan, serve_tls, serve_tls_without_durable,
-    serve_without_durable, validate_owner_token,
+    ServeOptions, ShutdownTrigger, TlsConfig, serve, serve_inner, serve_lan, serve_tls,
+    serve_tls_without_durable, serve_without_durable, validate_owner_token,
 };
 pub use sessions::{
-    ForkSessionError, SessionHandle, SessionManager, SessionSubscription, SessionSupervisor,
+    ForkSessionError, SessionFrontend, SessionHandle, SessionLaunch, SessionLauncher,
+    SessionManager, SessionSubscription, SessionSupervisor,
 };
 
 /// Names that sibling modules refer to through `crate::server::`. Re-exporting

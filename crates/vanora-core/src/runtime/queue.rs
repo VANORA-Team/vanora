@@ -711,6 +711,7 @@ impl AgentQueueHandle {
                 command.name.clone(),
                 "prompt",
                 &command.description,
+                command.argument_hint.as_deref(),
                 &command.path,
                 command.source,
                 command.scope,
@@ -721,6 +722,7 @@ impl AgentQueueHandle {
                 format!("skill:{}", skill.name),
                 "skill",
                 &skill.description,
+                None,
                 &skill.path,
                 skill.source,
                 skill.scope,
@@ -728,24 +730,30 @@ impl AgentQueueHandle {
         });
         let mut commands = templates
             .chain(skills)
-            .map(|(name, kind, description, path, source, scope)| {
-                let path = if include_host_paths {
-                    path.to_string_lossy()
-                } else {
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                };
-                serde_json::json!({
-                    "name": name,
-                    "description": description,
-                    "source": kind,
-                    "sourceInfo": {
-                        "path": path,
-                        "source": source,
-                        "scope": scope,
-                        "origin": "top-level",
-                    },
-                })
-            })
+            .map(
+                |(name, kind, description, argument_hint, path, source, scope)| {
+                    let path = if include_host_paths {
+                        path.to_string_lossy()
+                    } else {
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    };
+                    let mut command = serde_json::json!({
+                        "name": name,
+                        "description": description,
+                        "source": kind,
+                        "sourceInfo": {
+                            "path": path,
+                            "source": source,
+                            "scope": scope,
+                            "origin": "top-level",
+                        },
+                    });
+                    if let Some(hint) = argument_hint {
+                        command["argumentHint"] = serde_json::json!(hint);
+                    }
+                    command
+                },
+            )
             .collect::<Vec<_>>();
         let plugins = self
             .0

@@ -80,11 +80,24 @@ impl RemotePeer {
 
     /// Create a new session with its tools and project resources bound to the given directory.
     pub async fn create_workspace_session(&self, path: &str) -> Result<String> {
+        self.create_workspace_session_with_launch(path, &[]).await
+    }
+
+    /// Open a conversation in `path` configured by `launch`, the `vanora
+    /// serve` options a terminal would otherwise start a Core of its own with.
+    pub async fn create_workspace_session_with_launch(
+        &self,
+        path: &str,
+        launch: &[String],
+    ) -> Result<String> {
         let url = self.endpoint(&["v2", "workspaces", "sessions"])?;
         let response: CreatedSessionResponse = self
-            .get_json(self.http.post(url).json(&WorkspacePathRequest {
-                path: path.to_owned(),
-            }))
+            .get_json(self.http.post(url).json(
+                &crate::protocol::workspace::WorkspaceSessionRequest {
+                    path: path.to_owned(),
+                    launch: launch.to_vec(),
+                },
+            ))
             .await
             .context("create remote workspace session")?;
         response.into_session_id()

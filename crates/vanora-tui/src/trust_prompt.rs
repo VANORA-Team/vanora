@@ -3,7 +3,7 @@
 use std::{
     collections::BTreeMap,
     io::{self, IsTerminal, Write},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use anyhow::{Context, Result};
@@ -33,11 +33,6 @@ pub(crate) enum WorkspaceTrustMode {
 }
 
 pub(crate) enum WorkspaceTrustPrompt {
-    Open {
-        workspace: PathBuf,
-        answer: tokio::sync::oneshot::Sender<bool>,
-        selected: bool,
-    },
     Manage(Box<manager::Manager>),
 }
 
@@ -60,37 +55,23 @@ pub(crate) fn handle_workspace_key(app: &mut super::App, key: KeyEvent) -> bool 
     let Some(prompt) = &mut app.local_workspace_trust else {
         return false;
     };
-    match prompt {
-        WorkspaceTrustPrompt::Manage(manager) => {
-            if manager.handle_key(key, &app.keymap.current()) {
-                app.local_workspace_trust = None;
-            }
-        }
-        WorkspaceTrustPrompt::Open { selected, .. } => {
-            let decision = if workspace_cancel(key) {
-                Some(false)
-            } else {
-                workspace_choice(key, selected)
-            };
-            if let Some(trusted) = decision
-                && let Some(WorkspaceTrustPrompt::Open { answer, .. }) =
-                    app.local_workspace_trust.take()
-            {
-                let _ = answer.send(trusted);
-            }
-        }
+    let WorkspaceTrustPrompt::Manage(manager) = prompt;
+    if manager.handle_key(key, &app.keymap.current()) {
+        app.local_workspace_trust = None;
     }
     true
 }
 
+/// Open the trust manager over this machine's trust store, which a Core on
+/// this machine reads for every conversation it opens.
 pub(crate) fn review_local_workspace(tab: &mut super::Tab) -> Result<()> {
-    let resources = tab
-        .local_resources
-        .as_ref()
+    let directory = tab
+        .autocomplete_root
+        .clone()
         .context("the working directory is unavailable")?;
     let store =
         vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(super::user_config_dir()?);
-    let manager = manager::Manager::new(store, &resources.directory)?;
+    let manager = manager::Manager::new(store, &directory)?;
     tab.app.local_workspace_trust = Some(WorkspaceTrustPrompt::Manage(Box::new(manager)));
     Ok(())
 }
@@ -271,24 +252,8 @@ pub(crate) fn draw_workspace_dialog(
     frame: &mut ratatui::Frame<'_>,
     offset: (u16, u16),
 ) -> bool {
-    if let Some(prompt) = &app.local_workspace_trust {
-        match prompt {
-            WorkspaceTrustPrompt::Manage(manager) => manager.draw(frame, offset),
-            WorkspaceTrustPrompt::Open {
-                workspace,
-                selected,
-                ..
-            } => {
-                paint_workspace_dialog(
-                    frame,
-                    "Local",
-                    &workspace.to_string_lossy(),
-                    WorkspaceTrustMode::Open,
-                    Some(*selected),
-                    true,
-                );
-            }
-        }
+    if let Some(WorkspaceTrustPrompt::Manage(manager)) = &app.local_workspace_trust {
+        manager.draw(frame, offset);
     } else if let Some(super::hosts::HostPicker::WorkspaceTrust {
         host,
         path,
@@ -483,18 +448,18 @@ pub(crate) fn workspace_trust_action(tab: &mut super::Tab, argument: &str) {
         return;
     }
     let result = (|| -> Result<_> {
-        let resources = tab
-            .local_resources
-            .as_ref()
+        let directory = tab
+            .autocomplete_root
+            .clone()
             .ok_or_else(|| anyhow::anyhow!("the working directory is unavailable"))?;
         let store = vanora_core::runtime::workspace_trust::WorkspaceTrustStore::new(
             super::user_config_dir()?,
         );
-        let current = resources.workspace_trusted;
+        let current = store.status(&directory)?.allows_project_resources();
         let status = match argument.trim() {
-            "status" => store.status(&resources.directory)?,
-            "trust" => store.set(&resources.directory, true)?,
-            "restrict" => store.set(&resources.directory, false)?,
+            "status" => store.status(&directory)?,
+            "trust" => store.set(&directory, true)?,
+            "restrict" => store.set(&directory, false)?,
             _ => anyhow::bail!("use /workspace-trust status, trust, or restrict"),
         };
         let label = match status.trusted {

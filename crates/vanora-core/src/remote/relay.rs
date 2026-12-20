@@ -2,6 +2,7 @@
 
 mod pairing;
 mod peers;
+mod task_reports;
 pub(super) mod tls;
 mod transport;
 
@@ -19,6 +20,10 @@ pub use pairing::{
     RelayPairingRequest, RelayPendingDevice,
 };
 pub use peers::{RelayPeer, RelayPeers};
+pub use task_reports::{
+    AccountKeySource, InputRequestKind, InputRequestReport, TaskCompletionReport, TaskReport,
+    TaskReports,
+};
 pub use transport::{RelayHost, RelayHostIdentity, RelayRemoteDisabled};
 pub(crate) use transport::{Tunnel, tunnel_finished};
 

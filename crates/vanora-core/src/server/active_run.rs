@@ -113,6 +113,28 @@ impl ActiveRun {
         self.bytes += bytes;
     }
 
+    /// What a client that opens the event stream during this run has not
+    /// seen: the run's start, the turn in progress and its output that is
+    /// not in the saved history yet, in order. These records carry no cursor,
+    /// so the client's cursor bookkeeping starts at the live stream.
+    pub(super) fn replay(&self) -> Vec<Arc<SharedEvent>> {
+        let mut events = Vec::with_capacity(self.events.len() + 2);
+        events.extend(
+            SharedEvent::new(serde_json::json!({"type": "agent_start"}))
+                .ok()
+                .map(Arc::new),
+        );
+        if self.turn.is_some() {
+            events.extend(
+                SharedEvent::new(serde_json::json!({"type": "turn_start"}))
+                    .ok()
+                    .map(Arc::new),
+            );
+        }
+        events.extend(self.events.iter().map(|event| Arc::clone(&event.payload)));
+        events
+    }
+
     pub(super) fn snapshot(&self) -> SessionActiveRun {
         SessionActiveRun {
             run_id: self.run_id.clone(),

@@ -241,6 +241,7 @@ async fn pending_interactions_change_without_updating_the_task_record() -> Resul
     row.record = Some(record.clone());
     row.error = None;
     let pending = vec![InteractionRequestMessage {
+        tool_call_id: None,
         message_type: vanora_core::protocol::InteractionRequestType::Request,
         id: 1,
         kind: InteractionKind::Question {
@@ -294,13 +295,14 @@ async fn cancelling_a_managed_tab_preserves_the_prompt_until_core_withdraws_it()
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let peer = RemotePeer::new(&format!("http://{}", listener.local_addr()?), "token")?;
     let mut tab = crate::widgets::equivalence::test_tab(7, "Task", RunState::Running);
-    let mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+    let mode = RemoteSessionMode {
         host: Some(row.host.clone().into()),
         peer,
         access: vanora_core::remote::RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: tab.app.keymap.clone(),
-    }));
+        local: None,
+    };
     tab.app
         .handle_worker_event(UiEvent::Interaction(UiInteractionRequest::Remote {
             id: 23,
@@ -338,9 +340,7 @@ async fn cancelling_a_managed_tab_preserves_the_prompt_until_core_withdraws_it()
     };
     assert!(message.contains("cancelling"));
     assert_eq!(
-        tab.app
-            .current_interaction()
-            .and_then(UiInteractionRequest::remote_id),
+        tab.app.current_interaction().map(UiInteractionRequest::id),
         Some(23)
     );
     tab.app
@@ -769,13 +769,14 @@ impl DispatchFixture {
         let (prompts_tx, prompts) = mpsc::unbounded_channel();
         source.prompt_tx = Some(prompts_tx);
         let url = format!("http://{}", listener.local_addr()?);
-        let mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+        let mode = RemoteSessionMode {
             host: Some("worker".into()),
             peer: RemotePeer::new(&url, "fixture-token")?,
             access: vanora_core::remote::RemoteAccess::Owner,
             model_catalog: Default::default(),
             keymap: source.app.keymap.clone(),
-        }));
+            local: None,
+        };
         let mut label = crate::widgets::equivalence::test_tab(0, "Mode label", RunState::Editing);
         label.host = Some("worker".into());
         // The profile supplies names to choose from; only the origin tab is open.

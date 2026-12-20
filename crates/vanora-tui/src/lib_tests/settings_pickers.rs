@@ -4,12 +4,16 @@ use super::*;
 
 #[test]
 fn permissions_picker_shows_the_active_granular_approval_categories() {
-    let approval = "granular:rules,project-mcp".parse().unwrap();
-    let axes = vanora_core::runtime::permissions::PermissionAxes::new(
-        vanora_core::runtime::permissions::SandboxMode::WorkspaceWrite,
-        approval,
-    );
-    let description = permission_settings_description(&permission_settings(axes));
+    let settings = RpcPermissionSettings {
+        sandbox_mode: vanora_core::protocol::SandboxMode::WorkspaceWrite,
+        approval_policy: "granular:rules,project-mcp"
+            .parse::<vanora_core::runtime::permissions::ApprovalPolicy>()
+            .unwrap()
+            .into(),
+        auto_review: false,
+        network_access: false,
+    };
+    let description = permission_settings_description(&settings);
     assert!(
         description.contains("granular:rules,project-mcp"),
         "{description}"

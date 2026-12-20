@@ -762,7 +762,7 @@ pub(crate) fn working_tip_row(app: &App, width: usize, now: Instant) -> Option<L
     if width < 40 {
         return None;
     }
-    let local = app.remote_access.is_none();
+    let local = !app.on_remote_host();
     let view_only = app.is_view_only();
     let session_grant = app
         .remote_access
@@ -824,16 +824,8 @@ mod tests {
         assert_eq!(TIPS.len(), 58);
         let app = test_app();
         let keymap = app.keymap.current();
+        // Tests use Pi's standard keys on every host, so every tip's keys are bound here.
         for (index, spec) in TIPS.iter().enumerate() {
-            if cfg!(windows)
-                && spec
-                    .segments
-                    .iter()
-                    .any(|seg| matches!(seg, Seg::Key(keymap::SUSPEND)))
-            {
-                assert!(render_tip_line(spec, &keymap, 78).is_none());
-                continue;
-            }
             let line = render_tip_line(spec, &keymap, 78)
                 .unwrap_or_else(|| panic!("tip #{index} exceeded 78 columns or had unbound key"));
             let rendered = crate::line_text(&line);

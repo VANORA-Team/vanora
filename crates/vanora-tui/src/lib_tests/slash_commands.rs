@@ -25,13 +25,14 @@ fn mcp_command_is_discoverable_in_local_sessions() {
 }
 
 fn test_slash_dispatcher() -> impl FnMut(&mut [Tab], &str) -> SubmissionOutcome {
-    let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+    let mut mode = RemoteSessionMode {
         host: None,
         peer: RemotePeer::new("http://127.0.0.1:1", "fixture").unwrap(),
         access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
-    }));
+        local: None,
+    };
     let (event_tx, _) = mpsc::unbounded_channel();
     let mut next_tab_id = 2;
     let mut sync_id = 1;
@@ -92,13 +93,14 @@ fn share_confirms_the_current_session_and_blocks_session_grants() {
     tabs[0].remote_session_id = Some(session.clone());
     tabs[0].app.state = RunState::Editing;
     tabs[0].app.remote_access = Some(RemoteAccess::Owner);
-    let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+    let mut mode = RemoteSessionMode {
         host: None,
         peer: RemotePeer::new("http://127.0.0.1:1", "fixture").unwrap(),
         access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
-    }));
+        local: None,
+    };
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let mut next_tab_id = 2;
     let mut sync_id = 1;
@@ -155,13 +157,14 @@ fn bug_asks_before_sending_and_defaults_to_diagnostics_only() {
     tabs[0].app.state = RunState::Editing;
     tabs[0].app.remote_access = Some(RemoteAccess::Owner);
     tabs[0].remote_session_id = Some(SessionId::new().to_string());
-    let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+    let mut mode = RemoteSessionMode {
         host: None,
         peer: RemotePeer::new("http://127.0.0.1:1", "fixture").unwrap(),
         access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
-    }));
+        local: None,
+    };
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let mut next_tab_id = 2;
     let mut sync_id = 1;
@@ -236,16 +239,7 @@ async fn registered_slash_arguments_use_the_existing_handlers() {
     tabs[0].app.session_name_pending = false;
 
     let directory = tempfile::tempdir().unwrap();
-    tabs[0].local_resources = Some(LocalTabResources {
-        workspace_trusted: true,
-        directory: directory.path().to_owned(),
-        agent_user_dir: directory.path().to_owned(),
-        prompt_paths: Vec::new(),
-        skill_paths: Vec::new(),
-        templates: Arc::new(PromptTemplates::default()),
-        skills: Arc::new(SkillCatalog::default()),
-        plugin_commands: Vec::new(),
-    });
+    tabs[0].autocomplete_root = Some(directory.path().to_owned());
     assert_eq!(
         dispatch(&mut tabs, "/init extra"),
         SubmissionOutcome::Blocked
@@ -636,14 +630,10 @@ async fn session_opens_a_page_that_esc_closes_and_leaves_nothing_in_the_conversa
     app.transcript.push_str("hello\n");
     let before = app.transcript.text.clone();
     let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
-    let (event_tx, _event_rx) = mpsc::unbounded_channel();
     app.set_prompt("/session".to_owned());
     assert!(handle_tui_session_info_command(
         &mut app,
-        1,
-        None,
         &setting_tx,
-        &event_tx,
         "/session"
     ));
     assert!(app.show_info_page);
@@ -698,7 +688,7 @@ async fn sandbox_status_is_the_only_subcommand_and_requires_a_connected_remote_s
         "/sandbox status extra",
     ] {
         assert!(handle_tui_sandbox_command(
-            &mut app, 1, None, None, &event_tx, prompt
+            &mut app, 1, None, &event_tx, prompt
         ));
         assert!(!app.sandbox_command_pending);
         assert!(event_rx.try_recv().is_err());
@@ -708,7 +698,6 @@ async fn sandbox_status_is_the_only_subcommand_and_requires_a_connected_remote_s
     assert!(handle_tui_sandbox_command(
         &mut app,
         1,
-        None,
         None,
         &event_tx,
         "/sandbox status"
@@ -721,7 +710,6 @@ async fn sandbox_status_is_the_only_subcommand_and_requires_a_connected_remote_s
         &mut app,
         1,
         Some((&peer, "remote-session")),
-        None,
         &event_tx,
         "/sandbox status"
     ));
@@ -820,46 +808,39 @@ fn a_thinking_level_chosen_while_the_agent_works_waits_for_the_next_run() {
 }
 
 #[test]
-fn a_running_local_session_is_named_through_its_own_handle() {
-    let directory = tempfile::tempdir().unwrap();
-    let session = test_local_session(directory.path());
-    let control = session.session_name_control_handle();
+fn a_running_session_is_renamed_by_its_core() {
     let mut tabs = vec![test_tab(1)];
     tabs[0].app.state = RunState::Running;
     let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    let live = |control| LiveSessionName {
-        control,
-        tab_id: 1,
-        event_tx: &event_tx,
-    };
 
-    // The worker is busy with the run, so nothing goes to it: the handle names the session.
+    // The Core answers during a run, so the request goes out at once.
     assert!(handle_tui_session_name_command(
         &mut tabs[0].app,
         &setting_tx,
-        Some(live(&control)),
         "/rename Parser fixes",
     ));
-    assert!(setting_rx.try_recv().is_err());
-    assert_eq!(control.get().as_deref(), Some("Parser fixes"));
-    assert!(!tabs[0].app.has_pending_session_operation());
-    let (_, event) = event_rx.try_recv().expect("the change is reported");
-    let (event_tx_for_tabs, _) = mpsc::unbounded_channel();
-    dispatch_worker_event_with_notification(&mut tabs, 1, event, false, &event_tx_for_tabs);
+    assert!(matches!(
+        setting_rx.try_recv(),
+        Ok(SessionSettingRequest::Name(request)) if request.name.as_deref() == Some("Parser fixes")
+    ));
+    dispatch_worker_event_with_notification(
+        &mut tabs,
+        1,
+        UiEvent::SessionNameFinished {
+            command: "/rename Parser fixes".to_owned(),
+            name: Some("Parser fixes".to_owned()),
+            error: None,
+            uncertain: false,
+            changed: true,
+        },
+        false,
+    );
     assert_eq!(tabs[0].app.session_name.as_deref(), Some("Parser fixes"));
     assert!(
         tabs[0].title.starts_with("Parser fixes"),
         "{}",
         tabs[0].title
     );
-
-    // A remote session's Core answers during a run, so its request goes out as usual.
-    handle_tui_session_name_command(&mut tabs[0].app, &setting_tx, None, "/rename Lexer");
-    assert!(matches!(
-        setting_rx.try_recv(),
-        Ok(SessionSettingRequest::Name(request)) if request.name.as_deref() == Some("Lexer")
-    ));
 }
 
 #[test]
@@ -913,64 +894,41 @@ fn a_model_chosen_while_the_agent_works_takes_over_once_the_run_ends() {
     assert_eq!(idle.next_run_model, None);
 }
 
-fn write_test_project_plugin(workspace: &Path, name: &str) {
-    let plugin = workspace.join(".vanora/plugins").join(name);
-    std::fs::create_dir_all(&plugin).unwrap();
-    std::fs::write(
-        plugin.join("plugin.json"),
-        json!({
-            "apiVersion": 2,
-            "name": name,
-            "version": "0.1.0",
-            "runtime": { "kind": "wasm", "entry": "plugin.wasm" }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let wasm = vanora_core::wasm_host::build_json_scripted_component(
-        &vanora_core::wasm_host::ScriptedPluginSpec::new(),
-    )
-    .unwrap();
-    std::fs::write(plugin.join("plugin.wasm"), wasm).unwrap();
+fn project_plugin_trust_snapshot(
+    plugins: &[&str],
+    verified: bool,
+) -> vanora_core::protocol::ProjectPluginTrust {
+    vanora_core::protocol::ProjectPluginTrust {
+        workspace: "/core/workspace".to_owned(),
+        plugins: plugins
+            .iter()
+            .map(|name| ((*name).to_owned(), format!("sha256:{name}")))
+            .collect(),
+        trusted: BTreeMap::new(),
+        signatures: plugins
+            .iter()
+            .filter(|_| verified)
+            .map(|name| {
+                (
+                    (*name).to_owned(),
+                    vanora_core::protocol::PluginSignatureStatus::Verified {
+                        signer: "publisher".to_owned(),
+                    },
+                )
+            })
+            .collect(),
+    }
 }
 
 #[test]
-fn trust_command_reports_when_the_project_has_no_plugins() {
-    let workspace = tempfile::tempdir().unwrap();
-    let settings_path = workspace.path().join("settings.json");
+fn trust_reports_when_the_project_has_no_plugins() {
     let mut app = test_app();
-    app.workspace_root = Some(workspace.path().to_path_buf());
-
-    assert!(handle_tui_trust_command(&mut app, &settings_path, "/trust"));
-
+    app.remote_access = Some(RemoteAccess::Owner);
+    app.handle_worker_event(UiEvent::RemoteProjectPluginTrustLoaded(Ok(
+        project_plugin_trust_snapshot(&[], true),
+    )));
     assert!(app.trust_picker.is_none());
-    assert!(!settings_path.exists());
-}
-
-#[test]
-fn trust_command_opens_the_picker_without_saving() {
-    let workspace = tempfile::tempdir().unwrap();
-    write_test_project_plugin(workspace.path(), "demo");
-    let settings_path = workspace.path().join("settings.json");
-    std::fs::write(&settings_path, r#"{"theme":"light"}"#).unwrap();
-    let mut app = test_app();
-    app.workspace_root = Some(workspace.path().to_path_buf());
-
-    assert!(handle_tui_trust_command(&mut app, &settings_path, "/trust"));
-
-    let picker = app.trust_picker.as_ref().expect("the picker opens");
-    assert_eq!(picker.plugins.len(), 1);
-    assert_eq!(picker.plugins[0].name, "demo");
-    assert!(!picker.plugins[0].trusted);
-    assert!(!picker.session_trusted);
-    assert_eq!(picker.saved_decision(), TrustSavedDecision::Untrusted);
-    let value: Value =
-        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
-    assert_eq!(
-        value,
-        json!({ "theme": "light" }),
-        "/trust opens the picker without writing trustedPlugins"
-    );
+    assert_eq!(app.status, "No project plugins to trust");
 }
 
 #[test]
@@ -1006,71 +964,39 @@ fn remote_project_plugin_trust_reuses_the_picker_and_submits_the_review() {
 }
 
 #[test]
-fn trust_command_rejects_approving_an_unsigned_plugin() {
-    let workspace = tempfile::tempdir().unwrap();
-    write_test_project_plugin(workspace.path(), "demo");
-    let settings_path = workspace.path().join("settings.json");
-    std::fs::write(
-        &settings_path,
-        r#"{"theme":"light","trustedPlugins":{"old":"sha256:old"}}"#,
-    )
-    .unwrap();
+fn trust_picker_will_not_approve_a_plugin_without_a_verified_signature() {
     let mut app = test_app();
-    app.workspace_root = Some(workspace.path().to_path_buf());
-    assert!(handle_tui_trust_command(&mut app, &settings_path, "/trust"));
-    let mut picker = app.trust_picker.take().expect("the picker opens");
-    picker.selected = 0;
+    app.remote_access = Some(RemoteAccess::Owner);
+    app.handle_worker_event(UiEvent::RemoteProjectPluginTrustLoaded(Ok(
+        project_plugin_trust_snapshot(&["demo"], false),
+    )));
+    app.trust_picker
+        .as_mut()
+        .expect("the picker opens")
+        .selected = 0;
 
+    assert!(matches!(
+        handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            80
+        ),
+        Action::None
+    ));
     assert!(
-        picker
-            .save(&settings_path)
-            .unwrap_err()
-            .is::<vanora_core::runtime::plugins::NoVerifiedPluginSignatures>()
+        app.trust_picker.is_some(),
+        "the picker stays for another choice"
     );
-    let value: Value =
-        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
-    assert_eq!(value["theme"], "light");
-    assert_eq!(value["trustedPlugins"]["old"], "sha256:old");
-    assert!(value["trustedPlugins"].get("demo").is_none());
+    assert!(app.status.contains("verified signature"), "{}", app.status);
 }
 
 #[test]
-fn trust_command_dont_trust_option_removes_the_project_plugins() {
-    let workspace = tempfile::tempdir().unwrap();
-    write_test_project_plugin(workspace.path(), "demo");
-    let settings_path = workspace.path().join("settings.json");
-    std::fs::write(
-        &settings_path,
-        r#"{"theme":"light","trustedPlugins":{"old":"sha256:old","demo":"sha256:stale"}}"#,
-    )
-    .unwrap();
+fn trust_picker_escape_closes_without_saving() {
     let mut app = test_app();
-    app.workspace_root = Some(workspace.path().to_path_buf());
-    assert!(handle_tui_trust_command(&mut app, &settings_path, "/trust"));
-    let mut picker = app.trust_picker.take().expect("the picker opens");
-    picker.selected = 1;
-
-    picker.save(&settings_path).unwrap();
-
-    let value: Value =
-        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
-    assert_eq!(value["theme"], "light");
-    assert_eq!(value["trustedPlugins"]["old"], "sha256:old");
-    assert!(
-        value["trustedPlugins"].get("demo").is_none(),
-        "Don't trust removes only the current project's plugin names"
-    );
-}
-
-#[test]
-fn trust_picker_escape_closes_without_writing() {
-    let workspace = tempfile::tempdir().unwrap();
-    write_test_project_plugin(workspace.path(), "demo");
-    let settings_path = workspace.path().join("settings.json");
-    std::fs::write(&settings_path, r#"{"theme":"light"}"#).unwrap();
-    let mut app = test_app();
-    app.workspace_root = Some(workspace.path().to_path_buf());
-    assert!(handle_tui_trust_command(&mut app, &settings_path, "/trust"));
+    app.remote_access = Some(RemoteAccess::Owner);
+    app.handle_worker_event(UiEvent::RemoteProjectPluginTrustLoaded(Ok(
+        project_plugin_trust_snapshot(&["demo"], true),
+    )));
 
     assert!(matches!(
         handle_key(
@@ -1080,56 +1006,7 @@ fn trust_picker_escape_closes_without_writing() {
         ),
         Action::None
     ));
-
     assert!(app.trust_picker.is_none());
-    let value: Value =
-        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
-    assert_eq!(value, json!({ "theme": "light" }));
-}
-
-#[test]
-fn importing_an_exported_session_starts_a_resume() {
-    let source_directory = tempfile::tempdir().unwrap();
-    let target_directory = tempfile::tempdir().unwrap();
-    let source = SessionStore::project(source_directory.path());
-    let metadata = vanora_core::runtime::SessionMetadata::new(json!({
-        "provider": "openai",
-        "api": "openai-responses",
-        "model": "gpt-4o-mini",
-        "cwd": source_directory.path(),
-    }));
-    let created = source.create(metadata).unwrap();
-    source
-        .append(
-            created.id,
-            "message",
-            json!({"role": "user", "content": "hi"}),
-        )
-        .unwrap();
-    let mut export = Vec::new();
-    source.export_jsonl(created.id, &mut export).unwrap();
-    let path = source_directory.path().join("export.jsonl");
-    std::fs::write(&path, &export).unwrap();
-
-    let target = SessionStore::project(target_directory.path());
-    let mut app = test_app();
-    assert!(handle_tui_import_command(
-        &mut app,
-        &target,
-        &format!("/import {}", path.display())
-    ));
-    assert_eq!(
-        app.pending_resume_session,
-        Some(SessionResumeTarget::Id(created.id))
-    );
-
-    let mut app = test_app();
-    assert!(handle_tui_import_command(
-        &mut app,
-        &target,
-        "/import /nonexistent/session.jsonl"
-    ));
-    assert!(app.pending_resume_session.is_none());
 }
 
 #[tokio::test]
@@ -1138,13 +1015,14 @@ async fn remote_session_import_starts_from_the_tui_file_and_requires_host_access
     let path = directory.path().join("missing export.jsonl");
     let prompt = format!("/import {}", path.display());
     let mut tabs = [test_tab(1)];
-    let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+    let mut mode = RemoteSessionMode {
         host: None,
         peer: RemotePeer::new("http://127.0.0.1:1", "test").unwrap(),
         access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
-    }));
+        local: None,
+    };
     tabs[0].app.remote_access = Some(RemoteAccess::Owner);
     let (event_tx, mut events) = mpsc::unbounded_channel();
     let mut next_tab_id = 2;
@@ -1608,27 +1486,20 @@ fn restored_goal_offers_resume_once_and_dismisses_an_outdated_confirmation() {
 #[test]
 fn startup_resources_list_context_skills_prompts_and_themes() {
     init_test_theme();
-    let base =
-        std::env::temp_dir().join(format!("vanora-startup-resources-{}", uuid::Uuid::new_v4()));
-    let workspace = base.join("project");
-    let agent_user_dir = base.join("vanora/agents");
-    std::fs::create_dir_all(workspace.join(".vanora/prompts")).unwrap();
-    std::fs::create_dir_all(workspace.join(".vanora/skills/review")).unwrap();
-    std::fs::write(workspace.join("AGENTS.md"), "instructions\n").unwrap();
-    std::fs::write(workspace.join("CLAUDE.md"), "instructions\n").unwrap();
-    std::fs::write(
-        workspace.join(".vanora/prompts/plan.md"),
-        "---\ndescription: Plan work\n---\nPlan the change.\n",
-    )
-    .unwrap();
-    std::fs::write(
-        workspace.join(".vanora/skills/review/SKILL.md"),
-        "---\nname: review\ndescription: Review a diff\n---\nReview.\n",
-    )
-    .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("AGENTS.md"), "instructions\n").unwrap();
+    std::fs::write(workspace.path().join("CLAUDE.md"), "instructions\n").unwrap();
+    let mut app = test_app();
+    app.startup_context = Some(startup_context_files(Some(workspace.path())));
+    app.handle_worker_event(UiEvent::PromptCommandsLoaded(json!({
+        "commands": [
+            {"name": "plan", "description": "Plan work", "source": "prompt"},
+            {"name": "skill:review", "description": "Review a diff", "source": "skill"},
+            {"name": "deploy", "description": "Deploy", "source": "plugin"},
+        ],
+    })));
 
-    let (templates, catalog) = discover_prompt_resources(&workspace, &agent_user_dir, &[], &[]);
-    let resources = startup_resources(&workspace, &templates, &catalog);
+    let resources = &app.startup_resources;
     let labels = resources
         .iter()
         .map(|(label, _)| label.as_str())
@@ -1639,67 +1510,45 @@ fn startup_resources_list_context_skills_prompts_and_themes() {
     assert_eq!(resources[2].1, ["plan"]);
     assert!(resources[3].1.iter().any(|name| name == "dark"));
     assert!(resources[3].1.iter().any(|name| name == "light"));
-
-    let _ = std::fs::remove_dir_all(base);
+    assert!(
+        startup_context_files(None).is_empty(),
+        "an untrusted workspace loads no context files"
+    );
 }
 
 #[test]
-fn reload_rediscovers_prompt_templates_and_skills() {
-    let base = std::env::temp_dir().join(format!("vanora-reload-{}", uuid::Uuid::new_v4()));
-    let workspace = base.join("project");
-    let agent_user_dir = base.join("vanora/agents");
-    let prompts = base.join("vanora/prompts");
-    let skills = base.join("vanora/skills");
-    std::fs::create_dir_all(&prompts).unwrap();
-    std::fs::create_dir_all(&skills).unwrap();
-    std::fs::create_dir_all(workspace.join(".vanora/prompts")).unwrap();
-    std::fs::create_dir_all(workspace.join(".vanora/skills/review")).unwrap();
-    std::fs::write(
-        workspace.join(".vanora/prompts/plan.md"),
-        "---\ndescription: Plan work\n---\nPlan the change.\n",
-    )
-    .unwrap();
-    std::fs::write(
-        workspace.join(".vanora/skills/review/SKILL.md"),
-        "---\nname: review\ndescription: Review a diff\n---\nReview.\n",
-    )
-    .unwrap();
+fn the_core_catalog_fills_prompt_completions_and_skill_commands_can_be_hidden() {
+    let catalog = json!({
+        "commands": [
+            {"name": "plan", "description": "Plan work", "argumentHint": "[scope]", "source": "prompt"},
+            {"name": "skill:review", "description": "Review a diff", "source": "skill"},
+            {"name": "deploy", "description": "", "source": "plugin"},
+        ],
+    });
+    let mut app = test_app();
+    app.enable_skill_commands = true;
+    app.handle_worker_event(UiEvent::PromptCommandsLoaded(catalog.clone()));
+    let item = |app: &App, value: &str| {
+        app.prompt_resource_items
+            .iter()
+            .find(|item| item.value == value)
+            .map(|item| item.description.clone())
+    };
+    assert_eq!(item(&app, "plan").as_deref(), Some("[scope] · Plan work"));
+    assert_eq!(item(&app, "skill:review").as_deref(), Some("Review a diff"));
+    assert_eq!(item(&app, "deploy").as_deref(), Some("Plugin command"));
 
-    let (templates, catalog) = discover_prompt_resources(&workspace, &agent_user_dir, &[], &[]);
-    assert!(templates.commands().any(|command| command.name == "plan"));
-    assert!(catalog.iter().any(|skill| skill.name == "review"));
-
-    std::fs::write(
-        workspace.join(".vanora/prompts/ship.md"),
-        "---\ndescription: Ship work\n---\nShip it.\n",
-    )
-    .unwrap();
-    std::fs::create_dir_all(workspace.join(".vanora/skills/ship")).unwrap();
-    std::fs::write(
-        workspace.join(".vanora/skills/ship/SKILL.md"),
-        "---\nname: ship\ndescription: Ship a change\n---\nShip.\n",
-    )
-    .unwrap();
-    let (templates, catalog) = discover_prompt_resources(&workspace, &agent_user_dir, &[], &[]);
-    let items = prompt_resource_autocomplete_items(templates.commands(), catalog.iter(), true);
-    assert!(items.iter().any(|item| item.value == "plan"));
-    assert!(items.iter().any(|item| item.value == "ship"));
-    assert!(items.iter().any(|item| item.value == "skill:review"));
-    assert!(items.iter().any(|item| item.value == "skill:ship"));
-
-    let without_skills =
-        prompt_resource_autocomplete_items(templates.commands(), catalog.iter(), false);
-    assert!(without_skills.iter().any(|item| item.value == "plan"));
-    assert!(without_skills.iter().any(|item| item.value == "ship"));
+    app.enable_skill_commands = false;
+    app.handle_worker_event(UiEvent::PromptCommandsLoaded(catalog));
+    assert!(item(&app, "plan").is_some());
     assert!(
-        !without_skills
+        !app.prompt_resource_items
             .iter()
             .any(|item| item.value.starts_with("skill:")),
-        "disable_skill_commands drops skill completions but keeps prompt templates"
+        "turning skill commands off drops skill completions but keeps prompt templates"
     );
-
-    std::fs::remove_dir_all(&base).unwrap();
 }
+
 #[test]
 fn context_reload_status_reports_changed_unchanged_and_failure() {
     let mut app = test_app();
@@ -1827,13 +1676,14 @@ fn reload_refuses_active_runs_and_compaction() {
 async fn find_opens_the_conversation_search_on_its_text() {
     let mut tabs = [test_tab(1)];
     tabs[0].app.state = RunState::Running;
-    let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+    let mut mode = RemoteSessionMode {
         host: None,
         peer: RemotePeer::new("http://127.0.0.1:1", "test").unwrap(),
         access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
-    }));
+        local: None,
+    };
     let (event_tx, _) = mpsc::unbounded_channel();
     let mut sync_id = 1;
     tabs[0].app.set_prompt("/find  footer gap ".to_owned());
@@ -1865,13 +1715,14 @@ async fn search_opens_the_history_page_with_its_query() {
     let mut tabs = [test_tab(1)];
     // The agent may be working: the search reads other, saved sessions.
     tabs[0].app.state = RunState::Running;
-    let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+    let mut mode = RemoteSessionMode {
         host: None,
         peer: RemotePeer::new("http://127.0.0.1:1", "test").unwrap(),
         access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
-    }));
+        local: None,
+    };
     let (event_tx, _) = mpsc::unbounded_channel();
     let mut sync_id = 1;
     let mut dispatch = |tabs: &mut [Tab], prompt: &str| {
@@ -1886,7 +1737,7 @@ async fn search_opens_the_history_page_with_its_query() {
         })
     };
 
-    // A tab that keeps no saved sessions says why there is nothing to search.
+    // A tab without host access says why there is nothing to search.
     assert_eq!(dispatch(&mut tabs, "/search"), SubmissionOutcome::Handled);
     assert!(tabs[0].app.history_search.is_none());
     assert!(
@@ -1896,7 +1747,8 @@ async fn search_opens_the_history_page_with_its_query() {
     );
 
     tabs[0].app.workspace_root = Some(directory.path().to_path_buf());
-    tabs[0].session_store = Some(SessionStore::project(directory.path()));
+    tabs[0].app.remote_access = Some(RemoteAccess::Owner);
+    tabs[0].remote_session_id = Some(SessionId::new().to_string());
     assert_eq!(dispatch(&mut tabs, "/search"), SubmissionOutcome::Handled);
     assert!(tabs[0].app.history_search.is_some());
     assert!(
@@ -2194,7 +2046,7 @@ fn host_fixture(user: &Path, im_path: &Path, workspace: &Path) -> HostContext {
         workspace_root: Some(workspace.to_path_buf()),
         models: vec!["openai/gpt-4o".to_owned(), "anthropic/claude".to_owned()],
         model: Some("openai/gpt-4o".to_owned()),
-        local: None,
+        local: false,
         im_control: None,
         im_test: None,
     }

@@ -18,9 +18,10 @@ use crate::runtime::session_rpc::permissions::{
     rpc_permission_settings, updated_permission_axes,
 };
 use crate::runtime::session_rpc::{
-    is_session_runtime_request, model_catalog_response, model_scope_changed_event,
-    public_model_info, reload_workspace_response, replace_session_model_scope,
-    session_runtime_response, session_tree_change_event, session_tree_mutation_response,
+    is_session_preference_request, is_session_runtime_request, model_catalog_response,
+    model_scope_changed_event, public_model_info, reload_workspace_response,
+    replace_session_model_scope, session_preference_response, session_runtime_response,
+    session_tree_change_event, session_tree_mutation_response,
 };
 use crate::runtime::{
     AgentEvent, AgentQueueHandle, AgentSession, CancellationToken, InteractionClient,
@@ -45,8 +46,8 @@ mod snapshot;
 
 pub(crate) use interaction::is_host_coordination_reply;
 use interaction::{
-    close_pending_interactions, forward_interactions, handle_host_coordination_reply,
-    interaction_reply_response, resolve_interaction,
+    InputReporter, close_pending_interactions, forward_interactions,
+    handle_host_coordination_reply, interaction_reply_response, resolve_interaction,
 };
 use operations::{RunBashParams, RunCompactParams, run_bash, run_compact};
 pub(crate) use snapshot::{capture_session_snapshot, session_is_busy};
@@ -60,6 +61,23 @@ struct RpcModelSnapshot {
     catalog: crate::runtime::SessionModelCatalog,
     scoped_models: Vec<crate::protocol::RpcScopedModel>,
     model_scope_defaults: Option<Arc<crate::runtime::ScopedModelDefaults>>,
+    /// The scoped models the session started with, which a conversation the
+    /// session opens in its place starts with unless the user saved others.
+    startup_scoped_models: Vec<crate::runtime::ScopedModel>,
+}
+
+impl RpcModelSnapshot {
+    fn refresh(&mut self, agent: &AgentSession) {
+        self.catalog = agent.model_catalog();
+        self.scoped_models = agent.scoped_models().iter().map(Into::into).collect();
+    }
+
+    fn default_scoped_models(&self) -> Vec<crate::runtime::ScopedModel> {
+        self.model_scope_defaults
+            .as_deref()
+            .and_then(crate::runtime::ScopedModelDefaults::saved)
+            .unwrap_or_else(|| self.startup_scoped_models.clone())
+    }
 }
 
 pub(crate) fn emit<T: Serialize>(events: &SessionEventHub, value: T) -> Result<()> {
@@ -69,6 +87,37 @@ pub(crate) fn emit<T: Serialize>(events: &SessionEventHub, value: T) -> Result<(
 
 fn emit_session_info_changed(events: &SessionEventHub, name: Option<String>) {
     let _ = emit(events, AgentEvent::SessionInfoChanged { name });
+}
+
+/// How long an automatic title may take before the conversation stays unnamed.
+const SESSION_TITLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Ask the model to title a conversation from its first message, then name it
+/// unless a client named it meanwhile, and tell every client.
+fn spawn_session_title(
+    source: crate::runtime::SessionTitleSource,
+    first_message: String,
+    events: SessionEventHub,
+) {
+    tokio::spawn(async move {
+        let cancellation = CancellationToken::new();
+        let Ok(Ok(Some(title))) = tokio::time::timeout(
+            SESSION_TITLE_TIMEOUT,
+            source.generate(&first_message, &cancellation),
+        )
+        .await
+        else {
+            cancellation.cancel();
+            return;
+        };
+        if source.apply(&title).unwrap_or(false) {
+            emit_session_info_changed(&events, Some(title.title.clone()));
+        }
+        // Dropping the pending charge records the title's tokens beside the
+        // conversation as soon as its writer is free, so the spend counts
+        // like any other request.
+        drop(source.pending_usage(title));
+    });
 }
 
 fn emit_goal_todo_state_changed(
@@ -204,6 +253,9 @@ fn emit_prompt_event(
         {
             value["submissionRef"] = json!(reference);
         }
+        if publish_extension_record(events, &value) {
+            continue;
+        }
         let update = compaction
             .observe(&event, &mut value, Some(run_id), None)
             .map_or(
@@ -224,6 +276,9 @@ fn emit_compaction_event(
 ) -> Result<()> {
     let records = mapper.map(event.clone())?;
     for mut value in records {
+        if publish_extension_record(events, &value) {
+            continue;
+        }
         let update = compaction
             .observe(&event, &mut value, None, command_id)
             .map_or(ActivityUpdate::Unchanged, ActivityUpdate::Compaction);
@@ -232,17 +287,24 @@ fn emit_compaction_event(
     Ok(())
 }
 
+/// Publish a Vanora extension record (a warning or an edit preview) live
+/// only, and say whether `value` was one. Only clients that ask for these
+/// records receive them; keeping them out of the reconnect journal leaves the
+/// cursors that other clients see without gaps.
+fn publish_extension_record(events: &SessionEventHub, value: &serde_json::Value) -> bool {
+    if !crate::runtime::pi_events::is_vanora_extension_record(value) {
+        return false;
+    }
+    events.publish_ephemeral(value.clone());
+    true
+}
+
 async fn model_read_response(
     command: &RpcCommand,
     snapshot: &RpcModelSnapshot,
+    format: crate::runtime::session_rpc::SessionHistoryFormat,
 ) -> Option<RpcResponse> {
-    model_catalog_response(
-        command,
-        &snapshot.scoped_models,
-        &snapshot.catalog,
-        crate::runtime::session_rpc::SessionHistoryFormat::VanoraWebSocket,
-    )
-    .await
+    model_catalog_response(command, &snapshot.scoped_models, &snapshot.catalog, format).await
 }
 
 fn model_selection_changed(previous: &serde_json::Value, current: &serde_json::Value) -> bool {
@@ -269,6 +331,15 @@ fn reject_worker_request(request: WorkerRequest, reason: &str) {
             let _ = reply.send(Err(anyhow::Error::msg(reason.to_owned())));
             return;
         }
+        WorkerRequest::SideQuestionSource { reply } => {
+            let _ = reply.send(Err(anyhow::Error::msg(reason.to_owned())));
+            return;
+        }
+        WorkerRequest::SideQuestionHistory { reply } => {
+            let _ = reply.send(Err(anyhow::Error::msg(reason.to_owned())));
+            return;
+        }
+        WorkerRequest::SideQuestionAnswered => return,
     };
     match request.record {
         RpcInputRecord::InteractionResponse(_) => {
@@ -308,8 +379,9 @@ fn defer_runtime_request(
     request: WorkerRpcRequest,
     deferred: &mut VecDeque<WorkerRpcRequest>,
 ) -> Option<WorkerRpcRequest> {
+    // The quota comes from the session's provider, which the run holds until it settles.
     if !request.isolated
-        && !matches!(&request.record, RpcInputRecord::Command(command) if is_session_runtime_request(command) || matches!(command, RpcCommand::SetScopedModels { .. }))
+        && !matches!(&request.record, RpcInputRecord::Command(command) if is_session_runtime_request(command) || matches!(command, RpcCommand::SetScopedModels { .. } | RpcCommand::GetPlanQuota { .. }))
     {
         return Some(request);
     }
@@ -334,6 +406,33 @@ pub(crate) struct SessionWorkerOptions {
     pub(crate) retirement: Option<SessionWorkerRetirement>,
     pub(crate) model_scope_defaults: Option<Arc<crate::runtime::ScopedModelDefaults>>,
     pub(crate) host_coordination: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) task_reports: Arc<crate::remote::relay::TaskReports>,
+    /// Whether clients answer the session's approvals and questions. A
+    /// session without an interactive frontend, such as a `vanora -p` run
+    /// whose input is not a terminal, fails them closed: the model receives
+    /// a tool error instead of waiting for an answer nobody can give.
+    pub(crate) interactive: bool,
+    /// Whether the session's clients can review sandbox escalations.
+    pub(crate) sandbox_review: bool,
+    /// Whether `new_session`, `fork` and `clone` replace the conversation in
+    /// this worker, keeping the session's model, settings and tools, as they
+    /// do for `vanora --mode rpc`. Otherwise the client's connection moves to
+    /// a separate session and this one stays open for its other clients.
+    pub(crate) in_place_sessions: bool,
+}
+
+/// Point the agent's approvals and questions at `client`, or fail them
+/// closed when the session has no interactive frontend.
+fn attach_interaction_client(
+    agent: &mut AgentSession,
+    interactive: bool,
+    client: InteractionClient,
+) {
+    if interactive {
+        agent.set_interaction_client(client);
+    } else {
+        agent.clear_interaction_client();
+    }
 }
 
 pub(crate) async fn run_worker(
@@ -349,18 +448,23 @@ pub(crate) async fn run_worker(
         retirement,
         model_scope_defaults,
         host_coordination,
+        task_reports,
+        interactive,
+        sandbox_review,
+        in_place_sessions,
     } = options;
     let mut model_snapshot = RpcModelSnapshot {
         model_scope_defaults,
         catalog: agent.model_catalog(),
         scoped_models: agent.scoped_models().iter().map(Into::into).collect(),
+        startup_scoped_models: agent.scoped_models().to_vec(),
     };
     let queue = agent.queue_handle();
     let initial_queue = queue.status();
     let retry_control = agent.retry_control_handle();
     let bash_control = agent.bash_control_handle();
     let session_name = agent.session_name_control_handle();
-    let session_reader = agent.session_read_handle();
+    let mut session_reader = agent.session_read_handle();
     let subagent_control = agent.subagent_control();
     if !agent.is_host_task() {
         queue.enable_background_input();
@@ -369,14 +473,20 @@ pub(crate) async fn run_worker(
     let (interaction_client, interaction_receiver) = InteractionClient::channel_with_allocator(
         InteractionIdAllocator::for_remote(Uuid::new_v4().as_u128() as u64),
     );
+    let interaction_client = interaction_client.with_sandbox_review(sandbox_review);
     let coordinated_interaction = interaction_client
         .clone()
         .with_host_coordination(host_coordination);
-    agent.set_interaction_client(interaction_client.clone());
+    attach_interaction_client(&mut agent, interactive, interaction_client.clone());
     let interaction_task = tokio::spawn(forward_interactions(
         interaction_receiver,
         events.clone(),
         Arc::clone(&pending),
+        InputReporter::new(
+            Arc::clone(&task_reports),
+            session_name.clone(),
+            agent.settings.as_deref(),
+        ),
     ));
     let mut deferred_runtime = VecDeque::<WorkerRpcRequest>::new();
     'worker: loop {
@@ -437,8 +547,12 @@ pub(crate) async fn run_worker(
                     continue 'worker;
                 }
             };
+            let request =
+                request.handle_snapshot(session_reader.as_ref(), &queue, &events, Some(&agent));
+            // Side questions answered while a turn ran, or just now, join the
+            // conversation once it is idle.
+            events.side_questions.record(&mut agent);
             let Some(request) = request
-                .handle_snapshot(session_reader.as_ref(), &queue, &events, Some(&agent))
                 .and_then(|request| handle_host_coordination_reply(request, &pending, &events))
                 .and_then(|request| answer_subagent_control(request, &subagent_control))
             else {
@@ -556,6 +670,24 @@ pub(crate) async fn run_worker(
                     .await;
                     continue 'worker;
                 }
+                // The provider's quota endpoint answers over the network, so the reply
+                // waits on its own task instead of holding the session.
+                RpcInputRecord::Command(RpcCommand::GetPlanQuota { id }) => {
+                    let fetch = agent.plan_quota_fetch();
+                    let response = request.response;
+                    tokio::spawn(async move {
+                        let quota = match fetch {
+                            Some(fetch) => fetch.await,
+                            None => None,
+                        };
+                        let _ = response.send(Ok(Some(success(
+                            id,
+                            crate::protocol::COMMAND_GET_PLAN_QUOTA,
+                            Some(json!({ "quota": quota })),
+                        ))));
+                    });
+                    continue 'worker;
+                }
                 RpcInputRecord::Command(command) => {
                     let operation_guard = operation_gate
                         .acquire()
@@ -563,9 +695,18 @@ pub(crate) async fn run_worker(
                         .expect("operation gate is never closed");
                     let starts_goal = matches!(&command, RpcCommand::SetGoal { input, .. }
                     if crate::runtime::goal_action_starts_run(input));
+                    let replaces_conversation = in_place_sessions
+                        && matches!(
+                            &command,
+                            RpcCommand::NewSession { .. }
+                                | RpcCommand::Fork { .. }
+                                | RpcCommand::Clone { .. }
+                        );
                     let response = handle_idle_command(
                         command,
                         caller_auth.author,
+                        caller_auth.history_format,
+                        in_place_sessions,
                         &mut agent,
                         &queue,
                         session_reader.as_ref(),
@@ -575,6 +716,12 @@ pub(crate) async fn run_worker(
                     .await;
                     sync_agent_state(&agent, &events);
                     let goal_applied = matches!(&response, Ok(Some(RpcOutputRecord::Response(reply))) if reply.success);
+                    if replaces_conversation && goal_applied {
+                        // Questions and approvals belonged to the replaced
+                        // conversation, and reads now follow the new one.
+                        close_pending_interactions(&pending, &events, true);
+                        session_reader = agent.session_read_handle();
+                    }
                     let tree_event = match &response {
                         Ok(Some(RpcOutputRecord::Response(reply))) => {
                             session_tree_change_event(reply)
@@ -627,7 +774,9 @@ pub(crate) async fn run_worker(
             }) => Some(submission_ref.as_str()),
             RunInput::GoalContinuation { .. } | RunInput::Background(_) => None,
         };
-        agent.set_interaction_client(
+        attach_interaction_client(
+            &mut agent,
+            interactive,
             interactive_client
                 .clone()
                 .with_submission_ref(submission_ref),
@@ -646,12 +795,35 @@ pub(crate) async fn run_worker(
             shutdown: &mut shutdown,
             operation_gate: &operation_gate,
             model_snapshot: &model_snapshot,
+            task_reports: &task_reports,
         }))
         .await;
+        events.side_questions.record(&mut agent);
         // Idle commands and manual compactions must not inherit the previous run's origin.
         // Background work started by the run retains its own copy of the attributed client.
-        agent.set_interaction_client(interactive_client.clone());
-        if let Some(compaction) = pending_compaction {
+        attach_interaction_client(&mut agent, interactive, interactive_client.clone());
+        if let Some(AfterRun::NewSession { command, response }) = pending_compaction {
+            let id = command.id().map(str::to_owned);
+            let record = if !in_place_sessions {
+                failure(
+                    id,
+                    "new_session",
+                    "new_session requires the server connection to switch workers",
+                )
+            } else if *shutdown.borrow() {
+                failure(id, "new_session", "server is shutting down")
+            } else {
+                let record =
+                    replace_conversation(command, &mut agent, &events, &mut model_snapshot).await;
+                if matches!(&record, RpcOutputRecord::Response(reply) if reply.success) {
+                    close_pending_interactions(&pending, &events, true);
+                    session_reader = agent.session_read_handle();
+                }
+                record
+            };
+            let _ = response.send(Ok(Some(record)));
+            events.publish_queue_state(queue.status());
+        } else if let Some(AfterRun::Compaction(compaction)) = pending_compaction {
             if *shutdown.borrow() {
                 send_failure(
                     compaction.response,
@@ -900,6 +1072,13 @@ fn core_thinking_selection(level: RpcThinkingLevel) -> ThinkingSelection {
     }
 }
 
+fn chosen_thinking_selection(choice: crate::protocol::RpcThinkingChoice) -> ThinkingSelection {
+    match choice {
+        crate::protocol::RpcThinkingChoice::Level(level) => core_thinking_selection(level),
+        crate::protocol::RpcThinkingChoice::ModelDefault(_) => ThinkingSelection::Unspecified,
+    }
+}
+
 fn rpc_thinking_level(selection: ThinkingSelection) -> Option<RpcThinkingLevel> {
     match selection {
         ThinkingSelection::Unspecified => None,
@@ -927,9 +1106,86 @@ fn rpc_thinking_level_name(level: RpcThinkingLevel) -> &'static str {
     }
 }
 
+/// Replace the conversation in this worker, the way `vanora --mode rpc` does:
+/// `new_session` starts an empty conversation, `fork` branches before an
+/// entry and `clone` copies the active branch, each keeping the session's
+/// model, settings and tools.
+async fn replace_conversation(
+    command: RpcCommand,
+    agent: &mut AgentSession,
+    events: &SessionEventHub,
+    model_snapshot: &mut RpcModelSnapshot,
+) -> RpcOutputRecord {
+    let previous_thinking_selection = agent.thinking_selection();
+    let (id, command_name, result) = match command {
+        RpcCommand::NewSession { id, parent_session } => {
+            let result = agent.new_session(parent_session.as_deref()).map(|_| {
+                agent.set_scoped_models(model_snapshot.default_scoped_models());
+                json!(crate::protocol::NewSessionResult {
+                    cancelled: false,
+                    session_id: agent.session_id().map(|session_id| session_id.to_string()),
+                })
+            });
+            (id, "new_session", result)
+        }
+        RpcCommand::Fork { id, entry_id } => {
+            let entry_id = match entry_id.parse::<crate::runtime::EntryId>() {
+                Ok(entry_id) => entry_id,
+                Err(error) => return failure(id, "fork", error.to_string()),
+            };
+            let result = agent
+                .fork_session(Some(entry_id), crate::runtime::SessionForkPosition::Before)
+                .await
+                .map(|result| {
+                    let mut data = json!({
+                        "cancelled": false,
+                        "sessionId": result.session_id.to_string(),
+                    });
+                    if let Some(text) = result.selected_text {
+                        data["text"] = json!(text);
+                    }
+                    if !result.selected_images.is_empty() {
+                        data["selectedImages"] = json!(result.selected_images);
+                    }
+                    data
+                });
+            (id, "fork", result)
+        }
+        RpcCommand::Clone { id } => {
+            let result = agent
+                .fork_session(None, crate::runtime::SessionForkPosition::At)
+                .await
+                .map(|result| {
+                    json!({
+                        "cancelled": false,
+                        "sessionId": result.session_id.to_string(),
+                    })
+                });
+            (id, "clone", result)
+        }
+        other => unreachable!("{} does not replace the conversation", other.command_name()),
+    };
+    match result {
+        Ok(data) => {
+            model_snapshot.refresh(agent);
+            let current_thinking_selection = agent.thinking_selection();
+            if previous_thinking_selection != current_thinking_selection
+                && let Some(level) = rpc_thinking_level(current_thinking_selection)
+            {
+                emit_session_thinking_level_changed(events, rpc_thinking_level_name(level));
+            }
+            success(id, command_name, Some(data))
+        }
+        Err(error) => failure(id, command_name, format!("{error:#}")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn handle_idle_command(
     command: RpcCommand,
     caller_author: Option<MessageAuthor>,
+    history_format: crate::runtime::session_rpc::SessionHistoryFormat,
+    in_place_sessions: bool,
     agent: &mut AgentSession,
     queue: &AgentQueueHandle,
     session_reader: Option<&SessionReadHandle>,
@@ -1015,7 +1271,7 @@ async fn handle_idle_command(
         }
         RpcCommand::SetThinkingLevel { id, level } => {
             let previous = agent.thinking_selection();
-            match agent.set_thinking_selection(core_thinking_selection(level)) {
+            match agent.set_thinking_selection(chosen_thinking_selection(level)) {
                 Ok(()) => {
                     let current = agent.thinking_selection();
                     if previous != current
@@ -1113,7 +1369,7 @@ async fn handle_idle_command(
         command @ (RpcCommand::GetAvailableModels { .. }
         | RpcCommand::GetScopedModels { .. }
         | RpcCommand::GetAvailableThinkingLevels { .. }) => Ok(Some(RpcOutputRecord::Response(
-            model_read_response(&command, model_snapshot)
+            model_read_response(&command, model_snapshot, history_format)
                 .await
                 .expect("matched model read command"),
         ))),
@@ -1182,6 +1438,16 @@ async fn handle_idle_command(
             agent.retry_control_handle().abort_retry();
             Ok(Some(success(id, "abort_retry", None)))
         }
+        RpcCommand::EnableAutomaticTitle { id } => {
+            events
+                .automatic_title
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(Some(success(
+                id,
+                crate::protocol::COMMAND_ENABLE_AUTOMATIC_TITLE,
+                None,
+            )))
+        }
         RpcCommand::AbortBash { id } => {
             agent.bash_control_handle().abort_bash();
             Ok(Some(success(id, "abort_bash", None)))
@@ -1207,6 +1473,10 @@ async fn handle_idle_command(
             }
             Ok(Some(RpcOutputRecord::Response(response)))
         }
+        command if is_session_preference_request(&command) => Ok(Some(RpcOutputRecord::Response(
+            session_preference_response(&command, agent)
+                .expect("matched session preference command"),
+        ))),
         command if is_session_runtime_request(&command) => Ok(Some(RpcOutputRecord::Response(
             session_runtime_response(&command, agent).expect("matched session runtime command"),
         ))),
@@ -1295,6 +1565,23 @@ async fn handle_idle_command(
                 Err(error) => Ok(Some(failure(id, "export_html", format!("{error:#}")))),
             }
         }
+        // Pi's JSONL RPC reports the state the way `vanora --mode rpc`
+        // always has.
+        command @ RpcCommand::GetState { .. }
+            if history_format == crate::runtime::session_rpc::SessionHistoryFormat::PiJsonl =>
+        {
+            Ok(Some(RpcOutputRecord::Response(
+                session_read_response(
+                    &command,
+                    session_reader,
+                    queue,
+                    events,
+                    agent.context_usage(),
+                    history_format,
+                )
+                .expect("matched session read command"),
+            )))
+        }
         RpcCommand::GetState { id } => {
             let queue = queue.snapshot();
             let queue_status = queue_status_from_snapshot(&queue);
@@ -1358,10 +1645,20 @@ async fn handle_idle_command(
                 queue,
                 events,
                 agent.context_usage(),
+                history_format,
             )
             .expect("matched session read command"),
         ))),
         RpcCommand::Prompt { .. } => unreachable!("prompt is dispatched separately"),
+        command @ (RpcCommand::NewSession { .. }
+        | RpcCommand::Fork { .. }
+        | RpcCommand::Clone { .. })
+            if in_place_sessions =>
+        {
+            Ok(Some(
+                replace_conversation(command, agent, events, model_snapshot).await,
+            ))
+        }
         unsupported => Ok(Some(failure(
             unsupported.id().map(str::to_owned),
             unsupported.command_name(),
@@ -1421,6 +1718,7 @@ struct RunSessionParams<'a> {
     shutdown: &'a mut watch::Receiver<bool>,
     operation_gate: &'a Arc<Semaphore>,
     model_snapshot: &'a RpcModelSnapshot,
+    task_reports: &'a crate::remote::relay::TaskReports,
 }
 
 struct PendingManualCompaction {
@@ -1429,7 +1727,18 @@ struct PendingManualCompaction {
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
 }
 
-async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompaction> {
+/// A request that waits for the run to settle before the worker handles it.
+enum AfterRun {
+    Compaction(PendingManualCompaction),
+    /// `new_session` waits for the run instead of cancelling it, as it does
+    /// for `vanora --mode rpc`.
+    NewSession {
+        command: RpcCommand,
+        response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
+    },
+}
+
+async fn run_session(params: RunSessionParams<'_>) -> Option<AfterRun> {
     let RunSessionParams {
         agent,
         queue,
@@ -1444,6 +1753,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         shutdown,
         operation_gate,
         model_snapshot,
+        task_reports,
     } = params;
     let subagent_control = agent.subagent_control();
     let multi_user = agent.multi_user_context();
@@ -1464,6 +1774,18 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         }
     );
     let _input_drain = isolated.then(|| queue.suspend_input_drain());
+    // Another Core, such as a terminal that runs its own with `--no-daemon`,
+    // may have written this conversation since this one last read it. The run
+    // continues from what is saved, and clients read the history again.
+    match agent.reload_if_changed_elsewhere() {
+        Ok(true) => {
+            let _ = events.publish(RpcOutputRecord::Event(json!({
+                "type": crate::protocol::EVENT_SESSION_HISTORY_CHANGED,
+            })));
+        }
+        Ok(false) => {}
+        Err(error) => log::warn!("vanora: could not reread the saved session: {error:#}"),
+    }
     let (prompt, id, mut response, submission_ref) = match run {
         RunInput::Prompt {
             message,
@@ -1507,6 +1829,22 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         }
         return None;
     }
+    // The first message of an unnamed conversation names it, whichever client
+    // sent it, once a client asked for titles. The title is asked for beside
+    // the turn, so the turn waits for nothing.
+    if let SessionPrompt::User(message, ..) = &prompt
+        && events
+            .automatic_title
+            .load(std::sync::atomic::Ordering::Relaxed)
+        && let Some(source) = agent.session_title_source()
+    {
+        spawn_session_title(source, message.clone(), events.clone());
+    }
+    // A side question asked during the run uses what the session holds as it
+    // starts, the way a terminal running the session itself asked it.
+    if let Ok(source) = agent.side_question_source() {
+        events.side_questions.set_source(source);
+    }
     let pending_switch = agent.pending_switch_handle();
     let permission_control = agent.begin_live_permissions();
     let goal_control = agent.begin_live_goals();
@@ -1521,8 +1859,19 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
     };
     let mut outcome = SessionRunOutcome::Completed;
     let mut compaction = CompactionEvents::default();
-    let mut mapper = PiJsonEventMapper::default();
+    let mut mapper = PiJsonEventMapper::with_vanora_extensions();
+    // Like the desktop notification, a report describes a prompt or a goal.
+    // Background input (finished jobs, subagent results) stays quiet.
+    let report = match &prompt {
+        SessionPrompt::User(message, ..) => Some(Some(message.clone())),
+        SessionPrompt::Goal => Some(None),
+        SessionPrompt::Background(_) => None,
+    };
+    let mut tracker = crate::runtime::TaskCompletionTracker::default();
     let mut sink = |event: AgentEvent| -> Result<()> {
+        if report.is_some() {
+            tracker.observe(&event);
+        }
         if matches!(&event, AgentEvent::MessageStart { message } if message["role"] == "user") {
             events.publish_queue_state(queue.status());
         }
@@ -1713,6 +2062,18 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
         settled_error = Some(format!("{error:#}"));
     }
     events.publish_queue_state(queue.status());
+    if let Some(prompt) = report.filter(|_| !silent) {
+        report_settled_run(
+            task_reports,
+            agent,
+            session_name,
+            &run_id,
+            outcome,
+            prompt.as_deref(),
+            &tracker,
+            settled_error.as_deref(),
+        );
+    }
     let _ = events
         .settle_run(
             SessionRunSummary {
@@ -1732,6 +2093,51 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<PendingManualCompac
     pending_compaction
 }
 
+/// Queue a settled run for the account's other devices, unless the user has
+/// turned task completion notifications off.
+#[allow(clippy::too_many_arguments)]
+fn report_settled_run(
+    task_reports: &crate::remote::relay::TaskReports,
+    agent: &AgentSession,
+    session_name: &SessionNameHandle,
+    run_id: &str,
+    outcome: SessionRunOutcome,
+    prompt: Option<&str>,
+    tracker: &crate::runtime::TaskCompletionTracker,
+    error: Option<&str>,
+) {
+    use crate::runtime::{TaskCompletionNotificationMode, TaskCompletionOutcome};
+
+    let mode = agent
+        .settings
+        .as_ref()
+        .map(|settings| settings.task_completion_notification_mode)
+        .unwrap_or_default();
+    if mode == TaskCompletionNotificationMode::Off {
+        return;
+    }
+    let outcome = match outcome {
+        SessionRunOutcome::Completed if tracker.stopped_at_output_limit() => {
+            TaskCompletionOutcome::Incomplete
+        }
+        SessionRunOutcome::Completed => TaskCompletionOutcome::Completed,
+        SessionRunOutcome::Aborted => TaskCompletionOutcome::Aborted,
+        SessionRunOutcome::Failed | SessionRunOutcome::Interrupted => TaskCompletionOutcome::Failed,
+    };
+    task_reports.submit(crate::remote::relay::TaskCompletionReport {
+        session_id: session_name.session_id().to_string(),
+        run_id: run_id.to_owned(),
+        outcome,
+        summary: crate::runtime::task_completion_summary(
+            prompt,
+            tracker.assistant_text(),
+            error.or(tracker.error()),
+            outcome,
+        ),
+        session_name: crate::runtime::notification::summarize(session_name.get().as_deref()),
+    });
+}
+
 struct HandleRunningCommandParams<'a> {
     goal_control: &'a crate::runtime::SessionGoalControl,
     response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
@@ -1747,7 +2153,7 @@ struct HandleRunningCommandParams<'a> {
     retry_control: &'a RetryControlHandle,
     session_name: &'a SessionNameHandle,
     abort_responses: &'a mut AbortResponses,
-    pending_compaction: &'a mut Option<PendingManualCompaction>,
+    pending_compaction: &'a mut Option<AfterRun>,
     model_snapshot: &'a RpcModelSnapshot,
     pending_switch: &'a crate::runtime::PendingSwitchHandle,
 }
@@ -1901,6 +2307,15 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             retry_control.abort_retry();
             send_response(response, RpcResponse::success(id, "abort_retry", None));
         }
+        RpcCommand::EnableAutomaticTitle { id } => {
+            events
+                .automatic_title
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            send_response(
+                response,
+                RpcResponse::success(id, crate::protocol::COMMAND_ENABLE_AUTOMATIC_TITLE, None),
+            );
+        }
         RpcCommand::AbortBash { id } => {
             send_response(response, RpcResponse::success(id, "abort_bash", None));
         }
@@ -1989,10 +2404,12 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             );
         }
         RpcCommand::SetThinkingLevel { id, level } => {
-            if let Err(error) = pending_switch.request_thinking(core_thinking_selection(level)) {
+            if let Err(error) = pending_switch.request_thinking(chosen_thinking_selection(level)) {
                 return send_failure(response, id, "set_thinking_level", format!("{error:#}"));
             }
-            emit_session_thinking_level_changed(events, rpc_thinking_level_name(level));
+            if let crate::protocol::RpcThinkingChoice::Level(level) = level {
+                emit_session_thinking_level_changed(events, rpc_thinking_level_name(level));
+            }
             send_response(
                 response,
                 RpcResponse::success(id, "set_thinking_level", None),
@@ -2038,7 +2455,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
         | RpcCommand::GetScopedModels { .. }
         | RpcCommand::GetAvailableThinkingLevels { .. }) => send_response(
             response,
-            model_read_response(&command, model_snapshot)
+            model_read_response(&command, model_snapshot, auth.history_format)
                 .await
                 .expect("matched model read command"),
         ),
@@ -2104,22 +2521,27 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             id,
             custom_instructions,
         } => {
-            if pending_compaction.is_some() {
+            if let Some(after_run) = pending_compaction {
                 send_failure(
                     response,
                     id,
                     "compact",
-                    "a manual compaction is already pending",
+                    match after_run {
+                        AfterRun::Compaction(_) => "a manual compaction is already pending",
+                        AfterRun::NewSession { .. } => {
+                            "cannot compact while a new session is pending"
+                        }
+                    },
                 );
                 return;
             }
             close_pending_interactions(pending, events, false);
             prompt_cancellation.cancel();
-            *pending_compaction = Some(PendingManualCompaction {
+            *pending_compaction = Some(AfterRun::Compaction(PendingManualCompaction {
                 id,
                 custom_instructions,
                 response,
-            });
+            }));
         }
         command @ (RpcCommand::GetState { .. }
         | RpcCommand::GetMessages { .. }
@@ -2131,15 +2553,34 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
         | RpcCommand::GetSessionStats { .. }
         | RpcCommand::GetCommands { .. }) => send_response(
             response,
-            session_read_response(&command, session_reader, queue, events, None)
-                .expect("matched session read command"),
+            session_read_response(
+                &command,
+                session_reader,
+                queue,
+                events,
+                None,
+                auth.history_format,
+            )
+            .expect("matched session read command"),
         ),
-        RpcCommand::NewSession { id, .. } => send_failure(
-            response,
-            id,
-            "new_session",
-            "new_session requires the server connection to switch workers",
-        ),
+        // Only a session that replaces its conversation in place receives
+        // `new_session` here; the worker starts it once the run settles.
+        command @ RpcCommand::NewSession { .. } => match pending_compaction {
+            Some(after_run) => send_failure(
+                response,
+                command.id().map(str::to_owned),
+                "new_session",
+                match after_run {
+                    AfterRun::Compaction(_) => {
+                        "cannot start a new session while a manual compaction is pending"
+                    }
+                    AfterRun::NewSession { .. } => {
+                        "a new session is already pending; retry after it starts"
+                    }
+                },
+            ),
+            None => *pending_compaction = Some(AfterRun::NewSession { command, response }),
+        },
         unsupported => send_failure(
             response,
             unsupported.id().map(str::to_owned),

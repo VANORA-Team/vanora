@@ -126,7 +126,7 @@ fn deferred_questions_stay_answerable_without_reporting_a_blocked_run() {
     assert_eq!(app.program_status(), ProgramStatus::working(None));
     assert!(app.terminal_progress_active());
     app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentEnd));
-    app.handle_worker_event(UiEvent::PromptFinished { error: None });
+    app.handle_worker_event(UiEvent::RemotePromptSucceeded);
     assert!(!app.terminal_progress_active());
     let reply = app
         .respond_to_interaction(InteractionResponse::Answer("spring".to_owned()))
@@ -186,19 +186,13 @@ fn a_draft_typed_while_the_agent_works_survives_the_end_of_the_run() {
     let mut app = test_app();
     app.state = RunState::Running;
     app.set_prompt("also check the lexer".to_owned());
-    app.handle_worker_event(UiEvent::PromptFinished { error: None });
+    app.handle_worker_event(UiEvent::RemotePromptSucceeded);
     assert_eq!(app.state, RunState::Editing);
     assert_eq!(app.prompt, "also check the lexer");
 
-    // A remote run that succeeds leaves the draft too.
+    // A failed run leaves it too.
     app.state = RunState::Running;
-    app.handle_worker_event(UiEvent::RemotePromptSucceeded);
-    assert_eq!(app.prompt, "also check the lexer");
-    // And a failed one.
-    app.state = RunState::Running;
-    app.handle_worker_event(UiEvent::PromptFinished {
-        error: Some("overloaded".to_owned()),
-    });
+    app.handle_worker_event(UiEvent::RemotePromptFailed("overloaded".to_owned()));
     assert_eq!(app.prompt, "also check the lexer");
 }
 
@@ -299,7 +293,7 @@ fn the_working_row_counts_model_turns_since_the_readers_message() {
     assert_eq!(app.status, "Turn 1 failed");
 
     // Back at the editor the run is over, and the next one counts afresh.
-    app.handle_worker_event(UiEvent::PromptFinished { error: None });
+    app.handle_worker_event(UiEvent::RemotePromptSucceeded);
     assert_eq!(app.state, RunState::Editing);
     assert_eq!(app.turns_since_message, 0);
 }
@@ -376,53 +370,40 @@ fn a_plan_quota_belongs_to_the_provider_account_that_reported_it() {
     assert!(app.plan_quota.is_some());
 }
 
-#[tokio::test]
-async fn idle_background_approval_survives_turn_end_and_returns_to_editing() {
-    let (client, mut rx) = vanora_core::runtime::interaction::InteractionClient::channel();
-    let background_client = client.for_background();
+#[test]
+fn idle_background_approval_survives_turn_end_and_returns_to_editing() {
     let mut app = test_app();
     app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentStart));
-
-    let response_task = tokio::spawn(async move {
-        background_client
-            .request(InteractionKind::Permission {
-                tool_name: "bash".to_owned(),
-                input: json!({"command": "cargo check"}),
-                reason: Some("background worker check".to_owned()),
-                prefix_rule: None,
-                requested_by: None,
-                owner_only: false,
-                once_only: false,
-            })
-            .await
-    });
-    let InteractionEvent::Request(request) = rx.recv().await.expect("interaction requested") else {
-        panic!("expected request event");
-    };
-    assert!(request.is_background());
-    app.handle_worker_event(UiEvent::Interaction(UiInteractionRequest::Local(request)));
+    // A subagent's approval, which the Core keeps open after the foreground turn ends.
+    app.handle_worker_event(UiEvent::Interaction(UiInteractionRequest::Remote {
+        id: 41,
+        kind: InteractionKind::Permission {
+            tool_name: "bash".to_owned(),
+            input: json!({"command": "cargo check"}),
+            reason: Some("background worker check".to_owned()),
+            prefix_rule: None,
+            requested_by: None,
+            owner_only: false,
+            once_only: false,
+        },
+        deferred: false,
+    }));
     assert_eq!(app.state, RunState::AwaitingInteraction);
 
-    // Finishing the foreground turn must not auto-deny the background subagent's approval.
+    // Finishing the foreground turn must not drop the background subagent's approval.
     app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentEnd));
-    app.handle_worker_event(UiEvent::PromptFinished { error: None });
+    app.handle_worker_event(UiEvent::RemotePromptSucceeded);
     assert_eq!(app.state, RunState::AwaitingInteraction);
     assert_eq!(app.pending_interactions.len(), 1);
 
     // Answering while the foreground session is idle returns cleanly to `RunState::Editing`.
-    let remote = app.respond_to_interaction(InteractionResponse::Permission(
-        PermissionDecision::AllowOnce,
-    ));
-    assert!(remote.is_none());
+    let reply = app
+        .respond_to_interaction(InteractionResponse::Permission(
+            PermissionDecision::AllowOnce,
+        ))
+        .expect("the answer goes to the Core");
+    assert_eq!(reply.id, 41);
     assert_eq!(app.state, RunState::Editing);
-    let outcome = response_task
-        .await
-        .expect("join")
-        .expect("interaction response");
-    assert_eq!(
-        outcome,
-        InteractionResponse::Permission(PermissionDecision::AllowOnce)
-    );
 }
 
 #[test]

@@ -1,13 +1,17 @@
 //! Session interactions, reply authorization, and Host coordination handoff.
 
-use std::collections::hash_map::Entry;
+use std::{collections::hash_map::Entry, sync::Arc};
 
 use crate::protocol::{
     InteractionKind, InteractionReplyStatus, InteractionRequestMessage, InteractionRequestType,
     InteractionResolvedMessage, InteractionResolvedType, InteractionResponse, RpcCommand,
     RpcInputRecord, RpcOutputRecord, RpcResponse,
 };
-use crate::runtime::{InteractionEvent, InteractionReceiver, InteractionRequest};
+use crate::remote::relay::{InputRequestKind, InputRequestReport, TaskReports};
+use crate::runtime::{
+    InteractionEvent, InteractionReceiver, InteractionRequest, SessionNameHandle,
+    TaskCompletionNotificationMode, VanoraSettings, notification::summarize,
+};
 
 use crate::server::{
     sessions::{
@@ -17,9 +21,92 @@ use crate::server::{
     sync::mutex_lock,
 };
 
+/// Tells the account's other devices that this session waits for the user.
+pub(crate) struct InputReporter {
+    reports: Arc<TaskReports>,
+    session: SessionNameHandle,
+    enabled: bool,
+}
+
+impl InputReporter {
+    pub(crate) fn new(
+        reports: Arc<TaskReports>,
+        session: SessionNameHandle,
+        settings: Option<&VanoraSettings>,
+    ) -> Self {
+        let mode = settings
+            .map(|settings| settings.input_request_notification_mode)
+            .unwrap_or_default();
+        Self {
+            reports,
+            session,
+            enabled: mode != TaskCompletionNotificationMode::Off,
+        }
+    }
+
+    fn report(&self, id: u64, kind: &InteractionKind) {
+        if !self.enabled {
+            return;
+        }
+        let (kind, request) = match kind {
+            // A question for one participant of a shared session is not the owner's to answer.
+            InteractionKind::Question {
+                target: Some(target),
+                ..
+            } if !target.is_any() => return,
+            InteractionKind::Question { question, .. } => {
+                (InputRequestKind::Question, question.clone())
+            }
+            // Extra sandbox access and other grants only the owner may give.
+            permission @ InteractionKind::Permission {
+                tool_name,
+                input,
+                reason,
+                ..
+            } if permission.is_owner_only() => (
+                InputRequestKind::Authorization,
+                permission_summary(tool_name, input, reason.as_deref()),
+            ),
+            InteractionKind::Permission {
+                tool_name,
+                input,
+                reason,
+                ..
+            } => (
+                InputRequestKind::Approval,
+                permission_summary(tool_name, input, reason.as_deref()),
+            ),
+            InteractionKind::PlanApproval { plan } => (InputRequestKind::Plan, plan.clone()),
+            // Hosts coordinate delegated tasks among themselves.
+            InteractionKind::HostCoordination { .. } => return,
+        };
+        self.reports.submit(InputRequestReport {
+            session_id: self.session.session_id().to_string(),
+            interaction_id: id,
+            kind,
+            request: summarize(Some(&request)),
+            session_name: summarize(self.session.get().as_deref()),
+        });
+    }
+}
+
+/// The tool and the command or path it acts on, or else the reason Core gives
+/// for asking, as for a language server or extra sandbox access.
+fn permission_summary(tool_name: &str, input: &serde_json::Value, reason: Option<&str>) -> String {
+    let target = ["command", "path", "file_path", "url"]
+        .into_iter()
+        .find_map(|key| input.get(key).and_then(serde_json::Value::as_str))
+        .or(reason);
+    match target {
+        Some(target) => format!("{tool_name}: {target}"),
+        None => tool_name.to_owned(),
+    }
+}
+
 fn emit_interaction(
     events: &SessionEventHub,
     pending: &PendingInteractions,
+    reporter: &InputReporter,
     request: InteractionRequest,
 ) {
     let id = request.id();
@@ -31,12 +118,14 @@ fn emit_interaction(
         return;
     }
     let record = InteractionRequestMessage {
+        tool_call_id: request.tool_call_id().map(str::to_owned),
         message_type: InteractionRequestType::Request,
         id,
         kind,
         deferred: request.is_deferred(),
         submission_ref,
     };
+    reporter.report(id, &record.kind);
     pending.requests.insert(
         id,
         PendingInteraction {
@@ -175,10 +264,13 @@ pub(super) async fn forward_interactions(
     mut receiver: InteractionReceiver,
     events: SessionEventHub,
     pending: PendingInteractions,
+    reporter: InputReporter,
 ) {
     while let Some(event) = receiver.recv().await {
         match event {
-            InteractionEvent::Request(request) => emit_interaction(&events, &pending, request),
+            InteractionEvent::Request(request) => {
+                emit_interaction(&events, &pending, &reporter, request)
+            }
             InteractionEvent::Withdrawn(id) => withdraw_interaction(&events, &pending, id),
         }
     }

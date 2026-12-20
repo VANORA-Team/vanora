@@ -6,12 +6,6 @@ use super::*;
 pub(crate) type ModelCatalogRefreshResult =
     std::result::Result<Vec<PromptAutocompleteItem>, String>;
 
-/// A stored session loaded off the event loop, or why it could not be. Boxed in [`UiEvent`] because
-/// the session and its transcript are far larger than the other payloads.
-pub(crate) type ResumedSessionResult = std::result::Result<LoadedLocalSession, String>;
-pub(crate) type BranchedSessionResult =
-    std::result::Result<(LoadedLocalSession, BranchPrefill), String>;
-
 pub(crate) enum SavedSessionMutation {
     Rename(String),
     Delete,
@@ -31,16 +25,8 @@ pub(crate) enum UiEvent {
         items: Vec<PromptAutocompleteItem>,
         explicit_tab: bool,
     },
-    PromptCommandsLoaded(Vec<PromptAutocompleteItem>),
-    LocalWorkspaceTrustRequired {
-        workspace: PathBuf,
-        answer: tokio::sync::oneshot::Sender<bool>,
-    },
-    /// A stored session loaded off the event loop, ready to become a tab.
-    TabResumed {
-        result: Box<ResumedSessionResult>,
-        _reservation: Arc<SessionResumeTarget>,
-    },
+    /// The Core's prompt templates and skills, as `get_commands` returned them.
+    PromptCommandsLoaded(Value),
     /// A server-backed session connected off the event loop, ready to become a tab.
     RemoteTabReady {
         result: Box<std::result::Result<ConnectedRemoteTab, String>>,
@@ -68,6 +54,7 @@ pub(crate) enum UiEvent {
     HostDirectory(Box<hosts::directory::Update>),
     ConfirmCoreRestart {
         active_tasks: Option<usize>,
+        reason: &'static str,
         answer: tokio::sync::oneshot::Sender<bool>,
     },
     RemoteSwitchesChanged(std::result::Result<(), String>),
@@ -89,11 +76,6 @@ pub(crate) enum UiEvent {
         invitation_id: String,
         result: std::result::Result<bool, String>,
     },
-    /// A branch created and loaded off the event loop, ready to become a tab.
-    BranchedTabReady {
-        result: Box<BranchedSessionResult>,
-        _reservations: [Arc<SessionResumeTarget>; 2],
-    },
     /// The `/resume` picker rows listed off the event loop.
     SessionsLoaded {
         request_id: u64,
@@ -114,10 +96,6 @@ pub(crate) enum UiEvent {
     },
     CommandRefreshFailed(String),
     ModelCatalogWarning(String),
-    ModelSpeedsRefreshed {
-        provider: String,
-        items: Vec<PromptAutocompleteItem>,
-    },
     ModelCatalogRefreshed {
         request_id: u64,
         provider: String,
@@ -130,9 +108,6 @@ pub(crate) enum UiEvent {
     SessionMessageResult(String),
     SessionRuntimeError(String),
     SubagentRuns(Vec<BackgroundSubagentSnapshot>),
-    /// The local session's handle on its subagent runs, which the tab keeps to steer and stop
-    /// them at once, even while the session runs a turn.
-    SubagentControl(vanora_core::runtime::SubagentControl),
     /// A page of one agent's history, or why it could not be read.
     SubagentHistory {
         task_id: String,
@@ -215,11 +190,6 @@ pub(crate) enum UiEvent {
     BugReportFinished {
         result: std::result::Result<String, String>,
     },
-    /// What `/btw` asks with, refreshed by the session worker whenever the session's model,
-    /// prompt or tools may have changed, so a side question can be asked while a turn runs.
-    SideQuestionSource(Arc<vanora_core::runtime::SideQuestionSource>),
-    /// The automatic title request completed for this local session.
-    SessionTitled(Arc<vanora_core::runtime::PendingSessionTitleUsage>),
     /// The side questions session `session` kept, for `/btw`'s history.
     SideQuestionHistory {
         session: Option<String>,
@@ -259,21 +229,10 @@ pub(crate) enum UiEvent {
         editor_text: Option<String>,
         error: Option<String>,
     },
-    /// The stored session the `/tree` reader loaded off the event loop.
-    LocalTreeLoaded {
-        session_id: SessionId,
-        snapshot: std::result::Result<vanora_core::runtime::SessionReadSnapshot, String>,
-    },
     /// The active branch's fork choices, loaded off the event loop.
     ForkTargetsLoaded {
         session_id: SessionId,
         messages: std::result::Result<Vec<vanora_core::protocol::ForkMessage>, String>,
-    },
-    /// The history a tree navigation re-read off the event loop. Replies from a
-    /// superseded read are dropped.
-    TranscriptRefreshed {
-        id: u64,
-        result: std::result::Result<Transcript, String>,
     },
     RemoteTreeLoaded {
         tree: Vec<Value>,
@@ -366,11 +325,11 @@ pub(crate) enum UiEvent {
         enabled: Option<bool>,
         error: Option<String>,
     },
-    /// The local session selected a new transport for subsequent requests.
+    /// The Core on this machine selected a new transport for the session's next requests.
     TransportFinished {
         transport: PreferredTransport,
     },
-    /// The local session applied the install-telemetry setting.
+    /// The Core on this machine applied the install-telemetry setting.
     InstallTelemetryFinished {
         enabled: bool,
     },
@@ -393,15 +352,12 @@ pub(crate) enum UiEvent {
     },
     SessionStats(Option<vanora_core::runtime::SessionStatsSnapshot>),
     Interaction(UiInteractionRequest),
-    InteractionWithdrawn(u64),
-    Interrupted,
-    PromptFinished {
-        error: Option<String>,
-    },
     RemoteInteractionResolved(u64),
     RemoteHistoryLoaded {
         history: Transcript,
         anchor_at: Option<usize>,
+        /// The conversation's user prompts, oldest first, which Up walks in the editor.
+        prompts: Vec<String>,
     },
     ClipboardPasteFinished {
         target: ClipboardPasteTarget,
@@ -431,6 +387,9 @@ pub(crate) enum UiEvent {
     RemoteProtocolError(String),
     RemoteProtocolMismatch(String),
     RemoteReconnecting(String),
+    /// A tab reconnected to the shared Core after it restarted; requests that
+    /// do not go through a tab use this connection from now on.
+    SharedCorePeerChanged(RemotePeer),
     RemoteReconnected {
         status: String,
         active_prompt: bool,
@@ -455,7 +414,6 @@ pub(crate) enum UiEvent {
 }
 
 pub(crate) enum UiInteractionRequest {
-    Local(InteractionRequest),
     Remote {
         id: u64,
         kind: InteractionKind,
@@ -511,72 +469,41 @@ pub(crate) struct PendingRemoteSettlement {
 impl UiInteractionRequest {
     pub(crate) fn kind(&self) -> &InteractionKind {
         match self {
-            Self::Local(request) => request.kind(),
             Self::Remote { kind, .. } | Self::RemoteHost { kind, .. } => kind,
         }
     }
 
     pub(crate) fn is_deferred(&self) -> bool {
         match self {
-            Self::Local(request) => request.is_deferred(),
             Self::Remote { deferred, .. } | Self::RemoteHost { deferred, .. } => *deferred,
         }
     }
 
-    pub(crate) fn is_pending(&self) -> bool {
+    /// The Core's ID for the request; it withdraws one with `RemoteInteractionResolved`.
+    pub(crate) fn id(&self) -> u64 {
         match self {
-            Self::Local(request) => request.is_pending(),
-            // The Core withdraws remote requests with RemoteInteractionResolved.
-            Self::Remote { .. } | Self::RemoteHost { .. } => true,
-        }
-    }
-
-    pub(crate) fn is_background(&self) -> bool {
-        match self {
-            Self::Local(request) => request.is_background(),
-            Self::Remote { .. } | Self::RemoteHost { .. } => false,
-        }
-    }
-
-    pub(crate) fn remote_id(&self) -> Option<u64> {
-        match self {
-            Self::Local(_) => None,
-            Self::Remote { id, .. } | Self::RemoteHost { id, .. } => Some(*id),
-        }
-    }
-
-    pub(crate) fn local_id(&self) -> Option<u64> {
-        match self {
-            Self::Local(request) => Some(request.id()),
-            Self::Remote { .. } | Self::RemoteHost { .. } => None,
+            Self::Remote { id, .. } | Self::RemoteHost { id, .. } => *id,
         }
     }
 
     pub(crate) fn host_scope(&self) -> Option<uuid::Uuid> {
         match self {
             Self::RemoteHost { scope, .. } => Some(*scope),
-            _ => None,
+            Self::Remote { .. } => None,
         }
     }
 
-    pub(crate) fn respond(
-        self,
-        response: InteractionResponse,
-    ) -> Result<Option<RemoteInteractionReply>> {
+    /// The reply to send the Core. A Core that predates forms reads only a typed answer.
+    pub(crate) fn respond(self, response: InteractionResponse) -> RemoteInteractionReply {
         let host_scope = self.host_scope();
         match self {
-            Self::Local(request) => {
-                request.respond(response)?;
-                Ok(None)
-            }
-            // A Core that predates forms reads only a typed answer.
             Self::Remote { id, kind, .. } | Self::RemoteHost { id, kind, .. } => {
-                Ok(Some(RemoteInteractionReply {
+                RemoteInteractionReply {
                     id,
                     response: response.for_request(&kind),
                     host_scope,
                     ack: None,
-                }))
+                }
             }
         }
     }
@@ -629,6 +556,16 @@ pub(crate) fn rpc_queue_mode(mode: QueueMode) -> RpcQueueMode {
     match mode {
         QueueMode::All => RpcQueueMode::All,
         QueueMode::OneAtATime => RpcQueueMode::OneAtATime,
+    }
+}
+
+pub(crate) fn rpc_transport(transport: PreferredTransport) -> vanora_core::protocol::RpcTransport {
+    use vanora_core::protocol::RpcTransport;
+    match transport {
+        PreferredTransport::Sse => RpcTransport::Sse,
+        PreferredTransport::Websocket => RpcTransport::Websocket,
+        PreferredTransport::WebsocketCached => RpcTransport::WebsocketCached,
+        PreferredTransport::Auto => RpcTransport::Auto,
     }
 }
 
@@ -737,13 +674,13 @@ pub(crate) use vanora_core::protocol::CheckpointOptions as CheckpointRequest;
 
 #[derive(Clone)]
 pub(crate) enum SessionSettingRequest {
-    /// A prompt the user submitted. Prompts share this channel with the settings so the
-    /// worker applies every submission in the order it was sent; the TUI never has to
-    /// wait for one submission before accepting the next.
-    Prompt(TuiPrompt),
-    /// Record what a `/btw` answer cost. It waits behind a running turn like any setting; the
-    /// answer itself never joins the conversation.
-    RecordSideQuestion(vanora_core::runtime::SideAnswer),
+    /// Ask side question `id` of the Core; it answers this tab alone. Cancelling the token
+    /// stops the answer.
+    AskSideQuestion {
+        id: u64,
+        question: String,
+        cancellation: CancellationToken,
+    },
     Model(ModelSwitchRequest),
     CycleModel(ModelCycleDirection),
     Bash {
@@ -781,11 +718,10 @@ pub(crate) enum SessionSettingRequest {
         mode: QueueInputMode,
         value: QueueMode,
     },
-    ReloadResources {
-        templates: Arc<PromptTemplates>,
-        skills: Arc<SkillCatalog>,
-    },
     LoadScopedModels,
+    /// Permission options from the command line, applied to a conversation
+    /// the shared Core runs.
+    LaunchPermissions(crate::local_core::LaunchPermissions),
     SubagentRoleModel {
         role: String,
         model: Option<String>,
@@ -841,8 +777,6 @@ pub(crate) enum SessionSettingRequest {
     },
     /// Return team sessions and shared tasks to the requesting tab.
     Team,
-    /// Record the tokens an automatic title took, once the session is idle.
-    RecordSessionTitle(Arc<vanora_core::runtime::PendingSessionTitleUsage>),
     /// Join a team, the workspace's without a name, and return it as [`Self::Team`] does.
     TeamJoin {
         team: Option<String>,
@@ -860,11 +794,6 @@ pub(crate) enum SessionSettingRequest {
 pub(crate) struct PendingRemotePrompt {
     pub(crate) text: String,
     pub(crate) image_count: usize,
-}
-
-pub(crate) enum PromptOutcome {
-    Finished(Result<()>),
-    Interrupted,
 }
 
 pub(crate) enum Action {

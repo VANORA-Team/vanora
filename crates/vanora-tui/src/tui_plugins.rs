@@ -411,17 +411,16 @@ fn execute_command(
             } = effect;
             let panel = match panel {
                 Some(view) => {
-                    let client = match mode {
-                        SessionMode::Local(_) => SessionClient::Local(tab.session_store.clone()),
-                        SessionMode::Remote(remote) => SessionClient::Remote(remote.peer.clone()),
-                    };
                     let host = HostContext::capture(
                         tab,
                         mode,
                         catalog.scripts[script_index].plugin.to_string(),
                         origin.context.cwd.clone(),
                     );
-                    let client = SessionSource { client, host };
+                    let client = SessionSource {
+                        peer: mode.peer.clone(),
+                        host,
+                    };
                     let mut panel = OpenPanel::new(
                         name,
                         script_index,
@@ -708,7 +707,9 @@ struct Origin {
 
 impl Origin {
     fn new(tab: &Tab) -> Self {
-        let remote = tab.remote_session_id.is_some();
+        // A conversation whose Core runs on this machine stays "local" to
+        // plugins, as it was when the terminal ran it itself.
+        let on_this_machine = tab.host.is_none() && tab.autocomplete_root.is_some();
         let session = tab
             .remote_session_id
             .clone()
@@ -716,11 +717,11 @@ impl Origin {
         let host = tab
             .host
             .as_deref()
-            .unwrap_or(if remote { "remote" } else { "local" });
+            .unwrap_or(if on_this_machine { "local" } else { "remote" });
         let cwd = tab
-            .local_resources
+            .autocomplete_root
             .as_ref()
-            .map(|resources| resources.directory.to_string_lossy().into_owned())
+            .map(|directory| directory.to_string_lossy().into_owned())
             .or_else(|| {
                 tab.app
                     .workspace_root
@@ -794,15 +795,11 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for BoundedAsyncWriter<W> {
     }
 }
 
-#[derive(Clone)]
-enum SessionClient {
-    Local(Option<SessionStore>),
-    Remote(RemotePeer),
-}
-
+/// The Core a plugin panel reads conversations from, and what its host
+/// operations may read about this terminal.
 #[derive(Clone)]
 struct SessionSource {
-    client: SessionClient,
+    peer: RemotePeer,
     host: HostContext,
 }
 
@@ -819,43 +816,17 @@ pub(crate) struct HostContext {
     pub(crate) workspace_root: Option<PathBuf>,
     pub(crate) models: Vec<String>,
     pub(crate) model: Option<String>,
-    pub(crate) local: Option<LocalHost>,
+    /// Whether the tab's Core runs on this machine and so shares its IM
+    /// accounts and adapter connections.
+    pub(crate) local: bool,
     pub(crate) im_control: Option<(ImControl, Option<PathBuf>)>,
     pub(crate) im_test: Option<ImTest>,
 }
 
-/// The parts of a local tab a plugin operation may need to reload.
-#[derive(Clone)]
-pub(crate) struct LocalHost {
-    pub(crate) workspace: PathBuf,
-    pub(crate) workspace_trusted: bool,
-    pub(crate) settings: Arc<VanoraSettings>,
-    pub(crate) manager: Arc<PluginManager>,
-    pub(crate) cli_plugins: Option<Vec<PathBuf>>,
-}
-
 impl HostContext {
     fn capture(tab: &Tab, mode: &SessionMode, plugin: String, cwd: String) -> Self {
-        let user_config_dir = tab.app.tui_plugins.user_config_dir.clone().or_else(|| {
-            let SessionMode::Local(local) = mode else {
-                return None;
-            };
-            local
-                .settings
-                .agent_user_dir
-                .parent()
-                .map(Path::to_path_buf)
-        });
-        let local = match mode {
-            SessionMode::Local(local) => Some(LocalHost {
-                workspace: local.settings.tool_dir.clone(),
-                workspace_trusted: local.settings.workspace_trusted,
-                settings: Arc::clone(&local.settings.settings),
-                manager: Arc::clone(&local.settings.plugins),
-                cli_plugins: local.cli_plugins.clone(),
-            }),
-            SessionMode::Remote(_) => None,
-        };
+        let user_config_dir = tab.app.tui_plugins.user_config_dir.clone();
+        let local = mode.local.is_some();
         let mut models = Vec::new();
         for item in &tab.app.model_autocomplete_items {
             let value = item.value.trim();
@@ -966,7 +937,9 @@ impl HostContext {
 
     async fn account_status(&self) -> Option<BTreeMap<String, String>> {
         // The daemon's account map belongs to the machine this tab runs on.
-        self.local.as_ref()?;
+        if !self.local {
+            return None;
+        }
         let (control, tool_dir) = self.im_control.as_ref()?;
         (*control)(false, tool_dir.clone()).await.ok()
     }
@@ -1039,31 +1012,20 @@ impl HostContext {
         })
         .await??;
 
-        if let Some(local) = &self.local {
-            if let Some(plugin_paths) = &local.cli_plugins {
-                let load = PluginLoadConfig {
-                    workspace: &local.workspace,
-                    user_config_dir: &directory,
-                    settings: local.settings.as_ref(),
-                    cli_plugins: plugin_paths,
-                    workspace_trusted: local.workspace_trusted,
-                    trust_project: false,
-                };
-                let _ = local.manager.reload_from_config(&load).await;
-            }
-            if changed_bindings {
-                let (control, tool_dir) = self
-                    .im_control
-                    .as_ref()
-                    .context("the local IM account control is unavailable")?;
-                (*control)(true, tool_dir.clone()).await?;
-            }
+        // The tab's Core reloads its plugins once the configuration is applied
+        // (see `SessionSource::execute`); only the IM accounts are restarted here.
+        if self.local && changed_bindings {
+            let (control, tool_dir) = self
+                .im_control
+                .as_ref()
+                .context("the local IM account control is unavailable")?;
+            (*control)(true, tool_dir.clone()).await?;
         }
         Ok(())
     }
 
     async fn test_message(&self, service: &str, text: &str) -> Value {
-        if self.local.is_none() {
+        if !self.local {
             return json!({
                 "sent": 0,
                 "reason": "test messages are only delivered from a local tab",
@@ -1180,9 +1142,7 @@ impl SessionSource {
                     .host
                     .run(Operation::PluginApply { config, bindings })
                     .await?;
-                if let SessionClient::Remote(peer) = &self.client {
-                    peer.reload_server_plugins().await?;
-                }
+                self.peer.reload_server_plugins().await?;
                 Ok(response)
             }
             Operation::TestMessage { service, text } => {
@@ -1196,43 +1156,21 @@ impl SessionSource {
                     bail!("the current session has no persisted ID");
                 }
                 let include = |id: &str| !only_current || current.as_deref() == Some(id);
-                let mut rows: Vec<Value> = match self.client {
-                    SessionClient::Local(store) => {
-                        // This blocking iterator only reads summaries. A cancelled panel stops awaiting it.
-                        let rows = tokio::task::spawn_blocking(move || {
-                            store.map(|store| store.list_sessions()).transpose()
+                let mut rows: Vec<Value> = self
+                    .peer
+                    .list_session_summaries()
+                    .await?
+                    .into_iter()
+                    .filter(|row| include(&row.session_id))
+                    .take(MAX_SESSIONS)
+                    .map(|row| {
+                        json!({
+                            "id": row.session_id,
+                            "name": row.session_name,
+                            "entryCount": row.entry_count,
                         })
-                        .await??
-                        .unwrap_or_default();
-                        rows.into_iter()
-                            .filter_map(|row| {
-                                let id = row.id.to_string();
-                                include(&id).then(|| {
-                                    json!({
-                                        "id": id,
-                                        "name": row.display_name,
-                                        "entryCount": row.entry_count,
-                                    })
-                                })
-                            })
-                            .take(MAX_SESSIONS)
-                            .collect()
-                    }
-                    SessionClient::Remote(peer) => peer
-                        .list_session_summaries()
-                        .await?
-                        .into_iter()
-                        .filter(|row| include(&row.session_id))
-                        .take(MAX_SESSIONS)
-                        .map(|row| {
-                            json!({
-                                "id": row.session_id,
-                                "name": row.session_name,
-                                "entryCount": row.entry_count,
-                            })
-                        })
-                        .collect(),
-                };
+                    })
+                    .collect();
                 if only_current {
                     Ok(rows.pop().unwrap_or_else(|| json!({"id": current})))
                 } else {
@@ -1250,31 +1188,24 @@ impl SessionSource {
     }
 
     async fn load_snapshot(self, session_id: &str) -> Result<SessionSnapshot> {
-        match self.client {
-            SessionClient::Local(store) => {
-                let store = store.context("local session store is unavailable")?;
-                let parsed: SessionId = session_id.parse().context("invalid local session ID")?;
-                Ok(tokio::task::spawn_blocking(move || store.load(parsed)).await??)
-            }
-            SessionClient::Remote(peer) => {
-                use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
+        use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 
-                let file = tokio::task::spawn_blocking(tempfile::tempfile).await??;
-                let mut writer = BoundedAsyncWriter::new(
-                    tokio::fs::File::from_std(file),
-                    MAX_REMOTE_SESSION_JSONL_BYTES,
-                );
-                peer.download_session_jsonl(session_id, &mut writer).await?;
-                let mut file = writer.into_inner();
-                file.flush().await?;
-                file.rewind().await?;
-                let std_file = file.into_std().await;
-                tokio::task::spawn_blocking(move || {
-                    Ok(SessionImport::read_jsonl(std_file)?.into_snapshot())
-                })
-                .await?
-            }
-        }
+        let file = tokio::task::spawn_blocking(tempfile::tempfile).await??;
+        let mut writer = BoundedAsyncWriter::new(
+            tokio::fs::File::from_std(file),
+            MAX_REMOTE_SESSION_JSONL_BYTES,
+        );
+        self.peer
+            .download_session_jsonl(session_id, &mut writer)
+            .await?;
+        let mut file = writer.into_inner();
+        file.flush().await?;
+        file.rewind().await?;
+        let std_file = file.into_std().await;
+        tokio::task::spawn_blocking(
+            move || Ok(SessionImport::read_jsonl(std_file)?.into_snapshot()),
+        )
+        .await?
     }
 }
 

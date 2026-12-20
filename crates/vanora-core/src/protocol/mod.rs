@@ -114,6 +114,18 @@ pub const COMMAND_SET_AUTO_COMPACTION: &str = "set_auto_compaction";
 pub const COMMAND_SET_AUTO_RETRY: &str = "set_auto_retry";
 /// Set model request image resizing for the active Core session.
 pub const COMMAND_SET_IMAGE_AUTO_RESIZE: &str = "set_image_auto_resize";
+/// Apply a saved subagent role model to the active Core session.
+pub const COMMAND_SET_SUBAGENT_ROLE_MODEL: &str = "set_subagent_role_model";
+/// Select the provider transport for the active Core session.
+pub const COMMAND_SET_TRANSPORT: &str = "set_transport";
+/// Enable or disable install-telemetry attribution for the active Core session.
+pub const COMMAND_SET_INSTALL_TELEMETRY: &str = "set_install_telemetry";
+/// Set the automatic compaction threshold for the active Core session.
+pub const COMMAND_SET_COMPACTION_TRIGGER: &str = "set_compaction_trigger";
+/// Read the subscription quota of the account the session's provider uses.
+pub const COMMAND_GET_PLAN_QUOTA: &str = "get_plan_quota";
+/// Ask the Core to title an unnamed session from its first message.
+pub const COMMAND_ENABLE_AUTOMATIC_TITLE: &str = "enable_automatic_title";
 /// The session's model request image resizing changed.
 pub const EVENT_IMAGE_AUTO_RESIZE_CHANGED: &str = "image_auto_resize_changed";
 /// Cancel a pending automatic retry without aborting the current prompt.
@@ -328,7 +340,7 @@ pub enum RpcCommand {
     SetThinkingLevel {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
-        level: RpcThinkingLevel,
+        level: RpcThinkingChoice,
     },
     SetModel {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -385,6 +397,50 @@ pub enum RpcCommand {
         enabled: bool,
         #[serde(default, rename = "saveDefault", skip_serializing_if = "is_false")]
         save_default: bool,
+    },
+    /// Use a role model the user saved for later subagents of this session.
+    /// `model` clears the role's saved model when absent. Like the other
+    /// preference commands below, it waits for an active turn to end.
+    SetSubagentRoleModel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        role: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    /// Select the transport for the session's subsequent provider requests.
+    SetTransport {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        transport: RpcTransport,
+    },
+    /// Enable or disable Vanora's install-telemetry attribution for the
+    /// session's subsequent provider requests.
+    SetInstallTelemetry {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        enabled: bool,
+    },
+    /// Set the context percentage that triggers automatic compaction, or
+    /// clear it to use the default.
+    SetCompactionTrigger {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        percent: Option<u8>,
+    },
+    /// Read the subscription quota of the account the session's provider
+    /// uses. The reply's `quota` is null when the provider reports none.
+    GetPlanQuota {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    /// Title the session from its first user message, if it has none by
+    /// then. A Core titles only sessions a client asked it to, so frontends
+    /// that never titled their conversations keep them unnamed.
+    EnableAutomaticTitle {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
     },
     AbortRetry {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -709,6 +765,12 @@ impl RpcCommand {
             | Self::SetAutoCompaction { id, .. }
             | Self::SetAutoRetry { id, .. }
             | Self::SetImageAutoResize { id, .. }
+            | Self::SetSubagentRoleModel { id, .. }
+            | Self::SetTransport { id, .. }
+            | Self::SetInstallTelemetry { id, .. }
+            | Self::SetCompactionTrigger { id, .. }
+            | Self::GetPlanQuota { id }
+            | Self::EnableAutomaticTitle { id }
             | Self::AbortRetry { id }
             | Self::ReplyInteraction { id, .. }
             | Self::Bash { id, .. }
@@ -761,6 +823,17 @@ pub enum RpcQueueMode {
     OneAtATime,
 }
 
+/// Provider transports a session can prefer, spelled like the `transport`
+/// setting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RpcTransport {
+    Sse,
+    Websocket,
+    WebsocketCached,
+    Auto,
+}
+
 /// Thinking level accepted by `set_thinking_level` and returned by `get_state`.
 ///
 /// `persistent` is a separate selection rather than a step in the reasoning
@@ -777,6 +850,28 @@ pub enum RpcThinkingLevel {
     Xhigh,
     Max,
     Persistent,
+}
+
+/// The thinking level `set_thinking_level` selects: a level, or `"default"`
+/// for the model's own, which follows the model when it changes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RpcThinkingChoice {
+    Level(RpcThinkingLevel),
+    ModelDefault(ModelDefaultThinking),
+}
+
+/// The `"default"` thinking level of [`RpcThinkingChoice`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelDefaultThinking {
+    Default,
+}
+
+impl From<RpcThinkingLevel> for RpcThinkingChoice {
+    fn from(level: RpcThinkingLevel) -> Self {
+        Self::Level(level)
+    }
 }
 
 /// Direction used by `cycle_model` to walk the ordered model list.
@@ -1041,6 +1136,10 @@ pub struct SessionListItem {
     /// Time this session was archived, in milliseconds since the Unix epoch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at_ms: Option<u64>,
+    /// The session's working directory on the Core's host, which a client on
+    /// that host uses to scope its session picker to the current folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 /// The host-rendered sandbox report for an attached workspace.
@@ -1799,6 +1898,8 @@ pub enum RpcStdioInput {
 pub enum RpcWebSocketInput {
     Request(RpcRequestEnvelope),
     Record(RpcInputRecord),
+    /// A side question, answered only to the connection that asks.
+    SideQuestion(SideQuestionControlRequest),
 }
 
 pub const COMMAND_BROWSER_START: &str = "browser_start";
@@ -1928,6 +2029,14 @@ pub struct InteractionRequestMessage {
         skip_serializing_if = "Option::is_none"
     )]
     pub submission_ref: Option<String>,
+    /// The provider tool call that asked, when one did, so a client can show
+    /// the request with that call.
+    #[serde(
+        rename = "toolCallId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tool_call_id: Option<String>,
 }
 
 /// Notification that an interaction request has been answered or closed.
@@ -2375,6 +2484,7 @@ mod tests {
         );
 
         let attributed = InteractionRequestMessage {
+            tool_call_id: None,
             submission_ref: Some("submission-1".to_owned()),
             ..request
         };
@@ -2566,7 +2676,7 @@ mod tests {
         assert!(commands::is_known_stdio_record_type("browser_start"));
         assert!(commands::is_known_stdio_record_type("ask_side_question"));
         assert!(!commands::is_known_websocket_record_type("browser_start"));
-        assert!(!commands::is_known_websocket_record_type(
+        assert!(commands::is_known_websocket_record_type(
             "ask_side_question"
         ));
         assert!(commands::is_known_websocket_record_type("get_html_preview"));

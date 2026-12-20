@@ -10,6 +10,7 @@ use crate::client::relay::{
     RelayPairingRequest, RelayPendingDevice,
 };
 use crate::client::{LanInvitation, LanPairingCode};
+use crate::remote::relay::TaskReports;
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Query, State},
@@ -38,6 +39,8 @@ pub(super) fn routes(router: Router<ServerState>) -> Router<ServerState> {
 #[derive(Default)]
 pub(super) struct RelayPairing {
     pub(super) host: Mutex<Option<Arc<RelayHost>>>,
+    /// Settled tasks for the account's other devices, shared with the session workers.
+    pub(super) reports: Arc<TaskReports>,
     pub(super) connecting: tokio::sync::Mutex<()>,
     pub(super) retiring: Mutex<Option<tokio::sync::watch::Receiver<()>>>,
     pub(super) active: Mutex<Option<ActiveInvitation>>,
@@ -105,11 +108,12 @@ async fn invite(
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     let code =
         LanPairingCode::parse(&invitation.code).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // The Relay invitation names the Core's own listener; its private
+    // addresses, when it has any, let a nearby device connect directly.
     let addresses = discovery
-        .lan_ips
-        .iter()
-        .skip(1)
-        .map(|ip| std::net::SocketAddr::new(*ip, discovery.address.port()));
+        .lan_addresses()
+        .into_iter()
+        .filter(|address| *address != discovery.address);
     let registration = code
         .registration(&lan, addresses)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;

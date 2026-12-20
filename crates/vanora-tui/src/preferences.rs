@@ -379,7 +379,7 @@ pub(crate) struct TuiPreferences {
     pub(crate) fullscreen_exit_output: FullscreenExitOutput,
     /// `defaultProjectTrust`: ask, trust, or decline project plugins before startup.
     pub(crate) default_project_trust: ProjectTrustMode,
-    /// Only the user's settings may supply permissions for new local sessions.
+    /// Only the user's settings may supply permissions for new sessions on this machine.
     pub(crate) default_permissions: Option<PermissionPreset>,
     /// `markdown.mermaid`: render supported mermaid fences as diagrams, or keep them as code.
     pub(crate) markdown_mermaid: MarkdownMermaidMode,
@@ -1054,12 +1054,6 @@ pub(crate) fn set_image_width_cells(value: usize) -> Result<()> {
             preferences.image_width_cells = value;
         },
     )
-}
-
-pub(crate) fn set_auto_resize_images(value: bool) -> Result<()> {
-    persist_nested(&[IMAGES, AUTO_RESIZE], json!(value), |preferences| {
-        preferences.auto_resize_images = value;
-    })
 }
 
 pub(crate) fn set_block_images(value: bool) -> Result<()> {

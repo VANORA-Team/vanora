@@ -37,6 +37,7 @@ use crate::server::{ServerState, SessionHttpError, authenticate};
 use crate::server::http::attach_http_session;
 use crate::server::rpc_ledger::{enqueue_socket_request, resolve_socket_reply};
 use crate::server::session_worker::{is_host_coordination_reply, wait_for_worker_shutdown};
+use crate::server::side_questions::ConnectionSideQuestions;
 
 use futures_util::{SinkExt, StreamExt};
 
@@ -55,6 +56,13 @@ struct SocketRpcRequest {
     record: RpcInputRecord,
     request_id: Option<String>,
     isolated: bool,
+}
+
+/// One record a connection sends to its dispatcher, in arrival order.
+enum SocketInput {
+    Rpc(SocketRpcRequest),
+    /// Answered by the connection itself; see [`ConnectionSideQuestions`].
+    SideQuestion(crate::protocol::SideQuestionControlRequest),
 }
 
 struct SocketDispatchAccess {
@@ -77,6 +85,15 @@ pub(crate) struct SessionWebSocketQuery {
     host_coordination: bool,
     #[serde(default, rename = "participantName")]
     participant_name: Option<String>,
+    /// Also send Vanora's extensions to the Pi stream: runtime warnings and
+    /// edit previews. A headless run asks for them to report what the agent
+    /// reports when it runs in the run's own process.
+    #[serde(default, rename = "vanoraExtensions")]
+    vanora_extensions: bool,
+    /// Encode messages and session entries in replies the way Pi's JSONL
+    /// RPC does, for `vanora --mode rpc`, instead of Vanora's WebSocket form.
+    #[serde(default, rename = "piHistory")]
+    pi_history: bool,
 }
 
 struct HostCoordinationLease(HostCoordinationTicket);
@@ -676,6 +693,12 @@ async fn websocket_connection(
     let (mut socket_sender, mut socket_receiver) = socket.split();
     let writer_revoked = Arc::clone(&connection_revoked);
     let writer_coordinator = host_coordination.cloned();
+    let writer_extensions = options.vanora_extensions;
+    let history_format = if options.pi_history {
+        crate::runtime::session_rpc::SessionHistoryFormat::PiJsonl
+    } else {
+        crate::runtime::session_rpc::SessionHistoryFormat::VanoraWebSocket
+    };
     let mut writer_session_id = session.session_id();
     let mut writer_task = tokio::spawn(async move {
         loop {
@@ -703,6 +726,16 @@ async fn websocket_connection(
                                 && !writer_coordinator
                                     .as_ref()
                                     .is_some_and(HostCoordinationTicket::is_active) =>
+                        {
+                            continue;
+                        }
+                        // Warnings and edit previews reach only clients that
+                        // asked for Vanora's extensions to the Pi stream.
+                        SessionOutput::Record(RpcOutputRecord::Event(event))
+                            if !writer_extensions
+                                && crate::runtime::pi_events::is_vanora_extension_record(
+                                    &event,
+                                ) =>
                         {
                             continue;
                         }
@@ -744,7 +777,7 @@ async fn websocket_connection(
         }
     });
 
-    let (requests, request_receiver) = mpsc::channel::<SocketRpcRequest>(SOCKET_INBOUND_CAPACITY);
+    let (requests, request_receiver) = mpsc::channel::<SocketInput>(SOCKET_INBOUND_CAPACITY);
     let paired_input_store =
         matches!(principal, AuthenticatedPrincipal::Paired(_)).then(|| Arc::clone(&grants));
     let dispatch_task = tokio::spawn(dispatch_requests(
@@ -761,6 +794,7 @@ async fn websocket_connection(
             auth: WorkerRequestAuth {
                 author: Some(author),
                 is_owner,
+                history_format,
             },
             participant_lease,
         },
@@ -833,6 +867,33 @@ async fn websocket_connection(
                                         envelope.request_type == RpcRequestType::IsolatedPrompt,
                                     ),
                                     RpcWebSocketInput::Record(record) => (record, None, false),
+                                    RpcWebSocketInput::SideQuestion(request) => {
+                                        // A side question asks the model with the whole
+                                        // conversation, like a prompt that writes nothing,
+                                        // so guests who cannot prompt cannot ask one.
+                                        let allowed = match &principal {
+                                            AuthenticatedPrincipal::Owner
+                                            | AuthenticatedPrincipal::Paired(_) => true,
+                                            AuthenticatedPrincipal::Grant { grant, .. } => {
+                                                grant.permission == SessionGrantPermission::Full
+                                            }
+                                        };
+                                        if !allowed {
+                                            let response = RpcOutputRecord::Response(RpcResponse::failure(
+                                                request.id().map(str::to_owned),
+                                                request.command_name(),
+                                                "permission denied: grant does not allow side questions",
+                                            ));
+                                            if outbound.send(SocketOutput::Record(response)).await.is_err() {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        if requests.send(SocketInput::SideQuestion(request)).await.is_err() {
+                                            break;
+                                        }
+                                        continue;
+                                    }
                                 };
                                 if isolated && !matches!(&record, RpcInputRecord::Command(RpcCommand::Prompt { .. })) {
                                     let (id, command) = rpc_correlation(&record);
@@ -887,7 +948,7 @@ async fn websocket_connection(
                                         } else {
                                             request_id
                                         };
-                                        if requests.send(SocketRpcRequest { record, request_id, isolated }).await.is_err() {
+                                        if requests.send(SocketInput::Rpc(SocketRpcRequest { record, request_id, isolated })).await.is_err() {
                                             break;
                                         }
                                     }
@@ -1037,7 +1098,7 @@ async fn switch_websocket_session(
 }
 
 async fn dispatch_requests(
-    mut requests: mpsc::Receiver<SocketRpcRequest>,
+    mut requests: mpsc::Receiver<SocketInput>,
     mut session: SessionHandle,
     outbound: mpsc::Sender<SocketOutput>,
     sessions: SessionManager,
@@ -1053,6 +1114,7 @@ async fn dispatch_requests(
         mut participant_lease,
     } = access;
     let mut replies = FuturesUnordered::new();
+    let mut side_questions = ConnectionSideQuestions::default();
     loop {
         let input = tokio::select! {
             biased;
@@ -1066,6 +1128,15 @@ async fn dispatch_requests(
         };
         let Some(input) = input else {
             return;
+        };
+        let input = match input {
+            SocketInput::Rpc(input) => input,
+            SocketInput::SideQuestion(request) => {
+                if !side_questions.handle(request, &session, &outbound).await {
+                    return;
+                }
+                continue;
+            }
         };
         let SocketRpcRequest {
             record,
@@ -1086,12 +1157,17 @@ async fn dispatch_requests(
             }
             continue;
         }
-        let switches_session = matches!(
-            &record,
-            RpcInputRecord::Command(
-                RpcCommand::NewSession { .. } | RpcCommand::Fork { .. } | RpcCommand::Clone { .. }
-            )
-        );
+        // A session its embedder registered replaces the conversation in its
+        // worker instead, the way `vanora --mode rpc` does.
+        let switches_session = !session.in_place_sessions
+            && matches!(
+                &record,
+                RpcInputRecord::Command(
+                    RpcCommand::NewSession { .. }
+                        | RpcCommand::Fork { .. }
+                        | RpcCommand::Clone { .. }
+                )
+            );
         if switches_session && host_coordination.is_some() {
             let (id, command) = rpc_correlation(&record);
             let response = RpcOutputRecord::Response(RpcResponse::failure(
@@ -1129,7 +1205,9 @@ async fn dispatch_requests(
                 }
             }
         }
-        if let RpcInputRecord::Command(RpcCommand::NewSession { id, parent_session }) = &record {
+        if !session.in_place_sessions
+            && let RpcInputRecord::Command(RpcCommand::NewSession { id, parent_session }) = &record
+        {
             let id = id.clone();
             let parent_session = parent_session.clone();
             let prepare_result =
@@ -1305,6 +1383,7 @@ async fn dispatch_requests(
             continue;
         }
         let fork_result = match &record {
+            _ if session.in_place_sessions => None,
             RpcInputRecord::Command(RpcCommand::Fork { entry_id, .. }) => {
                 let result = match entry_id.parse::<EntryId>() {
                     Ok(entry_id) => sessions

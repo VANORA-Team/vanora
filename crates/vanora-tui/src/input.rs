@@ -1291,67 +1291,11 @@ pub(crate) fn remote_model_catalog(
     catalog
 }
 
-pub(crate) fn prompt_resource_autocomplete_items<'a>(
-    templates: impl Iterator<Item = &'a PromptTemplateCommand>,
-    skills: impl Iterator<Item = &'a Skill>,
-    include_skill_commands: bool,
-) -> Vec<PromptAutocompleteItem> {
-    let templates = templates.map(|command| {
-        let description = match command.argument_hint.as_deref() {
-            Some(hint) if !hint.is_empty() && !command.description.is_empty() => {
-                format!("{hint} · {}", command.description)
-            }
-            Some(hint) if !hint.is_empty() => hint.to_owned(),
-            _ if !command.description.is_empty() => command.description.clone(),
-            _ => "Prompt template".to_owned(),
-        };
-        PromptAutocompleteItem {
-            value: command.name.clone(),
-            label: format!("/{}", command.name),
-            description,
-            ..Default::default()
-        }
-    });
-    let skills = skills
-        .filter(|_| include_skill_commands)
-        .map(|skill| PromptAutocompleteItem {
-            value: format!("skill:{}", skill.name),
-            label: format!("/skill:{}", skill.name),
-            description: if skill.description.is_empty() {
-                "Skill".to_owned()
-            } else {
-                skill.description.clone()
-            },
-            ..Default::default()
-        });
-    templates.chain(skills).collect()
-}
-
-pub(crate) fn plugin_prompt_autocomplete_items<'a>(
-    commands: impl Iterator<Item = &'a PluginCommandSpec>,
-) -> Vec<PromptAutocompleteItem> {
-    commands
-        .map(|command| {
-            let description = match command.argument_hint.as_deref() {
-                Some(hint) if !hint.is_empty() && !command.description.is_empty() => {
-                    format!("{hint} · {}", command.description)
-                }
-                Some(hint) if !hint.is_empty() => hint.to_owned(),
-                _ if !command.description.is_empty() => command.description.clone(),
-                _ => "Plugin command".to_owned(),
-            };
-            PromptAutocompleteItem {
-                value: command.name.clone(),
-                label: format!("/{}", command.name),
-                description,
-                ..Default::default()
-            }
-        })
-        .collect()
-}
-
+/// The Core's prompt templates and skills as autocomplete items. Skills are
+/// left out while the user turned skill commands off.
 pub(crate) fn prompt_resource_commands_from_rpc_metadata(
     data: &Value,
+    include_skills: bool,
 ) -> Vec<PromptAutocompleteItem> {
     data.get("commands")
         .and_then(Value::as_array)
@@ -1367,22 +1311,32 @@ pub(crate) fn prompt_resource_commands_from_rpc_metadata(
                         .get("source")
                         .and_then(Value::as_str)
                         .unwrap_or("prompt");
+                    if source == "skill" && !include_skills {
+                        return None;
+                    }
                     let description = command
                         .get("description")
                         .and_then(Value::as_str)
                         .unwrap_or_default();
+                    let hint = command
+                        .get("argumentHint")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
                     let fallback = match source {
                         "skill" => "Skill",
+                        "plugin" => "Plugin command",
                         _ => "Prompt template",
+                    };
+                    let description = match (hint.is_empty(), description.is_empty()) {
+                        (false, false) => format!("{hint} · {description}"),
+                        (false, true) => hint.to_owned(),
+                        (true, false) => description.to_owned(),
+                        (true, true) => fallback.to_owned(),
                     };
                     Some(PromptAutocompleteItem {
                         value: name.to_owned(),
                         label: format!("/{name}"),
-                        description: if description.is_empty() {
-                            fallback.to_owned()
-                        } else {
-                            description.to_owned()
-                        },
+                        description,
                         ..Default::default()
                     })
                 })
@@ -3424,22 +3378,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                     app.trust_picker = Some(picker);
                     return Action::None;
                 }
-                if app.remote_access.is_some() {
-                    app.scroll_from_bottom = 0;
-                    return Action::SaveRemoteProjectPluginTrust(picker.update());
-                }
-                match picker.save(&theme::settings_path()) {
-                    Ok(status) => app.status = status,
-                    Err(error) => {
-                        app.status = format!(
-                            "Could not save project trust: {}",
-                            sanitize_terminal_text(&format!("{error:#}"))
-                        );
-                        app.trust_picker = Some(picker);
-                    }
-                }
                 app.scroll_from_bottom = 0;
-                return Action::None;
+                return Action::SaveRemoteProjectPluginTrust(picker.update());
             }
             KeyCode::Esc | KeyCode::Char('q') => {
                 app.status = "Project trust unchanged".to_owned();
@@ -5857,30 +5797,25 @@ mod modal_ctrl_c_and_paste_tests {
             remote_workspace: None,
             session_id: None,
             remote_session_id: None,
-            session_reader: None,
-            session_name_control: None,
-            session_store: None,
             autocomplete_root: None,
             git_branch: None,
-            local_resources: None,
             prompt_tx: Some(prompt_tx),
             queue_tx,
             dequeue_tx,
             setting_tx,
             cancel_tx,
-            bash_control: BashControlHandle::default(),
-            queue_control: None,
             remote_interaction_tx: None,
             worker: None,
             interaction_worker: None,
         };
-        let mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+        let mode = RemoteSessionMode {
             host: None,
             peer: RemotePeer::new("http://127.0.0.1:1", "test-owner").unwrap(),
             access: RemoteAccess::Owner,
             model_catalog: Default::default(),
             keymap: keymap::KeymapCell::default(),
-        }));
+            local: None,
+        };
         let mut hosts = hosts::Hosts::new(BTreeMap::new(), &tab, mode);
         let mut tabs = vec![tab];
         let mut active_tab = 0;
@@ -5919,9 +5854,9 @@ mod modal_ctrl_c_and_paste_tests {
         assert!(matches!(handle_key(&mut app, ctrl_v, 80), Action::None));
         assert_eq!(clipboard_paste_target(&app), None);
 
-        // Move into provider search by handling /logout (opens Phase::Providers).
+        // Move into provider search, which `/logout` opens once the Core answers.
         app.login = None;
-        assert!(login::handle_login_command(&mut app, "/logout"));
+        login::open_test_provider_panel(&mut app);
         assert!(!login::handle_key(
             &mut app,
             ctrl_v,

@@ -915,80 +915,6 @@ pub(crate) fn session_tree_state_from_values(
     Ok(finish_session_tree_state(nodes, roots, leaf_id))
 }
 
-/// Build the tree view of a local session from its flat entries, in append
-/// order, without the nested projection: a linear session nests as deep as it
-/// is long. The result matches [`session_tree_state_from_values`] over
-/// `nested_tree(SessionTreeOrder::Append, ..)` of the same snapshot.
-pub(crate) fn session_tree_state_from_entries(
-    entries: &[Value],
-    labels: &HashMap<String, vanora_core::runtime::SessionEntryLabel>,
-    leaf_id: Option<&str>,
-) -> Result<SessionTreeState, String> {
-    let mut tool_calls = HashMap::new();
-    for entry in entries {
-        collect_entry_tool_calls(entry, &mut tool_calls);
-    }
-    let mut index_by_id = HashMap::with_capacity(entries.len());
-    for (index, entry) in entries.iter().enumerate() {
-        if let Some(id) = entry.get("id").and_then(Value::as_str) {
-            index_by_id.insert(id, index);
-        }
-    }
-    // Place each entry like the nested projection does: under an earlier
-    // entry named by `parent_id`, else as a root. Entries whose ID does not
-    // parse are left out with everything below them.
-    let mut placed_ids = Vec::<Option<EntryId>>::with_capacity(entries.len());
-    let mut nodes = HashMap::with_capacity(entries.len());
-    let mut roots = Vec::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let raw_id = entry.get("id").and_then(Value::as_str);
-        let structural_parent = entry
-            .get("parent_id")
-            .and_then(Value::as_str)
-            .filter(|parent| Some(*parent) != raw_id)
-            .and_then(|parent| index_by_id.get(parent).copied())
-            .filter(|parent| *parent < index);
-        let placed = match (
-            raw_id.and_then(|id| id.parse::<EntryId>().ok()),
-            structural_parent,
-        ) {
-            (Some(id), Some(parent)) => placed_ids[parent].map(|parent| (id, Some(parent))),
-            (Some(id), None) => Some((id, None)),
-            (None, _) => None,
-        };
-        placed_ids.push(placed.map(|(id, _)| id));
-        let Some((id, structural_parent)) = placed else {
-            continue;
-        };
-        let label = raw_id.and_then(|id| labels.get(id));
-        let label_timestamp =
-            label.and_then(|label| vanora_core::runtime::pi_iso_timestamp(label.timestamp_ms));
-        let parent_id = session_tree_remote_parent_id(entry).or(structural_parent);
-        nodes.insert(
-            id,
-            session_tree_node(
-                entry,
-                label.map(|label| label.label.as_str()),
-                label_timestamp,
-                parent_id,
-                &tool_calls,
-            ),
-        );
-        match structural_parent {
-            Some(parent) => {
-                if let Some(parent) = nodes.get_mut(&parent) {
-                    parent.children.push(id);
-                }
-            }
-            None => roots.push(id),
-        }
-    }
-    if nodes.is_empty() {
-        return Err("session has no readable entries".to_owned());
-    }
-    Ok(finish_session_tree_state(nodes, roots, leaf_id))
-}
-
 /// Mark the path to the leaf and order each branch with that path first.
 fn finish_session_tree_state(
     mut nodes: HashMap<EntryId, SessionTreeNode>,
@@ -1151,62 +1077,15 @@ pub(crate) fn session_tree_unfold_or_down(picker: &mut BranchPicker) {
     }
 }
 
-pub(crate) fn request_branch_tree(
-    app: &mut App,
-    tab_id: usize,
-    reader: Option<SessionReadHandle>,
-    session_id: Option<SessionId>,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
-) {
-    let (Some(reader), Some(session_id)) = (reader, session_id) else {
-        app.status = "Session tree is available for local tabs".to_owned();
-        return;
-    };
-    // The reader parses the whole session file, so the load runs off the event loop and
-    // the picker is built from the snapshot the reply carries.
-    app.status = "Loading session tree…".to_owned();
-    let event_tx = event_tx.clone();
-    tokio::spawn(async move {
-        let loaded = tokio::task::spawn_blocking(move || reader.load_flat()).await;
-        let snapshot = match loaded {
-            Ok(Ok(snapshot)) => Ok(snapshot),
-            Ok(Err(error)) => Err(format!("Could not load session: {error:#}")),
-            Err(error) => Err(format!("session reader task failed: {error}")),
-        };
-        let _ = event_tx.send((
-            tab_id,
-            UiEvent::LocalTreeLoaded {
-                session_id,
-                snapshot,
-            },
-        ));
-    });
-}
-
-pub(crate) fn install_branch_tree(
-    app: &mut App,
-    session_id: SessionId,
-    snapshot: std::result::Result<vanora_core::runtime::SessionReadSnapshot, String>,
-) {
-    let snapshot = match snapshot {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            app.status = error;
-            return;
-        }
-    };
-    if snapshot.entries.is_empty() {
-        app.status = "No session entries to show".to_owned();
-        return;
-    }
-    let mut tree = match session_tree_state_from_entries(
-        &snapshot.entries,
-        &snapshot.labels,
-        snapshot.active_leaf.as_deref(),
-    ) {
+/// Open the tree picker on the session tree the Core sent.
+pub(crate) fn install_session_tree(app: &mut App, tree: &[Value], leaf_id: Option<&str>) {
+    let mut tree = match session_tree_state_from_values(tree, leaf_id) {
         Ok(tree) => tree,
         Err(error) => {
-            app.status = format!("Could not read session tree: {error}");
+            app.status = format!(
+                "Could not read the session tree: {}",
+                sanitize_terminal_text(&error)
+            );
             return;
         }
     };
@@ -1220,7 +1099,7 @@ pub(crate) fn install_branch_tree(
         .unwrap_or(items.len().saturating_sub(1));
     let last_selected = items.get(selected).and_then(|item| item.entry_id);
     app.branch_picker = Some(BranchPicker {
-        session_id,
+        session_id: SessionId::new(),
         kind: BranchPickerKind::Tree,
         items,
         selected,
@@ -1230,15 +1109,9 @@ pub(crate) fn install_branch_tree(
     app.status = "Session tree".to_owned();
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_tui_tree_command(
     app: &mut App,
-    tab_id: usize,
-    reader: Option<&SessionReadHandle>,
-    session_id: Option<SessionId>,
-    remote: bool,
     setting_tx: &mpsc::UnboundedSender<SessionSettingRequest>,
-    event_tx: &mpsc::UnboundedSender<(usize, UiEvent)>,
     prompt: &str,
 ) -> bool {
     let trimmed = prompt.trim();
@@ -1248,14 +1121,10 @@ pub(crate) fn handle_tui_tree_command(
     if !argument.is_empty() && !argument.chars().next().is_some_and(char::is_whitespace) {
         return false;
     }
-    if remote {
-        if setting_tx.send(SessionSettingRequest::LoadTree).is_ok() {
-            app.status = "Loading remote session tree…".to_owned();
-        } else {
-            app.status = "Remote session unavailable · tree was not requested".to_owned();
-        }
+    if setting_tx.send(SessionSettingRequest::LoadTree).is_ok() {
+        app.status = "Loading session tree…".to_owned();
     } else {
-        request_branch_tree(app, tab_id, reader.cloned(), session_id, event_tx);
+        app.status = "Session unavailable · tree was not requested".to_owned();
     }
     clear_submitted_command(app, prompt);
     true
@@ -1281,35 +1150,17 @@ mod tests {
         let errored = id(1);
         let aborted = id(2);
         let normal = id(3);
-        let snapshot = vanora_core::runtime::SessionReadSnapshot {
-            session_id: None,
-            session_name: None,
-            message_count: 3,
-            stats: Default::default(),
-            model: None,
-            thinking_selection: vanora_core::runtime::ThinkingSelection::Unspecified,
-            auto_compaction_enabled: false,
-            auto_retry_enabled: false,
-            goal: Value::Null,
-            todos: Value::Null,
-            plan: Value::Null,
-            messages: Vec::new(),
-            fork_messages: Vec::new(),
-            entries: vec![
-                assistant(&errored, "error"),
-                assistant(&aborted, "aborted"),
-                assistant(&normal, "tool_use"),
-            ],
-            labels: HashMap::new(),
-            active_leaf: None,
-            last_assistant_text: None,
-        };
+        let tree = vec![
+            assistant(&errored, "error"),
+            assistant(&aborted, "aborted"),
+            assistant(&normal, "tool_use"),
+        ];
         let mut app = App::new("test", None, "model", String::new(), None);
-        install_branch_tree(
-            &mut app,
-            vanora_core::runtime::SessionId::new(),
-            Ok(snapshot),
-        );
+        app.handle_worker_event(UiEvent::RemoteTreeLoaded {
+            tree,
+            leaf_id: None,
+            error: None,
+        });
 
         let picker = app.branch_picker.as_ref().expect("branch picker");
         let tree = picker.tree.as_ref().expect("session tree");

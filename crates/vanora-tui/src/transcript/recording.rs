@@ -832,21 +832,6 @@ impl Transcript {
         }
     }
 
-    /// Replace the conversation, keeping the transcript rendering settings.
-    pub(crate) fn replace_history_after_header(&mut self, mut history: Transcript) {
-        let image_previews_enabled = self.image_previews_enabled;
-        let image_width_cells = self.image_width_cells;
-        if !image_previews_enabled {
-            history.clear_image_previews();
-        }
-        *self = history;
-        self.image_previews_enabled = image_previews_enabled;
-        self.image_width_cells = image_width_cells;
-        self.stream_notices.clear();
-        self.drop_render_cache();
-        self.rebuild_tool_order();
-    }
-
     pub(crate) fn merge_history_after_header(&mut self, history: Transcript) {
         self.merge_history_after_header_at(history, None);
     }
@@ -871,6 +856,21 @@ impl Transcript {
         if !self.image_previews_enabled {
             history.clear_image_previews();
         }
+        // A tab that opens a running conversation reads the run's replay and the saved history
+        // separately, so the replay can already have started a tool that a saved message called.
+        // That card holds the call's live state: move it to the call's place in the history
+        // instead of showing the call twice. Any text still streaming follows these cards, so
+        // the caller's offset shift by the net length change stays right.
+        let mut replayed = HashMap::new();
+        for (call_id, old_id) in &history.call_detail_ids {
+            if let Some(&live_id) = self.call_detail_ids.get(call_id) {
+                replayed.insert(*old_id, live_id);
+                let marker = format!("{}\n", tool_detail_marker(live_id));
+                if let Some(at) = self.text.find(&marker) {
+                    self.text.replace_range(at..at + marker.len(), "");
+                }
+            }
+        }
         let insert_at = self.history_insert_offset();
         let history_image_preview_count = history.image_preview_count;
         let raster_offset = self.image_rasters.len();
@@ -889,6 +889,10 @@ impl Transcript {
         }
         let mut detail_ids = HashMap::new();
         for (old_id, detail) in history.tool_details {
+            if let Some(&live_id) = replayed.get(&old_id) {
+                detail_ids.insert(old_id, live_id);
+                continue;
+            }
             self.next_detail_id = self.next_detail_id.saturating_add(1).max(1);
             let new_id = self.next_detail_id;
             detail_ids.insert(old_id, new_id);

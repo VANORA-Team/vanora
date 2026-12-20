@@ -446,15 +446,7 @@ impl App {
         let mut deferred = false;
         if let Some(request) = self.pending_interactions.pop_front() {
             deferred = request.is_deferred();
-            match request.respond(response) {
-                Ok(reply) => remote_reply = reply,
-                Err(error) => {
-                    self.transcript.push_str(&format!(
-                        "\n[interaction error] {}\n",
-                        sanitize_terminal_text(&format!("{error:#}"))
-                    ));
-                }
-            }
+            remote_reply = Some(request.respond(response));
         }
         self.reset_interaction_input();
         let idle = self.working_since.is_none()
@@ -503,30 +495,13 @@ impl App {
 
     pub(crate) fn finish_turn_interactions(&mut self) {
         self.host_tasks.finish_proposal();
-        let keep = |request: &UiInteractionRequest| {
-            request.is_deferred()
-                || request.remote_id().is_some()
-                || (request.is_background() && request.is_pending())
-        };
-        let keep_draft = self.current_interaction().is_some_and(keep);
-        let mut pending = std::mem::take(&mut self.pending_interactions);
-        while let Some(request) = pending.pop_front() {
-            if keep(&request) {
-                self.pending_interactions.push_back(request);
-            } else {
-                deny_or_drop_interaction(request);
-            }
-        }
-        if !keep_draft {
-            self.reset_interaction_input();
-        }
     }
 
+    /// Drop what the tab shows of the Core's open requests; the Core keeps them, and they
+    /// come back when this tab attaches again.
     pub(crate) fn abandon_interactions(&mut self) {
         self.host_tasks.finish_proposal();
-        while let Some(request) = self.pending_interactions.pop_front() {
-            deny_or_drop_interaction(request);
-        }
+        self.pending_interactions.clear();
         self.reset_interaction_input();
         self.stashed_ask_forms.clear();
     }
@@ -716,24 +691,11 @@ impl App {
 
     pub(crate) fn resolve_remote_interaction(&mut self, id: u64) {
         self.host_tasks
-            .withdraw_proposal(host_tasks::ProposalId::Remote(id));
+            .withdraw_proposal(host_tasks::ProposalId(id));
         let Some(index) = self
             .pending_interactions
             .iter()
-            .position(|request| request.remote_id() == Some(id))
-        else {
-            return;
-        };
-        self.remove_pending_interaction(index);
-    }
-
-    pub(crate) fn resolve_local_interaction(&mut self, id: u64) {
-        self.host_tasks
-            .withdraw_proposal(host_tasks::ProposalId::Local(id));
-        let Some(index) = self
-            .pending_interactions
-            .iter()
-            .position(|request| request.local_id() == Some(id))
+            .position(|request| request.id() == id)
         else {
             return;
         };

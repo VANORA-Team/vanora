@@ -12,18 +12,13 @@ use super::*;
 use vanora_core::runtime::{AskAnswer, AskQuestion};
 
 /// The interaction a form belongs to.
+/// The Core's ID of the request a question belongs to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum InteractionKey {
-    Local(u64),
-    Remote(u64),
-}
+pub(crate) struct InteractionKey(pub(crate) u64);
 
 impl UiInteractionRequest {
     pub(crate) fn key(&self) -> InteractionKey {
-        match (self.local_id(), self.remote_id()) {
-            (Some(id), _) => InteractionKey::Local(id),
-            (None, id) => InteractionKey::Remote(id.unwrap_or_default()),
-        }
+        InteractionKey(self.id())
     }
 }
 

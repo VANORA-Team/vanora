@@ -26,14 +26,13 @@ fn app_with_answers(questions: &[&str], text: &str) -> App {
 }
 
 #[test]
-fn btw_needs_a_question_and_a_ready_session() {
+fn btw_needs_a_question_and_asks_the_core() {
     let mut app = test_app();
-    let (setting_tx, _setting_rx) = mpsc::unbounded_channel();
-    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
 
     app.set_prompt("/btw".to_owned());
     assert!(
-        !handle_tui_btw_command(&mut app, 1, &setting_tx, &event_tx, "/btw", "  "),
+        !handle_tui_btw_command(&mut app, &setting_tx, "/btw", "  "),
         "with no question asked yet the dispatcher names what /btw takes"
     );
     assert_eq!(app.prompt, "/btw");
@@ -41,32 +40,33 @@ fn btw_needs_a_question_and_a_ready_session() {
     app.set_prompt("/btw why?".to_owned());
     assert!(handle_tui_btw_command(
         &mut app,
-        1,
         &setting_tx,
-        &event_tx,
         "/btw why?",
         "why?"
     ));
-    assert_eq!(
-        app.status,
-        "/btw is not ready yet: the session is still starting"
-    );
-    assert!(app.side_questions.is_empty());
+    let Ok(SessionSettingRequest::AskSideQuestion { question, .. }) = setting_rx.try_recv() else {
+        panic!("the question goes to the Core");
+    };
+    assert_eq!(question, "why?");
+    assert_eq!(app.side_questions.len(), 1);
     assert!(app.prompt.is_empty(), "the command leaves the editor");
 }
 
 #[tokio::test]
-async fn a_remote_session_does_not_offer_btw() {
+async fn a_core_session_answers_btw_while_its_run_goes_on() {
     let mut tabs = [test_tab(1)];
     tabs[0].app.state = RunState::Running;
     tabs[0].app.remote_access = Some(RemoteAccess::Owner);
-    let mut mode = SessionMode::Remote(Box::new(RemoteSessionMode {
+    let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
+    tabs[0].setting_tx = setting_tx;
+    let mut mode = RemoteSessionMode {
         host: None,
         peer: RemotePeer::new("http://127.0.0.1:1", "test").unwrap(),
         access: RemoteAccess::Owner,
         model_catalog: Default::default(),
         keymap: keymap::KeymapCell::new(None),
-    }));
+        local: None,
+    };
     let (event_tx, _) = mpsc::unbounded_channel();
     let mut sync_id = 1;
     tabs[0].app.set_prompt("/btw why?".to_owned());
@@ -78,8 +78,11 @@ async fn a_remote_session_does_not_offer_btw() {
         next_tab_id: &mut 2,
         next_agent_setting_sync_id: &mut sync_id,
     });
-    assert_eq!(outcome, SubmissionOutcome::Blocked);
-    assert_eq!(tabs[0].app.status, "/btw is available in local sessions");
+    assert_eq!(outcome, SubmissionOutcome::Handled);
+    assert!(matches!(
+        setting_rx.try_recv(),
+        Ok(SessionSettingRequest::AskSideQuestion { .. })
+    ));
 }
 
 #[test]
@@ -191,17 +194,9 @@ fn btw_alone_lists_the_earlier_questions_and_reopens_the_one_picked() {
     let mut app = app_with_answers(&["first?", "second?", "third?"], "An answer.");
     assert!(app.close_side_question());
     let (setting_tx, _setting_rx) = mpsc::unbounded_channel();
-    let (event_tx, _event_rx) = mpsc::unbounded_channel();
 
     app.set_prompt("/btw".to_owned());
-    assert!(handle_tui_btw_command(
-        &mut app,
-        1,
-        &setting_tx,
-        &event_tx,
-        "/btw",
-        ""
-    ));
+    assert!(handle_tui_btw_command(&mut app, &setting_tx, "/btw", ""));
     assert!(app.prompt.is_empty());
     assert_eq!(
         app.side_question_picker

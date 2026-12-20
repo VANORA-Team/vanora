@@ -184,7 +184,7 @@ impl SlashCommand {
         if self.name == "persistent" && !access.supports_persistent {
             Some("unavailable for the current model")
         } else if self.local_only && access.remote {
-            Some("available in local sessions")
+            Some("available for conversations on this machine")
         } else if !self.allow_view_only && access.view_only {
             Some("unavailable for view-only guests")
         } else if !self.allow_message_only && access.message_only {
@@ -238,7 +238,7 @@ impl From<&App> for CommandAccess {
     fn from(app: &App) -> Self {
         Self {
             state: app.state,
-            remote: app.remote_access.is_some(),
+            remote: app.on_remote_host(),
             view_only: app.is_view_only(),
             message_only: app.is_message_only(),
             session_grant: app
@@ -419,13 +419,10 @@ pub(crate) struct CommandContext<'a> {
 impl CommandContext<'_> {
     pub(crate) fn session_export_source(&self) -> Option<SessionExportSource> {
         let tab = &self.tabs[self.active_tab];
-        match &*self.mode {
-            SessionMode::Local(_) => tab.session_reader.clone().map(SessionExportSource::Local),
-            SessionMode::Remote(mode) => Some(SessionExportSource::Remote {
-                peer: mode.peer.clone(),
-                id: tab.remote_session_id.as_deref()?.parse().ok()?,
-            }),
-        }
+        Some(SessionExportSource {
+            peer: self.mode.peer.clone(),
+            id: tab.remote_session_id.as_deref()?.parse().ok()?,
+        })
     }
 }
 
@@ -488,17 +485,9 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "[question]",
         Session(|ctx, prompt, arguments| {
             let tab = &mut ctx.tabs[ctx.active_tab];
-            handle_tui_btw_command(
-                &mut tab.app,
-                tab.id,
-                &tab.setting_tx,
-                ctx.event_tx,
-                prompt,
-                arguments,
-            )
+            handle_tui_btw_command(&mut tab.app, &tab.setting_tx, prompt, arguments)
         }),
-    )
-    .local_only(),
+    ),
     // Compaction rewrites the context the running turn is using, so it waits for the run.
     Command::new(
         "compact",
@@ -541,10 +530,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "",
         Session(|ctx, prompt, _| {
             let tab = &mut ctx.tabs[ctx.active_tab];
-            let remote = match ctx.mode {
-                SessionMode::Remote(remote) => Some((remote.peer.clone(), remote.access.clone())),
-                SessionMode::Local(_) => None,
-            };
+            let remote = Some((ctx.mode.peer.clone(), ctx.mode.access.clone()));
             handle_tui_durable_command(&mut tab.app, tab.id, remote, ctx.event_tx, prompt)
         }),
     )
@@ -622,7 +608,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "",
         Session(|ctx, prompt, _| {
             let tab = &mut ctx.tabs[ctx.active_tab];
-            handle_tui_fork_command(tab, ctx.event_tx, prompt)
+            handle_tui_fork_command(tab, prompt)
         }),
     ),
     Command::new(
@@ -669,27 +655,20 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "<path>",
         Session(|ctx, prompt, argument| {
             let tab = &mut ctx.tabs[ctx.active_tab];
-            match ctx.mode {
-                SessionMode::Local(local) => {
-                    handle_tui_import_command(&mut tab.app, &local.settings.store, prompt)
-                }
-                SessionMode::Remote(remote) => {
-                    let path = argument.trim();
-                    if path.is_empty() {
-                        tab.app.status = "Use /import <session-export.jsonl>".to_owned();
-                    } else {
-                        tab.app.status = IMPORT_LOADING_STATUS.to_owned();
-                        remote.request_tab(
-                            RemoteTabTarget::Import(PathBuf::from(path)),
-                            tab,
-                            ctx.next_tab_id,
-                            ctx.event_tx,
-                        );
-                    }
-                    clear_submitted_command(&mut tab.app, prompt);
-                    true
-                }
+            let path = argument.trim();
+            if path.is_empty() {
+                tab.app.status = "Use /import <session-export.jsonl>".to_owned();
+            } else {
+                tab.app.status = IMPORT_LOADING_STATUS.to_owned();
+                ctx.mode.request_tab(
+                    RemoteTabTarget::Import(PathBuf::from(path)),
+                    tab,
+                    ctx.next_tab_id,
+                    ctx.event_tx,
+                );
             }
+            clear_submitted_command(&mut tab.app, prompt);
+            true
         }),
     )
     // The imported session opens in a tab of its own, as `/resume` does.
@@ -785,9 +764,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "reload",
         "Reload prompts, skills, instructions, themes, and keybindings",
         "",
-        Session(|ctx, prompt, _| {
-            handle_tui_reload_command(&mut ctx.tabs[ctx.active_tab], ctx.mode, prompt)
-        }),
+        Session(|ctx, prompt, _| handle_tui_reload_command(&mut ctx.tabs[ctx.active_tab], prompt)),
     ),
     Command::new(
         "rename",
@@ -802,17 +779,15 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "[session-id]",
         Session(|ctx, prompt, _| {
             let tab = &mut ctx.tabs[ctx.active_tab];
-            let source = match ctx.mode {
-                SessionMode::Local(local) => ResumeListSource::Local(&local.settings.store),
-                SessionMode::Remote(remote) => {
-                    ResumeListSource::Remote(&remote.peer, tab.remote_workspace.as_deref())
-                }
+            let source = ResumeListSource {
+                peer: &ctx.mode.peer,
+                workspace: tab.remote_workspace.as_deref(),
+                current_dir: tab.autocomplete_root.clone(),
             };
             handle_tui_resume_command(
                 &mut tab.app,
                 tab.id,
                 source,
-                tab.autocomplete_root.clone(),
                 tab.session_id
                     .or_else(|| tab.remote_session_id.as_deref()?.parse().ok()),
                 ctx.event_tx,
@@ -838,21 +813,11 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "status",
         Session(|ctx, prompt, _| {
             let tab = &mut ctx.tabs[ctx.active_tab];
-            let remote = match &*ctx.mode {
-                SessionMode::Remote(remote) => tab
-                    .remote_session_id
-                    .as_deref()
-                    .map(|session_id| (&remote.peer, session_id)),
-                SessionMode::Local(_) => None,
-            };
-            handle_tui_sandbox_command(
-                &mut tab.app,
-                tab.id,
-                remote,
-                tab.session_reader.as_ref(),
-                ctx.event_tx,
-                prompt,
-            )
+            let remote = tab
+                .remote_session_id
+                .as_deref()
+                .map(|session_id| (&ctx.mode.peer, session_id));
+            handle_tui_sandbox_command(&mut tab.app, tab.id, remote, ctx.event_tx, prompt)
         }),
     )
     .arguments(Values(&["status"]))
@@ -891,14 +856,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "",
         Session(|ctx, prompt, _| {
             let tab = &mut ctx.tabs[ctx.active_tab];
-            handle_tui_session_info_command(
-                &mut tab.app,
-                tab.id,
-                tab.session_reader.clone(),
-                &tab.setting_tx,
-                ctx.event_tx,
-                prompt,
-            )
+            handle_tui_session_info_command(&mut tab.app, &tab.setting_tx, prompt)
         }),
     )
     // The page reads the saved session, which a run keeps up to date as it works.
@@ -1008,16 +966,7 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "",
         Session(|ctx, prompt, _| {
             let tab = &mut ctx.tabs[ctx.active_tab];
-            handle_tui_tree_command(
-                &mut tab.app,
-                tab.id,
-                tab.session_reader.as_ref(),
-                tab.session_id,
-                matches!(ctx.mode, SessionMode::Remote(_)),
-                &tab.setting_tx,
-                ctx.event_tx,
-                prompt,
-            )
+            handle_tui_tree_command(&mut tab.app, &tab.setting_tx, prompt)
         }),
     )
     .effect(CommandEffect::Ui)
@@ -1036,20 +985,13 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "",
         Session(|ctx, prompt, argument| {
             let tab = &mut ctx.tabs[ctx.active_tab];
-            match ctx.mode {
-                SessionMode::Local(_) => {
-                    handle_tui_trust_command(&mut tab.app, &theme::settings_path(), prompt)
-                }
-                SessionMode::Remote(remote) => {
-                    if argument.trim().is_empty() {
-                        request_remote_project_plugin_trust(tab, &remote.peer, None, ctx.event_tx);
-                    } else {
-                        tab.app.status = "Use /trust without arguments".to_owned();
-                    }
-                    clear_submitted_command(&mut tab.app, prompt);
-                    true
-                }
+            if argument.trim().is_empty() {
+                request_remote_project_plugin_trust(tab, &ctx.mode.peer, None, ctx.event_tx);
+            } else {
+                tab.app.status = "Use /trust without arguments".to_owned();
             }
+            clear_submitted_command(&mut tab.app, prompt);
+            true
         }),
     )
     // Trust decisions are saved for the sessions opened after them; this one keeps what it
@@ -1061,11 +1003,12 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "[status|trust|restrict]",
         Session(|ctx, prompt, argument| {
             let tab = &mut ctx.tabs[ctx.active_tab];
-            match ctx.mode {
-                SessionMode::Local(_) => trust_prompt::workspace_trust_action(tab, argument),
-                SessionMode::Remote(remote) => {
-                    hosts::remote_workspace_trust_action(tab, remote, argument, ctx.event_tx);
-                }
+            // A tab on this machine's Core opens the manager of this machine's trust store,
+            // which that Core reads; a tab on another Core reviews that host's workspace.
+            if tab.autocomplete_root.is_some() {
+                trust_prompt::workspace_trust_action(tab, argument);
+            } else {
+                hosts::remote_workspace_trust_action(tab, ctx.mode, argument, ctx.event_tx);
             }
             clear_submitted_command(&mut tab.app, prompt);
             true
@@ -1075,16 +1018,9 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
     .requires_host_access(),
 ];
 
-/// `/rename` uses the local session's own name handle while its worker is busy with a run.
 fn session_name(context: &mut CommandContext<'_>, prompt: &str, _: &str) -> bool {
     let tab = &mut context.tabs[context.active_tab];
-    let control = tab.session_name_control.clone();
-    let live = control.as_ref().map(|control| LiveSessionName {
-        control,
-        tab_id: tab.id,
-        event_tx: context.event_tx,
-    });
-    handle_tui_session_name_command(&mut tab.app, &tab.setting_tx, live, prompt)
+    handle_tui_session_name_command(&mut tab.app, &tab.setting_tx, prompt)
 }
 
 fn agent_setting(context: &mut CommandContext<'_>, prompt: &str, _: &str) -> bool {
@@ -1139,12 +1075,5 @@ fn queue_input(
     mode: QueueInputMode,
 ) -> bool {
     let tab = &mut context.tabs[context.active_tab];
-    handle_tui_queue_input_command(
-        &mut tab.app,
-        &tab.queue_tx,
-        prompt,
-        arguments,
-        matches!(context.mode, SessionMode::Remote(_)),
-        mode,
-    )
+    handle_tui_queue_input_command(&mut tab.app, &tab.queue_tx, prompt, arguments, mode)
 }
