@@ -437,6 +437,9 @@ pub(crate) struct App {
     pub(crate) pending_interactions: VecDeque<UiInteractionRequest>,
     pub(crate) pending_remote_prompt: Option<PendingRemotePrompt>,
     pub(crate) remote_turn_uncertain: bool,
+    /// The history reload in flight follows a change Core announced in order,
+    /// not an event gap, so a run in progress lost no output.
+    pub(crate) history_changed_refresh: bool,
     pub(crate) interaction_input: String,
     pub(crate) interaction_cursor: usize,
     pub(crate) interaction_vertical_column: Option<usize>,
@@ -831,6 +834,7 @@ impl App {
             pending_interactions: VecDeque::new(),
             pending_remote_prompt: None,
             remote_turn_uncertain: false,
+            history_changed_refresh: false,
             interaction_input: String::new(),
             interaction_cursor: 0,
             interaction_vertical_column: None,

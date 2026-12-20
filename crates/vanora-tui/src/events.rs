@@ -234,8 +234,9 @@ pub(crate) enum UiEvent {
         session_id: SessionId,
         messages: std::result::Result<Vec<vanora_core::protocol::ForkMessage>, String>,
     },
+    /// The session's entries in append order, for `/tree`.
     RemoteTreeLoaded {
-        tree: Vec<Value>,
+        entries: Vec<Value>,
         leaf_id: Option<String>,
         error: Option<String>,
     },
@@ -390,6 +391,12 @@ pub(crate) enum UiEvent {
     /// A tab reconnected to the shared Core after it restarted; requests that
     /// do not go through a tab use this connection from now on.
     SharedCorePeerChanged(RemotePeer),
+    /// The restarted shared Core did not know the tab's conversation, which
+    /// its first message had not saved yet; the tab continues in this new one.
+    ConversationReplaced {
+        session_id: String,
+        overrides: crate::local_core::LaunchOverrides,
+    },
     RemoteReconnected {
         status: String,
         active_prompt: bool,
@@ -513,7 +520,13 @@ impl UiInteractionRequest {
 pub(crate) enum CancelCommand {
     Idle,
     User,
+    /// The tab closed: detach, leaving the conversation running in its Core
+    /// for its other clients.
     Shutdown,
+    /// The tab closed on a private Core, where no other client can follow
+    /// the conversation: end its run, its `!` command and its queue, which
+    /// withdraws its approvals, then detach.
+    Close,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

@@ -763,18 +763,6 @@ fn session_tree_remote_parent_id(entry: &Value) -> Option<EntryId> {
         .and_then(|id| id.parse().ok())
 }
 
-/// Walk a nested tree in pre-order with an explicit stack: a session nests as
-/// deep as it is long, too deep to recurse over.
-fn collect_remote_tree_tool_calls(nodes: &[Value], tool_calls: &mut HashMap<String, TreeToolCall>) {
-    let mut stack = nodes.iter().rev().collect::<Vec<_>>();
-    while let Some(node) = stack.pop() {
-        collect_entry_tool_calls(node.get("entry").unwrap_or(node), tool_calls);
-        if let Some(children) = node.get("children").and_then(Value::as_array) {
-            stack.extend(children.iter().rev());
-        }
-    }
-}
-
 /// Record the name and arguments of each tool call in one entry, raw or Pi-shaped.
 fn collect_entry_tool_calls(entry: &Value, tool_calls: &mut HashMap<String, TreeToolCall>) {
     if entry.get("kind").and_then(Value::as_str) == Some("message")
@@ -813,8 +801,8 @@ fn collect_entry_tool_calls(entry: &Value, tool_calls: &mut HashMap<String, Tree
         }
     }
 }
-/// One tree node without its children. `label` and `label_timestamp` are the
-/// node's own, falling back to the entry's fields.
+/// One tree node without its children, with the label the session's label
+/// entries give it.
 fn session_tree_node(
     entry: &Value,
     label: Option<&str>,
@@ -837,55 +825,101 @@ fn session_tree_node(
         },
         tool_call_only: session_tree_entry_is_tool_call_only(entry),
         label: label
-            .or_else(|| entry.get("label").and_then(Value::as_str))
             .filter(|label| !label.is_empty())
             .map(sanitize_single_line),
-        label_timestamp: label_timestamp.or_else(|| {
-            entry
-                .get("labelTimestamp")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        }),
+        label_timestamp,
     }
 }
 
-/// Insert the nodes of a nested tree in pre-order and return its roots. A
-/// node whose ID does not parse is skipped together with its subtree.
-fn insert_remote_session_tree_nodes(
-    tree: &[Value],
-    tool_calls: &HashMap<String, TreeToolCall>,
-    nodes: &mut HashMap<EntryId, SessionTreeNode>,
-) -> Vec<EntryId> {
-    let mut roots = Vec::new();
-    let mut stack = tree
-        .iter()
-        .rev()
-        .map(|node| (node, None))
-        .collect::<Vec<(&Value, Option<EntryId>)>>();
-    while let Some((node, inherited_parent)) = stack.pop() {
-        let entry = node.get("entry").unwrap_or(node);
-        let Some(id) = entry
-            .get("id")
-            .and_then(Value::as_str)
-            .and_then(|id| id.parse::<EntryId>().ok())
-        else {
+/// The label each entry carries, with its time, from the session's label
+/// entries in append order: a later label replaces an earlier one, and a label
+/// entry without text clears it, as the session store resolves them.
+fn session_tree_labels(entries: &[Value]) -> HashMap<&str, (&str, Option<String>)> {
+    let mut labels = HashMap::new();
+    for entry in entries {
+        if entry.get("kind").and_then(Value::as_str) != Some("label") {
+            continue;
+        }
+        let data = &entry["data"];
+        let Some(target) = data.get("targetId").and_then(Value::as_str) else {
             continue;
         };
-        let label = node
+        match data
             .get("label")
-            .or_else(|| entry.get("label"))
-            .and_then(Value::as_str);
-        let label_timestamp = node
-            .get("labelTimestamp")
-            .or_else(|| entry.get("labelTimestamp"))
             .and_then(Value::as_str)
-            .map(str::to_owned);
-        let parent_id = session_tree_remote_parent_id(entry).or(inherited_parent);
+            .filter(|label| !label.is_empty())
+        {
+            Some(label) => {
+                let timestamp = data
+                    .get("timestamp")
+                    .or_else(|| data.get("timestamp_ms"))
+                    .or_else(|| entry.get("created_at_ms"))
+                    .and_then(Value::as_u64)
+                    .and_then(vanora_core::runtime::pi_iso_timestamp);
+                labels.insert(target, (label, timestamp));
+            }
+            None => {
+                labels.remove(target);
+            }
+        }
+    }
+    labels
+}
+
+/// Build the tree view from a session's flat entries in append order, such as
+/// a Core's `get_entries`, placing each under the earlier entry its
+/// `parent_id` names. A nested projection would nest a linear session as
+/// deep as it is long, past what JSON transports and parsers allow. Entries
+/// whose ID does not parse are left out with everything below them.
+pub(crate) fn session_tree_state_from_entries(
+    entries: &[Value],
+    leaf_id: Option<&str>,
+) -> Result<SessionTreeState, String> {
+    let mut tool_calls = HashMap::new();
+    for entry in entries {
+        collect_entry_tool_calls(entry, &mut tool_calls);
+    }
+    let labels = session_tree_labels(entries);
+    let mut index_by_id = HashMap::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        if let Some(id) = entry.get("id").and_then(Value::as_str) {
+            index_by_id.insert(id, index);
+        }
+    }
+    let mut placed_ids = Vec::<Option<EntryId>>::with_capacity(entries.len());
+    let mut nodes = HashMap::with_capacity(entries.len());
+    let mut roots = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let raw_id = entry.get("id").and_then(Value::as_str);
+        let structural_parent = entry
+            .get("parent_id")
+            .and_then(Value::as_str)
+            .filter(|parent| Some(*parent) != raw_id)
+            .and_then(|parent| index_by_id.get(parent).copied())
+            .filter(|parent| *parent < index);
+        let placed = match (
+            raw_id.and_then(|id| id.parse::<EntryId>().ok()),
+            structural_parent,
+        ) {
+            (Some(id), Some(parent)) => placed_ids[parent].map(|parent| (id, Some(parent))),
+            (Some(id), None) => Some((id, None)),
+            (None, _) => None,
+        };
+        placed_ids.push(placed.map(|(id, _)| id));
+        let Some((id, structural_parent)) = placed else {
+            continue;
+        };
+        let (label, label_timestamp) = raw_id
+            .and_then(|id| labels.get(id))
+            .map_or((None, None), |(label, timestamp)| {
+                (Some(*label), timestamp.clone())
+            });
+        let parent_id = session_tree_remote_parent_id(entry).or(structural_parent);
         nodes.insert(
             id,
-            session_tree_node(entry, label, label_timestamp, parent_id, tool_calls),
+            session_tree_node(entry, label, label_timestamp, parent_id, &tool_calls),
         );
-        match inherited_parent {
+        match structural_parent {
             Some(parent) => {
                 if let Some(parent) = nodes.get_mut(&parent) {
                     parent.children.push(id);
@@ -893,24 +927,9 @@ fn insert_remote_session_tree_nodes(
             }
             None => roots.push(id),
         }
-        if let Some(children) = node.get("children").and_then(Value::as_array) {
-            stack.extend(children.iter().rev().map(|child| (child, Some(id))));
-        }
     }
-    roots
-}
-
-/// Build the tree view from a nested tree, such as a server's `get_tree`.
-pub(crate) fn session_tree_state_from_values(
-    tree: &[Value],
-    leaf_id: Option<&str>,
-) -> Result<SessionTreeState, String> {
-    let mut tool_calls = HashMap::new();
-    collect_remote_tree_tool_calls(tree, &mut tool_calls);
-    let mut nodes = HashMap::new();
-    let roots = insert_remote_session_tree_nodes(tree, &tool_calls, &mut nodes);
     if nodes.is_empty() {
-        return Err("server returned an empty session tree".to_owned());
+        return Err("the session has no readable entries".to_owned());
     }
     Ok(finish_session_tree_state(nodes, roots, leaf_id))
 }
@@ -1077,9 +1096,9 @@ pub(crate) fn session_tree_unfold_or_down(picker: &mut BranchPicker) {
     }
 }
 
-/// Open the tree picker on the session tree the Core sent.
-pub(crate) fn install_session_tree(app: &mut App, tree: &[Value], leaf_id: Option<&str>) {
-    let mut tree = match session_tree_state_from_values(tree, leaf_id) {
+/// Open the tree picker on the session entries the Core sent.
+pub(crate) fn install_session_tree(app: &mut App, entries: &[Value], leaf_id: Option<&str>) {
+    let mut tree = match session_tree_state_from_entries(entries, leaf_id) {
         Ok(tree) => tree,
         Err(error) => {
             app.status = format!(
@@ -1150,14 +1169,14 @@ mod tests {
         let errored = id(1);
         let aborted = id(2);
         let normal = id(3);
-        let tree = vec![
+        let entries = vec![
             assistant(&errored, "error"),
             assistant(&aborted, "aborted"),
             assistant(&normal, "tool_use"),
         ];
         let mut app = App::new("test", None, "model", String::new(), None);
         app.handle_worker_event(UiEvent::RemoteTreeLoaded {
-            tree,
+            entries,
             leaf_id: None,
             error: None,
         });

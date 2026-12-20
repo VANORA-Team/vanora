@@ -126,6 +126,7 @@ pub const COMMAND_SET_COMPACTION_TRIGGER: &str = "set_compaction_trigger";
 pub const COMMAND_GET_PLAN_QUOTA: &str = "get_plan_quota";
 /// Ask the Core to title an unnamed session from its first message.
 pub const COMMAND_ENABLE_AUTOMATIC_TITLE: &str = "enable_automatic_title";
+pub const COMMAND_ENABLE_TERMINAL_TOOLS: &str = "enable_terminal_tools";
 /// The session's model request image resizing changed.
 pub const EVENT_IMAGE_AUTO_RESIZE_CHANGED: &str = "image_auto_resize_changed";
 /// Cancel a pending automatic retry without aborting the current prompt.
@@ -439,6 +440,15 @@ pub enum RpcCommand {
     /// then. A Core titles only sessions a client asked it to, so frontends
     /// that never titled their conversations keep them unnamed.
     EnableAutomaticTitle {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
+    /// Give the session the tools a terminal running it on the Core's machine
+    /// gave it: `session_search` over the saved sessions, and this machine's
+    /// own desktop as a computer-use target. A terminal on that machine sends
+    /// it with the owner's credentials; a Core offers neither to other
+    /// clients' sessions.
+    EnableTerminalTools {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
@@ -771,6 +781,7 @@ impl RpcCommand {
             | Self::SetCompactionTrigger { id, .. }
             | Self::GetPlanQuota { id }
             | Self::EnableAutomaticTitle { id }
+            | Self::EnableTerminalTools { id }
             | Self::AbortRetry { id }
             | Self::ReplyInteraction { id, .. }
             | Self::Bash { id, .. }

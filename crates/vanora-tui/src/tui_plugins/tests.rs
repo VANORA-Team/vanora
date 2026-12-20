@@ -58,6 +58,7 @@ fn make_tab(id: usize, workspace: &Path) -> Tab {
         cancel_tx,
         worker: None,
         interaction_worker: None,
+        private_core: false,
     }
 }
 
@@ -73,6 +74,7 @@ fn make_local_mode() -> SessionMode {
             shared: None,
             overrides: LaunchOverrides::default(),
             launch: Vec::new(),
+            workspace: String::new(),
         }),
     }
 }
@@ -634,6 +636,7 @@ async fn session_queries_and_recent_messages_go_through_the_core_with_caps_and_p
             shared: None,
             overrides: LaunchOverrides::default(),
             launch: Vec::new(),
+            workspace: String::new(),
         }),
     };
 

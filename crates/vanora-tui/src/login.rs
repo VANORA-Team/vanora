@@ -77,6 +77,12 @@ impl RemoteProviderAuth {
             applied_catalog,
         }
     }
+
+    /// Sign in through the Core the tab reconnected to: a restarted shared
+    /// Core has a new address and owner token.
+    pub(crate) fn set_peer(&mut self, peer: RemotePeer) {
+        self.peer = peer;
+    }
 }
 
 #[derive(Clone, Copy)]

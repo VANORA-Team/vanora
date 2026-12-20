@@ -47,17 +47,15 @@ impl PrivateCoreState {
         let parent = crate::runtime::resolve_agent_dir()?
             .join("run")
             .join("private-cores");
-        std::fs::create_dir_all(&parent)
-            .with_context(|| format!("create {}", parent.display()))?;
+        std::fs::create_dir_all(&parent).with_context(|| format!("create {}", parent.display()))?;
         let own = std::process::id();
         for entry in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
             let owner = entry
                 .file_name()
                 .to_str()
                 .and_then(|name| name.split('-').next()?.parse::<u32>().ok());
-            if owner.is_some_and(|pid| {
-                pid != own && !crate::runtime::daemon::endpoint_is_live(pid)
-            }) {
+            if owner.is_some_and(|pid| pid != own && !crate::runtime::daemon::endpoint_is_live(pid))
+            {
                 let _ = std::fs::remove_dir_all(entry.path());
             }
         }

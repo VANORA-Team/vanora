@@ -50,6 +50,10 @@ pub(crate) struct LocalCoreInfo {
     /// Options that configure a whole Core, which the shared Core applies to
     /// each conversation this terminal opens; empty when there are none.
     pub(crate) launch: Vec<String>,
+    /// The folder this terminal was started in, where a conversation opened
+    /// without one goes: the shared Core's own start folder is another
+    /// terminal's.
+    pub(crate) workspace: String,
 }
 
 /// Builds a fresh owner connection to the shared Core.
@@ -84,6 +88,9 @@ impl SharedCoreReconnect {
         })
         .await
         .context("read the shared Core endpoint")??;
+        // The owner token grants owner access, as it did for the first
+        // connection.
+        let peer = crate::session::terminal_client(peer, true);
         match self.participant_name.as_deref() {
             Some(name) => peer.with_participant_name(name),
             None => Ok(peer),
@@ -103,6 +110,28 @@ pub(crate) struct LocalCore {
     pub(crate) launch: Vec<String>,
 }
 
+/// The provider this invocation selects: `--provider`, else `VANORA_PROVIDER`
+/// in this terminal's environment. The shared Core was started from another
+/// environment, so the terminal passes it on rather than leaving it unread.
+fn requested_provider(args: &Args) -> Option<String> {
+    args.provider.clone().or_else(|| {
+        env::var("VANORA_PROVIDER")
+            .ok()
+            .filter(|provider| !provider.trim().is_empty())
+    })
+}
+
+/// `--api-key`, else `VANORA_API_KEY` in this terminal's environment when a
+/// provider is selected, which is when the runtime would read it.
+fn requested_api_key(args: &Args) -> Option<String> {
+    args.api_key.clone().or_else(|| {
+        requested_provider(args)?;
+        env::var("VANORA_API_KEY")
+            .ok()
+            .filter(|key| !key.is_empty())
+    })
+}
+
 /// An option of this invocation that configures a whole Core, if any.
 ///
 /// The shared Core started before this terminal, so it applies these options
@@ -110,9 +139,10 @@ pub(crate) struct LocalCore {
 /// with every new conversation. Options the Core can change in a running
 /// conversation travel as [`LaunchOverrides`].
 pub(crate) fn whole_core_option(args: &Args) -> Option<&'static str> {
+    let provider = requested_provider(args);
     [
         (args.api.is_some(), "--api"),
-        (args.api_key.is_some(), "--api-key"),
+        (requested_api_key(args).is_some(), "--api-key"),
         (args.base_url.is_some(), "--base-url"),
         (
             args.google_cloud_project.is_some(),
@@ -123,8 +153,14 @@ pub(crate) fn whole_core_option(args: &Args) -> Option<&'static str> {
             "--google-cloud-location",
         ),
         (
-            args.provider.is_some() && args.model.is_none(),
+            provider.is_some() && args.model.is_none(),
             "--provider without --model",
+        ),
+        // A model ID without a provider names a model of the default
+        // provider, which the Core resolves when it opens the conversation.
+        (
+            provider.is_none() && args.model.is_some(),
+            "--model without --provider",
         ),
         (!args.models.is_empty(), "--models"),
         (args.permission_mode.is_some(), "--permission-mode"),
@@ -146,8 +182,10 @@ pub(crate) fn embedded_core_argv(args: &Args, tool_dir: &Path) -> Vec<OsString> 
         argv.push(value);
     };
     push("--tool-dir", tool_dir.as_os_str().to_owned());
+    let provider = requested_provider(args);
+    let api_key = requested_api_key(args);
     for (flag, value) in [
-        ("--provider", args.provider.as_deref()),
+        ("--provider", provider.as_deref()),
         ("--model", args.model.as_deref()),
         ("--base-url", args.base_url.as_deref()),
         (
@@ -158,7 +196,7 @@ pub(crate) fn embedded_core_argv(args: &Args, tool_dir: &Path) -> Vec<OsString> 
             "--google-cloud-location",
             args.google_cloud_location.as_deref(),
         ),
-        ("--api-key", args.api_key.as_deref()),
+        ("--api-key", api_key.as_deref()),
         ("--permissions", args.permission_preset.as_deref()),
         ("--sandbox-mode", args.sandbox_mode.as_deref()),
     ] {
@@ -259,9 +297,13 @@ pub(crate) async fn start_local_core(
     })
 }
 
-/// The shared Core, when it serves this version's protocol.
+/// The shared Core, when this version of Vanora started it.
 async fn usable_shared_core(owner: fn() -> Result<RemotePeer>) -> Result<RemotePeer> {
-    let peer = shared_core_peer(owner)?;
+    // Starting the Core waits for it to publish its endpoint, up to seconds,
+    // so it runs off the async runtime and the startup screen keeps drawing.
+    let peer = tokio::task::spawn_blocking(move || shared_core_peer(owner))
+        .await
+        .context("reach the shared Core")??;
     peer.list_sessions()
         .await
         .context("the shared Core does not serve this version of Vanora")?;
@@ -269,39 +311,74 @@ async fn usable_shared_core(owner: fn() -> Result<RemotePeer>) -> Result<RemoteP
 }
 
 /// The owner connection to the shared Core, starting the Core when it is not
-/// running.
+/// running. It blocks while the Core starts.
 pub(crate) fn shared_core_peer(owner: fn() -> Result<RemotePeer>) -> Result<RemotePeer> {
-    resolve_daemon_endpoint()?;
+    let endpoint = resolve_daemon_endpoint()?;
+    // A Core another Vanora started would ignore the options this terminal
+    // sends with each conversation and reject the commands it added.
+    let ours = vanora_core::runtime::daemon::core_identity();
+    if endpoint.core_identity.as_deref() != Some(ours.as_str()) {
+        bail!(
+            "the shared Core was started by {}, not this Vanora ({ours}); `vanora daemon stop` lets the next terminal start one of this version",
+            endpoint.core_identity.as_deref().map_or_else(
+                || "an older Vanora".to_owned(),
+                |identity| format!("Vanora {identity}")
+            )
+        );
+    }
     owner()
 }
 
 /// Reads the shared Core's published endpoint, starting the Core when the
-/// discovery file is missing or names a process that is gone.
+/// discovery file is missing or names a Core that is gone.
 fn resolve_daemon_endpoint() -> Result<vanora_core::runtime::daemon::DaemonEndpoint> {
-    let path = vanora_core::runtime::daemon::daemon_file_path()?;
-    if let Ok(Some(endpoint)) = vanora_core::runtime::daemon::read_daemon_endpoint(&path)
-        && vanora_core::runtime::daemon::endpoint_is_live(endpoint.pid)
+    use vanora_core::runtime::daemon;
+    let path = daemon::daemon_file_path()?;
+    if let Ok(Some(endpoint)) = daemon::read_daemon_endpoint(&path)
+        && daemon::endpoint_is_running(&endpoint)
     {
         return Ok(endpoint);
     }
-    // `vanora daemon start` waits for the endpoint and reports its own log on
-    // failure, so this needs no second wait loop.
-    let executable = env::current_exe().context("locate the vanora executable")?;
-    let output = std::process::Command::new(executable)
-        .env_remove(vanora_core::runtime::OSC7577_TOKEN_ENV)
-        .arg("daemon")
-        .arg("start")
-        .output()
-        .context("start the shared Core")?;
-    if !output.status.success() {
-        bail!(
-            "could not start the shared Core: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    vanora_core::runtime::daemon::read_daemon_endpoint(&path)?
-        .filter(|endpoint| vanora_core::runtime::daemon::endpoint_is_live(endpoint.pid))
+    start_shared_core(&path)?;
+    daemon::read_daemon_endpoint(&path)?
+        .filter(daemon::endpoint_is_running)
         .context("the shared Core did not publish its endpoint")
+}
+
+/// Run `vanora daemon start`, which waits for the endpoint and reports its own
+/// log on failure, so this needs no second wait loop.
+fn start_shared_core(path: &Path) -> Result<()> {
+    let executable = env::current_exe().context("locate the vanora executable")?;
+    // Its error output goes to a file, not a pipe: on Windows the Core it
+    // starts inherits every inheritable handle of `vanora daemon start`, a pipe
+    // included, and would keep the pipe open for as long as it runs.
+    let mut errors = tempfile::tempfile().context("create the shared Core start log")?;
+    let mut command = std::process::Command::new(executable);
+    command
+        .env_remove(vanora_core::runtime::OSC7577_TOKEN_ENV)
+        // The Core publishes where this terminal reads, for the same
+        // `--agent-dir`.
+        .env(vanora_core::runtime::daemon::DAEMON_FILE_ENV, path)
+        .args(["daemon", "start"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(
+            errors
+                .try_clone()
+                .context("share the shared Core start log")?,
+        );
+    if let Some(agent_dir) = vanora_core::runtime::explicit_agent_dir() {
+        command.env("VANORA_AGENT_DIR", agent_dir);
+    }
+    let status = command.status().context("start the shared Core")?;
+    if !status.success() {
+        use std::io::{Read as _, Seek as _};
+        let mut output = String::new();
+        let _ = errors.rewind();
+        let _ = errors.read_to_string(&mut output);
+        bail!("could not start the shared Core: {}", output.trim());
+    }
+    Ok(())
 }
 
 /// Launch options that the shared Core applies to one conversation.
@@ -314,9 +391,12 @@ pub(crate) struct LaunchOverrides {
     model: Option<(String, String)>,
     thinking: Option<ThinkingSelection>,
     permissions: Option<LaunchPermissions>,
+    /// `--permission-mode` was given; it wins over the saved default
+    /// permissions, even when it asks for approval.
+    permission_mode_given: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct LaunchPermissions {
     pub(crate) preset: Option<vanora_core::protocol::PermissionPreset>,
     pub(crate) sandbox_mode: Option<vanora_core::protocol::SandboxMode>,
@@ -326,8 +406,8 @@ pub(crate) struct LaunchPermissions {
 
 impl LaunchOverrides {
     pub(crate) fn from_args(args: &Args) -> Result<Self> {
-        let model = match (&args.provider, &args.model) {
-            (Some(provider), Some(model)) => Some((provider.clone(), model.clone())),
+        let model = match (requested_provider(args), &args.model) {
+            (Some(provider), Some(model)) => Some((provider, model.clone())),
             _ => None,
         };
         let preset = args
@@ -362,12 +442,42 @@ impl LaunchOverrides {
             model,
             thinking: args.thinking.map(ThinkingArg::selection),
             permissions,
+            permission_mode_given: args.permission_mode.is_some(),
         })
     }
 
-    /// Queue the overrides on a tab's worker. They reach the Core before any
-    /// prompt, since the tab cannot submit one before its worker connects.
+    /// The permissions a new conversation starts with: this launch's, with
+    /// the user's saved `defaultPermissions` preset when the launch names no
+    /// preset. The default is read as each conversation opens, so one chosen
+    /// in `/settings` applies to the next tab.
+    fn permissions(&self) -> Option<LaunchPermissions> {
+        let mut permissions = self.permissions.clone();
+        if !self.permission_mode_given
+            && permissions
+                .as_ref()
+                .is_none_or(|permissions| permissions.preset.is_none())
+            && let Some(preset) = preferences::current().default_permissions
+        {
+            permissions.get_or_insert_default().preset =
+                Some(vanora_core::runtime::session_rpc::permissions::rpc_permission_preset(preset));
+        }
+        permissions
+    }
+
+    /// Queue the overrides on the worker of a tab that shows a new
+    /// conversation. They reach the Core before any prompt, since the tab
+    /// cannot submit one before its worker connects.
     pub(crate) fn apply(&self, tab: &Tab) {
+        self.apply_with(tab, self.permissions());
+    }
+
+    /// Queue this launch's own overrides on a tab that resumed a
+    /// conversation, which keeps the permissions it recorded otherwise.
+    pub(crate) fn apply_to_resumed(&self, tab: &Tab) {
+        self.apply_with(tab, self.permissions.clone());
+    }
+
+    fn apply_with(&self, tab: &Tab, permissions: Option<LaunchPermissions>) {
         if let Some((provider, model_id)) = &self.model {
             let _ = tab
                 .setting_tx
@@ -386,12 +496,10 @@ impl LaunchOverrides {
                     selection,
                 }));
         }
-        if let Some(permissions) = &self.permissions {
+        if let Some(permissions) = permissions {
             let _ = tab
                 .setting_tx
-                .send(SessionSettingRequest::LaunchPermissions(
-                    permissions.clone(),
-                ));
+                .send(SessionSettingRequest::LaunchPermissions(permissions));
         }
     }
 }

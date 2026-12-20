@@ -96,10 +96,28 @@ impl RemotePeer {
                 &crate::protocol::workspace::WorkspaceSessionRequest {
                     path: path.to_owned(),
                     launch: launch.to_vec(),
+                    resume: None,
                 },
             ))
             .await
             .context("create remote workspace session")?;
+        response.into_session_id()
+    }
+
+    /// Open the saved conversation `session_id` in `path` rather than the
+    /// folder it recorded. One a client already has open keeps its folder.
+    pub async fn reopen_session_in(&self, session_id: &str, path: &str) -> Result<String> {
+        let url = self.endpoint(&["v2", "workspaces", "sessions"])?;
+        let response: CreatedSessionResponse = self
+            .get_json(self.http.post(url).json(
+                &crate::protocol::workspace::WorkspaceSessionRequest {
+                    path: path.to_owned(),
+                    launch: Vec::new(),
+                    resume: Some(session_id.to_owned()),
+                },
+            ))
+            .await
+            .context("reopen the conversation in another folder")?;
         response.into_session_id()
     }
 }

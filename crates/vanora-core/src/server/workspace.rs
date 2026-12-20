@@ -201,9 +201,10 @@ pub(crate) async fn create_session(
     Json(request): Json<crate::protocol::workspace::WorkspaceSessionRequest>,
 ) -> Result<Json<Value>, StatusCode> {
     let principal = authenticate_host(&headers, &state)?;
-    // Launch options can load plugins and credentials into this Core, so they
-    // come only from the owner's own terminals.
-    if !request.launch.is_empty()
+    // Launch options can load plugins and credentials into this Core, and a
+    // resumed conversation can move to another folder, so both come only from
+    // the owner's own terminals.
+    if (!request.launch.is_empty() || request.resume.is_some())
         && !matches!(
             principal,
             crate::server::access::AuthenticatedPrincipal::Owner
@@ -213,6 +214,20 @@ pub(crate) async fn create_session(
     }
     let requested = request.path;
     let path = blocking(move || canonical_directory(Path::new(&requested))).await?;
+    if let Some(resume) = request.resume {
+        let session_id = resume.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
+        let session = state
+            .sessions
+            .reopen_session_in(session_id, &path)
+            .await
+            .map_err(|error| match error {
+                crate::server::SessionAccessError::NotFound(_) => StatusCode::NOT_FOUND,
+                crate::server::SessionAccessError::Archived(_)
+                | crate::server::SessionAccessError::InUse(_) => StatusCode::CONFLICT,
+                crate::server::SessionAccessError::Failed(error) => internal_error(error),
+            })?;
+        return Ok(created_session_response(session.session_id()));
+    }
     let session = if request.launch.is_empty() {
         state
             .sessions

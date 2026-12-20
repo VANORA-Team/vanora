@@ -122,6 +122,7 @@ async fn local_history_button_opens_a_separate_page_and_preserves_the_draft() {
             shared: None,
             overrides: LaunchOverrides::default(),
             launch: Vec::new(),
+            workspace: String::new(),
         }),
     };
     tab.app.prompt = "Keep this draft".to_owned();

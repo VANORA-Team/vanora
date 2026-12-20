@@ -25,6 +25,9 @@ pub(crate) struct Tab {
     pub(crate) cancel_tx: tokio::sync::watch::Sender<CancelCommand>,
     pub(crate) worker: Option<JoinHandle<Result<()>>>,
     pub(crate) interaction_worker: Option<JoinHandle<()>>,
+    /// The conversation runs in a Core this process hosts (`--no-daemon`),
+    /// which no other client reaches: closing the tab ends what it started.
+    pub(crate) private_core: bool,
 }
 
 impl Tab {
@@ -113,6 +116,16 @@ impl Tab {
             event_tx: event_tx.clone(),
             local_core: remote.local.is_some(),
             shared_core: remote.local.as_ref().and_then(|local| local.shared.clone()),
+            replacement: remote
+                .local
+                .as_ref()
+                .filter(|local| local.shared.is_some())
+                .zip(workspace.as_ref())
+                .map(|(local, workspace)| ConversationReplacement {
+                    workspace: workspace.path.clone(),
+                    launch: local.launch.clone(),
+                    overrides: local.overrides.clone(),
+                }),
         }));
         // A Core on this machine works in folders this terminal can read, so
         // the prompt completes their paths and the status line shows their
@@ -147,6 +160,10 @@ impl Tab {
             cancel_tx,
             worker: Some(worker),
             interaction_worker: None,
+            private_core: remote
+                .local
+                .as_ref()
+                .is_some_and(|local| local.shared.is_none()),
         }
     }
 
@@ -254,6 +271,40 @@ pub(crate) fn send_image_auto_resize_request(
 }
 
 fn dispatch_worker_event(tabs: &mut [Tab], tab_id: usize, event: UiEvent) {
+    // The tab now shows a new conversation the worker opened in place of one
+    // a restarted shared Core never saw saved, configured like the first.
+    if let UiEvent::ConversationReplaced {
+        session_id,
+        overrides,
+    } = &event
+        && let Some(tab) = tabs.iter_mut().find(|tab| tab.id == tab_id)
+    {
+        tab.session_id = session_id.parse().ok();
+        tab.remote_session_id = Some(session_id.clone());
+        overrides.apply(tab);
+    }
+    // A Core keeps its host's paths from its clients; a conversation of this
+    // machine's Core is saved in the store this terminal reads too, so
+    // `/session` names its file, as it did when the terminal ran it.
+    let event = match event {
+        UiEvent::SessionInfoFinished {
+            session_name,
+            session_file: None,
+            stats,
+            error,
+            uncertain,
+        } => UiEvent::SessionInfoFinished {
+            session_name,
+            session_file: tabs
+                .iter()
+                .find(|tab| tab.id == tab_id)
+                .and_then(local_session_file),
+            stats,
+            error,
+            uncertain,
+        },
+        event => event,
+    };
     let source = tabs.iter().find(|tab| tab.id == tab_id);
     let host = source.and_then(|tab| tab.host.clone());
     let remote_session_id = source.and_then(|tab| tab.remote_session_id.clone());
@@ -619,6 +670,37 @@ fn finish_resume_loading(tabs: &mut [Tab], requester: usize) {
     }
 }
 
+/// The file a tab's conversation is saved in, when its Core runs on this
+/// machine and has saved it.
+fn local_session_file(tab: &Tab) -> Option<PathBuf> {
+    let id = tab.session_id?;
+    let folder = tab.autocomplete_root.as_deref()?;
+    let config_dir = user_config_dir().ok()?;
+    let path = VanoraSettings::load(folder, &config_dir)
+        .session_store()
+        .ok()?
+        .session_path(id);
+    path.exists().then_some(path)
+}
+
+/// A tab reconnected to a restarted shared Core, which has a new address and
+/// owner token: tabs opened later and the tab's `/login` use them from now on.
+pub(crate) fn shared_core_peer_changed(
+    tabs: &mut [Tab],
+    hosts: &mut hosts::Hosts,
+    tab_id: usize,
+    peer: RemotePeer,
+) {
+    if let Some(auth) = tabs
+        .iter_mut()
+        .find(|tab| tab.id == tab_id)
+        .and_then(|tab| tab.app.remote_provider_auth.as_mut())
+    {
+        auth.set_peer(peer.clone());
+    }
+    hosts.set_shared_core_peer(peer);
+}
+
 /// Start receiving worker events after the tab can receive them in the event loop.
 pub(crate) fn place_remote_tab(
     tabs: &mut Vec<Tab>,
@@ -843,10 +925,15 @@ fn begin_tab_shutdown(tab: Tab) -> TabWorkers {
         cancel_tx,
         worker,
         interaction_worker,
+        private_core,
         ..
     } = tab;
     app.abandon_interactions();
-    cancel_tx.send_replace(CancelCommand::Shutdown);
+    cancel_tx.send_replace(if private_core {
+        CancelCommand::Close
+    } else {
+        CancelCommand::Shutdown
+    });
     drop(prompt_tx);
     drop(queue_tx);
     drop(setting_tx);

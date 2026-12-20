@@ -197,6 +197,28 @@ impl AgentSession {
             .workspace_resource_options
             .as_ref()
             .context("workspace resource discovery is unavailable for this session")?;
+        // Plugins enabled, disabled, added or removed since the session opened
+        // (with `/plugins`, say) join it too, with their commands, prompts and
+        // skills, as they joined a terminal's own session. A session that may
+        // not start plugin runtimes (a Host task) has none to reload.
+        if let Some(cli_plugins) = &options.cli_plugins {
+            let settings = if self.workspace_trusted {
+                VanoraSettings::read_for_workspace(&self.tool_dir, &options.user_config_dir)
+            } else {
+                VanoraSettings::read_for_user(&options.user_config_dir)
+            };
+            let config = PluginLoadConfig {
+                workspace: &self.tool_dir,
+                user_config_dir: &options.user_config_dir,
+                settings: &settings,
+                cli_plugins,
+                workspace_trusted: self.workspace_trusted,
+                trust_project: options.trusts_project_plugins(&settings),
+            };
+            for error in self.plugins().reload_from_config(&config).await {
+                log::warn!("vanora: plugin: {error}");
+            }
+        }
         let catalogs = options
             .discover_catalogs(
                 &self.tool_dir,

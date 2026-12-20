@@ -503,7 +503,9 @@ impl SessionArchives {
     pub(super) fn archived_at(&self, session_id: SessionId) -> Result<Option<u64>> {
         self.with_connection(|connection| {
             Ok(connection
-                .prepare_cached("SELECT archived_at_ms FROM session_archives WHERE session_id = ?1")?
+                .prepare_cached(
+                    "SELECT archived_at_ms FROM session_archives WHERE session_id = ?1",
+                )?
                 .query_row(params![session_id.to_string()], |row| row.get(0))
                 .optional()?)
         })

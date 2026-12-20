@@ -109,6 +109,13 @@ impl App {
             | UiEvent::HostTask(_)
             | UiEvent::HostDirectory(_)
             | UiEvent::SharedCorePeerChanged(_) => {}
+            UiEvent::ConversationReplaced { .. } => {
+                self.transcript.push_str(
+                    "\n[The shared Core restarted before this conversation was saved; continuing in a new conversation in the same folder.]\n",
+                );
+                self.follow_stream_output();
+                self.status = "Shared Core restarted · continuing in a new conversation".to_owned();
+            }
             UiEvent::ConfirmCoreRestart {
                 active_tasks,
                 reason,
@@ -650,7 +657,7 @@ impl App {
                 messages,
             } => install_fork_targets(self, session_id, messages),
             UiEvent::RemoteTreeLoaded {
-                tree,
+                entries,
                 leaf_id,
                 error,
             } => match error {
@@ -660,7 +667,7 @@ impl App {
                         sanitize_terminal_text(&error)
                     );
                 }
-                None => install_session_tree(self, &tree, leaf_id.as_deref()),
+                None => install_session_tree(self, &entries, leaf_id.as_deref()),
             },
             UiEvent::RemoteProjectPluginTrustLoaded(result) => match result {
                 Ok(snapshot) => {
@@ -1546,6 +1553,8 @@ impl App {
                     } else if self.remote_turn_uncertain {
                         "Turn state uncertain · Ctrl+C to abort/recover · transient output may be missing"
                             .to_owned()
+                    } else if self.history_changed_refresh {
+                        "Session history refreshed".to_owned()
                     } else {
                         "History refreshed · output produced during disconnection may be missing"
                             .to_owned()
@@ -1555,6 +1564,7 @@ impl App {
                 } else {
                     self.status = "Session history refreshed".to_owned();
                 }
+                self.history_changed_refresh = false;
                 self.follow_stream_output();
             }
             UiEvent::RemoteHistoryFailed(message) => {
@@ -1700,9 +1710,15 @@ impl App {
                 history_changed,
             } => {
                 self.host_tasks.invalidate_remote_proposal();
-                self.pending_interactions.clear();
-                self.reset_interaction_input();
-                self.remote_turn_uncertain = active_prompt;
+                if history_changed {
+                    // The stream is intact: Core withdraws the requests the
+                    // change closed, and a run in progress keeps its state.
+                    self.history_changed_refresh = true;
+                } else {
+                    self.pending_interactions.clear();
+                    self.reset_interaction_input();
+                    self.remote_turn_uncertain = active_prompt;
+                }
                 if active_prompt {
                     self.state = RunState::Uncertain;
                 }

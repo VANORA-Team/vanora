@@ -47,6 +47,7 @@ async fn existing_lan_device_can_manage_workspaces_and_tasks() -> Result<()> {
             Ok(crate::protocol::workspace::WorkspaceSessionRequest {
                 path: path_string(path)?,
                 launch: Vec::new(),
+                resume: None,
             })
         };
 

@@ -365,6 +365,44 @@ async fn remote_session_import_rejects_invalid_oversized_and_reserved_uploads() 
 }
 
 #[tokio::test]
+async fn the_owner_imports_an_export_past_the_upload_limit_from_its_file() {
+    // A terminal on the Core's machine imported session files itself, of any
+    // size; that Core reads the file the owner names instead of an upload.
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let host = directory.path();
+    let server = TestServer::start(
+        host,
+        test_config(host, MODEL, ThinkingSelection::Unspecified),
+    )
+    .await;
+    let source = SessionStore::project(host.join("elsewhere"));
+    let large = source
+        .create(SessionMetadata::new(
+            json!({"provider": "openai", "model": MODEL, "cwd": host}),
+        ))
+        .unwrap()
+        .id;
+    source
+        .append(
+            large,
+            "message",
+            json!({"type": "user", "payload": "x".repeat(MAX_SESSION_IMPORT_BYTES)}),
+        )
+        .unwrap();
+    let export = host.join("large-export.jsonl");
+    source
+        .export_jsonl(large, &mut fs::File::create(&export).unwrap())
+        .unwrap();
+    assert!(fs::metadata(&export).unwrap().len() > MAX_SESSION_IMPORT_BYTES as u64);
+
+    let owner = server.peer(OWNER_TOKEN);
+    let imported = owner.import_session_file(&export).await.unwrap();
+    assert_eq!(imported, large.to_string());
+    assert_persisted_sessions(&SessionStore::project(host), [large]);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn path_completion_uses_the_attached_workspace_for_writers_only() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
     let startup = directory.path();

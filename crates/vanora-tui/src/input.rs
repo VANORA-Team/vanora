@@ -5807,6 +5807,7 @@ mod modal_ctrl_c_and_paste_tests {
             remote_interaction_tx: None,
             worker: None,
             interaction_worker: None,
+            private_core: false,
         };
         let mode = RemoteSessionMode {
             host: None,

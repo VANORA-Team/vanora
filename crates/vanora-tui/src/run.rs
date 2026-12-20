@@ -231,6 +231,9 @@ fn prompt_path_source(tab: &Tab, hosts: &hosts::Hosts) -> Option<PathAutocomplet
 /// batch takes to apply.
 pub(crate) const WORKER_EVENT_BATCH: usize = 64;
 
+/// How long exit waits for a Core this process hosts to stop after its tabs.
+const PRIVATE_CORE_EXIT_GRACE: Duration = Duration::from_secs(2);
+
 /// Applies up to [`WORKER_EVENT_BATCH`] queued worker events, oldest first, and reports
 /// whether more are still waiting.
 pub(crate) fn drain_worker_events(
@@ -878,6 +881,14 @@ async fn run_with_args(
             }
             let remote = RemoteSessionMode::connect(peer, None, keymap.clone()).await?;
             let session_id = match core_args.resume {
+                // --tool-dir names the folder the conversation goes on in,
+                // as for one whose folder moved.
+                Some(id) if explicit_tool_dir => {
+                    remote
+                        .peer
+                        .reopen_session_in(&id.to_string(), &workspace_path)
+                        .await?
+                }
                 Some(id) => id.to_string(),
                 None => {
                     remote
@@ -908,6 +919,7 @@ async fn run_with_args(
             }),
             overrides: overrides.clone(),
             launch: core.launch.clone(),
+            workspace: workspace_path.clone(),
         });
         embedded_core = core.embedded;
         // A conversation picked in the history search lands on the picked match.
@@ -923,7 +935,11 @@ async fn run_with_args(
             history_anchor,
             event_tx.clone(),
         );
-        overrides.apply(&tab);
+        if args.resume.is_some() {
+            overrides.apply_to_resumed(&tab);
+        } else {
+            overrides.apply(&tab);
+        }
         if plugin_trust_changed {
             let _ = tab
                 .setting_tx
@@ -1051,7 +1067,7 @@ async fn run_with_args(
                 } else if let UiEvent::HostDirectory(update) = event {
                     hosts.update_directory(tab_id, *update, &mut tabs);
                 } else if let UiEvent::SharedCorePeerChanged(peer) = event {
-                    hosts.set_shared_core_peer(peer);
+                    shared_core_peer_changed(&mut tabs, &mut hosts, tab_id, peer);
                 } else if let UiEvent::HostTabOpened { name, path, result } = event {
                     hosts.finish_open(
                         (name, path),
@@ -3648,7 +3664,7 @@ async fn run_with_args(
                     } else if let UiEvent::HostDirectory(update) = event {
                         hosts.update_directory(tab_id, *update, &mut tabs);
                     } else if let UiEvent::SharedCorePeerChanged(peer) = event {
-                        hosts.set_shared_core_peer(peer);
+                        shared_core_peer_changed(&mut tabs, &mut hosts, tab_id, peer);
                     } else if let UiEvent::HostTabOpened { name, path, result } = event {
                         hosts.finish_open((name, path), tab_id, *result, &mut tabs, &mut active_tab, &event_tx);
                     } else if let UiEvent::Interaction(request) = event {
@@ -3710,9 +3726,14 @@ async fn run_with_args(
         shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
     }
     // A Core this process hosts stops after its clients, so its session workers
-    // save what the closed tabs left them.
-    if let Some(core) = embedded_core.take() {
-        core.shutdown().await;
+    // save what the closed tabs left them. Its conversations are saved as they
+    // go, so a worker stuck in a long tool call cannot hold the exit for long.
+    if let Some(core) = embedded_core.take()
+        && time::timeout(PRIVATE_CORE_EXIT_GRACE, core.shutdown())
+            .await
+            .is_err()
+    {
+        eprintln!("vanora-tui: the private Core did not stop in time; exiting without it");
     }
     // The screen is restored and every tab had its grace window, so leave now instead of dropping
     // the runtime: a sandboxed `!` command runs in a blocking task the runtime cannot cancel, and

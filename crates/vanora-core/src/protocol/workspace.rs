@@ -40,6 +40,11 @@ pub struct WorkspaceSessionRequest {
     /// the owner may send them; an empty list opens an ordinary conversation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub launch: Vec<String>,
+    /// A saved conversation to open in `path` instead of the folder it
+    /// recorded, as `vanora --resume ID --tool-dir DIR` does; one a client
+    /// already has open keeps its folder. Only the owner may send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

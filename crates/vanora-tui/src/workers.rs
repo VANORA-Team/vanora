@@ -86,7 +86,7 @@ fn decode_remote_model_scope(
 pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams) -> Result<()> {
     let RemoteSessionWorkerParams {
         tab_id,
-        session_id,
+        mut session_id,
         history_anchor,
         mut peer,
         writer,
@@ -100,6 +100,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
         event_tx,
         local_core,
         shared_core,
+        replacement,
     } = params;
     const INITIAL_RECONNECT_DELAY: Duration = Duration::from_millis(250);
     const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(5);
@@ -151,7 +152,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                             CancelCommand::Shutdown
                         };
                         match command {
-                            CancelCommand::Shutdown => return Ok(()),
+                            CancelCommand::Shutdown | CancelCommand::Close => return Ok(()),
                             CancelCommand::User => {
                                 drain_queued_remote_prompts(&mut prompt_rx);
                                 if active_prompt.id.is_some() {
@@ -169,12 +170,16 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
             }
 
             // A restarted shared Core publishes a new endpoint and owner token.
+            // New tabs and `/login` use them at once, whether or not this
+            // tab's conversation can attach again.
             let mut refreshed = false;
             if reconnecting && let Some(shared) = &shared_core {
                 match shared.peer(failed_attempts).await {
                     Ok(fresh) => {
                         peer = fresh;
                         refreshed = true;
+                        let _ =
+                            event_tx.send((tab_id, UiEvent::SharedCorePeerChanged(peer.clone())));
                     }
                     Err(error) => {
                         failed_attempts += 1;
@@ -192,33 +197,35 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                     }
                 }
             }
-            let connect = peer.connect_session_with_subagents(
-                &session_id,
-                event_cursors.get(&session_id).copied(),
-            );
-            tokio::pin!(connect);
-            let connection = loop {
-                tokio::select! {
-                    result = &mut connect => break result,
-                    command = cancel_rx.changed() => {
-                        let command = if command.is_ok() {
-                            *cancel_rx.borrow_and_update()
-                        } else {
-                            CancelCommand::Shutdown
-                        };
-                        match command {
-                            CancelCommand::Shutdown => return Ok(()),
-                            CancelCommand::User => {
-                                drain_queued_remote_prompts(&mut prompt_rx);
-                                if active_prompt.id.is_some() {
-                                    active_prompt.cancelled = true;
+            let connection = {
+                let connect = peer.connect_session_with_subagents(
+                    &session_id,
+                    event_cursors.get(&session_id).copied(),
+                );
+                tokio::pin!(connect);
+                loop {
+                    tokio::select! {
+                        result = &mut connect => break result,
+                        command = cancel_rx.changed() => {
+                            let command = if command.is_ok() {
+                                *cancel_rx.borrow_and_update()
+                            } else {
+                                CancelCommand::Shutdown
+                            };
+                            match command {
+                                CancelCommand::Shutdown | CancelCommand::Close => return Ok(()),
+                                CancelCommand::User => {
+                                    drain_queued_remote_prompts(&mut prompt_rx);
+                                    if active_prompt.id.is_some() {
+                                        active_prompt.cancelled = true;
+                                    }
+                                    clear_queue_pending = true;
+                                    queue_clear_reason = QueueRestoreReason::Interrupted;
+                                    abort_pending = true;
+                                    cancel_event_reported = false;
                                 }
-                                clear_queue_pending = true;
-                                queue_clear_reason = QueueRestoreReason::Interrupted;
-                                abort_pending = true;
-                                cancel_event_reported = false;
+                                CancelCommand::Idle => {}
                             }
-                            CancelCommand::Idle => {}
                         }
                     }
                 }
@@ -226,10 +233,6 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
             match connection {
                 Ok(connection) => {
                     failed_attempts = 0;
-                    if refreshed {
-                        let _ =
-                            event_tx.send((tab_id, UiEvent::SharedCorePeerChanged(peer.clone())));
-                    }
                     if reconnecting {
                         let has_uncertain_prompt =
                             active_prompt.id.is_some() && !active_prompt.failure_reported;
@@ -253,6 +256,52 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                     connection.into_parts()
                 }
                 Err(error) => {
+                    // A conversation lives in its Core's memory until its first
+                    // message saves it, so a restarted shared Core does not know
+                    // a fresh one. Nothing of it is lost: continue in a new
+                    // conversation in the same folder, opened the same way.
+                    if refreshed
+                        && is_remote_session_not_found(&error)
+                        && let Some(replacement) = &replacement
+                    {
+                        match peer
+                            .create_workspace_session_with_launch(
+                                &replacement.workspace,
+                                &replacement.launch,
+                            )
+                            .await
+                        {
+                            Ok(replaced) => {
+                                session_id = replaced.clone();
+                                event_cursors.clear();
+                                history_loaded_once = false;
+                                active_prompt.clear();
+                                let _ = event_tx.send((
+                                    tab_id,
+                                    UiEvent::ConversationReplaced {
+                                        session_id: replaced,
+                                        overrides: replacement.overrides.clone(),
+                                    },
+                                ));
+                                continue;
+                            }
+                            Err(error) => {
+                                failed_attempts += 1;
+                                let status = remote_reconnect_status(
+                                    &active_prompt,
+                                    format!(
+                                        "could not open a new conversation · {}",
+                                        sanitize_terminal_text(&format!("{error:#}"))
+                                    ),
+                                );
+                                let _ =
+                                    event_tx.send((tab_id, UiEvent::RemoteReconnecting(status)));
+                                reconnect_delay =
+                                    reconnect_delay.saturating_mul(2).min(MAX_RECONNECT_DELAY);
+                                continue;
+                            }
+                        }
+                    }
                     failed_attempts += 1;
                     let protocol_mismatch = is_remote_protocol_version_mismatch(&error);
                     // A restarted shared Core rejects the old owner token; the next attempt
@@ -276,7 +325,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                             } else {
                                 CancelCommand::Shutdown
                             };
-                            if command == CancelCommand::Shutdown {
+                            if matches!(command, CancelCommand::Shutdown | CancelCommand::Close) {
                                 return Ok(());
                             }
                         }
@@ -577,7 +626,7 @@ pub(crate) async fn run_remote_session_worker(params: RemoteSessionWorkerParams)
                         }
                         SessionSettingRequest::LoadTree => {
                             let _ = event_tx.send((tab_id, UiEvent::RemoteTreeLoaded {
-                                tree: Vec::new(),
+                                entries: Vec::new(),
                                 leaf_id: None,
                                 error: Some(
                                     "connection was lost while loading the session tree; retry after reconnect"
@@ -809,6 +858,17 @@ pub(crate) fn is_remote_authentication_failure(error: &anyhow::Error) -> bool {
                     matches!(response.status().as_u16(), 401 | 403)
                 }
                 _ => false,
+            })
+    })
+}
+
+pub(crate) fn is_remote_session_not_found(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<vanora_core::remote::RemoteServerHttpError>()
+            .is_some_and(|error| {
+                error.code()
+                    == Some(vanora_core::remote::RemoteServerHttpErrorCode::SessionNotFound)
             })
     })
 }
@@ -1121,13 +1181,19 @@ pub(crate) async fn run_remote_session_connection(
     }
     request_remote_session_stats(tab_id, &mut writer, next_command_id, &mut latest_stats_id)
         .await?;
-    // The quota of this machine's own provider account shows in the status band, and a new
-    // conversation takes its title from its first message, as when the terminal ran the
-    // session itself.
+    // The quota of this machine's own provider account shows in the status band, a new
+    // conversation takes its title from its first message, and the model can search the
+    // saved sessions and use this machine's desktop, as when the terminal ran the session
+    // itself.
     if local_core {
         request_plan_quota(tab_id, &mut writer, next_command_id, event_tx).await?;
         writer
             .send_record(RpcInputRecord::Command(RpcCommand::EnableAutomaticTitle {
+                id: None,
+            }))
+            .await?;
+        writer
+            .send_record(RpcInputRecord::Command(RpcCommand::EnableTerminalTools {
                 id: None,
             }))
             .await?;
@@ -1143,7 +1209,7 @@ pub(crate) async fn run_remote_session_connection(
             command = async {
                 if tree_interrupt_pending {
                     match *cancel_rx.borrow_and_update() {
-                        CancelCommand::Shutdown => CancelCommand::Shutdown,
+                        command @ (CancelCommand::Shutdown | CancelCommand::Close) => command,
                         _ => CancelCommand::User,
                     }
                 } else if cancel_rx.changed().await.is_ok() {
@@ -1194,6 +1260,50 @@ pub(crate) async fn run_remote_session_connection(
                         *abort_pending = false;
                     }
                     CancelCommand::Shutdown => {
+                        let _ = writer.close().await;
+                        return Ok(());
+                    }
+                    CancelCommand::Close => {
+                        // Nothing could answer or follow what keeps running
+                        // in a private Core once its only tab is gone.
+                        const CLOSE_REPLY_WAIT: Duration = Duration::from_secs(2);
+                        let mut waiting = HashSet::new();
+                        for command in [
+                            RpcCommand::ClearQueue {
+                                id: Some(format!("t{tab_id}-close-clear")),
+                            },
+                            RpcCommand::Abort {
+                                id: Some(format!("t{tab_id}-close-abort")),
+                            },
+                            RpcCommand::AbortBash {
+                                id: Some(format!("t{tab_id}-close-abort-bash")),
+                            },
+                        ] {
+                            let id = command.id().map(str::to_owned);
+                            if writer
+                                .send_record(RpcInputRecord::Command(command))
+                                .await
+                                .is_ok()
+                            {
+                                waiting.extend(id);
+                            }
+                        }
+                        // A Core drops the records of a connection that closed
+                        // before it read them, so the tab waits for the replies.
+                        let _ = time::timeout(CLOSE_REPLY_WAIT, async {
+                            while !waiting.is_empty() {
+                                match reader.receive_record().await {
+                                    Ok(Some(RpcOutputRecord::Response(response))) => {
+                                        if let Some(id) = response.id {
+                                            waiting.remove(&id);
+                                        }
+                                    }
+                                    Ok(Some(_)) => {}
+                                    Ok(None) | Err(_) => break,
+                                }
+                            }
+                        })
+                        .await;
                         let _ = writer.close().await;
                         return Ok(());
                     }
@@ -1354,9 +1464,12 @@ pub(crate) async fn run_remote_session_connection(
                         SessionSettingRequest::LoadTree => {
                             pending_settings
                                 .insert(id.clone(), SessionSettingRequest::LoadTree);
+                            // Flat entries: a nested tree is as deep as the
+                            // session is long, past what JSON can carry.
                             writer
-                                .send_record(RpcInputRecord::Command(RpcCommand::GetTree {
+                                .send_record(RpcInputRecord::Command(RpcCommand::GetEntries {
                                     id: Some(id),
+                                    since: None,
                                 }))
                                 .await?;
                         }
@@ -1879,13 +1992,22 @@ pub(crate) async fn run_remote_session_connection(
                 let history_changed = control_type == Some(vanora_core::protocol::EVENT_SESSION_HISTORY_CHANGED);
                 if history_changed || control_type == Some("server_resync_required") {
                     if history_changed || !resync_in_progress {
-                        host_scope = uuid::Uuid::new_v4();
-                        interaction_acks.clear();
+                        // A changed history arrives in cursor order: no event
+                        // was lost, so the run in progress (which may be the
+                        // one this tab just started, as when Core rereads a
+                        // conversation another Core wrote or a retry drops the
+                        // failed reply) keeps streaming and settles as usual.
+                        // Only a gap leaves the run's outcome uncertain.
+                        if !history_changed {
+                            host_scope = uuid::Uuid::new_v4();
+                            interaction_acks.clear();
+                        }
                         event_tx
                             .send((
                                 tab_id,
                                 UiEvent::RemoteEventsResyncing {
-                                    active_prompt: active_prompt.id.is_some()
+                                    active_prompt: !history_changed
+                                        && active_prompt.id.is_some()
                                         && !active_prompt.failure_reported,
                                     history_changed,
                                 },
@@ -1918,12 +2040,14 @@ pub(crate) async fn run_remote_session_connection(
                         goal_snapshot_request = Some(state_id.clone());
                         resync_state_id = Some(state_id);
                         resync_in_progress = true;
-                        reconciling_after_reconnect = true;
-                        reconnect_prompt_id = active_prompt
-                            .id
-                            .as_ref()
-                            .filter(|_| !active_prompt.failure_reported)
-                            .cloned();
+                        if !history_changed {
+                            reconciling_after_reconnect = true;
+                            reconnect_prompt_id = active_prompt
+                                .id
+                                .as_ref()
+                                .filter(|_| !active_prompt.failure_reported)
+                                .cloned();
+                        }
                     }
                     continue;
                 }
@@ -3030,7 +3154,7 @@ pub(crate) async fn run_remote_session_connection(
                         }
                     }
                     RpcOutputRecord::Response(response)
-                        if response.command == "get_tree" =>
+                        if response.command == "get_entries" =>
                     {
                         let requested = response.id.as_deref().is_some_and(|id| {
                             matches!(
@@ -3039,24 +3163,24 @@ pub(crate) async fn run_remote_session_connection(
                             )
                         });
                         if requested {
-                            let (tree, leaf_id, error) = if response.success {
+                            let (entries, leaf_id, error) = if response.success {
                                 match response.data {
-                                    Some(data) => {
-                                        let tree = data
-                                            .get("tree")
-                                            .and_then(serde_json::Value::as_array)
-                                            .cloned();
+                                    Some(mut data) => {
+                                        let entries = match data.get_mut("entries").map(serde_json::Value::take) {
+                                            Some(serde_json::Value::Array(entries)) => Some(entries),
+                                            _ => None,
+                                        };
                                         let leaf_id = data
                                             .get("leafId")
                                             .and_then(serde_json::Value::as_str)
                                             .map(str::to_owned);
-                                        match tree {
-                                            Some(tree) => (tree, leaf_id, None),
+                                        match entries {
+                                            Some(entries) => (entries, leaf_id, None),
                                             None => (
                                                 Vec::new(),
                                                 None,
                                                 Some(
-                                                    "server returned an unsupported get_tree response"
+                                                    "server returned an unsupported get_entries response"
                                                         .to_owned(),
                                                 ),
                                             ),
@@ -3079,7 +3203,7 @@ pub(crate) async fn run_remote_session_connection(
                             };
                             event_tx
                                 .send((tab_id, UiEvent::RemoteTreeLoaded {
-                                    tree,
+                                    entries,
                                     leaf_id,
                                     error,
                                 }))

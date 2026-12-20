@@ -3224,7 +3224,8 @@ mod session_initialization_tests {
         // this session's own and must not look like such a change.
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::project(directory.path());
-        let mut session = AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
+        let mut session =
+            AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
         session.persist_pending_for_test().unwrap();
         session.refresh_request_session_id();
         let id = session.session_id().unwrap();
@@ -3247,7 +3248,11 @@ mod session_initialization_tests {
 
         // A record another runtime wrote is still a change.
         store
-            .append(id, "message", json!({"type": "user", "payload": "elsewhere"}))
+            .append(
+                id,
+                "message",
+                json!({"type": "user", "payload": "elsewhere"}),
+            )
             .unwrap();
         assert!(session.reload_if_changed_elsewhere().unwrap());
     }

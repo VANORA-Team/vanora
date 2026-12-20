@@ -8,7 +8,7 @@ mod session_tree;
 
 #[cfg(test)]
 pub(crate) use session_tree::{
-    flatten_session_tree, session_tree_entry_text, session_tree_state_from_values,
+    flatten_session_tree, session_tree_entry_text, session_tree_state_from_entries,
 };
 pub(crate) use session_tree::{
     handle_tui_tree_command, install_session_tree, refresh_branch_picker_tree,
@@ -768,12 +768,20 @@ pub(crate) fn open_session_picker(
         report_resume_error(app, "No saved sessions found");
         return;
     }
-    app.session_picker = Some(if let Some(access) = &app.remote_access {
-        let mut picker = SessionPicker::new_remote(items, current_session);
-        picker.can_manage = access.session_id().is_none();
+    let can_manage = app
+        .remote_access
+        .as_ref()
+        .is_none_or(|access| access.session_id().is_none());
+    app.session_picker = Some(if current_dir.is_some() || app.remote_access.is_none() {
+        // This machine's Core lists every session it saved, so the picker
+        // offers the folder scope, as it did when the terminal read them.
+        let mut picker = SessionPicker::new(items, current_dir, current_session);
+        picker.can_manage = can_manage;
         picker
     } else {
-        SessionPicker::new(items, current_dir, current_session)
+        let mut picker = SessionPicker::new_remote(items, current_session);
+        picker.can_manage = can_manage;
+        picker
     });
     app.status = "Resume session".to_owned();
 }
@@ -2581,6 +2589,10 @@ pub(crate) fn is_jsonl_export_path(output_path: &str) -> bool {
 pub(crate) struct SessionExportSource {
     pub(crate) peer: RemotePeer,
     pub(crate) id: SessionId,
+    /// The conversation's folder when its Core runs on this machine, which a
+    /// relative export path names a file in, as it did when the terminal ran
+    /// the session; otherwise the terminal's own folder.
+    pub(crate) directory: Option<PathBuf>,
 }
 
 pub(crate) fn handle_tui_export_command(
@@ -2615,9 +2627,15 @@ pub(crate) fn handle_tui_export_command(
         vanora_core::runtime::SessionExportFormat::Html
     };
     tokio::spawn(async move {
-        let result = export_remote_session(source.peer, source.id, output_path, format)
-            .await
-            .map_err(|error| format!("{error:#}"));
+        let result = export_remote_session(
+            source.peer,
+            source.id,
+            source.directory,
+            output_path,
+            format,
+        )
+        .await
+        .map_err(|error| format!("{error:#}"));
         let _ = event_tx.send((tab_id, UiEvent::ExportFinished { format, result }));
     });
     true
@@ -2626,6 +2644,7 @@ pub(crate) fn handle_tui_export_command(
 pub(crate) async fn export_remote_session(
     peer: RemotePeer,
     id: SessionId,
+    directory: Option<PathBuf>,
     output_path: Option<String>,
     format: vanora_core::runtime::SessionExportFormat,
 ) -> Result<PathBuf> {
@@ -2635,7 +2654,10 @@ pub(crate) async fn export_remote_session(
     };
 
     let (destination, file) = tokio::task::spawn_blocking(move || {
-        let cwd = std::env::current_dir().context("find local export directory")?;
+        let cwd = match directory {
+            Some(directory) => directory,
+            None => std::env::current_dir().context("find local export directory")?,
+        };
         let destination =
             resolve_session_export_path(&cwd, id, output_path.as_deref().map(Path::new), format)?;
         if let Ok(config_dir) = user_config_dir() {

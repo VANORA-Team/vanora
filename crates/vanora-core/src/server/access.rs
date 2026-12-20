@@ -331,10 +331,16 @@ pub(crate) fn authorize_rpc_input(
     }
     if matches!(
         record,
-        RpcInputRecord::Command(RpcCommand::ExportHtml { .. } | RpcCommand::Checkpoint { .. })
+        RpcInputRecord::Command(
+            RpcCommand::ExportHtml { .. }
+                | RpcCommand::Checkpoint { .. }
+                | RpcCommand::EnableTerminalTools { .. }
+        )
     ) {
-        // Both commands can write files on the Core host. Only the owner may
-        // use them. Still disconnect paired devices and grants on revocation.
+        // The first two can write files on the Core host, and the last gives
+        // a session the host's own desktop and saved history, as a terminal
+        // on the host does. Only the owner may use them. Still disconnect
+        // paired devices and grants on revocation.
         return match principal {
             AuthenticatedPrincipal::Owner => unreachable!(),
             AuthenticatedPrincipal::Paired(device_id) => {
@@ -509,7 +515,8 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::Clone { .. }
             | RpcCommand::SwitchSession { .. }
             // Owner-only above; listed here so the grant arms stay exhaustive.
-            | RpcCommand::Checkpoint { .. } => RpcAccess::Forbidden,
+            | RpcCommand::Checkpoint { .. }
+            | RpcCommand::EnableTerminalTools { .. } => RpcAccess::Forbidden,
         },
     })
 }

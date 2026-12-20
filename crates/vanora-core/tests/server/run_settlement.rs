@@ -698,10 +698,73 @@ async fn a_late_title_charge_does_not_reload_the_next_turn() {
         _ => None,
     })
     .await;
-    assert!(!reloaded, "the title charge was taken for another Core's change");
+    assert!(
+        !reloaded,
+        "the title charge was taken for another Core's change"
+    );
     assert_eq!(title_charges(), 1, "the title's tokens are recorded once");
 
     writer.close().await.expect("close session connection");
+    server.stop().await;
+    model_task.abort();
+    let _ = model_task.await;
+}
+
+#[tokio::test]
+async fn terminal_tools_reach_only_the_conversations_a_terminal_asks_for() {
+    // A terminal on the Core's machine gives its conversations what it gave
+    // them when it ran them itself: search over the saved sessions. Other
+    // clients' conversations do not get it.
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let replies = Arc::new(Mutex::new(VecDeque::from([
+        completion(FINAL_TEXT, None),
+        completion(FINAL_TEXT, None),
+    ])));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind model stub");
+    let model_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (requests, mut model_requests) = mpsc::unbounded_channel();
+    let model_routes = Router::new()
+        .route("/v1/chat/completions", post(capture_model_reply))
+        .with_state((Arc::clone(&replies), requests));
+    let model_task = tokio::spawn(async move { axum::serve(listener, model_routes).await });
+    let mut config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
+    config.provider = "deepseek".parse().expect("DeepSeek provider");
+    config.api = Some(ProviderApi::OpenAiCompletions);
+    config.base_url = Some(model_url.clone());
+    config.base_url_override = Some(model_url);
+    let server = TestServer::start(directory.path(), config).await;
+    let peer = server.peer(OWNER_TOKEN);
+
+    let mut offers_search = Vec::new();
+    for terminal in [true, false] {
+        let session = peer.create_session().await.expect("create session");
+        let (mut writer, mut reader) = peer
+            .connect_session(&session)
+            .await
+            .expect("connect session")
+            .into_parts();
+        if terminal {
+            writer
+                .send_record(RpcInputRecord::Command(RpcCommand::EnableTerminalTools {
+                    id: Some("terminal".to_owned()),
+                }))
+                .await
+                .expect("ask for the terminal's tools");
+            assert_success(&mut reader, "terminal").await;
+        }
+        prompt(&mut writer, &mut reader, "turn").await;
+        next_event(&mut reader, "session_settled").await;
+        let request = timeout(WAIT, model_requests.recv())
+            .await
+            .expect("model request in time")
+            .expect("a model request");
+        offers_search.push(request.to_string().contains("session_search"));
+        writer.close().await.expect("close session connection");
+    }
+    assert_eq!(offers_search, [true, false]);
+
     server.stop().await;
     model_task.abort();
     let _ = model_task.await;

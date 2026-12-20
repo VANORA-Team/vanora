@@ -65,6 +65,20 @@ async fn read_session_import(path: &Path) -> Result<Vec<u8>> {
     Ok(jsonl)
 }
 
+/// How this terminal talks to a Core. It always asks for the agent's
+/// warnings and edit previews, which the Core sends only to clients that ask.
+/// With owner access it also coordinates host tasks, which a session grant
+/// cannot. A tab that reconnects to a restarted shared Core configures its
+/// fresh connection the same way.
+pub(crate) fn terminal_client(peer: RemotePeer, owner_access: bool) -> RemotePeer {
+    let peer = peer.with_vanora_extensions();
+    if owner_access {
+        peer.with_host_coordination()
+    } else {
+        peer
+    }
+}
+
 impl RemoteSessionMode {
     pub(crate) async fn connect(
         peer: RemotePeer,
@@ -72,11 +86,7 @@ impl RemoteSessionMode {
         keymap: keymap::KeymapCell,
     ) -> Result<Self> {
         let access = peer.access().await?;
-        let peer = if access.session_id().is_none() {
-            peer.with_host_coordination()
-        } else {
-            peer
-        };
+        let peer = terminal_client(peer, access.session_id().is_none());
         let model_catalog = if !access.is_view_only()
             && let Ok(Ok(models)) = time::timeout(Duration::from_secs(5), peer.list_models()).await
         {
@@ -132,6 +142,8 @@ impl RemoteSessionMode {
     }
 
     async fn new_session_id(&self, workspace: Option<&str>) -> Result<String> {
+        let workspace =
+            workspace.or_else(|| self.local.as_ref().map(|local| local.workspace.as_str()));
         match (self.access.session_id(), workspace) {
             (Some(id), _) => Ok(id.to_owned()),
             (None, Some(workspace)) => {
@@ -165,6 +177,13 @@ impl RemoteSessionMode {
                 let new_conversation = matches!(&target, RemoteTabTarget::New);
                 let session_id = match target {
                     RemoteTabTarget::New => remote.new_session_id(workspace.as_deref()).await?,
+                    // This machine's Core reads the file itself, without the
+                    // upload limit, as the terminal did when it imported.
+                    RemoteTabTarget::Import(path) if remote.local.is_some() => {
+                        let path = std::path::absolute(&path)
+                            .with_context(|| format!("locate session export {}", path.display()))?;
+                        remote.peer.import_session_file(&path).await?
+                    }
                     RemoteTabTarget::Import(path) => {
                         let jsonl = read_session_import(&path).await?;
                         remote.peer.import_session_jsonl(jsonl).await?
@@ -191,16 +210,19 @@ impl RemoteSessionMode {
                         match target {
                             SessionResumeTarget::Id(id) => id.to_string(),
                             SessionResumeTarget::Prefix(prefix) => {
-                                let ids = match workspace.as_deref() {
-                                    Some(path) => remote
-                                        .peer
-                                        .list_workspace_sessions(path)
-                                        .await?
-                                        .into_iter()
-                                        .map(|item| item.session_id)
-                                        .collect(),
-                                    None => remote.peer.list_sessions().await?,
-                                };
+                                // A prefix names any session this machine
+                                // saved; on another host, one of the folder's.
+                                let ids =
+                                    match workspace.as_deref().filter(|_| remote.local.is_none()) {
+                                        Some(path) => remote
+                                            .peer
+                                            .list_workspace_sessions(path)
+                                            .await?
+                                            .into_iter()
+                                            .map(|item| item.session_id)
+                                            .collect(),
+                                        None => remote.peer.list_sessions().await?,
+                                    };
                                 resolve_session_prefix(
                                     &prefix,
                                     ids.iter().filter_map(|id| id.parse().ok()),
@@ -545,6 +567,19 @@ pub(crate) struct RemoteSessionWorkerParams {
     pub(crate) local_core: bool,
     /// How to find the shared Core again after it restarted.
     pub(crate) shared_core: Option<SharedCoreReconnect>,
+    /// How to open the conversation again in a restarted shared Core that
+    /// never saw it saved.
+    pub(crate) replacement: Option<ConversationReplacement>,
+}
+
+/// Where and how a tab's conversation was opened, so a shared Core that
+/// restarted before the conversation's first message saved it can open a new
+/// one in its place.
+#[derive(Clone, Debug)]
+pub(crate) struct ConversationReplacement {
+    pub(crate) workspace: String,
+    pub(crate) launch: Vec<String>,
+    pub(crate) overrides: LaunchOverrides,
 }
 
 pub(crate) struct RemoteConnectionParams<'a> {

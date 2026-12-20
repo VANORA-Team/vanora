@@ -2320,7 +2320,10 @@ async fn unanswering_provider(project: &TestProject) -> (PathBuf, tokio::task::J
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .expect("bind a provider socket that never responds");
-    let base_url = format!("http://{}/v1", listener.local_addr().expect("provider address"));
+    let base_url = format!(
+        "http://{}/v1",
+        listener.local_addr().expect("provider address")
+    );
     let models_path = project.write_model_config_at(&base_url);
     let hold = tokio::spawn(async move {
         let mut held = Vec::new();
@@ -2354,7 +2357,10 @@ async fn rpc_bash_runs_beside_a_turn_and_the_end_of_input_ends_both() {
         json!({"type": "prompt", "id": "turn", "message": "hold"}),
         json!({"type": "bash", "id": "beside", "command": "echo beside"}),
     );
-    stdin.write_all(input.as_bytes()).await.expect("send the turn and bash");
+    stdin
+        .write_all(input.as_bytes())
+        .await
+        .expect("send the turn and bash");
     read_rpc_until(&mut lines, &mut records, "the bash reply", |record| {
         record["type"] == "response" && record["id"] == "beside"
     })
@@ -2375,17 +2381,29 @@ async fn rpc_bash_runs_beside_a_turn_and_the_end_of_input_ends_both() {
         "printf 'started\\n'; exec sleep 60"
     };
     stdin
-        .write_all(format!("{}\n", json!({"type": "bash", "id": "long", "command": long})).as_bytes())
+        .write_all(
+            format!(
+                "{}\n",
+                json!({"type": "bash", "id": "long", "command": long})
+            )
+            .as_bytes(),
+        )
         .await
         .expect("send a long bash command");
-    read_rpc_until(&mut lines, &mut records, "the long command's output", |record| {
-        record["type"] == "bash_execution_update" && record["id"] == "long"
-    })
+    read_rpc_until(
+        &mut lines,
+        &mut records,
+        "the long command's output",
+        |record| record["type"] == "bash_execution_update" && record["id"] == "long",
+    )
     .await;
     drop(stdin);
-    read_rpc_until(&mut lines, &mut records, "the long command's reply", |record| {
-        record["type"] == "response" && record["id"] == "long"
-    })
+    read_rpc_until(
+        &mut lines,
+        &mut records,
+        "the long command's reply",
+        |record| record["type"] == "response" && record["id"] == "long",
+    )
     .await;
     let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
         .await
@@ -2399,12 +2417,10 @@ async fn rpc_bash_runs_beside_a_turn_and_the_end_of_input_ends_both() {
     assert_eq!(turn["success"], true, "{turn}");
     assert!(turn["data"].get("runId").is_none(), "{turn}");
     assert!(
-        records
-            .iter()
-            .all(|record| !matches!(
-                record["type"].as_str(),
-                Some("bash_execution_start" | "bash_execution_end")
-            )),
+        records.iter().all(|record| !matches!(
+            record["type"].as_str(),
+            Some("bash_execution_start" | "bash_execution_end")
+        )),
         "{records:#?}"
     );
 }
@@ -2443,7 +2459,10 @@ async fn rpc_new_session_during_a_turn_ends_the_turn() {
         json!({"type": "prompt", "id": "turn", "message": "hold"}),
         json!({"type": "new_session", "id": "fresh"}),
     );
-    stdin.write_all(input.as_bytes()).await.expect("send the commands");
+    stdin
+        .write_all(input.as_bytes())
+        .await
+        .expect("send the commands");
     // The input stays open: only cancelling the turn lets the new session start.
     read_rpc_until(&mut lines, &mut records, "the new session", |record| {
         record["type"] == "response" && record["id"] == "fresh"
@@ -2453,9 +2472,12 @@ async fn rpc_new_session_during_a_turn_ends_the_turn() {
         .write_all(format!("{}\n", json!({"type": "get_state", "id": "state"})).as_bytes())
         .await
         .expect("ask for the state");
-    read_rpc_until(&mut lines, &mut records, "the state of the new session", |record| {
-        record["type"] == "response" && record["id"] == "state"
-    })
+    read_rpc_until(
+        &mut lines,
+        &mut records,
+        "the state of the new session",
+        |record| record["type"] == "response" && record["id"] == "state",
+    )
     .await;
     drop(stdin);
     let _ = tokio::time::timeout(Duration::from_secs(15), child.wait()).await;

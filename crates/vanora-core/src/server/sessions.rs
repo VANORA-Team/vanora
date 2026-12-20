@@ -1511,6 +1511,55 @@ impl SessionManager {
         self.supervisor.register_worker(agent, true)
     }
 
+    /// Open a saved conversation in `workspace` rather than the folder it
+    /// recorded, as `vanora --resume ID --tool-dir DIR` did when the terminal
+    /// ran its sessions itself: the way to go on with one whose folder moved.
+    /// A conversation a client already has open keeps its folder.
+    pub(crate) async fn reopen_session_in(
+        &self,
+        session_id: SessionId,
+        workspace: &Path,
+    ) -> std::result::Result<SessionHandle, SessionAccessError> {
+        let _change = Arc::clone(&self.workspace_gate).lock_owned().await;
+        let _attach = self.supervisor.attach_gate(session_id).lock_owned().await;
+        if self
+            .archived_at(session_id)
+            .map_err(SessionAccessError::Failed)?
+            .is_some()
+        {
+            return Err(SessionAccessError::Archived(session_id));
+        }
+        if let Some(session) = self.supervisor.get(session_id) {
+            return Ok(session);
+        }
+        let snapshot = self.store.load_shared(session_id)?;
+        let resources = self
+            .workspace_resources(workspace)
+            .await
+            .map_err(SessionAccessError::Failed)?;
+        let mut base = self.workspace_run_config(workspace);
+        base.thinking_selection = ThinkingSelection::Unspecified;
+        let mut config = crate::runtime::restore_session_run_config_with_auth(
+            &base,
+            &snapshot,
+            self.refresh_provider_auth,
+        )
+        .await
+        .map_err(SessionAccessError::Failed)?;
+        config.tool_dir = workspace.to_path_buf();
+        config.agent_project_dir = workspace.join(".vanora/agents");
+        if let Some(resources) = &resources {
+            resources.configure(&mut config);
+        }
+        self.supervisor
+            .ensure_rpc_request_store()
+            .map_err(SessionAccessError::Failed)?;
+        let agent = AgentSession::resume_with_tool_dir(config, self.store.clone(), session_id)
+            .map_err(SessionAccessError::Failed)?;
+        self.register_worker(agent, true, resources)
+            .map_err(SessionAccessError::Failed)
+    }
+
     fn workspace_run_config(&self, workspace: &Path) -> RunConfig {
         let mut config = self.base_run_config();
         if workspace != config.tool_dir {

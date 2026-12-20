@@ -422,6 +422,7 @@ impl CommandContext<'_> {
         Some(SessionExportSource {
             peer: self.mode.peer.clone(),
             id: tab.remote_session_id.as_deref()?.parse().ok()?,
+            directory: tab.autocomplete_root.clone(),
         })
     }
 }

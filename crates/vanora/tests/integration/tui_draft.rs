@@ -412,6 +412,7 @@ async fn serve_legacy_core(directory: &Path) -> anyhow::Result<()> {
             token: "legacy-owner".into(),
             pid,
             pid_start_ticks: daemon::process_start_ticks(pid),
+            core_identity: None,
         },
     )?;
     println!("\nready");

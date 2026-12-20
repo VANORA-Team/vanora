@@ -290,6 +290,26 @@ pub(crate) fn http_client_builder() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
 }
 
+/// The client for one Vanora server. A Core on this machine is reached
+/// directly: `HTTP_PROXY` or `ALL_PROXY` naming a proxy elsewhere, without a
+/// `NO_PROXY` entry for loopback, would otherwise route the request, and the
+/// owner token with it, through that proxy, which cannot reach this machine's
+/// loopback anyway.
+fn http_client_builder_for(base_url: &Url) -> reqwest::ClientBuilder {
+    let loopback = match base_url.host() {
+        Some(url::Host::Ipv4(address)) => address.is_loopback(),
+        Some(url::Host::Ipv6(address)) => address.is_loopback(),
+        Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        None => false,
+    };
+    let builder = http_client_builder();
+    if loopback {
+        builder.no_proxy()
+    } else {
+        builder
+    }
+}
+
 /// An authenticated handle to a remote Vanora host.
 ///
 /// The bearer token is deliberately omitted from formatting and error
@@ -352,12 +372,12 @@ impl RemotePeer {
         device: Option<Arc<devices::Device>>,
     ) -> Result<Self> {
         Ok(Self {
+            http: http_client_builder_for(&base_url)
+                .build()
+                .context("build Vanora HTTP client")?,
             base_url,
             bearer_token,
             device,
-            http: http_client_builder()
-                .build()
-                .context("build Vanora HTTP client")?,
             websocket_tls: None,
             relay: None,
             host_coordination: false,
@@ -417,7 +437,7 @@ impl RemotePeer {
         let additional_roots = parse_ca_certificates(ca_certificates_pem)?;
         let mut peer = Self::new(server_url, bearer_token)?;
 
-        let mut http_builder = http_client_builder();
+        let mut http_builder = http_client_builder_for(&peer.base_url);
         for (index, root) in additional_roots.iter().enumerate() {
             let certificate = reqwest::Certificate::from_der(root.as_ref())
                 .with_context(|| format!("parse additional CA certificate {}", index + 1))?;
@@ -785,6 +805,25 @@ impl RemotePeer {
             )
             .await
             .context("import session into Vanora Core")?;
+        response.into_session_id()
+    }
+
+    /// Import the exported session file at `path` on the Core's own machine,
+    /// which the Core reads itself, so no upload limit applies. The owner
+    /// bearer token is required.
+    pub async fn import_session_file(&self, path: &std::path::Path) -> Result<String> {
+        let path = path
+            .to_str()
+            .context("the session export path is not valid UTF-8")?;
+        let url = self.endpoint(&["v2", "sessions", "import-file"])?;
+        let response: CreatedSessionResponse = self
+            .get_json(
+                self.http
+                    .post(url)
+                    .json(&serde_json::json!({ "path": path })),
+            )
+            .await
+            .context("import session file into Vanora Core")?;
         response.into_session_id()
     }
 

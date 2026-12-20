@@ -50,6 +50,7 @@ rpc_command_names! {
     SetCompactionTrigger => COMMAND_SET_COMPACTION_TRIGGER,
     GetPlanQuota => COMMAND_GET_PLAN_QUOTA,
     EnableAutomaticTitle => COMMAND_ENABLE_AUTOMATIC_TITLE,
+    EnableTerminalTools => COMMAND_ENABLE_TERMINAL_TOOLS,
     AbortRetry => COMMAND_ABORT_RETRY,
     ReplyInteraction => COMMAND_REPLY_INTERACTION,
     Bash => COMMAND_BASH,

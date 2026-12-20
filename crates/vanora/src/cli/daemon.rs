@@ -292,15 +292,16 @@ pub(crate) fn daemon_status(path: &Path) -> Result<ExitCode> {
     }
 }
 
-/// Reads a published endpoint that still names a running process.
+/// Reads a published endpoint whose Core still runs and serves it.
 ///
 /// A corrupt file is reported and then treated as absent, so `start` can
-/// replace it and the read-only commands degrade to "not running".
+/// replace it and the read-only commands degrade to "not running". So is a
+/// file whose PID the system recycled for another program.
 pub(crate) fn live_daemon_endpoint(
     path: &Path,
 ) -> Result<Option<crate::runtime::daemon::DaemonEndpoint>> {
     match crate::runtime::daemon::read_daemon_endpoint(path) {
-        Ok(Some(endpoint)) if crate::runtime::daemon::endpoint_owner_is_live(&endpoint) => {
+        Ok(Some(endpoint)) if crate::runtime::daemon::endpoint_is_running(&endpoint) => {
             Ok(Some(endpoint))
         }
         Ok(_) => Ok(None),
@@ -366,6 +367,7 @@ impl DaemonEndpointFile {
                 token: token.to_owned(),
                 pid: std::process::id(),
                 pid_start_ticks: crate::runtime::daemon::process_start_ticks(std::process::id()),
+                core_identity: Some(crate::runtime::daemon::core_identity()),
             },
         )?;
         Ok(Self {
@@ -437,6 +439,7 @@ mod tests {
                 token: "two".to_owned(),
                 pid: std::process::id().wrapping_add(1),
                 pid_start_ticks: None,
+                core_identity: None,
             },
         )
         .expect("publish successor endpoint");

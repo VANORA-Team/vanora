@@ -167,6 +167,18 @@ impl RemoteEventDecoder {
                     fields.insert("details".into(), details.clone());
                 }
             }
+            // An edit preview, which only clients asking for Vanora's
+            // extensions receive.
+            "tool_execution_preview" => {
+                return Ok(AgentEvent::ToolCallPreview {
+                    id: fields
+                        .get("toolCallId")
+                        .and_then(Value::as_str)
+                        .context("missing toolCallId")?
+                        .to_owned(),
+                    details: fields.remove("details").unwrap_or(Value::Null),
+                });
+            }
             "auto_retry_start" | "auto_retry_end" => rename_fields(
                 fields,
                 &[
@@ -301,6 +313,35 @@ mod tests {
         );
         assert!(
             matches!(decoder.decode(update("new tail", true))?, AgentEvent::ToolCallOutput { delta, truncated: true, .. } if delta == "new tail")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn decodes_the_extension_records_a_terminal_asks_for() -> Result<()> {
+        // The Core encodes warnings and edit previews with the mapper the
+        // terminal decodes: a round trip keeps them.
+        let mut mapper = crate::runtime::pi_events::PiJsonEventMapper::with_vanora_extensions();
+        let mut decoder = RemoteEventDecoder::default();
+        let mut round_trip = |event| -> Result<Vec<AgentEvent>> {
+            mapper
+                .map(event)?
+                .into_iter()
+                .map(|record| decoder.decode(record))
+                .collect()
+        };
+        let warning = round_trip(AgentEvent::Warning {
+            message: "sandbox unavailable".to_owned(),
+        })?;
+        assert!(
+            matches!(warning.as_slice(), [AgentEvent::Warning { message }] if message == "sandbox unavailable")
+        );
+        let preview = round_trip(AgentEvent::ToolCallPreview {
+            id: "call-1".to_owned(),
+            details: json!({ "diff": "+hello" }),
+        })?;
+        assert!(
+            matches!(preview.as_slice(), [AgentEvent::ToolCallPreview { id, details }] if id == "call-1" && details["diff"] == "+hello")
         );
         Ok(())
     }

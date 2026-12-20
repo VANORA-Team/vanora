@@ -145,5 +145,6 @@ pub(crate) fn test_tab(id: usize, title: &str, state: crate::RunState) -> crate:
         cancel_tx,
         worker: None,
         interaction_worker: None,
+        private_core: false,
     }
 }

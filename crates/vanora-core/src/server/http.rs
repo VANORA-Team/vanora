@@ -464,6 +464,7 @@ pub async fn serve_inner(
             "/v2/sessions/import",
             post(import_session).layer(DefaultBodyLimit::max(MAX_SESSION_IMPORT_BYTES)),
         )
+        .route("/v2/sessions/import-file", post(import_session_file))
         .route(
             "/v2/session-requests",
             post(session_requests::request_session),
@@ -915,6 +916,52 @@ async fn import_session(
     let jsonl = Bytes::from_request(request, &state)
         .await
         .map_err(|error| error.status())?;
+    import_session_jsonl(&state, jsonl, restrict_desktop).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ImportSessionFileRequest {
+    path: String,
+}
+
+/// Import an exported session file the owner names on the Core's machine, as
+/// a terminal there imported files itself. The Core reads the file, so the
+/// upload limit does not apply to it.
+async fn import_session_file(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<ImportSessionFileRequest>,
+) -> Result<Response, SessionHttpError> {
+    let principal = authenticate_host(&headers, &state)?;
+    if !matches!(principal, AuthenticatedPrincipal::Owner) {
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    let path = std::path::PathBuf::from(request.path);
+    if !path.is_absolute() {
+        return Err(StatusCode::BAD_REQUEST.into());
+    }
+    let read = tokio::task::spawn_blocking(move || {
+        std::fs::read(&path).with_context(|| format!("read session export {}", path.display()))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match read {
+        Ok(jsonl) => import_session_jsonl(&state, Bytes::from(jsonl), false).await,
+        Err(error) => Ok(session_http_error_response(
+            StatusCode::BAD_REQUEST,
+            "session_import_invalid",
+            &format!("{error:#}"),
+            false,
+        )),
+    }
+}
+
+async fn import_session_jsonl(
+    state: &ServerState,
+    jsonl: Bytes,
+    restrict_desktop: bool,
+) -> Result<Response, SessionHttpError> {
     let response = match state
         .sessions
         .import_session(jsonl, Arc::clone(&state.grants), restrict_desktop)

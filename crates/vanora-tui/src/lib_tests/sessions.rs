@@ -91,6 +91,17 @@ fn rpc_prompt_command_metadata_maps_templates_and_skills() {
 
 #[tokio::test]
 async fn shutdown_tab_detaches_a_worker_that_is_still_busy() {
+    // A conversation in the shared Core keeps running for its other clients;
+    // one in a private Core has none, so closing its tab ends what it started.
+    for (private_core, expected) in [
+        (false, CancelCommand::Shutdown),
+        (true, CancelCommand::Close),
+    ] {
+        shutdown_tab_signals(private_core, expected).await;
+    }
+}
+
+async fn shutdown_tab_signals(private_core: bool, expected: CancelCommand) {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel();
     let (prompt_tx, _prompt_rx) = mpsc::unbounded_channel();
     let (queue_tx, _queue_rx) = mpsc::unbounded_channel();
@@ -115,6 +126,7 @@ async fn shutdown_tab_detaches_a_worker_that_is_still_busy() {
         cancel_tx,
         worker: None,
         interaction_worker: None,
+        private_core,
     };
     let mut deferred_events = VecDeque::from([
         (8, UiEvent::CommandRefreshFailed("other tab".to_owned())),
@@ -129,7 +141,7 @@ async fn shutdown_tab_detaches_a_worker_that_is_still_busy() {
 
     shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
 
-    assert!(matches!(*cancel_rx.borrow(), CancelCommand::Shutdown));
+    assert!(*cancel_rx.borrow() == expected);
     assert_eq!(
         deferred_events
             .iter()
@@ -473,7 +485,7 @@ fn selecting_the_current_leaf_does_not_create_a_branch() {
             false,
         ),
     ] {
-        let tree = session_tree_state_from_values(
+        let tree = session_tree_state_from_entries(
             &[json!({"kind":"message","id":leaf,"data":data})],
             Some(&leaf.to_string()),
         )
@@ -887,21 +899,39 @@ fn tree_labels_and_timestamps_render_and_toggle() {
     let items = flatten_session_tree(&tree);
     assert!(!branch_item_text(&items[0]).contains("12:34"));
 
-    // Remote trees carry the same label fields through getTree.
+    // A Core's entries label a node through the session's label entries: the
+    // last one for a target wins, and one without text clears it.
     let target = EntryId::new().to_string();
-    let remote = json!([{
-        "entry": {
+    let other = EntryId::new().to_string();
+    let label = |label: Option<&str>, target: &str| {
+        json!({
+            "id": EntryId::new().to_string(),
+            "parent_id": target,
+            "kind": "label",
+            "created_at_ms": 1,
+            "data": { "targetId": target, "label": label, "timestamp": 1_721_046_840_000_u64 }
+        })
+    };
+    let entries = [
+        json!({
             "id": target,
             "parent_id": null,
             "kind": "message",
             "data": { "type": "user", "payload": "hello" }
-        },
-        "children": [],
-        "label": "remote checkpoint",
-        "labelTimestamp": "2024-07-15T12:34:00.000Z"
-    }]);
-    let mut state =
-        session_tree_state_from_values(remote.as_array().unwrap(), Some(&target)).unwrap();
+        }),
+        json!({
+            "id": other,
+            "parent_id": target,
+            "kind": "message",
+            "data": { "type": "assistant", "payload": "hi" }
+        }),
+        label(Some("first"), &target),
+        label(Some("remote checkpoint"), &target),
+        label(Some("cleared"), &other),
+        label(None, &other),
+    ];
+    let mut state = session_tree_state_from_entries(&entries, Some(&target)).unwrap();
+    assert_eq!(state.nodes[&other.parse().unwrap()].label, None);
     let items = flatten_session_tree(&state);
     assert!(branch_item_text(&items[0]).contains("[remote checkpoint] "));
     assert!(!branch_item_text(&items[0]).contains("12:34"));
@@ -1445,6 +1475,27 @@ fn an_empty_or_failed_resume_listing_flashes_on_the_requesting_tab() {
         });
         assert!(app.session_picker.is_none());
         assert_eq!(app.flash.as_ref().unwrap().message, expected);
+    }
+}
+
+#[test]
+fn resume_on_this_machines_core_offers_the_folder_scope() {
+    // Every tab is a Core client now; one on this machine's Core lists every
+    // saved session and offers the folder scope, as when the terminal read
+    // them itself, while another host's tab lists that host's sessions.
+    for (current_dir, remote) in [(Some(PathBuf::from("/work")), false), (None, true)] {
+        let mut app = test_app();
+        app.remote_access = Some(vanora_core::remote::RemoteAccess::Owner);
+        app.session_picker_request_id = 1;
+        app.handle_worker_event(UiEvent::SessionsLoaded {
+            request_id: 1,
+            current_dir,
+            current_session: None,
+            result: Ok(vec![session_item(SessionId::new(), "saved", None)]),
+        });
+        let picker = app.session_picker.as_ref().expect("the picker opens");
+        assert_eq!(picker.remote, remote);
+        assert!(picker.can_manage);
     }
 }
 
@@ -2249,7 +2300,39 @@ fn session_picker_toggles_only_apply_while_the_picker_is_open() {
 }
 
 #[test]
-fn tree_command_requests_get_tree_through_the_session_task() {
+fn a_long_conversation_opens_in_the_tree() {
+    // A nested tree nests as deep as the session is long, so a conversation
+    // of a few dozen turns once outgrew the JSON depth a Core could send.
+    let ids = (0..300).map(|_| EntryId::new()).collect::<Vec<_>>();
+    let entries = ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| {
+            json!({
+                "id": id.to_string(),
+                "parent_id": index.checked_sub(1).map(|parent| ids[parent].to_string()),
+                "kind": "message",
+                "data": { "type": "user", "payload": format!("turn {index}") }
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut app = test_app();
+    app.handle_worker_event(UiEvent::RemoteTreeLoaded {
+        entries,
+        leaf_id: Some(ids[299].to_string()),
+        error: None,
+    });
+    let tree = app
+        .branch_picker
+        .as_ref()
+        .and_then(|picker| picker.tree.as_ref())
+        .expect("the tree opens");
+    assert_eq!(tree.leaf, Some(ids[299]));
+    assert_eq!(tree.active_path.len(), 300);
+}
+
+#[test]
+fn tree_command_requests_the_tree_through_the_session_task() {
     let mut app = test_app();
     let (setting_tx, mut setting_rx) = mpsc::unbounded_channel();
     assert!(handle_tui_tree_command(&mut app, &setting_tx, "/tree"));
@@ -2263,7 +2346,7 @@ fn tree_command_requests_get_tree_through_the_session_task() {
 fn a_failed_tree_read_leaves_the_tree_closed() {
     let mut app = test_app();
     app.handle_worker_event(UiEvent::RemoteTreeLoaded {
-        tree: Vec::new(),
+        entries: Vec::new(),
         leaf_id: None,
         error: Some("session is gone".to_owned()),
     });
@@ -2341,10 +2424,13 @@ async fn remote_export_replaces_the_destination_only_after_a_complete_download()
                 .expect("send export response");
         });
         let peer = RemotePeer::new(&url, "test-token").expect("remote peer");
+        // A relative path names a file in the conversation's folder, not in
+        // the folder the terminal started in.
         let result = export_remote_session(
             peer,
             id,
-            Some(destination.to_string_lossy().into_owned()),
+            Some(directory.path().to_path_buf()),
+            Some("remote.html".to_owned()),
             SessionExportFormat::Html,
         )
         .await;
@@ -3009,15 +3095,7 @@ fn session_tree_no_tools_filter_hides_real_formatted_tool_entries() {
         }),
     ];
 
-    // The Core sends the tree nested: each node holds the entries that follow it.
-    let tree = entries
-        .into_iter()
-        .rev()
-        .fold(None::<Value>, |child, entry| {
-            Some(json!({ "entry": entry, "children": child.into_iter().collect::<Vec<_>>() }))
-        })
-        .expect("a root entry");
-    let mut state = session_tree_state_from_values(&[tree], Some(&assistant_id.to_string()))
+    let mut state = session_tree_state_from_entries(&entries, Some(&assistant_id.to_string()))
         .expect("build tree state");
 
     assert_eq!(state.nodes[&read_result_id].text, "[read: src/lib.rs]");

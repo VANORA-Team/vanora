@@ -387,9 +387,10 @@ fn defer_runtime_request(
     request: WorkerRpcRequest,
     deferred: &mut VecDeque<WorkerRpcRequest>,
 ) -> Option<WorkerRpcRequest> {
-    // The quota comes from the session's provider, which the run holds until it settles.
+    // The quota comes from the session's provider, which the run holds until
+    // it settles; the tools of a terminal join the session's next turn.
     if !request.isolated
-        && !matches!(&request.record, RpcInputRecord::Command(command) if is_session_runtime_request(command) || matches!(command, RpcCommand::SetScopedModels { .. } | RpcCommand::GetPlanQuota { .. }))
+        && !matches!(&request.record, RpcInputRecord::Command(command) if is_session_runtime_request(command) || matches!(command, RpcCommand::SetScopedModels { .. } | RpcCommand::GetPlanQuota { .. } | RpcCommand::EnableTerminalTools { .. }))
     {
         return Some(request);
     }
@@ -1512,6 +1513,19 @@ async fn handle_idle_command(
             Ok(Some(success(
                 id,
                 crate::protocol::COMMAND_ENABLE_AUTOMATIC_TITLE,
+                None,
+            )))
+        }
+        RpcCommand::EnableTerminalTools { id } => {
+            // A conversation other people write in never searches the owner's
+            // saved sessions, whatever the terminal asks.
+            if !agent.multi_user_context().is_privacy_enforced() {
+                agent.enable_session_search();
+            }
+            agent.computer_use_control().enable_local_target_selection();
+            Ok(Some(success(
+                id,
+                crate::protocol::COMMAND_ENABLE_TERMINAL_TOOLS,
                 None,
             )))
         }

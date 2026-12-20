@@ -222,6 +222,41 @@ async fn remote_workspace_trust_controls_project_templates_per_directory() {
 }
 
 #[tokio::test]
+async fn a_saved_conversation_reopens_in_the_folder_the_terminal_names() {
+    // `vanora --resume ID --tool-dir DIR` goes on with a conversation in DIR,
+    // which is how one whose folder moved is resumed at all.
+    let files = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let moved_from = files.path().join("before");
+    let moved_to = files.path().join("after");
+    fs::create_dir(&moved_from).unwrap();
+    fs::create_dir(&moved_to).unwrap();
+    let store = SessionStore::project(files.path());
+    let id = saved_session(&store, &moved_from, MODEL).to_string();
+    fs::remove_dir(&moved_from).unwrap();
+
+    let mut config = test_config(files.path(), MODEL, ThinkingSelection::Unspecified);
+    config.agent_user_dir = files.path().join("user/config/agents");
+    let manager = SessionManager::new(store, config);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(serve_without_durable(
+        listener,
+        manager.clone(),
+        OWNER.to_owned(),
+        files.path().join("grants.sqlite"),
+    ));
+    let peer = RemotePeer::new(&url, OWNER).unwrap();
+    let folder = peer.host_workspace(moved_to.to_str()).await.unwrap().path;
+
+    assert_eq!(peer.reopen_session_in(&id, &folder).await.unwrap(), id);
+    assert_eq!(peer.session_workspace(&id).await.unwrap().path, folder);
+
+    server.abort();
+    let _ = server.await;
+    manager.shutdown_workers().await.unwrap();
+}
+
+#[tokio::test]
 async fn trusted_remote_workspace_recovers_legacy_history_on_open() {
     let files = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let startup = files.path().join("startup");

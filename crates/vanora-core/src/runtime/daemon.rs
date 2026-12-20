@@ -36,6 +36,25 @@ pub struct DaemonEndpoint {
     /// has since recycled for an unrelated process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid_start_ticks: Option<u64>,
+    /// The [`core_identity`] of the Vanora that started this Core. `None` for
+    /// a Core an older Vanora started, before Cores published it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_identity: Option<String>,
+}
+
+/// The revision of what a terminal relies on its shared Core to do, beyond
+/// the wire protocol other clients share: the launch options it sends with
+/// each conversation and the commands it sends. Raise it whenever a terminal
+/// starts relying on something a Core of the same Vanora version and
+/// protocol did not do before.
+const CORE_REVISION: u32 = 1;
+
+/// What a terminal compares with the shared Core it found before it uses it:
+/// a Core another Vanora started (an upgrade, or a build from before the
+/// Core published this) would silently ignore the options and commands this
+/// one sends, so the terminal runs a private Core instead.
+pub fn core_identity() -> String {
+    format!("{}+core.{CORE_REVISION}", env!("CARGO_PKG_VERSION"))
 }
 
 /// The discovery file: `VANORA_DAEMON_FILE`, else `~/.vanora/run/daemon.json`.
@@ -210,6 +229,31 @@ pub fn endpoint_owner_is_live(endpoint: &DaemonEndpoint) -> bool {
     endpoint
         .pid_start_ticks
         .is_none_or(|recorded| process_start_ticks(endpoint.pid) == Some(recorded))
+}
+
+/// Whether the Core a discovery file names still serves its endpoint.
+///
+/// Where a process's start time cannot be read (macOS, other Unixes), a PID
+/// the system recycled for another program still passes
+/// [`endpoint_owner_is_live`], so the published address is checked too: a
+/// Core publishes it only once it listens, and nothing else listens there
+/// once it is gone. A file that fails this is stale, and a new Core may
+/// replace it.
+pub fn endpoint_is_running(endpoint: &DaemonEndpoint) -> bool {
+    endpoint_owner_is_live(endpoint) && endpoint_accepts_connections(&endpoint.url)
+}
+
+fn endpoint_accepts_connections(url: &str) -> bool {
+    const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    let Ok(addresses) = url.socket_addrs(|| None) else {
+        return false;
+    };
+    addresses
+        .iter()
+        .any(|address| std::net::TcpStream::connect_timeout(address, CONNECT_TIMEOUT).is_ok())
 }
 
 /// Starts `command` detached from the terminal, so the daemon outlives the
@@ -443,6 +487,7 @@ mod tests {
             token: "owner-token-with-at-least-32-visible-ascii-chars".to_owned(),
             pid: std::process::id(),
             pid_start_ticks: process_start_ticks(std::process::id()),
+            core_identity: Some(core_identity()),
         }
     }
 
