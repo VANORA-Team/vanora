@@ -3,7 +3,7 @@
 Vanora loads TOML subagent definitions from `~/.vanora/agents/*.toml` and
 `<workspace>/.vanora/agents/*.toml`. Project definitions override user
 definitions, and both override built-in roles (`default`, `worker`, `explorer`,
-`reviewer`).
+`planner`, `reviewer`).
 
 Model-facing tools:
 
@@ -75,6 +75,22 @@ A child carries out work assigned by the parent. Its role supplies instructions,
 tool access and model settings. Its context can start fresh or fork from the
 parent. The built-in explorer traces code read-only in place, the worker
 implements scoped changes, and the reviewer inspects changes read-only.
+
+Call the built-in `planner` when you want a plan or help making a decision. It
+reads the working tree in place and can compare designs, plan an investigation
+or migration, or outline implementation and verification. When delegation is
+useful, include the available roles and constraints so it can propose tasks,
+dependencies, independent work, and expected results.
+
+For a standalone text plan, pass this input to `agent`.
+
+```json
+{
+  "agent": "planner",
+  "task": "Plan the settings migration, including verification and rollback.",
+  "background": false
+}
+```
 
 One session can coordinate several children without a shared board. Each
 assignment can carry the same interface requirements and its own `owns`
@@ -208,8 +224,8 @@ tool calls are reported as interrupted in the resumed conversation.
 Each task accepts `cwd` (absolute or relative to the session directory) and
 `isolation`:
 
-- `explorer` defaults to `isolation = "none"` (in-place read-only; pass
-  `isolation: "worktree"` for an isolated Git snapshot).
+- `explorer` and `planner` default to `isolation = "none"` (in-place read-only).
+  Pass `isolation: "worktree"` for an isolated Git snapshot.
 - Writable roles default to `isolation = "worktree"` (returns changes as a
   branch and diff).
 - Pass `isolation: "direct"` to operate in place in `cwd` (including non-Git
@@ -368,9 +384,9 @@ on line 1 via `// @options: {"timeout_ms": 120000}`.
   `inputSchema`. Put tool inputs in one object, as in
   `await tools.read({ path: "notes.md", offset: 2 })`. Omit the argument for
   calls that accept an empty object, such as `await tools.ls()`.
-- Single `agent()` isolation defaults to `direct` for `explorer` and `worktree`
-  for writable roles inside a Git repo with a commit (falling back to `direct`
-  outside Git). Override per step with `isolation` and `cwd`.
+- Single `agent()` isolation defaults to `direct` for `explorer` and `planner`
+  and `worktree` for writable roles inside a Git repo with a commit (falling
+  back to `direct` outside Git). Override per step with `isolation` and `cwd`.
 - A single `agent()` call with `schema` returns the validated JSON value; if a
   worktree step modifies files and returns an object, Vanora attaches
   `_worktree` (`branch`, `path`, `patch`, `source_snapshot`, `changed_paths`)
@@ -392,6 +408,32 @@ on line 1 via `// @options: {"timeout_ms": 120000}`.
   `cancelled` while retaining collected results).
 - Live sessions receive the workflow's completed text or error automatically.
   Use `result` to retrieve images from a completed run.
+
+A script can call `planner` when it needs to decide how to split work. Supply a
+`schema` for the part of the plan the script will consume. This example asks
+for independent read-only assignments and runs them in parallel.
+
+```javascript
+const tasks = await agent({
+  agent: "planner",
+  task: "Plan independent checks of the settings change. Use explorer to trace code and reviewer to inspect the diff. Include an expected result in each task.",
+  schema: {
+    type: "array",
+    minItems: 1,
+    maxItems: 2,
+    items: {
+      type: "object",
+      properties: {
+        agent: { type: "string", enum: ["explorer", "reviewer"] },
+        task: { type: "string", minLength: 1 },
+      },
+      required: ["agent", "task"],
+      additionalProperties: false,
+    },
+  },
+});
+return await parallel(tasks.map(task => agent(task)));
+```
 
 ### `image_generate`
 

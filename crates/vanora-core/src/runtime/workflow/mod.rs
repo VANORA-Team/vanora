@@ -1616,6 +1616,10 @@ mod tests {
         )
         .unwrap();
         let transport = MockTransport::with_responses(vec![
+            MockResponse::new(
+                200,
+                text_response(r#"["inspect boundaries", "inspect session identity"]"#),
+            ),
             MockResponse::new(200, text_response("first child finished")),
             MockResponse::new(200, text_response("second child finished")),
             MockResponse::new(200, text_response("review child finished")),
@@ -1629,11 +1633,13 @@ mod tests {
             &mut host,
             &mut session,
             json!({"script": r#"
+                const tasks = await agent({
+                    agent: 'planner',
+                    task: 'Describe independent checks for session isolation, one string per check.',
+                    schema: {type: 'array', items: {type: 'string'}, minItems: 1, maxItems: 2}
+                });
                 phase("parallel validation");
-                const lanes = await parallel([
-                    agent({agent: 'explorer', task: 'inspect boundaries'}),
-                    agent({agent: 'explorer', task: 'inspect session identity'})
-                ]);
+                const lanes = await parallel(tasks.map(task => agent({agent: 'explorer', task})));
                 phase("cross-check");
                 return await agent('Cross-check: ' + JSON.stringify(lanes));
             "#}),
@@ -1653,12 +1659,15 @@ mod tests {
             "{}",
             result.content
         );
-        assert_eq!(transport.request_count(), 3);
-        let review_request = transport.request_body(2).to_string();
+        let requests = [1, 2].map(|index| transport.request_body(index)["messages"].to_string());
+        for task in ["inspect boundaries", "inspect session identity"] {
+            assert!(requests.iter().any(|request| request.contains(task)));
+        }
+        let review_request = transport.request_body(3).to_string();
         assert!(review_request.contains("first child finished"));
         assert!(review_request.contains("second child finished"));
         let runs = session.subagents.as_ref().unwrap().runs();
-        assert_eq!(runs.len(), 3);
+        assert_eq!(runs.len(), 4);
         assert!(
             runs.iter()
                 .any(|run| run.steps.iter().any(|step| step.agent == "default"))

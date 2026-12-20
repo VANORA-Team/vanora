@@ -157,41 +157,28 @@ async fn sibling_cache_routes_do_not_share_conversation_ids() -> Result<()> {
 }
 
 #[tokio::test]
-async fn sync_agent_returns_the_child_output() {
-    let transport = MockTransport::with_responses(vec![agent_response(
-        json!({"type":"text", "text":"sync-ok"}),
-        "end_turn",
-    )]);
+async fn sync_planner_returns_a_text_plan_with_read_only_tools() {
+    let plan =
+        "Rehearse the migration in staging and verify that the backup restores the old settings.";
+    let transport =
+        MockTransport::with_responses(vec![MockResponse::new(200, text_response(plan))]);
     let directory = tempfile::tempdir().expect("temporary workspace");
     let root = directory.path();
-    let agents = root.join("agents");
-    fs::create_dir_all(&agents).expect("agent directory");
-    fs::write(
-        agents.join("worker.toml"),
-        "name = \"worker\"\ndescription = \"sync test\"\ntools = [\"read\"]\nisolation = \"none\"\ndeveloper_instructions = \"Answer.\"\n",
-    )
-    .expect("agent definition");
     let workspace = ToolWorkspace::local(root).expect("tool workspace");
     let executor: Arc<dyn ToolCommandExecutor> = Arc::new(LocalToolCommandExecutor::default());
-    let config = sync_test_config(root, transport);
+    let config = sync_test_config(root, transport.clone());
+    let permissions = SessionPermissions::from_axes(
+        crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
+        PermissionRules::empty(),
+        false,
+    );
     let cancellation = CancellationToken::new();
     let result = super::run_subagents(
-        &json!({"agent": "worker", "task": "say hi", "background": false}),
+        &json!({"agent": "planner", "task": "Plan a settings migration with rollback", "background": false}),
         root,
         &workspace,
         &executor,
-        super::ChildPermission {
-            axes: crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
-            rules: PermissionRules::empty(),
-            approval_lifetime: CancellationToken::new(),
-            web_search: SearchSession::default(),
-            action_review: ActionReview::default(),
-            multi_user_privacy: false,
-            requestable_sandbox: None,
-            read_only_subagents_only: false,
-            workflow: None,
-            on_task_started: None,
-        },
+        ChildPermission::inherit(&permissions),
         None,
         &mut HashSet::new(),
         &config,
@@ -201,10 +188,22 @@ async fn sync_agent_returns_the_child_output() {
         &mut SubagentToolMetadata::default(),
     )
     .await
-    .expect("sync agent");
+    .expect("sync planner");
     assert!(!result.1, "{}", result.0);
-    assert!(result.0.contains("sync-ok"), "{}", result.0);
+    assert!(result.0.contains(plan), "{}", result.0);
     assert!(!result.0.contains("Started background"), "{}", result.0);
+    let request = transport.request_body(0);
+    let tools = request["tools"].as_array().expect("planner tools");
+    assert!(tools.iter().any(|tool| tool["name"] == "read"));
+    for tool in tools {
+        assert!(
+            matches!(
+                tool["name"].as_str(),
+                Some("read" | "grep" | "find" | "ls" | "lsp" | "lsp_diagnostics")
+            ),
+            "unexpected planner tool: {tool}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

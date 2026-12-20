@@ -37,9 +37,9 @@ fn list_shows_builtin_roles_and_resolved_models() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let mut config = test_config(directory.path());
     config.subagent_models.roles.insert(
-        "worker".to_owned(),
+        "planner".to_owned(),
         SubagentRoleModel {
-            model: "worker-model".to_owned(),
+            model: "planner-model".to_owned(),
             source: SubagentModelSource::User,
         },
     );
@@ -48,7 +48,8 @@ fn list_shows_builtin_roles_and_resolved_models() -> Result<()> {
     assert!(!is_error);
     assert!(output.contains("`explorer` (builtin)"));
     assert!(output.contains("`worker` (builtin)"));
-    assert!(output.contains("model: worker-model (user)"));
+    assert!(output.contains("`planner` (builtin)"));
+    assert!(output.contains("model: planner-model (user)"));
     assert!(output.contains("`reviewer` (builtin)"));
     assert!(output.contains("model: parent-model (parent)"));
     Ok(())

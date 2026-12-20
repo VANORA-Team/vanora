@@ -21,7 +21,7 @@ pub enum AgentScope {
 }
 
 /// Built-in role identifiers available without a definition file.
-pub const BUILTIN_AGENT_IDS: [&str; 4] = ["default", "worker", "explorer", "reviewer"];
+pub const BUILTIN_AGENT_IDS: [&str; 5] = ["default", "worker", "explorer", "planner", "reviewer"];
 
 /// Where a subagent's effective model came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +169,8 @@ pub struct SubagentDefinition {
     pub instructions: String,
 }
 
+const WORKSPACE_READ_TOOLS: [&str; 6] = ["read", "grep", "find", "ls", "lsp", "lsp_diagnostics"];
+
 fn builtin_agents() -> Vec<SubagentDefinition> {
     vec![
         SubagentDefinition {
@@ -207,7 +209,7 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             name: "explorer".to_owned(),
             builtin: true,
             description: "Read-only investigation of files, callers, tests and execution paths.".to_owned(),
-            tools: ["read", "grep", "find", "ls", "lsp", "lsp_diagnostics"]
+            tools: WORKSPACE_READ_TOOLS
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
@@ -218,6 +220,29 @@ fn builtin_agents() -> Vec<SubagentDefinition> {
             max_turns: None,
             effort: None,
             instructions: "Stay read-only. Trace the real execution path, cite files and symbols, and report constraints or risks needed for downstream decisions. Do not edit files.".to_owned(),
+        },
+        SubagentDefinition {
+            id: "planner".to_owned(),
+            name: "planner".to_owned(),
+            builtin: true,
+            description: "Read-only planning and design advice, including task breakdown and role assignments when useful.".to_owned(),
+            tools: WORKSPACE_READ_TOOLS
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            model: None,
+            isolation: SubagentIsolation::None,
+            disallowed_tools: Vec::new(),
+            permission_mode: Some("read-only".to_owned()),
+            max_turns: None,
+            effort: None,
+            instructions: concat!(
+                "Develop or revise a plan for the assigned objective. Stay read-only and ground the plan in relevant workspace evidence. ",
+                "Address constraints, assumptions, alternatives, trade-offs, steps, verification and rollback as the assignment calls for. ",
+                "Call out open decisions or information the parent needs. For a bug fix, identify the required behavior and where it can first be violated. ",
+                "When delegation helps, propose concrete tasks for the available roles. Specify prerequisites, safe parallel work, shared interfaces, edit ownership, deliverables and acceptance criteria. ",
+                "Explain how the parent can integrate the results. Match the level of detail and output format to the assignment.",
+            ).to_owned(),
         },
         SubagentDefinition {
             id: "reviewer".to_owned(),
