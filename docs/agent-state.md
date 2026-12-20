@@ -112,6 +112,9 @@ workspace, and wrap paths with spaces in angle brackets, as in
 text when a preview is unavailable, including in remote sessions or on
 terminals without inline graphics support.
 
+In a Wayland session on Linux, install `wl-clipboard` to paste text or images
+with `Ctrl+V`. The terminal's own paste command also works for text.
+
 ### Commands while the agent works
 
 - **Read and display:** `/session`, `/copy`, `/export`, `/todos`, `/hotkeys`,

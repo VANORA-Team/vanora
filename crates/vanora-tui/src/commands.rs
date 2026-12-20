@@ -1641,13 +1641,10 @@ pub(crate) fn choose_clipboard_payload(
     }
 }
 
-/// Linux clipboard reads follow Pi: the platform tools are tried before the
-/// native handle, so a Wayland session still works when arboard cannot open.
+/// Text readers for X11 and Linux under Termux, tried before the native handle.
 #[cfg(target_os = "linux")]
 fn clipboard_text_read_tools() -> Vec<ClipboardTool> {
     let has_non_empty = |name: &str| env::var_os(name).is_some_and(|value| !value.is_empty());
-    let wayland = has_non_empty("WAYLAND_DISPLAY");
-    let x11 = has_non_empty("DISPLAY");
     let mut tools = Vec::new();
     if has_non_empty("TERMUX_VERSION") {
         tools.push(ClipboardTool {
@@ -1655,13 +1652,7 @@ fn clipboard_text_read_tools() -> Vec<ClipboardTool> {
             args: &[],
         });
     }
-    if wayland {
-        tools.push(ClipboardTool {
-            program: "wl-paste",
-            args: &["--no-newline", "--type", "text"],
-        });
-    }
-    if x11 {
+    if has_non_empty("DISPLAY") {
         tools.push(ClipboardTool {
             program: "xclip",
             args: &["-selection", "clipboard", "-out"],
@@ -1676,27 +1667,10 @@ fn clipboard_text_read_tools() -> Vec<ClipboardTool> {
 
 #[cfg(target_os = "linux")]
 fn read_clipboard_text_with_tools() -> Option<String> {
-    use std::process::{Command, Stdio};
-
-    for tool in clipboard_text_read_tools() {
-        let Ok(output) = Command::new(tool.program)
-            .env_remove(vanora_core::runtime::OSC7577_TOKEN_ENV)
-            .args(tool.args)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        else {
-            continue;
-        };
-        if !output.status.success() {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        if !text.is_empty() {
-            return Some(text);
-        }
-    }
-    None
+    clipboard_text_read_tools().into_iter().find_map(|tool| {
+        let bytes = run_clipboard_read_command(tool.program, tool.args)?;
+        (!bytes.is_empty()).then(|| String::from_utf8_lossy(&bytes).into_owned())
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -1708,82 +1682,103 @@ fn read_clipboard_text_with_tools() -> Option<String> {
 const CLIPBOARD_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 
 #[cfg(target_os = "linux")]
-fn preferred_clipboard_image_type(list: &str) -> Option<String> {
-    let types: Vec<String> = list
-        .lines()
-        .map(|line| {
-            line.split(';')
-                .next()
-                .unwrap_or(line)
-                .trim()
-                .to_ascii_lowercase()
-        })
-        .filter(|line| !line.is_empty())
-        .collect();
-    CLIPBOARD_IMAGE_TYPES
+fn offered_clipboard_type<'a>(types: &'a str, expected: &str) -> Option<&'a str> {
+    types.lines().map(str::trim).find(|mime| {
+        let base = mime.split_once(';').map_or(*mime, |(base, _)| base);
+        base.trim().eq_ignore_ascii_case(expected)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_offered_clipboard_image(
+    types: &str,
+    read: impl FnOnce(&str) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    let mime = CLIPBOARD_IMAGE_TYPES
         .into_iter()
-        .find(|preferred| types.iter().any(|candidate| candidate == preferred))
-        .map(str::to_owned)
+        .find_map(|mime| offered_clipboard_type(types, mime))?;
+    let bytes = read(mime)?;
+    image::load_from_memory(&bytes).ok()?;
+    Some(bytes)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn clipboard_read_output(program: &str, args: &[&str]) -> io::Result<std::process::Output> {
+    std::process::Command::new(program)
+        .env_remove(vanora_core::runtime::OSC7577_TOKEN_ENV)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn run_clipboard_read_command(program: &str, args: &[&str]) -> Option<Vec<u8>> {
-    use std::process::{Command, Stdio};
-
-    let output = Command::new(program)
-        .env_remove(vanora_core::runtime::OSC7577_TOKEN_ENV)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let output = clipboard_read_output(program, args).ok()?;
     output.status.success().then_some(output.stdout)
 }
 
-/// Pi reads a clipboard image through the platform tools before asking the
-/// native handle, so a Wayland session can still paste when arboard cannot.
 #[cfg(target_os = "linux")]
-fn read_clipboard_image_with_tools() -> Option<Vec<u8>> {
-    let has_non_empty = |name: &str| env::var_os(name).is_some_and(|value| !value.is_empty());
-    let wayland = has_non_empty("WAYLAND_DISPLAY")
-        || env::var("XDG_SESSION_TYPE").is_ok_and(|value| value.eq_ignore_ascii_case("wayland"));
-    let x11 = has_non_empty("DISPLAY");
-
-    let read_type = |types: Vec<u8>, read: &dyn Fn(&str) -> Option<Vec<u8>>| {
-        let list = String::from_utf8_lossy(&types);
-        let mime = preferred_clipboard_image_type(&list)?;
-        let bytes = read(&mime)?;
-        image::load_from_memory(&bytes).ok().map(|_| bytes)
+fn read_wayland_clipboard(allow_image: bool) -> ClipboardPayload {
+    let types = match clipboard_read_output("wl-paste", &["--list-types"]) {
+        Ok(output) if output.status.success() => output.stdout,
+        Ok(output) => {
+            let error = String::from_utf8_lossy(&output.stderr);
+            return ClipboardPayload::Error(format!(
+                "Could not read the Wayland clipboard: {}",
+                error.trim()
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return ClipboardPayload::Error(
+                "Install wl-clipboard to use Ctrl+V in a Wayland session".to_owned(),
+            );
+        }
+        Err(error) => {
+            return ClipboardPayload::Error(format!("Could not run wl-paste: {error}"));
+        }
     };
+    let types = String::from_utf8_lossy(&types);
+    let read =
+        |mime: &str| run_clipboard_read_command("wl-paste", &["--type", mime, "--no-newline"]);
 
-    if wayland
-        && let Some(types) = run_clipboard_read_command("wl-paste", &["--list-types"])
-        && let Some(bytes) = read_type(types, &|mime| {
-            run_clipboard_read_command("wl-paste", &["--type", mime, "--no-newline"])
-        })
+    // A copied file takes precedence over image data offered alongside it.
+    if let Some(mime) = offered_clipboard_type(&types, "text/uri-list")
+        && let Some(bytes) = read(mime)
+        && let Ok(uris) = std::str::from_utf8(&bytes)
+        && let Some(paths) = clipboard_file_paths_text(
+            uris.lines()
+                .filter_map(|uri| url::Url::parse(uri).ok())
+                .filter(|uri| uri.scheme() == "file")
+                .filter_map(|uri| uri.to_file_path().ok()),
+        )
     {
-        return Some(bytes);
+        return ClipboardPayload::Text(paths);
     }
-    if x11
-        && let Some(types) =
-            run_clipboard_read_command("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"])
-        && let Some(bytes) = read_type(types, &|mime| {
-            run_clipboard_read_command("xclip", &["-selection", "clipboard", "-t", mime, "-o"])
-        })
-    {
-        return Some(bytes);
+    if allow_image && let Some(image) = read_offered_clipboard_image(&types, read) {
+        return ClipboardPayload::Image(image);
     }
-    None
+    let text = run_clipboard_read_command("wl-paste", &["--no-newline", "--type", "text"])
+        .map(|bytes| normalize_bracketed_paste(&String::from_utf8_lossy(&bytes)));
+    choose_clipboard_payload(None, text)
+}
+
+#[cfg(target_os = "linux")]
+fn read_x11_clipboard_image() -> Option<Vec<u8>> {
+    env::var_os("DISPLAY").filter(|value| !value.is_empty())?;
+    let types =
+        run_clipboard_read_command("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"])?;
+    read_offered_clipboard_image(&String::from_utf8_lossy(&types), |mime| {
+        run_clipboard_read_command("xclip", &["-selection", "clipboard", "-t", mime, "-o"])
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn read_clipboard_image_with_tools() -> Option<Vec<u8>> {
+fn read_x11_clipboard_image() -> Option<Vec<u8>> {
     None
 }
 
 #[cfg(not(target_os = "android"))]
-fn clipboard_file_paths_text(clipboard: &mut arboard::Clipboard) -> Option<String> {
-    let paths = clipboard.get().file_list().ok()?;
+fn clipboard_file_paths_text(paths: impl IntoIterator<Item = PathBuf>) -> Option<String> {
     let paths: Vec<String> = paths
         .into_iter()
         .map(|path| path.to_string_lossy().into_owned())
@@ -1811,6 +1806,16 @@ fn read_clipboard_payload(_allow_image: bool) -> ClipboardPayload {
 
 #[cfg(not(target_os = "android"))]
 fn read_clipboard_payload(allow_image: bool) -> ClipboardPayload {
+    // XWayland sets DISPLAY too. The compositor owns clipboard reads for the session.
+    #[cfg(target_os = "linux")]
+    if ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+        .into_iter()
+        .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
+        || env::var("XDG_SESSION_TYPE").is_ok_and(|value| value.eq_ignore_ascii_case("wayland"))
+    {
+        return read_wayland_clipboard(allow_image);
+    }
+
     let tool_text = read_clipboard_text_with_tools();
     let (mut clipboard, open_error) = match arboard::Clipboard::new() {
         Ok(clipboard) => (Some(clipboard), None),
@@ -1819,13 +1824,14 @@ fn read_clipboard_payload(allow_image: bool) -> ClipboardPayload {
 
     // Pi gives a copied file precedence over its image preview and text.
     if let Some(clipboard) = clipboard.as_mut()
-        && let Some(paths) = clipboard_file_paths_text(clipboard)
+        && let Ok(paths) = clipboard.get().file_list()
+        && let Some(paths) = clipboard_file_paths_text(paths)
     {
         return ClipboardPayload::Text(paths);
     }
 
     let image = if allow_image {
-        if let Some(bytes) = read_clipboard_image_with_tools() {
+        if let Some(bytes) = read_x11_clipboard_image() {
             Some(bytes)
         } else if let Some(clipboard) = clipboard.as_mut() {
             match clipboard.get_image() {

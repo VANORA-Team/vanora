@@ -842,6 +842,134 @@ fn clipboard_paste_prefers_images_and_handles_failures() {
     assert!(app.prompt.is_empty());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn clipboard_paste_reads_the_current_linux_session() {
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    const TEXT: &str = "plain clipboard text";
+    const FILES: &str = "/tmp/clipboard first.txt\n/tmp/clipboard second.txt";
+    const PNG: &[u8] = include_bytes!("../../tests/fixtures/preview.png");
+
+    // Run the real shortcut and paste completion with an isolated clipboard on each display.
+    if let Ok(prompt) = env::var("VANORA_TEST_PASTE_PROMPT") {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut tab = test_tab(1);
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let paste = Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+                assert_eq!(
+                    handle_clipboard_event(&mut tab, &paste, &DrawnRows::default(), &tx),
+                    Some(false)
+                );
+                drop(tx);
+                let (_, event) = rx.recv().await.expect("clipboard paste completion");
+                tab.app.handle_worker_event(event);
+                assert_eq!(tab.app.prompt, prompt);
+                let images: usize = env::var("VANORA_TEST_PASTE_IMAGES")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert_eq!(tab.app.pending_images.len(), images);
+            });
+        return;
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    for (name, script) in [
+        (
+            "wl-paste",
+            r#"case "$*" in
+                '--list-types') /bin/cat wayland-types ;;
+                '--no-newline --type text') /bin/cat wayland-text ;;
+                '--type image/png --no-newline') /bin/cat wayland-image ;;
+                '--type text/uri-list --no-newline') /bin/cat wayland-files ;;
+                *) exit 1 ;;
+            esac"#,
+        ),
+        (
+            "xclip",
+            r#"case "$*" in
+                '-selection clipboard -t TARGETS -o') /bin/cat x11-types ;;
+                '-selection clipboard -t image/png -o') /bin/cat x11-image ;;
+                '-selection clipboard -out') /bin/cat x11-text ;;
+                *) exit 1 ;;
+            esac"#,
+        ),
+    ] {
+        let path = root.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    for (name, wayland, types, prompt, images) in [
+        ("wayland-text", true, Some("text/plain\n"), TEXT, 0),
+        ("wayland-image", true, Some("image/png\n"), "", 1),
+        (
+            "wayland-files",
+            true,
+            Some("text/uri-list\nimage/png\n"),
+            FILES,
+            0,
+        ),
+        ("wayland-unavailable", true, None, "", 0),
+        ("x11-image", false, Some("text/plain\n"), "", 1),
+    ] {
+        let case = root.join(name);
+        fs::create_dir(&case).unwrap();
+        if let Some(types) = types {
+            fs::write(case.join("wayland-types"), types).unwrap();
+            if types.contains("text/plain") {
+                fs::write(case.join("wayland-text"), TEXT).unwrap();
+            }
+            if types.contains("image/png") {
+                fs::write(case.join("wayland-image"), PNG).unwrap();
+            }
+            if types.contains("text/uri-list") {
+                fs::write(
+                    case.join("wayland-files"),
+                    "file:///tmp/clipboard%20first.txt\r\nfile:///tmp/clipboard%20second.txt\r\n",
+                )
+                .unwrap();
+            }
+        }
+        if name == "wayland-image" {
+            fs::write(case.join("x11-types"), "UTF8_STRING\n").unwrap();
+            fs::write(case.join("x11-text"), "text on the X display").unwrap();
+        } else {
+            fs::write(case.join("x11-types"), "image/png\n").unwrap();
+            fs::write(case.join("x11-image"), PNG).unwrap();
+        }
+        let mut child = Command::new(env::current_exe().unwrap());
+        child
+            .args([
+                "--exact",
+                "tests::key_dispatch::clipboard_paste_reads_the_current_linux_session",
+            ])
+            .current_dir(&case)
+            .env_clear()
+            .env("VANORA_TEST_PASTE_PROMPT", prompt)
+            .env("VANORA_TEST_PASTE_IMAGES", images.to_string())
+            .env("PATH", root)
+            .env("XDG_RUNTIME_DIR", &case)
+            .env("DISPLAY", ":clipboard-test")
+            .env("XDG_SESSION_TYPE", if wayland { "wayland" } else { "x11" });
+        if wayland && types.is_some() {
+            child.env("WAYLAND_DISPLAY", "wayland-test");
+        }
+        let output = child.output().unwrap();
+        assert!(
+            output.status.success() && output.stdout.starts_with(b"\nrunning 1 test\n"),
+            "{name}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 #[test]
 fn clipboard_dispatch_keeps_the_scope_editors_clear_shortcut() {
     let mut tab = test_tab(1);
