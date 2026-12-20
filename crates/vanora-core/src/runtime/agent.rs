@@ -2594,15 +2594,16 @@ async fn run_prompt_body(
                 }
             }
         }
-        *subagent_config
-            .fork_messages
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            if tool_calls.iter().any(tool_call_requests_subagent_fork) {
-                Some(messages.clone())
-            } else {
-                None
-            };
+        // A detached child may read its snapshot after later batches have run.
+        let fork_config = tool_calls
+            .iter()
+            .any(tool_call_requests_subagent_fork)
+            .then(|| {
+                let mut config = subagent_config.clone();
+                config.fork_messages = Some(Arc::from(messages.as_slice()));
+                config
+            });
+        let subagent_config = fork_config.as_ref().unwrap_or(subagent_config);
         let mut tool_result_values = Vec::new();
         let mut overflow_recovery_indices = if recoverable_length {
             vec![assistant_message_index]

@@ -3429,6 +3429,88 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_fork_keeps_its_context_after_parent_tools_continue() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("notes.txt"), "parent read result")?;
+        let mut config = run_config(dir.path());
+        config.provider = "groq".parse()?;
+        config.api = Some(ProviderApi::OpenAiCompletions);
+        config.permission_preset = Some(PermissionPreset::FullAccess);
+        let (release, first_step) = std::sync::mpsc::channel();
+        let first_step = Mutex::new(first_step);
+        let parent_prompt = "Carry forward the original review context.";
+        let transport = MockTransport::with_handler(move |request| {
+            let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+            let last = body["messages"].as_array().unwrap().last().unwrap();
+            match last["content"].as_str().unwrap_or_default() {
+                text if text == parent_prompt => {
+                    call_tool("search", "tool_search", json!({"query":"agent"}))
+                }
+                "First review step" => {
+                    first_step.lock().unwrap().recv().unwrap();
+                    completion(json!({"content":"First step done"}))
+                }
+                "Continue the review" => completion(json!({"content":"Forked review done"})),
+                _ if last["tool_call_id"] == "search" => call_tool(
+                    "delegate",
+                    "tool_call",
+                    json!({"name":"agent", "arguments":{
+                        "chain": [
+                            {"agent":"explorer", "task":"First review step"},
+                            {"agent":"explorer", "task":"Continue the review", "context":"fork"}
+                        ]
+                    }}),
+                ),
+                _ if last["tool_call_id"] == "delegate" => {
+                    call_tool("read", "read", json!({"path":"notes.txt"}))
+                }
+                _ => completion(json!({"content":"Parent done"})),
+            }
+        });
+        config.request_options.http_transport = Some(transport.clone());
+        let mut session = AgentSession::new(config)?;
+        let mut read_finished = false;
+        session
+            .prompt(parent_prompt.into(), &mut |event| {
+                if matches!(event, AgentEvent::ToolCallEnd { name, content, .. }
+                    if name == "read" && content.contains("parent read result"))
+                {
+                    read_finished = true;
+                }
+                Ok(())
+            })
+            .await?;
+        assert!(read_finished, "parent did not finish its next tool");
+        release.send(())?;
+        let manager = &session.background_subagents;
+        let run = manager.runs().pop().context("missing background chain")?;
+        let finished = manager
+            .wait(&run.task_id, &CancellationToken::new(), None)
+            .await?
+            .context("missing chain result")?;
+        assert_eq!(
+            finished.steps[1].output.as_deref(),
+            Some("Forked review done")
+        );
+        let child_messages = transport
+            .requests()
+            .iter()
+            .filter_map(|request| serde_json::from_slice::<Value>(request.body.as_deref()?).ok())
+            .map(|body| body["messages"].clone())
+            .find(|messages| {
+                messages.as_array().unwrap().last().unwrap()["content"] == "Continue the review"
+            })
+            .context("missing forked child request")?;
+        assert!(
+            child_messages.as_array().unwrap().iter().any(|message| {
+                message["role"] == "user" && message["content"] == parent_prompt
+            }),
+            "forked child lost the conversation from its launch"
+        );
+        Ok(())
+    }
+
     // Unlike an explicit retry, reopening must recover only the interrupted
     // lane of a mixed batch and tell the parent before it can take over.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -510,8 +510,8 @@ pub(crate) struct SubagentConfig {
     pub agent_project_dir: PathBuf,
     pub plugin_subagent_paths: Vec<PathBuf>,
     pub subagent_models: SubagentModels,
-    /// Conversation snapshot captured when a tool call asks for a forked child.
-    pub fork_messages: std::sync::Arc<Mutex<Option<Vec<crate::runtime::model::Message>>>>,
+    /// Conversation snapshot owned by the tool batch that launched a forked child.
+    pub fork_messages: Option<std::sync::Arc<[crate::runtime::model::Message]>>,
     pub request_options: ProviderRequestOptions,
     pub provider_overrides: HashMap<String, RuntimeProviderOverrides>,
     pub codemode_mode: CodeModeMode,
@@ -547,7 +547,7 @@ impl SubagentConfig {
             },
             plugin_subagent_paths: Vec::new(),
             subagent_models: SubagentModels::default(),
-            fork_messages: std::sync::Arc::new(Mutex::new(None)),
+            fork_messages: None,
             request_options: ProviderRequestOptions {
                 persistent: false,
                 ..config.request_options.clone()

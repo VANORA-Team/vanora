@@ -677,9 +677,8 @@ impl Runtime {
         let mut persist_codemode_store = |_writes: &codemode::StoreWrites| Ok(());
         let mut execution_started_at = None;
         let mut subagent_config = self.subagent_config.clone();
-        subagent_config.fork_messages = Arc::new(std::sync::Mutex::new(
-            agent::tool_call_requests_subagent_fork(tool_call).then(|| state.last_messages.clone()),
-        ));
+        subagent_config.fork_messages = agent::tool_call_requests_subagent_fork(tool_call)
+            .then(|| Arc::from(state.last_messages.as_slice()));
         let (result, aborted) = if let Some(result) = immediate {
             (result, false)
         } else {

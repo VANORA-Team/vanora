@@ -4254,12 +4254,7 @@ async fn run_child_agent(
         }
         restored
     } else if task.context == crate::runtime::SubagentContext::Fork {
-        let mut forked = config
-            .fork_messages
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-            .unwrap_or_default();
+        let mut forked = config.fork_messages.as_deref().unwrap_or_default().to_vec();
         // The child starts a separate task even when it sees the parent's tool history.
         for message in &mut forked {
             if let crate::runtime::model::Message::Assistant {
