@@ -103,6 +103,9 @@ wit-parser = "=0.263.0"
 yaml-rust2 = { version = "=0.13.0", default-features = false }
 zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
 
+[profile.release]
+strip = true
+
 [profile.dev]
 # Line tables keep file:line panic backtraces while avoiding ~1 GB of full DWARF per test binary.
 debug = "line-tables-only"
