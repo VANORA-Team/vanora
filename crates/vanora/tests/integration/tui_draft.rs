@@ -377,7 +377,7 @@ async fn relay_switch_replaces_legacy_core_only_after_confirmation() -> anyhow::
     let mut legacy = tokio::process::Command::new(std::env::current_exe()?)
         .args([
             "--exact",
-            "relay_switch_replaces_legacy_core_only_after_confirmation",
+            "tui_draft::relay_switch_replaces_legacy_core_only_after_confirmation",
             "--nocapture",
         ])
         .env("VANORA_TEST_LEGACY_CORE_DIR", &directory)
