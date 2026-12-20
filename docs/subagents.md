@@ -48,7 +48,8 @@ Forking a context does not grant additional tool access.
 ## Role models
 
 Run `/role-models` (or `/role-models <role>`) in a local TUI to assign a model
-override (choose **Inherit** to clear). Overrides save to
+override. The picker omits the fallback `default` role. Choose **Inherit** to
+clear an override. Overrides save to
 `subagents.roles.<role>.model` in `~/.vanora/settings.json` and apply to new
 subagents.
 

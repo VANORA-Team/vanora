@@ -827,7 +827,9 @@ pub(crate) static COMMANDS: &[SlashCommand] = &[
         "[role]",
         Session(role_models::handle_command),
     )
-    .arguments(Values(&vanora_core::runtime::BUILTIN_AGENT_IDS))
+    .arguments(Dynamic(|prefix, _| {
+        role_models::argument_suggestions(prefix)
+    }))
     .effect(CommandEffect::Ui)
     .local_only(),
     Command::new(

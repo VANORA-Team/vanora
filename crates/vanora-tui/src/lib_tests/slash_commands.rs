@@ -324,6 +324,7 @@ fn registered_argument_completion_works_for_subcommands_and_aliases() {
         ("/team st", "/team stop"),
         ("/sidebar ", "/sidebar close"),
         ("/role-models expl", "/role-models explorer"),
+        ("/role-models def", "/role-models def"),
     ] {
         app.set_prompt(draft.to_owned());
         schedule_prompt_autocomplete(&mut app, 1, None, &event_tx, true);

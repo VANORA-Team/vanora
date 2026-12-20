@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::slash_commands::CommandContext;
-use vanora_core::runtime::{AgentScope, SubagentDefinition, SubagentModelSource, SubagentModels};
+use vanora_core::runtime::{
+    AgentScope, BUILTIN_AGENT_IDS, SubagentDefinition, SubagentModelSource, SubagentModels,
+};
 
 const INHERIT: &str = "inherit";
 pub(crate) const VISIBLE_ROWS: usize = 8;
@@ -104,6 +106,28 @@ impl RoleModelPicker {
     }
 }
 
+fn selectable_role(role: &str) -> bool {
+    role != "default"
+}
+
+fn role_item(id: &str, name: &str) -> PromptAutocompleteItem {
+    PromptAutocompleteItem {
+        value: id.to_owned(),
+        label: name.to_owned(),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn argument_suggestions(prefix: &str) -> Vec<PromptAutocompleteItem> {
+    rank_prompt_autocomplete_items(
+        prefix,
+        BUILTIN_AGENT_IDS
+            .into_iter()
+            .filter(|role| selectable_role(role))
+            .map(|role| role_item(role, role)),
+    )
+}
+
 pub(crate) fn handle_command(ctx: &mut CommandContext<'_>, prompt: &str, argument: &str) -> bool {
     let tab = &mut ctx.tabs[ctx.active_tab];
     let argument = argument.trim();
@@ -137,19 +161,15 @@ fn open_picker(app: &mut App, resources: &LocalTabResources, role: Option<&str>)
     } else {
         (user_models.clone(), AgentScope::User)
     };
-    let definitions = vanora_core::runtime::discover_agents(
+    let mut definitions = vanora_core::runtime::discover_agents(
         &resources.agent_user_dir,
         resources.directory.join(".vanora/agents"),
         scope,
     )?;
+    definitions.retain(|definition| selectable_role(&definition.id));
     let items = definitions
         .iter()
-        .map(|definition| PromptAutocompleteItem {
-            value: definition.id.clone(),
-            label: definition.name.clone(),
-            description: String::new(),
-            ..Default::default()
-        })
+        .map(|definition| role_item(&definition.id, &definition.name))
         .collect();
     let roles = ModelPicker::new(
         items,
@@ -291,7 +311,11 @@ mod tests {
         };
 
         open_picker(&mut app, &resources, None)?;
-        press(&mut app, KeyCode::Down);
+        let picker = app.role_model_picker.as_ref().context("role picker")?;
+        assert!(
+            picker.choices().filtered_position("default").is_none(),
+            "the fallback role must not appear in /role-models"
+        );
         press(&mut app, KeyCode::Enter);
         let picker = app.role_model_picker.as_ref().context("role picker")?;
         assert_eq!(picker.role_for_model_list(), Some("explorer"));
@@ -341,7 +365,9 @@ mod tests {
                 .and_then(RoleModelPicker::role_for_model_list),
             Some("worker")
         );
-        assert!(open_picker(&mut app, &resources, Some("unknown")).is_err());
+        for unavailable in ["default", "unknown"] {
+            assert!(open_picker(&mut app, &resources, Some(unavailable)).is_err());
+        }
         Ok(())
     }
 }
