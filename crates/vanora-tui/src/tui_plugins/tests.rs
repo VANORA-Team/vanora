@@ -28,6 +28,7 @@ fn init_test_theme() {
 }
 
 fn make_tab(id: usize, workspace: &Path) -> Tab {
+    init_test_theme();
     let (prompt_tx, _) = mpsc::unbounded_channel();
     let (queue_tx, _) = mpsc::unbounded_channel();
     let (dequeue_tx, _) = mpsc::unbounded_channel();

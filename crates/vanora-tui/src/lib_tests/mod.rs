@@ -114,6 +114,7 @@ fn test_local_session(directory: &std::path::Path) -> vanora_core::runtime::Agen
 }
 
 fn test_app() -> App {
+    init_test_theme();
     App::new("test-provider", None, "test-model", String::new(), None)
 }
 
