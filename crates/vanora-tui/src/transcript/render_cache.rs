@@ -83,6 +83,10 @@ impl Transcript {
     ) -> R {
         let mut key = RenderKey::new(request);
         key.image_cell_size = image_cell_size;
+        if self.image_previews_enabled && image_cell_size.is_some() && key.workspace_root.is_some()
+        {
+            key.markdown_image_width = Some(self.image_width_cells.clamp(1, 200) as u16);
+        }
         key.notices = self.notice_offsets();
         key.viewports = self
             .card_viewports
@@ -692,7 +696,9 @@ impl Transcript {
     /// Drop every preview already recorded, so a settings change that disables images also
     /// clears the rows a resumed history brought in.
     pub(crate) fn clear_image_previews(&mut self) {
-        if self.inline_previews.is_empty()
+        let cleared_markdown = self.markdown_image_rasters.get_mut().clear();
+        if !cleared_markdown
+            && self.inline_previews.is_empty()
             && self.image_preview_count == 0
             && self
                 .tool_details
@@ -757,6 +763,7 @@ fn symmetric_difference<T: Copy + PartialEq>(first: &[T], second: &[T]) -> Vec<T
 pub(crate) struct RenderKey {
     pub(crate) width: usize,
     pub(crate) image_cell_size: Option<ImageCellSize>,
+    pub(crate) markdown_image_width: Option<u16>,
     pub(crate) hide_thinking: bool,
     /// Thinking runs whose visibility is flipped from `hide_thinking`, sorted.
     pub(crate) toggled_thinking: Vec<usize>,
@@ -802,6 +809,7 @@ impl RenderKey {
         Self {
             width: request.width,
             image_cell_size: None,
+            markdown_image_width: None,
             hide_thinking: request.hide_thinking,
             toggled_thinking: toggled,
             summary_cards_expanded: request.summary_cards_expanded,
@@ -844,6 +852,7 @@ impl RenderKey {
         let Self {
             width,
             image_cell_size,
+            markdown_image_width,
             hide_thinking: _,
             toggled_thinking: _,
             summary_cards_expanded,
@@ -861,6 +870,7 @@ impl RenderKey {
         } = self;
         *width == other.width
             && *image_cell_size == other.image_cell_size
+            && *markdown_image_width == other.markdown_image_width
             && *notices == other.notices
             && *summary_cards_expanded == other.summary_cards_expanded
             && *tool_details_key == other.tool_details_key

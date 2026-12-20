@@ -718,10 +718,11 @@ pub(crate) fn draw_transcript_lines(
         hits.jump_to_latest_row = Some(transcript_start + visible - 1);
     }
     let mut row = 0;
+    let mut image_area = None;
     while row < visible {
         if window.image_cell_size.is_some()
             && let Some(preview) = visible_image_preview(lines, start + row, visible - row)
-            && let Some(raster) = app.transcript.image_rasters.get(preview.raster_index)
+            && let Some(raster) = app.transcript.raster(preview.raster_index)
         {
             let area = Rect::new(
                 u16::try_from(left_pad + preview.column).unwrap_or(u16::MAX),
@@ -730,23 +731,8 @@ pub(crate) fn draw_transcript_lines(
                 preview.rows as u16,
             );
             if area.right() <= column_width_u16 {
-                for offset in 0..preview.rows {
-                    paint_transcript_row(
-                        frame,
-                        lines,
-                        start + row + offset,
-                        area.y.saturating_add(offset as u16),
-                        left_pad,
-                        band_width,
-                    );
-                    blank_preview_cells(frame, area, offset as u16);
-                }
-                hits.images.push(ImagePlacement {
-                    area,
-                    raster: Arc::clone(raster),
-                });
-                row += preview.rows;
-                continue;
+                hits.images.push(ImagePlacement { area, raster });
+                image_area = Some(area);
             }
         }
         let document_line = start + row;
@@ -836,6 +822,12 @@ pub(crate) fn draw_transcript_lines(
             );
         }
         paint_line(frame, screen_row, line);
+        // Preview rows still need the same message framing and hit geometry as text rows.
+        if let Some(area) = image_area
+            && screen_row < usize::from(area.bottom())
+        {
+            blank_preview_cells(frame, area, (screen_row - usize::from(area.y)) as u16);
+        }
         if let Some(rendered) = rendered
             && let Some(cached_line) = document_line.checked_sub(lines.prefix.len())
             && cached_line < rendered.line_count()
@@ -1045,8 +1037,10 @@ pub(crate) fn draw(
     image_protocol: ImageProtocol,
 ) -> DrawnRows {
     let image_cell_size = (image_protocol.is_enabled()
-        && (!app.transcript.image_rasters.is_empty() || !app.pending_images.is_empty()))
-    .then(ImageCellSize::detect);
+        && (!app.transcript.image_rasters.is_empty()
+            || !app.pending_images.is_empty()
+            || (app.workspace_root.is_some() && app.transcript.image_previews_enabled)))
+        .then(ImageCellSize::detect);
     let area = frame.area();
     let viewport = frame_viewport(app, area);
     if viewport == area {

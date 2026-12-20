@@ -7,6 +7,7 @@ mod assistant_text;
 mod block_parse;
 mod cache_layout;
 mod image_preview;
+mod markdown_images;
 mod markers;
 mod recording;
 mod render_cache;
@@ -57,7 +58,9 @@ pub(crate) struct Transcript {
     pub(crate) inline_previews: Vec<ImagePreview>,
     /// Rasters shared by the cached inline and tool image rows.
     pub(crate) image_rasters: Vec<Arc<ImageRaster>>,
-    /// Whether new tool-result and message images become previews.
+    /// Local Markdown images are resolved on demand and their indices survive layout rebuilds.
+    markdown_image_rasters: RefCell<markdown_images::MarkdownImageRasters>,
+    /// Whether tool-result and message images become previews.
     pub(crate) image_previews_enabled: bool,
     /// The thumbnail width in terminal cells for new image previews.
     pub(crate) image_width_cells: u32,
@@ -106,6 +109,7 @@ impl Default for Transcript {
             image_preview_count: 0,
             inline_previews: Vec::new(),
             image_rasters: Vec::new(),
+            markdown_image_rasters: RefCell::default(),
             image_previews_enabled: true,
             image_width_cells: TOOL_IMAGE_THUMBNAIL_WIDTH,
             tool_order: Vec::new(),

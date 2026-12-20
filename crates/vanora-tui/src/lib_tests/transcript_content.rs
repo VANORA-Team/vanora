@@ -1143,6 +1143,110 @@ fn a_capable_terminal_places_the_png_at_the_preview_size() {
 }
 
 #[test]
+fn local_markdown_images_render_in_the_conversation() {
+    let mut app = test_app();
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = directory.path().join("workspace");
+    std::fs::create_dir(&workspace).unwrap();
+    let path = directory.path().join("settings.png");
+    std::fs::write(&path, PREVIEW_PNG).unwrap();
+    app.workspace_root = Some(workspace);
+
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
+    let mut frame = terminal.get_frame();
+    app.append_streaming_text("Settings panel\n\n![设置面板](");
+    let partial = draw(&app, &[], 0, &mut frame, ImageProtocol::Kitty);
+    assert!(partial.images.is_empty());
+
+    app.append_streaming_text(&format!("{})\n\nAfter the image", path.display()));
+    app.finish_assistant_markdown();
+    let drawn = draw(&app, &[], 0, &mut frame, ImageProtocol::Kitty);
+    assert_eq!(drawn.images.len(), 1, "the Markdown image must be placed");
+    let image = &drawn.images[0];
+    assert_eq!(image.raster.png.as_ref(), PREVIEW_PNG);
+    let buffer = frame.buffer_mut();
+    let after = (image.area.bottom()..buffer.area.bottom())
+        .find(|&row| row_symbols(buffer, row).contains("After the image"))
+        .expect("the text following the image is painted");
+    let rows = &drawn.transcript;
+    let document_row = |row| rows.first_line + usize::from(row - rows.first_row);
+    let selection = drag_selection(
+        (document_row(image.area.y - 1), image.area.x),
+        (
+            document_row(after),
+            image.area.x + "After the image".len() as u16 - 1,
+        ),
+    );
+    assert_eq!(
+        rows.selected_text(&selection).as_deref(),
+        Some("设置面板\n\nAfter the image"),
+        "preview rows must keep the selection's row geometry"
+    );
+}
+
+#[test]
+fn reopened_markdown_previews_resolve_relative_paths_and_keep_literal_examples() {
+    let mut app = test_app();
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("settings panel.png"), PREVIEW_PNG).unwrap();
+    let workers_path = directory.path().join("workers.png");
+    image::RgbaImage::from_pixel(16, 8, image::Rgba([255, 0, 0, 255]))
+        .save(&workers_path)
+        .unwrap();
+    let workers_png = std::fs::read(&workers_path).unwrap();
+    app.workspace_root = Some(directory.path().to_path_buf());
+
+    let link = "![Settings](<settings panel.png>)";
+    let workers = format!(
+        "![Workers]({})",
+        url::Url::from_file_path(&workers_path).unwrap()
+    );
+    let code = "![Example](<settings panel.png>)";
+    let html = "![HTML](<settings panel.png>)";
+    let missing = "![Unavailable](missing.png)";
+    let remote = "![Remote](https://example.com/image.png)";
+    let source = format!(
+        "{link}\n\n{workers}\n\n```markdown\n{code}\n```\n\n<div>\n{html}\n</div>\n\n{missing}\n\n{remote}"
+    );
+    let entry = vanora_core::runtime::SessionEntry {
+        id: EntryId::new(),
+        parent_id: None,
+        created_at_ms: 0,
+        kind: "message".into(),
+        data: json!({"type": "assistant", "payload": {"text": source}}),
+    };
+    let (history, _) = transcript_from_entries([&entry], None);
+    app.transcript.replace_history_after_header(history);
+
+    let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(100, 56)).unwrap();
+    let mut frame = terminal.get_frame();
+    let drawn = draw(&app, &[], 0, &mut frame, ImageProtocol::Kitty);
+    assert_eq!(drawn.images.len(), 2);
+    assert_eq!(drawn.images[0].raster.png.as_ref(), PREVIEW_PNG);
+    assert_eq!(drawn.images[1].raster.png.as_ref(), workers_png);
+    assert!(drawn.images[0].area.bottom() < drawn.images[1].area.y);
+    for fallback in [code, html, missing, remote] {
+        assert!(
+            drawn
+                .transcript
+                .rows
+                .iter()
+                .any(|row| row.contains(fallback))
+        );
+    }
+
+    let drawn = draw(&app, &[], 0, &mut frame, ImageProtocol::Off);
+    assert!(drawn.images.is_empty());
+    assert!(drawn.transcript.rows.iter().any(|row| row.contains(link)));
+
+    app.show_images = false;
+    app.sync_image_preview_settings();
+    let drawn = draw(&app, &[], 0, &mut frame, ImageProtocol::Kitty);
+    assert!(drawn.images.is_empty());
+    assert!(drawn.transcript.rows.iter().any(|row| row.contains(link)));
+}
+
+#[test]
 fn an_off_terminal_shows_only_the_preview_label() {
     init_test_theme();
     let mut app = test_app();

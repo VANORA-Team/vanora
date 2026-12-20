@@ -72,15 +72,7 @@ impl ImagePreview {
         let dimensions = decoded.dimensions();
         let (width, height) = dimensions;
         let mut preview = Self::notice(format!("Image · {width}×{height}"));
-        let raster = if format == ImageFormat::Png
-            && width.max(height) <= MAX_RASTER_EDGE
-            && bytes.len() <= MAX_RASTER_BYTES
-        {
-            Some(ImageRaster::new(bytes))
-        } else {
-            encode_preview_raster(decoded, MAX_RASTER_EDGE)
-        };
-        if let Some(raster) = raster {
+        if let Some(raster) = prepare_preview_raster(bytes, format, decoded) {
             preview.image = Some(PreviewImage {
                 raster_index: rasters.len(),
                 dimensions,
@@ -108,19 +100,12 @@ impl ImagePreview {
         let mut lines = vec![self.label_row()];
         if let (Some(cell_size), Some(image)) = (cell_size, &self.image) {
             let max_columns = width.min(usize::from(image.width_cells)) as u16;
-            let (columns, rows) = cell_size.fit(image.dimensions, max_columns, MAX_PREVIEW_ROWS);
-            let blank = " ".repeat(usize::from(columns));
-            for row in 0..rows {
-                let marker = Style::new().remove_modifier(IMAGE_ROW_TAG).fg(Color::Rgb(
-                    image.raster_index as u8,
-                    row as u8,
-                    rows as u8,
-                ));
-                lines.push(text::line(vec![
-                    Span::styled("", marker),
-                    text::span(text::frame_decoration(Style::new()), blank.clone()),
-                ]));
-            }
+            lines.extend(raster_rows(
+                image.raster_index,
+                image.dimensions,
+                max_columns,
+                cell_size,
+            ));
         }
         lines.push(Line::default());
         lines
@@ -139,6 +124,27 @@ impl ImagePreview {
             text::span(theme::fg("muted"), format!(" · {width}×{height}")),
         ])
     }
+}
+
+pub(super) fn raster_rows(
+    index: usize,
+    dimensions: (u32, u32),
+    max_columns: u16,
+    cell_size: ImageCellSize,
+) -> impl Iterator<Item = Line<'static>> {
+    let (columns, rows) = cell_size.fit(dimensions, max_columns, MAX_PREVIEW_ROWS);
+    let blank = " ".repeat(usize::from(columns));
+    (0..rows).map(move |row| {
+        let marker = Style::new().remove_modifier(IMAGE_ROW_TAG).fg(Color::Rgb(
+            index as u8,
+            row as u8,
+            rows as u8,
+        ));
+        text::line(vec![
+            Span::styled("", marker),
+            text::span(text::frame_decoration(Style::new()), blank.clone()),
+        ])
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,7 +191,25 @@ fn encode_preview_raster(decoded: image::DynamicImage, edge: u32) -> Option<Arc<
     Some(ImageRaster::new(png.into_inner()))
 }
 
-fn decode_image_preview(bytes: &[u8], format: ImageFormat) -> Option<image::DynamicImage> {
+pub(super) fn prepare_preview_raster(
+    bytes: Vec<u8>,
+    format: ImageFormat,
+    decoded: image::DynamicImage,
+) -> Option<Arc<ImageRaster>> {
+    if format == ImageFormat::Png
+        && decoded.width().max(decoded.height()) <= MAX_RASTER_EDGE
+        && bytes.len() <= MAX_RASTER_BYTES
+    {
+        Some(ImageRaster::new(bytes))
+    } else {
+        encode_preview_raster(decoded, MAX_RASTER_EDGE)
+    }
+}
+
+pub(super) fn decode_image_preview(
+    bytes: &[u8],
+    format: ImageFormat,
+) -> Option<image::DynamicImage> {
     let limits_config = TranscriptSizeLimits::configured();
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();

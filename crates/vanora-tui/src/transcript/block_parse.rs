@@ -1,5 +1,6 @@
 //! Parsing transcript text into cached blocks.
 
+use super::markdown_images::MarkdownImages;
 use super::*;
 use vanora_tui_sdk::markdown::RowMapping;
 
@@ -97,16 +98,30 @@ impl Transcript {
             let segment_end = marker.map_or(limit, |(position, _)| offset + position);
             if segment_end > offset {
                 let mut chunk_start = offset;
+                let markdown_text = &text[offset..segment_end];
+                let images = if state.in_markdown
+                    && key.markdown_image_width.is_some()
+                    && markdown_text.contains("![")
+                {
+                    self.markdown_images(key)
+                } else {
+                    None
+                };
                 // A markdown segment is split into lines and scanned once, however many chunks
                 // it is rendered in.
-                let normalized = state.in_markdown.then(|| {
-                    vanora_tui_sdk::markdown::MarkdownText::new(&text[offset..segment_end])
-                });
+                let normalized = state
+                    .in_markdown
+                    .then(|| vanora_tui_sdk::markdown::MarkdownText::new(markdown_text));
                 let presentation = normalized.as_ref().map(|text| {
-                    widgets::markdown::sdk::MarkdownSource::new(
+                    let source = widgets::markdown::sdk::MarkdownSource::new(
                         text,
                         state.thinking.current.is_some(),
-                    )
+                    );
+                    if images.is_some() {
+                        source.locate_images()
+                    } else {
+                        source
+                    }
                 });
                 let mut source: Option<widgets::markdown::sdk::Prepared<'_>> = None;
                 let mut source_line = 0;
@@ -145,6 +160,7 @@ impl Transcript {
                                 content_width,
                                 thinking,
                                 split_blank_lines,
+                                images.map(|images| (images, markdown_text)),
                             );
                             source_line += used_lines;
                             chunk_end
@@ -814,6 +830,7 @@ fn append_transcript_piece(
             width,
             thinking,
             stop_at_cut,
+            None,
         )
         .0;
     }
@@ -855,8 +872,12 @@ fn append_markdown_chunk(
     width: usize,
     thinking: bool,
     stop_at_cut: bool,
+    images: Option<(MarkdownImages<'_>, &str)>,
 ) -> (usize, usize) {
-    let rows = source.render(first_line, layout, width, stop_at_cut);
+    let mut rows = source.render(first_line, layout, width, stop_at_cut);
+    if let Some((images, source)) = images {
+        images.expand(&mut rows, source, width);
+    }
     let mut content = rows.lines;
     atom.mappings.extend(
         rows.mappings

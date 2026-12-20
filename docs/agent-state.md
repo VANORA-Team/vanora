@@ -105,6 +105,13 @@ message attachments. Terminals without either protocol show the image format
 and dimensions. In `/settings`, **Image width** controls the maximum preview
 width in terminal columns for new images.
 
+Put `![description](path/to/image.png)` on its own line to preview a local
+image in the conversation. Use an absolute path or a path relative to the
+workspace, and wrap paths with spaces in angle brackets, as in
+`![Settings](<screenshots/settings panel.png>)`. Markdown stays visible as
+text when a preview is unavailable, including in remote sessions or on
+terminals without inline graphics support.
+
 ### Commands while the agent works
 
 - **Read and display:** `/session`, `/copy`, `/export`, `/todos`, `/hotkeys`,

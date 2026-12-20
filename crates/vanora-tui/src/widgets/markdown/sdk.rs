@@ -1,5 +1,7 @@
 //! Vanora's presentation and rendering extensions for Teahouse Markdown.
 
+use std::ops::Range;
+
 use ratatui::{
     style::{Modifier, Style},
     text::{Line, Span},
@@ -19,6 +21,10 @@ use crate::{
 };
 
 pub(crate) use vanora_tui_sdk::markdown::MarkdownState as MarkdownLayout;
+
+/// Distinguish parsed prose from literal HTML before handing rows to the transcript.
+/// This bit is removed before the rows leave the Markdown adapter.
+const PROSE_TAG: Modifier = Modifier::REVERSED;
 
 struct Presentation {
     palette: MarkdownStyle,
@@ -163,6 +169,7 @@ impl MarkdownExtensions for Presentation {
 pub(crate) struct MarkdownSource<'a> {
     text: &'a MarkdownText<'a>,
     presentation: Presentation,
+    locate_images: bool,
 }
 
 // A source borrows its resolved settings for one parse. The caller creates
@@ -172,7 +179,14 @@ impl<'a> MarkdownSource<'a> {
         Self {
             text,
             presentation: Presentation::new(thinking),
+            locate_images: false,
         }
+    }
+
+    pub(crate) fn locate_images(mut self) -> Self {
+        self.presentation.palette.text = self.presentation.palette.text.remove_modifier(PROSE_TAG);
+        self.locate_images = true;
+        self
     }
 
     pub(crate) fn prepare<'b>(&'b self, state: &mut MarkdownLayout) -> Prepared<'b> {
@@ -183,6 +197,7 @@ impl<'a> MarkdownSource<'a> {
                 self.presentation.renderer(),
             ),
             hyperlinks: self.presentation.hyperlinks,
+            locate_images: self.locate_images,
         }
     }
 }
@@ -190,11 +205,13 @@ impl<'a> MarkdownSource<'a> {
 pub(crate) struct Prepared<'a> {
     source: vanora_tui_sdk::markdown::MarkdownSource<'a>,
     hyperlinks: bool,
+    locate_images: bool,
 }
 
 pub(crate) struct MarkdownRows {
     pub(crate) lines: Vec<Line<'static>>,
     pub(crate) mappings: Vec<RowMapping>,
+    pub(crate) image_sources: Vec<(usize, Range<usize>)>,
     pub(crate) used_lines: Option<usize>,
     pub(crate) ends_with_newline: bool,
 }
@@ -218,7 +235,22 @@ impl Prepared<'_> {
         let chunk = self.source.render(line, layout, width, cut);
         let mut rendered = chunk.rendered;
         let mappings = std::mem::take(&mut rendered.mappings);
-        for (row, mapping) in rendered.lines.iter_mut().zip(&mappings) {
+        let mut image_sources = Vec::new();
+        for (index, (row, mapping)) in rendered.lines.iter_mut().zip(&mappings).enumerate() {
+            if self.locate_images {
+                let source = &rendered.rows[index];
+                if !source.literal
+                    && !source.wrapped
+                    && row.spans.first().is_some_and(|span| {
+                        span.content.starts_with('!') && span.style.sub_modifier.contains(PROSE_TAG)
+                    })
+                {
+                    image_sources.push((index, source.source.clone()));
+                }
+                for span in &mut row.spans {
+                    span.style.sub_modifier.remove(PROSE_TAG);
+                }
+            }
             text::mark_markdown_copy(row, mapping);
         }
         let lines = if self.hyperlinks {
@@ -229,6 +261,7 @@ impl Prepared<'_> {
         MarkdownRows {
             lines,
             mappings,
+            image_sources,
             used_lines: chunk.used_lines,
             ends_with_newline: chunk.ends_with_newline,
         }

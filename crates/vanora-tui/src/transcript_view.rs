@@ -1092,19 +1092,6 @@ impl TranscriptText {
     }
 }
 
-pub(crate) fn paint_transcript_row(
-    frame: &mut Frame,
-    lines: &TranscriptLines<'_>,
-    line: usize,
-    row: u16,
-    left_pad: usize,
-    band_width: usize,
-) {
-    let mut line = lines.line(line).clone();
-    text::pad_output_row(&mut line, left_pad, band_width);
-    paint_line(frame, usize::from(row), line);
-}
-
 /// A complete preview must fit in the transcript window and any card viewport it crosses.
 pub(crate) fn visible_image_preview(
     lines: &TranscriptLines<'_>,
