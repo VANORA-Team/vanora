@@ -4,6 +4,7 @@ use crate::echo_adapter;
 
 use std::{collections::BTreeMap, time::Duration};
 
+#[cfg(unix)]
 use serde_json::json;
 use tokio::{
     sync::{mpsc, watch},

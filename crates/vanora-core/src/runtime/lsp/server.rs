@@ -1849,9 +1849,13 @@ mod tests {
         let file = root.path().join("my file.rs");
         let canonical_uri = path_to_uri(&file).unwrap();
         // Server emits lowercase hex percent-encoding (`%20` -> still `%20`, or `%23` -> `%23` vs `%23` / unencoded).
+        // The variant keeps the canonical URI's directory, which is how a
+        // Windows drive path is spelled in a URI.
         let unnormalized_uri = format!(
-            "file://{}/my%20file%2ers",
-            root.path().to_str().unwrap().trim_end_matches('/')
+            "{}%2ers",
+            canonical_uri
+                .strip_suffix(".rs")
+                .expect("canonical URI ends with the file name")
         );
         handle.handle_notification(
             "textDocument/publishDiagnostics",

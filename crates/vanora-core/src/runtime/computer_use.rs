@@ -1497,6 +1497,7 @@ mod tests {
         .unwrap();
         assert_eq!(approval.unwrap_err().code, ErrorCode::PermissionDenied);
     }
+    #[cfg(unix)]
     use crate::protocol::computer_use::Frame;
 
     #[cfg(unix)]

@@ -4300,24 +4300,25 @@ mod background_persistence_tests {
         std::fs::create_dir_all(history_path.parent().unwrap()).unwrap();
         std::fs::write(&history_path, "{\"step\":0}\n").unwrap();
 
-        // Also seed a running task owned by a live external PID (PID 1 on Unix
-        // or a spawned sleeping process) and another owned by a dead PID.
-        let mut child = {
-            #[cfg(unix)]
-            {
-                std::process::Command::new("sleep")
-                    .arg("30")
-                    .spawn()
-                    .unwrap()
-            }
-            #[cfg(windows)]
-            {
-                std::process::Command::new("ping")
-                    .args(["-n", "30", "127.0.0.1"])
-                    .spawn()
-                    .unwrap()
-            }
-        };
+        // Also seed a running task owned by a live external PID and another
+        // owned by a dead PID. The live owner runs this program, as an owner
+        // does: Windows counts a PID as a live owner only while it runs the
+        // same executable, which keeps a reused PID from passing for one.
+        let helper = format!(
+            "{}::owner_process_stand_in",
+            module_path!()
+                .split_once("::")
+                .expect("module path names the crate")
+                .1
+        );
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", &helper])
+            .env(OWNER_STAND_IN, "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         let live_other_pid = child.id();
         let live_pid_history = path.parent().unwrap().join("history/other-live-pid.jsonl");
         std::fs::write(&live_pid_history, "{\"step\":0}\n").unwrap();
@@ -4394,6 +4395,20 @@ mod background_persistence_tests {
             .expect("task should settle");
         assert_eq!(terminal.status, BackgroundSubagentStatus::Completed);
     }
+
+    /// The other Vanora process of
+    /// `live_tasks_of_another_active_session_or_pid_are_not_interrupted_or_pruned`:
+    /// started by that test, it lives until its standard input closes. A run of
+    /// the ignored tests passes it at once.
+    #[test]
+    #[ignore = "a process that test starts, not a test"]
+    fn owner_process_stand_in() {
+        if std::env::var_os(OWNER_STAND_IN).is_some() {
+            let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0]);
+        }
+    }
+
+    const OWNER_STAND_IN: &str = "VANORA_TEST_OWNER_STAND_IN";
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn terminal_result_is_restored() {

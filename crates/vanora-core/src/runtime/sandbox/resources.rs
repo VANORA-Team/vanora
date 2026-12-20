@@ -239,11 +239,13 @@ impl Directory {
         {
             use std::os::windows::fs::OpenOptionsExt;
             use windows_sys::Win32::Storage::FileSystem::{
-                FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
             };
+            // Sharing delete lets the user move or remove the folder while a
+            // sandbox holds it, as on Unix; `check` then finds the change.
             options
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
         }
         let handle = options
             .open(path)

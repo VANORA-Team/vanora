@@ -1930,7 +1930,9 @@ fn watch_desktop_lease(session: &Arc<LocalCommandSession>) {
     if session.desktop.is_some() {
         let session = Arc::clone(session);
         tokio::spawn(async move {
-            let desktop = session.desktop.as_ref().unwrap();
+            let Some(desktop) = session.desktop.as_ref() else {
+                return;
+            };
             desktop.end_requested().await;
             if desktop.lease.is_cancelled() {
                 session.terminate_process_tree();

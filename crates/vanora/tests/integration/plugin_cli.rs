@@ -360,11 +360,17 @@ fn project_scope_trust_url_install_and_dev_once() {
     );
     let plug_dir = src_root.join("proj-plug");
 
-    // Exercise `vanora plugin dev --once` using a custom build command.
+    // Exercise `vanora plugin dev --once` using a custom build command, which
+    // runs in `cmd /C` on Windows and `sh -c` elsewhere.
+    let build_cmd = if cfg!(windows) {
+        "if exist plugin.wasm (exit 0) else (exit 1)"
+    } else {
+        "test -f plugin.wasm"
+    };
     let mut dev_cmd = common::isolated_vanora(&home);
     let dev_out = dev_cmd
         .current_dir(&plug_dir)
-        .env("VANORA_PLUGIN_BUILD_CMD", "test -f plugin.wasm")
+        .env("VANORA_PLUGIN_BUILD_CMD", build_cmd)
         .args(["plugin", "dev", "--once"])
         .output()
         .expect("run plugin dev --once");

@@ -328,11 +328,12 @@ fn launch_error(message: impl Into<String>) -> Failure {
     Failure::new(ErrorCode::LaunchFailed, message)
 }
 
-#[cfg(test)]
+// Both tests stand in for geckodriver with Unix programs: a shell script and
+// `/bin/false`.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn bidi_bootstrap_checks_host_and_session() {
         use std::os::unix::fs::PermissionsExt;
@@ -408,7 +409,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn failing_geckodriver_reports_the_early_exit_path() {
         let error = match Driver::start(&LaunchOptions {

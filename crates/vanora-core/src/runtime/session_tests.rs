@@ -2144,7 +2144,9 @@ mod session_initialization_tests {
     #[tokio::test]
     async fn new_session_defers_its_file_until_the_first_user_message() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let root = directory.path().canonicalize()?;
+        // The session names its file without Windows' verbatim `\\?\` prefix,
+        // so the expected path is built from a root without it as well.
+        let root = dunce::canonicalize(directory.path())?;
         let store = SessionStore::project(&root);
         let mut session = AgentSession::create(run_config(&root), store.clone())?;
         let id = session.session_id().expect("saved session ID");
