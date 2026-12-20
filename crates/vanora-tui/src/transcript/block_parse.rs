@@ -87,11 +87,11 @@ impl Transcript {
         if from > limit {
             return Vec::new();
         }
-        let width = key.width;
         let mut blocks = Vec::new();
         let mut open: Option<OpenBlock> = None;
         let mut offset = from;
         while offset < limit {
+            let content_width = transcript_content_width(key.width, state.in_user_message_band);
             let rest = &text[offset..limit];
             let marker = next_transcript_marker(rest);
             let segment_end = marker.map_or(limit, |(position, _)| offset + position);
@@ -142,7 +142,7 @@ impl Transcript {
                                 source,
                                 source_line,
                                 &mut state.markdown,
-                                width,
+                                content_width,
                                 thinking,
                                 split_blank_lines,
                             );
@@ -156,7 +156,7 @@ impl Transcript {
                             segment_end,
                             false,
                             &mut state.markdown,
-                            width,
+                            content_width,
                             thinking,
                             split_blank_lines,
                         ),
@@ -220,7 +220,7 @@ impl Transcript {
                             marker_rest.len(),
                             state.in_markdown,
                             &mut state.markdown,
-                            width,
+                            content_width,
                             state.thinking.current.is_some(),
                             false,
                         );
@@ -268,7 +268,7 @@ impl Transcript {
                             marker_rest.len(),
                             state.in_markdown,
                             &mut state.markdown,
-                            width,
+                            content_width,
                             state.thinking.current.is_some(),
                             false,
                         );
@@ -291,7 +291,7 @@ impl Transcript {
                             atom.kind = TranscriptBlockKind::Bash;
                             atom.append(&bash_block_rows(
                                 block,
-                                width,
+                                key.width,
                                 key.all_tool_details_expanded,
                                 &key.tool_details_key,
                             ));
@@ -310,7 +310,7 @@ impl Transcript {
                             marker_rest.len(),
                             state.in_markdown,
                             &mut state.markdown,
-                            width,
+                            content_width,
                             state.thinking.current.is_some(),
                             false,
                         );
@@ -328,10 +328,9 @@ impl Transcript {
                         .ok()
                         .and_then(|index| self.inline_previews.get(index))
                     {
-                        Some(preview) => atom.append(&preview.rows(
-                            width.saturating_sub(usize::from(state.in_user_message_band)),
-                            key.image_cell_size,
-                        )),
+                        Some(preview) => {
+                            atom.append(&preview.rows(content_width, key.image_cell_size));
+                        }
                         None => {
                             atom.append(&widgets::text::raw_rows("[image preview unavailable]"))
                         }
@@ -381,7 +380,7 @@ impl Transcript {
                             marker_rest.len(),
                             state.in_markdown,
                             &mut state.markdown,
-                            width,
+                            content_width,
                             state.thinking.current.is_some(),
                             false,
                         );
@@ -437,7 +436,7 @@ impl Transcript {
                                 marker_rest.len(),
                                 state.in_markdown,
                                 &mut state.markdown,
-                                width,
+                                content_width,
                                 state.thinking.current.is_some(),
                                 false,
                             );
@@ -648,6 +647,11 @@ pub(crate) fn block_text(rows: &[Line<'static>]) -> String {
         .join("\n")
 }
 
+/// Reserves the band padding before laying out content such as Markdown lists and inline images.
+fn transcript_content_width(width: usize, in_user_message_band: bool) -> usize {
+    width.saturating_sub(usize::from(in_user_message_band))
+}
+
 /// Wraps one block's logical rows to `width`, painting the rows of the user message band.
 ///
 /// The rows are wrapped once, when the block is built or rebuilt; a steady-state frame only reads
@@ -681,7 +685,7 @@ pub(crate) fn wrap_transcript_block_lines(
             break;
         }
         let in_band = content.band.get(index).copied().unwrap_or(false);
-        let room = width.saturating_sub(usize::from(in_band));
+        let room = transcript_content_width(width, in_band);
         let mapping = logical_mappings.next_if(|(_, (row, _))| *row == index);
         widgets::text::wrap_line_with(row, room, mapping.is_some(), |wrapped, columns, join| {
             if has_mappings {

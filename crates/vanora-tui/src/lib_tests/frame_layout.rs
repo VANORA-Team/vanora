@@ -2255,6 +2255,33 @@ fn a_user_message_carries_a_margin_bar_that_a_copy_leaves_out() {
 }
 
 #[test]
+fn a_user_message_list_wraps_with_room_for_its_band_padding() {
+    init_test_theme();
+    let mut app = test_app();
+    app.quiet_startup = true;
+    app.frame_margins_draft = Some(preferences::FrameMargins { size: 0 });
+    app.scrollbar_mode = preferences::ScrollbarMode::Hidden;
+    append_user_transcript_message(
+        &mut app.transcript,
+        "- Update the guide and examples together",
+        "",
+    );
+
+    // At 31 columns, the first row can hold "examples" only without the band's padding.
+    let (rows, _) = draw_rows(&app, &[], 31, 24);
+    let first = rows
+        .iter()
+        .position(|row| row.contains("Update the guide"))
+        .expect("the list item is painted");
+    assert_eq!(rows[first].trim_end(), " - Update the guide and");
+    assert_eq!(
+        rows[first + 1].trim_end(),
+        "   examples together",
+        "{rows:?}"
+    );
+}
+
+#[test]
 fn a_card_expands_and_collapses_in_place() {
     init_test_theme();
     let tabs = vec![crate::widgets::equivalence::test_tab(
