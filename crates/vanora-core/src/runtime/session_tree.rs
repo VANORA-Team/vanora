@@ -1091,23 +1091,6 @@ impl AgentSession {
         Ok(true)
     }
 
-    /// Whether another runtime is writing this saved session right now, as
-    /// Core does for the whole of a run. The probe takes the writer lock only
-    /// for the check, so call it when about to run, not on a timer.
-    pub fn is_written_elsewhere(&self) -> Result<bool> {
-        let Some(persistence) = &self.persistence else {
-            return Ok(false);
-        };
-        if !persistence.is_persisted() {
-            return Ok(false);
-        }
-        match persistence.store.try_session_writer(persistence.id) {
-            Ok(_writer) => Ok(false),
-            Err(crate::runtime::storage::transcript::SessionError::WriterBusy(_)) => Ok(true),
-            Err(error) => Err(error.into()),
-        }
-    }
-
     fn restore_workflow_history(&mut self) {
         let directory = self
             .persistence

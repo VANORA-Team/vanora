@@ -61,10 +61,56 @@ impl InteractionAnswers {
     }
 }
 
+/// What a conversation's stream delivered, as [`RemoteSessionReader`]
+/// reports it.
+type StreamRecord = Result<Option<RpcOutputRecord>>;
+
+/// A conversation's stream from the run's Core, read for as long as it is
+/// held.
+///
+/// The Core closes a stream that answers none of its pings for 30 seconds, and
+/// a stream answers pings only while it is read. A client between prompts, such
+/// as an ACP or MCP session waiting for its editor, would otherwise lose its
+/// conversation. Reading all the time also keeps a slow consumer of a run's
+/// output (a stalled standard output) from falling behind the Core's replay
+/// journal, which drops the events a client missed: they wait here instead.
+pub(super) struct StreamReader {
+    /// Records read from the stream, oldest first.
+    records: mpsc::UnboundedReceiver<StreamRecord>,
+    reading: tokio::task::JoinHandle<()>,
+}
+
+impl StreamReader {
+    pub(super) fn new(mut reader: RemoteSessionReader) -> Self {
+        let (sender, records) = mpsc::unbounded_channel();
+        let reading = tokio::spawn(async move {
+            loop {
+                let record = reader.receive_record().await;
+                let ended = !matches!(record, Ok(Some(_)));
+                if sender.send(record).is_err() || ended {
+                    return;
+                }
+            }
+        });
+        Self { records, reading }
+    }
+
+    /// The next record, or `None` once the Core closed the stream.
+    pub(super) async fn receive_record(&mut self) -> StreamRecord {
+        self.records.recv().await.unwrap_or(Ok(None))
+    }
+}
+
+impl Drop for StreamReader {
+    fn drop(&mut self) {
+        self.reading.abort();
+    }
+}
+
 /// One conversation in the run's Core, driven one prompt at a time.
 pub(super) struct PromptClient {
     writer: RemoteSessionWriter,
-    reader: RemoteSessionReader,
+    reader: StreamReader,
     terminal: Option<InteractionAnswers>,
     next_request: u64,
 }
@@ -76,7 +122,7 @@ impl PromptClient {
     ) -> Self {
         Self {
             writer,
-            reader,
+            reader: StreamReader::new(reader),
             terminal,
             next_request: 0,
         }

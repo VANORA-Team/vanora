@@ -6,8 +6,8 @@ use crate::protocol::{
     RpcCommand, RpcInputRecord, RpcOutputRecord, RpcResponse, SessionBashSummary,
 };
 use crate::runtime::{
-    AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, SessionNameHandle,
-    SessionReadHandle, pi_events::PiJsonEventMapper,
+    AgentEvent, AgentQueueHandle, AgentSession, BashControlHandle, BashExecutionResult,
+    RpcBashExecutionHandle, SessionNameHandle, SessionReadHandle, pi_events::PiJsonEventMapper,
 };
 use anyhow::Result;
 use serde_json::json;
@@ -32,6 +32,99 @@ use super::{
 };
 
 const BASH_ACTIVITY_ERROR_BYTES: usize = 8 * 1024;
+
+/// Direct bash the way `vanora --mode rpc` has always run it: beside the
+/// session rather than as one of its operations. A turn or compaction keeps
+/// running and prompts keep arriving while the command runs. Its output
+/// streams as `bash_execution_update` events, and its result joins the
+/// conversation at the session's next safe boundary: a turn boundary, or the
+/// worker's next idle moment, which records it before the reply.
+#[derive(Clone)]
+pub(super) struct DetachedBash {
+    executor: RpcBashExecutionHandle,
+    events: SessionEventHub,
+    /// The worker's own request queue, held weakly so it still closes when
+    /// the session's last handle goes away.
+    finished: mpsc::WeakSender<WorkerRequest>,
+}
+
+impl DetachedBash {
+    pub(super) fn new(
+        executor: RpcBashExecutionHandle,
+        events: SessionEventHub,
+        finished: mpsc::WeakSender<WorkerRequest>,
+    ) -> Self {
+        Self {
+            executor,
+            events,
+            finished,
+        }
+    }
+
+    /// Stop every direct bash command of the session.
+    pub(super) fn abort(&self) {
+        self.executor.control.abort_bash();
+    }
+
+    pub(super) fn spawn(
+        &self,
+        id: Option<String>,
+        command: String,
+        exclude_from_context: bool,
+        response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
+    ) {
+        // Registered before it is spawned, so an abort or shutdown sees it.
+        let task = self.executor.start(command, exclude_from_context);
+        let events = self.events.clone();
+        let finished = self.finished.clone();
+        tokio::spawn(async move {
+            let result = {
+                let mut on_output = |delta: &str| -> Result<()> {
+                    let mut event = json!({
+                        "type": "bash_execution_update",
+                        "delta": delta,
+                    });
+                    if let Some(id) = &id {
+                        event["id"] = json!(id);
+                    }
+                    events.publish(RpcOutputRecord::Event(event))
+                };
+                task.execute_and_record(&mut on_output).await
+            };
+            drop(task);
+            let reply = bash_reply(id, result);
+            let Some(worker) = finished.upgrade() else {
+                send_response(response, reply);
+                return;
+            };
+            if let Err(mpsc::error::SendError(WorkerRequest::BashFinished { reply, response })) =
+                worker
+                    .send(WorkerRequest::BashFinished { reply, response })
+                    .await
+            {
+                send_response(response, reply);
+            }
+        });
+    }
+}
+
+fn bash_reply(id: Option<String>, result: Result<BashExecutionResult>) -> RpcResponse {
+    match result {
+        Ok(result) => match serde_json::to_value(result) {
+            Ok(data) => RpcResponse::success(id, "bash", Some(data)),
+            Err(error) => RpcResponse::failure(id, "bash", format!("serialize result: {error}")),
+        },
+        Err(error) => RpcResponse::failure(id, "bash", format!("{error:#}")),
+    }
+}
+
+/// Record direct bash results that finished beside the session.
+pub(super) fn record_finished_bash(agent: &mut AgentSession, events: &SessionEventHub) {
+    let mut sink = |event| emit(events, event);
+    if let Err(error) = agent.flush_rpc_bash_results(&mut sink) {
+        log::warn!("vanora: could not record a direct bash result: {error:#}");
+    }
+}
 
 pub(super) struct RunBashParams<'a> {
     pub(super) agent: &'a mut AgentSession,
@@ -248,13 +341,7 @@ pub(super) async fn run_bash(params: RunBashParams<'_>) {
     let (cancelled, exit_code) = result
         .as_ref()
         .map_or((false, None), |result| (result.cancelled, result.exit_code));
-    let reply = match result {
-        Ok(result) => match serde_json::to_value(result) {
-            Ok(data) => RpcResponse::success(id, "bash", Some(data)),
-            Err(error) => RpcResponse::failure(id, "bash", format!("serialize result: {error}")),
-        },
-        Err(error) => RpcResponse::failure(id, "bash", format!("{error:#}")),
-    };
+    let reply = bash_reply(id, result);
     let summary = SessionBashSummary {
         execution_id,
         id: activity_id,
@@ -287,6 +374,8 @@ pub(super) struct RunCompactParams<'a> {
     pub(super) shutdown: &'a mut watch::Receiver<bool>,
     pub(super) operation_gate: &'a Arc<Semaphore>,
     pub(super) model_snapshot: &'a RpcModelSnapshot,
+    /// Direct bash beside the compaction, for a session that runs it so.
+    pub(super) detached_bash: Option<DetachedBash>,
 }
 
 pub(super) async fn run_compact(params: RunCompactParams<'_>) {
@@ -305,6 +394,7 @@ pub(super) async fn run_compact(params: RunCompactParams<'_>) {
         shutdown,
         operation_gate,
         model_snapshot,
+        detached_bash,
     } = params;
     let subagent_control = agent.subagent_control();
     let multi_user = agent.multi_user_context();
@@ -384,10 +474,20 @@ pub(super) async fn run_compact(params: RunCompactParams<'_>) {
                         request.response,
                         RpcResponse::success(id, "abort_retry", None),
                     ),
-                    RpcInputRecord::Command(RpcCommand::AbortBash { id }) => send_response(
-                        request.response,
-                        RpcResponse::success(id, "abort_bash", None),
-                    ),
+                    RpcInputRecord::Command(RpcCommand::AbortBash { id }) => {
+                        if let Some(detached) = &detached_bash {
+                            detached.abort();
+                        }
+                        send_response(
+                            request.response,
+                            RpcResponse::success(id, "abort_bash", None),
+                        );
+                    }
+                    RpcInputRecord::Command(RpcCommand::Bash { id, command, exclude_from_context })
+                        if let Some(detached) = &detached_bash =>
+                    {
+                        detached.spawn(id, command, exclude_from_context, request.response);
+                    }
                     RpcInputRecord::Command(RpcCommand::ReplyInteraction { id, interaction_id, response }) => send_response(
                         request.response,
                         interaction_reply_response(

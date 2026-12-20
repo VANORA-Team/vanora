@@ -49,7 +49,9 @@ use interaction::{
     InputReporter, close_pending_interactions, forward_interactions,
     handle_host_coordination_reply, interaction_reply_response, resolve_interaction,
 };
-use operations::{RunBashParams, RunCompactParams, run_bash, run_compact};
+use operations::{
+    DetachedBash, RunBashParams, RunCompactParams, record_finished_bash, run_bash, run_compact,
+};
 pub(crate) use snapshot::{capture_session_snapshot, session_is_busy};
 use snapshot::{queue_status_from_snapshot, session_read_response};
 
@@ -113,10 +115,11 @@ fn spawn_session_title(
         if source.apply(&title).unwrap_or(false) {
             emit_session_info_changed(&events, Some(title.title.clone()));
         }
-        // Dropping the pending charge records the title's tokens beside the
-        // conversation as soon as its writer is free, so the spend counts
-        // like any other request.
-        drop(source.pending_usage(title));
+        // The worker records the title's tokens beside the conversation once
+        // the turn is over, so the spend counts like any other request.
+        events
+            .side_questions
+            .push_title(source.pending_usage(title));
     });
 }
 
@@ -340,6 +343,11 @@ fn reject_worker_request(request: WorkerRequest, reason: &str) {
             return;
         }
         WorkerRequest::SideQuestionAnswered => return,
+        // The command already ran: its client gets the result either way.
+        WorkerRequest::BashFinished { reply, response } => {
+            send_response(response, reply);
+            return;
+        }
     };
     match request.record {
         RpcInputRecord::InteractionResponse(_) => {
@@ -412,13 +420,21 @@ pub(crate) struct SessionWorkerOptions {
     /// whose input is not a terminal, fails them closed: the model receives
     /// a tool error instead of waiting for an answer nobody can give.
     pub(crate) interactive: bool,
+    /// Whether a client follows runs the session starts by itself, as for a
+    /// finished background process; see [`crate::server::SessionFrontend`].
+    pub(crate) background_input: bool,
     /// Whether the session's clients can review sandbox escalations.
     pub(crate) sandbox_review: bool,
     /// Whether `new_session`, `fork` and `clone` replace the conversation in
     /// this worker, keeping the session's model, settings and tools, as they
     /// do for `vanora --mode rpc`. Otherwise the client's connection moves to
     /// a separate session and this one stays open for its other clients.
+    /// Such a session also runs direct bash beside its turns, as that client
+    /// always has; see [`operations::DetachedBash`].
     pub(crate) in_place_sessions: bool,
+    /// The worker's own request queue, which a direct bash command running
+    /// beside the session reports its result through.
+    pub(crate) requests: mpsc::WeakSender<WorkerRequest>,
 }
 
 /// Point the agent's approvals and questions at `client`, or fail them
@@ -450,9 +466,22 @@ pub(crate) async fn run_worker(
         host_coordination,
         task_reports,
         interactive,
+        background_input,
         sandbox_review,
         in_place_sessions,
+        requests,
     } = options;
+    // A conversation replaced in place keeps this worker, so each command
+    // takes the session's current tools and permissions.
+    let detached_bash = |agent: &AgentSession| {
+        in_place_sessions.then(|| {
+            DetachedBash::new(
+                agent.rpc_bash_execution_handle(),
+                events.clone(),
+                requests.clone(),
+            )
+        })
+    };
     let mut model_snapshot = RpcModelSnapshot {
         model_scope_defaults,
         catalog: agent.model_catalog(),
@@ -466,7 +495,7 @@ pub(crate) async fn run_worker(
     let session_name = agent.session_name_control_handle();
     let mut session_reader = agent.session_read_handle();
     let subagent_control = agent.subagent_control();
-    if !agent.is_host_task() {
+    if background_input && !agent.is_host_task() {
         queue.enable_background_input();
     }
     let pending = Arc::clone(&read_lock(&pending));
@@ -522,19 +551,33 @@ pub(crate) async fn run_worker(
                     };
                     request
                 }
+                // An automatic title finished after its turn: record its usage
+                // now rather than at the next request.
+                () = events.side_questions.arrived() => {
+                    events.side_questions.record(&mut agent);
+                    continue 'worker;
+                }
                 _ = tokio::time::sleep(SESSION_WORKER_IDLE_CHECK), if retirement.is_some() => {
                     let retirement = retirement.as_ref().expect("idle reclamation is enabled");
                     let status = queue.status();
-                    let can_restore = !session_is_busy(status, events.is_bash_running(), events.is_compacting())
-                        && session_reader
-                            .as_ref()
-                            .and_then(SessionReadHandle::session_file)
-                            .is_some()
+                    let idle = !session_is_busy(status, events.is_bash_running(), events.is_compacting())
+                        && mutex_lock(&pending).requests.is_empty();
+                    let saved = session_reader
+                        .as_ref()
+                        .and_then(SessionReadHandle::session_file)
+                        .is_some();
+                    let can_restore = idle
+                        && saved
                         && status.steering_mode == initial_queue.steering_mode
                         && status.follow_up_mode == initial_queue.follow_up_mode
-                        && !agent.has_nonpersistent_runtime_state()
-                        && mutex_lock(&pending).requests.is_empty();
-                    if let Some(_attach) = retirement.begin(&mut commands, can_restore) {
+                        && !agent.has_nonpersistent_runtime_state();
+                    // A conversation its first message never saved has nothing
+                    // to restore, and once its last client left (a terminal
+                    // opened and closed without a prompt) nobody can come back
+                    // to it: release it instead of keeping it until the Core
+                    // stops.
+                    let unsaved = idle && !saved;
+                    if let Some(_attach) = retirement.begin(&mut commands, can_restore || unsaved) {
                         // The command loop is between requests. Dispose of the
                         // old agent before allowing another attachment to open it.
                         agent.shutdown_plugins().await;
@@ -547,11 +590,22 @@ pub(crate) async fn run_worker(
                     continue 'worker;
                 }
             };
+            // A direct bash command that ran beside the idle session joins
+            // the conversation before its reply, as it did in an RPC run.
+            let request = match request {
+                WorkerRequest::BashFinished { reply, response } => {
+                    record_finished_bash(&mut agent, &events);
+                    send_response(response, reply);
+                    continue 'worker;
+                }
+                request => request,
+            };
             let request =
                 request.handle_snapshot(session_reader.as_ref(), &queue, &events, Some(&agent));
             // Side questions answered while a turn ran, or just now, join the
-            // conversation once it is idle.
+            // conversation once it is idle, as do direct bash results.
             events.side_questions.record(&mut agent);
+            record_finished_bash(&mut agent, &events);
             let Some(request) = request
                 .and_then(|request| handle_host_coordination_reply(request, &pending, &events))
                 .and_then(|request| answer_subagent_control(request, &subagent_control))
@@ -597,6 +651,10 @@ pub(crate) async fn run_worker(
                     command,
                     exclude_from_context,
                 }) => {
+                    if let Some(detached) = detached_bash(&agent) {
+                        detached.spawn(id, command, exclude_from_context, request.response);
+                        continue 'worker;
+                    }
                     run_bash(RunBashParams {
                         agent: &mut agent,
                         id,
@@ -651,6 +709,7 @@ pub(crate) async fn run_worker(
                     id,
                     custom_instructions,
                 }) => {
+                    let detached_bash = detached_bash(&agent);
                     run_compact(RunCompactParams {
                         agent: &mut agent,
                         queue: &queue,
@@ -666,8 +725,10 @@ pub(crate) async fn run_worker(
                         shutdown: &mut shutdown,
                         operation_gate: &operation_gate,
                         model_snapshot: &model_snapshot,
+                        detached_bash,
                     })
                     .await;
+                    record_finished_bash(&mut agent, &events);
                     continue 'worker;
                 }
                 // The provider's quota endpoint answers over the network, so the reply
@@ -781,6 +842,7 @@ pub(crate) async fn run_worker(
                 .clone()
                 .with_submission_ref(submission_ref),
         );
+        let run_detached_bash = detached_bash(&agent);
         let pending_compaction = Box::pin(run_session(RunSessionParams {
             agent: &mut agent,
             queue: &queue,
@@ -796,9 +858,11 @@ pub(crate) async fn run_worker(
             operation_gate: &operation_gate,
             model_snapshot: &model_snapshot,
             task_reports: &task_reports,
+            detached_bash: run_detached_bash,
         }))
         .await;
         events.side_questions.record(&mut agent);
+        record_finished_bash(&mut agent, &events);
         // Idle commands and manual compactions must not inherit the previous run's origin.
         // Background work started by the run retains its own copy of the attributed client.
         attach_interaction_client(&mut agent, interactive, interactive_client.clone());
@@ -832,6 +896,7 @@ pub(crate) async fn run_worker(
                     "server is shutting down",
                 );
             } else {
+                let detached_bash = detached_bash(&agent);
                 run_compact(RunCompactParams {
                     agent: &mut agent,
                     queue: &queue,
@@ -847,8 +912,10 @@ pub(crate) async fn run_worker(
                     shutdown: &mut shutdown,
                     operation_gate: &operation_gate,
                     model_snapshot: &model_snapshot,
+                    detached_bash,
                 })
                 .await;
+                record_finished_bash(&mut agent, &events);
             }
         }
     }
@@ -1719,6 +1786,8 @@ struct RunSessionParams<'a> {
     operation_gate: &'a Arc<Semaphore>,
     model_snapshot: &'a RpcModelSnapshot,
     task_reports: &'a crate::remote::relay::TaskReports,
+    /// Direct bash beside the run, for a session that runs it so.
+    detached_bash: Option<DetachedBash>,
 }
 
 struct PendingManualCompaction {
@@ -1730,8 +1799,8 @@ struct PendingManualCompaction {
 /// A request that waits for the run to settle before the worker handles it.
 enum AfterRun {
     Compaction(PendingManualCompaction),
-    /// `new_session` waits for the run instead of cancelling it, as it does
-    /// for `vanora --mode rpc`.
+    /// `new_session` ends the run and starts once it settled, as it always
+    /// has for `vanora --mode rpc`.
     NewSession {
         command: RpcCommand,
         response: oneshot::Sender<Result<Option<RpcOutputRecord>, String>>,
@@ -1754,6 +1823,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<AfterRun> {
         operation_gate,
         model_snapshot,
         task_reports,
+        detached_bash,
     } = params;
     let subagent_control = agent.subagent_control();
     let multi_user = agent.multi_user_context();
@@ -2010,6 +2080,7 @@ async fn run_session(params: RunSessionParams<'_>) -> Option<AfterRun> {
                                 pending_compaction: &mut pending_compaction,
                                 model_snapshot,
                                 pending_switch: &pending_switch,
+                                detached_bash: detached_bash.as_ref(),
                             })
                             .await;
                             events.publish_queue_state(queue.status());
@@ -2156,6 +2227,7 @@ struct HandleRunningCommandParams<'a> {
     pending_compaction: &'a mut Option<AfterRun>,
     model_snapshot: &'a RpcModelSnapshot,
     pending_switch: &'a crate::runtime::PendingSwitchHandle,
+    detached_bash: Option<&'a DetachedBash>,
 }
 
 async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
@@ -2177,6 +2249,7 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
         pending_compaction,
         model_snapshot,
         pending_switch,
+        detached_bash,
     } = params;
     match command {
         RpcCommand::Prompt {
@@ -2317,6 +2390,9 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             );
         }
         RpcCommand::AbortBash { id } => {
+            if let Some(detached) = detached_bash {
+                detached.abort();
+            }
             send_response(response, RpcResponse::success(id, "abort_bash", None));
         }
         RpcCommand::ReplyInteraction {
@@ -2511,12 +2587,19 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             crate::protocol::COMMAND_RELOAD_WORKSPACE_RESOURCES,
             "workspace resource reload requires an idle session",
         ),
-        RpcCommand::Bash { id, .. } => send_failure(
-            response,
+        RpcCommand::Bash {
             id,
-            "bash",
-            "cannot execute direct bash while the session is running; retry after it settles",
-        ),
+            command,
+            exclude_from_context,
+        } => match detached_bash {
+            Some(detached) => detached.spawn(id, command, exclude_from_context, response),
+            None => send_failure(
+                response,
+                id,
+                "bash",
+                "cannot execute direct bash while the session is running; retry after it settles",
+            ),
+        },
         RpcCommand::Compact {
             id,
             custom_instructions,
@@ -2564,7 +2647,8 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             .expect("matched session read command"),
         ),
         // Only a session that replaces its conversation in place receives
-        // `new_session` here; the worker starts it once the run settles.
+        // `new_session` here. Like a manual compaction, it ends the run, and
+        // the worker starts it once the run settles.
         command @ RpcCommand::NewSession { .. } => match pending_compaction {
             Some(after_run) => send_failure(
                 response,
@@ -2579,7 +2663,11 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
                     }
                 },
             ),
-            None => *pending_compaction = Some(AfterRun::NewSession { command, response }),
+            None => {
+                close_pending_interactions(pending, events, false);
+                prompt_cancellation.cancel();
+                *pending_compaction = Some(AfterRun::NewSession { command, response });
+            }
         },
         unsupported => send_failure(
             response,

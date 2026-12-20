@@ -51,9 +51,11 @@ use crate::runtime::{
 
 const MAX_HOT_SESSIONS: usize = 16;
 
-/// Nobody can answer a tool call's questions or approvals, so they fail closed.
+/// Nobody can answer a tool call's questions or approvals, so they fail closed,
+/// and nothing follows a run the session would start by itself.
 const TOOL_CALL_FRONTEND: crate::server::SessionFrontend = crate::server::SessionFrontend {
     interactive: false,
+    background_input: false,
     sandbox_review: false,
 };
 

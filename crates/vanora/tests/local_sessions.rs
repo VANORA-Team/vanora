@@ -2292,6 +2292,179 @@ async fn rpc_switch_session_cancels_an_active_run_before_switching() {
     assert_eq!(state["data"]["messageCount"], 1);
 }
 
+/// Read an RPC child's records into `records` until one satisfies `done`.
+async fn read_rpc_until(
+    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    records: &mut Vec<Value>,
+    what: &str,
+    done: impl Fn(&Value) -> bool,
+) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(line) = lines.next_line().await.expect("read RPC output") {
+            let record = serde_json::from_str::<Value>(&line).expect("decode RPC record");
+            let found = done(&record);
+            records.push(record);
+            if found {
+                return;
+            }
+        }
+        panic!("RPC output ended before {what}");
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {what} within 15s"));
+}
+
+/// A provider that accepts requests and never answers them, so a turn stays
+/// running until the client ends it.
+async fn unanswering_provider(project: &TestProject) -> (PathBuf, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind a provider socket that never responds");
+    let base_url = format!("http://{}/v1", listener.local_addr().expect("provider address"));
+    let models_path = project.write_model_config_at(&base_url);
+    let hold = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    (models_path, hold)
+}
+
+#[tokio::test]
+async fn rpc_bash_runs_beside_a_turn_and_the_end_of_input_ends_both() {
+    // An RPC client's `bash` runs beside a running turn rather than being
+    // refused, its reply comes as the command finishes, and the end of input
+    // ends the turn and a command still running. The client sees the stdio
+    // dialect: no run IDs in replies and no Core activity events.
+    let project = TestProject::new();
+    let (models_path, hold) = unanswering_provider(&project).await;
+    let mut child = project.spawn_rpc(&[], &models_path);
+    let mut stdin = child.stdin.take().expect("RPC stdin");
+    let mut lines = BufReader::new(child.stdout.take().expect("RPC stdout")).lines();
+    let mut stderr = child.stderr.take().expect("RPC stderr");
+    let drain_stderr = tokio::spawn(async move {
+        let mut buffer = String::new();
+        let _ = stderr.read_to_string(&mut buffer).await;
+    });
+    let mut records = Vec::new();
+
+    let input = format!(
+        "{}\n{}\n",
+        json!({"type": "prompt", "id": "turn", "message": "hold"}),
+        json!({"type": "bash", "id": "beside", "command": "echo beside"}),
+    );
+    stdin.write_all(input.as_bytes()).await.expect("send the turn and bash");
+    read_rpc_until(&mut lines, &mut records, "the bash reply", |record| {
+        record["type"] == "response" && record["id"] == "beside"
+    })
+    .await;
+    let beside = rpc_response_with_id(&records, "beside");
+    assert_eq!(beside["success"], true, "{beside}");
+    assert!(
+        beside["data"]["output"]
+            .as_str()
+            .is_some_and(|output| output.contains("beside")),
+        "{beside}"
+    );
+
+    // A command still running when the input ends is stopped with the turn.
+    let long = if cfg!(windows) {
+        "ping -n 60 127.0.0.1"
+    } else {
+        "printf 'started\\n'; exec sleep 60"
+    };
+    stdin
+        .write_all(format!("{}\n", json!({"type": "bash", "id": "long", "command": long})).as_bytes())
+        .await
+        .expect("send a long bash command");
+    read_rpc_until(&mut lines, &mut records, "the long command's output", |record| {
+        record["type"] == "bash_execution_update" && record["id"] == "long"
+    })
+    .await;
+    drop(stdin);
+    read_rpc_until(&mut lines, &mut records, "the long command's reply", |record| {
+        record["type"] == "response" && record["id"] == "long"
+    })
+    .await;
+    let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
+        .await
+        .expect("the run exits after its input ends")
+        .expect("wait for the RPC run");
+    assert!(status.success(), "{status}");
+    hold.abort();
+    let _ = drain_stderr.await;
+
+    let turn = rpc_response_with_id(&records, "turn");
+    assert_eq!(turn["success"], true, "{turn}");
+    assert!(turn["data"].get("runId").is_none(), "{turn}");
+    assert!(
+        records
+            .iter()
+            .all(|record| !matches!(
+                record["type"].as_str(),
+                Some("bash_execution_start" | "bash_execution_end")
+            )),
+        "{records:#?}"
+    );
+}
+
+#[tokio::test]
+async fn rpc_input_ends_cleanly_with_input_queued_after_a_turn() {
+    // A follow-up queued behind a turn that was then aborted waits with no
+    // turn running; the end of input still ends the run.
+    let project = TestProject::new();
+    let (models_path, hold) = unanswering_provider(&project).await;
+    let input = format!(
+        "{}\n{}\n{}\n",
+        json!({"type": "prompt", "id": "turn", "message": "hold"}),
+        json!({"type": "follow_up", "id": "later", "message": "afterwards"}),
+        json!({"type": "abort", "id": "stop"}),
+    );
+    let records = project
+        .rpc_records_with_models(&[], input.as_bytes(), &models_path)
+        .await;
+    hold.abort();
+    assert_eq!(rpc_response_with_id(&records, "stop")["success"], true);
+}
+
+#[tokio::test]
+async fn rpc_new_session_during_a_turn_ends_the_turn() {
+    // As before conversations ran in a Core, `new_session` cancels the turn
+    // in progress instead of waiting for it.
+    let project = TestProject::new();
+    let (models_path, hold) = unanswering_provider(&project).await;
+    let mut child = project.spawn_rpc(&[], &models_path);
+    let mut stdin = child.stdin.take().expect("RPC stdin");
+    let mut lines = BufReader::new(child.stdout.take().expect("RPC stdout")).lines();
+    let mut records = Vec::new();
+    let input = format!(
+        "{}\n{}\n",
+        json!({"type": "prompt", "id": "turn", "message": "hold"}),
+        json!({"type": "new_session", "id": "fresh"}),
+    );
+    stdin.write_all(input.as_bytes()).await.expect("send the commands");
+    // The input stays open: only cancelling the turn lets the new session start.
+    read_rpc_until(&mut lines, &mut records, "the new session", |record| {
+        record["type"] == "response" && record["id"] == "fresh"
+    })
+    .await;
+    stdin
+        .write_all(format!("{}\n", json!({"type": "get_state", "id": "state"})).as_bytes())
+        .await
+        .expect("ask for the state");
+    read_rpc_until(&mut lines, &mut records, "the state of the new session", |record| {
+        record["type"] == "response" && record["id"] == "state"
+    })
+    .await;
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(15), child.wait()).await;
+    hold.abort();
+    assert_eq!(rpc_response_with_id(&records, "fresh")["success"], true);
+    let state = rpc_response_with_id(&records, "state");
+    assert_eq!(state["data"]["messageCount"], 0, "{state}");
+}
+
 // Only the gateway resolves capabilities and availability from account-scoped catalogs.
 fn gateway_catalog(project: &TestProject, key: &str, ids: &[&str], reasoning: bool, recency: i64) {
     use sha2::{Digest, Sha256};

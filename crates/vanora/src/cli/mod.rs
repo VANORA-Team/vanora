@@ -1044,8 +1044,10 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
     } else {
         images
     };
+    // A text or JSON run prints the runs of its own prompts only.
     let frontend = crate::server::SessionFrontend {
         interactive,
+        background_input: false,
         ..crate::server::SessionFrontend::default()
     };
     let core = headless_core::HeadlessCore::start(core_resources, agent, frontend).await?;

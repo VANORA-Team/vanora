@@ -1324,9 +1324,17 @@ impl AgentSession {
             let kind = crate::runtime::session_read::MODEL_USAGE_ENTRY_KIND;
             // A background run can finish after a fork. Write to its original
             // store, never into a live snapshot that may now belong to the fork.
+            // While the session still holds the original, the record joins its
+            // in-memory copy too, so the next turn does not take it for a change
+            // made by another Core and reload the conversation.
             if let Some(saved) = &saved {
-                let _writer = saved.acquire_writer()?;
-                saved.store.append(origin, kind, data)?;
+                match memory.upgrade() {
+                    Some(memory) => saved.append_bookkeeping(&memory, kind, data)?,
+                    None => {
+                        let _writer = saved.acquire_writer()?;
+                        saved.store.append(origin, kind, data)?;
+                    }
+                }
             } else if let Some(memory) = memory.upgrade() {
                 let mut snapshot = memory
                     .lock()

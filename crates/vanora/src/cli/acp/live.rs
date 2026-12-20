@@ -100,8 +100,11 @@ impl LiveSession {
             }));
         }
         let reader = agent.session_read_handle();
+        // An answer the editor gives to a question after its turn ended
+        // resumes the conversation, as background input does.
         let frontend = crate::server::SessionFrontend {
             interactive: true,
+            background_input: true,
             sandbox_review: client.events.sandbox_review,
         };
         let (core, core_id) = factory.serve(agent, config, frontend).await?;

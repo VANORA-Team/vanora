@@ -47,20 +47,21 @@ async fn browser_login(interaction: &LoginInteraction, options: &LoginOptions) -
     let client = http_client()?;
     let pkce = generate_pkce();
     let state = random_hex(16);
-    let callback = if options.open_browser {
-        CallbackServer::start(
-            CALLBACK_HOST,
-            CALLBACK_PORT,
-            CALLBACK_PATH,
-            None,
-            Some(state.clone()),
-            BROWSER_LOGIN_TIMEOUT,
-        )
-        .await
-        .ok()
-    } else {
-        None
-    };
+    // The callback listener does not depend on who opens the browser: a Core
+    // signs in for a terminal on its machine, which opens the page itself,
+    // and the browser's redirect still reaches this loopback listener. When
+    // the browser runs elsewhere, or the port is taken, the pasted callback
+    // URL completes the sign-in instead.
+    let callback = CallbackServer::start(
+        CALLBACK_HOST,
+        CALLBACK_PORT,
+        CALLBACK_PATH,
+        None,
+        Some(state.clone()),
+        BROWSER_LOGIN_TIMEOUT,
+    )
+    .await
+    .ok();
     let client_id = vanora_api::client_id();
     let mut authorize = Url::parse(&vanora_api::authorization_url())?;
     authorize

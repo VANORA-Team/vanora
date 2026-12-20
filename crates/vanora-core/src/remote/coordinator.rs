@@ -995,12 +995,14 @@ async fn run_connected(context: ConnectedRun<'_>) -> ActorExit {
                         }
                     }
                 }
-                // Deliver the navigation receipt even if its history event reached
-                // the socket first. Other observers can refresh immediately.
+                // Deliver the receipt of a navigation or checkpoint restore even
+                // if its history event reached the socket first. Other
+                // observers can refresh immediately.
                 if history_refresh_pending
                     && !outstanding.keys().any(|(command, _)| {
                         matches!(command.as_str(),
-                            crate::protocol::COMMAND_NAVIGATE_TREE)
+                            crate::protocol::COMMAND_NAVIGATE_TREE
+                                | crate::protocol::COMMAND_CHECKPOINT)
                     })
                 {
                     return ActorExit::Resync { stable: stream_ready };

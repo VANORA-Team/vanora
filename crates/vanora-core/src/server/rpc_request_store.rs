@@ -424,63 +424,104 @@ impl RpcRequestStore {
         )?)
     }
 
-    /// Archive a session and return its original archive time on retries.
-    pub(super) fn archive_session(&self, session_id: SessionId) -> Result<u64> {
-        let session_id = session_id.to_string();
-        let mut connection = self.connection()?;
-        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        transaction.execute(
-            "INSERT INTO session_archives (session_id, archived_at_ms) VALUES (?1, ?2)
-             ON CONFLICT (session_id) DO NOTHING",
-            params![session_id, now_ms()?],
-        )?;
-        let archived_at = transaction.query_row(
-            "SELECT archived_at_ms FROM session_archives WHERE session_id = ?1",
-            params![session_id],
-            |row| row.get(0),
-        )?;
-        transaction.commit()?;
-        Ok(archived_at)
-    }
-
-    /// Restore a session to the active catalog.
-    pub(super) fn restore_session(&self, session_id: SessionId) -> Result<()> {
-        self.connection()?.execute(
-            "DELETE FROM session_archives WHERE session_id = ?1",
-            params![session_id.to_string()],
-        )?;
-        Ok(())
-    }
-
-    /// Read the archive marker for one session.
-    pub(super) fn archived_at(&self, session_id: SessionId) -> Result<Option<u64>> {
-        Ok(self
-            .connection()?
-            .prepare_cached("SELECT archived_at_ms FROM session_archives WHERE session_id = ?1")?
-            .query_row(params![session_id.to_string()], |row| row.get(0))
-            .optional()?)
-    }
-
-    /// Load the archived sessions and their timestamps for catalog filtering.
-    pub(super) fn archived_sessions(&self) -> Result<HashMap<SessionId, u64>> {
-        let connection = self.connection()?;
-        let mut statement =
-            connection.prepare("SELECT session_id, archived_at_ms FROM session_archives")?;
-        let rows = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))?;
-        rows.map(|row| {
-            let (id, archived_at) = row?;
-            let session_id = id.parse().context("parse archived session ID")?;
-            Ok((session_id, archived_at))
-        })
-        .collect()
-    }
-
     fn connection(&self) -> Result<MutexGuard<'_, Connection>> {
         self.connection.lock().map_err(|error| {
             anyhow::anyhow!(
                 "RPC request database mutex poisoned for {}: {error}",
                 self.core.path().display()
             )
+        })
+    }
+}
+
+/// The archive marks of the user's saved sessions.
+///
+/// They live in the user's state database, beside the saved sessions they
+/// describe, rather than in a Core's own runtime database: every Core of the
+/// user, a private one (`--no-daemon`, a headless run) included, shows the
+/// same archive and keeps what it archives. Unlike the runtime metadata, they
+/// need no owner, so any Core opens the database for them.
+pub(super) struct SessionArchives {
+    database_path: PathBuf,
+    connection: Mutex<Option<Connection>>,
+}
+
+impl SessionArchives {
+    pub(super) fn new(database_path: impl Into<PathBuf>) -> Self {
+        Self {
+            database_path: database_path.into(),
+            connection: Mutex::new(None),
+        }
+    }
+
+    fn with_connection<T>(&self, read: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+        let mut connection = self.connection.lock().map_err(|error| {
+            anyhow::anyhow!(
+                "session archive database mutex poisoned for {}: {error}",
+                self.database_path.display()
+            )
+        })?;
+        if connection.is_none() {
+            *connection = Some(state::open(&self.database_path)?);
+        }
+        read(connection.as_mut().expect("the connection was just opened"))
+    }
+
+    /// Archive a session and return its original archive time on retries.
+    pub(super) fn archive_session(&self, session_id: SessionId) -> Result<u64> {
+        let session_id = session_id.to_string();
+        self.with_connection(|connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute(
+                "INSERT INTO session_archives (session_id, archived_at_ms) VALUES (?1, ?2)
+                 ON CONFLICT (session_id) DO NOTHING",
+                params![session_id, now_ms()?],
+            )?;
+            let archived_at = transaction.query_row(
+                "SELECT archived_at_ms FROM session_archives WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )?;
+            transaction.commit()?;
+            Ok(archived_at)
+        })
+    }
+
+    /// Restore a session to the active catalog.
+    pub(super) fn restore_session(&self, session_id: SessionId) -> Result<()> {
+        self.with_connection(|connection| {
+            connection.execute(
+                "DELETE FROM session_archives WHERE session_id = ?1",
+                params![session_id.to_string()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Read the archive marker for one session.
+    pub(super) fn archived_at(&self, session_id: SessionId) -> Result<Option<u64>> {
+        self.with_connection(|connection| {
+            Ok(connection
+                .prepare_cached("SELECT archived_at_ms FROM session_archives WHERE session_id = ?1")?
+                .query_row(params![session_id.to_string()], |row| row.get(0))
+                .optional()?)
+        })
+    }
+
+    /// Load the archived sessions and their timestamps for catalog filtering.
+    pub(super) fn archived_sessions(&self) -> Result<HashMap<SessionId, u64>> {
+        self.with_connection(|connection| {
+            let mut statement =
+                connection.prepare("SELECT session_id, archived_at_ms FROM session_archives")?;
+            let rows =
+                statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))?;
+            rows.map(|row| {
+                let (id, archived_at) = row?;
+                let session_id = id.parse().context("parse archived session ID")?;
+                Ok((session_id, archived_at))
+            })
+            .collect()
         })
     }
 }
@@ -606,9 +647,10 @@ mod tests {
 
         crate::runtime::storage::migration::migrate(directory.path(), None).unwrap();
         let store = RpcRequestStore::open(state::path(directory.path())).unwrap();
-        assert!(store.archived_sessions().unwrap().is_empty());
-        store.archive_session(session_id).unwrap();
-        store.restore_session(session_id).unwrap();
+        let archives = SessionArchives::new(state::path(directory.path()));
+        assert!(archives.archived_sessions().unwrap().is_empty());
+        archives.archive_session(session_id).unwrap();
+        archives.restore_session(session_id).unwrap();
         assert!(matches!(
             store.claim(session_id, request_id, fingerprint).unwrap(),
             PersistentClaim::Existing {
@@ -689,7 +731,12 @@ mod tests {
                 silent: false,
             })
         );
-        assert_eq!(store.archived_at(session_id).unwrap(), Some(archived_at));
+        assert_eq!(
+            SessionArchives::new(state::path(directory.path()))
+                .archived_at(session_id)
+                .unwrap(),
+            Some(archived_at)
+        );
         assert!(matches!(
             store.reserve_session_request(request_id, fingerprint).unwrap(),
             SessionRequestReservation::Reserved(id) if id != session_id

@@ -33,6 +33,61 @@ pub(crate) struct HeadlessResources {
     pub(crate) session_defaults: SessionDefaults,
 }
 
+/// The state of a private Core: its request ledger and grants, which the
+/// shared Core and every other private Core keep apart, since each owns its
+/// own. It lives in the user's Vanora directory, named after the process that
+/// owns it, and goes away with the Core. One a killed process left behind is
+/// removed by the next private Core that starts.
+pub(crate) struct PrivateCoreState {
+    path: std::path::PathBuf,
+}
+
+impl PrivateCoreState {
+    pub(crate) fn create() -> Result<Self> {
+        let parent = crate::runtime::resolve_agent_dir()?
+            .join("run")
+            .join("private-cores");
+        std::fs::create_dir_all(&parent)
+            .with_context(|| format!("create {}", parent.display()))?;
+        let own = std::process::id();
+        for entry in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
+            let owner = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.split('-').next()?.parse::<u32>().ok());
+            if owner.is_some_and(|pid| {
+                pid != own && !crate::runtime::daemon::endpoint_is_live(pid)
+            }) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        let path = parent.join(format!("{own}-{}", SessionId::new()));
+        // It holds bearer grants.
+        #[cfg(unix)]
+        let directory = {
+            let mut directory = std::fs::DirBuilder::new();
+            std::os::unix::fs::DirBuilderExt::mode(&mut directory, 0o700);
+            directory
+        };
+        #[cfg(not(unix))]
+        let directory = std::fs::DirBuilder::new();
+        directory
+            .create(&path)
+            .with_context(|| format!("create the private Core state {}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateCoreState {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 /// A Core serving one headless run's conversations.
 pub(crate) struct HeadlessCore {
     peer: RemotePeer,
@@ -56,10 +111,7 @@ impl HeadlessCore {
         // The Core keeps its grants and request ledger here, apart from the
         // shared Core's and every other run's, so they all run side by side
         // over the same saved conversations.
-        let state = tempfile::Builder::new()
-            .prefix("vanora-core-")
-            .tempdir()
-            .context("create the headless Core's state directory")?;
+        let state = PrivateCoreState::create()?;
         let sessions = crate::server::SessionManager::with_prompt_resources_at(
             resources.store,
             state.path().to_path_buf(),

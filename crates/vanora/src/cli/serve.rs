@@ -121,10 +121,7 @@ pub(crate) async fn start_embedded(argv: Vec<OsString>) -> Result<EmbeddedCore> 
     // its Core state in a database of its own. The shared Core and other
     // terminals' embedded Cores each own theirs, so they all run side by
     // side over the same saved conversations.
-    let state = tempfile::Builder::new()
-        .prefix("vanora-core-")
-        .tempdir()
-        .context("create the embedded Core's state directory")?;
+    let state = super::headless_core::PrivateCoreState::create()?;
     let prepared = prepare(&mut args, true, Some(state.path())).await?;
     let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -375,10 +372,24 @@ async fn prepare(
         config.thinking_selection = selection;
     }
     let durable_path = user_config_dir.join("durable.sqlite");
-    let durable = crate::server::DurableManager::open_with_agent(&durable_path, &config, &settings);
+    // Durable tasks belong to the shared Core, whose store takes an owner
+    // lock and whose scheduler runs them. A private Core (one with a state
+    // directory of its own) leaves both alone, as a terminal that ran its
+    // conversations itself always did, so it neither keeps the shared Core
+    // from its Durable routes nor warns about the lock it cannot take.
+    let durable = if state_directory.is_some() {
+        None
+    } else {
+        Some(crate::server::DurableManager::open_with_agent(
+            &durable_path,
+            &config,
+            &settings,
+        ))
+    };
     let durable = match durable {
-        Ok(durable) => Some(durable),
-        Err(error) => {
+        None => None,
+        Some(Ok(durable)) => Some(durable),
+        Some(Err(error)) => {
             eprintln!(
                 "vanora: warning: could not open the optional Durable task store at {}: {error:#}",
                 durable_path.display()

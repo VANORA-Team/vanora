@@ -25,6 +25,9 @@ const EVENT_CAPACITY: usize = 256;
 const EVENT_JOURNAL_CAPACITY: usize = 256;
 const EVENT_JOURNAL_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const EVENT_JOURNAL_MAX_RECORD_BYTES: usize = 256 * 1024;
+/// The largest event sent to connected clients: what a WebSocket message
+/// holds, less room for the session envelope around the event.
+const EVENT_LIVE_MAX_RECORD_BYTES: usize = crate::protocol::MAX_WEBSOCKET_MESSAGE_BYTES - 1024;
 
 #[derive(Clone)]
 pub(crate) struct SessionEventHub {
@@ -38,19 +41,39 @@ pub(crate) struct SessionEventHub {
     pub(crate) automatic_title: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// What side questions (`/btw`) are asked with, and the answers waiting to be
-/// recorded with the conversation.
+/// What side questions (`/btw`) are asked with, and the answers and automatic
+/// title charges waiting to be recorded with the conversation.
 ///
 /// A side question can be asked while a turn runs and owns the session, so
 /// the worker keeps the last snapshot of the session's model, prompt, and
-/// tools here, and records answers once the session is idle again.
+/// tools here, and records answers once the session is idle again. An
+/// automatic title arrives beside the turn its message started, so its token
+/// usage waits here the same way.
+///
+/// Both are recorded through the session itself rather than straight into
+/// its file: a record the session's in-memory copy does not hold would look
+/// like a change made by another Core at the next turn, and reload it.
 #[derive(Default)]
 pub(crate) struct SideQuestionState {
     source: Mutex<Option<Arc<crate::runtime::SideQuestionSource>>>,
     answers: Mutex<Vec<crate::runtime::SideAnswer>>,
+    titles: Mutex<Vec<crate::runtime::PendingSessionTitleUsage>>,
+    /// Wakes an idle worker to record what arrived while it waited.
+    arrived: tokio::sync::Notify,
 }
 
 impl SideQuestionState {
+    /// Keep an automatic title's token usage for the worker to record.
+    pub(crate) fn push_title(&self, title: crate::runtime::PendingSessionTitleUsage) {
+        mutex_lock(&self.titles).push(title);
+        self.arrived.notify_one();
+    }
+
+    /// Resolves once a record arrived since the worker last waited.
+    pub(crate) async fn arrived(&self) {
+        self.arrived.notified().await;
+    }
+
     pub(crate) fn set_source(&self, source: crate::runtime::SideQuestionSource) {
         *mutex_lock(&self.source) = Some(Arc::new(source));
     }
@@ -68,12 +91,18 @@ impl SideQuestionState {
         mutex_lock(&self.answers).clone()
     }
 
-    /// Record the waiting answers with an idle session.
+    /// Record the waiting answers and title charges with an idle session.
     pub(crate) fn record(&self, agent: &mut crate::runtime::AgentSession) {
         for answer in std::mem::take(&mut *mutex_lock(&self.answers)) {
             if let Err(error) = agent.record_side_question(&answer) {
                 log::warn!("vanora: could not record a side question: {error:#}");
             }
+        }
+        // A charge this session cannot take (it belongs to a conversation the
+        // worker has since replaced, or another Core holds the writer) is
+        // written to its own conversation when it is dropped.
+        for title in std::mem::take(&mut *mutex_lock(&self.titles)) {
+            let _ = title.record(agent);
         }
     }
 }
@@ -340,6 +369,11 @@ impl SessionEventHub {
                     journal.pending_counts = (steering, follow_up);
                 }
             }
+            // The journal keeps only events small enough to replay, so a
+            // client that reconnects across a larger one reloads instead.
+            // Connected clients still receive it: `agent_end` carries every
+            // message of the run, and a client waiting for it (a JSON or RPC
+            // run) must not lose it to the journal's limit.
             if record_size <= EVENT_JOURNAL_MAX_RECORD_BYTES {
                 while journal.events.len() >= EVENT_JOURNAL_CAPACITY
                     || journal.bytes + record_size > EVENT_JOURNAL_MAX_BYTES
@@ -356,7 +390,8 @@ impl SessionEventHub {
                     event: Arc::clone(&event),
                 });
             }
-            let published_record = if record_size <= EVENT_JOURNAL_MAX_RECORD_BYTES {
+            // Only an event no WebSocket message can carry is replaced.
+            let published_record = if record_size <= EVENT_LIVE_MAX_RECORD_BYTES {
                 PublishedRecord::Event(event)
             } else {
                 PublishedRecord::Record(RpcOutputRecord::Event(
@@ -633,6 +668,30 @@ pub(super) fn cursor_control_event(cursor: u64, event_type: &'static str) -> Pub
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_event_too_large_to_replay_still_reaches_connected_clients() {
+        // `agent_end` carries every message of a run, so a run with a few file
+        // reads or an image outgrows the replay journal. A JSON or RPC client
+        // waiting for it must still receive it.
+        let hub = SessionEventHub::new(None, ModelSpeed::Standard, None, None).expect("event hub");
+        let before = hub.snapshot_activity().cursor;
+        let mut connected = hub.events.subscribe();
+        let text = "x".repeat(EVENT_JOURNAL_MAX_RECORD_BYTES);
+        hub.publish(RpcOutputRecord::Event(
+            json!({ "type": "agent_end", "text": text }),
+        ))
+        .expect("publish a large event");
+
+        let received = connected.recv().await.expect("the large event");
+        let PublishedRecord::Event(event) = received.record else {
+            panic!("the large event was replaced");
+        };
+        assert_eq!(event.value()["text"], text.as_str());
+        // A client that reconnects across it reloads, since the journal
+        // cannot replay it.
+        assert!(hub.snapshot(Some(before)).gap);
+    }
 
     #[tokio::test]
     async fn settle_run_tags_automatic_background_and_goal_runs() {

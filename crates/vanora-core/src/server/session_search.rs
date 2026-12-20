@@ -52,7 +52,7 @@ pub(crate) async fn search(
         .hidden_session_ids(&scope.principal)
         .await?;
     let mut hits = tokio::task::spawn_blocking(move || {
-        let store = sessions.runtime_store()?;
+        let store = sessions.session_archives()?;
         let archived = store.archived_sessions()?;
         let mut hits = search_session_history_filtered(
             &sessions.store,

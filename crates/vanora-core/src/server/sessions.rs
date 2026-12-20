@@ -178,10 +178,12 @@ pub(crate) struct SessionWorkerRetirement {
 }
 
 impl SessionWorkerRetirement {
+    /// Retire the worker once it has been idle long enough with no peer, if
+    /// `can_retire`: it can be restored from its file, or has none to lose.
     pub(crate) fn begin(
         &self,
         commands: &mut mpsc::Receiver<WorkerRequest>,
-        can_restore: bool,
+        can_retire: bool,
     ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         let attach = self.attach_gate.try_lock().ok()?;
         let sessions = self.sessions.upgrade()?;
@@ -189,7 +191,7 @@ impl SessionWorkerRetirement {
         let worker = sessions.get_mut(&self.session_id)?;
         // get() takes this same lock before handing out a sender. A detached
         // event subscriber also counts as a peer even after its handle drops.
-        if !can_restore
+        if !can_retire
             || *worker.shutdown.borrow()
             || worker.commands.strong_count() != 1
             || !commands.is_empty()
@@ -234,6 +236,13 @@ pub(crate) enum WorkerRequest {
     /// An answer joined [`SessionEventHub::side_questions`]; an idle worker
     /// records it now, a busy one when its turn ends.
     SideQuestionAnswered,
+    /// A direct bash command that ran beside the session finished. An idle
+    /// worker records its result in the conversation before the reply; a busy
+    /// one replies now and records it at its next safe boundary.
+    BashFinished {
+        reply: RpcResponse,
+        response: oneshot::Sender<WorkerReply>,
+    },
 }
 
 /// How the client of a session its embedder registered answers it.
@@ -242,6 +251,12 @@ pub struct SessionFrontend {
     /// Whether a client answers the session's approvals and questions.
     /// Without one they fail closed, and the model receives a tool error.
     pub interactive: bool,
+    /// Whether the client follows runs it did not start, so the session may
+    /// start one by itself when a background process or subagent finishes,
+    /// or a question is answered after its turn. A client that only follows
+    /// the runs of its own prompts (`vanora -p`, JSON, MCP) leaves those
+    /// completions for its next prompt instead.
+    pub background_input: bool,
     /// Whether the client can review a request to run a command outside the
     /// sandbox. Without that, the agent offers no sandbox escalation.
     pub sandbox_review: bool,
@@ -251,6 +266,7 @@ impl Default for SessionFrontend {
     fn default() -> Self {
         Self {
             interactive: true,
+            background_input: true,
             sandbox_review: true,
         }
     }
@@ -353,6 +369,10 @@ impl WorkerRequest {
                 None
             }
             Self::SideQuestionAnswered => None,
+            Self::BashFinished { reply, response } => {
+                let _ = response.send(Ok(Some(RpcOutputRecord::Response(reply))));
+                None
+            }
         }
     }
 }
@@ -419,6 +439,9 @@ pub struct SessionSupervisor {
     finished_task_error: Arc<Mutex<Option<tokio::task::JoinError>>>,
     shutting_down: Arc<AtomicBool>,
     rpc_request_store: Option<RpcRequestStoreFactory>,
+    /// The archive marks every Core of the user shares; see
+    /// [`super::rpc_request_store::SessionArchives`].
+    session_archives: Option<Arc<super::rpc_request_store::SessionArchives>>,
     model_scope_defaults: Option<Arc<crate::runtime::ScopedModelDefaults>>,
     /// Settled runs for the account's other devices. The account Relay host sends them.
     task_reports: Arc<crate::remote::relay::TaskReports>,
@@ -429,9 +452,16 @@ impl SessionSupervisor {
         Arc::clone(&self.task_reports)
     }
 
-    fn with_rpc_request_store(database_path: PathBuf, user_settings: PathBuf) -> Self {
+    fn with_rpc_request_store(
+        database_path: PathBuf,
+        archive_path: PathBuf,
+        user_settings: PathBuf,
+    ) -> Self {
         Self {
             rpc_request_store: Some(RpcRequestStoreFactory::new(database_path)),
+            session_archives: Some(Arc::new(super::rpc_request_store::SessionArchives::new(
+                archive_path,
+            ))),
             model_scope_defaults: Some(Arc::new(crate::runtime::ScopedModelDefaults::new(
                 user_settings,
             ))),
@@ -653,8 +683,10 @@ impl SessionSupervisor {
                 host_coordination: Arc::clone(&host_coordination.available),
                 task_reports: Arc::clone(&self.task_reports),
                 interactive: frontend.interactive,
+                background_input: frontend.background_input,
                 sandbox_review: frontend.sandbox_review,
                 in_place_sessions,
+                requests: command_tx.downgrade(),
             },
         ));
         sessions.insert(
@@ -1016,6 +1048,7 @@ impl SessionManager {
         Self {
             supervisor: SessionSupervisor::with_rpc_request_store(
                 crate::runtime::storage::state::path(&database_directory),
+                crate::runtime::storage::state::path(&user_config_dir),
                 user_config_dir.join("settings.json"),
             ),
             store,
@@ -1667,7 +1700,7 @@ impl SessionManager {
         grants: &SessionGrantStore,
     ) -> std::result::Result<(), SessionImportError> {
         let runtime = self.runtime_store()?;
-        if runtime.archived_at(id)?.is_some() {
+        if self.archived_at(id)?.is_some() {
             return Err(SessionImportError::Archived(id));
         }
         if runtime.session_retired(id)? {
@@ -1975,7 +2008,7 @@ impl SessionManager {
         archived_only: bool,
         workspace: Option<(&Path, &SessionGrantStore)>,
     ) -> Result<Vec<SessionListItem>> {
-        let archived = self.runtime_store()?.archived_sessions()?;
+        let archived = self.session_archives()?.archived_sessions()?;
         let mut summaries = Vec::new();
         for session_id in self.store.list_session_ids()? {
             let archived_at_ms = archived.get(&session_id).copied();
@@ -2061,8 +2094,17 @@ impl SessionManager {
             .open()
     }
 
+    pub(super) fn session_archives(
+        &self,
+    ) -> Result<Arc<super::rpc_request_store::SessionArchives>> {
+        self.supervisor
+            .session_archives
+            .clone()
+            .context("server session manager requires a runtime database")
+    }
+
     pub(crate) fn archived_at(&self, session_id: SessionId) -> Result<Option<u64>> {
-        self.runtime_store()?.archived_at(session_id)
+        self.session_archives()?.archived_at(session_id)
     }
 
     pub(crate) async fn set_archived(
@@ -2079,9 +2121,9 @@ impl SessionManager {
             // Validate the session file without building its entries.
             sessions.store.session_summary(session_id)?;
             let store = sessions
-                .runtime_store()
+                .session_archives()
                 .map_err(SessionAccessError::Failed)?;
-            // The archive flag lives in the runtime database, not in the
+            // The archive flag lives in the user's state database, not in the
             // session file, so the session store cannot see this change.
             if archived {
                 let archived_at = store
@@ -3015,7 +3057,11 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn unsaved_lazy_session_worker_does_not_retire_while_idle() {
+    async fn an_unsaved_session_is_released_once_idle_without_clients() {
+        // A terminal opened and closed without a prompt leaves a conversation
+        // its first message never saved. While a client follows it, it stays;
+        // once none does, it goes like any idle conversation, leaving nothing
+        // behind, instead of living until the Core stops.
         let directory = tempfile::tempdir().expect("test directory");
         let manager = SessionManager::with_prompt_resources_at(
             SessionStore::project(directory.path()),
@@ -3031,19 +3077,16 @@ mod tests {
         let session = manager.create_session().expect("create lazy session");
         let id = session.session_id();
         assert!(!manager.store.session_path(id).exists());
+        let subscription = session.subscribe();
         drop(session);
 
         advance_past_idle_timeout().await;
-        assert_eq!(
-            manager.supervisor.session_ids(),
-            vec![id],
-            "unsaved lazy session worker must stay resident until persisted"
-        );
-        let resumed = manager
-            .resume_session(id)
-            .await
-            .expect("reopen unsaved lazy session");
-        assert_eq!(resumed.session_id(), id);
+        assert_eq!(manager.supervisor.session_ids(), vec![id]);
+
+        drop(subscription);
+        advance_past_idle_timeout().await;
+        assert!(manager.supervisor.session_ids().is_empty());
+        assert!(!manager.store.session_path(id).exists());
         manager.shutdown_workers().await.expect("shutdown");
     }
 

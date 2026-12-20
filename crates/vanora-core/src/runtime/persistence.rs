@@ -142,14 +142,21 @@ impl Persistence {
         &self,
         read_snapshot: &Arc<Mutex<crate::runtime::storage::transcript::SessionSnapshot>>,
     ) {
+        let snapshot = read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.remember_appended_locked(&snapshot);
+    }
+
+    fn remember_appended_locked(
+        &self,
+        snapshot: &crate::runtime::storage::transcript::SessionSnapshot,
+    ) {
         let Ok(metadata) = std::fs::metadata(self.store.session_path(self.id)) else {
             return;
         };
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt as _;
-        let snapshot = read_snapshot
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *self
             .appended
             .lock()
@@ -200,34 +207,65 @@ impl Persistence {
             }
         }
 
-        {
-            let AppendedSessionEntry { entry, index } =
-                self.store.append_with_index(self.id, kind, data)?;
-            let mut local = read_snapshot
+        // The in-memory copy stays locked across the write, so two appends of
+        // this runtime (a turn and a background subagent's usage record, say)
+        // reach the file and the copy in the same order.
+        let mut local = read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let AppendedSessionEntry { entry, index } =
+            self.store.append_with_index(self.id, kind, data)?;
+        // The store just wrote at `index`, so a copy with exactly that many
+        // entries only needs the appended entry instead of a full reload.
+        if local.entries.len() == index {
+            local.entries.push(entry.clone());
+            local.active_leaf = Some(entry.id);
+            self.remember_appended_locked(&local);
+        } else {
+            *local = self.store.load(self.id)?;
+            *self
+                .appended
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // The store just wrote at `index`, so a copy with exactly that many
-            // entries only needs the appended entry instead of a full reload.
-            let in_sync = local.entries.len() == index;
-            if in_sync {
-                local.entries.push(entry.clone());
-                local.active_leaf = Some(entry.id);
-            }
-            drop(local);
-            if in_sync {
-                self.remember_appended(read_snapshot);
-            } else {
-                *read_snapshot
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    self.store.load(self.id)?;
-                *self
-                    .appended
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            }
-            Ok(entry)
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
+        Ok(entry)
+    }
+
+    /// Append a bookkeeping record, such as a background subagent's token
+    /// usage, to the saved session this handle names, from outside the turn
+    /// that owns the session.
+    ///
+    /// The in-memory copy takes the entry too while it still describes this
+    /// session exactly, so the session never mistakes its own record for a
+    /// change made by another runtime. A copy that moved on (to a fork, or
+    /// after another writer's change) is left for the next reload.
+    pub(crate) fn append_bookkeeping(
+        &self,
+        read_snapshot: &Arc<Mutex<crate::runtime::storage::transcript::SessionSnapshot>>,
+        kind: impl Into<String>,
+        data: Value,
+    ) -> Result<()> {
+        let _writer = self.acquire_writer()?;
+        let mut local = read_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if local.id != self.id {
+            drop(local);
+            self.store.append(self.id, kind, data)?;
+            return Ok(());
+        }
+        if !self.is_persisted() {
+            push_session_entry(&mut local, kind, data);
+            return Ok(());
+        }
+        let AppendedSessionEntry { entry, index } =
+            self.store.append_with_index(self.id, kind, data)?;
+        if local.entries.len() == index {
+            local.entries.push(entry.clone());
+            local.active_leaf = Some(entry.id);
+            self.remember_appended_locked(&local);
+        }
+        Ok(())
     }
 }
 

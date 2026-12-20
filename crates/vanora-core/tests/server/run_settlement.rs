@@ -608,6 +608,106 @@ async fn prompt_events_use_pi_lifecycle_shapes() {
 }
 
 #[tokio::test]
+async fn a_late_title_charge_does_not_reload_the_next_turn() {
+    // Before each turn Core rereads a conversation another Core wrote, and
+    // every client reloads it. An automatic title that arrives after its turn
+    // is this Core's own record: the next turn must run without that reload.
+    let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
+    let (release_title, title_gate) = oneshot::channel::<()>();
+    let stub = TitleStub {
+        replies: Arc::new(Mutex::new(VecDeque::from([
+            completion("The first answer.", None),
+            completion(FINAL_TEXT, None),
+        ]))),
+        title_gate: Arc::new(tokio::sync::Mutex::new(Some(title_gate))),
+    };
+    let model_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind model stub");
+    let model_url = format!("http://{}/v1", model_listener.local_addr().unwrap());
+    let model_routes = Router::new()
+        .route("/v1/chat/completions", post(title_or_model_reply))
+        .with_state(stub);
+    let model_task = tokio::spawn(async move { axum::serve(model_listener, model_routes).await });
+
+    let mut config = test_config(directory.path(), MODEL, ThinkingSelection::Unspecified);
+    config.provider = "deepseek".parse().expect("DeepSeek provider");
+    config.api = Some(ProviderApi::OpenAiCompletions);
+    config.base_url = Some(model_url.clone());
+    config.base_url_override = Some(model_url);
+    let server = TestServer::start(directory.path(), config).await;
+    let peer = server.peer(OWNER_TOKEN);
+    let session = peer.create_session().await.expect("create session");
+    let (mut writer, mut reader) = peer
+        .connect_session(&session)
+        .await
+        .expect("connect session")
+        .into_parts();
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::EnableAutomaticTitle {
+            id: Some("titles".to_owned()),
+        }))
+        .await
+        .expect("ask for titles");
+    assert_success(&mut reader, "titles").await;
+
+    prompt(&mut writer, &mut reader, "first").await;
+    next_event(&mut reader, "session_settled").await;
+    release_title.send(()).expect("release the title");
+    let named = next_event(&mut reader, "session_info_changed").await;
+    assert_eq!(named.event["name"], "Late title");
+    // The next turn starts once the title's tokens are saved.
+    let store = SessionStore::project(directory.path());
+    let session_id = session.parse().expect("session ID");
+    let title_charges = || {
+        store
+            .load(session_id)
+            .expect("saved conversation")
+            .entries
+            .iter()
+            .filter(|entry| entry.data["reason"] == "session_title")
+            .count()
+    };
+    timeout(WAIT, async {
+        while title_charges() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the title's tokens are saved");
+
+    writer
+        .send_record(RpcInputRecord::Command(RpcCommand::Prompt {
+            id: Some("second".to_owned()),
+            message: "Exercise the second scenario.".to_owned(),
+            images: Vec::new(),
+            streaming_behavior: None,
+            intent: None,
+        }))
+        .await
+        .expect("send the second prompt");
+    let reloaded = receive(&mut reader, "second settlement", |record| match record {
+        RpcOutputRecord::SessionEvent(envelope)
+            if envelope.event["type"] == vanora_core::protocol::EVENT_SESSION_HISTORY_CHANGED =>
+        {
+            Some(true)
+        }
+        RpcOutputRecord::SessionEvent(envelope) if envelope.event["type"] == "session_settled" => {
+            Some(false)
+        }
+        _ => None,
+    })
+    .await;
+    assert!(!reloaded, "the title charge was taken for another Core's change");
+    assert_eq!(title_charges(), 1, "the title's tokens are recorded once");
+
+    writer.close().await.expect("close session connection");
+    server.stop().await;
+    model_task.abort();
+    let _ = model_task.await;
+}
+
+#[tokio::test]
 async fn shared_controls_replay_settings_and_restore_saved_switches() {
     let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
     let config = test_config(
@@ -1422,6 +1522,32 @@ async fn model_reply(State(replies): State<ModelReplies>) -> impl IntoResponse {
         .pop_front()
         .expect("unexpected model request");
     ([(header::CONTENT_TYPE, "text/event-stream")], body)
+}
+
+/// A model that answers turns from a queue and automatic-title requests with a
+/// fixed title, held until the test releases it.
+#[derive(Clone)]
+struct TitleStub {
+    replies: ModelReplies,
+    title_gate: Arc<tokio::sync::Mutex<Option<oneshot::Receiver<()>>>>,
+}
+
+async fn title_or_model_reply(
+    State(stub): State<TitleStub>,
+    Json(request): Json<Value>,
+) -> axum::response::Response {
+    if request.to_string().contains("You name conversations") {
+        let gate = stub.title_gate.lock().await.take();
+        if let Some(gate) = gate {
+            let _ = gate.await;
+        }
+        return (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            completion("Late title", None),
+        )
+            .into_response();
+    }
+    model_reply(State(stub.replies)).await.into_response()
 }
 
 async fn capture_model_reply(

@@ -3217,6 +3217,42 @@ mod session_initialization_tests {
     }
 
     #[test]
+    fn own_usage_records_are_not_taken_for_another_runtimes_change() {
+        // Core rereads a conversation before each turn if another runtime
+        // changed it, which cancels workflows and makes every client reload.
+        // A background subagent's usage record, written beside the turns, is
+        // this session's own and must not look like such a change.
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::project(directory.path());
+        let mut session = AgentSession::create(run_config(directory.path()), store.clone()).unwrap();
+        session.persist_pending_for_test().unwrap();
+        session.refresh_request_session_id();
+        let id = session.session_id().unwrap();
+        let record_usage = session
+            .background_subagents
+            .record_usage
+            .clone()
+            .expect("a saved session records background usage");
+
+        record_usage("openai", "gpt-4o-mini", &ProviderUsage::default()).unwrap();
+        assert!(
+            store
+                .load(id)
+                .unwrap()
+                .entries
+                .iter()
+                .any(|entry| entry.kind == crate::runtime::session_read::MODEL_USAGE_ENTRY_KIND)
+        );
+        assert!(!session.reload_if_changed_elsewhere().unwrap());
+
+        // A record another runtime wrote is still a change.
+        store
+            .append(id, "message", json!({"type": "user", "payload": "elsewhere"}))
+            .unwrap();
+        assert!(session.reload_if_changed_elsewhere().unwrap());
+    }
+
+    #[test]
     fn snapshot_reuses_the_in_memory_copy_until_the_store_changes() {
         let directory = tempfile::tempdir().unwrap();
         let store = SessionStore::project(directory.path());
