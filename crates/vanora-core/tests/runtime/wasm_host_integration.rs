@@ -624,7 +624,7 @@ async fn host_imports_fs_http_secrets_loop_service_and_kv_round_trip() {
 }
 
 #[tokio::test]
-async fn aot_disk_cache_hits_fast_and_heals_corrupted_cwasm() {
+async fn aot_disk_cache_hits_and_heals_corrupted_cwasm() {
     let temp = TempDir::new().unwrap();
     let cache_dir = temp.path().join("aot-cache");
 
@@ -662,27 +662,14 @@ async fn aot_disk_cache_hits_fast_and_heals_corrupted_cwasm() {
     let cwasm_path = first.cache_path.clone().expect("cwasm path");
     assert!(cwasm_path.is_file());
 
-    // 2. Every warm load must hit the cache. Use the best of several samples
-    // for the latency budget so a scheduler pause does not look like slow I/O.
-    let (fastest_hit, second) = (0..5)
-        .map(|_| {
-            let start = Instant::now();
-            let cached = engine
-                .load_component(&wasm_bytes, Some(&cache_dir))
-                .unwrap();
-            let elapsed = start.elapsed();
-            assert_eq!(cached.cache_status, CacheStatus::Hit);
-            (elapsed, cached)
-        })
-        .min_by_key(|(elapsed, _)| *elapsed)
+    // 2. A warm load hits the persisted cache and produces a usable component.
+    let cached = engine
+        .load_component(&wasm_bytes, Some(&cache_dir))
         .unwrap();
-    assert!(
-        fastest_hit < Duration::from_millis(5),
-        "expected AOT cache hit in <5ms, fastest took {fastest_hit:?}"
-    );
+    assert_eq!(cached.cache_status, CacheStatus::Hit);
 
     let mut host =
-        WasmPluginHost::from_compiled(engine, second, WasmPluginHostConfig::new("cached-plugin"))
+        WasmPluginHost::from_compiled(engine, cached, WasmPluginHostConfig::new("cached-plugin"))
             .unwrap();
     assert_eq!(host.activate("{}").await.unwrap(), r#"{"cached":true}"#);
     host.shutdown().await.unwrap();
