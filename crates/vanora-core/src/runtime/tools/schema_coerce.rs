@@ -51,29 +51,41 @@ fn schema_types(schema: &Value) -> Vec<&str> {
 }
 
 fn schema_allows_null(schema: &Value) -> bool {
-    if schema_types(schema).contains(&"null") {
-        return true;
-    }
-    if schema.get("const") == Some(&Value::Null) {
-        return true;
+    let types = schema_types(schema);
+    if schema == false
+        || (!types.is_empty() && !types.contains(&"null"))
+        || schema.get("const").is_some_and(|value| !value.is_null())
+        || schema
+            .get("enum")
+            .and_then(Value::as_array)
+            .is_some_and(|values| !values.iter().any(Value::is_null))
+    {
+        return false;
     }
     if schema
-        .get("enum")
+        .get("anyOf")
         .and_then(Value::as_array)
-        .is_some_and(|values| values.iter().any(Value::is_null))
-    {
-        return true;
-    }
-    for key in ["anyOf", "oneOf"] {
-        if schema
-            .get(key)
+        .is_some_and(|branches| !branches.iter().any(schema_allows_null))
+        || schema
+            .get("oneOf")
             .and_then(Value::as_array)
-            .is_some_and(|branches| branches.iter().any(schema_allows_null))
-        {
-            return true;
-        }
+            .is_some_and(|branches| {
+                branches
+                    .iter()
+                    .filter(|branch| schema_allows_null(branch))
+                    .count()
+                    != 1
+            })
+        || schema
+            .get("allOf")
+            .and_then(Value::as_array)
+            .is_some_and(|branches| !branches.iter().all(schema_allows_null))
+    {
+        return false;
     }
-    false
+    // An unconstrained property permits null. Preserve it for full validation
+    // when the schema has constraints (such as references) we cannot coerce.
+    true
 }
 
 fn value_matches_type_name(kind: &str, value: &Value) -> bool {
@@ -128,6 +140,14 @@ fn branch_matches_root_type(schema: &Value, value: &Value) -> bool {
 }
 
 fn object_matches_branch_constraints(branch: &Value, object: &Map<String, Value>) -> bool {
+    if let Some(required) = branch.get("required").and_then(Value::as_array)
+        && required
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|key| !object.contains_key(key))
+    {
+        return false;
+    }
     let Some(properties) = branch.get("properties").and_then(Value::as_object) else {
         return true;
     };
@@ -153,41 +173,9 @@ fn coerce_value(schema: &Value, value: &Value) -> Value {
     let Some(schema_obj) = schema.as_object() else {
         return value.clone();
     };
-
-    // Handle union schemas (`anyOf` / `oneOf`) without changing a value's
-    // top-level type when it already matches one of the union branches (for
-    // example, `edit.edits` accepts an array, an object, or a JSON string).
-    for union_key in ["anyOf", "oneOf"] {
-        if let Some(branches) = schema_obj.get(union_key).and_then(Value::as_array) {
-            let matching = branches
-                .iter()
-                .filter(|branch| branch_matches_root_type(branch, value))
-                .collect::<Vec<_>>();
-            if !matching.is_empty() {
-                if let Value::Object(map) = value {
-                    let chosen = matching
-                        .iter()
-                        .copied()
-                        .find(|branch| object_matches_branch_constraints(branch, map))
-                        .unwrap_or(matching[0]);
-                    return coerce_value(chosen, value);
-                }
-                if value.is_array() {
-                    return coerce_value(matching[0], value);
-                }
-                // Value already matches a scalar/null branch.
-                return value.clone();
-            }
-            for branch in branches {
-                let coerced = coerce_value(branch, value);
-                if coerced != *value && branch_matches_root_type(branch, &coerced) {
-                    return coerced;
-                }
-            }
-            return value.clone();
-        }
-    }
-
+    // Composition adds constraints to the surrounding schema. Process the
+    // common properties first so branches that only specify conditional
+    // requirements cannot skip their types (for example agent.background).
     let mut current = value.clone();
     let types = schema_types(schema);
     let accepts_string = types.contains(&"string");
@@ -244,6 +232,11 @@ fn coerce_value(schema: &Value, value: &Value) -> Value {
         }
     }
 
+    for union_key in ["anyOf", "oneOf"] {
+        if let Some(branches) = schema_obj.get(union_key).and_then(Value::as_array) {
+            current = coerce_alternatives(branches, &current);
+        }
+    }
     if let Some(branches) = schema_obj.get("allOf").and_then(Value::as_array) {
         for branch in branches {
             if branch.get("not").is_some() && branch.as_object().is_some_and(|map| map.len() == 1) {
@@ -254,6 +247,36 @@ fn coerce_value(schema: &Value, value: &Value) -> Value {
     }
 
     current
+}
+
+/// Keep an already matching union type, including objects or JSON strings in
+/// `edit.edits`, and prefer the branch selected by its required/discriminator fields.
+fn coerce_alternatives(branches: &[Value], value: &Value) -> Value {
+    let matching = branches
+        .iter()
+        .filter(|branch| branch_matches_root_type(branch, value))
+        .collect::<Vec<_>>();
+    if !matching.is_empty() {
+        if let Value::Object(map) = value {
+            let chosen = matching
+                .iter()
+                .copied()
+                .find(|branch| object_matches_branch_constraints(branch, map))
+                .unwrap_or(matching[0]);
+            return coerce_value(chosen, value);
+        }
+        if value.is_array() {
+            return coerce_value(matching[0], value);
+        }
+        return value.clone();
+    }
+    for branch in branches {
+        let coerced = coerce_value(branch, value);
+        if coerced != *value && branch_matches_root_type(branch, &coerced) {
+            return coerced;
+        }
+    }
+    value.clone()
 }
 
 fn coerce_object(schema: &Map<String, Value>, value: &Value) -> Value {

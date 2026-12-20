@@ -202,18 +202,17 @@ impl PluginActions {
                 format!("tool {name:?} is not callable from a plugin"),
             ));
         }
-        let input = params
-            .get("input")
-            .cloned()
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}));
+        let input = match params.get("input") {
+            None => json!({}),
+            Some(input) if input.is_object() => input.clone(),
+            Some(_) => return Err(invalid("tools.call input must be an object")),
+        };
         let mut call = ToolCall {
             id: "plugin-action".to_owned(),
             name: name.to_owned(),
             input,
             arguments_error: None,
         };
-        tools::coerce_call_for_known_tool(&mut call, &self.mcp, None);
         let root = self
             .workspace
             .local_root()
@@ -221,6 +220,15 @@ impl PluginActions {
         let mut permissions = self.permissions.clone();
         permissions.sandbox_active = self.command_executor.confinement().is_sandboxed();
         permissions.sandbox_refusal = self.command_executor.sandbox_refusal().map(str::to_owned);
+        tools::prepare_plugin_call(
+            &mut call,
+            &self.mcp,
+            &permissions,
+            self.interaction
+                .as_ref()
+                .is_some_and(InteractionClient::supports_sandbox_review),
+        )
+        .map_err(|error| invalid(&error.to_string()))?;
         // `authorize` may await an interactive decision. Clone the approval
         // set instead of holding a non-Send std::sync guard across that await.
         let mut allowed = self

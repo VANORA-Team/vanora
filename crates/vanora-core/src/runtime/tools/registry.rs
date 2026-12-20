@@ -112,11 +112,11 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
     let subagent_task = json!({
         "type":"object",
         "properties":{
-            "agent":{"type":"string"},
-            "task":{"type":"string"},
-            "cwd":{"type":"string"},
+            "agent":{"type":"string","minLength":1,"description":"Configured role name, such as explorer, reviewer, worker or default."},
+            "task":{"type":"string","minLength":1},
+            "cwd":{"type":"string","minLength":1},
             "isolation":{"type":"string","enum":["direct","worktree"]},
-            "owns":{"type":"array","items":{"type":"string"}},
+            "owns":{"type":"array","items":{"type":"string","minLength":1}},
             "context":{"type":"string","enum":["fresh","fork"],"description":"fresh starts with the assignment. fork also includes the available parent conversation."},
             "schema":{"type":"object"}
         },
@@ -462,24 +462,25 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             input_schema: json!({
                 "type":"object",
                 "properties":{
-                    "agent":{"type":"string"},
-                    "task":{"type":"string"},
+                    "agent":{"type":"string","minLength":1,"description":"Configured role name, such as explorer, reviewer, worker or default."},
+                    "task":{"type":"string","minLength":1},
                     "resume":{"type":"string","minLength":1,"description":"Reference returned by task_get for a subagent to resume from its conversation and worktree. A completed subagent requires a new task. The dispatch ID resumes the dispatch as a whole."},
                     "tasks":{"type":"array","description":"Concurrent assignments with one shared run ID and inbox.","minItems":1,"maxItems":8,"items":subagent_task},
                     "chain":{"type":"array","description":"Ordered assignments. Each receives the previous output.","minItems":1,"maxItems":8,"items":subagent_task},
-                    "cwd":{"type":"string"},
+                    "cwd":{"type":"string","minLength":1},
                     "isolation":{"type":"string","enum":["direct","worktree"]},
                     "owns":{"type":"array","items":{"type":"string","minLength":1}},
                     "context":{"type":"string","enum":["fresh","fork"],"description":"fresh starts with the assignment. fork also includes the available parent conversation."},
                     "schema":{"type":"object"},
                     "agentScope":{"type":"string","enum":["user","project","both"]},
+                    "model":{"type":"string","minLength":1,"description":"Optional configured model selector for a new launch. A resumed run keeps its saved model."},
                     "background":{"type":"boolean","description":"true returns a task ID while the run continues (default). false waits for the result."}
                 },
                 "oneOf":[
                     {"required":["agent","task"],"not":{"anyOf":[{"required":["resume"]},{"required":["tasks"]},{"required":["chain"]}]}},
                     {"required":["tasks"],"not":{"anyOf":[{"required":["resume"]},{"required":["agent"]},{"required":["task"]},{"required":["chain"]},{"required":["cwd"]},{"required":["isolation"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]}]}},
                     {"required":["chain"],"not":{"anyOf":[{"required":["resume"]},{"required":["agent"]},{"required":["task"]},{"required":["tasks"]},{"required":["cwd"]},{"required":["isolation"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]}]}},
-                    {"required":["resume"],"not":{"anyOf":[{"required":["agent"]},{"required":["tasks"]},{"required":["chain"]},{"required":["cwd"]},{"required":["isolation"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]}]}}
+                    {"required":["resume"],"not":{"anyOf":[{"required":["agent"]},{"required":["tasks"]},{"required":["chain"]},{"required":["cwd"]},{"required":["isolation"]},{"required":["owns"]},{"required":["context"]},{"required":["schema"]},{"required":["model"]}]}}
                 ],
                 "additionalProperties":false
             }),
@@ -608,7 +609,9 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
             name: "workflow".to_owned(),
             description: concat!(
                 "Runs dependent implementation stages in JavaScript. A script can pass outputs to later steps, branch on results or join parallel work for shared verification. ",
-                "agent() starts a step under its role permissions. parallel accepts promises, pipeline applies an async mapper to items in order, and phase labels progress. args contains the supplied input. ",
+                "Use `await agent({agent: 'reviewer', task: 'Review the report'})` to wait for a child under its role permissions. `await agent('Review the report')` uses the default role. Set `background: true` in the object to receive a launch receipt. ",
+                "`await parallel(steps.map(step => agent(step)))` takes an array of promises and returns results in input order, using `{status: 'failed', error}` for failures. `await pipeline(items, item => agent(item))` waits for each mapped step before starting the next. ",
+                "`phase('Review')` labels progress and `args` holds the supplied input. Use `text(ALL_TOOLS)` to see callable tools and their input schemas. Pass one object to a tool, as in `await tools.read({path: 'report.md'})`, or omit the argument if an empty object is valid. ",
                 "Git worktree steps return isolated output for parent integration. Single steps default to the role's isolation: explorer reads in place and writable built-in roles use worktrees in Git repositories with a commit. Without a usable repository, the default falls back to direct. Explicit isolation: 'worktree' requires Git. ",
                 "cwd selects a step's directory, including an earlier step's delivered worktree. schema describes structured output. A changed worktree step returning an object includes branch, path, patch, source_snapshot and changed_paths under _worktree. ",
                 "Start returns a run_id. Queued runs are waiting for a worker. Status reports progress, result collects output, cancel requests cancellation and resume continues saved progress.",

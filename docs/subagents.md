@@ -56,6 +56,9 @@ Precedence: role TOML `model` → project role setting → user role setting →
 `subagents.model` → parent model. Bare model IDs reuse the parent provider;
 `provider/model` selectors can target another configured provider.
 
+A new `agent` invocation can also specify a `model` selector for that launch.
+A resumed run keeps its saved model.
+
 ## Permissions
 
 Children inherit the parent's permission axes (`sandbox_mode`,
@@ -348,9 +351,18 @@ retained per session; see `workflow.workers` in
 (isolated from CodeMode's `store`/`load` and `models`). Set an overall deadline
 on line 1 via `// @options: {"timeout_ms": 120000}`.
 
-- Inside scripts, `agent()` awaits its child result; `await parallel([...])`
-  returns results in input order (failed steps return
-  `{ status: "failed", error }`).
+- `await agent({ agent: "reviewer", task: "Review the changes" })` waits for
+  the reviewer. `await agent("Review the changes")` uses the `default` role.
+  The helper takes one argument.
+- `await parallel(steps.map(step => agent(step)))` takes an array of promises
+  and returns results in input order. Failed steps return
+  `{ status: "failed", error }`. `await pipeline(steps, step => agent(step))`
+  maps steps in order, waiting for each result before starting the next.
+  `steps.map(agent)` is also supported.
+- `ALL_TOOLS` lists callable tools with their `name`, `description`, and
+  `inputSchema`. Put tool inputs in one object, as in
+  `await tools.read({ path: "notes.md", offset: 2 })`. Omit the argument for
+  calls that accept an empty object, such as `await tools.ls()`.
 - Single `agent()` isolation defaults to `direct` for `explorer` and `worktree`
   for writable roles inside a Git repo with a commit (falling back to `direct`
   outside Git). Override per step with `isolation` and `cwd`.

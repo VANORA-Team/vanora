@@ -4,12 +4,14 @@
 //! description show a tool's description followed by the declaration scripts
 //! call. This mirrors Pi's `renderToolSample()` and `schemaToType()`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde_json::{Map, Value};
 
 /// Largest rendered input type, in characters, before it becomes `unknown`.
 const DEFAULT_INPUT_SCHEMA_MAX_CHARS: usize = 16_000;
+/// Discovery also shows the schema itself. Keep its extra shape hint small.
+const MAX_COMPACT_TYPE_CHARS: usize = 2400;
 /// Local `$ref` expansions per rendered schema, so shared definitions cannot blow up the output.
 const MAX_REF_EXPANSIONS: usize = 32;
 /// JSON Schema keywords with a number or string value shown as `@keyword value` property tags.
@@ -135,32 +137,43 @@ pub(crate) fn describe_output(name: &str, schema: &Value) -> String {
 
 /// Convert a JSON Schema to a TypeScript type expression.
 pub(crate) fn schema_to_type(schema: &Value, max_chars: usize) -> String {
-    let tagged = {
-        let mut context = SchemaContext {
+    for style in [
+        RenderStyle::Documented,
+        RenderStyle::Untagged,
+        RenderStyle::Compact,
+    ] {
+        let rendered = render_type(schema, style);
+        if rendered.chars().count() <= max_chars {
+            return rendered;
+        }
+    }
+    "unknown".to_owned()
+}
+
+/// The same shape shown without property descriptions for discovery and rejected calls.
+pub(crate) fn render_compact_input_shape(schema: &Value) -> Option<String> {
+    let rendered = render_type(schema, RenderStyle::Compact);
+    (rendered != "unknown" && rendered.chars().count() <= MAX_COMPACT_TYPE_CHARS)
+        .then_some(rendered)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenderStyle {
+    Documented,
+    Untagged,
+    Compact,
+}
+
+fn render_type(schema: &Value, style: RenderStyle) -> String {
+    to_type(
+        schema,
+        &mut SchemaContext {
             root: schema,
             resolving: HashSet::new(),
             expansions: 0,
-            tags: true,
-        };
-        to_type(schema, &mut context)
-    };
-    if tagged.chars().count() <= max_chars {
-        return tagged;
-    }
-    let untagged = {
-        let mut context = SchemaContext {
-            root: schema,
-            resolving: HashSet::new(),
-            expansions: 0,
-            tags: false,
-        };
-        to_type(schema, &mut context)
-    };
-    if untagged.chars().count() <= max_chars {
-        untagged
-    } else {
-        "unknown".to_owned()
-    }
+            style,
+        },
+    )
 }
 
 struct SchemaContext<'a> {
@@ -168,112 +181,263 @@ struct SchemaContext<'a> {
     /// References being expanded on the current path, to stop at recursive types.
     resolving: HashSet<String>,
     expansions: usize,
-    /// Whether property comments include constraint tags.
-    tags: bool,
+    style: RenderStyle,
 }
 
 fn to_type(schema: &Value, context: &mut SchemaContext<'_>) -> String {
+    to_type_with_common_fields(schema, context, None)
+}
+
+fn to_type_with_common_fields(
+    schema: &Value,
+    context: &mut SchemaContext<'_>,
+    common_fields: Option<&Map<String, Value>>,
+) -> String {
     let Value::Object(object) = schema else {
-        return match schema {
-            Value::Bool(true) => "unknown".to_owned(),
-            Value::Bool(false) => "never".to_owned(),
-            _ => "unknown".to_owned(),
-        };
+        return if schema == false { "never" } else { "unknown" }.to_owned();
     };
 
-    if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
-        if context.resolving.contains(reference) || context.expansions >= MAX_REF_EXPANSIONS {
-            return "unknown".to_owned();
-        }
-        let Some(target) = resolve_schema_ref(reference, context.root) else {
-            return "unknown".to_owned();
-        };
+    // Validation keywords at the same schema node hold together. A required-only
+    // variant adds fields to the common shape, and a $ref can also have siblings.
+    let mut parts = vec![base_type(object, context, common_fields)];
+    // Compact alternatives can reuse the types of their required common fields.
+    let variant_fields = if context.style == RenderStyle::Compact {
+        object
+            .get("properties")
+            .and_then(Value::as_object)
+            .or(common_fields)
+    } else {
+        None
+    };
+    if let Some(reference) = object.get("$ref").and_then(Value::as_str)
+        && context.expansions < MAX_REF_EXPANSIONS
+        && let Some(target) = resolve_schema_ref(reference, context.root)
+        && context.resolving.insert(reference.to_owned())
+    {
         context.expansions += 1;
-        context.resolving.insert(reference.to_owned());
-        let rendered = to_type(target, context);
+        parts.push(to_type(target, context));
         context.resolving.remove(reference);
-        return rendered;
     }
-
     if let Some(value) = object.get("const") {
-        return serde_json::to_string(value).unwrap_or_else(|_| "unknown".to_owned());
+        parts.push(value.to_string());
     }
     if let Some(values) = object.get("enum").and_then(Value::as_array) {
-        return union(
-            values
-                .iter()
-                .map(|value| serde_json::to_string(value).unwrap_or_else(|_| "unknown".to_owned()))
-                .collect(),
-        );
+        parts.push(union(values.iter().map(Value::to_string).collect()));
     }
-
-    if let Some(variants) = object
-        .get("anyOf")
-        .and_then(Value::as_array)
-        .or_else(|| object.get("oneOf").and_then(Value::as_array))
-    {
-        return union(
-            variants
+    for keyword in ["anyOf", "oneOf"] {
+        let Some(variants) = object.get(keyword).and_then(Value::as_array) else {
+            continue;
+        };
+        if keyword == "oneOf"
+            && let Some(exclusive) = exclusive_presence_type(variants)
+        {
+            parts.push(exclusive);
+        } else {
+            let types = variants
                 .iter()
-                .map(|variant| to_type(variant, context))
-                .collect(),
-        );
-    }
-    if let Some(parts) = object.get("allOf").and_then(Value::as_array) {
-        let parts = parts
-            .iter()
-            .map(|part| to_type(part, context))
-            .filter(|part| part != "unknown")
-            .collect::<Vec<_>>();
-        if parts.is_empty() {
-            return "unknown".to_owned();
+                .map(|variant| to_type_with_common_fields(variant, context, variant_fields))
+                .collect();
+            let rendered = union(types);
+            parts.push(if keyword == "oneOf" && variants.len() > 1 {
+                format!("/* exactly one form */ {rendered}")
+            } else {
+                rendered
+            });
         }
-        return parts
-            .into_iter()
-            .map(|part| {
-                if part.contains(" | ") {
-                    format!("({part})")
-                } else {
-                    part
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" & ");
     }
+    if let Some(all_of) = object.get("allOf").and_then(Value::as_array) {
+        parts.extend(all_of.iter().map(|part| to_type(part, context)));
+    }
+    if let Some(excluded) = object.get("not") {
+        // TypeScript can express absence of named fields. Leave other negated
+        // predicates as explicit schema guidance rather than inverting their types.
+        parts.push(presence_type(excluded, true).unwrap_or_else(|| {
+            let predicate = excluded.to_string().replace("*/", "* /");
+            if predicate.chars().count() <= 512 {
+                format!("/* Exclude values matching {predicate} */ unknown")
+            } else {
+                "/* Exclusion is specified by the schema */ unknown".to_owned()
+            }
+        }));
+    }
+    intersection(parts)
+}
 
-    if let Some(types) = object.get("type").and_then(Value::as_array) {
-        return union(
+fn base_type(
+    object: &Map<String, Value>,
+    context: &mut SchemaContext<'_>,
+    common_fields: Option<&Map<String, Value>>,
+) -> String {
+    match object.get("type") {
+        Some(Value::Array(types)) => union(
             types
                 .iter()
-                .map(|entry| {
-                    let mut variant = object.clone();
-                    variant.insert("type".to_owned(), entry.clone());
-                    to_type(&Value::Object(variant), context)
-                })
+                .map(|kind| single_type(kind.as_str(), object, context, common_fields))
                 .collect(),
-        );
+        ),
+        kind => single_type(kind.and_then(Value::as_str), object, context, common_fields),
     }
+}
 
-    match object.get("type").and_then(Value::as_str) {
-        Some("string") => "string".to_owned(),
-        Some("number" | "integer") => "number".to_owned(),
-        Some("boolean") => "boolean".to_owned(),
-        Some("null") => "null".to_owned(),
+fn single_type(
+    kind: Option<&str>,
+    object: &Map<String, Value>,
+    context: &mut SchemaContext<'_>,
+    common_fields: Option<&Map<String, Value>>,
+) -> String {
+    let object_fields = ["properties", "required", "additionalProperties"]
+        .iter()
+        .any(|keyword| object.contains_key(*keyword));
+    let array_items = object.contains_key("items") || object.contains_key("prefixItems");
+    match kind {
+        Some("object") if !object_fields && has_composition(object) => "object".to_owned(),
+        Some("object") => object_type(object, context, common_fields),
         Some("array") => array_type(object, context),
-        Some("object") => object_type(object, context),
-        Some(_) => "unknown".to_owned(),
-        None => {
-            if object.contains_key("properties")
-                || object.contains_key("additionalProperties")
-                || object.contains_key("required")
-            {
-                object_type(object, context)
-            } else if object.contains_key("items") || object.contains_key("prefixItems") {
-                array_type(object, context)
-            } else {
-                "unknown".to_owned()
+        Some("number" | "integer") => "number".to_owned(),
+        Some("string" | "boolean" | "null") => kind.unwrap_or_default().to_owned(),
+        None if object_fields => object_type(object, context, common_fields),
+        None if array_items => array_type(object, context),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn has_composition(object: &Map<String, Value>) -> bool {
+    [
+        "$ref",
+        "anyOf",
+        "oneOf",
+        "allOf",
+        "not",
+        "if",
+        "dependentSchemas",
+        "dependentRequired",
+    ]
+    .iter()
+    .any(|keyword| object.contains_key(*keyword))
+}
+
+fn required_names(schema: &Map<String, Value>) -> impl Iterator<Item = &str> {
+    schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+/// A one-of over field presence excludes the competing forms from each branch.
+fn exclusive_presence_type(variants: &[Value]) -> Option<String> {
+    let requirements = variants
+        .iter()
+        .map(|variant| {
+            let object = variant.as_object()?;
+            (object.len() == 1 && object.contains_key("required"))
+                .then(|| required_names(object).collect::<BTreeSet<_>>())
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if requirements.len() > 16 {
+        return None;
+    }
+    Some(union(
+        requirements
+            .iter()
+            .enumerate()
+            .map(|(index, required)| {
+                let mut parts = vec![presence_object(required.iter().copied(), false)];
+                for (other_index, other) in requirements.iter().enumerate() {
+                    if index != other_index {
+                        parts.push(union(
+                            other
+                                .difference(required)
+                                .map(|name| presence_object([*name], true))
+                                .collect(),
+                        ));
+                    }
+                }
+                intersection(parts)
+            })
+            .collect(),
+    ))
+}
+
+/// Interpret the presence-only subset of JSON Schema. Each object keyword is
+/// conjunctive, so negation changes intersections into unions and vice versa.
+fn presence_type(schema: &Value, negate: bool) -> Option<String> {
+    if let Some(value) = schema.as_bool() {
+        return Some(if value != negate { "unknown" } else { "never" }.to_owned());
+    }
+    let schema = schema.as_object()?;
+    // A group of individually forbidden fields fits in a single object type.
+    if negate
+        && schema.len() == 1
+        && let Some(variants) = schema.get("anyOf").and_then(Value::as_array)
+        && let Some(forbidden) = variants
+            .iter()
+            .map(|variant| {
+                let object = variant.as_object()?;
+                let [field] = object.get("required")?.as_array()?.as_slice() else {
+                    return None;
+                };
+                (object.len() == 1).then_some(field.as_str()?)
+            })
+            .collect::<Option<BTreeSet<_>>>()
+    {
+        return Some(presence_object(forbidden, true));
+    }
+    let mut parts = Vec::new();
+    for (key, value) in schema {
+        match key.as_str() {
+            "required" => {
+                let names = value
+                    .as_array()?
+                    .iter()
+                    .map(Value::as_str)
+                    .collect::<Option<Vec<_>>>()?;
+                parts.push(if negate {
+                    union(
+                        names
+                            .iter()
+                            .map(|&name| presence_object([name], true))
+                            .collect(),
+                    )
+                } else {
+                    presence_object(names, false)
+                });
             }
+            "not" => parts.push(presence_type(value, !negate)?),
+            "allOf" | "anyOf" => {
+                let types = value
+                    .as_array()?
+                    .iter()
+                    .map(|part| presence_type(part, negate))
+                    .collect::<Option<Vec<_>>>()?;
+                parts.push(if (key == "anyOf") != negate {
+                    union(types)
+                } else {
+                    intersection(types)
+                });
+            }
+            "title" | "description" => {}
+            _ => return None,
         }
+    }
+    Some(if negate {
+        union(parts)
+    } else {
+        intersection(parts)
+    })
+}
+
+fn presence_object<'a>(names: impl IntoIterator<Item = &'a str>, forbidden: bool) -> String {
+    let kind = if forbidden { "?: never;" } else { ": unknown;" };
+    let members = names
+        .into_iter()
+        .map(|name| format!("{}{kind}", property_key(name)))
+        .collect::<Vec<_>>();
+    if members.is_empty() {
+        "unknown".to_owned()
+    } else {
+        format!("{{ {} }}", members.join(" "))
     }
 }
 
@@ -302,38 +466,31 @@ fn array_type(schema: &Map<String, Value>, context: &mut SchemaContext<'_>) -> S
     "unknown[]".to_owned()
 }
 
-fn object_type(schema: &Map<String, Value>, context: &mut SchemaContext<'_>) -> String {
+fn object_type(
+    schema: &Map<String, Value>,
+    context: &mut SchemaContext<'_>,
+    common_fields: Option<&Map<String, Value>>,
+) -> String {
     let properties = schema.get("properties").and_then(Value::as_object);
-    let required = schema
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|required| {
-            required
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<HashSet<_>>()
-        })
-        .unwrap_or_default();
-    let mut names = properties
-        .map(|properties| properties.keys().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
-    names.sort();
+    let required = required_names(schema).collect::<BTreeSet<_>>();
+    let names = properties
+        .into_iter()
+        .flat_map(Map::keys)
+        .map(String::as_str)
+        .chain(required.iter().copied())
+        .collect::<BTreeSet<_>>();
 
     let mut members = Vec::with_capacity(names.len() + 1);
-    for name in &names {
+    for &name in &names {
         let property = properties
             .and_then(|properties| properties.get(name))
-            .cloned()
-            .unwrap_or(Value::Null);
-        let optional = if required.contains(name.as_str()) {
-            ""
-        } else {
-            "?"
-        };
+            .or_else(|| common_fields.and_then(|fields| fields.get(name)))
+            .unwrap_or(&Value::Null);
+        let optional = if required.contains(name) { "" } else { "?" };
         members.push(format!(
             "{}{optional}: {};",
             property_key(name),
-            to_type(&property, context)
+            to_type(property, context)
         ));
     }
     match schema.get("additionalProperties") {
@@ -349,9 +506,12 @@ fn object_type(schema: &Map<String, Value>, context: &mut SchemaContext<'_>) -> 
         return "{}".to_owned();
     }
 
+    if context.style == RenderStyle::Compact {
+        return format!("{{ {} }}", members.join(" "));
+    }
     let comments = names
         .iter()
-        .map(|name| {
+        .map(|&name| {
             let property = properties.and_then(|properties| properties.get(name));
             let mut lines = property
                 .and_then(|property| property.get("description"))
@@ -362,7 +522,7 @@ fn object_type(schema: &Map<String, Value>, context: &mut SchemaContext<'_>) -> 
                 .filter(|line| !line.is_empty())
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
-            if context.tags
+            if context.style == RenderStyle::Documented
                 && let Some(tags) = property.and_then(constraint_tags)
                 && !tags.is_empty()
             {
@@ -514,7 +674,7 @@ fn constraint_tags(schema: &Value) -> Option<String> {
 fn describe_fields(schema: &Value, root: &Value, depth: usize) -> Option<String> {
     let resolved = follow_ref(schema, root)?;
     let object = resolved.as_object()?;
-    if object.get("type").and_then(Value::as_str) != Some("object") {
+    if object.get("type").and_then(Value::as_str) != Some("object") || has_composition(object) {
         return None;
     }
     let properties = object.get("properties")?.as_object()?;
@@ -558,10 +718,17 @@ fn describe_fields(schema: &Value, root: &Value, depth: usize) -> Option<String>
 fn describe_union_fields(schema: &Value, root: &Value) -> Option<String> {
     let resolved = follow_ref(schema, root)?;
     let object = resolved.as_object()?;
+    if ["properties", "required", "allOf", "not"]
+        .iter()
+        .any(|key| object.contains_key(*key))
+        || (object.contains_key("anyOf") && object.contains_key("oneOf"))
+    {
+        return None;
+    }
     let variants = object
         .get("anyOf")
-        .and_then(Value::as_array)
-        .or_else(|| object.get("oneOf").and_then(Value::as_array))?;
+        .or_else(|| object.get("oneOf"))?
+        .as_array()?;
     if variants.is_empty() {
         return None;
     }
@@ -594,25 +761,9 @@ fn follow_ref<'a>(schema: &'a Value, root: &'a Value) -> Option<&'a Value> {
 
 /// The subschema a local `$ref` (`#`, `#/$defs/Item`) names in `root`.
 pub(crate) fn resolve_schema_ref<'a>(reference: &str, root: &'a Value) -> Option<&'a Value> {
-    if reference != "#" && !reference.starts_with("#/") {
-        return None;
-    }
-    if reference == "#" {
-        return matches!(root, Value::Bool(_) | Value::Object(_)).then_some(root);
-    }
-    let mut current = root;
-    for segment in reference[2..]
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-    {
-        let decoded = percent_decode(segment)?;
-        let key = decoded.replace("~1", "/").replace("~0", "~");
-        current = current.as_object()?.get(&key)?;
-    }
-    match current {
-        Value::Bool(_) | Value::Object(_) => Some(current),
-        _ => None,
-    }
+    let fragment = percent_decode(reference.strip_prefix('#')?)?;
+    let target = root.pointer(&fragment)?;
+    matches!(target, Value::Bool(_) | Value::Object(_)).then_some(target)
 }
 
 fn percent_decode(value: &str) -> Option<String> {
@@ -643,19 +794,40 @@ fn hex_value(byte: u8) -> Option<u8> {
 }
 
 fn union(types: Vec<String>) -> String {
+    combine_types(types, "never", "unknown", " | ")
+}
+
+fn intersection(types: Vec<String>) -> String {
+    combine_types(types, "unknown", "never", " & ")
+}
+
+fn combine_types(types: Vec<String>, identity: &str, absorbing: &str, separator: &str) -> String {
     let mut unique = Vec::new();
     for value in types {
-        if !unique.contains(&value) {
+        if value == absorbing {
+            return value;
+        }
+        if value != identity && !unique.contains(&value) {
             unique.push(value);
         }
     }
-    if unique.iter().any(|value| value == "unknown") {
-        return "unknown".to_owned();
-    }
     if unique.is_empty() {
-        return "never".to_owned();
+        return identity.to_owned();
     }
-    unique.join(" | ")
+    if unique.len() == 1 {
+        return unique.pop().unwrap_or_default();
+    }
+    unique
+        .into_iter()
+        .map(|part| {
+            if separator == " & " && part.contains(" | ") {
+                format!("({part})")
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(separator)
 }
 
 fn property_key(name: &str) -> String {
@@ -683,5 +855,69 @@ fn format_number(value: f64) -> String {
         format!("{}", value as i64)
     } else {
         value.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // CodeMode's script API tests cover edit and lsp, and the deferred search
+    // test covers agent. This schema exercises the exclusive presence form.
+    #[test]
+    fn discovery_declarations_show_builtin_input_forms() {
+        let name = "lsp_diagnostics";
+        let tool = crate::runtime::tools::definitions()
+            .into_iter()
+            .find(|tool| tool.name == name)
+            .unwrap();
+        let signature = render_tool_signature(name, &tool.input_schema, &json!({"type":"string"}));
+        assert!(
+            !signature.contains("args: { [key: string]: unknown; }"),
+            "{signature}"
+        );
+        for field in [
+            "path:",
+            "paths:",
+            "paths?: never",
+            "path?: never",
+            "severity?:",
+        ] {
+            assert!(signature.contains(field), "missing {field} in {signature}");
+        }
+    }
+
+    // MCP schemas can compose a nested object around a reusable local definition.
+    #[test]
+    fn discovery_declarations_preserve_nested_composition_and_reference_siblings() {
+        let schema = json!({
+            "type":"object", "required":["filter"], "properties":{"filter":{
+                "$ref":"#/$defs/filters/0", "required":["field"],
+                "anyOf":[{"required":["exact"]},{"required":["range"]}],
+                "allOf":[{"not":{"required":["legacy"]}}, {"required":["scope"]}]
+            }},
+            "$defs":{"filters":[{
+                "type":"object", "properties":{
+                    "field":{"enum":["size","age"]}, "exact":{"type":"number"},
+                    "range":{"type":"object", "properties":{"start":{"type":"integer"}},"required":["start"]},
+                    "scope":{"const":"local"}, "legacy":{"type":"boolean"}
+                }
+            }]}
+        });
+        let signature = render_tool_signature("inspect", &schema, &json!({"type":"string"}));
+        for field in [
+            "filter:",
+            "field:",
+            "\"size\" | \"age\"",
+            "exact:",
+            "range:",
+            "start: number",
+            "scope:",
+            "\"local\"",
+            "legacy?: never",
+        ] {
+            assert!(signature.contains(field), "missing {field} in {signature}");
+        }
     }
 }

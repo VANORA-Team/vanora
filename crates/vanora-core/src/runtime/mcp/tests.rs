@@ -1752,6 +1752,61 @@ async fn durable_deferred_mcp_rechecks_the_schema_after_reconnect() -> anyhow::R
     Ok(())
 }
 
+// An MCP server may accept a malformed call. Reject it locally using the
+// advertised schema before sending a request to the server.
+#[tokio::test]
+async fn mcp_tool_arguments_follow_the_advertised_contract() -> anyhow::Result<()> {
+    let server = MockHttpServer::start().await;
+    let mut tool = mock_tool("lookup");
+    tool["inputSchema"] = json!({
+        "type":"object", "properties":{"filter":{"$ref":"#/$defs/Filter"}},
+        "required":["filter"], "additionalProperties":false,
+        "$defs":{"Filter":{"oneOf":[
+            {"type":"object","properties":{"kind":{"const":"id"},"id":{"type":"integer"}},"required":["kind","id"],"additionalProperties":false},
+            {"type":"object","properties":{"kind":{"const":"name"},"name":{"type":"string"}},"required":["kind","name"],"additionalProperties":false}
+        ]}}
+    });
+    server.set_tools(vec![tool]);
+    let directory = tempfile::tempdir()?;
+    let mut config = McpConfig::default();
+    let mut remote = http_server_config(&server.url);
+    remote.exposure = Some(McpToolExposure::Direct);
+    config.servers.insert("records".into(), remote);
+    let mut manager = McpClientManager::new(config, directory.path().to_path_buf());
+    let permissions = SessionPermissions::new(
+        crate::runtime::permissions::PermissionPreset::FullAccess,
+        PermissionRules::empty(),
+        true,
+    );
+    manager.connect(&permissions, None).await;
+    let name = "mcp__records__lookup";
+    let cancellation = CancellationToken::new();
+    let rejected = manager
+        .call_tool(
+            name,
+            &json!({"filter":{"kind":"id","name":"private-value"}}),
+            &cancellation,
+        )
+        .await;
+    assert!(rejected.is_error, "{}", rejected.content);
+    assert!(rejected.content.contains("filter"), "{}", rejected.content);
+    assert!(!rejected.content.contains("private-value"));
+    let valid = json!({"filter":{"kind":"id","id":9}});
+    let accepted = manager.call_tool(name, &valid, &cancellation).await;
+    assert!(!accepted.is_error, "{}", accepted.content);
+    let sent = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "POST")
+        .map(|request| request.json())
+        .filter(|message| message["method"] == "tools/call")
+        .collect::<Vec<_>>();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["params"]["arguments"], valid);
+    manager.close_all().await;
+    Ok(())
+}
+
 // A tool may be callable over MCP even when its schema would invalidate the
 // entire model request. Check both initial declarations and deferred loading.
 #[tokio::test]

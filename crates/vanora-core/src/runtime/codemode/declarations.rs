@@ -25,8 +25,8 @@ pub(super) struct ToolManifestEntry {
     sample: String,
     #[serde(rename = "outputSchema")]
     output_schema: Value,
-    #[serde(skip_serializing)]
-    input_schema: Value,
+    #[serde(rename = "inputSchema")]
+    pub(super) input_schema: Value,
     #[serde(skip_serializing)]
     namespace: Option<String>,
     #[serde(skip_serializing)]
@@ -246,7 +246,7 @@ pub(super) fn tool_output_schema(name: &str) -> Value {
 pub(crate) const CODEMODE_DESCRIPTION: &str = concat!(
     "Run JavaScript in a QuickJS sandbox. Use top-level await and return. No Node, timers or direct network or filesystem access.\n",
     "Look up signatures before first use with `await api(\"read\", \"github\", {query: \"release\"})`. ",
-    "Use `await tools.name(args)` for a tool's text or declared result. Await all calls. Catch errors that a script can handle.\n",
+    "ALL_TOOLS lists callable tools and their input schemas. `await tools.name(args)` takes one argument object and returns the tool's text or declared result. Omit the argument when the schema accepts an empty object. Await all calls. Catch errors that a script can handle.\n",
     "Emit output with text(value), image(dataUrlOrBlock), console.log or return. Use store(key, value) and load(key) for JSON across calls, and models for classification and image generation. ",
     "Optional first line: // @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}",
 );

@@ -275,7 +275,13 @@ mod tests {
                     throw Error(signatures);
                 if ((await api("web_search")).includes("web_search("))
                     throw Error("disabled tool leaked");
-                return await tools.ReAd({path: "note.txt"});
+                if (ALL_TOOLS.some(tool => tool.name === "web_search" || tool.name === "agent"))
+                    throw Error("unavailable tool leaked into ALL_TOOLS");
+                const read = ALL_TOOLS.find(tool => tool.name === "read");
+                const path = read?.inputSchema?.required?.find(key => key === "path");
+                if (!path || read.inputSchema.properties[path].type !== "string")
+                    throw Error("ALL_TOOLS does not describe the required read path");
+                return await tools.ReAd({[path]: "note.txt"});
             "#}),
             None,
             PermissionMode::Allow,
@@ -288,6 +294,97 @@ mod tests {
             "{}",
             result.content
         );
+    }
+
+    #[rstest::rstest]
+    #[case::edit("edit", &["path: string", "edits", "oldText: string", "newText: string"])]
+    #[case::lsp("lsp", &["path: string", "\"definition\"", "\"document_symbols\"", r"line\??: number"])]
+    #[tokio::test]
+    async fn script_api_describes_builtin_input_alternatives(
+        #[case] name: &str,
+        #[case] expected: &[&str],
+    ) {
+        let result = run_codemode(
+            &mut TestHost::new(),
+            &mut TestSession::default(),
+            json!({"code": format!("return await api({});", json!(name))}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        assert!(
+            result.content.contains(&format!("{name}(args:")),
+            "{}",
+            result.content
+        );
+        for field in expected {
+            assert!(
+                regex::Regex::new(field).unwrap().is_match(&result.content),
+                "missing {field} in {}",
+                result.content
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn codemode_tools_reject_extra_arguments_before_dispatch() {
+        let mut host = TestHost::new();
+        std::fs::write(host.root.join("note.txt"), "first line\nsecond line\n").unwrap();
+        let result = run_codemode(
+            &mut host,
+            &mut TestSession::default(),
+            json!({"code": r#"return await tools.read({path: "note.txt"}, {offset: 2});"#}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains("TypeError"), "{}", result.content);
+        assert_eq!(result.details.unwrap()["calls"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn codemode_rejects_arguments_outside_the_session_schema_before_permissions() {
+        let result = run_codemode(
+            &mut TestHost::new(),
+            &mut TestSession::default(),
+            json!({"code": r#"
+                const errors = [];
+                try {
+                    await tools.bash({command: "echo ready", sandboxPermissions: "bad-mode", justification: "test"});
+                } catch (error) {
+                    errors.push(error.message);
+                }
+                try {
+                    await tools.bash({command: "echo ready", sandboxPermissions: "require_escalated", justification: "test"});
+                } catch (error) {
+                    errors.push(error.message);
+                }
+                return errors.join("\n");
+            "#}),
+            None,
+            PermissionMode::Ask,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(!result.is_error, "{}", result.content);
+        let details = result.details.unwrap();
+        let call = &details["calls"][0];
+        assert_eq!(call["status"], "error");
+        let error = call["error"].as_str().unwrap();
+        assert!(error.contains("tool argument error"), "{error}");
+        assert!(error.contains("sandboxPermissions"), "{error}");
+        // A recognized permission request still reaches the authoritative
+        // authorization path. The absent frontend cannot grant it.
+        let denied = &details["calls"][1];
+        assert_eq!(denied["status"], "error");
+        let denial = denied["error"].as_str().unwrap();
+        assert!(denial.contains("tool permission error"), "{denial}");
+        assert!(result.content.contains(error), "{}", result.content);
+        assert!(result.content.contains(denial), "{}", result.content);
     }
 
     #[tokio::test]
@@ -315,7 +412,7 @@ while IFS= read -r line; do
       *'"method":"initialize"'*)
         echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"records","version":"1"}}}' ;;
       *'"method":"tools/list"'*)
-        printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"%s","outputSchema":{"type":"object","properties":{"count":{"type":"number"}}}},{"name":"erase"}]}}\n' "$0" ;;
+        printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"%s","inputSchema":{"type":"object","properties":{"filter":{"type":"string"}}},"outputSchema":{"type":"object","properties":{"count":{"type":"number"}}}},{"name":"erase"}]}}\n' "$0" ;;
       *'"method":"tools/call"'*)
         printf '{"jsonrpc":"2.0","id":3,"result":{"content":[],"structuredContent":{"count":%s}}}\n' "$1" ;;
     esac
@@ -343,6 +440,14 @@ done
             &mut host,
             &mut TestSession::default(),
             json!({"code": r#"
+                try {
+                    await tools.RECORDS__fetch({}, {});
+                    throw Error("extended call was accepted");
+                } catch (error) {
+                    if (!(error instanceof TypeError)) throw error;
+                }
+                if (ALL_TOOLS.some(tool => tool.name === "mcp__records__fetch"))
+                    throw Error("invalid call waited for the pending namespace");
                 const [info, result, group, search] = await Promise.all([
                     api("records", "records_f"),
                     tools.RECORDS__fetch(),
@@ -352,10 +457,14 @@ done
                 if (!search.pendingNamespaces.includes("calendar")) throw Error("calendar missing");
                 if (!info.includes("mcp__records__fetch") || info.includes("erase"))
                     throw Error(info);
+                if (ALL_TOOLS.some(tool => tool.name.endsWith("__erase")))
+                    throw Error("hidden MCP tool leaked into ALL_TOOLS");
                 if (group.tools.join() !== "mcp__records__fetch") throw Error(group);
                 if (tools.RECORDS__fetch !== tools.mcp__records__fetch)
                     throw Error("alias changed namespace");
                 const entry = ALL_TOOLS.find(t => t.name === group.tools[0]);
+                if (entry.inputSchema?.properties.filter.type !== "string")
+                    throw Error("missing input schema");
                 if (entry.outputSchema.properties.structuredContent.properties.count.type !== "number")
                     throw Error("missing output schema");
                 return "records found " + result.structuredContent.count;

@@ -409,7 +409,15 @@ mod tests {
             &mut TestHost::new(),
             session,
             json!({
-                "script": "return ALL_TOOLS.map((tool) => tool.name).sort();",
+                "script": r#"
+                    const read = ALL_TOOLS.find(tool => tool.name === "read");
+                    if (!read?.inputSchema?.required?.includes("path") || read.inputSchema.properties.path.type !== "string")
+                        throw Error("ALL_TOOLS does not describe the required read path");
+                    const child = ALL_TOOLS.find(tool => tool.name === "agent");
+                    if (child?.inputSchema?.properties.agent.type !== "string" || child.inputSchema.properties.task.type !== "string")
+                        throw Error("ALL_TOOLS does not describe the agent assignment");
+                    return ALL_TOOLS.map(tool => tool.name).sort();
+                "#,
             }),
             None,
             PermissionMode::Allow,
@@ -472,6 +480,74 @@ mod tests {
             "{}",
             result.content
         );
+    }
+
+    #[tokio::test]
+    async fn workflow_tools_reject_extra_arguments_before_dispatch() {
+        let mut host = TestHost::new();
+        std::fs::write(host.root.join("note.txt"), "first line\nsecond line\n").unwrap();
+        let result = run_workflow(
+            &mut host,
+            &mut TestSession::default(),
+            json!({"script": r#"return await tools.read({path: "note.txt"}, {offset: 2});"#}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains("TypeError"), "{}", result.content);
+        assert_eq!(result.details.unwrap()["calls"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn workflow_agent_rejects_extra_arguments_before_launch() {
+        let mut host = TestHost::new();
+        host.subagent_config.api_key = "workflow-test-key".to_owned();
+        host.subagent_config.request_options.http_transport =
+            Some(MockTransport::with_responses(vec![
+                workflow_child_response(
+                    &[json!({"type":"text", "text":"unexpected child result"})],
+                    "end_turn",
+                ),
+            ]));
+        let result = run_workflow(
+            &mut host,
+            &mut TestSession::default(),
+            json!({"script": r#"return await agent({agent: "reviewer", task: "Review the report"}, "Another task");"#}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains("TypeError"), "{}", result.content);
+        let details = result.details.unwrap();
+        assert_eq!(details["calls"], json!([]));
+        assert_eq!(details["subagents"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn workflow_reports_invalid_tool_arguments_to_the_script_and_nested_result() {
+        let mut host = TestHost::new();
+        std::fs::write(host.root.join("note.txt"), "from the fixture").unwrap();
+        let result = run_workflow(
+            &mut host,
+            &mut TestSession::default(),
+            json!({"script": r#"return await tools.read({path: "note.txt", line: 2});"#}),
+            None,
+            PermissionMode::Allow,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(result.is_error, "{}", result.content);
+        let details = result.details.unwrap();
+        let call = &details["calls"][0];
+        assert_eq!(call["status"], "error");
+        let error = call["error"].as_str().unwrap();
+        assert!(error.contains("tool argument error"), "{error}");
+        assert!(error.contains("offset"), "{error}");
+        assert!(result.content.contains(error), "{}", result.content);
     }
 
     #[tokio::test]
@@ -1559,7 +1635,7 @@ mod tests {
                     agent({agent: 'explorer', task: 'inspect session identity'})
                 ]);
                 phase("cross-check");
-                return await agent({agent: 'explorer', task: 'Cross-check: ' + JSON.stringify(lanes)});
+                return await agent('Cross-check: ' + JSON.stringify(lanes));
             "#}),
             None,
             PermissionMode::Allow,
@@ -1583,6 +1659,10 @@ mod tests {
         assert!(review_request.contains("second child finished"));
         let runs = session.subagents.as_ref().unwrap().runs();
         assert_eq!(runs.len(), 3);
+        assert!(
+            runs.iter()
+                .any(|run| run.steps.iter().any(|step| step.agent == "default"))
+        );
         assert!(
             runs.iter()
                 .all(|run| run.status == crate::runtime::BackgroundSubagentStatus::Completed)

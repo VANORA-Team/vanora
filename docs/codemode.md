@@ -22,9 +22,13 @@ For multi-stage subagent orchestration (`agent`, `parallel`, `pipeline`,
 
 ### Script globals
 
-- `tools`: callable built-in and MCP tools. Non-identifier names are exposed
-  with underscores and via bracket notation. Rejected promises represent tool
-  errors and can be handled with `try`/`catch` or `Promise.allSettled()`.
+- `tools` exposes callable built-in and MCP tools. Non-identifier names are
+  exposed with underscores and via bracket notation. Pass one argument object
+  or omit it when the tool accepts an empty object. Extra positional arguments
+  and inputs that fail schema validation reject the promise before
+  authorization. Scripts can handle rejected calls with `try`/`catch` or
+  `Promise.allSettled()`. Tool functions also accept the standard array
+  mapping callback arguments, as in `inputs.map(tools.read)`.
 - `await api("read", "github", { query: "release", namespace: "github" })`
   returns TypeScript declarations for tools, namespaces and searches in one
   string. Large namespaces return a name index. A tool can be called with
@@ -32,7 +36,7 @@ For multi-stage subagent orchestration (`agent`, `parallel`, `pipeline`,
   The same permissions and tool visibility apply to every spelling.
 - `ALL_TOOLS`, `searchTools()`, `describeTool()`, `describeNamespace()`:
   inspect callable tools and descriptions. Each `ALL_TOOLS` entry includes
-  its `outputSchema`. The `codemode` section lists
+  its `inputSchema` and `outputSchema`. The `codemode` section lists
   callable tools and MCP namespaces. The tool description stays stable when
   the catalog changes. `codemode.inlineBudget` caps the estimated tokens for
   optional declarations and defaults to zero. In `only` mode, declarations

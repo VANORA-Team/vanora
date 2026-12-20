@@ -75,6 +75,8 @@ async fn finish_parallel_approval(steer: bool) {
         let batch = execute_parallel_tool_batch(
             &calls,
             &tool_names,
+            &[],
+            std::collections::HashMap::new(),
             root,
             &workspace,
             &executor,
@@ -214,6 +216,8 @@ async fn parallel_batch_coerces_arguments_and_aborts_skipped_calls_with_operatio
         let batch = execute_parallel_tool_batch(
             &calls,
             &tool_names,
+            &[],
+            std::collections::HashMap::new(),
             root,
             &workspace,
             &executor,
@@ -395,6 +399,8 @@ async fn parallel_tool_batch_invokes_plugin_tool_call_and_tool_result_hooks() {
     let (cancelled, _) = execute_parallel_tool_batch(
         &calls,
         &tool_names,
+        &[],
+        std::collections::HashMap::new(),
         root,
         &workspace,
         &executor,

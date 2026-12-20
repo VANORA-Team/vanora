@@ -1300,6 +1300,14 @@ impl ProviderClient {
             )
     }
 
+    /// Gemini's deferred bridge carries its argument object as a JSON string.
+    pub(crate) fn tool_call_uses_json_string(&self) -> bool {
+        matches!(
+            self.api,
+            ChatApi::GoogleGenerativeAi | ChatApi::GoogleInteractions | ChatApi::GoogleVertex
+        )
+    }
+
     pub(crate) fn supports_responses_search(&self) -> bool {
         matches!(
             self.api,
@@ -1703,6 +1711,23 @@ impl ProviderClient {
                     .await
             }
             ProviderAdapter::GoogleInteractions(provider) => {
+                let projected;
+                let tools = if tools.iter().any(|tool| tool.name == "tool_call") {
+                    projected = tools
+                        .iter()
+                        .cloned()
+                        .map(|mut tool| {
+                            if tool.name == "tool_call" {
+                                tool.description =
+                                    google_genai::google_tool_description(&tool).to_owned();
+                            }
+                            tool
+                        })
+                        .collect::<Vec<_>>();
+                    &projected
+                } else {
+                    tools
+                };
                 provider
                     .complete_with_stream_events(
                         model,
@@ -3082,6 +3107,72 @@ mod tests {
         assert_eq!(definition["name"], "added");
         assert_eq!(definition["strict"], true);
         assert_eq!(definition["input_schema"]["additionalProperties"], false);
+    }
+
+    // A legacy Anthropic declaration needs usable fields after dropping root combinators.
+    #[tokio::test]
+    async fn discovery_anthropic_legacy_wire_exposes_union_fields_and_shape_guidance() {
+        let mut inspect = tool("inspect", "Inspect a record.");
+        inspect.input_schema = json!({"type":"object", "oneOf":[
+            {"type":"object", "properties":{"mode":{"const":"single"}, "path":{"type":"string"}}, "required":["mode", "path"], "additionalProperties":false},
+            {"type":"object", "properties":{"mode":{"const":"batch"}, "paths":{"type":"array", "items":{"type":"string"}}}, "required":["mode", "paths"], "additionalProperties":false}
+        ]});
+        let (body, _) = capture_request(
+            ChatApi::AnthropicMessages,
+            json!({}),
+            &[inspect],
+            ProviderRequestOptions::default(),
+        )
+        .await;
+        let declaration = &body["tools"][0];
+        let schema = &declaration["input_schema"];
+        assert_eq!(schema["properties"]["path"]["type"], "string");
+        assert_eq!(schema["properties"]["paths"]["items"]["type"], "string");
+        assert_eq!(schema["required"], json!(["mode"]));
+        assert!(schema.get("oneOf").is_none());
+        let guidance = declaration["description"].as_str().unwrap();
+        for form in [
+            "mode: \"single\"",
+            "mode: \"batch\"",
+            "path: string",
+            "paths: Array<string>",
+        ] {
+            assert!(guidance.contains(form), "missing {form} in {guidance}");
+        }
+    }
+
+    #[rstest::rstest]
+    #[case(ChatApi::GoogleGenerativeAi)]
+    #[case(ChatApi::GoogleVertex)]
+    #[case(ChatApi::GoogleInteractions)]
+    #[tokio::test]
+    async fn discovery_gemini_wire_describes_json_string_arguments(#[case] api: ChatApi) {
+        let bridge = crate::runtime::tools::definitions()
+            .into_iter()
+            .find(|tool| tool.name == "tool_call")
+            .unwrap();
+        let (body, _) =
+            capture_request(api, json!({}), &[bridge], ProviderRequestOptions::default()).await;
+        let (declaration, schema) = if api == ChatApi::GoogleInteractions {
+            let declaration = &body["tools"][0];
+            (declaration, &declaration["parameters"])
+        } else {
+            let declaration = &body["tools"][0]["functionDeclarations"][0];
+            (declaration, &declaration["parametersJsonSchema"])
+        };
+        assert_eq!(schema["properties"]["arguments"]["type"], "string");
+        assert_eq!(schema["required"], json!(["name", "arguments"]));
+        assert!(
+            declaration["description"]
+                .as_str()
+                .unwrap()
+                .contains("JSON string"),
+            "{declaration}"
+        );
+        let guidance = schema["properties"]["arguments"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(guidance.contains(r#""arguments":"{}""#), "{guidance}");
     }
 
     #[test]

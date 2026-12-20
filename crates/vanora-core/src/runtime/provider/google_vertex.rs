@@ -40,9 +40,9 @@ use super::google_genai::{
     append_google_text_content, check_google_response, check_google_stream_error,
     emit_google_stream_block_end, google_assistant_parts, google_explicit_thinking_level,
     google_finish_reason, google_genai_stream_error_completion, google_genai_usage,
-    google_open_stream_block, google_params_to_rest_body, google_tool_result_content,
-    google_tool_schema, requires_tool_call_id, response_metadata, send_google_request,
-    sleep_before_retry, supports_google_strict_tool_sampling,
+    google_open_stream_block, google_params_to_rest_body, google_tool_description,
+    google_tool_result_content, google_tool_schema, requires_tool_call_id, response_metadata,
+    send_google_request, sleep_before_retry, supports_google_strict_tool_sampling,
     supports_multimodal_function_response, thinking_level_name,
 };
 use super::request::apply_on_payload_hook;
@@ -215,7 +215,7 @@ impl GoogleVertexProvider {
                     uses_strict_sampling |= strict;
                     Ok(json!({
                         "name": tool.name,
-                        "description": tool.description,
+                        "description": google_tool_description(tool),
                         "parametersJsonSchema": schema,
                     }))
                 })

@@ -2505,6 +2505,7 @@ async fn host_tasks_respects_authorization_and_read_only_mode() -> Result<()> {
     let mut allowed = HashSet::new();
     let mut started_at = None;
     let denied = execute(ToolExecuteContext {
+        input_schema: None,
         call: &tool_call("host_tasks", json!({"operation": "discover"})),
         root: &root,
         workspace: &workspace,
@@ -2547,6 +2548,7 @@ async fn host_tasks_respects_authorization_and_read_only_mode() -> Result<()> {
     let mut ro_perms =
         SessionPermissions::new(PermissionPreset::ReadOnly, PermissionRules::empty(), true);
     let ro_denied = execute(ToolExecuteContext {
+        input_schema: None,
         call: &tool_call(
             "host_tasks",
             json!({

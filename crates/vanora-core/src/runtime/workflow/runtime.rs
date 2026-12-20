@@ -96,10 +96,12 @@ struct WorkflowToolManifestEntry {
     name: String,
     js_name: String,
     description: String,
+    #[serde(rename = "inputSchema")]
+    input_schema: Value,
 }
 
 fn render_workflow_source(
-    manifest_json: &str,
+    manifest_json_literal: &str,
     args_json_literal: &str,
     code_literal: &str,
 ) -> String {
@@ -108,7 +110,7 @@ fn render_workflow_source(
     render_prelude(
         PRELUDE_SOURCE,
         &[
-            ("__VANORA_MANIFEST__", manifest_json),
+            ("__VANORA_MANIFEST__", manifest_json_literal),
             ("__VANORA_ARGS__", args_json_literal),
             ("__VANORA_CODE__", code_literal),
             ("__VANORA_MAX_OUTPUT_CHARS__", &max_output_chars),
@@ -636,7 +638,6 @@ struct WorkflowJob {
     call_id: String,
     parsed: ParsedSource,
     manifest: Vec<WorkflowToolManifestEntry>,
-    available: HashSet<String>,
     args_json_literal: String,
     root: PathBuf,
     workspace: ToolWorkspace,
@@ -973,12 +974,9 @@ async fn start_with_seed(
             js_name: to_codemode_identifier(&tool.name),
             name: tool.name,
             description: tool.description,
+            input_schema: tool.input_schema,
         })
         .collect::<Vec<_>>();
-    let available = manifest
-        .iter()
-        .map(|tool| tool.name.to_owned())
-        .collect::<HashSet<_>>();
 
     let title = input
         .get("title")
@@ -1010,7 +1008,6 @@ async fn start_with_seed(
         call_id: call_id.to_owned(),
         parsed,
         manifest,
-        available,
         args_json_literal,
         root: root.to_path_buf(),
         workspace: workspace.clone(),
@@ -1385,15 +1382,16 @@ async fn run_workflow_job<S: WorkflowEventSink>(
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .admitted = true;
 
-    let manifest_json = match serde_json::to_string(&job.manifest) {
-        Ok(json) => json,
-        Err(error) => {
-            return job.into_outcome(
-                error_result(format!("serialize workflow tool list: {error}")),
-                sink.into_events(),
-            );
-        }
-    };
+    let manifest_json_literal =
+        match serde_json::to_string(&job.manifest).and_then(|json| serde_json::to_string(&json)) {
+            Ok(json) => json,
+            Err(error) => {
+                return job.into_outcome(
+                    error_result(format!("serialize workflow tool list: {error}")),
+                    sink.into_events(),
+                );
+            }
+        };
     let code_literal = match serde_json::to_string(&job.parsed.code) {
         Ok(json) => json,
         Err(error) => {
@@ -1403,8 +1401,11 @@ async fn run_workflow_job<S: WorkflowEventSink>(
             );
         }
     };
-    let rendered_source =
-        render_workflow_source(&manifest_json, &job.args_json_literal, &code_literal);
+    let rendered_source = render_workflow_source(
+        &manifest_json_literal,
+        &job.args_json_literal,
+        &code_literal,
+    );
 
     let (sender, mut receiver) = mpsc::channel::<NestedToolCall>(MAX_TOOL_QUEUE);
     let (output_sender, mut output_receiver) = mpsc::unbounded_channel::<String>();
@@ -1562,7 +1563,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                     tool_receiver_open = false;
                     continue;
                 };
-                if !job.available.contains(&nested.name) {
+                let Some(tool) = job.manifest.iter().find(|tool| tool.name == nested.name) else {
                     let _ = nested.reply.send(BridgeReply {
                         ok: false,
                         value: None,
@@ -1572,7 +1573,7 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                         )),
                     });
                     continue;
-                }
+                };
 
                 let record_index = calls.len();
                 let nested_started_at = StdInstant::now();
@@ -1592,8 +1593,6 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                     input: nested.input,
                     arguments_error: None,
                 };
-                tools::coerce_call_for_known_tool(&mut nested_call, &mcp_snapshot, None);
-
                 let authorized = tokio::select! {
                     biased;
                     _ = approval_lifetime.cancelled() => {
@@ -1611,20 +1610,24 @@ async fn run_workflow_job<S: WorkflowEventSink>(
                         stop_runtime(&runtime_stopped, &mut stop_sender);
                         break Err(ScriptFailure::Timeout);
                     }
-                    result = tools::authorize(
-                        &nested_call,
-                        &job.root,
-                        &mut job.permissions,
-                        job.interaction.as_ref(),
-                        &mut job.session_allowed_tools,
-                        &script_cancellation,
-                        reviewer,
-                    ) => result,
+                    result = async {
+                        tools::prepare_call_with_schema(&mut nested_call, &tool.input_schema)
+                            .map_err(|error| format!("tool argument error: {error:#}"))?;
+                        tools::authorize(
+                            &nested_call,
+                            &job.root,
+                            &mut job.permissions,
+                            job.interaction.as_ref(),
+                            &mut job.session_allowed_tools,
+                            &script_cancellation,
+                            reviewer,
+                        ).await.map_err(|error| format!("tool permission error: {error:#}"))
+                    } => result,
                 };
                 let authorized = match authorized {
                     Ok(authorized) => authorized,
                     Err(error) => {
-                        let result = ToolResult::text(format!("tool permission error: {error:#}"), true);
+                        let result = ToolResult::text(error, true);
                         let reply = finish_nested_result(
                             &mut calls[record_index],
                             result,

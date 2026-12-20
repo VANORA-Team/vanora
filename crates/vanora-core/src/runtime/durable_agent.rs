@@ -358,7 +358,8 @@ impl Runtime {
             .mcp
             .connect(&state.tool_runtime.permissions, None)
             .await;
-        let discovery = Discovery::from_messages(&messages);
+        let discovery = Discovery::from_messages(&messages)
+            .with_json_string_arguments(state.provider.tool_call_uses_json_string());
         let mut cancellation = request.cancellation.clone();
         let names = discovery.names();
         tokio::select! {
@@ -579,8 +580,22 @@ impl Runtime {
                 if let Some(error) = original.arguments_error_message() {
                     bail!("{error}");
                 }
+                let mut authorized_call = original.clone();
+                if original.name == "tool_search" {
+                    let spec = visible
+                        .specs
+                        .iter()
+                        .find(|spec| spec.name == original.name)
+                        .context("Tool not available")?;
+                    if let Err(error) =
+                        tools::prepare_call_with_schema(&mut authorized_call, &spec.input_schema)
+                    {
+                        immediate = Some(tools::argument_validation_result(&original.name, error));
+                        return Ok(());
+                    }
+                }
                 tools::authorize(
-                    &original,
+                    &authorized_call,
                     &self.tool_dir,
                     &mut state.tool_runtime.permissions,
                     None,
@@ -591,8 +606,9 @@ impl Runtime {
                 .await?;
                 if original.name == "tool_search" {
                     let (content, details) = Discovery::from_messages(&state.last_messages)
+                        .with_json_string_arguments(state.provider.tool_call_uses_json_string())
                         .search(
-                            &original.input,
+                            &authorized_call.input,
                             SearchScope {
                                 catalog: &catalog,
                                 direct: &visible.specs,
@@ -638,6 +654,22 @@ impl Runtime {
             ));
         }
         let tool_call = target.as_ref().unwrap_or(&original);
+        let codex_clock =
+            agent::persistent::codex_budget(&state.provider, &self.request_options).is_some();
+        // A resumed direct call can outlive its request's tool list. Validate
+        // the registered schema, leaving disabled web search to the permission
+        // gate. A bridge target already passed validation against its sealed schema.
+        let direct_schema = if immediate.is_some()
+            || target.is_some()
+            || (tool_call.name == "web_search"
+                && !state.tool_runtime.permissions.web_search.enabled())
+        {
+            None
+        } else if codex_clock && tool_call.name == agent::persistent::CLOCK_TOOL {
+            Some(agent::persistent::clock_spec().input_schema)
+        } else {
+            tools::registered_input_schema(&tool_call.name, &state.mcp, None)
+        };
         let mut emit_event = |_event: AgentEvent| Ok(());
         let mut persist_goal = |_goal: &GoalState| Ok(());
         let mut persist_todos = |_todos: &TodoState| Ok(());
@@ -654,15 +686,12 @@ impl Runtime {
             let steering = Default::default();
             let execution = tools::execute(tools::ToolExecuteContext {
                 call: tool_call,
+                input_schema: direct_schema.as_ref(),
                 root: &self.tool_dir,
                 workspace: &state.tool_runtime.workspace,
                 command_executor: &state.tool_runtime.command_executor,
                 desktop: None,
-                codex_clock: agent::persistent::codex_budget(
-                    &state.provider,
-                    &self.request_options,
-                )
-                .is_some(),
+                codex_clock,
                 permissions: &mut state.tool_runtime.permissions,
                 reviewer: Some(&reviewer),
                 interaction: None,

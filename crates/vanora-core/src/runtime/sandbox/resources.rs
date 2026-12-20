@@ -779,6 +779,58 @@ impl Requestable {
     }
 }
 
+/// Resource selectors have the same syntax under every permission policy.
+fn resource_arguments_schema(allowed: &Requestable) -> Value {
+    let mut resources = json!({});
+    if allowed.read_roots || allowed.write_roots {
+        let mut fs = json!({});
+        let roots = json!({"type":"array","items":{"type":"string","minLength":1},
+            "description":"Absolute paths of existing directories outside the workspace, including parents. No wildcards or '..'."});
+        if allowed.read_roots {
+            fs["readRoots"] = roots.clone();
+        }
+        if allowed.write_roots {
+            fs["writeRoots"] = roots;
+        }
+        resources["fileSystem"] =
+            json!({"type":"object","properties":fs,"additionalProperties":false});
+    }
+    if allowed.domains {
+        resources["network"] = json!({"type":"object","additionalProperties":false,
+            "properties":{"domains":{"type":"array","items":{"type":"string","minLength":1},
+                "description":"Exact DNS names, optionally with a port. Defaults to port 443."}}});
+    }
+    json!({"type":"object",
+        "description":"Only for with_additional_permissions. Request at least one resource and give a justification. Omit prefixRule and desktopSessionId or set both to null.",
+        "properties":resources,"additionalProperties":false})
+}
+
+/// The advertised capability subset steers normal calls. Recognized permission
+/// requests still go through authorization, which can accept or deny them using
+/// the current policy and the existing approval protocol.
+pub(crate) fn validation_schema(name: &str, schema: &Value) -> Value {
+    let mut schema = schema.clone();
+    let props = schema["properties"]
+        .as_object_mut()
+        .expect("shell/resource input properties");
+    if name == "bash" {
+        props
+            .get_mut("sandboxPermissions")
+            .expect("shell permission selector")["enum"] =
+            json!(["use_default", "require_escalated", SCOPED]);
+    }
+    let all = Requestable {
+        read_roots: true,
+        write_roots: true,
+        domains: true,
+    };
+    props.insert(
+        "additionalPermissions".to_owned(),
+        resource_arguments_schema(&all),
+    );
+    schema
+}
+
 impl SessionPermissions {
     pub(crate) fn sandbox_capabilities(&self, interactive: bool) -> Option<Value> {
         let mode = self.effective_sandbox_mode();
@@ -872,28 +924,10 @@ impl SessionPermissions {
         if !scoped {
             return;
         }
-        let mut resources = json!({});
-        if allowed.read_roots || allowed.write_roots {
-            let mut fs = json!({});
-            let roots = json!({"type":"array","items":{"type":"string","minLength":1},
-                "description":"Absolute paths of existing directories outside the workspace, including parents. No wildcards or '..'."});
-            if allowed.read_roots {
-                fs["readRoots"] = roots.clone();
-            }
-            if allowed.write_roots {
-                fs["writeRoots"] = roots;
-            }
-            resources["fileSystem"] =
-                json!({"type":"object","properties":fs,"additionalProperties":false});
-        }
-        if allowed.domains {
-            resources["network"] = json!({"type":"object","additionalProperties":false,
-                "properties":{"domains":{"type":"array","items":{"type":"string","minLength":1},
-                    "description":"Exact DNS names, optionally with a port. Defaults to port 443."}}});
-        }
-        props.insert("additionalPermissions".to_owned(),json!({"type":"object",
-            "description":"Only for with_additional_permissions. Request at least one resource and give a justification. Omit prefixRule and desktopSessionId or set both to null.",
-            "properties":resources,"additionalProperties":false}));
+        props.insert(
+            "additionalPermissions".to_owned(),
+            resource_arguments_schema(&allowed),
+        );
     }
 
     fn resource_restriction(&self, host: &SandboxAuthority) -> Option<&'static str> {

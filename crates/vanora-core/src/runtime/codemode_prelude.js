@@ -90,13 +90,13 @@ delete globalThis.WebAssembly;
     }
 })();
 __started();
-const __manifest = __VANORA_MANIFEST__;
+const __jsonParse = JSON.parse;
+const __jsonStringify = JSON.stringify;
+const __manifest = __jsonParse(__VANORA_MANIFEST__);
 const __namespaces = new Set(__VANORA_PENDING__);
 const __pending = new Set(__namespaces);
 const __waiting = new Map();
 let __arrivals = 0;
-const __jsonParse = JSON.parse;
-const __jsonStringify = JSON.stringify;
 const __store = new Map(Object.entries(__jsonParse(__VANORA_STORE__)).map(([key, value]) => [key, __jsonStringify(value)]));
 const __storeWrites = new Map();
 const __MAX_STORE_VALUE_CHARS = __VANORA_MAX_STORE_VALUE_CHARS__;
@@ -353,6 +353,13 @@ const console = Object.freeze(Object.fromEntries(
     ["log", "info", "warn", "error", "debug"].map((level) => [level, (...values) => __emitConsole(values)])
 ));
 let tools, toolsProxy, ALL_TOOLS;
+function __checkToolArity(name, args) {
+    // Array.map supplies its index and source array in addition to the item.
+    const mapped = args.length === 3 && Array.isArray(args[2]) &&
+        Number.isInteger(args[1]) && args[1] >= 0 && args[1] < args[2].length &&
+        args[2][args[1]] === args[0];
+    if (args.length > 1 && !mapped) throw new TypeError(`tools.${name}() expects at most one argument object`);
+}
 function __installTools(items) {
     // Replace the frozen snapshots together so scripts never get a mutable
     // reference to the registry when new namespaces arrive.
@@ -362,14 +369,20 @@ function __installTools(items) {
         if (item.name.startsWith("mcp__")) __namespaces.add(item.name.split("__")[1]);
         const invoke = async (...args) => {
             if (__fatalOutputError) throw new RangeError(__fatalOutputError);
-            const raw = await __bridge(item.name, __jsonStringify(args.length === 0 || args[0] === undefined ? {} : args[0]));
+            __checkToolArity(item.js_name, args);
+            const raw = await __bridge(item.name, __jsonStringify(args[0] === undefined ? {} : args[0]));
             const result = __jsonParse(raw);
             if (!result.ok) throw new Error(result.error || "nested tool call failed");
             return result.value;
         };
         if (!(item.js_name in tools)) {
             tools[item.js_name] = invoke;
-            ALL_TOOLS.push(Object.freeze({ name: item.js_name, description: item.sample || item.description, outputSchema: item.outputSchema }));
+            ALL_TOOLS.push(Object.freeze({
+                name: item.js_name,
+                description: item.sample || item.description,
+                inputSchema: item.inputSchema,
+                outputSchema: item.outputSchema,
+            }));
         }
         if (!(item.name in tools)) tools[item.name] = invoke;
     }
@@ -400,6 +413,7 @@ function __guard(target, label, names, hint) {
                 if (aliases.length === 1) return object[aliases[0]];
                 if (__pending.has(namespace)) {
                     return async (...args) => {
+                        __checkToolArity(property, args);
                         await __refresh(namespace);
                         return toolsProxy[property](...args);
                     };

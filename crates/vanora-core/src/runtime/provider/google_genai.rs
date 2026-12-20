@@ -130,7 +130,7 @@ impl GoogleGenAiProvider {
                     uses_strict_sampling |= strict;
                     Ok(json!({
                         "name": tool.name,
-                        "description": tool.description,
+                        "description": google_tool_description(tool),
                         "parametersJsonSchema": schema,
                     }))
                 })
@@ -1519,6 +1519,14 @@ fn google_function_calling_mode(
     }
 }
 
+pub(super) fn google_tool_description(tool: &ToolSpec) -> &str {
+    if tool.name == "tool_call" {
+        "Call a tool returned by an earlier tool_search. Supply its exact name and pass arguments as a JSON string containing one object. Use \"{}\" for no parameters. Call top-level tools directly."
+    } else {
+        &tool.description
+    }
+}
+
 /// Return the provider schema for one tool and whether strict sampling was applied.
 pub(super) fn google_tool_schema(
     tool: &ToolSpec,
@@ -1532,7 +1540,10 @@ pub(super) fn google_tool_schema(
         // A validated Gemini function call cannot express arbitrary target keys
         // as a closed object. Only the bridge accepts JSON-encoded arguments.
         let mut schema = tool.input_schema.clone();
-        schema["properties"]["arguments"] = json!({"type":"string", "description":"Arguments for the target tool as a JSON object string."});
+        schema["properties"]["arguments"] = json!({
+            "type":"string",
+            "description":r#"Encode target fields as a JSON string. With no parameters, send {"arguments":"{}"}."#,
+        });
         return Ok((schema, false));
     }
     let strict = match tool.constrained_sampling.as_ref() {

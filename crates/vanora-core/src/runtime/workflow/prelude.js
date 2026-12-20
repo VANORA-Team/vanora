@@ -86,9 +86,9 @@ delete globalThis.WebAssembly;
     }
 })();
 __started();
-const __manifest = __VANORA_MANIFEST__;
 const __jsonParse = JSON.parse;
 const __jsonStringify = JSON.stringify;
+const __manifest = __jsonParse(__VANORA_MANIFEST__);
 const __args = __jsonParse(__VANORA_ARGS__);
 const __MAX_OUTPUT_CHARS = __VANORA_MAX_OUTPUT_CHARS__;
 const __MAX_OUTPUT_ITEMS = __VANORA_MAX_OUTPUT_ITEMS__;
@@ -165,23 +165,37 @@ const console = Object.freeze(Object.fromEntries(
 ));
 const tools = Object.create(null);
 const ALL_TOOLS = [];
+function __checkToolArity(name, args) {
+    // Keep the standard Array.map callback signature for existing workflows
+    // such as parallel(steps.map(agent)). Ordinary positional options are errors.
+    const mapped = args.length === 3 && Array.isArray(args[2]) &&
+        Number.isInteger(args[1]) && args[1] >= 0 && args[1] < args[2].length &&
+        args[2][args[1]] === args[0];
+    if (args.length > 1 && !mapped) throw new TypeError(`${name}() expects one argument`);
+}
 for (const item of __manifest) {
     const invoke = async (...args) => {
         if (__fatalOutputError) throw new RangeError(__fatalOutputError);
-        const raw = await __bridge(item.name, __jsonStringify(args.length === 0 || args[0] === undefined ? {} : args[0]));
+        __checkToolArity(`tools.${item.js_name}`, args);
+        const raw = await __bridge(item.name, __jsonStringify(args[0] === undefined ? {} : args[0]));
         const result = __jsonParse(raw);
         if (!result.ok) throw new Error(result.error || "nested tool call failed");
         return result.value;
     };
     if (!(item.js_name in tools)) {
         tools[item.js_name] = invoke;
-        ALL_TOOLS.push(Object.freeze({ name: item.js_name, description: item.description }));
+        ALL_TOOLS.push(Object.freeze({
+            name: item.js_name,
+            description: item.description,
+            inputSchema: item.inputSchema,
+        }));
     }
     if (!(item.name in tools)) tools[item.name] = invoke;
 }
 Object.freeze(tools);
 Object.freeze(ALL_TOOLS);
 async function agent(input) {
+    __checkToolArity("agent", arguments);
     const request = typeof input === "string" ? { agent: "default", task: input } : { ...input };
     if (request.background === undefined) request.background = false;
     return tools.agent(request);

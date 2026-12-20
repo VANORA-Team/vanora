@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::ModelToolCatalog;
 use crate::runtime::{
+    codemode_declarations::render_compact_input_shape,
     mcp::McpClientManager,
     model::{Message, ToolCall, ToolSpec},
     provider::estimate::estimate_text_tokens,
@@ -50,37 +51,17 @@ fn fingerprint(tool: &ToolSpec, mcp: &McpClientManager) -> String {
 }
 
 /// Show the argument shape without repeating descriptions or inventing executable values.
-fn call_signature(tool: &ToolSpec) -> String {
-    let schema = &tool.input_schema;
-    let mut fields = Vec::new();
-    if let Some(properties) = schema["properties"].as_object() {
-        for (name, property) in properties {
-            let required = schema["required"]
-                .as_array()
-                .is_some_and(|keys| keys.iter().any(|key| key == name));
-            let optional = if required { "" } else { "?" };
-            let kind = property["type"].as_str().unwrap_or("value");
-            fields.push(format!("{}{optional}: {kind}", json!(name)));
-        }
-    }
-    let shape = if fields.is_empty()
-        && schema["additionalProperties"] == false
-        && schema["properties"].is_object()
-    {
-        "{}".to_owned()
-    } else if fields.is_empty()
-        || schema.get("oneOf").is_some()
-        || schema.get("anyOf").is_some()
-        || fields.iter().map(String::len).sum::<usize>() > 180
-    {
-        "<see parameters>".to_owned()
+fn call_signature(tool: &ToolSpec, json_string_arguments: bool) -> Option<String> {
+    let shape = render_compact_input_shape(&tool.input_schema)?;
+    let arguments = if json_string_arguments {
+        format!("JSON.stringify({shape})")
     } else {
-        format!("{{{}}}", fields.join(", "))
+        shape
     };
-    format!(
-        "tool_call({{\"name\": {}, \"arguments\": {shape}}})",
+    Some(format!(
+        "tool_call({{\"name\": {}, \"arguments\": {arguments}}})",
         json!(tool.name)
-    )
+    ))
 }
 
 /// A bridge rejection happens before the target is authorized or scheduled. Only
@@ -106,9 +87,17 @@ impl Rejection {
         }
     }
 
-    fn for_tool(mut self, tool: &ToolSpec) -> Self {
+    fn for_tool(mut self, tool: &ToolSpec, json_string_arguments: bool) -> Self {
         self.target = Some(tool.name.clone());
-        self.guidance = format!(" Expected {}", call_signature(tool));
+        self.guidance = call_signature(tool, json_string_arguments).map_or_else(
+            || {
+                format!(
+                    " See parameters from tool_search with select:{}.",
+                    tool.name
+                )
+            },
+            |signature| format!(" Expected {signature}."),
+        );
         self
     }
 
@@ -135,6 +124,7 @@ impl Rejection {
 pub(crate) struct Discovery {
     reviewed: HashMap<String, String>,
     last_failures: HashSet<String>,
+    json_string_arguments: bool,
 }
 
 impl Discovery {
@@ -194,7 +184,14 @@ impl Discovery {
         Self {
             reviewed,
             last_failures,
+            ..Self::default()
         }
+    }
+
+    /// Format model-facing call hints for the provider's bridge declaration.
+    pub(crate) fn with_json_string_arguments(mut self, enabled: bool) -> Self {
+        self.json_string_arguments = enabled;
+        self
     }
 
     /// Bind the task to the declaration the model saw. The model cannot supply
@@ -227,6 +224,7 @@ impl Discovery {
             reviewed: HashMap::from([(name.to_owned(), hash.to_owned())]),
             ..Self::default()
         }
+        .with_json_string_arguments(call.input["arguments"].is_string())
         .resolve(&call, catalog, mcp)
         .map_err(Into::into)
     }
@@ -240,10 +238,11 @@ impl Discovery {
         self.resolve_once(call, catalog, mcp).map_err(|mut error| {
             if self.last_failures.contains(&error.key()) {
                 error.repeated = true;
-                error.guidance = match &error.target {
+                let retry = match &error.target {
                     Some(name) => format!(" Repeated error. Refresh the schema with tool_search select:{name} before correcting the call."),
                     None => " Repeated error. Use tool_search to check the target and its parameters before trying again.".into(),
                 };
+                error.guidance.push_str(&retry);
             }
             error
         })
@@ -268,19 +267,24 @@ impl Discovery {
         // Do not guess a missing name or suggest a stale or revoked capability.
         let envelope_error = |code, reason: String| {
             let mut error = Rejection::new(code, reason);
-            let hints = catalog
+            let mut hints = catalog
                 .deferred
                 .iter()
-                .filter(|tool| name.is_none_or(|n| tool.name == n) && reviewed(tool))
-                .take(3)
-                .collect::<Vec<_>>();
-            if let (Some(_), [tool]) = (name, hints.as_slice()) {
-                return error.for_tool(tool);
+                .filter(|tool| name.is_none_or(|n| tool.name == n) && reviewed(tool));
+            if name.is_some() {
+                if let Some(tool) = hints.next() {
+                    return error.for_tool(tool, self.json_string_arguments);
+                }
+                error.guidance = " Run tool_search for the target's call signature.".into();
+                return error;
             }
-            error.guidance = if hints.is_empty() {
+            let signatures = hints
+                .take(3)
+                .filter_map(|tool| call_signature(tool, self.json_string_arguments))
+                .collect::<Vec<_>>();
+            error.guidance = if signatures.is_empty() {
                 " Run tool_search for the target's call signature.".into()
             } else {
-                let signatures = hints.into_iter().map(call_signature).collect::<Vec<_>>();
                 format!(" Available signatures: {}", signatures.join(" or "))
             };
             error
@@ -355,18 +359,27 @@ impl Discovery {
         let input = forwarded_arguments(&call.input).ok_or_else(|| {
             Rejection::new(
                 "invalid_arguments",
-                "Expected arguments to be a complete JSON object",
+                if self.json_string_arguments {
+                    "Expected arguments to be a JSON string containing a complete object"
+                } else {
+                    "Expected arguments to be a complete JSON object"
+                },
             )
-            .for_tool(tool)
+            .for_tool(tool, self.json_string_arguments)
         })?;
-        crate::runtime::schema::validate(&input, &tool.input_schema, "arguments")
-            .map_err(|err| Rejection::new("schema_mismatch", err.to_string()).for_tool(tool))?;
-        Ok(ToolCall {
+        let mut target = ToolCall {
             id: call.id.clone(),
             name: name.to_owned(),
             input,
             arguments_error: None,
-        })
+        };
+        crate::runtime::tools::prepare_call_with_schema(&mut target, &tool.input_schema).map_err(
+            |error| {
+                Rejection::new("schema_mismatch", error.to_string())
+                    .for_tool(tool, self.json_string_arguments)
+            },
+        )?;
+        Ok(target)
     }
 
     pub(crate) fn search(&self, input: &Value, scope: SearchScope<'_>) -> Result<(String, Value)> {
@@ -444,18 +457,22 @@ impl Discovery {
             remaining -= cost;
             loaded.push(&tool.name);
             hashes.insert(tool.name.clone(), Value::String(hash));
-            schemas.push((schema, call_signature(tool)));
+            schemas.push((schema, tool));
         }
         // Prioritize complete schemas across the entire batch. Optional signatures
         // must never crowd a later match out of a bounded search result.
         let schemas = schemas
             .into_iter()
-            .map(|(mut schema, signature)| {
-                let hint = json!({"callSignature":signature});
-                let cost = estimate_text_tokens(&hint.to_string());
-                if cost <= remaining {
-                    remaining -= cost;
-                    schema["callSignature"] = json!(signature);
+            .map(|(mut schema, tool)| {
+                if remaining > 0
+                    && let Some(signature) = call_signature(tool, self.json_string_arguments)
+                {
+                    let hint = json!({"callSignature":signature});
+                    let cost = estimate_text_tokens(&hint.to_string());
+                    if cost <= remaining {
+                        remaining -= cost;
+                        schema["callSignature"] = json!(signature);
+                    }
                 }
                 schema
             })
@@ -485,4 +502,74 @@ pub(crate) struct SearchScope<'a> {
     pub budget: u64,
     pub base_prompt: &'a str,
     pub inline_budget: Option<usize>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{CodeModeMode, agent::tool_catalog::EditToolPreference};
+
+    #[rstest::rstest]
+    #[case::agent("agent", false, &["tasks: Array<", "chain: Array<", "resume: string", "task: string"])]
+    #[case::gemini_workflow("workflow", true, &["action?: \"start\"", "script: string", "action: \"result\"", "run_id: string", "title?: never"])]
+    fn discovery_search_returns_usable_forms_with_authoritative_parameters(
+        #[case] name: &str,
+        #[case] json_string_arguments: bool,
+        #[case] expected_fields: &[&str],
+    ) -> Result<()> {
+        let mcp = McpClientManager::empty(std::env::current_dir()?);
+        let catalog = ModelToolCatalog::new(
+            &mcp,
+            None,
+            None,
+            CodeModeMode::On,
+            false,
+            true,
+            EditToolPreference::Replacements,
+        )?;
+        let discovery = Discovery::default().with_json_string_arguments(json_string_arguments);
+        let (content, details) = discovery.search(
+            &json!({"query": format!("select:{name}")}),
+            SearchScope {
+                catalog: &catalog,
+                mcp: &mcp,
+                direct: &catalog.direct,
+                budget: 4096,
+                base_prompt: "",
+                inline_budget: None,
+            },
+        )?;
+        let result: Value = serde_json::from_str(&content)?;
+        let tool = &result["tools"][0];
+        let expected = crate::runtime::tools::definitions()
+            .into_iter()
+            .find(|tool| tool.name == name)
+            .unwrap();
+        assert_eq!(tool["parameters"], expected.input_schema);
+        assert_eq!(details["loaded"], json!([name]));
+        let signature = tool["callSignature"]
+            .as_str()
+            .context("missing signature")?;
+        let prefix = format!("tool_call({{\"name\": {name:?}, \"arguments\": ");
+        let arguments = signature
+            .strip_prefix(&prefix)
+            .context("invalid signature envelope")?;
+        if json_string_arguments {
+            assert!(arguments.starts_with("JSON.stringify("), "{signature}");
+        } else {
+            assert!(
+                arguments.trim_start_matches('(').starts_with('{'),
+                "{signature}"
+            );
+            // The assignment task is required in both nested list forms.
+            assert!(
+                signature.matches("task: string").count() >= 3,
+                "{signature}"
+            );
+        }
+        for field in expected_fields {
+            assert!(signature.contains(field), "missing {field} in {signature}");
+        }
+        Ok(())
+    }
 }

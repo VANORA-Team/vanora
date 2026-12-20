@@ -221,6 +221,10 @@ a schema or the tool's parameters or MCP source changed. Set
 `"toolExposure": "full"` in user or project settings to expose built-in tools
 immediately. Explicit allowlists and `codemode.mode: "only"` still apply.
 
+Tool arguments are checked locally against the declared input schema before
+execution, including composed schemas and local references. MCP input schemas
+must be self-contained. Schema validation does not fetch files or remote URLs.
+
 For MCP servers, `exposure` sets the server default (default `codemode`), and
 `toolExposure` overrides individual tools by exact name first, then first
 matching `*` wildcard in declaration order:

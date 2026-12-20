@@ -1779,14 +1779,21 @@ impl McpClientManager {
             return ToolResult::text(format!("unknown MCP tool {exposed_name:?}"), true);
         };
         let server_name = self.client_configs[client_index].0.clone();
-        let coerced = self
+        let prepared = self
             .definitions
             .iter()
             .find(|tool| tool.name == exposed_name)
             .map(|tool| {
-                crate::runtime::tools::coerce_tool_arguments(&tool.input_schema, arguments)
-            });
-        let arguments = coerced.as_ref().unwrap_or(arguments);
+                crate::runtime::tools::prepare_tool_arguments(&tool.input_schema, arguments)
+            })
+            .transpose();
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return crate::runtime::tools::argument_validation_result(exposed_name, error);
+            }
+        };
+        let arguments = prepared.as_ref().unwrap_or(arguments);
         let Some(arguments) = arguments.as_object() else {
             return ToolResult::text("MCP tool arguments must be a JSON object".to_owned(), true);
         };

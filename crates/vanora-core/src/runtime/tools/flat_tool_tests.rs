@@ -180,6 +180,7 @@ async fn execute_flat_tool(
     };
     super::execute(super::ToolExecuteContext {
         call: &call,
+        input_schema: None,
         root,
         workspace: &workspace,
         command_executor: &executor,

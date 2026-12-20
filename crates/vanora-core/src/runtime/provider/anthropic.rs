@@ -1,7 +1,7 @@
 //! Anthropic Messages streaming adapter.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -30,7 +30,9 @@ use crate::runtime::{
     AssistantStreamEvent, CacheRetention, ClientIdentity, ConstrainedSampling, ProviderCallContext,
     ProviderHttpMethod, ProviderHttpRequest, ProviderHttpResponse, ProviderRequestOptions,
     ProviderResponse, ProviderUsage, StandardUserAgent, StrictSampling, ThinkingBudgets,
-    ThinkingLevel, ToolChoice, UserAgentMode, make_strict_json_schema,
+    ThinkingLevel, ToolChoice, UserAgentMode,
+    codemode_declarations::{render_compact_input_shape, resolve_schema_ref},
+    make_strict_json_schema,
     model::{
         Completion, Message, PiAssistantContent, PiAssistantMessageDiagnostic, PiImageContent,
         PiInputContent, PiTextContent, PiThinkingContent, PiToolCall, ToolCall,
@@ -2431,27 +2433,133 @@ fn anthropic_image_block(image: &PiImageContent) -> Value {
 }
 
 /// Pi narrows tool schemas to the subset accepted by Anthropic's legacy input_schema format.
-/// Root combinators and other unrelated JSON Schema keywords are intentionally omitted.
 fn anthropic_tool_schema(schema: &Value) -> Value {
-    let mut converted = json!({
-        "type": "object",
-        "properties": schema
-            .get("properties")
-            .filter(|value| !value.is_null())
-            .cloned()
-            .unwrap_or_else(|| json!({})),
-        "required": schema
-            .get("required")
-            .filter(|value| !value.is_null())
-            .cloned()
-            .unwrap_or_else(|| json!([]))
-    });
+    let (properties, required) = if has_legacy_root_constraints(schema) {
+        let fields = legacy_object_fields(schema, schema, &mut 32);
+        (Value::Object(fields.properties), json!(fields.required))
+    } else {
+        (
+            schema
+                .get("properties")
+                .filter(|value| !value.is_null())
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+            schema
+                .get("required")
+                .filter(|value| !value.is_null())
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        )
+    };
+    let mut converted = json!({"type":"object", "properties":properties, "required":required});
     for key in ["additionalProperties", "$defs", "definitions"] {
         if let Some(value) = schema.get(key) {
             converted[key] = value.clone();
         }
     }
     converted
+}
+
+/// These keywords carry root constraints that the legacy object declaration cannot express.
+fn has_legacy_root_constraints(schema: &Value) -> bool {
+    ["$ref", "allOf", "anyOf", "oneOf", "not"]
+        .into_iter()
+        .any(|keyword| schema.get(keyword).is_some())
+}
+
+struct LegacyObjectFields {
+    properties: Map<String, Value>,
+    required: BTreeSet<String>,
+}
+
+/// Project fields at the object level. Each conjunction contributes fields, while
+/// only requirements shared by every alternative apply to all valid calls.
+fn legacy_object_fields(schema: &Value, root: &Value, refs_left: &mut usize) -> LegacyObjectFields {
+    let mut fields = LegacyObjectFields {
+        properties: schema["properties"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        required: schema["required"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+    };
+    let mut conjuncts = Vec::new();
+    if *refs_left > 0
+        && let Some(target) = schema["$ref"]
+            .as_str()
+            .and_then(|reference| resolve_schema_ref(reference, root))
+    {
+        *refs_left -= 1;
+        conjuncts.push(legacy_object_fields(target, root, refs_left));
+    }
+    if let Some(parts) = schema["allOf"].as_array() {
+        conjuncts.extend(
+            parts
+                .iter()
+                .map(|part| legacy_object_fields(part, root, refs_left)),
+        );
+    }
+    for keyword in ["oneOf", "anyOf"] {
+        if let Some(variants) = schema[keyword].as_array() {
+            let mut variants = variants
+                .iter()
+                .filter(|variant| *variant != &Value::Bool(false));
+            if let Some(first) = variants.next() {
+                let mut alternatives = legacy_object_fields(first, root, refs_left);
+                for variant in variants {
+                    let branch = legacy_object_fields(variant, root, refs_left);
+                    alternatives
+                        .required
+                        .retain(|name| branch.required.contains(name));
+                    for (name, property) in branch.properties {
+                        alternatives
+                            .properties
+                            .entry(name)
+                            .and_modify(|previous| {
+                                // A narrower variant's type must never hide fields from another form.
+                                if *previous != property {
+                                    *previous = match (previous.get("type"), property.get("type")) {
+                                        (Some(left), Some(right)) if left == right => {
+                                            json!({"type": left})
+                                        }
+                                        _ => json!({}),
+                                    };
+                                }
+                            })
+                            .or_insert(property);
+                    }
+                }
+                conjuncts.push(alternatives);
+            }
+        }
+    }
+    let closed = schema["additionalProperties"] == false;
+    for conjunct in conjuncts {
+        fields.required.extend(conjunct.required);
+        if !closed {
+            for (name, property) in conjunct.properties {
+                fields.properties.entry(name).or_insert(property);
+            }
+        }
+    }
+    if closed {
+        fields
+            .required
+            .retain(|name| fields.properties.contains_key(name));
+    } else {
+        for name in &fields.required {
+            fields
+                .properties
+                .entry(name.clone())
+                .or_insert_with(|| json!({}));
+        }
+    }
+    fields
 }
 
 fn anthropic_supports_strict_tools(compat: Option<&Value>) -> bool {
@@ -2550,9 +2658,17 @@ fn anthropic_tool_definition(
     } else {
         tool.name.clone()
     };
+    let mut description = tool.description.clone();
+    if !strict
+        && has_legacy_root_constraints(&tool.input_schema)
+        && let Some(shape) = render_compact_input_shape(&tool.input_schema)
+    {
+        description.push_str("\n\nInput forms (type notation): ");
+        description.push_str(&shape);
+    }
     let mut definition = json!({
         "name": name,
-        "description": tool.description,
+        "description": description,
         "input_schema": input_schema
     });
     if strict {
@@ -2595,21 +2711,7 @@ fn anthropic_resolve_tool_schema(
         Ok(schema)
     });
     match strict_schema {
-        Ok(mut strict_schema) => {
-            // Preserve Pi's Anthropic input_schema projection while retaining the strict
-            // transformed root keywords and optional-property nullability.
-            let legacy_schema = anthropic_tool_schema(&strict_schema);
-            if let (Some(strict_object), Some(legacy_object)) =
-                (strict_schema.as_object_mut(), legacy_schema.as_object())
-            {
-                for key in ["type", "properties", "required", "additionalProperties"] {
-                    if let Some(value) = legacy_object.get(key) {
-                        strict_object.insert(key.to_owned(), value.clone());
-                    }
-                }
-            }
-            Ok((strict_schema, true, is_preferred))
-        }
+        Ok(strict_schema) => Ok((strict_schema, true, is_preferred)),
         Err(_error) if is_preferred => Ok((non_strict_schema, false, false)),
         Err(error) => bail!(
             "Tool {:?} requires JSON-schema constrained sampling, but {}",

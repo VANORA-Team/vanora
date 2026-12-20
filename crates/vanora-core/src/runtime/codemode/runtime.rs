@@ -1,7 +1,7 @@
 //! Inline CodeMode script execution: tool composition, session store, and model calls.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, hash_map::Entry},
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -67,7 +67,7 @@ pub(crate) fn set_codemode_worker_limit(workers: usize) {
 }
 
 fn render_codemode_source(
-    manifest_json: &str,
+    manifest_json_literal: &str,
     pending_json: &str,
     store_json_literal: &str,
     code_literal: &str,
@@ -79,7 +79,7 @@ fn render_codemode_source(
     render_prelude(
         PRELUDE_SOURCE,
         &[
-            ("__VANORA_MANIFEST__", manifest_json),
+            ("__VANORA_MANIFEST__", manifest_json_literal),
             ("__VANORA_PENDING__", pending_json),
             ("__VANORA_STORE__", store_json_literal),
             ("__VANORA_CODE__", code_literal),
@@ -341,16 +341,18 @@ pub(crate) async fn execute(
         tools::is_codemode_tool(&tool.name)
             && allowed_tools.is_none_or(|allowed| allowed.contains(&tool.name))
     };
-    let manifest = definitions
+    let mut manifest = definitions
         .iter()
         .chain(mcp.definitions())
         .filter(permitted)
         .map(|tool| manifest_entry(tool, mcp))
         .collect::<Vec<_>>();
-    let mut available = manifest
+    let initial_tool_count = manifest.len();
+    let mut manifest_indices = manifest
         .iter()
-        .map(|tool| tool.name.to_owned())
-        .collect::<HashSet<_>>();
+        .enumerate()
+        .map(|(index, tool)| (tool.name.clone(), index))
+        .collect::<HashMap<_, _>>();
     let codemode_store_json = match serde_json::to_string(codemode_store) {
         Ok(json) => json,
         Err(error) => return error_result(format!("could not encode CodeMode store: {error}")),
@@ -395,10 +397,13 @@ pub(crate) async fn execute(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         encode_discovery_response(operation, arguments_json, &entries)
     });
-    let manifest_json = match serde_json::to_string(&manifest) {
-        Ok(json) => json,
-        Err(error) => return error_result(format!("serialize built-in tool list: {error}")),
-    };
+    // Parse the manifest as JSON in QuickJS so schema keys such as __proto__
+    // retain their meaning as data properties.
+    let manifest_json_literal =
+        match serde_json::to_string(&manifest).and_then(|json| serde_json::to_string(&json)) {
+            Ok(json) => json,
+            Err(error) => return error_result(format!("serialize built-in tool list: {error}")),
+        };
     let store_json_literal = match serde_json::to_string(&codemode_store_json) {
         Ok(json) => json,
         Err(error) => {
@@ -411,7 +416,7 @@ pub(crate) async fn execute(
     };
     let pending = mcp.pending_namespaces(allowed_tools);
     let rendered_source = render_codemode_source(
-        &manifest_json,
+        &manifest_json_literal,
         &serde_json::json!(pending).to_string(),
         &store_json_literal,
         &code_literal,
@@ -475,7 +480,6 @@ pub(crate) async fn execute(
     let mut streamed_output = String::new();
     let mut calls: Vec<ScriptNestedCall> = Vec::new();
     let mut mcp_snapshot = Arc::new(mcp.clone());
-    let mut arrivals = Vec::new();
     let mut namespace_waits =
         FuturesUnordered::<futures_util::future::BoxFuture<'_, NestedToolCall>>::new();
     let (nested_event_sender, mut nested_event_receiver) = mpsc::unbounded_channel::<AgentEvent>();
@@ -642,13 +646,14 @@ pub(crate) async fn execute(
                     // Keep existing calls on their original snapshot. New
                     // calls use the updated routes and the same allowlist.
                     mcp_snapshot = Arc::new(mcp.clone());
-                    let first = arrivals.len();
+                    let first = manifest.len();
                     for tool in mcp.definitions().iter().filter(permitted) {
-                        if available.insert(tool.name.clone()) {
-                            arrivals.push(manifest_entry(tool, mcp));
+                        if let Entry::Vacant(slot) = manifest_indices.entry(tool.name.clone()) {
+                            slot.insert(manifest.len());
+                            manifest.push(manifest_entry(tool, mcp));
                         }
                     }
-                    let entries = arrivals[first..].iter().map(ToolSearchEntry::from).collect::<Vec<_>>();
+                    let entries = manifest[first..].iter().map(ToolSearchEntry::from).collect::<Vec<_>>();
                     discovery_entries.write()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .extend(entries);
@@ -657,7 +662,7 @@ pub(crate) async fn execute(
                     ok: true,
                     value: Some(serde_json::json!({
                         "pending": mcp.pending_namespaces(allowed_tools),
-                        "tools": arrivals.get(offset..).unwrap_or_default(),
+                        "tools": manifest[initial_tool_count..].get(offset..).unwrap_or_default(),
                     })),
                     error: None,
                 });
@@ -678,7 +683,7 @@ pub(crate) async fn execute(
                     }));
                     continue;
                 }
-                if !available.contains(&nested.name) {
+                let Some(&tool_index) = manifest_indices.get(&nested.name) else {
                     let _ = nested.reply.send(BridgeReply {
                         ok: false,
                         value: None,
@@ -688,7 +693,7 @@ pub(crate) async fn execute(
                         )),
                     });
                     continue;
-                }
+                };
 
                 let record_index = calls.len();
                 let nested_started_at = StdInstant::now();
@@ -708,8 +713,6 @@ pub(crate) async fn execute(
                     input: nested.input,
                     arguments_error: None,
                 };
-                tools::coerce_call_for_known_tool(&mut nested_call, &mcp_snapshot, None);
-
                 let authorized = tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => {
@@ -720,20 +723,24 @@ pub(crate) async fn execute(
                         stop_runtime(&runtime_stopped, &mut stop_sender);
                         break Err(ScriptFailure::Timeout);
                     }
-                    result = tools::authorize(
-                        &nested_call,
-                        root,
-                        permissions,
-                        interaction,
-                        &mut local_grants,
-                        cancellation,
-                        reviewer,
-                    ) => result,
+                    result = async {
+                        tools::prepare_call_with_schema(&mut nested_call, &manifest[tool_index].input_schema)
+                            .map_err(|error| format!("tool argument error: {error:#}"))?;
+                        tools::authorize(
+                            &nested_call,
+                            root,
+                            permissions,
+                            interaction,
+                            &mut local_grants,
+                            cancellation,
+                            reviewer,
+                        ).await.map_err(|error| format!("tool permission error: {error:#}"))
+                    } => result,
                 };
                 let authorized = match authorized {
                     Ok(authorized) => authorized,
                     Err(error) => {
-                        let result = ToolResult::text(format!("tool permission error: {error:#}"), true);
+                        let result = ToolResult::text(error, true);
                         let reply = finish_nested_result(
                             &mut calls[record_index],
                             result,

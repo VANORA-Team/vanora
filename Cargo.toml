@@ -54,6 +54,9 @@ ignore = "=0.4.33"
 libc = "=0.2.191"
 log = "=0.4.35"
 regex = "=1.13.1"
+# Tool contracts use composed JSON Schema, including MCP references. Resolve
+# self-contained schemas without a network/file retriever or another TLS stack.
+jsonschema = { version = "=0.61.2", default-features = false }
 rustix = { version = "=1.1.6", features = ["process"] }
 wayland-client = "=0.31.15"
 wayland-protocols = { version = "=0.32.13", features = ["client", "unstable"] }

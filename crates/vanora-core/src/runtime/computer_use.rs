@@ -372,7 +372,7 @@ impl DesktopTool {
 
     pub(crate) fn definition(&self, export: bool) -> ToolSpec {
         definition(
-            self.environments.keys().map(String::as_str).collect(),
+            Some(self.environments.keys().map(String::as_str).collect()),
             self.personal.is_some(),
             export,
             self.environments
@@ -1303,8 +1303,14 @@ pub(crate) fn recorded_call(call: &ToolCall) -> (Value, Option<String>) {
     }
 }
 
+/// A syntactically valid request can still target a forbidden desktop. Retain
+/// that distinction so the desktop authorization path can report the denial.
+pub(crate) fn validation_schema() -> Value {
+    definition(None, true, true, true).input_schema
+}
+
 fn definition(
-    environments: Vec<&str>,
+    environments: Option<Vec<&str>>,
     personal: bool,
     export: bool,
     clipboard_write: bool,
@@ -1327,8 +1333,10 @@ fn definition(
     let point = json!({"type":"object","properties":pointer,"required":["x","y"],"additionalProperties":false});
     let frame = json!({"type":"string","description":"ID of the screenshot providing the coordinate space."});
     let mut sources = Vec::new();
-    if !environments.is_empty() {
-        sources.push(json!({"type":"object","properties":{"kind":{"const":"test_desktop"},"environmentId":{"enum":environments}},"required":["kind","environmentId"],"additionalProperties":false}));
+    if environments.as_ref().is_none_or(|names| !names.is_empty()) {
+        let environment_id =
+            environments.map_or_else(|| json!({"type":"string"}), |names| json!({"enum":names}));
+        sources.push(json!({"type":"object","properties":{"kind":{"const":"test_desktop"},"environmentId":environment_id},"required":["kind","environmentId"],"additionalProperties":false}));
     }
     if personal {
         sources.push(json!({"type":"object","properties":{"kind":{"const":"user_selected"}},"required":["kind"],"additionalProperties":false}));

@@ -1,6 +1,11 @@
 //! Execution and result ordering for independent calls in a tool batch.
 
-use std::{collections::HashSet, path::Path, sync::Arc, time::Instant};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+    time::Instant,
+};
 
 use anyhow::{Context, Result};
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -10,7 +15,7 @@ use crate::runtime::{
     AgentEvent, AgentQueueHandle, CancellationToken, InteractionClient, ToolCommandExecutor,
     ToolWorkspace,
     mcp::McpClientManager,
-    model::{Message, ToolCall},
+    model::{Message, ToolCall, ToolSpec},
     permissions::{AutoReviewer, SessionPermissions},
     plugins::{PluginActions, PluginManager},
     queue::SteeringSignal,
@@ -25,6 +30,7 @@ use super::{
 enum PreparedParallelCall {
     Error {
         message: String,
+        details: Option<Value>,
         run_tool_result_hook: bool,
     },
     Ready(Box<tools::AuthorizedCall>),
@@ -38,6 +44,8 @@ enum PreparedParallelCall {
 pub(super) async fn execute_parallel_tool_batch<P, F>(
     calls: &[ToolCall],
     request_tool_names: &HashSet<String>,
+    request_specs: &[&ToolSpec],
+    rejections: HashMap<usize, Value>,
     tool_dir: &Path,
     tool_workspace: &ToolWorkspace,
     command_executor: &Arc<dyn ToolCommandExecutor>,
@@ -67,13 +75,15 @@ where
         .iter()
         .cloned()
         .map(|mut call| {
-            tools::coerce_call_for_known_tool(&mut call, mcp, None);
+            if !request_specs.iter().any(|spec| spec.name == call.name) {
+                tools::coerce_call_for_known_tool(&mut call, mcp, None);
+            }
             call
         })
         .collect::<Vec<_>>();
     let mut effective_calls = Vec::with_capacity(calls.len());
     let mut prepared = Vec::with_capacity(calls.len());
-    for call in &calls {
+    for (index, call) in calls.iter().enumerate() {
         sink(AgentEvent::ToolCallStart {
             id: call.id.clone(),
             name: call.name.clone(),
@@ -84,6 +94,7 @@ where
             effective_calls.push(call.clone());
             prepared.push(PreparedParallelCall::Error {
                 message: tools::STEERED_BEFORE_DISPATCH.to_owned(),
+                details: None,
                 run_tool_result_hook: false,
             });
             continue;
@@ -97,6 +108,7 @@ where
             effective_calls.push(call.clone());
             prepared.push(PreparedParallelCall::Error {
                 message: error,
+                details: rejections.get(&index).cloned(),
                 run_tool_result_hook: false,
             });
             continue;
@@ -123,19 +135,43 @@ where
                                     .reason
                                     .unwrap_or_else(|| "blocked by plugin".to_owned())
                             ),
+                            details: None,
                             run_tool_result_hook: true,
                         });
                         continue;
                     }
                     if let Some(input) = decision.input {
                         effective_call.input = input;
-                        tools::coerce_call_for_known_tool(&mut effective_call, mcp, Some(plugins));
+                        if let Some(spec) = request_specs.iter().find(|spec| spec.name == call.name)
+                        {
+                            if let Err(error) = tools::prepare_call_with_schema(
+                                &mut effective_call,
+                                &spec.input_schema,
+                            ) {
+                                let result =
+                                    tools::argument_validation_result(&effective_call.name, error);
+                                effective_calls.push(effective_call);
+                                prepared.push(PreparedParallelCall::Error {
+                                    message: result.content,
+                                    details: result.details,
+                                    run_tool_result_hook: true,
+                                });
+                                continue;
+                            }
+                        } else {
+                            tools::coerce_call_for_known_tool(
+                                &mut effective_call,
+                                mcp,
+                                Some(plugins),
+                            );
+                        }
                     }
                 }
                 Err(error) => {
                     effective_calls.push(effective_call);
                     prepared.push(PreparedParallelCall::Error {
                         message: format!("tool call blocked: {error:#}"),
+                        details: None,
                         run_tool_result_hook: true,
                     });
                     continue;
@@ -152,6 +188,7 @@ where
             Ok(None) => PreparedParallelCall::NeedsApproval,
             Err(error) => PreparedParallelCall::Error {
                 message: format!("tool permission error: {error:#}"),
+                details: None,
                 run_tool_result_hook: true,
             },
         };
@@ -171,10 +208,12 @@ where
             let authorization = match prepared {
                 PreparedParallelCall::Error {
                     message,
+                    details,
                     run_tool_result_hook,
                 } => {
-                    let result =
-                        tools::finalize_tool_result(tools::ToolResult::text(message, true));
+                    let mut result = tools::ToolResult::text(message, true);
+                    result.details = details;
+                    let result = tools::finalize_tool_result(result);
                     return (index, result, None, run_tool_result_hook);
                 }
                 PreparedParallelCall::Ready(authorized) => {

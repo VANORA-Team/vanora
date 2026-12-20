@@ -566,6 +566,128 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    // Unknown fields must not silently change a call's meaning, and a conditional
+    // schema must reject an incomplete assignment before the target handles it.
+    // Both the ordinary function-call path and the deferred bridge must accept
+    // the same lossless argument coercions.
+    #[tokio::test]
+    async fn model_tool_arguments_follow_the_discovered_contract() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(directory.path().join("note.txt"), "first\nsecond\n")?;
+        std::fs::write(directory.path().join("other.txt"), "other\n")?;
+        let (mut session, _) = tool_session(
+            directory.path(),
+            ToolExecutionMode::Parallel,
+            vec![
+                call_tool(
+                    "search",
+                    "tool_search",
+                    json!({"query":"select:ls,agent,workflow"}),
+                ),
+                call_tool(
+                    "misspelled",
+                    "tool_call",
+                    json!({"name":"ls","arguments":{"path":".","limt":1}}),
+                ),
+                call_tool(
+                    "mixed_modes",
+                    "tool_call",
+                    json!({"name":"agent","arguments":{
+                        "agent":"explorer", "task":"Inspect", "tasks":[]
+                    }}),
+                ),
+                call_tool(
+                    "unknown_nested",
+                    "tool_call",
+                    json!({"name":"agent","arguments":{
+                        "tasks":[{"agent":"explorer","task":"Inspect","activeForm":"Inspecting"}]
+                    }}),
+                ),
+                call_tool(
+                    "ls_corrected",
+                    "tool_call",
+                    json!({"name":"ls","arguments":{"path":".","limit":"1"}}),
+                ),
+                call_tool(
+                    "read_wrong",
+                    "read",
+                    json!({"path":"note.txt","offest":2,"limit":1}),
+                ),
+                call_tool(
+                    "read_corrected",
+                    "read",
+                    json!({"path":"note.txt","offset":"2","limit":1}),
+                ),
+                call_tool(
+                    "delegate",
+                    "tool_call",
+                    json!({"name":"agent","arguments":{
+                        "agent":"explorer","task":"Report","background":"false","isolation":"direct"
+                    }}),
+                ),
+                completion(json!({"content":"child result"})),
+                call_tool(
+                    "legacy_workflow",
+                    "tool_call",
+                    json!({"name":"workflow","arguments":{"code":"return 'legacy workflow';","yield_time_ms":120000}}),
+                ),
+                completion(json!({"content":"Done"})),
+            ],
+        )?;
+        let mut results = std::collections::HashMap::new();
+        session
+            .prompt("Inspect the fixture".into(), &mut |event| {
+                if let AgentEvent::ToolCallEnd {
+                    id,
+                    is_error,
+                    content,
+                    details,
+                    ..
+                } = event
+                {
+                    results.insert(id, (is_error, content, details));
+                }
+                Ok(())
+            })
+            .await?;
+        for id in ["misspelled", "mixed_modes", "unknown_nested"] {
+            let (is_error, content, details) = &results[id];
+            assert!(*is_error, "{id} accepted: {content}");
+            let details = details.as_ref().context("missing validation details")?;
+            assert_eq!(details["errorCode"], "schema_mismatch", "{id}: {content}");
+            assert_eq!(details["execution"], "not_started");
+            assert!(content.contains("arguments"), "{content}");
+        }
+        assert!(results["read_wrong"].0, "unknown read parameter accepted");
+        assert!(
+            !results["read_corrected"].0,
+            "{}",
+            results["read_corrected"].1
+        );
+        assert!(results["read_corrected"].1.starts_with("second"));
+        assert!(!results["ls_corrected"].0, "{}", results["ls_corrected"].1);
+        assert!(
+            results["ls_corrected"]
+                .1
+                .contains("1 entries limit reached")
+        );
+        assert!(!results["delegate"].0, "{}", results["delegate"].1);
+        assert!(
+            !results["legacy_workflow"].0,
+            "{}",
+            results["legacy_workflow"].1
+        );
+        assert!(results["legacy_workflow"].1.contains("legacy workflow"));
+        let runs = session.subagent_runs();
+        assert_eq!(
+            runs.len(),
+            1,
+            "invalid assignments must not launch children"
+        );
+        assert_eq!(runs[0].steps[0].output.as_deref(), Some("child result"));
+        Ok(())
+    }
+
     // The first request needs a way to start a board without any peers. Loading
     // the tools for its execution must keep the original instructions in place.
     #[tokio::test]

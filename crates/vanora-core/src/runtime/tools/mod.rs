@@ -98,6 +98,85 @@ pub(crate) use self::session_search::SESSION_SEARCH_TOOL_NAME;
 /// The native Codex-compatible multi-file patch tool.
 pub const APPLY_PATCH_TOOL_NAME: &str = "apply_patch";
 
+/// Prepare the execution projection using the contract exposed to the caller.
+/// Coercion is shared with direct invocation, and validation must finish before
+/// authorization, plugin dispatch or any external request can act on the input.
+pub(crate) fn prepare_call_with_schema(call: &mut ToolCall, schema: &Value) -> Result<()> {
+    let mut input = call.input.clone();
+    // Older workflow invocations used `code`. Keep the saved call shape usable
+    // through the canonical `script` contract, while rejecting ambiguous pairs.
+    if call.name == "workflow"
+        && let Some(fields) = input.as_object_mut()
+        && !fields.contains_key("script")
+        && let Some(code) = fields.remove("code")
+    {
+        fields.insert("script".into(), code);
+    }
+    // Permission-dependent declarations also guide the model away from
+    // unavailable resources. The policy checks still own decisions about
+    // well-formed requests for these resources, including their error codes.
+    let validation_schema = match call.name.as_str() {
+        "bash" | REQUEST_PERMISSIONS => {
+            if call.name == "bash" {
+                schema_coerce::omit_empty_sandbox_options(&mut input);
+            }
+            std::borrow::Cow::Owned(crate::runtime::sandbox::resources::validation_schema(
+                &call.name, schema,
+            ))
+        }
+        crate::runtime::computer_use::TOOL_NAME => {
+            std::borrow::Cow::Owned(crate::runtime::computer_use::validation_schema())
+        }
+        _ => std::borrow::Cow::Borrowed(schema),
+    };
+    call.input = prepare_tool_arguments(&validation_schema, &input)?;
+    Ok(())
+}
+
+pub(crate) fn prepare_tool_arguments(schema: &Value, input: &Value) -> Result<Value> {
+    let coerced = coerce_tool_arguments(schema, input);
+    match crate::runtime::schema::validate(&coerced, schema, "arguments") {
+        Ok(()) => Ok(coerced),
+        Err(_)
+            if coerced != *input
+                && crate::runtime::schema::validate(input, schema, "arguments").is_ok() =>
+        {
+            Ok(input.clone())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn argument_validation_details(name: &str) -> Value {
+    json!({"errorCode":"schema_mismatch", "execution":"not_started", "target":name, "stage":"validation"})
+}
+
+pub(crate) fn argument_validation_result(name: &str, error: anyhow::Error) -> ToolResult {
+    let mut result = ToolResult::text(
+        format!("Invalid arguments for {name}: {error}. Target not executed."),
+        true,
+    );
+    result.details = Some(argument_validation_details(name));
+    result
+}
+
+/// Tool calls from plugin actions have no model request catalog. Use the same
+/// registry and permission-dependent shell declaration that a model would see.
+pub(crate) fn prepare_plugin_call(
+    call: &mut ToolCall,
+    mcp: &McpClientManager,
+    permissions: &SessionPermissions,
+    interactive: bool,
+) -> Result<()> {
+    let mut spec = definitions()
+        .into_iter()
+        .chain(mcp.definitions().iter().cloned())
+        .find(|spec| spec.name == call.name)
+        .with_context(|| format!("tool {:?} has no declared input schema", call.name))?;
+    permissions.apply_sandbox_tools(std::slice::from_mut(&mut spec), interactive);
+    prepare_call_with_schema(call, &spec.input_schema)
+}
+
 pub(crate) fn coerce_call_for_known_tool(
     call: &mut ToolCall,
     mcp: &McpClientManager,
@@ -109,34 +188,42 @@ pub(crate) fn coerce_call_for_known_tool(
     if call.name == "bash" {
         schema_coerce::omit_empty_sandbox_options(&mut call.input);
     }
-    let schema = if call.name == SESSION_SEARCH_TOOL_NAME {
+    if let Some(schema) = registered_input_schema(&call.name, mcp, plugins) {
+        call.input = coerce_tool_arguments(&schema, &call.input);
+    }
+}
+
+/// Find the contract for an invocation without a request-specific tool list.
+pub(crate) fn registered_input_schema(
+    name: &str,
+    mcp: &McpClientManager,
+    plugins: Option<&PluginManager>,
+) -> Option<Value> {
+    if name == SESSION_SEARCH_TOOL_NAME {
         Some(session_search::definition().input_schema)
-    } else if call.name == html_preview::TOOL_NAME {
+    } else if name == html_preview::TOOL_NAME {
         Some(html_preview::tool_spec().input_schema)
-    } else if call.name == host_coordination::TOOL_NAME {
+    } else if name == host_coordination::TOOL_NAME {
         Some(host_coordination::definition().input_schema)
     } else {
         definitions()
             .into_iter()
-            .find(|tool| tool.name == call.name)
+            .find(|tool| tool.name == name)
             .map(|tool| tool.input_schema)
             .or_else(|| {
                 mcp.definitions()
                     .iter()
-                    .find(|tool| tool.name == call.name)
+                    .find(|tool| tool.name == name)
                     .map(|tool| tool.input_schema.clone())
             })
             .or_else(|| {
                 plugins.and_then(|plugins| {
                     plugins
                         .tools()
-                        .find(|tool| tool.name == call.name)
+                        .find(|tool| tool.name == name)
                         .map(|tool| tool.parameters.clone())
                 })
             })
-    };
-    if let Some(schema) = schema {
-        call.input = coerce_tool_arguments(&schema, &call.input);
     }
 }
 
@@ -264,6 +351,8 @@ fn limit_output_with_details(output: String) -> (String, Option<Value>) {
 #[allow(clippy::too_many_arguments)]
 pub(crate) struct ToolExecuteContext<'a, 'publisher, PG, PT, PP, EE, PC> {
     pub call: &'a ToolCall,
+    /// The schema that was visible in the model request (or discovery result).
+    pub input_schema: Option<&'a Value>,
     pub root: &'a Path,
     pub workspace: &'a ToolWorkspace,
     pub command_executor: &'a Arc<dyn ToolCommandExecutor>,
@@ -312,6 +401,7 @@ where
 {
     let ToolExecuteContext {
         call,
+        input_schema,
         root,
         workspace,
         command_executor,
@@ -374,7 +464,13 @@ where
     }
 
     let mut call = call.clone();
-    coerce_call_for_known_tool(&mut call, mcp, plugins);
+    if let Some(schema) = input_schema {
+        if let Err(error) = prepare_call_with_schema(&mut call, schema) {
+            return argument_validation_result(&call.name, error);
+        }
+    } else {
+        coerce_call_for_known_tool(&mut call, mcp, plugins);
+    }
 
     let is_known_tool = (codex_clock && call.name == crate::runtime::agent::persistent::CLOCK_TOOL)
         || (call.name == host_coordination::TOOL_NAME
@@ -421,7 +517,13 @@ where
                 }
                 if let Some(input) = decision.input {
                     call.input = input;
-                    coerce_call_for_known_tool(&mut call, mcp, Some(plugins));
+                    if let Some(schema) = input_schema {
+                        if let Err(error) = prepare_call_with_schema(&mut call, schema) {
+                            return argument_validation_result(&call.name, error);
+                        }
+                    } else {
+                        coerce_call_for_known_tool(&mut call, mcp, Some(plugins));
+                    }
                 }
             }
             Err(error) => {

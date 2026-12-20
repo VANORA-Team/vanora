@@ -1310,9 +1310,10 @@ async fn run_prompt_body(
             .iter()
             .map(|tool| tool.name.clone())
             .collect::<HashSet<_>>();
-        let local_discovery = request_tool_names
-            .contains("tool_call")
-            .then(|| deferred_tools::Discovery::from_messages(&context_messages));
+        let local_discovery = request_tool_names.contains("tool_call").then(|| {
+            deferred_tools::Discovery::from_messages(&context_messages)
+                .with_json_string_arguments(provider.tool_call_uses_json_string())
+        });
         // The request's context is complete here: the frontends show it before the response
         // starts, and the response streams onto it.
         let context_window = provider.context_window();
@@ -2543,6 +2544,12 @@ async fn run_prompt_body(
                 if local_discovery.is_some() && !request_tool_names.contains(&call.name) {
                     call.arguments_error =
                         Some("Use tool_search and tool_call for deferred tools".into());
+                } else if call.arguments_error.is_none()
+                    && let Some(spec) = tool_specs.iter().find(|spec| spec.name == call.name)
+                    && let Err(error) = tools::prepare_call_with_schema(call, &spec.input_schema)
+                {
+                    rejections.insert(index, tools::argument_validation_details(&spec.name));
+                    call.arguments_error = Some(format!("{error}. Target not executed."));
                 }
                 continue;
             }
@@ -2709,9 +2716,15 @@ async fn run_prompt_body(
                     .unwrap_or_else(std::sync::PoisonError::into_inner))(event)
             };
             let mut batch_emit = emit;
+            let input_specs = tool_specs
+                .iter()
+                .chain(&catalog.deferred)
+                .collect::<Vec<_>>();
             let batch = execute_parallel_tool_batch(
                 &tool_calls,
                 &executable,
+                &input_specs,
+                rejections,
                 tool_dir,
                 tool_workspace,
                 command_executor,
@@ -2856,12 +2869,12 @@ async fn run_prompt_body(
                 }
 
                 if let Some(content) = call.arguments_error_message() {
-                    let content = if is_private_tool(&call.name) {
+                    let details = rejections.remove(&index);
+                    let content = if is_private_tool(&call.name) && details.is_none() {
                         format!("Invalid arguments for {}.", call.name)
                     } else {
                         content
                     };
-                    let details = rejections.remove(&index);
                     sink(AgentEvent::ToolCallEnd {
                         id: call.id.clone(),
                         name: call.name.clone(),
@@ -3312,6 +3325,11 @@ async fn run_prompt_body(
                     // Keep the combined tool future off the worker's already deep prompt stack.
                     let mut tool_execution = Box::pin(tools::execute(tools::ToolExecuteContext {
                         call,
+                        input_schema: tool_specs
+                            .iter()
+                            .chain(&catalog.deferred)
+                            .find(|spec| spec.name == call.name)
+                            .map(|spec| &spec.input_schema),
                         root: tool_dir,
                         workspace: tool_workspace,
                         command_executor,

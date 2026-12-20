@@ -30,6 +30,7 @@ if-addrs.workspace = true
 ignore.workspace = true
 image.workspace = true
 indexmap.workspace = true
+jsonschema.workspace = true
 log.workspace = true
 mdns-sd = { workspace = true, features = ["async"] }
 portable-pty.workspace = true
