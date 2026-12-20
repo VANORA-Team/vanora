@@ -153,6 +153,10 @@ and foreground (`background: false`) runs persist atomically under
 - `history/<task_id>.jsonl`: owner-readable append log (rewritten from the
   bounded in-memory history once past 4 MB and on completion).
 
+`agent` returns a background task ID once it is registered. The child starts
+after the initial save, so an abrupt exit before that save can lose queued
+work. If a resume reports that the task store is busy, retry the same resume.
+
 In memory, each agent keeps up to 400 history entries (~768 KB): messages/replies
 capped at 16,000 chars, tool results at 12,000 chars (head + tail), and tool
 argument strings at 8,000 chars.

@@ -2739,6 +2739,17 @@ async fn run_subagents(
                 .transpose()?;
             (registration, None)
         };
+    let registration = if let Some(mut registration) = registration {
+        Some(
+            tokio::task::spawn_blocking(move || {
+                registration.persist_start();
+                registration
+            })
+            .await?,
+        )
+    } else {
+        None
+    };
     let run_cancellation = registration.as_ref().map_or_else(
         || cancellation.clone(),
         |registration| registration.cancellation.clone(),
@@ -2793,14 +2804,12 @@ async fn run_subagents(
         }
         Err(error) => Err(error.into()),
     };
-    let was_cancelled = run_cancellation.is_cancelled();
-    let settled = if let Some(registration) = &registration {
-        let run = &registration.run;
-        let snapshot = match &result {
-            Ok((output, any_error, _)) => run.settle(
-                if was_cancelled {
-                    BackgroundSubagentStatus::Cancelled
-                } else if *any_error {
+    let (settled, was_cancelled) = if let Some(registration) = &registration {
+        let run = registration.run.clone();
+        let cancellation = run_cancellation.clone();
+        let (status, output, error) = match &result {
+            Ok((output, any_error, _)) => (
+                if *any_error {
                     BackgroundSubagentStatus::Failed
                 } else {
                     BackgroundSubagentStatus::Completed
@@ -2812,22 +2821,28 @@ async fn run_subagents(
                     None
                 },
             ),
-            Err(error) => run.settle(
-                if was_cancelled {
-                    BackgroundSubagentStatus::Cancelled
-                } else {
-                    BackgroundSubagentStatus::Failed
-                },
+            Err(error) => (
+                BackgroundSubagentStatus::Failed,
                 None,
                 Some(format!("{error:#}")),
             ),
         };
+        let (snapshot, cancelled) = tokio::task::spawn_blocking(move || {
+            let cancelled = cancellation.is_cancelled();
+            let status = if cancelled {
+                BackgroundSubagentStatus::Cancelled
+            } else {
+                status
+            };
+            (run.settle(status, output, error), cancelled)
+        })
+        .await?;
         // The run is over; this also ends the task that forwarded the turn's
         // cancellation to it.
         run_cancellation.cancel();
-        Some(snapshot)
+        (Some(snapshot), cancelled)
     } else {
-        None
+        (None, false)
     };
     if was_cancelled && let Some(snapshot) = &settled {
         let task_id = snapshot.task_id.clone();

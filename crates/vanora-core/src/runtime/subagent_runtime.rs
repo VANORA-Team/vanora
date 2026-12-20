@@ -736,8 +736,27 @@ struct StoreFileLock {
 
 impl StoreFileLock {
     fn acquire(store_path: &Path) -> Option<Self> {
-        let parent = store_path.parent()?;
-        create_private_dir(parent, "background subagent task store").ok()?;
+        let file = Self::open(store_path).ok()?;
+        fs2::FileExt::lock_exclusive(&file).ok()?;
+        Some(Self { _file: file })
+    }
+
+    fn try_acquire(store_path: &Path) -> Result<Self> {
+        let file = Self::open(store_path)?;
+        match fs2::FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                bail!("subagent task store is busy; retry the resume")
+            }
+            Err(error) => Err(error).context("could not lock subagent task store"),
+        }
+    }
+
+    fn open(store_path: &Path) -> Result<std::fs::File> {
+        let parent = store_path
+            .parent()
+            .context("missing subagent task store directory")?;
+        create_private_dir(parent, "background subagent task store")?;
         let mut lock_name = store_path.as_os_str().to_os_string();
         lock_name.push(".lock");
         let lock_path = PathBuf::from(lock_name);
@@ -748,9 +767,9 @@ impl StoreFileLock {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let file = options.open(&lock_path).ok()?;
-        fs2::FileExt::lock_exclusive(&file).ok()?;
-        Some(Self { _file: file })
+        options
+            .open(lock_path)
+            .context("could not open subagent task store lock")
     }
 }
 
@@ -789,8 +808,8 @@ fn read_persisted_records(path: &Path) -> BTreeMap<String, PersistedBackgroundSu
     records
 }
 
-/// In-memory mirror of the on-disk task store. The mutex serializes task
-/// starts, terminal updates, and file writes within one manager.
+/// In-memory mirror of the on-disk task store. The file lock serializes writes;
+/// readers of the mirror can continue using it while a write is in progress.
 struct BackgroundSubagentPersistence {
     path: PathBuf,
     records: Mutex<BTreeMap<String, PersistedBackgroundSubagentTask>>,
@@ -834,15 +853,34 @@ impl BackgroundSubagentPersistence {
     }
 
     fn upsert(&self, record: PersistedBackgroundSubagentTask) {
-        let _file_lock = StoreFileLock::acquire(&self.path);
-        let mut records = lock(&self.records);
-        if self.path.exists() {
-            *records = read_persisted_records(&self.path);
-        }
-        records.insert(record.task_id.clone(), record);
+        self.edit_records(|records| {
+            records.insert(record.task_id.clone(), record);
+        });
+    }
+
+    fn edit_records(
+        &self,
+        edit: impl FnOnce(&mut BTreeMap<String, PersistedBackgroundSubagentTask>),
+    ) {
+        let Some(_file_lock) = StoreFileLock::acquire(&self.path) else {
+            log::warn!(
+                "vanora: could not lock background subagent task store {}",
+                self.path.display()
+            );
+            let mut records = lock(&self.records);
+            edit(&mut records);
+            prune_persisted_records(&mut records);
+            return;
+        };
+        let mut records = if self.path.exists() {
+            read_persisted_records(&self.path)
+        } else {
+            lock(&self.records).clone()
+        };
+        edit(&mut records);
         let pruned = prune_persisted_records(&mut records);
         self.persist(&records);
-        drop(records);
+        *lock(&self.records) = records;
         self.remove_histories(&pruned);
     }
 
@@ -954,8 +992,9 @@ impl BackgroundSubagentPersistence {
     // Two windows can both have loaded the same terminal snapshot. Claim it
     // under the store lock before changing any in-memory controls or history.
     fn claim(&self, prior: &BackgroundSubagentSnapshot, exclusive: bool) -> Result<()> {
-        let _file_lock =
-            StoreFileLock::acquire(&self.path).context("could not lock subagent store")?;
+        // A resume must claim the saved run before acknowledging it. Report
+        // contention to the caller without waiting while holding the registry.
+        let _file_lock = StoreFileLock::try_acquire(&self.path)?;
         let mut records = read_persisted_records(&self.path);
         if exclusive && records.values().any(|other| !other.status.is_terminal()) {
             bail!("another worker may still be writing in this workspace");
@@ -988,34 +1027,24 @@ impl BackgroundSubagentPersistence {
     }
 
     fn settle(&self, task_id: &str, snapshot: &BackgroundSubagentSnapshot, ended_at_ms: u64) {
-        let _file_lock = StoreFileLock::acquire(&self.path);
-        let mut records = lock(&self.records);
-        let existing = records.get(task_id).cloned();
-        if self.path.exists() {
-            *records = read_persisted_records(&self.path);
-        }
-        if !records.contains_key(task_id)
-            && let Some(record) = existing
-        {
-            records.insert(task_id.to_owned(), record);
-        }
-        let Some(record) = records.get_mut(task_id) else {
-            return;
-        };
-        record.status = snapshot.status;
-        record.ended_at_ms = Some(ended_at_ms);
-        record.result = snapshot
-            .output
-            .as_deref()
-            .map(|output| truncate_persisted_text(output, MAX_PERSISTED_SUBAGENT_RESULT_CHARS));
-        record.error = snapshot
-            .error
-            .as_deref()
-            .map(|error| truncate_persisted_text(error, MAX_PERSISTED_SUBAGENT_RESULT_CHARS));
-        let pruned = prune_persisted_records(&mut records);
-        self.persist(&records);
-        drop(records);
-        self.remove_histories(&pruned);
+        let prior = lock(&self.records).get(task_id).cloned();
+        self.edit_records(|records| {
+            if !records.contains_key(task_id)
+                && let Some(record) = prior
+            {
+                records.insert(task_id.to_owned(), record);
+            }
+            if let Some(record) = records.get_mut(task_id) {
+                record.status = snapshot.status;
+                record.ended_at_ms = Some(ended_at_ms);
+                record.result = snapshot.output.as_deref().map(|output| {
+                    truncate_persisted_text(output, MAX_PERSISTED_SUBAGENT_RESULT_CHARS)
+                });
+                record.error = snapshot.error.as_deref().map(|error| {
+                    truncate_persisted_text(error, MAX_PERSISTED_SUBAGENT_RESULT_CHARS)
+                });
+            }
+        });
     }
 
     fn persist(&self, records: &BTreeMap<String, PersistedBackgroundSubagentTask>) {
@@ -1473,6 +1502,8 @@ struct BackgroundSubagentTask {
     children: Vec<Option<std::sync::Arc<ChildControl>>>,
     /// A batch report can describe an earlier attempt after a member retries.
     batch_result_superseded: bool,
+    /// The final attempt chose its outcome and is saving it before publishing it.
+    settling: bool,
     /// What each agent of a run this process started did. A run restored
     /// after a restart reads this lazily from its journal.
     histories: Option<StepHistories>,
@@ -1682,6 +1713,9 @@ impl RunRegistry {
             let task = tasks
                 .get(task_id)
                 .with_context(|| format!("background subagent task {task_id:?} was not found"))?;
+            if task.settling {
+                return task.state.borrow().clone().into_subagent(child);
+            }
             let saved = task.stop_steps(
                 child,
                 SubagentStepStatus::Cancelled,
@@ -1804,7 +1838,7 @@ impl RunHandle {
         output: Option<String>,
         error: Option<String>,
     ) -> BackgroundSubagentSnapshot {
-        let snapshot = {
+        let (snapshot, finished) = {
             let mut tasks = lock(&self.registry.tasks);
             let task = tasks.get_mut(&self.task_id);
             let mut snapshot = self.state.borrow().clone();
@@ -1883,6 +1917,7 @@ impl RunHandle {
                     }
                 }
                 active = task.inbox.is_some() || task.children.iter().any(Option::is_some);
+                task.settling = !active;
                 superseded = task.batch_result_superseded;
             }
             if !active {
@@ -1924,16 +1959,26 @@ impl RunHandle {
                 snapshot.validate_completion();
             }
             self.flush_checkpoint_steps(&snapshot.steps);
-            if !active {
-                self.compact_journal();
-                if let Some(persistence) = &self.persistence {
-                    persistence.settle(&self.task_id, &snapshot, ended);
-                }
+            if active {
+                self.release_threads();
+                self.state.send_replace(snapshot.clone());
             }
+            (snapshot, (!active).then_some(ended))
+        };
+        if let Some(ended) = finished {
+            // A writer in another session can hold the store lock. Keep the
+            // run available to readers and hold off resuming it until saved.
+            self.compact_journal();
+            if let Some(persistence) = &self.persistence {
+                persistence.settle(&self.task_id, &snapshot, ended);
+            }
+            let mut tasks = lock(&self.registry.tasks);
             self.release_threads();
             self.state.send_replace(snapshot.clone());
-            snapshot
-        };
+            if let Some(task) = tasks.get_mut(&self.task_id) {
+                task.settling = false;
+            }
+        }
         self.registry.publish();
         snapshot
             .into_subagent(self.child)
@@ -2462,6 +2507,19 @@ pub(crate) struct RunRegistration {
     pub run: RunHandle,
     pub cancellation: CancellationToken,
     pub inbox: AgentQueueHandle,
+    initial_record: Option<PersistedBackgroundSubagentTask>,
+}
+
+impl RunRegistration {
+    pub(crate) fn persist_start(&mut self) {
+        if let Some(record) = self.initial_record.take()
+            && let Some(persistence) = &self.run.persistence
+        {
+            persistence.upsert(record);
+            // The run can be stopped after registration but before this write.
+            persistence.save_checkpoint(&lock(&self.run.checkpoint));
+        }
+    }
 }
 
 /// Each dispatch keeps the usage destination of its originating session.
@@ -2553,6 +2611,7 @@ impl BackgroundSubagentManager {
                         inbox: None,
                         children: Vec::new(),
                         batch_result_superseded: false,
+                        settling: false,
                         histories: None,
                         journal: None,
                         checkpoint,
@@ -2618,15 +2677,16 @@ impl BackgroundSubagentManager {
         self.runs.subscribe()
     }
 
-    /// Register a run before its executor starts. Background runs are persisted
-    /// and count against the background concurrency cap; foreground runs are
-    /// in-memory only.
+    /// Register and save a run that a test will drive without an executor.
+    #[cfg(test)]
     pub(crate) fn begin_run(
         &self,
         start: BackgroundSubagentStart,
         background: bool,
     ) -> Result<RunRegistration> {
-        self.begin_run_with(start, background, CancellationToken::new())
+        let mut registration = self.register_run(start, background, CancellationToken::new())?;
+        registration.persist_start();
+        Ok(registration)
     }
 
     /// Register a foreground run the current turn waits on. Its cancellation
@@ -2641,7 +2701,8 @@ impl BackgroundSubagentManager {
         turn: &CancellationToken,
     ) -> Result<RunRegistration> {
         let run = self.linked_foreground_token(turn);
-        self.begin_run_with(start, false, run)
+        self.register_run(start, false, run.clone())
+            .inspect_err(|_| run.cancel())
     }
 
     fn linked_foreground_token(&self, turn: &CancellationToken) -> CancellationToken {
@@ -2660,7 +2721,7 @@ impl BackgroundSubagentManager {
         run
     }
 
-    fn begin_run_with(
+    fn register_run(
         &self,
         start: BackgroundSubagentStart,
         background: bool,
@@ -2687,9 +2748,11 @@ impl BackgroundSubagentManager {
             .as_ref()
             .and_then(|persistence| persistence.history_path(&task_id))
             .map(|path| std::sync::Arc::new(HistoryJournal::new(path, histories.clone())));
-        let checkpoint_data =
-            SubagentRunCheckpoint::from_start(task_id.clone(), &start, steps.clone());
-        let checkpoint = std::sync::Arc::new(Mutex::new(checkpoint_data.clone()));
+        let checkpoint = std::sync::Arc::new(Mutex::new(SubagentRunCheckpoint::from_start(
+            task_id.clone(),
+            &start,
+            steps.clone(),
+        )));
         let initial = BackgroundSubagentSnapshot {
             task_id: task_id.clone(),
             parent_session_id: start.parent_session_id.clone(),
@@ -2754,6 +2817,7 @@ impl BackgroundSubagentManager {
                         .map(|_| Some(ChildControl::new(&cancellation)))
                         .collect(),
                     batch_result_superseded: false,
+                    settling: false,
                     histories: Some(histories.clone()),
                     journal: journal.clone(),
                     checkpoint: Some(checkpoint.clone()),
@@ -2761,18 +2825,11 @@ impl BackgroundSubagentManager {
             );
         }
 
-        let live_task_id = if let Some(persistence) = &self.persistence {
+        let initial_record = self.persistence.as_ref().map(|_| {
             register_live_persisted_task(&task_id);
-            persistence.upsert(PersistedBackgroundSubagentTask::from_start(
-                task_id.clone(),
-                start,
-                started_at_ms,
-            ));
-            persistence.save_checkpoint(&checkpoint_data);
-            Some(task_id.clone())
-        } else {
-            None
-        };
+            PersistedBackgroundSubagentTask::from_start(task_id.clone(), start, started_at_ms)
+        });
+        let live_task_id = initial_record.as_ref().map(|record| record.task_id.clone());
         let mut run = RunHandle {
             task_id,
             child: None,
@@ -2791,6 +2848,7 @@ impl BackgroundSubagentManager {
             run,
             cancellation,
             inbox,
+            initial_record,
         })
     }
 
@@ -2878,6 +2936,9 @@ impl BackgroundSubagentManager {
         child: Option<usize>,
         task: Option<&BackgroundSubagentTask>,
     ) -> Result<()> {
+        if task.is_some_and(|task| task.settling) {
+            bail!("subagent {:?} is still saving its result", snapshot.task_id);
+        }
         let (status, reference) = if let Some(index) = child {
             let reference = snapshot.subagent_ref(index);
             let step = snapshot
@@ -2970,6 +3031,7 @@ impl BackgroundSubagentManager {
                         inbox: None,
                         children: Vec::new(),
                         batch_result_superseded: false,
+                        settling: false,
                         histories: restored_histories.clone(),
                         journal: None,
                         checkpoint: Some(std::sync::Arc::new(Mutex::new(checkpoint_data.clone()))),
@@ -3143,6 +3205,7 @@ impl BackgroundSubagentManager {
                 run,
                 cancellation,
                 inbox,
+                initial_record: None,
             },
             checkpoint_data,
         ))
@@ -3173,7 +3236,7 @@ impl BackgroundSubagentManager {
         F: FnOnce(BackgroundSubagentContext) -> Fut + Send + 'static,
         Fut: Future<Output = Result<BackgroundSubagentResult>> + 'static,
     {
-        let begin = || self.begin_run(start, true);
+        let begin = || self.register_run(start, true, CancellationToken::new());
         let registration = match workflow {
             Some(workflow) => workflow.register(begin)?,
             None => begin()?,
@@ -3215,7 +3278,11 @@ impl BackgroundSubagentManager {
         self.spawn_registered_job(registration, move |context| job(context, checkpoint))
     }
 
-    fn spawn_registered_job<F, Fut>(&self, registration: RunRegistration, job: F) -> Result<String>
+    fn spawn_registered_job<F, Fut>(
+        &self,
+        mut registration: RunRegistration,
+        job: F,
+    ) -> Result<String>
     where
         F: FnOnce(BackgroundSubagentContext) -> Fut + Send + 'static,
         Fut: Future<Output = Result<BackgroundSubagentResult>> + 'static,
@@ -3227,16 +3294,21 @@ impl BackgroundSubagentManager {
             .context("background subagents require an active Tokio runtime")?;
         let task_id = registration.run.reference();
         let run_for_task = registration.run.clone();
-        let cancellation = registration.cancellation;
-        let inbox = registration.inbox;
-        let task_cancel = cancellation.clone();
-        let context = BackgroundSubagentContext {
-            cancellation: cancellation.clone(),
-            inbox: inbox.clone(),
-            run: registration.run.clone(),
-        };
+        let task_cancel = registration.cancellation.clone();
         let task_runtime = runtime.clone();
         drop(runtime.spawn_blocking(move || {
+            // The receipt only needs a live registration. Save the initial
+            // record before executing any child work on the blocking worker.
+            registration.persist_start();
+            if task_cancel.is_cancelled() {
+                run_for_task.settle(BackgroundSubagentStatus::Cancelled, None, None);
+                return;
+            }
+            let context = BackgroundSubagentContext {
+                cancellation: registration.cancellation,
+                inbox: registration.inbox,
+                run: registration.run,
+            };
             let execution = task_runtime.block_on(AssertUnwindSafe(job(context)).catch_unwind());
             let (status, output, error) = match execution {
                 Ok(Ok(result)) if task_cancel.is_cancelled() => (
@@ -3493,6 +3565,9 @@ impl BackgroundSubagentManager {
     pub(crate) fn cancel_all(&self) {
         let mut tasks = lock(&self.tasks);
         for task in tasks.values_mut() {
+            if task.settling {
+                continue;
+            }
             // A lost owner already implies interruption on load. Preserve any
             // explicit stops and let the workers persist their final messages.
             let _ = task.stop_steps(None, SubagentStepStatus::Interrupted, None);
@@ -4000,12 +4075,14 @@ mod background_persistence_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn persisted_task_remains_visible_without_a_live_record() {
+    async fn background_launch_returns_while_store_is_locked_and_persists_result() {
         let directory = tempdir().unwrap();
         let path = store_path(directory.path());
-        let manager = BackgroundSubagentManager::with_persistence(path);
-        let task_id = manager
-            .start(
+        let manager = BackgroundSubagentManager::with_persistence(path.clone());
+        let held = StoreFileLock::acquire(&path).unwrap();
+        let launcher = manager.clone();
+        let mut launch = tokio::task::spawn_blocking(move || {
+            launcher.start(
                 test_start(BackgroundSubagentKind::Single, None),
                 move |_| async move {
                     Ok(BackgroundSubagentResult {
@@ -4014,7 +4091,19 @@ mod background_persistence_tests {
                     })
                 },
             )
-            .unwrap();
+        });
+        // The deadline only lets the test release its lock if launch deadlocks.
+        let receipt = tokio::time::timeout(Duration::from_secs(5), &mut launch).await;
+        drop(held);
+        let task_id = match receipt {
+            Ok(result) => result.unwrap().unwrap(),
+            Err(_) => {
+                launch.await.unwrap().unwrap();
+                panic!(
+                    "background launch waited for the task store lock before returning a receipt"
+                );
+            }
+        };
         manager
             .wait(
                 &task_id,
@@ -4029,6 +4118,64 @@ mod background_persistence_tests {
             BackgroundSubagentStatus::Completed
         );
         assert!(manager.runs().iter().any(|run| run.task_id == task_id));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn background_resume_reports_store_contention_and_can_be_retried() {
+        let directory = tempdir().unwrap();
+        let path = store_path(directory.path());
+        let manager = BackgroundSubagentManager::with_persistence(path.clone());
+        let run = manager
+            .begin_run(test_start(BackgroundSubagentKind::Single, None), false)
+            .unwrap()
+            .run;
+        let task_id = run.reference();
+        run.settle(
+            BackgroundSubagentStatus::Completed,
+            Some("first result".to_owned()),
+            None,
+        );
+
+        let job = |_, _| async {
+            Ok(BackgroundSubagentResult {
+                output: "resumed result".to_owned(),
+                is_error: false,
+            })
+        };
+        let held = StoreFileLock::acquire(&path).unwrap();
+        let attempt_manager = manager.clone();
+        let target = task_id.clone();
+        let mut attempt = tokio::task::spawn_blocking(move || {
+            attempt_manager.resume_owned(&target, true, false, None, job)
+        });
+        // Bound a regression so the test can release its lock and join the attempt.
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut attempt).await;
+        drop(held);
+        let error = match result {
+            Ok(result) => result.unwrap().unwrap_err(),
+            Err(_) => {
+                let _ = attempt.await.unwrap();
+                panic!("background resume waited for the task store lock");
+            }
+        };
+        assert!(error.to_string().contains("store is busy"), "{error:#}");
+        assert_eq!(
+            manager.snapshot(&task_id).unwrap().output.as_deref(),
+            Some("first result")
+        );
+
+        assert_eq!(
+            manager
+                .resume_owned(&task_id, true, false, None, job)
+                .unwrap(),
+            task_id
+        );
+        let snapshot = manager
+            .wait(&task_id, &CancellationToken::new(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.output.as_deref(), Some("resumed result"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4561,10 +4708,12 @@ mod background_persistence_tests {
         assert!(manager.snapshot("old-00").is_ok());
         let notify = Arc::new(Notify::new());
         let job_notify = Arc::clone(&notify);
+        let (ready, started) = tokio::sync::oneshot::channel();
         let task_id = manager
             .start(
                 test_start(BackgroundSubagentKind::Single, None),
                 move |_| async move {
+                    ready.send(()).unwrap();
                     job_notify.notified().await;
                     Ok(BackgroundSubagentResult {
                         output: "new task".to_owned(),
@@ -4574,6 +4723,7 @@ mod background_persistence_tests {
             )
             .unwrap();
 
+        started.await.unwrap();
         assert!(manager.snapshot("old-00").is_err());
         assert!(manager.snapshot(&task_id).is_ok());
         let store = read_store(&path);
