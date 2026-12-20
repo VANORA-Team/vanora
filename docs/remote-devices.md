@@ -158,6 +158,17 @@ The body contains `switches` (`enabled` and `relay`), `name`, and `settings`
 (`null` when Relay is off, otherwise `{url,token?}`). Only this computer
 can enable access. Do not persist a static Relay token in the switch file.
 
+## Conversation list
+
+While connected, keep
+[`GET /v2/sessions/events`](server.md#session-list-changes) open on the
+selected route, and open it again after a route change or a reconnect. List
+again when a frame's revision differs from the `listRevision` of your last
+listing, and once after every reconnect. The socket travels like every other
+Core request, over LAN, a direct path or the Relay tunnel, so Relay forwards
+it unread. Unlike task notifications it reaches only connected devices; a
+device lists again when it reconnects.
+
 ## Task notifications
 
 An OAuth Relay host reports two events on its Control WS: a run that

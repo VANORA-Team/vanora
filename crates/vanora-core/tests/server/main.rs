@@ -25,6 +25,7 @@ mod session_archive;
 mod session_defaults;
 mod session_export;
 mod session_history;
+mod session_list;
 mod session_requests;
 mod session_restart;
 mod skills;

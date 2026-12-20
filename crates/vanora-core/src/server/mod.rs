@@ -23,6 +23,7 @@ mod rpc_ledger;
 mod rpc_request_store;
 mod session_export;
 mod session_history;
+mod session_list;
 mod session_requests;
 mod session_search;
 mod session_worker;

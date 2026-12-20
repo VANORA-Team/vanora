@@ -307,6 +307,19 @@ pub(crate) fn authenticate_host(
     }
 }
 
+/// Whether a host principal authenticated earlier may still use host-level
+/// routes: the owner always, a paired device until it is revoked.
+pub(crate) fn host_access_active(
+    grants: &SessionGrantStore,
+    principal: &AuthenticatedPrincipal,
+) -> bool {
+    match principal {
+        AuthenticatedPrincipal::Owner => true,
+        AuthenticatedPrincipal::Paired(id) => matches!(grants.lan_device_active(id), Ok(true)),
+        AuthenticatedPrincipal::Grant { .. } => false,
+    }
+}
+
 pub(crate) fn authorize_rpc_input(
     principal: &AuthenticatedPrincipal,
     record: &RpcInputRecord,

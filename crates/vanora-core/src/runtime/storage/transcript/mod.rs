@@ -720,6 +720,11 @@ pub struct SessionStore {
     /// Parsed snapshots shared by every clone of this store, for readers that
     /// load the same session repeatedly. See [`SessionStore::load_shared`].
     parsed: Arc<Mutex<ParsedSessionCache>>,
+    /// Counts writes that change which sessions a listing reports or what they
+    /// are called, shared by every clone of this store. A Core tells connected
+    /// devices to reload their session list when it moves. See
+    /// [`SessionStore::watch_list`].
+    list_revision: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 /// File identity used to detect appends or atomic inode replacements.
@@ -900,7 +905,34 @@ impl SessionStore {
             sessions_dir: sessions_dir.as_ref().to_path_buf(),
             appended: Arc::new(Mutex::new(HashMap::new())),
             parsed: Arc::new(Mutex::new(ParsedSessionCache::default())),
+            // A random start keeps a revision reported by an earlier process
+            // from matching this one, so a device that reconnects to a
+            // restarted Core always lists again.
+            list_revision: Arc::new(tokio::sync::watch::Sender::new(
+                Uuid::new_v4().as_u64_pair().0,
+            )),
         }
+    }
+
+    /// Watch the session list revision. It moves after this store, or any
+    /// clone of it, creates, imports, renames or deletes a session, and when
+    /// [`SessionStore::note_list_change`] reports a change kept elsewhere.
+    /// Appends do not move it: a listing's message times change with every
+    /// turn, and a device reloads the whole list for each change.
+    pub fn watch_list(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.list_revision.subscribe()
+    }
+
+    /// The current session list revision; see [`SessionStore::watch_list`].
+    pub fn list_revision(&self) -> u64 {
+        *self.list_revision.borrow()
+    }
+
+    /// Record a change to what a session listing reports that this store did
+    /// not write itself, such as a Core archiving or restoring a session.
+    pub fn note_list_change(&self) {
+        self.list_revision
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
     }
 
     /// Return the directory containing session JSONL files.
@@ -1085,6 +1117,7 @@ impl SessionStore {
                 snapshot.push_entry(kind, data);
             }
             self.persist(&snapshot)?;
+            self.note_list_change();
             return Ok(snapshot);
         }
     }
@@ -1103,7 +1136,9 @@ impl SessionStore {
             Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
             Err(source) => return Err(SessionError::io(path, source)),
         }
-        self.persist(snapshot)
+        self.persist(snapshot)?;
+        self.note_list_change();
+        Ok(())
     }
 
     /// Load a session and validate its complete JSONL record sequence.
@@ -1480,6 +1515,7 @@ impl SessionStore {
             Err(source) => return Err(SessionError::io(path, source)),
         }
         self.persist(&snapshot)?;
+        self.note_list_change();
         Ok(snapshot)
     }
 
@@ -1524,6 +1560,9 @@ impl SessionStore {
                 SessionError::io(storage.database, std::io::Error::other(error))
             })?;
         }
+        if result.is_ok() {
+            self.note_list_change();
+        }
         result
     }
 
@@ -1567,6 +1606,7 @@ impl SessionStore {
             .ok_or(SessionError::MetadataNotObject(id))?;
         metadata.insert("name".into(), Value::String(name));
         self.persist_with_on_disk(&snapshot, Some(&on_disk))?;
+        self.note_list_change();
         Ok(None)
     }
 
@@ -1587,6 +1627,7 @@ impl SessionStore {
             return Ok(false);
         }
         self.persist_with_on_disk(&snapshot, Some(&on_disk))?;
+        self.note_list_change();
         Ok(true)
     }
 

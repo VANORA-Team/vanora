@@ -1113,6 +1113,21 @@ pub struct ProjectPluginTrustUpdate {
     pub trusted: bool,
 }
 
+/// WebSocket subprotocol of `GET /v2/sessions/events`.
+pub const SESSION_LIST_SUBPROTOCOL: &str = "vanora.sessions.v1";
+
+/// A frame of `GET /v2/sessions/events`. It names no session: a device lists
+/// its sessions again over HTTP when the revision differs from the
+/// `listRevision` its last listing reported.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionListEvent {
+    /// Sent when the socket opens and after a session is created, imported,
+    /// renamed, archived, restored or deleted. The revision is opaque: compare
+    /// it for equality only.
+    SessionsChanged { revision: String },
+}
+
 /// Persisted session metadata for a server's session-list response.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

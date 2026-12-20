@@ -27,7 +27,7 @@ use tokio::{
 
 use crate::server::{
     ServerState,
-    access::{AuthenticatedPrincipal, authenticate_host},
+    access::{AuthenticatedPrincipal, authenticate_host, host_access_active},
     grants::SessionGrantStore,
 };
 
@@ -126,14 +126,6 @@ async fn connection(mut socket: WebSocket, state: ServerState, principal: Authen
         let _ = send(&mut socket, event).await;
     }
     let _ = timeout(WRITE_TIMEOUT, socket.send(Message::Close(None))).await;
-}
-
-fn host_access_active(grants: &SessionGrantStore, principal: &AuthenticatedPrincipal) -> bool {
-    match principal {
-        AuthenticatedPrincipal::Owner => true,
-        AuthenticatedPrincipal::Paired(id) => matches!(grants.lan_device_active(id), Ok(true)),
-        AuthenticatedPrincipal::Grant { .. } => false,
-    }
 }
 
 enum Interaction {

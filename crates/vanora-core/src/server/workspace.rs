@@ -170,6 +170,7 @@ pub(crate) async fn list_sessions(
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     let principal = authenticate_host(&headers, &state)?;
+    let list_revision = state.sessions.store.list_revision().to_string();
     let mut summaries = blocking(move || {
         let path = canonical_directory(Path::new(&query.path))?;
         state
@@ -190,6 +191,7 @@ pub(crate) async fn list_sessions(
         "protocolVersion": PROTOCOL_VERSION,
         "sessions": ids,
         "sessionSummaries": summaries,
+        "listRevision": list_revision,
     })))
 }
 

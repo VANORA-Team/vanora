@@ -158,7 +158,8 @@ Workspace & capacity HTTP routes (owner or paired device):
 - `GET /v2/workspaces?path=...` / `POST /v2/workspaces` (`{"path":...}`): browse
   (defaults to startup dir) or create directories.
 - `GET /v2/workspaces/sessions?path=...` / `POST /v2/workspaces/sessions`: list
-  or create sessions in a directory.
+  (with `listRevision`, see [session list changes](#session-list-changes)) or
+  create sessions in a directory.
 - `GET /v2/sessions/{session_id}/workspace`: return canonical directory and trust.
 - `GET /v2/workspaces/trust?path=...` / `PUT /v2/workspaces/trust` (`path`,
   `trusted`): read or update trust (`409` if canonical resolution changed).
@@ -438,7 +439,8 @@ identity headers). Responses carry `protocolVersion: 4`.
 | `GET` | `/v2/health` | Public | Health status and `protocolVersion`. |
 | `GET` | `/v2/access` | Owner, paired, grant | Return authenticated principal (`owner`, `paired`, or grant details). |
 | `GET` | `/v2/models` | Owner, paired, `full` | List currently authenticated provider models (credential-free metadata). |
-| `GET` | `/v2/sessions` | Owner, paired, grant | List active sessions (`sessions` + `sessionSummaries`, each with its Core-host `cwd`; grants see only their session). |
+| `GET` | `/v2/sessions` | Owner, paired, grant | List active sessions (`sessions` + `sessionSummaries`, each with its Core-host `cwd`; grants see only their session) and the [`listRevision`](#session-list-changes) they were read at. |
+| `GET` | `/v2/sessions/events` | Owner, paired | Upgrade to a WebSocket that reports [session list changes](#session-list-changes). |
 | `GET` | `/v2/sessions?archived=true` | Owner, paired | List archived sessions (includes `archivedAtMs`). |
 | `POST` | `/v2/sessions` | Owner, paired | Start a session with server startup configuration. |
 | `POST` | `/v2/session-requests` | Owner, paired | Idempotently create or fork a session by `requestId`. |
@@ -536,6 +538,30 @@ source. Rust helpers: `create_session_with_request_id` and
   return `409 session_archived` on snapshot/WS/fork/export until restored via
   `DELETE …/archive`. Rust helpers: `archive_session`, `list_archived_sessions`,
   `restore_session`.
+
+### Session list changes
+
+`GET /v2/sessions/events` tells an owner or paired client when to list its
+sessions again, so a conversation started on another device, such as in a
+terminal on the computer, appears without a manual refresh. Request
+WebSocket subprotocol `vanora.sessions.v1`. Frames name no session:
+
+```json
+{"type":"sessions_changed","revision":"7311046127408316417"}
+```
+
+The first frame reports the current revision. Another follows when a session
+is created (a new conversation appears with its first message), imported,
+forked, renamed (automatic titles included), archived, restored or deleted;
+changes close together may share one frame. New messages in an existing
+session send none. `GET /v2/sessions` and `GET /v2/workspaces/sessions`
+return the revision they were read at as `listRevision`. List again when a
+frame's revision differs from your last listing's, comparing for equality
+only: a restarted Core starts a new series. The socket uses the session
+sockets' [liveness](#reconnect-liveness-and-snapshots) limits and closes when
+the paired device is revoked or remote access stops. Only changes made through
+this Core are reported, so a terminal started with `--no-daemon` or a
+headless run, which writes through a private Core, sends none.
 
 ### Grants
 

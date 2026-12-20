@@ -2081,16 +2081,20 @@ impl SessionManager {
             let store = sessions
                 .runtime_store()
                 .map_err(SessionAccessError::Failed)?;
+            // The archive flag lives in the runtime database, not in the
+            // session file, so the session store cannot see this change.
             if archived {
                 let archived_at = store
                     .archive_session(session_id)
                     .map_err(SessionAccessError::Failed)?;
+                sessions.store.note_list_change();
                 sessions.supervisor.stop_session(session_id).await;
                 Ok(Some(archived_at))
             } else {
                 store
                     .restore_session(session_id)
                     .map_err(SessionAccessError::Failed)?;
+                sessions.store.note_list_change();
                 Ok(None)
             }
         })

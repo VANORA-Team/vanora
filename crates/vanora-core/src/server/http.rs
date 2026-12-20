@@ -457,6 +457,10 @@ pub async fn serve_inner(
         )
         .route("/v2/sessions", get(list_sessions).post(create_session))
         .route(
+            "/v2/sessions/events",
+            get(crate::server::session_list::websocket),
+        )
+        .route(
             "/v2/sessions/import",
             post(import_session).layer(DefaultBodyLimit::max(MAX_SESSION_IMPORT_BYTES)),
         )
@@ -839,6 +843,9 @@ async fn list_sessions(
     if query.archived && matches!(principal, AuthenticatedPrincipal::Grant { .. }) {
         return Err(StatusCode::FORBIDDEN);
     }
+    // Read before listing: a change made during the listing then leaves the
+    // device with an older revision, and its next event makes it list again.
+    let list_revision = state.sessions.store.list_revision().to_string();
     let sessions = state.sessions.clone();
     let grants = Arc::clone(&state.grants);
     // A listing reads every session file and the runtime database, so it runs
@@ -875,6 +882,7 @@ async fn list_sessions(
         "protocolVersion": PROTOCOL_VERSION,
         "sessions": sessions,
         "sessionSummaries": session_summaries,
+        "listRevision": list_revision,
     })))
 }
 
