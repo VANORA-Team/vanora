@@ -623,6 +623,27 @@ fn virtual_key(name: &str, foreground: HWND) -> Result<(VIRTUAL_KEY, u8)> {
     Ok((named, 0))
 }
 
+fn step_delivery_outcome(
+    delivery: &mut Delivery,
+    expected: usize,
+    sent: usize,
+) -> std::result::Result<(), ErrorCode> {
+    if sent == expected {
+        if sent > 0 {
+            *delivery = Delivery::Unknown;
+        }
+        return Ok(());
+    }
+    if sent != 0 {
+        *delivery = Delivery::Unknown;
+    }
+    Err(if *delivery == Delivery::Unknown {
+        ErrorCode::DeliveryUnknown
+    } else {
+        ErrorCode::TargetUnsafe
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -673,25 +694,4 @@ mod tests {
         );
         assert_eq!(multi_step, Delivery::Unknown);
     }
-}
-
-fn step_delivery_outcome(
-    delivery: &mut Delivery,
-    expected: usize,
-    sent: usize,
-) -> std::result::Result<(), ErrorCode> {
-    if sent == expected {
-        if sent > 0 {
-            *delivery = Delivery::Unknown;
-        }
-        return Ok(());
-    }
-    if sent != 0 {
-        *delivery = Delivery::Unknown;
-    }
-    Err(if *delivery == Delivery::Unknown {
-        ErrorCode::DeliveryUnknown
-    } else {
-        ErrorCode::TargetUnsafe
-    })
 }

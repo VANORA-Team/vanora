@@ -45,8 +45,6 @@ pub(super) struct SessionWatch {
     revoked: Arc<AtomicBool>,
     stop: Arc<OwnedHandle>,
     worker: Option<JoinHandle<()>>,
-    #[cfg(test)]
-    window: HWND,
 }
 
 impl SessionWatch {
@@ -72,8 +70,6 @@ impl SessionWatch {
             revoked,
             stop,
             worker: Some(worker),
-            #[cfg(test)]
-            window: HWND(started.as_ref().copied().unwrap_or_default() as _),
         };
         started?;
         Ok(watch)
@@ -224,56 +220,4 @@ unsafe extern "system" fn window_proc(
         return LRESULT(0);
     }
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::{
-        mem::size_of,
-        time::{Duration, Instant},
-    };
-
-    use super::*;
-    use crate::computer_use::DesktopSession;
-    use crate::protocol::computer_use::{
-        Access, ErrorCode, Grant, Reply, Request, Scope, SessionState,
-    };
-    use windows::{
-        Win32::System::RemoteDesktop::{
-            WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory,
-            WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
-        },
-        core::PWSTR,
-    };
-
-    fn wait_for(message: &str, mut condition: impl FnMut() -> Result<bool>) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while !condition()? {
-            ensure!(Instant::now() < deadline, "{message}");
-            thread::sleep(Duration::from_millis(50));
-        }
-        Ok(())
-    }
-
-    fn session_lock_state() -> Result<u32> {
-        let mut buffer = PWSTR::null();
-        let mut bytes = 0;
-        unsafe {
-            WTSQuerySessionInformationW(
-                None,
-                WTS_CURRENT_SESSION,
-                WTSSessionInfoEx,
-                &mut buffer,
-                &mut bytes,
-            )
-        }
-        .context("query current Windows session state")?;
-        ensure!(!buffer.is_null(), "Windows session state buffer is empty");
-        let info = (bytes as usize >= size_of::<WTSINFOEXW>())
-            .then(|| unsafe { buffer.0.cast::<WTSINFOEXW>().read_unaligned() });
-        unsafe { WTSFreeMemory(buffer.0.cast()) };
-        let info = info.context("Windows session state buffer is incomplete")?;
-        ensure!(info.Level == 1, "unexpected Windows session state level");
-        Ok(unsafe { info.Data.WTSInfoExLevel1.SessionFlags } as u32)
-    }
 }

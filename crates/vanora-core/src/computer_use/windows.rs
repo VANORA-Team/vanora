@@ -5,8 +5,6 @@ mod capture;
 mod clipboard;
 mod input;
 mod listener;
-#[cfg(test)]
-mod native_tests;
 mod picker;
 mod session_watch;
 

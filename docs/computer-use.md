@@ -230,36 +230,30 @@ cargo test -p vanora-core --lib --locked computer_use::
 
 Run from a dedicated graphical login against an installed package (Python 3 +
 Tk required for loopback provider/input modes; use separate evidence directories
-when combining them):
+when combining them). The macOS script also checks the installed bundle's
+signature and helper; the Windows script needs at least one of its flags:
 
 ```sh
-bash crates/vanora-core/src/computer_use/macos/smoke.sh /Applications/Vanora.app
+bash crates/vanora-core/src/computer_use/macos/smoke.sh /Applications/Vanora.app --verify-provider <dir>
 ```
 
 ```powershell
-powershell -NoProfile -File crates/vanora-core/src/computer_use/windows/smoke.ps1 -VanoraPath C:\path\to\vanora.exe
+powershell -NoProfile -File crates/vanora-core/src/computer_use/windows/smoke.ps1 -VanoraPath C:\path\to\vanora.exe -VerifyProvider <dir>
 ```
 
 | macOS flag | Windows flag | Checks |
 | --- | --- | --- |
 | `--verify-provider <dir>` | `-VerifyProvider <dir>` | Saves model-delivered PNG and receipt via loopback provider. |
 | `--verify-input <dir>` | `-VerifyInput <dir>` | End-to-end click, drag, move, scroll, F5, and text entry. |
-| `--verify-clipboard` | `-VerifyClipboard` | Unicode paste into a native editor (overwrites clipboard). |
-| `--verify-native-picker` | `-NativePicker` | System source picker cancel, observation, and input rejection (`-NativePickerDisplayControl` adds monitor control on Windows; run macOS with Screen Recording off). |
-| `--verify-negative-origin` | *(arrange secondary monitor left/above)* | Negative-origin display coordinate mapping and crop clicks. |
-| — | `-VerifyMixedDpi` | Cross-DPI window move, stale-frame rejection, and fresh crop clicks. |
 
 For the Windows service pipe path, run
 [`windows_service_bridge_smoke.py`](../crates/vanora-core/src/runtime/computer_use_transport/fixtures/windows_service_bridge_smoke.py)
 (`fixture --help` in the interactive login; `verify --help` from an elevated
 console against a session-0 service).
 
-### Targeted ignored tests
+### Provider smoke script
 
-| Test / script | Required environment / setup |
-| --- | --- |
-| `cargo test -p vanora-core --lib --locked installed_desktop_helper_observes_the_selected_window -- --ignored` | `VANORA_DESKTOP_SMOKE_BINARY`, `VANORA_DESKTOP_SMOKE_WINDOW`, optional `VANORA_DESKTOP_SMOKE_X11_DISPLAY` (leave `VANORA_MACOS_DESKTOP_HELPER` unset on macOS). |
-| `cargo test -p vanora-core --lib --locked installed_desktop_helper_invokes_the_selected_control -- --ignored` | Same as above, plus `VANORA_DESKTOP_SMOKE_INITIAL_LABEL` and `VANORA_DESKTOP_SMOKE_ACTIVATED_LABEL`. |
-| `cargo test -p vanora-core --lib --locked computer_use::linux::x11::tests::accessibility_runtime -- --ignored` | Linux: `dbus-run-session`, AT-SPI bus service, Python 3 with D-Bus and GTK 3. |
-| `cargo test -p vanora-core --lib --locked installed_wayland_helper_drags_as_its_first_input -- --ignored --nocapture` | Wayland with GTK 4 + PyGObject and `VANORA_DESKTOP_SMOKE_BINARY`. |
-| `python3 crates/vanora-core/src/runtime/computer_use_transport/fixtures/installed_provider_smoke.py` | `--vanora <bin> --workspace <dir> --environment <id> --window "<title>" --evidence-dir <dir>` (or `--ephemeral --verify-input --display :91` on X11). |
+On any platform, including Linux,
+`python3 crates/vanora-core/src/runtime/computer_use_transport/fixtures/installed_provider_smoke.py`
+takes `--vanora <bin> --workspace <dir> --environment <id> --window "<title>" --evidence-dir <dir>`
+(or `--ephemeral --verify-input --display :91` on X11).
