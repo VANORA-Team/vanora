@@ -8,13 +8,7 @@ use crate::runtime::{
 use serde_json::json;
 
 #[tokio::test]
-async fn parallel_read_finishes_while_bash_waits_for_permission() {
-    for steer in [false, true] {
-        finish_parallel_approval(steer).await;
-    }
-}
-
-async fn finish_parallel_approval(steer: bool) {
+async fn parallel_read_finishes_while_bash_approval_waits_through_steering() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     std::fs::write(root.join("fixture.txt"), "readable before approval").unwrap();
@@ -124,27 +118,16 @@ async fn finish_parallel_approval(steer: bool) {
                     }
                 }
             }
-            if steer {
-                // Queue a reply in the same poll as the steer. Even a reply already
-                // in transit must not allow either pending command to start.
-                queue.steer("Change direction");
-            }
-            let id = request.id();
+            // Both the steer and the approval are ready when the batch resumes.
+            queue.steer("Change direction");
             request
                 .respond(InteractionResponse::Permission(
                     PermissionDecision::AllowSession,
                 ))
                 .unwrap();
-            id
         };
-        let (batch_result, id) = tokio::join!(batch, frontend);
+        let (batch_result, ()) = tokio::join!(batch, frontend);
         assert!(!batch_result.unwrap().0);
-        drop(interaction);
-        if steer {
-            assert!(
-                matches!(receiver.recv().await, Some(InteractionEvent::Withdrawn(n)) if n == id)
-            );
-        }
     })
     .await
     .expect("the independent read or the session grant was blocked");
@@ -160,14 +143,14 @@ async fn finish_parallel_approval(steer: bool) {
         results,
         [
             ("invalid", true),
-            ("first", steer),
+            ("first", false),
             ("read", false),
-            ("last", steer)
+            ("last", false)
         ],
         "{messages:?}"
     );
     assert!(active.is_empty());
-    assert_eq!(grants.is_empty(), steer);
+    assert!(!grants.is_empty());
 }
 
 #[tokio::test]

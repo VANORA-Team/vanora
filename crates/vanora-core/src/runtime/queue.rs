@@ -117,7 +117,7 @@ pub(crate) struct PromptResources {
 #[derive(Clone)]
 pub struct AgentQueueHandle(Arc<QueueController>, Option<Arc<QueueController>>);
 
-/// A request and its tools share one boundary. Only the turn loop consumes input.
+/// Observe new input within a turn. Only the turn loop consumes it.
 #[derive(Clone, Default)]
 pub(crate) struct SteeringSignal(Option<Arc<SteeringWatch>>);
 
@@ -128,20 +128,11 @@ struct SteeringWatch {
 }
 
 impl SteeringSignal {
-    /// Only race work that can be dropped before the tool has been dispatched.
-    pub(crate) async fn before_dispatch<T>(&self, work: impl Future<Output = T>) -> Option<T> {
-        tokio::select! {
-            biased;
-            () = self.wait() => None,
-            result = work => Some(result),
-        }
-    }
-
     pub(crate) fn is_steered(&self) -> bool {
         let Some(watch) = &self.0 else { return false };
         let state = queue_lock(&watch.queue.state);
-        // A withdrawal before observation has no effect. Once one call has
-        // yielded, clearing the queue must not restart the rest of the batch.
+        // Keep the observation stable while a provider response or an early
+        // shell handoff settles, even if the user clears the queue meanwhile.
         if watch.observed.load(Ordering::Relaxed) {
             return true;
         }

@@ -1375,7 +1375,7 @@ async fn steering_releases_stdin_reads_without_replaying_input() -> Result<()> {
             authorize_without_wait(&call, root, &permissions, &HashSet::new())?.unwrap();
         let mut emit = |_| Ok(());
         let wait = execute_parallel_tool(
-            authorized.with_steering(&steering),
+            authorized.with_output_steering(&steering),
             root,
             &workspace,
             &executor,

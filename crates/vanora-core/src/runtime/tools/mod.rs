@@ -231,9 +231,6 @@ const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
 
 pub(crate) const BACKGROUND_COMPLETION_GUIDANCE: &str = "The result will be delivered to this session on completion and can start a new turn while idle.";
 
-pub(crate) const STEERED_BEFORE_DISPATCH: &str =
-    "Tool not executed because new user input arrived. Reassess the call after reading it.";
-
 const TOOL_OUTPUT_EVENT_MAX_DELTA_BYTES: usize = 8 * 1024;
 
 const TOOL_OUTPUT_EVENT_INTERVAL: Duration = Duration::from_millis(100);
@@ -263,10 +260,6 @@ pub(crate) struct ToolResult {
 }
 
 impl ToolResult {
-    pub(crate) fn steered() -> Self {
-        Self::text(STEERED_BEFORE_DISPATCH.to_owned(), true)
-    }
-
     pub(crate) fn text(content: String, is_error: bool) -> Self {
         Self {
             content,
@@ -437,17 +430,7 @@ where
         multi_user_mode,
     } = context;
 
-    let interaction = interaction.map(|client| {
-        let client = client.for_tool_call(&call.id);
-        if matches!(
-            call.name.as_str(),
-            "lsp" | "lsp_diagnostics" | "agent" | REQUEST_PERMISSIONS
-        ) {
-            client.with_permission_steering(steering)
-        } else {
-            client
-        }
-    });
+    let interaction = interaction.map(|client| client.for_tool_call(&call.id));
     let interaction = interaction.as_ref();
     *execution_started_at = None;
     if let Some(message) = call.arguments_error_message() {
@@ -532,7 +515,7 @@ where
         }
     }
 
-    let authorization = authorize(
+    let authorized = match authorize(
         &call,
         root,
         permissions,
@@ -540,11 +523,11 @@ where
         session_allowed_tools,
         cancellation,
         reviewer,
-    );
-    let authorized = match steering.before_dispatch(authorization).await {
-        Some(Ok(authorized)) => authorized.with_steering(steering),
-        Some(Err(error)) => return error_result(format!("tool permission error: {error:#}")),
-        None => return ToolResult::steered(),
+    )
+    .await
+    {
+        Ok(authorized) => authorized.with_output_steering(steering),
+        Err(error) => return error_result(format!("tool permission error: {error:#}")),
     };
     let call = authorized.call();
     let review = match authorized
@@ -572,7 +555,7 @@ where
                 command_executor.as_ref(),
                 desktop_launch,
                 cancellation,
-                &authorized.steering,
+                &authorized.output_steering,
                 &call.id,
                 emit_event,
             )
@@ -1501,7 +1484,7 @@ async fn dispatch_stateless(
                     command_executor.as_ref(),
                     None,
                     cancellation,
-                    &authorized.steering,
+                    &authorized.output_steering,
                     &call.id,
                     emit_event,
                 )
@@ -1528,7 +1511,7 @@ async fn dispatch_stateless(
                     &call.input,
                     command_executor.as_ref(),
                     cancellation,
-                    &authorized.steering,
+                    &authorized.output_steering,
                     &call.id,
                     emit_event,
                 )
@@ -1602,7 +1585,7 @@ async fn dispatch_stateless(
 /// Both dispatch entry points require this token before any tool can run.
 pub(crate) struct AuthorizedCall {
     call: ToolCall,
-    steering: SteeringSignal,
+    output_steering: SteeringSignal,
     boundary: Boundary,
     approval_lifetime: CancellationToken,
     host_task_checkout: Option<PathBuf>,
@@ -1626,7 +1609,7 @@ impl AuthorizedCall {
             || sandbox_permissions(&call.input) == Some("require_escalated");
         Self {
             call: call.clone(),
-            steering: SteeringSignal::default(),
+            output_steering: SteeringSignal::default(),
             boundary,
             approval_lifetime: permissions.approval_lifetime.clone(),
             host_task_checkout: permissions.host_task_checkout.clone(),
@@ -1644,10 +1627,9 @@ impl AuthorizedCall {
         }
     }
 
-    /// Only direct calls share the model turn. Nested and background work has
-    /// its own lifecycle, even when it uses the same notification queue.
-    pub(crate) fn with_steering(mut self, steering: &SteeringSignal) -> Self {
-        self.steering = steering.clone();
+    /// Let direct shell calls end an output wait by handing off the running session.
+    pub(crate) fn with_output_steering(mut self, steering: &SteeringSignal) -> Self {
+        self.output_steering = steering.clone();
         self
     }
 
@@ -1668,9 +1650,6 @@ impl AuthorizedCall {
         background_subagents: Option<&BackgroundSubagentManager>,
         cancellation: &CancellationToken,
     ) -> std::result::Result<Option<PendingRead>, Box<ToolResult>> {
-        if self.steering.is_steered() {
-            return Err(Box::new(ToolResult::steered()));
-        }
         if !self.action_review.enabled() {
             return Ok(None);
         }
@@ -1706,9 +1685,6 @@ impl AuthorizedCall {
             return Err(Box::new(error_result(
                 "Operation aborted before execution.".to_owned(),
             )));
-        }
-        if self.steering.is_steered() {
-            return Err(Box::new(ToolResult::steered()));
         }
         if let Some(suggestion) = review.suggestion {
             let mut result = ToolResult::text(

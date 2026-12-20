@@ -180,16 +180,16 @@ mod session_initialization_tests {
     }
 
     #[tokio::test]
-    async fn steering_after_generation_skips_serial_mutations() -> Result<()> {
+    async fn steering_after_generation_waits_for_serial_tool_results() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let (mut session, transport) = tool_session(
             directory.path(),
             ToolExecutionMode::Sequential,
             vec![
                 call_tool(
-                    "old",
+                    "write-file",
                     "write",
-                    json!({"path":"old.txt","content":"obsolete"}),
+                    json!({"path":"result.txt","content":"written"}),
                 ),
                 completion(json!({"content":"Revised"})),
             ],
@@ -200,7 +200,7 @@ mod session_initialization_tests {
             .prompt("Write a file".into(), &mut |event| {
                 match event {
                     AgentEvent::MessageEnd { message } if message["stopReason"] == "toolUse" => {
-                        queue.steer("Do not write");
+                        queue.steer("Summarize the result");
                     }
                     AgentEvent::ToolCallStart { id, .. } => events.push((id, None)),
                     AgentEvent::ToolCallEnd { id, is_error, .. } => {
@@ -212,18 +212,25 @@ mod session_initialization_tests {
                 Ok(())
             })
             .await?;
-        assert!(!directory.path().join("old.txt").exists());
-        assert_eq!(events, [("old".into(), None), ("old".into(), Some(true))]);
+        assert_eq!(
+            std::fs::read_to_string(directory.path().join("result.txt"))
+                .context("the completed tool call must run before steering takes effect")?,
+            "written"
+        );
+        assert_eq!(
+            events,
+            [
+                ("write-file".into(), None),
+                ("write-file".into(), Some(false))
+            ]
+        );
         let request = transport.request_body(1);
         let messages = request["messages"].as_array().unwrap();
-        assert_eq!(
-            messages
-                .iter()
-                .filter(|m| m["tool_call_id"] == "old")
-                .count(),
-            1
-        );
-        assert_eq!(messages.last().unwrap()["content"], "Do not write");
+        let [.., result, steer] = messages.as_slice() else {
+            panic!("expected a tool result followed by the steer: {request}");
+        };
+        assert_eq!(result["tool_call_id"], "write-file");
+        assert_eq!(steer["content"], "Summarize the result");
         Ok(())
     }
 

@@ -90,15 +90,6 @@ where
             input: call.input.clone(),
             arguments_error: call.arguments_error.clone(),
         })?;
-        if !cancellation.is_cancelled() && steering.is_steered() {
-            effective_calls.push(call.clone());
-            prepared.push(PreparedParallelCall::Error {
-                message: tools::STEERED_BEFORE_DISPATCH.to_owned(),
-                details: None,
-                run_tool_result_hook: false,
-            });
-            continue;
-        }
         let error = if !request_tool_names.contains(&call.name) {
             Some(format!("Tool \"{}\" not found", call.name))
         } else {
@@ -228,16 +219,8 @@ where
                     _ = cancellation.cancelled() => {
                         Err(("Operation aborted".to_owned(), false))
                     }
-                    // Dropping just the approval wait withdraws the prompt and
-                    // releases the lock without cancelling any dispatched call.
-                    () = steering.wait() => {
-                        Err((tools::STEERED_BEFORE_DISPATCH.to_owned(), false))
-                    }
                     result = async {
                         let mut state = pending_approvals.lock().await;
-                        if steering.is_steered() {
-                            return Err((tools::STEERED_BEFORE_DISPATCH.to_owned(), false));
-                        }
                         let (permissions, grants) = &mut *state;
                         tools::authorize(
                             call,
@@ -254,9 +237,6 @@ where
                 },
             };
             let authorized = match authorization {
-                Ok(_) if !cancellation.is_cancelled() && steering.is_steered() => {
-                    return (index, tools::ToolResult::steered(), None, false);
-                }
                 Ok(authorized) => authorized,
                 Err((error, run_tool_result_hook)) => {
                     let result = tools::finalize_tool_result(tools::ToolResult::text(error, true));
@@ -280,7 +260,7 @@ where
                     false,
                 ),
                 result = tools::execute_parallel_tool(
-                    authorized.with_steering(steering),
+                    authorized.with_output_steering(steering),
                     tool_dir,
                     tool_workspace,
                     command_executor,

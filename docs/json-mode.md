@@ -216,13 +216,13 @@ In `--mode rpc`:
   keeps completed output items when the response settles. It discards
   unfinished calls and records `aborted before dispatch` for
   calls that finished generating but never ran.
-- During tool execution, `steer` skips calls that have not started and
-  withdraws their pending approvals. A running `bash` command returns its
-  output and `sessionId` and continues in the background. `write_stdin`
-  finishes sending any input before it stops waiting for output. Explicit
-  termination, other active tools and context compaction finish normally.
-  The next request includes the tool results and queued steering input,
-  even when a background completion arrives at the same time.
+- During tool execution, `steer` waits for the current batch's results,
+  including calls that need approval. When `bash` is waiting for output,
+  it can return the available output and `sessionId` early and leave the
+  process running. `write_stdin` finishes sending any input before it
+  yields an output wait. Explicit termination and context compaction finish
+  normally. The next request includes the tool results followed by queued
+  steering input, even when a background completion arrives at the same time.
 - `follow_up` and `prompt` with `streamingBehavior: "followUp"` wait for
   the current work and steering to finish. A `queued` disposition confirms
   receipt. The user message events indicate when the run consumes the input.

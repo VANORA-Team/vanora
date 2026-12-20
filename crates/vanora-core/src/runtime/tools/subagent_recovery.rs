@@ -167,10 +167,12 @@ impl SubagentRecovery<'_> {
         let authorized = authorize_without_wait(&call, self.root, self.permissions, self.grants)?
             .context("approval required")?;
         authorized
-            .with_steering(self.steering)
             .review_action(self.workspace, Some(self.manager), self.cancellation)
             .await
             .map_err(|_| anyhow::anyhow!("action review required"))?;
+        if self.steering.is_steered() {
+            bail!("background execution unavailable");
+        }
         Box::pin(run_task_tool(
             "recover",
             &call.input,

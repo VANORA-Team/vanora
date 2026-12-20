@@ -329,7 +329,6 @@ pub(super) async fn run_authorized_shell(
         _ = cancellation.cancelled() => bail!("Operation aborted"),
         _ = desktop_revoked(desktop) => bail!("Desktop launch grant was revoked"),
         _ = desktop_taken_over(desktop) => bail!("Desktop launch was interrupted by user takeover"),
-        () = steering.wait() => return Ok(ToolResult::steered()),
         result = executor.working_directory(root) => result?,
     };
     run_shell_with_session(
@@ -375,11 +374,7 @@ async fn run_shell_with_session(
     let mut output_events = ToolOutputEventEmitter::new(call_id);
     let mut discarded_bytes = 0usize;
 
-    // Once launch starts, wait for the session ID even if the user steers.
-    // Dropping a launch can terminate a command that has already started.
-    if !cancellation.is_cancelled() && steering.is_steered() {
-        return Ok(ToolResult::steered());
-    }
+    // Steering can yield the output read once launch returns a session ID.
     let mut snapshot = tokio::select! {
         biased;
         _ = cancellation.cancelled() => {

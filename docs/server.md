@@ -817,10 +817,11 @@ server-generated `runId` (shared by queued `steer`, `follow_up`, and
 `streamingBehavior` prompt items drained during that run). During generation,
 `steer` requests an interruption and starts another model request under
 the same `runId`. A `turn_end` with `message.stopReason` set to `steered`
-leaves the run active. During tool execution, `steer` withdraws pending
-approvals and skips calls that have not started. `bash` can return a running
-session early, and `write_stdin` can stop waiting for output after sending
-input. Other active operations and compaction finish before the next request.
+leaves the run active. During tool execution, `steer` waits for the current
+batch's results, including calls that need approval. `bash` can return a
+running session early while waiting for output, and `write_stdin` can end
+its output wait after sending input. The next request includes the tool
+results followed by the steering message.
 Use `follow_up` to wait until the current work finishes.
 
 `compaction_start` and `compaction_end` add `compactionId`, `outcome`
