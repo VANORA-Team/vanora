@@ -118,6 +118,11 @@ pub(crate) struct ServerState {
     pub(crate) provider_auth: Arc<tokio::sync::Semaphore>,
     pub(crate) grant_revocations: broadcast::Sender<SessionGrantId>,
     saved_sessions: Arc<Mutex<SavedSessionCache>>,
+    pub(crate) local_plugins: Arc<
+        Mutex<
+            std::collections::HashMap<String, crate::server::local_plugin::LocalPluginRegistration>,
+        >,
+    >,
 }
 
 impl ServerState {
@@ -153,6 +158,7 @@ pub(crate) fn lan_state_for_test(
         provider_auth: Arc::new(tokio::sync::Semaphore::new(1)),
         grant_revocations,
         saved_sessions: Arc::new(Mutex::new(SavedSessionCache::default())),
+        local_plugins: Arc::new(Mutex::new(std::collections::HashMap::new())),
     })
 }
 
@@ -421,6 +427,7 @@ pub async fn serve_inner(
         provider_auth: Arc::new(tokio::sync::Semaphore::new(1)),
         grant_revocations,
         saved_sessions: Arc::new(Mutex::new(SavedSessionCache::default())),
+        local_plugins: Arc::new(Mutex::new(std::collections::HashMap::new())),
     };
     let shutdown_signal: ShutdownTrigger = match shutdown {
         Some(trigger) => trigger,
