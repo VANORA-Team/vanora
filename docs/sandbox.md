@@ -566,8 +566,9 @@ launcher in the same directory, Vanora uses the launcher. This also applies
 to tools installed after startup. PowerShell invokes pip through Python.
 Node preserves symlinks when resolving modules and entry points. pnpm
 defaults to copying packages into a hoisted layout to avoid creating links
-that would prevent later sandbox launches. Projects that already contain
-junctions, symbolic links or hard links can still fail the workspace check.
+that would prevent later sandbox launches. Junctions and symbolic links in
+writable directories can fail the workspace check. Hard links are allowed
+when every link to the file is in a writable part of the sandbox.
 With CMake available, common `tar -cf` and compressed archive creation commands
 use its libarchive frontend. Network access still follows the session policy.
 
