@@ -570,6 +570,11 @@ pub(crate) fn routes(router: Router<ServerState>, state: &ServerState) -> Router
                 .route("/v2/remote/peer", post(peer_offer))
                 .route("/v2/remote/settings", put(settings))
                 .route("/v2/remote/disable", post(disable))
+                .route("/v2/remote/paired-hosts", get(paired_hosts))
+                .route(
+                    "/v2/remote/paired-hosts/{id}",
+                    axum::routing::delete(forget_paired_host),
+                )
                 .layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .layer(middleware::from_fn_with_state(state.clone(), admission))
@@ -761,4 +766,56 @@ async fn disable(
     let drain = tunnel.map(|Extension(ReplyTunnel(finished))| finished);
     super::blocking(move || discovery.apply(&state.grants, None, None, drain)).await?;
     Ok((StatusCode::NO_CONTENT, [(header::CONNECTION, "close")]))
+}
+
+async fn paired_hosts(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    let hosts = tokio::task::spawn_blocking(|| {
+        crate::remote::devices::saved_devices().map(|devices| {
+            devices
+                .into_iter()
+                .map(|device| {
+                    serde_json::json!({
+                        "hostId": device.host_id,
+                        "name": device.name,
+                        "hasRelay": device.relay_url.is_some(),
+                        "addressHint": device.address_hint(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({
+        "protocolVersion": crate::protocol::PROTOCOL_VERSION,
+        "hosts": hosts,
+    })))
+}
+
+async fn forget_paired_host(
+    State(state): State<ServerState>,
+    axum::extract::Path(host_id): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    authorize(&headers, &state.owner_token)?;
+    if host_id.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    tokio::task::spawn_blocking(move || {
+        let devices = crate::remote::devices::saved_devices()?;
+        let device = devices
+            .into_iter()
+            .find(|device| device.host_id == host_id)
+            .ok_or_else(|| anyhow::anyhow!("paired host not found"))?;
+        device.forget()
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok(StatusCode::NO_CONTENT)
 }

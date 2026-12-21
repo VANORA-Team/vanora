@@ -66,6 +66,11 @@ impl Device {
         &self.certificate
     }
 
+    /// First saved LAN address, if any, for display in paired-host lists.
+    pub fn address_hint(&self) -> Option<String> {
+        self.addresses.first().map(ToString::to_string)
+    }
+
     pub fn client(&self) -> Result<RemotePeer> {
         RemotePeer::for_device(self.clone())
     }
