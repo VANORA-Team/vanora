@@ -16,6 +16,7 @@ mod grants;
 mod host_capacity;
 mod host_tasks;
 mod http;
+pub mod ipc;
 mod pairing;
 mod participants;
 mod plugins_http;

@@ -42,6 +42,47 @@ pub struct DaemonEndpoint {
     pub core_identity: Option<String>,
 }
 
+/// A typed local transport endpoint published next to the TCP URL.
+///
+/// Older clients ignore this list and keep using `url`; newer clients can
+/// prefer a local Unix domain socket that carries the same authenticated
+/// HTTP/WebSocket API without a loopback port or TLS.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum LocalEndpoint {
+    /// A Unix domain socket serving the shared Core.
+    Unix { path: PathBuf },
+}
+
+impl LocalEndpoint {
+    pub fn unix(path: impl Into<PathBuf>) -> Self {
+        Self::Unix { path: path.into() }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Unix { .. } => "unix",
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Unix { path } => path,
+        }
+    }
+}
+
+/// The complete discovery document: the fields older clients read, plus the
+/// typed local endpoints newer clients may use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonDiscovery {
+    #[serde(flatten)]
+    pub endpoint: DaemonEndpoint,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_endpoints: Vec<LocalEndpoint>,
+}
+
 /// The revision of what a terminal relies on its shared Core to do, beyond
 /// the wire protocol other clients share: the launch options it sends with
 /// each conversation and the commands it sends. Raise it whenever a terminal
@@ -76,6 +117,9 @@ pub fn lan_identity_path(data_dir: &Path, ip: std::net::IpAddr) -> PathBuf {
 }
 
 /// Reads a published endpoint, or `None` when nothing has been published.
+///
+/// Unknown fields, including `localEndpoints` written by newer servers, are
+/// ignored so older clients keep reading the document unchanged.
 pub fn read_daemon_endpoint(path: &Path) -> Result<Option<DaemonEndpoint>> {
     let contents = match std::fs::read(path) {
         Ok(contents) => contents,
@@ -90,14 +134,119 @@ pub fn read_daemon_endpoint(path: &Path) -> Result<Option<DaemonEndpoint>> {
     Ok(Some(endpoint))
 }
 
+/// Reads a published discovery document including its typed local endpoints.
+pub fn read_daemon_discovery(path: &Path) -> Result<Option<DaemonDiscovery>> {
+    let contents = match std::fs::read(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read Vanora daemon file {}", path.display()));
+        }
+    };
+    let discovery = serde_json::from_slice(&contents)
+        .with_context(|| format!("parse Vanora daemon file {}", path.display()))?;
+    Ok(Some(discovery))
+}
+
+/// Restricts the daemon directory to its owner and rejects symlinks.
+fn ensure_private_directory(parent: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(parent) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                anyhow::bail!(
+                    "refusing to use symlinked Vanora daemon directory {}",
+                    parent.display()
+                );
+            }
+            if !metadata.is_dir() {
+                anyhow::bail!(
+                    "Vanora daemon directory is not a directory: {}",
+                    parent.display()
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let euid = unsafe { libc::geteuid() };
+                if metadata.uid() != euid {
+                    anyhow::bail!(
+                        "Vanora daemon directory {} is owned by uid {}, expected {}",
+                        parent.display(),
+                        metadata.uid(),
+                        euid
+                    );
+                }
+                if metadata.mode() & 0o777 != 0o700 {
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                        .with_context(|| {
+                            format!("restrict Vanora daemon directory {}", parent.display())
+                        })?;
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create Vanora daemon directory {}", parent.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let metadata = std::fs::symlink_metadata(parent)?;
+                if metadata.file_type().is_symlink() {
+                    anyhow::bail!(
+                        "refusing to use symlinked Vanora daemon directory {}",
+                        parent.display()
+                    );
+                }
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                    .with_context(|| {
+                        format!("restrict Vanora daemon directory {}", parent.display())
+                    })?;
+            }
+        }
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspect Vanora daemon directory {}", parent.display()));
+        }
+    }
+    Ok(())
+}
+
 /// Publishes an endpoint, replacing any previous file atomically.
 pub fn write_daemon_endpoint(path: &Path, endpoint: &DaemonEndpoint) -> Result<()> {
-    let serialized = serde_json::to_vec_pretty(endpoint).context("serialize Vanora daemon file")?;
+    write_daemon_discovery(
+        path,
+        &DaemonDiscovery {
+            endpoint: endpoint.clone(),
+            local_endpoints: Vec::new(),
+        },
+    )
+}
+
+/// Publishes an endpoint together with its typed local transport endpoints.
+pub fn write_daemon_endpoint_with_local_endpoints(
+    path: &Path,
+    endpoint: &DaemonEndpoint,
+    local_endpoints: Vec<LocalEndpoint>,
+) -> Result<()> {
+    write_daemon_discovery(
+        path,
+        &DaemonDiscovery {
+            endpoint: endpoint.clone(),
+            local_endpoints,
+        },
+    )
+}
+
+/// Publishes a complete discovery document, replacing any previous file
+/// atomically.
+pub fn write_daemon_discovery(path: &Path, discovery: &DaemonDiscovery) -> Result<()> {
+    let serialized =
+        serde_json::to_vec_pretty(discovery).context("serialize Vanora daemon file")?;
     let parent = path
         .parent()
         .context("Vanora daemon file has no parent directory")?;
-    std::fs::create_dir_all(parent)
-        .with_context(|| format!("create Vanora daemon directory {}", parent.display()))?;
+    ensure_private_directory(parent)?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -629,4 +778,83 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
     }
+    #[test]
+    fn old_discovery_files_without_local_endpoints_remain_readable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.json");
+        let old = serde_json::json!({
+            "url": "http://127.0.0.1:41234",
+            "token": "old-owner-token-with-at-least-32-visible-ascii-chars",
+            "pid": std::process::id(),
+            "coreIdentity": "0.1.0+core.1"
+        });
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let endpoint = read_daemon_endpoint(&path).unwrap().expect("endpoint");
+        assert_eq!(endpoint.url, "http://127.0.0.1:41234");
+        let discovery = read_daemon_discovery(&path).unwrap().expect("discovery");
+        assert_eq!(discovery.endpoint, endpoint);
+        assert!(discovery.local_endpoints.is_empty());
+    }
+
+    #[test]
+    fn discovery_files_append_typed_local_endpoints_without_changing_old_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.json");
+        let endpoint = endpoint();
+        let socket_path = directory.path().join("daemon-1000.sock");
+        write_daemon_endpoint_with_local_endpoints(
+            &path,
+            &endpoint,
+            vec![LocalEndpoint::unix(socket_path.clone())],
+        )
+        .unwrap();
+
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["url"], serde_json::json!(endpoint.url));
+        assert_eq!(stored["token"], serde_json::json!(endpoint.token));
+        assert_eq!(stored["pid"], serde_json::json!(endpoint.pid));
+        assert_eq!(
+            stored["localEndpoints"],
+            serde_json::json!([{
+                "kind": "unix",
+                "path": socket_path.to_string_lossy(),
+            }])
+        );
+        assert_eq!(LocalEndpoint::unix(socket_path.clone()).kind(), "unix");
+        assert_eq!(LocalEndpoint::unix(socket_path.clone()).path(), socket_path);
+
+        let discovery = read_daemon_discovery(&path).unwrap().unwrap();
+        assert_eq!(discovery.endpoint, endpoint);
+        assert_eq!(
+            discovery.local_endpoints,
+            vec![LocalEndpoint::unix(socket_path)]
+        );
+
+        // An old client deserializing the same document keeps its fields and
+        // ignores the newer list.
+        let old_client: DaemonEndpoint =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(old_client, endpoint);
+        let endpoint_only = read_daemon_endpoint(&path).unwrap().unwrap();
+        assert_eq!(endpoint_only, endpoint);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_directory_and_file_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let run_dir = directory.path().join("run");
+        let path = run_dir.join("daemon.json");
+        write_daemon_endpoint(&path, &endpoint()).unwrap();
+
+        let directory_mode = std::fs::metadata(&run_dir).unwrap().permissions().mode();
+        assert_eq!(directory_mode & 0o777, 0o700, "{directory_mode:o}");
+        let file_mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(file_mode & 0o777, 0o600, "{file_mode:o}");
+    }
+
 }

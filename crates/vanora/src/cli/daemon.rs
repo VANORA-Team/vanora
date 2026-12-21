@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
-use crate::runtime::daemon::DaemonEndpoint;
+use crate::runtime::daemon::{DaemonDiscovery, DaemonEndpoint, LocalEndpoint};
 use crate::runtime::environment_limit_from;
 
 #[derive(Debug, Parser)]
@@ -161,6 +161,7 @@ pub(crate) async fn start_daemon(
         return Ok(());
     }
     crate::runtime::daemon::remove_daemon_endpoint(path)?;
+    cleanup_stale_local_endpoint(path).await;
     let log_path = daemon_log_path(path);
     let parent = log_path
         .parent()
@@ -234,6 +235,7 @@ pub(crate) async fn stop_daemon(path: &Path) -> Result<ExitCode> {
     };
     stop_running_daemon(path, &endpoint).await?;
     crate::runtime::daemon::remove_daemon_endpoint(path)?;
+    cleanup_stale_local_endpoint(path).await;
     eprintln!("Stopped the Vanora daemon (pid {})", endpoint.pid);
     Ok(ExitCode::SUCCESS)
 }
@@ -286,11 +288,19 @@ async fn lock_daemon_lifecycle(path: &Path) -> Result<File> {
 
 /// Reports the daemon's URL and PID without printing its owner token.
 pub(crate) fn daemon_status(path: &Path) -> Result<ExitCode> {
-    match live_daemon_endpoint(path)? {
-        Some(endpoint) => {
+    match live_daemon_discovery(path)? {
+        Some(discovery) => {
+            let endpoint = discovery.endpoint;
             println!("url: {}", endpoint.url);
             for address in endpoint.additional_lan_addresses {
                 println!("lan: https://{address}");
+            }
+            for local in discovery.local_endpoints {
+                match local {
+                    LocalEndpoint::Unix { path } => {
+                        println!("local: unix://{}", path.display());
+                    }
+                }
             }
             println!("pid: {}", endpoint.pid);
             Ok(ExitCode::SUCCESS)
@@ -313,19 +323,24 @@ pub(crate) fn daemon_status_json(path: &Path) -> Result<ExitCode> {
 
 fn daemon_status_value(path: &Path) -> Result<serde_json::Value> {
     let current_identity = crate::runtime::daemon::core_identity();
-    let endpoint = live_daemon_endpoint(path)?;
-    Ok(match endpoint {
-        Some(endpoint) => serde_json::json!({
-            "running": true,
-            "url": endpoint.url,
-            "pid": endpoint.pid,
-            "coreIdentity": endpoint.core_identity.unwrap_or(current_identity),
-            "coreVersion": env!("CARGO_PKG_VERSION"),
-            "protocolVersion": vanora_core::protocol::PROTOCOL_VERSION,
-        }),
+    let discovery = live_daemon_discovery(path)?;
+    Ok(match discovery {
+        Some(discovery) => {
+            let endpoint = discovery.endpoint;
+            serde_json::json!({
+                "running": true,
+                "url": endpoint.url,
+                "localEndpoints": discovery.local_endpoints,
+                "pid": endpoint.pid,
+                "coreIdentity": endpoint.core_identity.unwrap_or(current_identity),
+                "coreVersion": env!("CARGO_PKG_VERSION"),
+                "protocolVersion": vanora_core::protocol::PROTOCOL_VERSION,
+            })
+        }
         None => serde_json::json!({
             "running": false,
             "url": serde_json::Value::Null,
+            "localEndpoints": [],
             "pid": serde_json::Value::Null,
             "coreIdentity": current_identity,
             "coreVersion": env!("CARGO_PKG_VERSION"),
@@ -350,6 +365,51 @@ pub(crate) fn live_daemon_endpoint(
         Err(error) => {
             eprintln!("vanora: ignoring the Vanora daemon file: {error:#}");
             Ok(None)
+        }
+    }
+}
+
+/// Reads the complete published discovery document when its Core still runs.
+pub(crate) fn live_daemon_discovery(path: &Path) -> Result<Option<DaemonDiscovery>> {
+    match crate::runtime::daemon::read_daemon_discovery(path) {
+        Ok(Some(discovery))
+            if crate::runtime::daemon::endpoint_is_running(&discovery.endpoint) =>
+        {
+            Ok(Some(discovery))
+        }
+        Ok(_) => Ok(None),
+        Err(error) => {
+            eprintln!("vanora: ignoring the Vanora daemon file: {error:#}");
+            Ok(None)
+        }
+    }
+}
+
+/// Cleans a stale local IPC endpoint while the caller holds the daemon
+/// lifecycle lock. Errors are diagnostic only: the loopback HTTP listener
+/// must still start if local IPC cannot be prepared.
+async fn cleanup_stale_local_endpoint(path: &Path) {
+    let daemon_file = path.to_path_buf();
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::server::ipc::cleanup_stale_local_endpoint_for_daemon_file(&daemon_file)
+    })
+    .await;
+    match outcome {
+        Ok(Ok(
+            crate::server::ipc::CleanupOutcome::Absent
+            | crate::server::ipc::CleanupOutcome::Removed
+            | crate::server::ipc::CleanupOutcome::Unsupported,
+        )) => {}
+        Ok(Ok(crate::server::ipc::CleanupOutcome::Live)) => {
+            eprintln!(
+                "vanora: a local IPC endpoint is already listening; continuing without replacing it"
+            );
+        }
+        Ok(Err(error)) => {
+            eprintln!("vanora: could not clean the stale local IPC endpoint: {error:#}");
+        }
+        Err(error) => {
+            eprintln!("vanora: local IPC endpoint cleanup task failed: {error}");
         }
     }
 }
@@ -401,17 +461,34 @@ impl DaemonEndpointFile {
         token: &str,
         additional_lan_addresses: Vec<std::net::SocketAddr>,
     ) -> Result<Self> {
-        crate::runtime::daemon::write_daemon_endpoint(
-            path,
-            &crate::runtime::daemon::DaemonEndpoint {
-                url,
-                additional_lan_addresses,
-                token: token.to_owned(),
-                pid: std::process::id(),
-                pid_start_ticks: crate::runtime::daemon::process_start_ticks(std::process::id()),
-                core_identity: Some(crate::runtime::daemon::core_identity()),
-            },
-        )?;
+        let mut local_endpoints = Vec::new();
+        match crate::server::ipc::prepare_and_register_for_daemon_file(path) {
+            Ok(endpoint_path) => {
+                local_endpoints.push(LocalEndpoint::unix(endpoint_path));
+            }
+            Err(error) => {
+                crate::server::ipc::mark_local_endpoint_unavailable(path);
+                eprintln!("vanora: local IPC endpoint unavailable: {error:#}");
+            }
+        }
+        let endpoint = crate::runtime::daemon::DaemonEndpoint {
+            url,
+            additional_lan_addresses,
+            token: token.to_owned(),
+            pid: std::process::id(),
+            pid_start_ticks: crate::runtime::daemon::process_start_ticks(std::process::id()),
+            core_identity: Some(crate::runtime::daemon::core_identity()),
+        };
+        if let Err(error) =
+            crate::runtime::daemon::write_daemon_endpoint_with_local_endpoints(
+                path,
+                &endpoint,
+                local_endpoints,
+            )
+        {
+            crate::server::ipc::discard_prepared_local_endpoint_for(path);
+            return Err(error);
+        }
         Ok(Self {
             path: path.to_path_buf(),
         })
@@ -420,6 +497,7 @@ impl DaemonEndpointFile {
 
 impl Drop for DaemonEndpointFile {
     fn drop(&mut self) {
+        crate::server::ipc::discard_prepared_local_endpoint_for(&self.path);
         // Only take the file away while it still names this process. A
         // successor that already judged this endpoint dead and published its
         // own must not have its discovery file deleted by this exit.
@@ -443,6 +521,10 @@ impl Drop for DaemonEndpointFile {
 mod tests {
     use super::*;
 
+    /// Publishing binds a process-global listener handoff, so tests that
+    /// exercise it must not overlap.
+    static PUBLISH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Deployments can stretch or shorten lifecycle waits, while the compiled
     /// values remain the defaults for every unset variable.
     #[test]
@@ -465,6 +547,9 @@ mod tests {
 
     #[test]
     fn a_guard_never_deletes_a_successors_endpoint_file() {
+        let _serial = PUBLISH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("daemon.json");
         let guard =
@@ -557,4 +642,142 @@ mod tests {
         assert!(!encoded.contains(token), "status JSON leaked token");
         drop(listener);
     }
+    #[cfg(unix)]
+    #[test]
+    fn publish_advertises_a_private_local_unix_endpoint_without_leaking_it_in_logs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _serial = PUBLISH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let directory = tempfile::tempdir().unwrap();
+        let run_dir = directory.path().join("run");
+        let path = run_dir.join("daemon.json");
+        let guard = DaemonEndpointFile::publish(
+            &path,
+            "http://127.0.0.1:1".to_owned(),
+            "owner-token-with-at-least-32-visible-ascii-chars",
+            Vec::new(),
+        )
+        .expect("publish endpoint");
+
+        let discovery = crate::runtime::daemon::read_daemon_discovery(&path)
+            .expect("read discovery")
+            .expect("discovery present");
+        assert_eq!(discovery.endpoint.url, "http://127.0.0.1:1");
+        assert_eq!(discovery.local_endpoints.len(), 1);
+        let socket = discovery.local_endpoints[0].path().to_path_buf();
+        assert_eq!(discovery.local_endpoints[0].kind(), "unix");
+        assert!(socket.exists(), "local socket is bound before publication");
+        assert_eq!(
+            std::fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["url"], "http://127.0.0.1:1");
+        assert_eq!(stored["localEndpoints"][0]["kind"], "unix");
+        assert_eq!(
+            stored["localEndpoints"][0]["path"],
+            socket.to_string_lossy().as_ref()
+        );
+        assert!(
+            !stored["localEndpoints"][0]
+                .to_string()
+                .contains("owner-token-with-at-least-32-visible-ascii-chars"),
+            "local endpoint metadata must not contain the owner token"
+        );
+
+        // The older endpoint reader keeps working with the new document.
+        let old_reader = crate::runtime::daemon::read_daemon_endpoint(&path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_reader.url, "http://127.0.0.1:1");
+
+        drop(guard);
+        assert!(!path.exists(), "discovery file removed on drop");
+        assert!(!socket.exists(), "local socket removed on drop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_keeps_the_loopback_url_when_local_ipc_is_unavailable() {
+        let _serial = PUBLISH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.json");
+        let endpoint_path =
+            crate::server::ipc::local_endpoint_path_for_daemon_file(&path).unwrap();
+        let target = directory.path().join("target");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, &endpoint_path).unwrap();
+
+        let guard = DaemonEndpointFile::publish(
+            &path,
+            "http://127.0.0.1:1".to_owned(),
+            "owner-token-with-at-least-32-visible-ascii-chars",
+            Vec::new(),
+        )
+        .expect("publish endpoint despite local IPC failure");
+
+        let discovery = crate::runtime::daemon::read_daemon_discovery(&path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(discovery.endpoint.url, "http://127.0.0.1:1");
+        assert!(discovery.local_endpoints.is_empty());
+        assert!(
+            std::fs::symlink_metadata(&endpoint_path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "a symlinked endpoint is never removed"
+        );
+        drop(guard);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        std::fs::remove_file(&endpoint_path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lifecycle_cleanup_removes_a_stale_socket_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.json");
+        let endpoint_path =
+            crate::server::ipc::local_endpoint_path_for_daemon_file(&path).unwrap();
+        let run_dir = endpoint_path.parent().unwrap();
+        std::fs::create_dir_all(run_dir).unwrap();
+        std::fs::set_permissions(run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let stale = std::os::unix::net::UnixListener::bind(&endpoint_path).unwrap();
+        drop(stale);
+        assert!(endpoint_path.exists());
+
+        cleanup_stale_local_endpoint(&path).await;
+        assert!(
+            !endpoint_path.exists(),
+            "stale endpoint is removed by lifecycle cleanup"
+        );
+
+        // A live endpoint is reported, not removed.
+        let live = std::os::unix::net::UnixListener::bind(&endpoint_path).unwrap();
+        cleanup_stale_local_endpoint(&path).await;
+        assert!(
+            endpoint_path.exists(),
+            "a live endpoint must not be removed"
+        );
+        drop(live);
+    }
+
 }

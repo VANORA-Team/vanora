@@ -611,6 +611,11 @@ pub async fn serve_inner(
     };
     let discovery = state.lan_pairing.clone();
     let app = app.with_state(state);
+    let local_server = crate::server::ipc::local_server_for_serve(
+        grants_database,
+        address.ip().is_loopback(),
+        app.clone(),
+    );
     let (durable_shutdown, durable_shutdown_rx) = tokio::sync::watch::channel(false);
     let server: Pin<Box<dyn Future<Output = Result<()>> + Send>> = match tls {
         Some(tls) => {
@@ -634,11 +639,15 @@ pub async fn serve_inner(
                 servers.push(server);
             }
             Box::pin(async move {
+                let mut local_server = local_server;
                 let server = futures_util::future::try_join_all(servers);
                 tokio::pin!(server);
                 let result = tokio::select! {
                     result = &mut server => result,
                     _ = shutdown_signal => {
+                        if let Some(local) = local_server.as_mut() {
+                            local.request_shutdown();
+                        }
                         handle.graceful_shutdown(Some(SERVER_SHUTDOWN_GRACE));
                         if let Some(discovery) = &discovery {
                             discovery.close_lan();
@@ -646,11 +655,15 @@ pub async fn serve_inner(
                         server.await
                     }
                 };
+                if let Some(local) = local_server {
+                    local.shutdown().await;
+                }
                 result.context("serve Vanora HTTPS/WebSocket API")?;
                 Ok(())
             })
         }
         None => Box::pin(async move {
+            let mut local_server = local_server;
             let (shutdown_tx, shutdown_rx) = oneshot::channel();
             let server = std::future::IntoFuture::into_future(
                 axum::serve(listener, app).with_graceful_shutdown(async {
@@ -658,18 +671,25 @@ pub async fn serve_inner(
                 }),
             );
             tokio::pin!(server);
-            tokio::select! {
+            let result = tokio::select! {
                 result = &mut server => {
                     result.context("serve Vanora HTTP/WebSocket API")
                 }
                 _ = shutdown_signal => {
+                    if let Some(local) = local_server.as_mut() {
+                        local.request_shutdown();
+                    }
                     let _ = shutdown_tx.send(());
                     match tokio::time::timeout(SERVER_SHUTDOWN_GRACE, &mut server).await {
                         Ok(result) => result.context("serve Vanora HTTP/WebSocket API"),
                         Err(_) => bail!("Vanora HTTP/WebSocket server did not stop within {SERVER_SHUTDOWN_GRACE:?}"),
                     }
                 }
+            };
+            if let Some(local) = local_server {
+                local.shutdown().await;
             }
+            result
         }),
     };
     let mut server = tokio::spawn(server);
