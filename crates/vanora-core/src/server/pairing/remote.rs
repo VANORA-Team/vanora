@@ -601,9 +601,12 @@ async fn admission(
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    let local_owner = tunnel.is_none()
-        && peer.is_some_and(|peer| peer.ip().is_loopback() || discovery.is_own_ip(peer.ip()))
-        && authorize(request.headers(), &state.owner_token).is_ok();
+    let trusted_local_channel =
+        crate::server::ipc::trusted_local_channel(request.extensions()).is_some();
+    let local_owner = trusted_local_channel
+        || (tunnel.is_none()
+            && peer.is_some_and(|peer| peer.ip().is_loopback() || discovery.is_own_ip(peer.ip()))
+            && authorize(request.headers(), &state.owner_token).is_ok());
     if let Some(tunnel) = tunnel {
         request.extensions_mut().insert(ReplyTunnel(tunnel));
     }
