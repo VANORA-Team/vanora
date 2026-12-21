@@ -260,20 +260,20 @@ async fn open_workspace_session(
                 .await
         }
         .map_err(|error| match error {
-                SessionAccessError::NotFound(_) => {
-                    SessionHttpError::Access(SessionAccessError::NotFound(session_id))
-                }
-                SessionAccessError::Archived(_) => {
-                    SessionHttpError::Access(SessionAccessError::Archived(session_id))
-                }
-                SessionAccessError::InUse(_) => {
-                    SessionHttpError::Access(SessionAccessError::InUse(session_id))
-                }
-                SessionAccessError::Failed(error) => {
-                    eprintln!("vanora: remote workspace operation: {error:#}");
-                    StatusCode::INTERNAL_SERVER_ERROR.into()
-                }
-            })?;
+            SessionAccessError::NotFound(_) => {
+                SessionHttpError::Access(SessionAccessError::NotFound(session_id))
+            }
+            SessionAccessError::Archived(_) => {
+                SessionHttpError::Access(SessionAccessError::Archived(session_id))
+            }
+            SessionAccessError::InUse(_) => {
+                SessionHttpError::Access(SessionAccessError::InUse(session_id))
+            }
+            SessionAccessError::Failed(error) => {
+                eprintln!("vanora: remote workspace operation: {error:#}");
+                StatusCode::INTERNAL_SERVER_ERROR.into()
+            }
+        })?;
         let resumed_id = session.session_id();
         if let Some(request_id) = request_id {
             let fingerprint = workspace_session_fingerprint(&path, &launch, resume_raw.as_deref())?;
