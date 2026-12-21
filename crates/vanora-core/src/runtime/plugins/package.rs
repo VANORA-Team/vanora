@@ -1277,6 +1277,16 @@ pub async fn trust_project_plugin(
     workspace: &Path,
     user_config_dir: &Path,
 ) -> Result<TrustedProjectPlugin, PluginPackageError> {
+    set_project_plugin_trust(id, workspace, user_config_dir, true).await
+}
+
+/// Adds or removes trust for one project plugin's current package digest.
+pub async fn set_project_plugin_trust(
+    id: &str,
+    workspace: &Path,
+    user_config_dir: &Path,
+    trusted: bool,
+) -> Result<TrustedProjectPlugin, PluginPackageError> {
     let _guard = package_operation_lock().lock().await;
     validate_package_id(id)
         .map_err(|err| PluginPackageError::InvalidPluginId(format!("{err:#}")))?;
@@ -1317,7 +1327,9 @@ pub async fn trust_project_plugin(
                     .ok()
                     .map(|digest| {
                         (
-                            candidate_manifest_id.unwrap_or_else(|| id.to_owned()),
+                            candidate_manifest_id
+                                .clone()
+                                .unwrap_or_else(|| id.to_owned()),
                             digest.current,
                         )
                     })
@@ -1333,19 +1345,92 @@ pub async fn trust_project_plugin(
         })?;
 
     let settings_path = user_config_dir.join("settings.json");
-    merge_trusted_plugins(&settings_path, std::slice::from_ref(&matched)).map_err(|err| {
-        PluginPackageError::TrustFailed(format!(
-            "save trustedPlugins in {}: {err:#}",
-            settings_path.display()
-        ))
-    })?;
+    if trusted {
+        merge_trusted_plugins(&settings_path, std::slice::from_ref(&matched)).map_err(|err| {
+            PluginPackageError::TrustFailed(format!(
+                "save trustedPlugins in {}: {err:#}",
+                settings_path.display()
+            ))
+        })?;
+    } else {
+        let mut names = vec![id.to_owned()];
+        if let Some(manifest_id) = candidate_manifest_id.as_deref()
+            && manifest_id != id
+        {
+            names.push(manifest_id.to_owned());
+        }
+        if matched.0 != id && !names.iter().any(|name| name == &matched.0) {
+            names.push(matched.0.clone());
+        }
+        if settings_path.exists() {
+            remove_trusted_plugins(&settings_path, &names).map_err(|err| {
+                PluginPackageError::TrustFailed(format!(
+                    "remove trustedPlugins in {}: {err:#}",
+                    settings_path.display()
+                ))
+            })?;
+        }
+    }
 
     Ok(TrustedProjectPlugin {
         id: matched.0,
         sha256: matched.1,
-        trusted: true,
+        trusted,
         workspace: ws,
     })
+}
+
+/// Adds or removes trust for every project plugin's current package digest.
+pub async fn set_all_project_plugin_trust(
+    workspace: &Path,
+    user_config_dir: &Path,
+    trusted: bool,
+) -> Result<Vec<TrustedProjectPlugin>, PluginPackageError> {
+    let _guard = package_operation_lock().lock().await;
+    let ws = crate::runtime::workspace_trust::resolve_workspace(workspace).map_err(|err| {
+        PluginPackageError::InvalidWorkspace(format!(
+            "resolve workspace {}: {err:#}",
+            workspace.display()
+        ))
+    })?;
+    let hashes = super::discovery::project_plugin_hashes_with(&ws, |root| {
+        super::trust::compute_plugin_digest_uncached(root).map(|digest| digest.current)
+    })
+    .map_err(|err| {
+        PluginPackageError::TrustFailed(format!("hash project plugins in {}: {err}", ws.display()))
+    })?;
+
+    let settings_path = user_config_dir.join("settings.json");
+    if trusted {
+        if !hashes.is_empty() {
+            merge_trusted_plugins(&settings_path, &hashes).map_err(|err| {
+                PluginPackageError::TrustFailed(format!(
+                    "save trustedPlugins in {}: {err:#}",
+                    settings_path.display()
+                ))
+            })?;
+        }
+    } else {
+        let names: Vec<String> = hashes.iter().map(|(name, _)| name.clone()).collect();
+        if !names.is_empty() && settings_path.exists() {
+            remove_trusted_plugins(&settings_path, &names).map_err(|err| {
+                PluginPackageError::TrustFailed(format!(
+                    "remove trustedPlugins in {}: {err:#}",
+                    settings_path.display()
+                ))
+            })?;
+        }
+    }
+
+    Ok(hashes
+        .into_iter()
+        .map(|(id, sha256)| TrustedProjectPlugin {
+            id,
+            sha256,
+            trusted,
+            workspace: ws.clone(),
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -1668,6 +1753,78 @@ mod tests {
             trust_project_plugin("missing", &workspace, &user_dir).await,
             Err(PluginPackageError::PluginNotFound(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn project_plugin_trust_can_be_revoked_individually_and_in_bulk() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        let user_dir = temp.path().join("user");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::create_dir_all(&user_dir).expect("create user dir");
+        let canonical_workspace = workspace.canonicalize().expect("canonical workspace");
+        let plugins_dir = canonical_workspace.join(".vanora/plugins");
+        let alpha_dir = plugins_dir.join("alpha");
+        let beta_dir = plugins_dir.join("beta");
+        write_plugin_dir(&alpha_dir, "alpha", "0.1.0", json!({"tools": []}));
+        write_plugin_dir(&beta_dir, "beta", "0.1.0", json!({"tools": []}));
+        let alpha_hash = compute_tree_sha256(&alpha_dir).expect("hash alpha");
+        let beta_hash = compute_tree_sha256(&beta_dir).expect("hash beta");
+        let settings_path = user_dir.join("settings.json");
+
+        let trusted = set_all_project_plugin_trust(&workspace, &user_dir, true)
+            .await
+            .expect("bulk trust project plugins");
+        assert_eq!(trusted.len(), 2);
+        assert!(trusted.iter().all(|plugin| plugin.trusted));
+        assert_eq!(trusted[0].id, "alpha");
+        assert_eq!(trusted[0].sha256, alpha_hash);
+        assert_eq!(trusted[0].workspace, canonical_workspace);
+        assert_eq!(trusted[1].id, "beta");
+        assert_eq!(trusted[1].sha256, beta_hash);
+        let saved = trusted_plugin_hashes(&settings_path).expect("read trusted hashes");
+        assert_eq!(saved.get("alpha"), Some(&alpha_hash));
+        assert_eq!(saved.get("beta"), Some(&beta_hash));
+
+        let untrusted = set_project_plugin_trust("alpha", &workspace, &user_dir, false)
+            .await
+            .expect("untrust alpha");
+        assert_eq!(untrusted.id, "alpha");
+        assert_eq!(untrusted.sha256, alpha_hash);
+        assert!(!untrusted.trusted);
+        assert_eq!(untrusted.workspace, canonical_workspace);
+        let saved = trusted_plugin_hashes(&settings_path).expect("read trusted hashes");
+        assert!(!saved.contains_key("alpha"));
+        assert_eq!(saved.get("beta"), Some(&beta_hash));
+
+        assert!(matches!(
+            set_project_plugin_trust("missing", &workspace, &user_dir, false).await,
+            Err(PluginPackageError::PluginNotFound(_))
+        ));
+
+        let revoked = set_all_project_plugin_trust(&workspace, &user_dir, false)
+            .await
+            .expect("bulk untrust project plugins");
+        assert_eq!(revoked.len(), 2);
+        assert!(revoked.iter().all(|plugin| !plugin.trusted));
+        let saved = trusted_plugin_hashes(&settings_path).expect("read trusted hashes");
+        assert!(!saved.contains_key("alpha"));
+        assert!(!saved.contains_key("beta"));
+
+        let empty_workspace = temp.path().join("empty-workspace");
+        fs::create_dir_all(&empty_workspace).expect("create empty workspace");
+        assert!(
+            set_all_project_plugin_trust(&empty_workspace, &user_dir, true)
+                .await
+                .expect("bulk trust empty workspace")
+                .is_empty()
+        );
+        assert!(
+            set_all_project_plugin_trust(&empty_workspace, &user_dir, false)
+                .await
+                .expect("bulk untrust empty workspace")
+                .is_empty()
+        );
     }
 
     #[tokio::test]

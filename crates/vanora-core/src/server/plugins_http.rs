@@ -17,8 +17,8 @@ use serde_json::json;
 
 use crate::runtime::plugins::{
     PluginError, PluginErrorCode, PluginPackageError, PluginScope, WebhookRequest,
-    install_plugin_package, remove_plugin_package, set_plugin_package_enabled,
-    trust_project_plugin, update_plugin_packages,
+    install_plugin_package, remove_plugin_package, set_all_project_plugin_trust,
+    set_plugin_package_enabled, set_project_plugin_trust, update_plugin_packages,
 };
 
 use crate::server::{
@@ -38,6 +38,7 @@ pub(crate) fn routes(router: Router<ServerState>) -> Router<ServerState> {
         .route("/v2/plugins/install", post(install_plugin_route))
         .route("/v2/plugins/add", post(install_plugin_route))
         .route("/v2/plugins/update", post(update_plugins_route))
+        .route("/v2/plugins/trust", post(trust_all_project_plugins_route))
         .route("/v2/plugins/{plugin_id}/remove", post(remove_plugin_route))
         .route(
             "/v2/plugins/{plugin_id}/trust",
@@ -128,6 +129,8 @@ struct UpdatePluginsRequest {
 struct TrustProjectPluginRequest {
     #[serde(default)]
     workspace: Option<String>,
+    #[serde(default)]
+    trusted: Option<bool>,
 }
 
 async fn install_plugin_route(
@@ -274,7 +277,14 @@ async fn trust_project_plugin_route(
         Err(error) => return plugin_package_error_response(error),
     };
     let user_config_dir = state.sessions.user_config_dir().to_path_buf();
-    let trusted = match trust_project_plugin(&plugin_id, &workspace, &user_config_dir).await {
+    let trusted = match set_project_plugin_trust(
+        &plugin_id,
+        &workspace,
+        &user_config_dir,
+        request.trusted.unwrap_or(true),
+    )
+    .await
+    {
         Ok(trusted) => trusted,
         Err(error) => return plugin_package_error_response(error),
     };
@@ -286,6 +296,44 @@ async fn trust_project_plugin_route(
         object.insert("plugins".to_owned(), json!(plugins));
         object.insert("errors".to_owned(), json!(errors));
     }
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+async fn trust_all_project_plugins_route(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = authorize_owner(&headers, &state) {
+        return response;
+    }
+    let request: TrustProjectPluginRequest = match parse_optional_json(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let workspace = match resolve_requested_workspace(&state, request.workspace.as_deref()) {
+        Ok(workspace) => workspace,
+        Err(error) => return plugin_package_error_response(error),
+    };
+    let trusted = request.trusted.unwrap_or(true);
+    let user_config_dir = state.sessions.user_config_dir().to_path_buf();
+    let updated = match set_all_project_plugin_trust(&workspace, &user_config_dir, trusted).await {
+        Ok(updated) => updated,
+        Err(error) => return plugin_package_error_response(error),
+    };
+
+    let updated_values: Vec<serde_json::Value> = updated
+        .iter()
+        .map(|plugin| serde_json::to_value(plugin).unwrap_or_else(|_| json!({})))
+        .collect();
+    let (plugins, errors) = plugin_snapshot_after_reload(&state).await;
+    let body = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "trusted": trusted,
+        "updated": updated_values,
+        "plugins": plugins,
+        "errors": errors,
+    });
     ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
 }
 
@@ -1661,6 +1709,294 @@ mod tests {
         let trusted = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
             .expect("read trusted hashes");
         assert!(!trusted.contains_key("project-http"));
+
+        server.abort();
+        let _ = server.await;
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
+    }
+
+    #[tokio::test]
+    async fn project_plugin_trust_route_can_revoke_single_trust() {
+        let test = package_test_state().await;
+        let state = test.state.clone();
+        let (base, server) = start_http_server(state.clone()).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("HTTP client");
+        let owner = state.owner_token.to_string();
+        let workspace = test.workspace.canonicalize().expect("canonical workspace");
+        let workspace_text = workspace.to_string_lossy().into_owned();
+        let settings_path = state.sessions.user_config_dir().join("settings.json");
+
+        let alpha_dir = workspace.join(".vanora/plugins/alpha");
+        write_test_plugin(&alpha_dir, "alpha", "0.1.0", json!({"tools": []}));
+        let alpha_hash =
+            crate::runtime::plugins::compute_tree_sha256(&alpha_dir).expect("hash alpha");
+
+        let response = client
+            .post(format!("{base}/v2/plugins/alpha/trust"))
+            .bearer_auth(&owner)
+            .json(&json!({"workspace": workspace_text}))
+            .send()
+            .await
+            .expect("trust alpha project plugin");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let trusted: serde_json::Value = response.json().await.expect("trust JSON");
+        assert_eq!(trusted["id"], "alpha");
+        assert_eq!(trusted["trusted"], true);
+        assert_eq!(trusted["sha256"].as_str(), Some(alpha_hash.as_str()));
+        assert_eq!(trusted["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(trusted["errors"], json!([]));
+        let saved = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
+            .expect("read trusted hashes");
+        assert_eq!(
+            saved.get("alpha").map(String::as_str),
+            Some(alpha_hash.as_str())
+        );
+
+        let response = client
+            .post(format!("{base}/v2/plugins/alpha/trust"))
+            .bearer_auth(&owner)
+            .json(&json!({"workspace": workspace_text, "trusted": false}))
+            .send()
+            .await
+            .expect("untrust alpha project plugin");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        let untrusted: serde_json::Value = response.json().await.expect("untrust JSON");
+        assert_eq!(untrusted["id"], "alpha");
+        assert_eq!(untrusted["trusted"], false);
+        assert_eq!(untrusted["sha256"].as_str(), Some(alpha_hash.as_str()));
+        assert_eq!(untrusted["workspace"], workspace_text);
+        assert_eq!(untrusted["protocolVersion"], PROTOCOL_VERSION);
+        assert!(untrusted["errors"].is_array());
+        assert!(untrusted["plugins"].is_array());
+        let saved = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
+            .expect("read trusted hashes");
+        assert!(!saved.contains_key("alpha"));
+
+        let alias_dir = workspace.join(".vanora/plugins/alias-dir");
+        write_test_plugin(&alias_dir, "alias-manifest", "0.1.0", json!({"tools": []}));
+        let response = client
+            .post(format!("{base}/v2/plugins/alias-dir/trust"))
+            .bearer_auth(&owner)
+            .json(&json!({"workspace": workspace_text}))
+            .send()
+            .await
+            .expect("trust aliased project plugin");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let trusted: serde_json::Value = response.json().await.expect("trust JSON");
+        assert_eq!(trusted["id"], "alias-manifest");
+        assert_eq!(trusted["trusted"], true);
+        let saved = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
+            .expect("read trusted hashes");
+        assert!(saved.contains_key("alias-manifest"));
+
+        let response = client
+            .post(format!("{base}/v2/plugins/alias-dir/trust"))
+            .bearer_auth(&owner)
+            .json(&json!({"workspace": workspace_text, "trusted": false}))
+            .send()
+            .await
+            .expect("untrust aliased project plugin");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let untrusted: serde_json::Value = response.json().await.expect("untrust JSON");
+        assert_eq!(untrusted["id"], "alias-manifest");
+        assert_eq!(untrusted["trusted"], false);
+        let saved = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
+            .expect("read trusted hashes");
+        assert!(!saved.contains_key("alias-manifest"));
+        assert!(!saved.contains_key("alias-dir"));
+
+        let response = client
+            .post(format!("{base}/v2/plugins/missing-plugin/trust"))
+            .bearer_auth(&owner)
+            .json(&json!({"workspace": workspace_text, "trusted": false}))
+            .send()
+            .await
+            .expect("untrust missing project plugin");
+        assert_http_error(response, StatusCode::NOT_FOUND, "plugin_not_found").await;
+
+        server.abort();
+        let _ = server.await;
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
+    }
+
+    #[tokio::test]
+    async fn bulk_project_plugin_trust_route_trusts_and_untrusts_all_plugins() {
+        let test = package_test_state().await;
+        let state = test.state.clone();
+        let (base, server) = start_http_server(state.clone()).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("HTTP client");
+        let owner = state.owner_token.to_string();
+        let workspace = test.workspace.canonicalize().expect("canonical workspace");
+        let workspace_text = workspace.to_string_lossy().into_owned();
+        let settings_path = state.sessions.user_config_dir().join("settings.json");
+
+        let alpha_dir = workspace.join(".vanora/plugins/alpha");
+        write_test_plugin(&alpha_dir, "alpha", "0.1.0", json!({"tools": []}));
+        let beta_dir = workspace.join(".vanora/plugins/beta");
+        write_test_plugin(&beta_dir, "beta", "0.1.0", json!({"tools": []}));
+        let alpha_hash =
+            crate::runtime::plugins::compute_tree_sha256(&alpha_dir).expect("hash alpha");
+        let beta_hash = crate::runtime::plugins::compute_tree_sha256(&beta_dir).expect("hash beta");
+        fs::create_dir_all(settings_path.parent().expect("settings parent"))
+            .expect("create settings dir");
+        fs::write(
+            &settings_path,
+            serde_json::to_vec(&json!({
+                "trustedPlugins": {"other-plugin": "sha256:other"}
+            }))
+            .expect("serialize settings"),
+        )
+        .expect("write settings");
+
+        let response = client
+            .post(format!("{base}/v2/plugins/trust"))
+            .bearer_auth(&owner)
+            .json(&json!({"workspace": workspace_text}))
+            .send()
+            .await
+            .expect("bulk trust project plugins");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        let trusted: serde_json::Value = response.json().await.expect("bulk trust JSON");
+        assert_eq!(trusted["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(trusted["trusted"], true);
+        assert_eq!(trusted["errors"], json!([]));
+        let updated = trusted["updated"].as_array().expect("updated array");
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated[0]["id"], "alpha");
+        assert_eq!(updated[0]["trusted"], true);
+        assert_eq!(updated[0]["sha256"].as_str(), Some(alpha_hash.as_str()));
+        assert_eq!(updated[0]["workspace"], workspace_text);
+        assert_eq!(updated[1]["id"], "beta");
+        assert_eq!(updated[1]["trusted"], true);
+        assert_eq!(updated[1]["sha256"].as_str(), Some(beta_hash.as_str()));
+        assert!(trusted["plugins"].is_array());
+        let saved = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
+            .expect("read trusted hashes");
+        assert_eq!(
+            saved.get("alpha").map(String::as_str),
+            Some(alpha_hash.as_str())
+        );
+        assert_eq!(
+            saved.get("beta").map(String::as_str),
+            Some(beta_hash.as_str())
+        );
+        assert_eq!(
+            saved.get("other-plugin").map(String::as_str),
+            Some("sha256:other")
+        );
+
+        let response = client
+            .post(format!("{base}/v2/plugins/trust"))
+            .bearer_auth(&owner)
+            .json(&json!({"workspace": workspace_text, "trusted": false}))
+            .send()
+            .await
+            .expect("bulk untrust project plugins");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        let untrusted: serde_json::Value = response.json().await.expect("bulk untrust JSON");
+        assert_eq!(untrusted["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(untrusted["trusted"], false);
+        assert!(untrusted["errors"].is_array());
+        assert!(untrusted["plugins"].is_array());
+        let updated = untrusted["updated"].as_array().expect("updated array");
+        assert_eq!(updated.len(), 2);
+        assert!(updated.iter().all(|plugin| plugin["trusted"] == false));
+        let saved = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
+            .expect("read trusted hashes");
+        assert!(!saved.contains_key("alpha"));
+        assert!(!saved.contains_key("beta"));
+        assert_eq!(
+            saved.get("other-plugin").map(String::as_str),
+            Some("sha256:other")
+        );
+
+        let empty_workspace = test.workspace.join("empty-workspace");
+        fs::create_dir_all(&empty_workspace).expect("create empty workspace");
+        let empty_text = empty_workspace
+            .canonicalize()
+            .expect("canonical empty workspace")
+            .to_string_lossy()
+            .into_owned();
+        let response = client
+            .post(format!("{base}/v2/plugins/trust"))
+            .bearer_auth(&owner)
+            .json(&json!({"workspace": empty_text}))
+            .send()
+            .await
+            .expect("bulk trust empty workspace");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let empty_trusted: serde_json::Value = response.json().await.expect("empty trust JSON");
+        assert_eq!(empty_trusted["trusted"], true);
+        assert_eq!(empty_trusted["updated"], json!([]));
+
+        let response = client
+            .post(format!("{base}/v2/plugins/trust"))
+            .bearer_auth(&owner)
+            .json(&json!({"workspace": empty_text, "trusted": false}))
+            .send()
+            .await
+            .expect("bulk untrust empty workspace");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let empty_untrusted: serde_json::Value = response.json().await.expect("empty untrust JSON");
+        assert_eq!(empty_untrusted["trusted"], false);
+        assert_eq!(empty_untrusted["updated"], json!([]));
+
+        let response = client
+            .post(format!("{base}/v2/plugins/trust"))
+            .json(&json!({"workspace": workspace_text}))
+            .send()
+            .await
+            .expect("unauthorized bulk trust");
+        assert_http_error(response, StatusCode::UNAUTHORIZED, "unauthorized").await;
+
+        let response = client
+            .post(format!("{base}/v2/plugins/trust"))
+            .bearer_auth(&owner)
+            .json(&json!({"workspace": "relative/workspace"}))
+            .send()
+            .await
+            .expect("bulk trust relative workspace");
+        assert_http_error(
+            response,
+            StatusCode::BAD_REQUEST,
+            "plugin_workspace_invalid",
+        )
+        .await;
 
         server.abort();
         let _ = server.await;
