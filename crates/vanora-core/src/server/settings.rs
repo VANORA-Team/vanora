@@ -2,7 +2,7 @@
 
 use axum::{
     Json,
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -14,6 +14,11 @@ use crate::runtime::{patch_user_settings_at, read_settings_value_at, settings_re
 use crate::server::access::{AuthenticatedPrincipal, authenticate_host};
 use crate::server::http::session_http_error_response;
 use crate::server::{ServerState, SessionHttpError};
+
+#[derive(Default, Deserialize)]
+pub(crate) struct SettingsQuery {
+    workspace: Option<String>,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,31 +32,95 @@ pub(crate) struct SettingsPatchRequest {
 
 pub(crate) async fn get_settings(
     State(state): State<ServerState>,
+    Query(query): Query<SettingsQuery>,
     headers: HeaderMap,
 ) -> Result<Response, SessionHttpError> {
     authorize_owner(&state, &headers)?;
     let path = state.sessions.user_config_dir().join("settings.json");
-    let (values, revision) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
-        let values = read_settings_value_at(&path)?;
-        let revision = settings_revision_at(&path)?;
-        Ok((values, revision))
-    })
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-    .map_err(|error| {
-        eprintln!("vanora: read user settings: {error:#}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    let trust_store = state.sessions.workspace_trust_store();
+    let workspace_arg = query.workspace;
+    let (values, user, project, sources, workspace, revision) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let user = read_settings_value_at(&path)?;
+            let revision = settings_revision_at(&path)?;
+            let (project, sources, workspace) = if let Some(raw) = workspace_arg {
+                let requested = std::path::PathBuf::from(raw);
+                let trust = trust_store.status(&requested)?;
+                let trusted = trust.allows_project_resources();
+                let workspace = trust.workspace;
+                let project_path = workspace.join(".vanora").join("settings.json");
+                let project = if trusted && project_path.is_file() {
+                    read_settings_value_at(&project_path)?
+                } else {
+                    json!({})
+                };
+                let mut sources = serde_json::Map::new();
+                collect_project_sources(&project, "", &mut sources);
+                (project, Value::Object(sources), Some(workspace))
+            } else {
+                (json!({}), json!({}), None)
+            };
+            let values = merge_json_values(&user, &project);
+            Ok((values, user, project, sources, workspace, revision))
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|error| {
+            eprintln!("vanora: read settings: {error:#}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    let mut response = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "scope": "user",
+        "revision": revision,
+        "values": values,
+        "user": user,
+        "project": project,
+        "sources": sources,
+    });
+    if let Some(workspace) = workspace {
+        response["workspace"] = json!(workspace.to_string_lossy());
+    }
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "scope": "user",
-            "revision": revision,
-            "values": values,
-        })),
+        Json(response),
     )
         .into_response())
+}
+
+fn merge_json_values(base: &Value, overlay: &Value) -> Value {
+    match (base, overlay) {
+        (Value::Object(base), Value::Object(overlay)) => {
+            let mut merged = base.clone();
+            for (key, value) in overlay {
+                let next = match merged.get(key) {
+                    Some(existing) if existing.is_object() && value.is_object() => {
+                        merge_json_values(existing, value)
+                    }
+                    _ => value.clone(),
+                };
+                merged.insert(key.clone(), next);
+            }
+            Value::Object(merged)
+        }
+        _ => overlay.clone(),
+    }
+}
+
+fn collect_project_sources(value: &Value, prefix: &str, sources: &mut serde_json::Map<String, Value>) {
+    if let Some(object) = value.as_object() {
+        for (key, child) in object {
+            let path = if prefix.is_empty() {
+                key.clone()
+            } else {
+                format!("{prefix}.{key}")
+            };
+            sources.insert(path.clone(), json!("project"));
+            if child.is_object() {
+                collect_project_sources(child, &path, sources);
+            }
+        }
+    }
 }
 
 pub(crate) async fn patch_settings(
@@ -159,9 +228,13 @@ mod tests {
         )
         .unwrap();
         let headers = owner_headers(&state.owner_token);
-        let response = get_settings(State(state.clone()), headers.clone())
-            .await
-            .unwrap();
+        let response = get_settings(
+            State(state.clone()),
+            Query(SettingsQuery::default()),
+            headers.clone(),
+        )
+        .await
+        .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let value: Value = serde_json::from_slice(&body).unwrap();
@@ -203,4 +276,64 @@ mod tests {
         assert_eq!(error["error"]["code"], "settings_revision_conflict");
         sessions.shutdown_workers().await.unwrap();
     }
+    #[tokio::test]
+    async fn settings_read_reports_project_overrides_and_sources_when_trusted() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("project");
+        std::fs::create_dir_all(workspace.join(".vanora")).unwrap();
+        std::fs::write(
+            workspace.join(".vanora/settings.json"),
+            r#"{"images":{"autoResize":false},"defaultModel":"project-model"}"#,
+        )
+        .unwrap();
+        let mut config = crate::server::sessions::test_config::test_config(
+            &workspace,
+            "gpt-4o-mini",
+            ThinkingSelection::Unspecified,
+        );
+        config.agent_user_dir = directory.path().join("user/agents");
+        let sessions = crate::server::SessionManager::new(SessionStore::project(&workspace), config);
+        let state = crate::server::http::lan_state_for_test(
+            sessions.clone(),
+            &workspace.join("grants.sqlite"),
+        )
+        .unwrap();
+        let headers = owner_headers(&state.owner_token);
+        let canonical = workspace.canonicalize().unwrap();
+        let response = get_settings(
+            State(state.clone()),
+            Query(SettingsQuery {
+                workspace: Some(canonical.to_string_lossy().into_owned()),
+            }),
+            headers.clone(),
+        )
+        .await
+        .unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["values"], json!({}));
+
+        state
+            .sessions
+            .workspace_trust_store()
+            .set(&canonical, true)
+            .unwrap();
+        let response = get_settings(
+            State(state),
+            Query(SettingsQuery {
+                workspace: Some(canonical.to_string_lossy().into_owned()),
+            }),
+            headers,
+        )
+        .await
+        .unwrap();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let value: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(value["project"]["images"]["autoResize"], false);
+        assert_eq!(value["values"]["defaultModel"], "project-model");
+        assert_eq!(value["sources"]["images.autoResize"], "project");
+        assert_eq!(value["sources"]["defaultModel"], "project");
+        sessions.shutdown_workers().await.unwrap();
+    }
+
 }
