@@ -601,7 +601,7 @@ pub async fn serve_inner(
         .route("/v2/grants/{grant_id}", delete(revoke_session_grant))
         .route("/v2/sessions/{session_id}/ws", get(session_websocket));
     if im.is_some() {
-        app = app
+        app = crate::server::im_config::routes(app)
             .route("/v2/im", get(im_accounts).post(im_accounts))
             .route("/v2/im/test", post(im_test));
     }

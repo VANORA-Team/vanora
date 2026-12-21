@@ -619,7 +619,9 @@ async fn admission(
         let current = mutex_lock(&discovery.remote.current);
         if !current.enabled
             || current.restoring
-            || matches!(request.uri().path(), "/v2/remote/settings" | "/v2/im")
+            || matches!(request.uri().path(), "/v2/remote/settings")
+            || request.uri().path() == "/v2/im"
+            || request.uri().path().starts_with("/v2/im/")
         {
             return Err(StatusCode::NOT_FOUND);
         }
