@@ -2778,4 +2778,60 @@ mod tests {
         ));
         assert!(commands::is_known_websocket_record_type("get_html_preview"));
     }
+    #[test]
+    fn interaction_requests_advertise_valid_permission_decisions() {
+        let scoped = InteractionKind::Permission {
+            tool_name: "bash".to_owned(),
+            input: json!({"command":"cargo test","sandboxPermissions":"with_additional_permissions"}),
+            reason: None,
+            prefix_rule: None,
+            requested_by: None,
+            owner_only: false,
+            once_only: false,
+        };
+        assert_eq!(
+            scoped.allowed_decisions().unwrap(),
+            vec!["deny", "allow_scoped_once"]
+        );
+        let resource = InteractionKind::Permission {
+            tool_name: "request_permissions".to_owned(),
+            input: json!({"resources":["network"]}),
+            reason: None,
+            prefix_rule: None,
+            requested_by: None,
+            owner_only: false,
+            once_only: true,
+        };
+        assert_eq!(
+            resource.allowed_decisions().unwrap(),
+            vec!["deny", "allow_turn", "allow_resources_session"]
+        );
+        let ordinary = InteractionKind::Permission {
+            tool_name: "bash".to_owned(),
+            input: json!({"command":"ls"}),
+            reason: None,
+            prefix_rule: Some(vec!["ls".to_owned()]),
+            requested_by: None,
+            owner_only: false,
+            once_only: false,
+        };
+        assert_eq!(
+            ordinary.allowed_decisions().unwrap(),
+            vec!["deny", "allow_once", "allow_session", "allow_prefix"]
+        );
+        let message = InteractionRequestMessage {
+            message_type: InteractionRequestType::Request,
+            id: 7,
+            kind: scoped,
+            deferred: false,
+            submission_ref: None,
+            tool_call_id: None,
+        };
+        let value = serde_json::to_value(message).unwrap();
+        assert_eq!(
+            value["allowedDecisions"],
+            json!(["deny", "allow_scoped_once"])
+        );
+    }
+
 }
