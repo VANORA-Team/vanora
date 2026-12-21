@@ -1068,6 +1068,140 @@ async fn im_config_routes_are_remote_gated_and_trusted_local_channel_reaches_own
     Ok(())
 }
 
+#[tokio::test]
+async fn session_control_routes_are_local_owner_only_under_remote_admission() -> Result<()> {
+    let core = Core::start().await?;
+    core.enable(None)?;
+    let (url, server) = start_gated_session_control_server(&core.state, false).await?;
+    let http = reqwest::Client::builder().no_proxy().build()?;
+
+    let info = devices::device_info(&core.direct("probe")?).await?;
+    let request = ChallengeRequest::new(&CLIENT)?;
+    let duplicate = serde_json::from_value(serde_json::to_value(&request)?)?;
+    let challenge = {
+        let mut current = mutex_lock(&core.discovery().remote.current);
+        let Current {
+            info: current_info,
+            account,
+            ..
+        } = &mut *current;
+        account
+            .issue(request, current_info)
+            .map_err(|status| anyhow::anyhow!("issue account challenge failed: {status}"))?
+    };
+    let answer = Authentication::answer(
+        &duplicate,
+        challenge,
+        &info.host_id,
+        &info.certificate,
+        &KEY,
+        &CLIENT,
+    )?;
+    let session = {
+        let mut current = mutex_lock(&core.discovery().remote.current);
+        let Current {
+            info: current_info,
+            account,
+            ..
+        } = &mut *current;
+        account
+            .authenticate(answer, current_info)
+            .map_err(|status| anyhow::anyhow!("authenticate account session failed: {status}"))?
+    };
+    let grant = super::super::pair_device_for_test(&core.state.grants)?;
+
+    for (method, path) in [
+        (reqwest::Method::PUT, "/v2/sessions/s1/local-plugin"),
+        (reqwest::Method::DELETE, "/v2/sessions/s1/local-plugin"),
+        (reqwest::Method::POST, "/v2/sessions/s1/browser"),
+        (reqwest::Method::POST, "/v2/sessions/s1/commands/execute"),
+    ] {
+        for token in [
+            None,
+            Some(session.bearer_token.as_str()),
+            Some(grant.bearer_token.as_str()),
+        ] {
+            let mut request = http.request(method.clone(), format!("{url}{path}"));
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            let response = request.json(&serde_json::json!({})).send().await?;
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "{method} {path} must be local-only for token {token:?}"
+            );
+        }
+    }
+
+    let owner = core.state.owner_token.to_string();
+    for (method, path) in [
+        (reqwest::Method::PUT, "/v2/sessions/s1/local-plugin"),
+        (reqwest::Method::DELETE, "/v2/sessions/s1/local-plugin"),
+        (reqwest::Method::POST, "/v2/sessions/s1/browser"),
+        (reqwest::Method::POST, "/v2/sessions/s1/commands/execute"),
+    ] {
+        let response = http
+            .request(method, format!("{url}{path}"))
+            .bearer_auth(&owner)
+            .json(&serde_json::json!({}))
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    let (trusted_url, trusted_server) =
+        start_gated_session_control_server(&core.state, true).await?;
+    let response = http
+        .post(format!("{trusted_url}/v2/sessions/s1/browser"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    server.abort();
+    trusted_server.abort();
+    let _ = server.await;
+    let _ = trusted_server.await;
+    Ok(())
+}
+
+async fn start_gated_session_control_server(
+    state: &ServerState,
+    trusted_local: bool,
+) -> Result<(String, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let mut app = routes(
+        Router::new()
+            .route(
+                "/v2/sessions/{session_id}/local-plugin",
+                axum::routing::put(|| async { StatusCode::OK }).delete(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/v2/sessions/{session_id}/browser",
+                post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/v2/sessions/{session_id}/commands/execute",
+                post(|| async { StatusCode::OK }),
+            ),
+        state,
+    )
+    .with_state(state.clone());
+    if trusted_local {
+        app = app.layer(Extension(crate::server::ipc::LocalChannel::TrustedUnix));
+    }
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    Ok((format!("http://{address}"), server))
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn trusted_local_ipc_channel_bypasses_remote_only_route_gate() -> Result<()> {

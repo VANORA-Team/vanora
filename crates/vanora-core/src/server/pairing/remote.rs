@@ -580,6 +580,17 @@ pub(crate) fn routes(router: Router<ServerState>, state: &ServerState) -> Router
         .layer(middleware::from_fn_with_state(state.clone(), admission))
 }
 
+/// Session-scoped control routes that only a verified local owner may call.
+fn local_only_session_route(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/v2/sessions/") else {
+        return false;
+    };
+    let Some((session_id, action)) = rest.split_once('/') else {
+        return false;
+    };
+    !session_id.is_empty() && matches!(action, "local-plugin" | "browser" | "commands/execute")
+}
+
 async fn admission(
     State(state): State<ServerState>,
     mut request: Request,
@@ -616,12 +627,16 @@ async fn admission(
         return Err(StatusCode::FORBIDDEN);
     }
     if !local_owner {
+        let path = request.uri().path();
+        if local_only_session_route(path) {
+            return Err(StatusCode::NOT_FOUND);
+        }
         let current = mutex_lock(&discovery.remote.current);
         if !current.enabled
             || current.restoring
-            || matches!(request.uri().path(), "/v2/remote/settings")
-            || request.uri().path() == "/v2/im"
-            || request.uri().path().starts_with("/v2/im/")
+            || matches!(path, "/v2/remote/settings")
+            || path == "/v2/im"
+            || path.starts_with("/v2/im/")
         {
             return Err(StatusCode::NOT_FOUND);
         }
