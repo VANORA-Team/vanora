@@ -13,14 +13,15 @@ use crate::runtime::{
     DEFAULT_SESSION_SEARCH_LIMIT, EntryId, SessionId, read_history_search_snapshot,
     search_session_history_filtered, validate_session_search_query,
 };
+use serde::Deserialize;
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 
-use crate::server::access::AuthenticatedPrincipal;
+use crate::server::access::{AuthenticatedPrincipal, authenticate_host};
 use crate::server::{
     ServerState, SessionAccessError, SessionHttpError, authenticate, authorize_http_session_id,
     http::{
@@ -163,4 +164,76 @@ fn recheck_search_scope(state: &ServerState, scope: &SearchScope) -> Result<(), 
     ensure_active_saved_session(&state.sessions, scope.session_id)?;
     ensure_session_exists(&state.sessions, scope.session_id)?;
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HostSearchQuery {
+    q: String,
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Host-authorized cross-session search within one workspace.
+pub(crate) async fn search_host(
+    State(state): State<ServerState>,
+    Query(query): Query<HostSearchQuery>,
+    headers: HeaderMap,
+) -> Result<Response, SessionHttpError> {
+    let principal = authenticate_host(&headers, &state)?;
+    let limit = query.limit.unwrap_or(DEFAULT_SESSION_SEARCH_LIMIT);
+    validate_session_search_query(&query.q, limit).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let workspace = if let Some(raw) = query.workspace.as_deref() {
+        crate::runtime::workspace_trust::resolve_workspace(std::path::Path::new(raw))
+            .map_err(|_| StatusCode::BAD_REQUEST)?
+    } else {
+        state.sessions.default_workspace().to_path_buf()
+    };
+    let hidden = state.host_tasks.hidden_session_ids(&principal).await?;
+    let sessions = state.sessions.clone();
+    let search_query = query.q;
+    let hits = tokio::task::spawn_blocking(move || {
+        let archived = sessions
+            .session_archives()
+            .map(|store| store.archived_sessions())
+            .and_then(|result| result)
+            .unwrap_or_default();
+        let mut hits = search_session_history_filtered(
+            &sessions.store,
+            &workspace,
+            &search_query,
+            limit,
+            |id| !archived.contains_key(&id) && !hidden.contains(&id.to_string()),
+        )?;
+        let archived = sessions
+            .session_archives()
+            .map(|store| store.archived_sessions())
+            .and_then(|result| result)
+            .unwrap_or_default();
+        hits.retain(|hit| {
+            !archived.contains_key(&hit.session_id)
+                && sessions.store.session_summary(hit.session_id).is_ok()
+        });
+        Ok::<_, anyhow::Error>(hits)
+    })
+    .await
+    .map_err(|error| saved_session_access_error(SessionAccessError::Failed(error.into())))?
+    .map_err(|error| saved_session_access_error(SessionAccessError::Failed(error)))?;
+    let hits = hits
+        .into_iter()
+        .map(|mut hit| SessionSearchResponseHit {
+            session_preview: hit.session_preview.take(),
+            hit,
+        })
+        .collect();
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(SessionSearchResponse {
+            protocol_version: PROTOCOL_VERSION,
+            hits,
+        }),
+    )
+        .into_response())
 }

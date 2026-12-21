@@ -503,6 +503,10 @@ pub async fn serve_inner(
         )
         .route("/v2/sessions", get(list_sessions).post(create_session))
         .route(
+            "/v2/sessions/search",
+            get(crate::server::session_search::search_host),
+        )
+        .route(
             "/v2/sessions/events",
             get(crate::server::session_list::websocket),
         )
