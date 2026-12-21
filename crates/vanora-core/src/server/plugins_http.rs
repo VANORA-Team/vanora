@@ -1,22 +1,28 @@
 //! Authenticated owner plugin management routes and inbound plugin webhook router.
 
-use std::env;
+use std::{env, path::PathBuf};
 
 use crate::protocol::PROTOCOL_VERSION;
 use axum::{
     Json, Router,
+    body::Bytes,
     extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::json;
 
-use crate::runtime::plugins::{PluginError, PluginErrorCode, WebhookRequest};
+use crate::runtime::plugins::{
+    PluginError, PluginErrorCode, PluginPackageError, PluginScope, WebhookRequest,
+    install_plugin_package, remove_plugin_package, trust_project_plugin, update_plugin_packages,
+};
 
 use crate::server::{
     access::{authorize, bearer, constant_time_equal},
-    http::{ServerState, session_http_error_response},
+    http::{SESSION_ERROR_CODE_HEADER, ServerState, session_http_error_response},
 };
 
 /// Maximum request body size (`1 MiB`) accepted by `/v2/plugins/{id}/webhook`.
@@ -28,6 +34,14 @@ pub(crate) fn routes(router: Router<ServerState>) -> Router<ServerState> {
     router
         .route("/v2/plugins", get(list_plugins))
         .route("/v2/plugins/reload", post(reload_plugins))
+        .route("/v2/plugins/install", post(install_plugin_route))
+        .route("/v2/plugins/add", post(install_plugin_route))
+        .route("/v2/plugins/update", post(update_plugins_route))
+        .route("/v2/plugins/{plugin_id}/remove", post(remove_plugin_route))
+        .route(
+            "/v2/plugins/{plugin_id}/trust",
+            post(trust_project_plugin_route),
+        )
         .route("/v2/plugins/{plugin_id}/enable", post(enable_plugin))
         .route("/v2/plugins/{plugin_id}/disable", post(disable_plugin))
         .route(
@@ -57,14 +71,350 @@ async fn reload_plugins(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     authorize(&headers, &state.owner_token)?;
-    let errors = state.sessions.reload_plugins().await;
-    let summaries = state.sessions.plugins().unit_summaries();
-    let error_messages: Vec<String> = errors.into_iter().map(|err| err.to_string()).collect();
+    let (summaries, error_messages) = plugin_snapshot_after_reload(&state).await;
     Ok(Json(json!({
         "protocolVersion": PROTOCOL_VERSION,
         "plugins": summaries,
         "errors": error_messages,
     })))
+}
+
+async fn plugin_snapshot_after_reload(
+    state: &ServerState,
+) -> (Vec<crate::runtime::plugins::PluginUnitSummary>, Vec<String>) {
+    let errors = state.sessions.reload_plugins().await;
+    let summaries = state.sessions.plugins().unit_summaries();
+    let error_messages: Vec<String> = errors.into_iter().map(|err| err.to_string()).collect();
+    (summaries, error_messages)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstallPluginRequest {
+    source: String,
+    #[serde(default)]
+    scope: PluginScope,
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    approve_permissions: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginScopeRequest {
+    #[serde(default)]
+    scope: PluginScope,
+    #[serde(default)]
+    workspace: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdatePluginsRequest {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    scope: PluginScope,
+    #[serde(default)]
+    workspace: Option<String>,
+    #[serde(default)]
+    approve_permissions: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrustProjectPluginRequest {
+    #[serde(default)]
+    workspace: Option<String>,
+}
+
+async fn install_plugin_route(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = authorize_owner(&headers, &state) {
+        return response;
+    }
+    let request: InstallPluginRequest = match parse_required_json(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let workspace = match resolve_requested_workspace(&state, request.workspace.as_deref()) {
+        Ok(workspace) => workspace,
+        Err(error) => return plugin_package_error_response(error),
+    };
+    let user_config_dir = state.sessions.user_config_dir().to_path_buf();
+    let installed = match install_plugin_package(
+        &request.source,
+        request.scope,
+        &workspace,
+        &user_config_dir,
+        request.approve_permissions,
+    )
+    .await
+    {
+        Ok(installed) => installed,
+        Err(error) => return plugin_package_error_response(error),
+    };
+
+    let (plugins, errors) = plugin_snapshot_after_reload(&state).await;
+    let plugin_value = serde_json::to_value(&installed).unwrap_or_else(|_| json!({}));
+    let mut body = plugin_value.clone();
+    if let Some(object) = body.as_object_mut() {
+        object.insert("protocolVersion".to_owned(), json!(PROTOCOL_VERSION));
+        object.insert("plugin".to_owned(), plugin_value);
+        object.insert("plugins".to_owned(), json!(plugins));
+        object.insert("errors".to_owned(), json!(errors));
+    }
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+async fn update_plugins_route(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = authorize_owner(&headers, &state) {
+        return response;
+    }
+    let request: UpdatePluginsRequest = match parse_optional_json(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let workspace = match resolve_requested_workspace(&state, request.workspace.as_deref()) {
+        Ok(workspace) => workspace,
+        Err(error) => return plugin_package_error_response(error),
+    };
+    let user_config_dir = state.sessions.user_config_dir().to_path_buf();
+    let updated = match update_plugin_packages(
+        request.id.as_deref(),
+        request.scope,
+        &workspace,
+        &user_config_dir,
+        request.approve_permissions,
+    )
+    .await
+    {
+        Ok(updated) => updated,
+        Err(error) => return plugin_package_error_response(error),
+    };
+
+    let updated_values: Vec<serde_json::Value> = updated
+        .iter()
+        .map(|plugin| serde_json::to_value(plugin).unwrap_or_else(|_| json!({})))
+        .collect();
+    let (plugins, errors) = plugin_snapshot_after_reload(&state).await;
+    let body = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "updated": updated_values,
+        "plugins": plugins,
+        "errors": errors,
+    });
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+async fn remove_plugin_route(
+    State(state): State<ServerState>,
+    Path(plugin_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = authorize_owner(&headers, &state) {
+        return response;
+    }
+    let request: PluginScopeRequest = match parse_optional_json(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let workspace = match resolve_requested_workspace(&state, request.workspace.as_deref()) {
+        Ok(workspace) => workspace,
+        Err(error) => return plugin_package_error_response(error),
+    };
+    let user_config_dir = state.sessions.user_config_dir().to_path_buf();
+    let removed = match remove_plugin_package(
+        &plugin_id,
+        request.scope,
+        &workspace,
+        &user_config_dir,
+    )
+    .await
+    {
+        Ok(removed) => removed,
+        Err(error) => return plugin_package_error_response(error),
+    };
+
+    let (plugins, errors) = plugin_snapshot_after_reload(&state).await;
+    let mut body = serde_json::to_value(&removed).unwrap_or_else(|_| json!({}));
+    if let Some(object) = body.as_object_mut() {
+        object.insert("protocolVersion".to_owned(), json!(PROTOCOL_VERSION));
+        object.insert("plugins".to_owned(), json!(plugins));
+        object.insert("errors".to_owned(), json!(errors));
+    }
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+async fn trust_project_plugin_route(
+    State(state): State<ServerState>,
+    Path(plugin_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = authorize_owner(&headers, &state) {
+        return response;
+    }
+    let request: TrustProjectPluginRequest = match parse_optional_json(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let workspace = match resolve_requested_workspace(&state, request.workspace.as_deref()) {
+        Ok(workspace) => workspace,
+        Err(error) => return plugin_package_error_response(error),
+    };
+    let user_config_dir = state.sessions.user_config_dir().to_path_buf();
+    let trusted = match trust_project_plugin(&plugin_id, &workspace, &user_config_dir).await {
+        Ok(trusted) => trusted,
+        Err(error) => return plugin_package_error_response(error),
+    };
+
+    let (plugins, errors) = plugin_snapshot_after_reload(&state).await;
+    let mut body = serde_json::to_value(&trusted).unwrap_or_else(|_| json!({}));
+    if let Some(object) = body.as_object_mut() {
+        object.insert("protocolVersion".to_owned(), json!(PROTOCOL_VERSION));
+        object.insert("plugins".to_owned(), json!(plugins));
+        object.insert("errors".to_owned(), json!(errors));
+    }
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+fn authorize_owner(headers: &HeaderMap, state: &ServerState) -> Result<(), Response> {
+    authorize(headers, &state.owner_token).map_err(|status| {
+        session_http_error_response(
+            status,
+            "unauthorized",
+            "A valid owner bearer token is required",
+            false,
+        )
+    })
+}
+
+fn resolve_requested_workspace(
+    state: &ServerState,
+    requested: Option<&str>,
+) -> Result<PathBuf, PluginPackageError> {
+    match requested {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(PluginPackageError::InvalidWorkspace(
+                    "workspace must not be empty".to_owned(),
+                ));
+            }
+            let path = std::path::Path::new(trimmed);
+            if !path.is_absolute() {
+                return Err(PluginPackageError::InvalidWorkspace(
+                    "workspace must be an absolute path".to_owned(),
+                ));
+            }
+            crate::runtime::workspace_trust::resolve_workspace(path)
+                .map_err(|error| PluginPackageError::InvalidWorkspace(format!("{error:#}")))
+        }
+        None => Ok(state.sessions.default_workspace().to_path_buf()),
+    }
+}
+
+fn parse_required_json<T: DeserializeOwned>(body: &Bytes) -> Result<T, Response> {
+    if body.is_empty() || body.iter().all(u8::is_ascii_whitespace) {
+        return Err(plugin_request_error("A JSON request body is required"));
+    }
+    serde_json::from_slice(body)
+        .map_err(|error| plugin_request_error(format!("Invalid JSON request body: {error}")))
+}
+
+fn parse_optional_json<T: DeserializeOwned + Default>(body: &Bytes) -> Result<T, Response> {
+    if body.is_empty() || body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body)
+        .map_err(|error| plugin_request_error(format!("Invalid JSON request body: {error}")))
+}
+
+fn plugin_request_error(message: impl Into<String>) -> Response {
+    plugin_http_error_response(
+        StatusCode::BAD_REQUEST,
+        "plugin_request_invalid",
+        message,
+        None,
+    )
+}
+
+fn plugin_package_error_response(error: PluginPackageError) -> Response {
+    let (status, code) = match &error {
+        PluginPackageError::InvalidRequest(_) => {
+            (StatusCode::BAD_REQUEST, "plugin_request_invalid")
+        }
+        PluginPackageError::InvalidPluginId(_) => (StatusCode::BAD_REQUEST, "plugin_id_invalid"),
+        PluginPackageError::InvalidWorkspace(_) => {
+            (StatusCode::BAD_REQUEST, "plugin_workspace_invalid")
+        }
+        PluginPackageError::InvalidManifest(_) => {
+            (StatusCode::BAD_REQUEST, "plugin_manifest_invalid")
+        }
+        PluginPackageError::InvalidPackage(_) => {
+            (StatusCode::BAD_REQUEST, "plugin_package_invalid")
+        }
+        PluginPackageError::UnsupportedSource(_) => {
+            (StatusCode::BAD_REQUEST, "plugin_source_unsupported")
+        }
+        PluginPackageError::SourceNotFound(_) => (StatusCode::NOT_FOUND, "plugin_source_not_found"),
+        PluginPackageError::PluginNotFound(_) => (StatusCode::NOT_FOUND, "plugin_not_found"),
+        PluginPackageError::PermissionApprovalRequired { .. } => {
+            (StatusCode::CONFLICT, "plugin_permission_approval_required")
+        }
+        PluginPackageError::ResourceLimit(_) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, "plugin_package_too_large")
+        }
+        PluginPackageError::FetchFailed(_) => {
+            (StatusCode::BAD_GATEWAY, "plugin_source_fetch_failed")
+        }
+        PluginPackageError::TrustFailed(_) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "plugin_trust_failed")
+        }
+        PluginPackageError::Io(_) => (StatusCode::INTERNAL_SERVER_ERROR, "plugin_package_io_error"),
+    };
+    let details = match &error {
+        PluginPackageError::PermissionApprovalRequired {
+            plugin_id,
+            permissions,
+        } => Some(json!({
+            "id": plugin_id,
+            "permissions": permissions,
+        })),
+        _ => None,
+    };
+    plugin_http_error_response(status, code, error.to_string(), details)
+}
+
+fn plugin_http_error_response(
+    status: StatusCode,
+    code: &'static str,
+    message: impl Into<String>,
+    details: Option<serde_json::Value>,
+) -> Response {
+    let mut error = json!({
+        "code": code,
+        "message": message.into(),
+        "retryable": false,
+    });
+    if let Some(details) = details {
+        error["details"] = details;
+    }
+    let mut response = (status, Json(json!({ "error": error }))).into_response();
+    response
+        .headers_mut()
+        .insert(SESSION_ERROR_CODE_HEADER, HeaderValue::from_static(code));
+    response
 }
 
 async fn enable_plugin(
@@ -294,6 +644,11 @@ fn plugin_error_response(error: PluginError) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::{SessionStore, ThinkingSelection};
+    use crate::server::SessionManager;
+    use axum::body::to_bytes;
+    use std::fs;
+    use std::path::PathBuf;
 
     #[test]
     fn forwarded_headers_strip_owner_and_webhook_credentials() {
@@ -311,5 +666,500 @@ mod tests {
                 ("x-github-event".to_owned(), "push".to_owned()),
             ]
         );
+    }
+
+    struct PackageTestState {
+        _directory: tempfile::TempDir,
+        workspace: PathBuf,
+        state: ServerState,
+    }
+
+    async fn package_test_state() -> PackageTestState {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let workspace = directory.path().join("workspace");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        let mut config = crate::server::sessions::test_config::test_config(
+            &workspace,
+            "gpt-4o-mini",
+            ThinkingSelection::Unspecified,
+        );
+        config.agent_user_dir = directory.path().join("user/agents");
+        let sessions = SessionManager::new(SessionStore::project(&workspace), config);
+        let state = crate::server::http::lan_state_for_test(
+            sessions.clone(),
+            &directory.path().join("grants.sqlite"),
+        )
+        .expect("build test server state");
+        PackageTestState {
+            _directory: directory,
+            workspace,
+            state,
+        }
+    }
+
+    fn owner_headers(state: &ServerState) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", state.owner_token.as_ref())
+                .parse()
+                .expect("authorization header"),
+        );
+        headers
+    }
+
+    fn write_test_plugin(
+        dir: &std::path::Path,
+        id: &str,
+        version: &str,
+        permissions: serde_json::Value,
+    ) {
+        fs::create_dir_all(dir).expect("create plugin dir");
+        let manifest = json!({
+            "apiVersion": 2,
+            "id": id,
+            "name": id,
+            "version": version,
+            "permissions": permissions,
+        });
+        fs::write(
+            dir.join("plugin.json"),
+            serde_json::to_vec(&manifest).expect("serialize manifest"),
+        )
+        .expect("write plugin.json");
+    }
+
+    async fn response_json(response: Response) -> (StatusCode, serde_json::Value) {
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read response body");
+        let value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes).into_owned() }));
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn package_routes_reject_non_owner_and_invalid_requests() {
+        let test = package_test_state().await;
+        let state = test.state.clone();
+        let unauthorized = HeaderMap::new();
+        let wrong = {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::AUTHORIZATION, "Bearer wrong-token".parse().unwrap());
+            headers
+        };
+        let owner = owner_headers(&state);
+        let source = test.workspace.join("source");
+        write_test_plugin(&source, "auth-demo", "0.1.0", json!({"tools": []}));
+        let install_body = Bytes::from(json!({"source": source.to_string_lossy()}).to_string());
+
+        for headers in [unauthorized, wrong] {
+            let response =
+                install_plugin_route(State(state.clone()), headers.clone(), install_body.clone())
+                    .await;
+            let (status, body) = response_json(response).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(body["error"]["code"], "unauthorized");
+
+            let response =
+                update_plugins_route(State(state.clone()), headers.clone(), Bytes::new()).await;
+            let (status, body) = response_json(response).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(body["error"]["code"], "unauthorized");
+
+            let response = remove_plugin_route(
+                State(state.clone()),
+                Path("auth-demo".to_owned()),
+                headers.clone(),
+                Bytes::new(),
+            )
+            .await;
+            let (status, body) = response_json(response).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(body["error"]["code"], "unauthorized");
+
+            let response = trust_project_plugin_route(
+                State(state.clone()),
+                Path("auth-demo".to_owned()),
+                headers,
+                Bytes::new(),
+            )
+            .await;
+            let (status, body) = response_json(response).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert_eq!(body["error"]["code"], "unauthorized");
+        }
+
+        let response = install_plugin_route(
+            State(state.clone()),
+            owner.clone(),
+            Bytes::from("{not json"),
+        )
+        .await;
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "plugin_request_invalid");
+
+        let response =
+            install_plugin_route(State(state.clone()), owner.clone(), Bytes::new()).await;
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "plugin_request_invalid");
+
+        let response = install_plugin_route(
+            State(state.clone()),
+            owner.clone(),
+            Bytes::from(json!({"source": "relative/source"}).to_string()),
+        )
+        .await;
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "plugin_request_invalid");
+
+        let missing = test.workspace.join("missing-source");
+        let response = install_plugin_route(
+            State(state.clone()),
+            owner.clone(),
+            Bytes::from(json!({"source": missing.to_string_lossy()}).to_string()),
+        )
+        .await;
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "plugin_source_not_found");
+
+        let response = remove_plugin_route(
+            State(state.clone()),
+            Path("missing-plugin".to_owned()),
+            owner.clone(),
+            Bytes::new(),
+        )
+        .await;
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "plugin_not_found");
+
+        let response = trust_project_plugin_route(
+            State(state.clone()),
+            Path("missing-plugin".to_owned()),
+            owner.clone(),
+            Bytes::new(),
+        )
+        .await;
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "plugin_not_found");
+
+        let response = trust_project_plugin_route(
+            State(state.clone()),
+            Path("auth-demo".to_owned()),
+            owner,
+            Bytes::from(json!({"workspace": "relative/workspace"}).to_string()),
+        )
+        .await;
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["code"], "plugin_workspace_invalid");
+
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
+    }
+
+    #[tokio::test]
+    async fn install_update_and_remove_routes_manage_global_plugin_packages() {
+        let test = package_test_state().await;
+        let state = test.state.clone();
+        let owner = owner_headers(&state);
+        let source = test.workspace.join("source-http-demo");
+        let permissions = json!({"tools": [], "session": "none"});
+        write_test_plugin(&source, "http-demo", "0.1.0", permissions.clone());
+
+        let response = install_plugin_route(
+            State(state.clone()),
+            owner.clone(),
+            Bytes::from(json!({"source": source.to_string_lossy()}).to_string()),
+        )
+        .await;
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["id"], "http-demo");
+        assert_eq!(body["version"], "0.1.0");
+        assert_eq!(body["scope"], "global");
+        assert_eq!(body["plugin"]["id"], "http-demo");
+        assert_eq!(body["errors"], json!([]));
+        assert!(
+            body["plugins"]
+                .as_array()
+                .expect("plugins array")
+                .iter()
+                .any(|plugin| plugin["id"] == "http-demo")
+        );
+        let user_dir = state.sessions.user_config_dir().to_path_buf();
+        assert!(user_dir.join("plugins/http-demo/plugin.json").is_file());
+        assert!(user_dir.join("plugins.lock").is_file());
+
+        let changed_permissions = json!({"tools": [], "session": "none", "exec": true});
+        write_test_plugin(&source, "http-demo", "0.2.0", changed_permissions.clone());
+        let response = update_plugins_route(
+            State(state.clone()),
+            owner.clone(),
+            Bytes::from(json!({"id": "http-demo"}).to_string()),
+        )
+        .await;
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"]["code"], "plugin_permission_approval_required");
+        assert_eq!(body["error"]["details"]["id"], "http-demo");
+        assert_eq!(body["error"]["details"]["permissions"], changed_permissions);
+
+        let response = update_plugins_route(
+            State(state.clone()),
+            owner.clone(),
+            Bytes::from(json!({"id": "http-demo", "approvePermissions": true}).to_string()),
+        )
+        .await;
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["updated"][0]["id"], "http-demo");
+        assert_eq!(body["updated"][0]["version"], "0.2.0");
+        assert_eq!(body["errors"], json!([]));
+        assert!(
+            body["plugins"]
+                .as_array()
+                .expect("plugins array")
+                .iter()
+                .any(|plugin| plugin["id"] == "http-demo" && plugin["version"] == "0.2.0")
+        );
+
+        let response = remove_plugin_route(
+            State(state.clone()),
+            Path("http-demo".to_owned()),
+            owner.clone(),
+            Bytes::new(),
+        )
+        .await;
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["id"], "http-demo");
+        assert_eq!(body["removed"], true);
+        assert_eq!(body["scope"], "global");
+        assert!(!user_dir.join("plugins/http-demo").exists());
+        assert!(
+            !body["plugins"]
+                .as_array()
+                .expect("plugins array")
+                .iter()
+                .any(|plugin| plugin["id"] == "http-demo")
+        );
+
+        let response = remove_plugin_route(
+            State(state.clone()),
+            Path("http-demo".to_owned()),
+            owner,
+            Bytes::new(),
+        )
+        .await;
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "plugin_not_found");
+
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
+    }
+
+    #[tokio::test]
+    async fn project_install_remove_and_trust_routes_update_project_trust() {
+        let test = package_test_state().await;
+        let state = test.state.clone();
+        let owner = owner_headers(&state);
+        let workspace = test.workspace.canonicalize().expect("canonical workspace");
+        let workspace_text = workspace.to_string_lossy().into_owned();
+        let source = test.workspace.join("source-project-demo");
+        write_test_plugin(&source, "project-demo", "0.1.0", json!({"tools": []}));
+
+        let response = install_plugin_route(
+            State(state.clone()),
+            owner.clone(),
+            Bytes::from(
+                json!({
+                    "source": source.to_string_lossy(),
+                    "scope": "project",
+                    "workspace": workspace_text,
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["id"], "project-demo");
+        assert_eq!(body["scope"], "project");
+        assert_eq!(
+            body["root"].as_str(),
+            Some(
+                workspace
+                    .join(".vanora/plugins/project-demo")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert_eq!(body["errors"], json!([]));
+        assert!(
+            body["plugins"]
+                .as_array()
+                .expect("plugins array")
+                .iter()
+                .any(|plugin| plugin["id"] == "project-demo")
+        );
+        let settings_path = state.sessions.user_config_dir().join("settings.json");
+        let trusted = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
+            .expect("read trusted hashes");
+        assert_eq!(
+            trusted.get("project-demo").map(String::as_str),
+            body["sha256"].as_str()
+        );
+
+        let manual_dir = workspace.join(".vanora/plugins/manual");
+        write_test_plugin(&manual_dir, "manual", "0.1.0", json!({"tools": []}));
+        let response = trust_project_plugin_route(
+            State(state.clone()),
+            Path("manual".to_owned()),
+            owner.clone(),
+            Bytes::from(json!({"workspace": workspace_text}).to_string()),
+        )
+        .await;
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["id"], "manual");
+        assert_eq!(body["trusted"], true);
+        assert_eq!(body["errors"], json!([]));
+        let manual_hash =
+            crate::runtime::plugins::compute_tree_sha256(&manual_dir).expect("hash manual");
+        assert_eq!(body["sha256"].as_str(), Some(manual_hash.as_str()));
+        let trusted = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
+            .expect("read trusted hashes");
+        assert_eq!(
+            trusted.get("manual").map(String::as_str),
+            Some(manual_hash.as_str())
+        );
+        assert!(
+            body["plugins"]
+                .as_array()
+                .expect("plugins array")
+                .iter()
+                .any(|plugin| plugin["id"] == "manual")
+        );
+
+        let response = remove_plugin_route(
+            State(state.clone()),
+            Path("project-demo".to_owned()),
+            owner.clone(),
+            Bytes::from(json!({"scope": "project", "workspace": workspace_text}).to_string()),
+        )
+        .await;
+        let (status, body) = response_json(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["removed"], true);
+        assert_eq!(body["scope"], "project");
+        assert!(!workspace.join(".vanora/plugins/project-demo").exists());
+        let trusted = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
+            .expect("read trusted hashes");
+        assert!(!trusted.contains_key("project-demo"));
+
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
+    }
+
+    #[tokio::test]
+    async fn package_routes_are_reachable_over_http() {
+        let test = package_test_state().await;
+        let state = test.state.clone();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind test server");
+        let address = listener.local_addr().expect("test server address");
+        let app = routes(Router::new()).with_state(state.clone());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+        let url = format!("http://{address}");
+        let source = test.workspace.join("source-route-demo");
+        write_test_plugin(&source, "route-demo", "0.1.0", json!({"tools": []}));
+
+        let installed: serde_json::Value = client
+            .post(format!("{url}/v2/plugins/install"))
+            .bearer_auth(state.owner_token.as_ref())
+            .json(&json!({"source": source.to_string_lossy()}))
+            .send()
+            .await
+            .expect("POST /v2/plugins/install")
+            .error_for_status()
+            .expect("install 200")
+            .json()
+            .await
+            .expect("install JSON");
+        assert_eq!(installed["id"], "route-demo");
+
+        let listed: serde_json::Value = client
+            .get(format!("{url}/v2/plugins"))
+            .bearer_auth(state.owner_token.as_ref())
+            .send()
+            .await
+            .expect("GET /v2/plugins")
+            .error_for_status()
+            .expect("list 200")
+            .json()
+            .await
+            .expect("list JSON");
+        assert!(
+            listed["plugins"]
+                .as_array()
+                .expect("plugins array")
+                .iter()
+                .any(|plugin| plugin["id"] == "route-demo")
+        );
+
+        let removed: serde_json::Value = client
+            .post(format!("{url}/v2/plugins/route-demo/remove"))
+            .bearer_auth(state.owner_token.as_ref())
+            .send()
+            .await
+            .expect("POST /v2/plugins/{id}/remove")
+            .error_for_status()
+            .expect("remove 200")
+            .json()
+            .await
+            .expect("remove JSON");
+        assert_eq!(removed["removed"], true);
+
+        let unauthorized = client
+            .post(format!("{url}/v2/plugins/install"))
+            .json(&json!({"source": source.to_string_lossy()}))
+            .send()
+            .await
+            .expect("unauthorized install");
+        assert_eq_status(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        server.abort();
+        let _ = server.await;
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
+    }
+
+    fn assert_eq_status(left: reqwest::StatusCode, right: StatusCode) {
+        assert_eq!(left.as_u16(), right.as_u16());
     }
 }

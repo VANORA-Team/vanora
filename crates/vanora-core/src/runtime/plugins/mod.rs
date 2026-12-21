@@ -24,6 +24,7 @@ mod discovery;
 pub(crate) mod events;
 mod hooks;
 mod im_guide;
+mod package;
 mod package_paths;
 mod seams;
 mod trust;
@@ -34,6 +35,12 @@ pub(crate) use actions::{PluginActions, SamplingCallback, SubagentCallback};
 pub use discovery::project_plugin_hashes;
 pub(crate) use hooks::HookBus;
 pub use im_guide::{ImSetupGuide, read_installed_im_setup_guide};
+pub use package::{
+    InstalledPlugin, PluginPackageError, PluginScope, RemovedPlugin, TrustedProjectPlugin,
+    VPKG_MAGIC, canonical_permissions_hash, compute_entries_tree_sha256, compute_tree_sha256,
+    encode_vpkg, install_plugin_package, remove_plugin_package, trust_project_plugin,
+    update_plugin_packages,
+};
 pub use package_paths::{MAX_PACKAGE_BYTES, validate_package_id, validate_package_path};
 pub use seams::{
     PluginAutoReviewer, PluginCommandExecutor, PluginProviderAdapter, PluginToolFileSystem,
