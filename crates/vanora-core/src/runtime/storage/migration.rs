@@ -76,6 +76,7 @@ fn has_legacy_teams(directory: &Path) -> Result<bool> {
 }
 
 pub(crate) fn migrate_session_store_if_needed(store: &SessionStore) -> Result<()> {
+    remove_undo_snapshots(store.sessions_dir());
     if !has_workflows(store.sessions_dir())? {
         return Ok(());
     }
@@ -99,6 +100,36 @@ pub(crate) fn migrate_session_store_if_needed(store: &SessionStore) -> Result<()
     }
     remove_empty_workflow_directories(store)?;
     Ok(())
+}
+
+/// Removes the worktree snapshots that session undo kept.
+///
+/// Builds with `/undo` kept a Git object store per worktree under
+/// `<sessions>/.undo`, up to 2 GiB each. Nothing reads them since undo was
+/// removed. A store that cannot be removed now, such as one with a file
+/// another program holds open, stays until a later process tries again; it
+/// never keeps the sessions from opening, and each process tries once.
+fn remove_undo_snapshots(sessions: &Path) {
+    static ATTEMPTED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let undo = sessions.join(".undo");
+    if !undo.is_dir() {
+        return;
+    }
+    {
+        let mut attempted = ATTEMPTED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if attempted.contains(&undo) {
+            return;
+        }
+        attempted.push(undo.clone());
+    }
+    if let Err(error) = fs::remove_dir_all(&undo) {
+        eprintln!(
+            "vanora: warning: could not remove the old undo snapshots in {}: {error}",
+            undo.display()
+        );
+    }
 }
 
 fn has_workflows(sessions: &Path) -> Result<bool> {
@@ -948,6 +979,28 @@ mod tests {
             Some(json!({"hostname": "example"}))
         );
         assert_eq!(cache::catalog(&cache::path(root), "openai")?, Some(catalog));
+        Ok(())
+    }
+
+    #[test]
+    fn opening_a_session_store_removes_the_old_undo_snapshots() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let sessions = directory.path().join("sessions");
+        let objects = sessions.join(".undo/worktrees/0a1b/objects.git/objects/ab");
+        fs::create_dir_all(&objects)?;
+        // Git writes its objects read-only.
+        let object = objects.join("cdef");
+        fs::write(&object, b"blob")?;
+        let mut permissions = fs::metadata(&object)?.permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&object, permissions)?;
+        let transcript = sessions.join("kept.jsonl");
+        fs::write(&transcript, b"{}\n")?;
+
+        migrate_session_store_if_needed(&SessionStore::from_sessions_dir(sessions.clone()))?;
+
+        assert!(!sessions.join(".undo").exists());
+        assert!(transcript.is_file());
         Ok(())
     }
 }
