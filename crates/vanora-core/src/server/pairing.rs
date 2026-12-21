@@ -453,10 +453,23 @@ async fn invite(
     headers: HeaderMap,
 ) -> Result<PrivateJson<PairingChallenge>, StatusCode> {
     authorize(&headers, &state.owner_token)?;
+    let discovery = state.lan_pairing.as_ref().ok_or(StatusCode::NOT_FOUND)?;
+    let address = discovery.address;
     let code = issue_invite(&state).await?;
+    let expires_in_ms = INVITE_TTL_SECONDS.saturating_mul(1000);
+    let expires_at_ms = now_ms()
+        .ok()
+        .and_then(|now| u64::try_from(now).ok())
+        .map(|now| now.saturating_add(expires_in_ms));
+    let qr_text = format!("VANORA-LAN:{address}:{code}");
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
-        Json(PairingChallenge { code }),
+        Json(PairingChallenge {
+            code,
+            qr_text: Some(qr_text),
+            expires_in_ms: Some(expires_in_ms),
+            expires_at_ms,
+        }),
     ))
 }
 

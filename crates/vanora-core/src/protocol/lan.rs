@@ -41,6 +41,14 @@ mod tests {
 #[serde(rename_all = "camelCase")]
 pub struct PairingChallenge {
     pub code: String,
+    /// QR payload the local Desktop/TUI can draw without reconstructing the
+    /// LAN address or code format itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
 }
 
 /// The owner registers a one-time credential and its encrypted invitation.
