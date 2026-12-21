@@ -44,10 +44,17 @@ enum SharedCommand {
     Goal,
     Compact,
     Reload,
+    Init,
 }
 
 impl SharedCommand {
-    const ALL: [Self; 4] = [Self::Plan, Self::Goal, Self::Compact, Self::Reload];
+    const ALL: [Self; 5] = [
+        Self::Plan,
+        Self::Goal,
+        Self::Compact,
+        Self::Reload,
+        Self::Init,
+    ];
 
     fn parse(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
@@ -55,6 +62,7 @@ impl SharedCommand {
             "goal" => Some(Self::Goal),
             "compact" => Some(Self::Compact),
             "reload" => Some(Self::Reload),
+            "init" => Some(Self::Init),
             _ => None,
         }
     }
@@ -65,6 +73,7 @@ impl SharedCommand {
             Self::Goal => "goal",
             Self::Compact => "compact",
             Self::Reload => "reload",
+            Self::Init => "init",
         }
     }
 
@@ -74,6 +83,7 @@ impl SharedCommand {
             Self::Goal => "status | set <text> | pause | resume | clear",
             Self::Compact => "[instructions]",
             Self::Reload => "",
+            Self::Init => "",
         }
     }
 }
@@ -347,6 +357,16 @@ fn build_rpc_command(
         SharedCommand::Reload => {
             ensure_no_arguments(command, arguments)?;
             Ok(RpcCommand::ReloadWorkspaceResources { id: None })
+        }
+        SharedCommand::Init => {
+            ensure_no_arguments(command, arguments)?;
+            Ok(RpcCommand::Prompt {
+                id: None,
+                message: "Create a concise AGENTS.md guide for this workspace describing repository layout, build/test commands, and conventions.".to_owned(),
+                images: Vec::new(),
+                streaming_behavior: None,
+                intent: None,
+            })
         }
     }
 }
@@ -1064,5 +1084,18 @@ mod tests {
         assert!(!body["error"]["message"].as_str().unwrap().is_empty());
 
         test.state.sessions.shutdown_workers().await.unwrap();
+    }
+    #[test]
+    fn init_maps_to_the_shared_agents_guide_prompt() {
+        let parsed = parse_execute_request(json!({"command": "init"})).unwrap();
+        assert_eq!(parsed.command, SharedCommand::Init);
+        match parsed.rpc {
+            RpcCommand::Prompt { message, .. } => {
+                assert!(message.contains("AGENTS.md"));
+                assert!(message.contains("build/test commands"));
+            }
+            other => panic!("unexpected RPC command: {other:?}"),
+        }
+        assert!(parse_execute_request(json!({"command": "init", "arguments": "extra"})).is_err());
     }
 }
