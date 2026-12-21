@@ -1159,6 +1159,490 @@ mod tests {
             .expect("shutdown workers");
     }
 
+    async fn start_http_server(state: ServerState) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind test server");
+        let address = listener.local_addr().expect("test server address");
+        let app = routes(Router::new()).with_state(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{address}"), server)
+    }
+
+    async fn assert_http_error(
+        response: reqwest::Response,
+        status: StatusCode,
+        code: &str,
+    ) -> serde_json::Value {
+        assert_eq!(response.status().as_u16(), status.as_u16());
+        assert_eq!(
+            response
+                .headers()
+                .get(SESSION_ERROR_CODE_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some(code)
+        );
+        let body: serde_json::Value = response.json().await.expect("error JSON");
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(body["error"]["retryable"], false);
+        body
+    }
+
+    #[tokio::test]
+    async fn package_http_routes_enforce_owner_and_map_errors() {
+        let test = package_test_state().await;
+        let state = test.state.clone();
+        let (base, server) = start_http_server(state.clone()).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("HTTP client");
+        let owner = state.owner_token.to_string();
+        let source = test.workspace.join("source-errors");
+        write_test_plugin(&source, "error-demo", "0.1.0", json!({"tools": []}));
+        let source_text = source.to_string_lossy().into_owned();
+
+        for (method, path) in [
+            (reqwest::Method::POST, "/v2/plugins/install"),
+            (reqwest::Method::POST, "/v2/plugins/add"),
+            (reqwest::Method::POST, "/v2/plugins/update"),
+            (reqwest::Method::POST, "/v2/plugins/error-demo/remove"),
+            (reqwest::Method::POST, "/v2/plugins/error-demo/trust"),
+        ] {
+            let response = client
+                .request(method, format!("{base}{path}"))
+                .json(&json!({"source": source_text}))
+                .send()
+                .await
+                .expect("unauthorized package request");
+            let body = assert_http_error(response, StatusCode::UNAUTHORIZED, "unauthorized").await;
+            assert_eq!(
+                body["error"]["message"],
+                "A valid owner bearer token is required"
+            );
+        }
+
+        let response = client
+            .post(format!("{base}/v2/plugins/install"))
+            .bearer_auth("wrong-owner-token")
+            .json(&json!({"source": source_text}))
+            .send()
+            .await
+            .expect("wrong owner install");
+        assert_http_error(response, StatusCode::UNAUTHORIZED, "unauthorized").await;
+
+        let response = client
+            .post(format!("{base}/v2/plugins/install"))
+            .bearer_auth(&owner)
+            .body("{not json")
+            .send()
+            .await
+            .expect("invalid JSON install");
+        assert_http_error(response, StatusCode::BAD_REQUEST, "plugin_request_invalid").await;
+
+        let response = client
+            .post(format!("{base}/v2/plugins/install"))
+            .bearer_auth(&owner)
+            .send()
+            .await
+            .expect("empty install");
+        assert_http_error(response, StatusCode::BAD_REQUEST, "plugin_request_invalid").await;
+
+        let response = client
+            .post(format!("{base}/v2/plugins/install"))
+            .bearer_auth(&owner)
+            .json(&json!({"source": "relative/source"}))
+            .send()
+            .await
+            .expect("relative source install");
+        assert_http_error(response, StatusCode::BAD_REQUEST, "plugin_request_invalid").await;
+
+        let missing = test.workspace.join("missing-source");
+        let response = client
+            .post(format!("{base}/v2/plugins/install"))
+            .bearer_auth(&owner)
+            .json(&json!({"source": missing.to_string_lossy()}))
+            .send()
+            .await
+            .expect("missing source install");
+        assert_http_error(response, StatusCode::NOT_FOUND, "plugin_source_not_found").await;
+
+        let response = client
+            .post(format!("{base}/v2/plugins/install"))
+            .bearer_auth(&owner)
+            .json(&json!({"source": "http://example.com/plugin.vpkg"}))
+            .send()
+            .await
+            .expect("unsupported source install");
+        assert_http_error(
+            response,
+            StatusCode::BAD_REQUEST,
+            "plugin_source_unsupported",
+        )
+        .await;
+
+        let bad_manifest = test.workspace.join("bad-manifest");
+        fs::create_dir_all(&bad_manifest).expect("create bad manifest dir");
+        fs::write(bad_manifest.join("plugin.json"), "{not json").expect("write bad manifest");
+        let response = client
+            .post(format!("{base}/v2/plugins/install"))
+            .bearer_auth(&owner)
+            .json(&json!({"source": bad_manifest.to_string_lossy()}))
+            .send()
+            .await
+            .expect("bad manifest install");
+        assert_http_error(response, StatusCode::BAD_REQUEST, "plugin_manifest_invalid").await;
+
+        let no_manifest = test.workspace.join("no-manifest");
+        fs::create_dir_all(&no_manifest).expect("create manifestless dir");
+        fs::write(no_manifest.join("README.md"), "# no manifest").expect("write readme");
+        let response = client
+            .post(format!("{base}/v2/plugins/install"))
+            .bearer_auth(&owner)
+            .json(&json!({"source": no_manifest.to_string_lossy()}))
+            .send()
+            .await
+            .expect("manifestless install");
+        assert_http_error(response, StatusCode::BAD_REQUEST, "plugin_package_invalid").await;
+
+        let response = client
+            .post(format!("{base}/v2/plugins/install"))
+            .bearer_auth(&owner)
+            .json(&json!({
+                "source": source_text,
+                "scope": "project",
+                "workspace": "relative/workspace"
+            }))
+            .send()
+            .await
+            .expect("relative workspace install");
+        assert_http_error(
+            response,
+            StatusCode::BAD_REQUEST,
+            "plugin_workspace_invalid",
+        )
+        .await;
+
+        let response = client
+            .post(format!("{base}/v2/plugins/bad.id/remove"))
+            .bearer_auth(&owner)
+            .send()
+            .await
+            .expect("invalid plugin id remove");
+        assert_http_error(response, StatusCode::BAD_REQUEST, "plugin_id_invalid").await;
+
+        let response = client
+            .post(format!("{base}/v2/plugins/missing-plugin/remove"))
+            .bearer_auth(&owner)
+            .send()
+            .await
+            .expect("missing plugin remove");
+        assert_http_error(response, StatusCode::NOT_FOUND, "plugin_not_found").await;
+
+        let response = client
+            .post(format!("{base}/v2/plugins/missing-plugin/trust"))
+            .bearer_auth(&owner)
+            .send()
+            .await
+            .expect("missing plugin trust");
+        assert_http_error(response, StatusCode::NOT_FOUND, "plugin_not_found").await;
+
+        let response = client
+            .post(format!("{base}/v2/plugins/update"))
+            .bearer_auth(&owner)
+            .json(&json!({"id": "missing-plugin"}))
+            .send()
+            .await
+            .expect("missing plugin update");
+        assert_http_error(response, StatusCode::NOT_FOUND, "plugin_not_found").await;
+
+        let response = client
+            .post(format!("{base}/v2/plugins/update"))
+            .bearer_auth(&owner)
+            .json(&json!({"id": "bad.id"}))
+            .send()
+            .await
+            .expect("invalid plugin id update");
+        assert_http_error(response, StatusCode::BAD_REQUEST, "plugin_id_invalid").await;
+
+        server.abort();
+        let _ = server.await;
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
+    }
+
+    #[tokio::test]
+    async fn package_http_lifecycle_installs_updates_with_approval_and_removes() {
+        let test = package_test_state().await;
+        let state = test.state.clone();
+        let (base, server) = start_http_server(state.clone()).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("HTTP client");
+        let owner = state.owner_token.to_string();
+        let source = test.workspace.join("source-http-lifecycle");
+        write_test_plugin(
+            &source,
+            "http-lifecycle",
+            "0.1.0",
+            json!({"tools": [], "session": "none"}),
+        );
+
+        let response = client
+            .post(format!("{base}/v2/plugins/add"))
+            .bearer_auth(&owner)
+            .json(&json!({"source": source.to_string_lossy()}))
+            .send()
+            .await
+            .expect("install via /add alias");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        let installed: serde_json::Value = response.json().await.expect("install JSON");
+        assert_eq!(installed["id"], "http-lifecycle");
+        assert_eq!(installed["version"], "0.1.0");
+        assert_eq!(installed["scope"], "global");
+        assert_eq!(installed["plugin"]["id"], "http-lifecycle");
+        assert_eq!(installed["errors"], json!([]));
+        assert!(
+            installed["plugins"]
+                .as_array()
+                .expect("plugins array")
+                .iter()
+                .any(|plugin| plugin["id"] == "http-lifecycle")
+        );
+        let user_dir = state.sessions.user_config_dir().to_path_buf();
+        assert!(
+            user_dir
+                .join("plugins/http-lifecycle/plugin.json")
+                .is_file()
+        );
+
+        write_test_plugin(
+            &source,
+            "http-lifecycle",
+            "0.2.0",
+            json!({"tools": [], "session": "none"}),
+        );
+        let response = client
+            .post(format!("{base}/v2/plugins/update"))
+            .bearer_auth(&owner)
+            .json(&json!({"id": "http-lifecycle"}))
+            .send()
+            .await
+            .expect("version bump update");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let updated: serde_json::Value = response.json().await.expect("update JSON");
+        assert_eq!(updated["updated"][0]["version"], "0.2.0");
+        assert_eq!(updated["errors"], json!([]));
+
+        let changed_permissions = json!({"tools": [], "session": "none", "exec": true});
+        write_test_plugin(
+            &source,
+            "http-lifecycle",
+            "0.3.0",
+            changed_permissions.clone(),
+        );
+        let response = client
+            .post(format!("{base}/v2/plugins/update"))
+            .bearer_auth(&owner)
+            .json(&json!({"id": "http-lifecycle"}))
+            .send()
+            .await
+            .expect("permission changing update");
+        let body = assert_http_error(
+            response,
+            StatusCode::CONFLICT,
+            "plugin_permission_approval_required",
+        )
+        .await;
+        assert_eq!(body["error"]["details"]["id"], "http-lifecycle");
+        assert_eq!(body["error"]["details"]["permissions"], changed_permissions);
+
+        let response = client
+            .post(format!("{base}/v2/plugins/update"))
+            .bearer_auth(&owner)
+            .json(&json!({"id": "http-lifecycle", "approvePermissions": true}))
+            .send()
+            .await
+            .expect("approved update");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let updated: serde_json::Value = response.json().await.expect("approved update JSON");
+        assert_eq!(updated["updated"][0]["version"], "0.3.0");
+        assert!(
+            updated["plugins"]
+                .as_array()
+                .expect("plugins array")
+                .iter()
+                .any(|plugin| plugin["id"] == "http-lifecycle" && plugin["version"] == "0.3.0")
+        );
+
+        let response = client
+            .post(format!("{base}/v2/plugins/http-lifecycle/remove"))
+            .bearer_auth(&owner)
+            .send()
+            .await
+            .expect("remove plugin");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        let removed: serde_json::Value = response.json().await.expect("remove JSON");
+        assert_eq!(removed["id"], "http-lifecycle");
+        assert_eq!(removed["removed"], true);
+        assert_eq!(removed["scope"], "global");
+        assert!(!user_dir.join("plugins/http-lifecycle").exists());
+        assert!(
+            !removed["plugins"]
+                .as_array()
+                .expect("plugins array")
+                .iter()
+                .any(|plugin| plugin["id"] == "http-lifecycle")
+        );
+
+        let response = client
+            .post(format!("{base}/v2/plugins/http-lifecycle/remove"))
+            .bearer_auth(&owner)
+            .send()
+            .await
+            .expect("remove missing plugin");
+        assert_http_error(response, StatusCode::NOT_FOUND, "plugin_not_found").await;
+
+        server.abort();
+        let _ = server.await;
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
+    }
+
+    #[tokio::test]
+    async fn project_package_http_lifecycle_installs_trusts_and_removes() {
+        let test = package_test_state().await;
+        let state = test.state.clone();
+        let (base, server) = start_http_server(state.clone()).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("HTTP client");
+        let owner = state.owner_token.to_string();
+        let workspace = test.workspace.canonicalize().expect("canonical workspace");
+        let workspace_text = workspace.to_string_lossy().into_owned();
+        let source = test.workspace.join("source-project-http");
+        write_test_plugin(&source, "project-http", "0.1.0", json!({"tools": []}));
+
+        let response = client
+            .post(format!("{base}/v2/plugins/install"))
+            .bearer_auth(&owner)
+            .json(&json!({
+                "source": source.to_string_lossy(),
+                "scope": "project",
+                "workspace": workspace_text
+            }))
+            .send()
+            .await
+            .expect("project install");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let installed: serde_json::Value = response.json().await.expect("project install JSON");
+        assert_eq!(installed["id"], "project-http");
+        assert_eq!(installed["scope"], "project");
+        assert_eq!(
+            installed["root"].as_str(),
+            Some(
+                workspace
+                    .join(".vanora/plugins/project-http")
+                    .to_string_lossy()
+                    .as_ref()
+            )
+        );
+        assert_eq!(installed["errors"], json!([]));
+        let settings_path = state.sessions.user_config_dir().join("settings.json");
+        let trusted = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
+            .expect("read trusted hashes");
+        assert_eq!(
+            trusted.get("project-http").map(String::as_str),
+            installed["sha256"].as_str()
+        );
+
+        let manual_dir = workspace.join(".vanora/plugins/manual-http");
+        write_test_plugin(&manual_dir, "manual-http", "0.1.0", json!({"tools": []}));
+        let response = client
+            .post(format!("{base}/v2/plugins/manual-http/trust"))
+            .bearer_auth(&owner)
+            .json(&json!({"workspace": workspace_text}))
+            .send()
+            .await
+            .expect("trust manual project plugin");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let trusted_plugin: serde_json::Value = response.json().await.expect("trust JSON");
+        assert_eq!(trusted_plugin["id"], "manual-http");
+        assert_eq!(trusted_plugin["trusted"], true);
+        assert_eq!(trusted_plugin["errors"], json!([]));
+        let manual_hash =
+            crate::runtime::plugins::compute_tree_sha256(&manual_dir).expect("hash manual");
+        assert_eq!(
+            trusted_plugin["sha256"].as_str(),
+            Some(manual_hash.as_str())
+        );
+        let trusted = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
+            .expect("read trusted hashes");
+        assert_eq!(
+            trusted.get("manual-http").map(String::as_str),
+            Some(manual_hash.as_str())
+        );
+        assert!(
+            trusted_plugin["plugins"]
+                .as_array()
+                .expect("plugins array")
+                .iter()
+                .any(|plugin| plugin["id"] == "manual-http")
+        );
+
+        let response = client
+            .post(format!("{base}/v2/plugins/project-http/remove"))
+            .bearer_auth(&owner)
+            .json(&json!({
+                "scope": "project",
+                "workspace": workspace_text
+            }))
+            .send()
+            .await
+            .expect("remove project plugin");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let removed: serde_json::Value = response.json().await.expect("project remove JSON");
+        assert_eq!(removed["id"], "project-http");
+        assert_eq!(removed["removed"], true);
+        assert_eq!(removed["scope"], "project");
+        assert!(!workspace.join(".vanora/plugins/project-http").exists());
+        let trusted = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
+            .expect("read trusted hashes");
+        assert!(!trusted.contains_key("project-http"));
+
+        server.abort();
+        let _ = server.await;
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
+    }
+
     fn assert_eq_status(left: reqwest::StatusCode, right: StatusCode) {
         assert_eq!(left.as_u16(), right.as_u16());
     }

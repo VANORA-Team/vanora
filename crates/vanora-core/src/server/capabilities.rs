@@ -158,4 +158,201 @@ mod tests {
         );
         sessions.shutdown_workers().await.unwrap();
     }
+
+    #[tokio::test]
+    async fn local_identity_requires_trusted_local_channel() {
+        assert_eq!(
+            local_identity(None).await.unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
+        let expected = json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "coreVersion": env!("CARGO_PKG_VERSION"),
+            "coreIdentity": crate::runtime::daemon::core_identity(),
+        });
+        for channel in [
+            crate::server::ipc::LocalChannel::TrustedUnix,
+            crate::server::ipc::LocalChannel::TrustedWindowsPipe,
+        ] {
+            assert!(channel.is_trusted());
+            let Json(value) = local_identity(Some(axum::Extension(channel)))
+                .await
+                .expect("trusted local channel is accepted");
+            assert_eq!(value, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn local_identity_route_requires_trusted_channel_marker() {
+        use crate::server::ipc::LocalChannel;
+        use axum::Router;
+        use axum::routing::get;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        let sessions = crate::server::SessionManager::new(
+            SessionStore::project(workspace),
+            crate::server::sessions::test_config::test_config(
+                workspace,
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
+        );
+        let state = crate::server::http::lan_state_for_test(
+            sessions.clone(),
+            &workspace.join("grants.sqlite"),
+        )
+        .unwrap();
+        let untrusted_app = Router::new()
+            .route("/v2/local/identity", get(local_identity))
+            .route("/v2/capabilities", get(capabilities))
+            .with_state(state.clone());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let tcp = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = tcp.local_addr().unwrap();
+        let untrusted = tokio::spawn(async move {
+            let _ = axum::serve(tcp, untrusted_app).await;
+        });
+        let url = format!("http://{address}");
+        let response = client
+            .get(format!("{url}/v2/local/identity"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), StatusCode::NOT_FOUND.as_u16());
+        let response = client
+            .get(format!("{url}/v2/local/identity"))
+            .bearer_auth(state.owner_token.as_ref())
+            .header("x-vanora-local-channel", "unix")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), StatusCode::NOT_FOUND.as_u16());
+        let response = client
+            .get(format!("{url}/v2/capabilities"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status().as_u16(),
+            StatusCode::UNAUTHORIZED.as_u16()
+        );
+
+        let trusted_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let trusted_address = trusted_listener.local_addr().unwrap();
+        let trusted_app = Router::new()
+            .route("/v2/local/identity", get(local_identity))
+            .route("/v2/capabilities", get(capabilities))
+            .with_state(state.clone())
+            .layer(axum::Extension(LocalChannel::TrustedUnix));
+        let trusted = tokio::spawn(async move {
+            let _ = axum::serve(trusted_listener, trusted_app).await;
+        });
+        let trusted_url = format!("http://{trusted_address}");
+        let response = client
+            .get(format!("{trusted_url}/v2/local/identity"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let value: Value = response.json().await.unwrap();
+        assert_eq!(
+            value,
+            json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "coreVersion": env!("CARGO_PKG_VERSION"),
+                "coreIdentity": crate::runtime::daemon::core_identity(),
+            })
+        );
+        let response = client
+            .get(format!("{trusted_url}/v2/capabilities"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status().as_u16(),
+            StatusCode::UNAUTHORIZED.as_u16()
+        );
+
+        untrusted.abort();
+        trusted.abort();
+        let _ = untrusted.await;
+        let _ = trusted.await;
+        sessions.shutdown_workers().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn unix_http(path: &std::path::Path, request: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::UnixStream::connect(path).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_identity_route_over_unix_socket_is_unauthenticated() {
+        use axum::Router;
+        use axum::routing::get;
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path();
+        let sessions = crate::server::SessionManager::new(
+            SessionStore::project(workspace),
+            crate::server::sessions::test_config::test_config(
+                workspace,
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
+        );
+        let state = crate::server::http::lan_state_for_test(
+            sessions.clone(),
+            &workspace.join("grants.sqlite"),
+        )
+        .unwrap();
+        let socket_path = directory.path().join("local.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let app = Router::new()
+            .route("/v2/local/identity", get(local_identity))
+            .route("/v2/capabilities", get(capabilities))
+            .with_state(state)
+            .layer(axum::Extension(
+                crate::server::ipc::LocalChannel::TrustedUnix,
+            ));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let response = unix_http(
+            &socket_path,
+            "GET /v2/local/identity HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        let value: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(value["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(value["coreVersion"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            value["coreIdentity"],
+            crate::runtime::daemon::core_identity()
+        );
+        let response = unix_http(
+            &socket_path,
+            "GET /v2/capabilities HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+
+        server.abort();
+        let _ = server.await;
+        sessions.shutdown_workers().await.unwrap();
+    }
 }

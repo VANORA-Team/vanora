@@ -548,6 +548,215 @@ async fn oauth_relay_first_contact_live_shutdown_pending_shutdown_and_resume() -
     Ok(())
 }
 
+fn write_im_config(state: &ServerState) -> Result<()> {
+    let path = state.sessions.user_config_dir().join("im.json");
+    std::fs::create_dir_all(path.parent().context("IM config directory")?)?;
+    std::fs::write(
+        &path,
+        serde_json::to_vec(&serde_json::json!({
+            "server": {
+                "url": "https://vanora.example:7717",
+                "token": "remote-gate-server-secret"
+            },
+            "owners": ["telegram:42"],
+            "channels": [{
+                "name": "telegram",
+                "adapter": "telegram",
+                "managed": true,
+                "env": {
+                    "TELEGRAM_BOT_TOKEN": "123456789:remote-gate-telegram-secret"
+                }
+            }]
+        }))?,
+    )?;
+    Ok(())
+}
+
+async fn start_gated_im_config_server(
+    state: &ServerState,
+    trusted_local: bool,
+) -> Result<(String, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let address = listener.local_addr()?;
+    let mut app = crate::server::im_config::routes(Router::new())
+        .route(
+            "/v2/health",
+            get(|| async { Json(serde_json::json!({"status": "ok"})) }),
+        )
+        .route(
+            "/v2/local/identity",
+            get(crate::server::capabilities::local_identity),
+        )
+        .layer(middleware::from_fn_with_state(state.clone(), admission))
+        .with_state(state.clone());
+    if trusted_local {
+        app = app.layer(Extension(crate::server::ipc::LocalChannel::TrustedUnix));
+    }
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    Ok((format!("http://{address}"), server))
+}
+
+#[tokio::test]
+async fn im_config_routes_are_remote_gated_and_trusted_local_channel_reaches_owner_auth()
+-> Result<()> {
+    let core = Core::start().await?;
+    write_im_config(&core.state)?;
+    core.enable(None)?;
+    let (url, server) = start_gated_im_config_server(&core.state, false).await?;
+    let http = reqwest::Client::builder().no_proxy().build()?;
+
+    // Remote admission is active and lets ordinary requests through while Remote is on.
+    let health = http.get(format!("{url}/v2/health")).send().await?;
+    assert_eq!(health.status(), StatusCode::OK);
+
+    // A valid remote account token is accepted by admission generally, but the
+    // IM routes stay local-only regardless of the Remote switch.
+    let info = devices::device_info(&core.direct("probe")?).await?;
+    let request = ChallengeRequest::new(&CLIENT)?;
+    let duplicate = serde_json::from_value(serde_json::to_value(&request)?)?;
+    let challenge = {
+        let mut current = mutex_lock(&core.discovery().remote.current);
+        let Current {
+            info: current_info,
+            account,
+            ..
+        } = &mut *current;
+        account
+            .issue(request, current_info)
+            .map_err(|status| anyhow::anyhow!("issue account challenge failed: {status}"))?
+    };
+    let answer = Authentication::answer(
+        &duplicate,
+        challenge,
+        &info.host_id,
+        &info.certificate,
+        &KEY,
+        &CLIENT,
+    )?;
+    let session = {
+        let mut current = mutex_lock(&core.discovery().remote.current);
+        let Current {
+            info: current_info,
+            account,
+            ..
+        } = &mut *current;
+        account
+            .authenticate(answer, current_info)
+            .map_err(|status| anyhow::anyhow!("authenticate account session failed: {status}"))?
+    };
+    let grant = super::super::pair_device_for_test(&core.state.grants)?;
+
+    for (method, path) in [
+        (reqwest::Method::GET, "/v2/im/config"),
+        (reqwest::Method::PUT, "/v2/im/config"),
+        (reqwest::Method::POST, "/v2/im/config/verify"),
+    ] {
+        for token in [
+            None,
+            Some(session.bearer_token.as_str()),
+            Some(grant.bearer_token.as_str()),
+        ] {
+            let mut request = http.request(method.clone(), format!("{url}{path}"));
+            if let Some(token) = token {
+                request = request.bearer_auth(token);
+            }
+            let response = request
+                .json(&serde_json::json!({"platform": "telegram"}))
+                .send()
+                .await?;
+            assert_eq!(
+                response.status(),
+                StatusCode::NOT_FOUND,
+                "{method} {path} must be remote-gated for token {token:?}"
+            );
+        }
+    }
+
+    let owner = core.state.owner_token.to_string();
+    let response = http
+        .get(format!("{url}/v2/local/identity"))
+        .bearer_auth(&owner)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let response = http
+        .get(format!("{url}/v2/im/config"))
+        .bearer_auth(&owner)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = response.json().await?;
+    assert_eq!(body["exists"], true);
+    assert_eq!(body["redacted"], true);
+    assert_eq!(body["config"]["server"]["token"], "<redacted>");
+    let encoded = body.to_string();
+    assert!(!encoded.contains("remote-gate-server-secret"));
+    assert!(!encoded.contains("remote-gate-telegram-secret"));
+
+    let response = http
+        .post(format!("{url}/v2/im/config/verify"))
+        .bearer_auth(&owner)
+        .json(&serde_json::json!({
+            "platform": "telegram",
+            "values": {"TELEGRAM_BOT_TOKEN": "short-secret-value"}
+        }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body: serde_json::Value = response.json().await?;
+    assert_eq!(body["error"]["code"], "im_credentials_invalid");
+    assert!(!body.to_string().contains("short-secret-value"));
+
+    // The trusted local channel bypasses remote admission but not owner auth.
+    let (trusted_url, trusted_server) = start_gated_im_config_server(&core.state, true).await?;
+    let response = http
+        .get(format!("{trusted_url}/v2/im/config"))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body: serde_json::Value = response.json().await?;
+    assert_eq!(body["error"]["code"], "unauthorized");
+
+    let response = http
+        .post(format!("{trusted_url}/v2/im/config/verify"))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let response = http
+        .get(format!("{trusted_url}/v2/im/config"))
+        .bearer_auth(&owner)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = response.json().await?;
+    assert_eq!(body["config"]["server"]["token"], "<redacted>");
+
+    let response = http
+        .get(format!("{trusted_url}/v2/local/identity"))
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let identity: serde_json::Value = response.json().await?;
+    assert_eq!(
+        identity["coreIdentity"],
+        crate::runtime::daemon::core_identity()
+    );
+
+    server.abort();
+    trusted_server.abort();
+    let _ = server.await;
+    let _ = trusted_server.await;
+    Ok(())
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn trusted_local_ipc_channel_bypasses_remote_only_route_gate() -> Result<()> {
@@ -560,6 +769,14 @@ async fn trusted_local_ipc_channel_bypasses_remote_only_route_gate() -> Result<(
         .route(
             "/v2/im",
             get(|| async { Json(serde_json::json!({"ok": true})) }),
+        )
+        .route(
+            "/v2/local/identity",
+            get(crate::server::capabilities::local_identity),
+        )
+        .route(
+            "/v2/capabilities",
+            get(crate::server::capabilities::capabilities),
         )
         .layer(middleware::from_fn_with_state(state.clone(), admission))
         .with_state(state);
@@ -581,6 +798,44 @@ async fn trusted_local_ipc_channel_bypasses_remote_only_route_gate() -> Result<(
         "trusted local IPC request was rejected by remote admission: {response}"
     );
     assert!(response.contains("\"ok\":true"), "{response}");
+
+    let mut stream = tokio::net::UnixStream::connect(&endpoint_path).await?;
+    stream
+        .write_all(
+            b"GET /v2/local/identity HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await?;
+    let response = String::from_utf8_lossy(&response);
+    assert!(
+        response.contains("200 OK"),
+        "local identity probe was rejected over trusted local IPC: {response}"
+    );
+    let (_, body) = response.split_once("\r\n\r\n").expect("HTTP body");
+    let identity: serde_json::Value = serde_json::from_str(body)?;
+    assert_eq!(
+        identity["protocolVersion"],
+        crate::protocol::PROTOCOL_VERSION
+    );
+    assert_eq!(identity["coreVersion"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        identity["coreIdentity"],
+        crate::runtime::daemon::core_identity()
+    );
+
+    let mut stream = tokio::net::UnixStream::connect(&endpoint_path).await?;
+    stream
+        .write_all(b"GET /v2/capabilities HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await?;
+    let response = String::from_utf8_lossy(&response);
+    assert!(
+        response.starts_with("HTTP/1.1 401"),
+        "trusted local IPC bypassed owner auth for capabilities: {response}"
+    );
+
     local.shutdown().await;
     let _ = std::fs::remove_file(&daemon_file);
     Ok(())
