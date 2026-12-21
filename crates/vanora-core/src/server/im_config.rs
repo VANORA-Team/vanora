@@ -38,6 +38,7 @@ const REDACTED: &str = "<redacted>";
 pub(crate) fn routes(router: Router<ServerState>) -> Router<ServerState> {
     router
         .route("/v2/im/config", get(get_im_config).put(put_im_config))
+        .route("/v2/im/config/save", post(save_im_channel))
         .route("/v2/im/config/verify", post(verify_im_config))
 }
 
@@ -521,6 +522,92 @@ pub(crate) async fn put_im_config(
     Ok(json_response(response))
 }
 
+/// Save one channel from platform/values/owners using Core's setup merge,
+/// then validate, write atomically and reload through the normal config path.
+pub(crate) async fn save_im_channel(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ImConfigError> {
+    authorize_owner(&state, &headers)?;
+    let parsed = parse_json_body(&body)?;
+    let object = parsed
+        .as_object()
+        .expect("parse_json_body returns a JSON object");
+    let platform_raw = object
+        .get("platform")
+        .or_else(|| object.get("key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            ImConfigError::new(
+                StatusCode::BAD_REQUEST,
+                "im_platform_unsupported",
+                "Field \"platform\" is required",
+            )
+        })?;
+    let platform = setup::platform(platform_raw).ok_or_else(|| {
+        ImConfigError::new(
+            StatusCode::BAD_REQUEST,
+            "im_platform_unsupported",
+            format!("Unsupported IM platform {platform_raw:?}"),
+        )
+    })?;
+    let mut secrets = Vec::new();
+    let values = extract_verify_values(object, &mut secrets)?;
+    if let Err((focus, message)) = setup::check_values(platform, &values) {
+        let mut details = Map::new();
+        details.insert("focus".to_owned(), Value::String(focus.to_owned()));
+        details.insert(
+            "platform".to_owned(),
+            Value::String(platform.adapter.to_owned()),
+        );
+        return Err(ImConfigError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "im_credentials_invalid",
+            scrub_secrets(&message, &secrets),
+        )
+        .with_details(details));
+    }
+    let owners = object
+        .get("owners")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let path = config_path(&state);
+    let existing = read_config_file(&path)?;
+    let plan = setup::SetupPlan {
+        platform,
+        values,
+        learned: BTreeMap::new(),
+        owners,
+        storage: setup::SecretStorage::ConfigFile,
+    };
+    let (mut merged, _, _) = setup::merge(existing, &plan)
+        .map_err(|error| ImConfigError::invalid(scrub_secrets(&format!("{error:#}"), &secrets)))?;
+    if let Some(channels) = merged.get_mut("channels").and_then(Value::as_array_mut) {
+        for channel in channels {
+            if channel.get("name").and_then(Value::as_str) == Some(plan.channel_name())
+                && let Some(object) = channel.as_object_mut()
+            {
+                object.insert("managed".to_owned(), Value::Bool(true));
+                object.insert("enabled".to_owned(), Value::Bool(true));
+            }
+        }
+    }
+    let bytes =
+        Bytes::from(serde_json::to_vec(&merged).map_err(|error| {
+            ImConfigError::invalid(format!("serialize IM configuration: {error}"))
+        })?);
+    put_im_config(State(state), headers, bytes).await
+}
+
 fn extract_verify_values(
     object: &Map<String, Value>,
     secrets: &mut Vec<String>,
@@ -802,7 +889,7 @@ mod tests {
                 "adapter": "telegram",
                 "managed": true,
                 "env": {
-                    "TELEGRAM_BOT_TOKEN": "123456789:telegram-secret-token",
+                    "TELEGRAM_BOT_TOKEN": "123456789:AAHabcdefghijklmnopqrstuvwxyz012345",
                     "TELEGRAM_API_BASE": "https://api.telegram.org"
                 }
             }]
@@ -870,7 +957,7 @@ mod tests {
         assert_eq!(on_disk["server"]["token"], "server-secret-token");
         assert_eq!(
             on_disk["channels"][0]["env"]["TELEGRAM_BOT_TOKEN"],
-            "123456789:telegram-secret-token"
+            "123456789:AAHabcdefghijklmnopqrstuvwxyz012345"
         );
         assert_eq!(
             on_disk["channels"][0]["env"]["TELEGRAM_API_BASE"],
@@ -1136,5 +1223,343 @@ mod tests {
         let (status, body) = error_response(error).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body["error"]["code"], "im_credentials_invalid");
+    }
+
+    async fn start_http_server(state: ServerState) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = routes(Router::new()).with_state(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{address}"), server)
+    }
+
+    async fn assert_http_error(
+        response: reqwest::Response,
+        status: StatusCode,
+        code: &str,
+    ) -> Value {
+        assert_eq!(response.status().as_u16(), status.as_u16());
+        assert_eq!(
+            response
+                .headers()
+                .get(SESSION_ERROR_CODE_HEADER)
+                .and_then(|value| value.to_str().ok()),
+            Some(code)
+        );
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], code);
+        assert_eq!(body["error"]["retryable"], false);
+        body
+    }
+
+    #[tokio::test]
+    async fn http_routes_enforce_owner_auth_redact_secrets_and_verify_without_echo() {
+        let test = test_state().await;
+        let (base, server) = start_http_server(test.state.clone()).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let owner = test.state.owner_token.to_string();
+
+        let response = client
+            .get(format!("{base}/v2/im/config"))
+            .send()
+            .await
+            .unwrap();
+        assert_http_error(response, StatusCode::UNAUTHORIZED, "unauthorized").await;
+
+        let response = client
+            .get(format!("{base}/v2/im/config"))
+            .bearer_auth("wrong-token")
+            .send()
+            .await
+            .unwrap();
+        assert_http_error(response, StatusCode::UNAUTHORIZED, "unauthorized").await;
+
+        let response = client
+            .get(format!("{base}/v2/im/config"))
+            .bearer_auth(&owner)
+            .header(header::ORIGIN, "https://example.test")
+            .send()
+            .await
+            .unwrap();
+        let body = assert_http_error(response, StatusCode::FORBIDDEN, "origin_forbidden").await;
+        assert_eq!(
+            body["error"]["message"],
+            "Browser-origin requests are not permitted"
+        );
+
+        let response = client
+            .put(format!("{base}/v2/im/config"))
+            .json(&sample_config())
+            .send()
+            .await
+            .unwrap();
+        assert_http_error(response, StatusCode::UNAUTHORIZED, "unauthorized").await;
+
+        let response = client
+            .post(format!("{base}/v2/im/config/verify"))
+            .json(&json!({"platform": "telegram"}))
+            .send()
+            .await
+            .unwrap();
+        assert_http_error(response, StatusCode::UNAUTHORIZED, "unauthorized").await;
+
+        let response = client
+            .post(format!("{base}/v2/im/config/verify"))
+            .bearer_auth(&owner)
+            .header(header::ORIGIN, "https://example.test")
+            .json(&json!({"platform": "telegram"}))
+            .send()
+            .await
+            .unwrap();
+        assert_http_error(response, StatusCode::FORBIDDEN, "origin_forbidden").await;
+
+        // Missing configuration is reported without creating a file.
+        let response = client
+            .get(format!("{base}/v2/im/config"))
+            .bearer_auth(&owner)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["protocolVersion"], PROTOCOL_VERSION);
+        assert_eq!(body["path"], test.config_path.display().to_string());
+        assert_eq!(body["exists"], false);
+        assert_eq!(body["config"], Value::Null);
+        assert_eq!(body["redacted"], true);
+        assert_eq!(body["managed"], false);
+
+        // A redacted placeholder cannot be saved without an existing credential.
+        let mut unresolved = sample_config();
+        unresolved["server"]["token"] = json!(REDACTED);
+        let response = client
+            .put(format!("{base}/v2/im/config"))
+            .bearer_auth(&owner)
+            .json(&unresolved)
+            .send()
+            .await
+            .unwrap();
+        let body = assert_http_error(
+            response,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "im_config_invalid",
+        )
+        .await;
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("server.token")
+        );
+        assert!(!test.config_path.exists());
+
+        // Creating the file accepts a { "config": ... } wrapper and never echoes secrets.
+        let response = client
+            .put(format!("{base}/v2/im/config"))
+            .bearer_auth(&owner)
+            .json(&json!({"config": sample_config()}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        let created: Value = response.json().await.unwrap();
+        assert_eq!(created["saved"], true);
+        assert_eq!(created["created"], true);
+        assert_eq!(created["backup"], Value::Null);
+        assert_eq!(created["reloaded"], false);
+        assert_eq!(created["redacted"], true);
+        assert_eq!(created["config"]["server"]["token"], REDACTED);
+        assert_eq!(
+            created["config"]["channels"][0]["env"]["TELEGRAM_BOT_TOKEN"],
+            REDACTED
+        );
+        assert_eq!(
+            created["config"]["channels"][0]["env"]["TELEGRAM_API_BASE"],
+            REDACTED
+        );
+        let encoded = created.to_string();
+        assert!(!encoded.contains("server-secret-token"));
+        assert!(!encoded.contains("telegram-secret-token"));
+        let on_disk: Value = serde_json::from_slice(&fs::read(&test.config_path).unwrap()).unwrap();
+        assert_eq!(on_disk["server"]["token"], "server-secret-token");
+        assert_eq!(
+            on_disk["channels"][0]["env"]["TELEGRAM_BOT_TOKEN"],
+            "123456789:AAHabcdefghijklmnopqrstuvwxyz012345"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&test.config_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Updating the redacted document restores credentials and keeps a private backup.
+        let mut update = created["config"].clone();
+        update["owners"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("telegram:43"));
+        let response = client
+            .put(format!("{base}/v2/im/config"))
+            .bearer_auth(&owner)
+            .json(&update)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let saved: Value = response.json().await.unwrap();
+        assert_eq!(saved["created"], false);
+        assert_eq!(saved["saved"], true);
+        let backup_path = test.config_path.with_file_name("im.json.bak");
+        assert_eq!(saved["backup"], backup_path.display().to_string());
+        let backup: Value = serde_json::from_slice(&fs::read(&backup_path).unwrap()).unwrap();
+        assert_eq!(backup["owners"], json!(["telegram:42"]));
+        assert_eq!(backup["server"]["token"], "server-secret-token");
+        let on_disk: Value = serde_json::from_slice(&fs::read(&test.config_path).unwrap()).unwrap();
+        assert_eq!(on_disk["owners"], json!(["telegram:42", "telegram:43"]));
+        assert_eq!(on_disk["server"]["token"], "server-secret-token");
+        assert_eq!(
+            on_disk["channels"][0]["env"]["TELEGRAM_BOT_TOKEN"],
+            "123456789:AAHabcdefghijklmnopqrstuvwxyz012345"
+        );
+        let encoded = saved.to_string();
+        assert!(!encoded.contains("server-secret-token"));
+        assert!(!encoded.contains("telegram-secret-token"));
+
+        // Reading after update returns the redacted document.
+        let response = client
+            .get(format!("{base}/v2/im/config"))
+            .bearer_auth(&owner)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["exists"], true);
+        assert_eq!(
+            body["config"]["owners"],
+            json!(["telegram:42", "telegram:43"])
+        );
+        assert_eq!(body["config"]["server"]["token"], REDACTED);
+
+        // Verification errors do not echo supplied credentials.
+        let supplied_secret = "short-secret-value";
+        let response = client
+            .post(format!("{base}/v2/im/config/verify"))
+            .bearer_auth(&owner)
+            .json(&json!({
+                "platform": "telegram",
+                "values": {"TELEGRAM_BOT_TOKEN": supplied_secret}
+            }))
+            .send()
+            .await
+            .unwrap();
+        let body = assert_http_error(
+            response,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "im_credentials_invalid",
+        )
+        .await;
+        assert_eq!(body["error"]["focus"], "TELEGRAM_BOT_TOKEN");
+        assert_eq!(body["error"]["platform"], "telegram");
+        assert!(!body.to_string().contains(supplied_secret));
+
+        // Saved channel verification restores redacted values without echoing them.
+        let mut saved_config = sample_config();
+        saved_config["channels"][0]["env"]["TELEGRAM_BOT_TOKEN"] = json!("saved-short-secret");
+        write_config_file(&test.config_path, &saved_config);
+        let response = client
+            .post(format!("{base}/v2/im/config/verify"))
+            .bearer_auth(&owner)
+            .json(&json!({
+                "channel": "telegram",
+                "values": {"TELEGRAM_BOT_TOKEN": REDACTED}
+            }))
+            .send()
+            .await
+            .unwrap();
+        let body = assert_http_error(
+            response,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "im_credentials_invalid",
+        )
+        .await;
+        assert_eq!(body["error"]["focus"], "TELEGRAM_BOT_TOKEN");
+        assert!(!body.to_string().contains("saved-short-secret"));
+
+        let response = client
+            .post(format!("{base}/v2/im/config/verify"))
+            .bearer_auth(&owner)
+            .body("{not json")
+            .send()
+            .await
+            .unwrap();
+        assert_http_error(response, StatusCode::BAD_REQUEST, "request_invalid").await;
+
+        server.abort();
+        let _ = server.await;
+        test.state.sessions.shutdown_workers().await.unwrap();
+    }
+    #[tokio::test]
+    async fn save_channel_route_writes_managed_telegram_env_and_redacts_response() {
+        let test = test_state().await;
+        let headers = owner_headers(&test.state.owner_token);
+        let response = save_im_channel(
+            State(test.state.clone()),
+            headers,
+            Bytes::from(
+                json!({
+                    "platform": "telegram",
+                    "values": {"TELEGRAM_BOT_TOKEN": "123456789:AAHabcdefghijklmnopqrstuvwxyz012345"},
+                    "owners": ["telegram:42"]
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["saved"], true);
+        assert_eq!(
+            body["config"]["channels"][0]["env"]["TELEGRAM_BOT_TOKEN"],
+            REDACTED
+        );
+        assert!(!body.to_string().contains("telegram-secret-token"));
+        let on_disk: Value = serde_json::from_slice(&fs::read(&test.config_path).unwrap()).unwrap();
+        let channel = &on_disk["channels"][0];
+        assert_eq!(channel["name"], "telegram");
+        assert_eq!(channel["adapter"], "telegram");
+        assert_eq!(channel["managed"], true);
+        assert_eq!(channel["enabled"], true);
+        assert_eq!(
+            channel["env"]["TELEGRAM_BOT_TOKEN"],
+            "123456789:AAHabcdefghijklmnopqrstuvwxyz012345"
+        );
+        assert_eq!(on_disk["owners"], json!(["telegram:42"]));
+        test.state.sessions.shutdown_workers().await.unwrap();
     }
 }
