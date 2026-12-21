@@ -223,6 +223,54 @@ fn file_information(
     Ok(info)
 }
 
+/// Opens a directory to hold or pin it.
+///
+/// Rust shares delete access by default. A held directory keeps sharing it,
+/// so the user can move or remove the folder while a session holds it, as on
+/// Unix, and the next check finds the change. A pinned directory does not
+/// share it on Windows, so no program can rename or remove it until the pin
+/// is dropped.
+fn open_directory(path: &Path, pin: bool) -> Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let shared = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        options
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .share_mode(if pin {
+                shared
+            } else {
+                shared | FILE_SHARE_DELETE
+            });
+    }
+    #[cfg(not(windows))]
+    let _ = pin;
+    let handle = options
+        .open(path)
+        .with_context(|| format!("cannot bind directory {}", path.display()))?;
+    ensure!(
+        handle.metadata()?.is_dir(),
+        "grant_expired: directory replaced"
+    );
+    Ok(handle)
+}
+
+/// Approved directories pinned while a command launches.
+///
+/// The check before a launch confirms that each approved path still names
+/// the approved directory. On Windows it also pins each one, so that from
+/// that check until the command has started no other program can rename an
+/// approved directory and put another folder or a junction at its path. Unix
+/// cannot pin a directory's name; this holds nothing useful there.
+#[must_use = "approved directories stay pinned only while this is held"]
+#[derive(Debug, Default)]
+pub(super) struct LaunchPins(Vec<std::fs::File>);
+
 /// A directory handle keeps the approved object alive even if its name is
 /// moved. Compare the new lookup with that object immediately before launch.
 #[derive(Debug)]
@@ -233,35 +281,25 @@ struct Directory {
 
 impl Directory {
     fn open(path: &Path) -> Result<Self> {
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::{
-                FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            };
-            // Sharing delete lets the user move or remove the folder while a
-            // sandbox holds it, as on Unix; `check` then finds the change.
-            options
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
-        }
-        let handle = options
-            .open(path)
-            .with_context(|| format!("cannot bind directory {}", path.display()))?;
-        ensure!(
-            handle.metadata()?.is_dir(),
-            "grant_expired: directory replaced"
-        );
         Ok(Self {
             path: path.to_path_buf(),
-            handle,
+            handle: open_directory(path, false)?,
         })
     }
 
+    /// Confirms that the path still names the approved directory.
     fn check(&self) -> Result<()> {
-        let current = Self::open(&self.path)?;
+        self.confirm(false).map(drop)
+    }
+
+    /// Confirms the directory as [`Self::check`] does, and pins it until the
+    /// returned handle is dropped.
+    fn pin(&self) -> Result<std::fs::File> {
+        self.confirm(true)
+    }
+
+    fn confirm(&self, pin: bool) -> Result<std::fs::File> {
+        let current = open_directory(&self.path, pin)?;
         #[cfg(unix)]
         let identity = |file: &std::fs::File| -> Result<_> {
             use std::os::unix::fs::MetadataExt;
@@ -279,14 +317,14 @@ impl Directory {
         };
         #[cfg(any(unix, windows))]
         ensure!(
-            identity(&self.handle)? == identity(&current.handle)?,
+            identity(&self.handle)? == identity(&current)?,
             "grant_expired: directory identity changed"
         );
         ensure!(
-            dunce::canonicalize(&current.path)? == self.path,
+            dunce::canonicalize(&self.path)? == self.path,
             "grant_expired: directory alias changed"
         );
-        Ok(())
+        Ok(current)
     }
 }
 
@@ -630,6 +668,18 @@ impl SandboxAuthority {
             "the session's network permissions changed"
         );
         self.workspace.check()?;
+        self.verify_policy()
+    }
+
+    /// Verifies the authority as [`Self::verify`] does, and pins the
+    /// workspace until the command it is about to start has started.
+    pub(super) fn pin(&self) -> Result<LaunchPins> {
+        let workspace = self.workspace.pin()?;
+        self.verify_policy()?;
+        Ok(LaunchPins(vec![workspace]))
+    }
+
+    fn verify_policy(&self) -> Result<()> {
         ensure!(
             host_configuration(self)?.1 == self.version,
             "grant_expired: sandbox policy changed, reload the session"
@@ -993,11 +1043,20 @@ impl Resource {
     }
 
     fn verify(&self) -> Result<()> {
+        self.confirm(false).map(drop)
+    }
+
+    fn confirm(&self, pin: bool) -> Result<Option<std::fs::File>> {
         match self {
-            Self::Read(dir) | Self::Write(dir) => dir
-                .check()
-                .context("grant_expired: approved directory changed"),
-            Self::Domain(_) => Ok(()),
+            Self::Read(dir) | Self::Write(dir) => {
+                let confirmed = if pin {
+                    dir.pin().map(Some)
+                } else {
+                    dir.check().map(|()| None)
+                };
+                confirmed.context("grant_expired: approved directory changed")
+            }
+            Self::Domain(_) => Ok(None),
         }
     }
 }
@@ -1367,6 +1426,24 @@ impl ScopedGrant {
 
     pub(super) fn verify(&self) -> Result<()> {
         self.scope.authority.verify()?;
+        self.verify_items()
+    }
+
+    /// Verifies the grant as [`Self::verify`] does, and pins the workspace
+    /// and every approved directory until the command has started.
+    pub(super) fn pin(&self) -> Result<LaunchPins> {
+        let mut pins = self.scope.authority.pin()?;
+        ensure!(
+            !self.expired(),
+            "grant_expired: session permissions changed"
+        );
+        for item in &self.scope.items {
+            pins.0.extend(item.confirm(true)?);
+        }
+        Ok(pins)
+    }
+
+    fn verify_items(&self) -> Result<()> {
         ensure!(
             !self.expired(),
             "grant_expired: session permissions changed"
@@ -1375,5 +1452,38 @@ impl ScopedGrant {
             item.verify()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A session holds its approved directories without keeping the user
+    /// from moving them, and the next check finds the move. A pinned
+    /// directory cannot be renamed on Windows, so nothing can take its path
+    /// between the last check and the launch.
+    #[test]
+    fn a_held_directory_can_move_but_a_pinned_one_cannot_on_windows() {
+        let root = tempfile::tempdir().unwrap();
+        let approved = dunce::canonicalize(root.path()).unwrap().join("approved");
+        std::fs::create_dir(&approved).unwrap();
+        let held = Directory::open(&approved).unwrap();
+        let moved = approved.with_file_name("moved");
+
+        let pin = held.pin().unwrap();
+        let renamed = std::fs::rename(&approved, &moved);
+        assert_eq!(renamed.is_err(), cfg!(windows), "{renamed:?}");
+        drop(pin);
+        if cfg!(windows) {
+            std::fs::rename(&approved, &moved).unwrap();
+        }
+
+        std::fs::create_dir(&approved).unwrap();
+        let error = held.check().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("identity changed"),
+            "{error:#}"
+        );
     }
 }

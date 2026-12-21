@@ -813,9 +813,10 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
                         .context("no sandbox is available for the command session")?;
                 let launch = sandbox_command(&config, &command, &working_directory, tty, timeout)
                     .network(effective_network(&config, grant.as_deref()));
-                if let Some(grant) = &grant {
-                    grant.verify()?;
-                }
+                let pins = match &grant {
+                    Some(grant) => grant.pin()?,
+                    None => config.pin()?,
+                };
                 let handle = match sandbox.instance.run_unless(&launch, cancelled) {
                     Ok(handle) => handle,
                     Err(error) => {
@@ -823,6 +824,7 @@ impl ToolCommandExecutor for SandboxCommandExecutor {
                         return Err(start_error(error));
                     }
                 };
+                drop(pins);
                 shared
                     .tracker
                     .register(&shared.id, &command, working_directory.as_str());
@@ -1625,11 +1627,13 @@ fn run_one_shot(
     )
     .network(effective_network(config, grant.as_deref()))
     .stdin(Vec::new());
-    if let Some(grant) = &grant {
-        grant.verify()?;
-    }
+    let pins = match &grant {
+        Some(grant) => grant.pin()?,
+        None => config.pin()?,
+    };
     // A command cancelled while its session was being built starts nothing.
     let started = sandbox.instance.run_unless(&command, cancelled);
+    drop(pins);
     drop(preparing);
     let mut workload = match started {
         Ok(workload) => workload,
