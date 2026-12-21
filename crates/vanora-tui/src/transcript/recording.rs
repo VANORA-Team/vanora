@@ -64,6 +64,25 @@ impl Transcript {
         self.note_text_rewrite(range, value.len());
     }
 
+    /// Replaces a range of transcript text, clamping notices inside it to its start and moving
+    /// later notices by the length change.
+    pub(crate) fn replace_text_range(&mut self, range: std::ops::Range<usize>, value: &str) {
+        let start = range.start.min(self.text.len());
+        let end = range.end.min(self.text.len());
+        if start > end {
+            return;
+        }
+        for notice in &mut self.stream_notices {
+            if notice.offset > start && notice.offset < end {
+                notice.offset = start;
+            } else if notice.offset >= end {
+                notice.offset = start + value.len() + (notice.offset - end);
+            }
+        }
+        self.text.replace_range(start..end, value);
+        self.note_text_rewrite(start..end, value.len());
+    }
+
     /// Moves the notices past `range` the way the text around them moved.
     fn shift_notices(&mut self, range: std::ops::Range<usize>, inserted: usize) {
         let start = range.start;
@@ -104,9 +123,10 @@ impl Transcript {
     /// marker prefix: streaming text pays this on every delta.
     pub(crate) fn escape_reserved_markers(value: &str) -> String {
         const ESCAPED_PREFIX: &str = "\u{e000}vanora-text:";
-        const PREFIXES: [&str; 6] = [
+        const PREFIXES: [&str; 7] = [
             TOOL_DETAIL_MARKER_PREFIX,
             BASH_BLOCK_MARKER_PREFIX,
+            LIVE_BASH_MARKER,
             TRANSCRIPT_IMAGE_MARKER_PREFIX,
             MARKDOWN_MARKER_PREFIX,
             TRANSCRIPT_THEME_STYLE_MARKER_PREFIX,
@@ -226,11 +246,355 @@ impl Transcript {
         let id = self.next_bash_id;
         self.bash_blocks.insert(id, block);
         self.text.push('\n');
-        self.text.push_str(&format!(
-            "{BASH_BLOCK_MARKER_PREFIX}{id}{TOOL_DETAIL_MARKER_SUFFIX}"
-        ));
+        self.text.push_str(&bash_block_marker(id));
         self.text.push('\n');
         self.note_text_change();
+    }
+
+    fn append_live_bash_marker(&mut self) {
+        self.text.push('\n');
+        self.text.push_str(LIVE_BASH_MARKER);
+        self.text.push('\n');
+        self.note_text_change();
+    }
+
+    /// Re-appends the running `!` command marker after a rewrite dropped it.
+    pub(crate) fn restore_live_bash_marker(&mut self) {
+        if self.live_bash.is_some() && !self.text.contains(LIVE_BASH_MARKER) {
+            self.live_bash_revision = self.live_bash_revision.wrapping_add(1);
+            self.append_live_bash_marker();
+        }
+    }
+
+    /// Places the running `!` command in the transcript where it started, so its output streams
+    /// in place instead of occupying a separate region after the history.
+    pub(crate) fn start_live_bash(
+        &mut self,
+        command: String,
+        exclude_from_context: bool,
+        cancel_key: String,
+        spinner_frame: usize,
+    ) -> Option<(usize, usize)> {
+        let replacement = if self.live_bash.is_some() {
+            self.cancel_live_bash()
+        } else {
+            None
+        };
+        self.live_bash = Some(LiveBash {
+            command,
+            output: String::new(),
+            exclude_from_context,
+            cancel_key,
+            spinner_frame,
+        });
+        self.live_bash_revision = self.live_bash_revision.wrapping_add(1);
+        self.append_live_bash_marker();
+        replacement
+    }
+
+    pub(crate) fn append_live_bash_output(&mut self, chunk: &str) {
+        {
+            let Some(bash) = self.live_bash.as_mut() else {
+                return;
+            };
+            bash.output.push_str(chunk);
+            while bash.output.len() > MAX_LIVE_BASH_BYTES {
+                let drain = bash.output.len() - MAX_LIVE_BASH_BYTES;
+                let boundary = bash
+                    .output
+                    .char_indices()
+                    .map(|(index, _)| index)
+                    .find(|index| *index >= drain)
+                    .unwrap_or(bash.output.len());
+                bash.output.drain(..boundary);
+            }
+            let newlines = bash.output.bytes().filter(|byte| *byte == b'\n').count();
+            if newlines > MAX_LIVE_BASH_LINES {
+                let skip = newlines - MAX_LIVE_BASH_LINES;
+                let mut seen = 0;
+                let mut start = 0;
+                for (index, character) in bash.output.char_indices() {
+                    if character == '\n' {
+                        seen += 1;
+                        if seen == skip {
+                            start = index + 1;
+                            break;
+                        }
+                    }
+                }
+                bash.output.drain(..start);
+            }
+        }
+        self.live_bash_revision = self.live_bash_revision.wrapping_add(1);
+    }
+
+    pub(crate) fn set_live_bash_spinner(&mut self, spinner_frame: usize) {
+        let changed = self
+            .live_bash
+            .as_mut()
+            .is_some_and(|bash| bash.spinner_frame != spinner_frame);
+        if changed {
+            if let Some(bash) = self.live_bash.as_mut() {
+                bash.spinner_frame = spinner_frame;
+            }
+            self.live_bash_revision = self.live_bash_revision.wrapping_add(1);
+        }
+    }
+
+    /// Turns the live command's marker into its finished block at the same position.
+    pub(crate) fn finish_live_bash(&mut self, block: BashBlock) -> Option<(usize, usize)> {
+        self.live_bash = None;
+        self.live_bash_revision = self.live_bash_revision.wrapping_add(1);
+        self.next_bash_id = self.next_bash_id.saturating_add(1).max(1);
+        let id = self.next_bash_id;
+        self.bash_blocks.insert(id, block);
+        if let Some(at) = self.text.find(LIVE_BASH_MARKER) {
+            let end = at + LIVE_BASH_MARKER.len();
+            let marker = bash_block_marker(id);
+            let new_end = at + marker.len();
+            self.replace_text_range(at..end, &marker);
+            Some((end, new_end))
+        } else {
+            self.text.push('\n');
+            self.text.push_str(&bash_block_marker(id));
+            self.text.push('\n');
+            self.note_text_change();
+            None
+        }
+    }
+
+    /// Drops the live command's box when no result will replace it.
+    pub(crate) fn cancel_live_bash(&mut self) -> Option<(usize, usize)> {
+        self.live_bash = None;
+        self.live_bash_revision = self.live_bash_revision.wrapping_add(1);
+        let at = self.text.find(LIVE_BASH_MARKER)?;
+        let marker_end = at + LIVE_BASH_MARKER.len();
+        let after = marker_end + usize::from(self.text[marker_end..].starts_with('\n'));
+        let tail = self.text[after..].trim_matches('\n').is_empty();
+        if tail {
+            let start = if at > 0 && self.text.as_bytes()[at - 1] == b'\n' {
+                at - 1
+            } else {
+                at
+            };
+            let len = self.text.len();
+            self.replace_text_range(start..len, "");
+            Some((len, start))
+        } else {
+            self.replace_text_range(at..after, "");
+            Some((after, at))
+        }
+    }
+
+    fn append_tool_marker_at_end(&mut self, detail_id: u64) -> usize {
+        let wanted = if self.text.is_empty() {
+            0
+        } else if ends_with_tool_card(&self.text) {
+            1
+        } else {
+            2
+        };
+        let mut leading = 0;
+        for _ in trailing_newlines(&self.text)..wanted {
+            self.text.push('\n');
+            leading += 1;
+        }
+        self.text.push_str(&tool_detail_marker(detail_id));
+        self.text.push('\n');
+        self.note_text_change();
+        leading
+    }
+
+    fn insert_streaming_tool_detail(&mut self, name: String, input: Value) -> u64 {
+        self.next_detail_id = self.next_detail_id.saturating_add(1).max(1);
+        let detail_id = self.next_detail_id;
+        self.tool_details.insert(
+            detail_id,
+            ToolCallDetails {
+                name,
+                input,
+                session_command: None,
+                output: None,
+                output_newlines: 0,
+                preview_details: None,
+                result_details: None,
+                finished: false,
+                streaming: true,
+                arguments_pending: true,
+                output_truncated: false,
+                image_previews: Vec::new(),
+                is_error: false,
+                duration_ms: None,
+            },
+        );
+        detail_id
+    }
+
+    /// Starts painting a tool call the model is writing inside the transcript at this point.
+    pub(crate) fn start_streaming_tool_call(
+        &mut self,
+        content_index: usize,
+        id: String,
+        name: String,
+        arguments: String,
+    ) {
+        if let Some(previous) = self.streaming_tool_calls.remove(&content_index) {
+            let still_streaming = self
+                .tool_details
+                .get(&previous.detail_id)
+                .is_some_and(|detail| detail.streaming);
+            if still_streaming {
+                self.remove_streaming_tool(previous.detail_id, previous.leading_newlines);
+            }
+        }
+        let input = crate::partial_tool_input(&arguments);
+        let detail_id = self.insert_streaming_tool_detail(name.clone(), input);
+        let leading_newlines = self.append_tool_marker_at_end(detail_id);
+        if !id.is_empty() {
+            self.call_detail_ids.insert(id.clone(), detail_id);
+        }
+        self.streaming_tool_calls.insert(
+            content_index,
+            StreamingToolCall {
+                id,
+                name,
+                arguments,
+                complete: false,
+                detail_id,
+                leading_newlines,
+            },
+        );
+        self.note_detail_change(detail_id);
+    }
+
+    pub(crate) fn append_streaming_tool_arguments(&mut self, content_index: usize, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        let detail_id = {
+            let Some(call) = self.streaming_tool_calls.get_mut(&content_index) else {
+                return;
+            };
+            call.arguments.push_str(delta);
+            call.detail_id
+        };
+        self.note_detail_change(detail_id);
+    }
+
+    pub(crate) fn finish_streaming_tool_call(
+        &mut self,
+        content_index: usize,
+        id: String,
+        name: String,
+        arguments: Value,
+    ) {
+        let raw = serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_owned());
+        self.finish_streaming_tool_call_raw(content_index, id, name, &raw);
+    }
+
+    pub(crate) fn finish_streaming_tool_call_raw(
+        &mut self,
+        content_index: usize,
+        id: String,
+        name: String,
+        arguments: &str,
+    ) {
+        let (previous_id, detail_id) = {
+            let Some(call) = self.streaming_tool_calls.get_mut(&content_index) else {
+                return;
+            };
+            let previous_id = call.id.clone();
+            call.id = id.clone();
+            call.name = name.clone();
+            call.arguments = arguments.to_owned();
+            call.complete = true;
+            (previous_id, call.detail_id)
+        };
+        if !previous_id.is_empty() && previous_id != id {
+            self.call_detail_ids.remove(&previous_id);
+        }
+        let input = crate::partial_tool_input(arguments);
+        if let Some(detail) = self.tool_details.get_mut(&detail_id) {
+            detail.name = name;
+            detail.input = input;
+            detail.arguments_pending = false;
+            detail.preview_details = None;
+        }
+        if !id.is_empty() {
+            self.call_detail_ids.insert(id, detail_id);
+        }
+        self.note_detail_change(detail_id);
+    }
+
+    fn take_streaming_call_by_id(&mut self, call_id: &str) -> Option<u64> {
+        if call_id.is_empty() {
+            return None;
+        }
+        let index = self
+            .streaming_tool_calls
+            .iter()
+            .find(|(_, call)| call.id == call_id)
+            .map(|(index, _)| *index)?;
+        let call = self.streaming_tool_calls.remove(&index)?;
+        Some(call.detail_id)
+    }
+
+    fn take_streaming_call_for_start(&mut self, call_id: &str, name: &str) -> Option<u64> {
+        let index = if call_id.is_empty() {
+            self.streaming_tool_calls
+                .iter()
+                .find(|(_, call)| call.name == name || call.id.is_empty())
+                .map(|(index, _)| *index)
+        } else {
+            self.streaming_tool_calls
+                .iter()
+                .find(|(_, call)| call.id == call_id || (call.id.is_empty() && call.name == name))
+                .map(|(index, _)| *index)
+        }?;
+        let call = self.streaming_tool_calls.remove(&index)?;
+        Some(call.detail_id)
+    }
+
+    fn remove_streaming_tool(&mut self, detail_id: u64, leading_newlines: usize) {
+        self.remove_tool_marker(detail_id, leading_newlines);
+        self.tool_details.remove(&detail_id);
+        self.detail_revisions.remove(&detail_id);
+        self.tool_order.retain(|id| *id != detail_id);
+        self.call_detail_ids.retain(|_, id| *id != detail_id);
+    }
+
+    fn remove_tool_marker(&mut self, detail_id: u64, leading_newlines: usize) {
+        let marker = tool_detail_marker(detail_id);
+        let Some(at) = self.text.find(&marker) else {
+            return;
+        };
+        let marker_end = at + marker.len();
+        let mut end = marker_end + usize::from(self.text[marker_end..].starts_with('\n'));
+        let mut start = at;
+        let tail = self.text[end..].trim_matches('\n').is_empty();
+        if tail {
+            let mut remaining = leading_newlines;
+            while remaining > 0 && start > 0 && self.text.as_bytes()[start - 1] == b'\n' {
+                start -= 1;
+                remaining -= 1;
+            }
+            end = self.text.len();
+        }
+        self.replace_text_range(start..end, "");
+    }
+
+    /// Drops every streamed tool call the runtime never took over, removing its marker and detail.
+    pub(crate) fn clear_streaming_tool_calls(&mut self) {
+        let calls = std::mem::take(&mut self.streaming_tool_calls);
+        for (_, call) in calls {
+            if self
+                .tool_details
+                .get(&call.detail_id)
+                .is_some_and(|detail| detail.streaming)
+            {
+                self.remove_streaming_tool(call.detail_id, call.leading_newlines);
+            }
+        }
     }
 
     pub(crate) fn record_tool_start(&mut self, call_id: String, name: String, input: Value) {
@@ -239,11 +603,19 @@ impl Transcript {
             .then(|| input.get("sessionId").and_then(Value::as_str))
             .flatten()
             .and_then(|session_id| self.process_commands.get(session_id).cloned());
-        let detail_id = self
-            .call_detail_ids
-            .get(&call_id)
-            .copied()
-            .unwrap_or_else(|| {
+        let streaming_id = self.take_streaming_call_for_start(&call_id, &name);
+        let existing = streaming_id.or_else(|| self.call_detail_ids.get(&call_id).copied());
+        let detail_id = match existing {
+            Some(detail_id) => {
+                if !call_id.is_empty() {
+                    self.call_detail_ids.insert(call_id.clone(), detail_id);
+                }
+                if !self.tool_order.contains(&detail_id) {
+                    self.tool_order.push(detail_id);
+                }
+                detail_id
+            }
+            None => {
                 self.next_detail_id = self.next_detail_id.saturating_add(1).max(1);
                 let detail_id = self.next_detail_id;
                 self.tool_details.insert(
@@ -257,6 +629,8 @@ impl Transcript {
                         preview_details: None,
                         result_details: None,
                         finished: false,
+                        streaming: false,
+                        arguments_pending: false,
                         output_truncated: false,
                         image_previews: Vec::new(),
                         is_error: false,
@@ -270,25 +644,17 @@ impl Transcript {
                 // A card always starts after one blank row, whether it follows text, a thinking
                 // block or a user message: its top border never touches the row above it. A card
                 // ends on a blank row of its own, so one that follows another card needs no more.
-                let wanted = if self.text.is_empty() {
-                    0
-                } else if ends_with_tool_card(&self.text) {
-                    1
-                } else {
-                    2
-                };
-                for _ in trailing_newlines(&self.text)..wanted {
-                    self.text.push('\n');
-                }
-                self.text.push_str(&tool_detail_marker(detail_id));
-                self.text.push('\n');
-                self.note_text_change();
+                self.append_tool_marker_at_end(detail_id);
                 detail_id
-            });
+            }
+        };
 
         if let Some(detail) = self.tool_details.get_mut(&detail_id) {
             detail.name = name;
             detail.input = input;
+            detail.streaming = false;
+            detail.arguments_pending = false;
+            detail.preview_details = None;
             if session_command.is_some() {
                 detail.session_command = session_command;
             }
@@ -321,13 +687,23 @@ impl Transcript {
         duration_ms: Option<u64>,
         result_details: Option<Value>,
     ) -> bool {
-        let Some(detail_id) = self.call_detail_ids.get(call_id).copied() else {
+        let detail_id = match self.call_detail_ids.get(call_id).copied() {
+            Some(detail_id) => Some(detail_id),
+            None if call_id.is_empty() => self.take_streaming_call_for_start("", ""),
+            None => self.take_streaming_call_by_id(call_id),
+        };
+        let Some(detail_id) = detail_id else {
             return false;
         };
+        if self.tool_details.contains_key(&detail_id) && !self.tool_order.contains(&detail_id) {
+            self.tool_order.push(detail_id);
+        }
         let (bash_session, write_stdin_settlement) = {
             let Some(detail) = self.tool_details.get_mut(&detail_id) else {
                 return false;
             };
+            detail.streaming = false;
+            detail.arguments_pending = false;
             detail.output_newlines = output.bytes().filter(|byte| *byte == b'\n').count();
             detail.output = Some(output);
             if detail.name == "edit" {
@@ -823,7 +1199,10 @@ impl Transcript {
                 break;
             };
             if let Ok(detail_id) = marker_body[..marker_end].parse::<u64>()
-                && self.tool_details.contains_key(&detail_id)
+                && self
+                    .tool_details
+                    .get(&detail_id)
+                    .is_some_and(|detail| !detail.streaming)
                 && !self.tool_order.contains(&detail_id)
             {
                 self.tool_order.push(detail_id);
@@ -951,6 +1330,8 @@ impl Transcript {
     pub(crate) fn replace_history(&mut self, header: String, mut history: Transcript) {
         let image_previews_enabled = self.image_previews_enabled;
         let image_width_cells = self.image_width_cells;
+        let live_bash = self.live_bash.take();
+        let live_bash_revision = self.live_bash_revision;
         if !image_previews_enabled {
             history.clear_image_previews();
         }
@@ -960,6 +1341,11 @@ impl Transcript {
         self.image_width_cells = image_width_cells;
         self.stream_notices.clear();
         self.note_text_change();
+        if let Some(bash) = live_bash {
+            self.live_bash = Some(bash);
+            self.live_bash_revision = live_bash_revision.wrapping_add(1);
+            self.append_live_bash_marker();
+        }
         self.drop_render_cache();
         self.rebuild_tool_order();
     }

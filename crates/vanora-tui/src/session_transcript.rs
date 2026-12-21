@@ -500,7 +500,7 @@ pub(crate) fn append_assistant_content(transcript: &mut Transcript, payload: &se
 fn append_assistant_text(transcript: &mut Transcript, text: &str, needs_spacer: &mut bool) {
     let mut block = AssistantText::default();
     block.append(transcript, needs_spacer, &sanitize_terminal_text(text));
-    block.finish(transcript, needs_spacer);
+    let _ = block.finish(transcript, needs_spacer);
 }
 
 pub(crate) fn append_thinking_block(transcript: &mut Transcript, thinking: &str) {

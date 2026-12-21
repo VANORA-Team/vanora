@@ -2,23 +2,23 @@
 
 use super::*;
 
-pub(crate) struct StreamingToolCall {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) arguments: String,
-    /// Whether the model has finished writing the call. Until it has, the arguments are a prefix
-    /// of the JSON, so the call shows as a one-row placeholder rather than a card that redraws
-    /// with every delta.
-    pub(crate) complete: bool,
-}
-
 #[derive(Default)]
 pub(crate) struct StreamingTextContent {
     content_index: Option<usize>,
     start_offset: usize,
     initial_spacer: bool,
+    body_start: Option<usize>,
     streamed: String,
     display: AssistantText,
+}
+
+/// A streamed text block that was closed early when another content block began.
+#[derive(Clone, Debug)]
+pub(crate) struct ClosedStreamingText {
+    pub(crate) streamed: String,
+    pub(crate) start_offset: usize,
+    pub(crate) body_start: Option<usize>,
+    pub(crate) end_offset: usize,
 }
 
 pub(crate) struct StreamingThinkingContent {
@@ -337,9 +337,10 @@ impl App {
         self.painted_submitted_prompt_text = None;
         self.user_message_open = false;
         self.clear_retry_status();
-        self.streaming_tool_calls.clear();
         self.finish_streaming_thinking();
         self.finish_assistant_markdown();
+        self.closed_streaming_text.clear();
+        self.transcript.clear_streaming_tool_calls();
     }
 
     pub(crate) fn handle_agent_event(&mut self, event: AgentEvent) {
@@ -349,7 +350,6 @@ impl App {
                 self.working_since = Some(Instant::now());
                 self.tip_seed = self.tip_seed.wrapping_add(1);
                 self.clear_retry_status();
-                self.streaming_tool_calls.clear();
                 self.retry_stream_start_offset = None;
                 // A run starts outside any compaction; a checkpoint of the previous run that
                 // never reported its end must not keep the working row on it.
@@ -360,6 +360,8 @@ impl App {
                 self.finish_streaming_thinking();
                 self.streaming_thinking.clear();
                 self.finish_assistant_markdown();
+                self.closed_streaming_text.clear();
+                self.transcript.clear_streaming_tool_calls();
                 self.assistant_needs_spacer = true;
                 self.state = if self.remote_turn_uncertain {
                     RunState::Uncertain
@@ -384,6 +386,7 @@ impl App {
                         self.transcript.interrupted_notice_shown = false;
                         self.painted_submitted_prompt = false;
                         self.user_message_open = false;
+                        self.closed_streaming_text.clear();
                         self.retry_stream_start_offset = Some(self.transcript.text.len());
                         self.assistant_needs_spacer = true;
                     }
@@ -487,8 +490,10 @@ impl App {
                 if let Some(start_offset) = self.retry_stream_start_offset.take() {
                     self.transcript.truncate_text(start_offset);
                     self.streaming_text_content = None;
+                    self.closed_streaming_text.clear();
                     self.streaming_thinking.clear();
-                    self.streaming_tool_calls.clear();
+                    self.transcript.clear_streaming_tool_calls();
+                    self.transcript.restore_live_bash_marker();
                     self.assistant_needs_spacer = true;
                 }
                 self.start_retry_status(attempt, max_attempts, delay_ms);
@@ -546,8 +551,6 @@ impl App {
                     self.workflow_launches.insert(id.clone());
                     self.workflows_stale = true;
                 }
-                self.streaming_tool_calls
-                    .retain(|_, pending| pending.id != id);
                 // pi puts a Spacer above every tool execution. An assistant text block has
                 // paddingY=0, so the spacer is the only blank row between its text and the card.
                 self.finish_streaming_thinking();
@@ -597,8 +600,6 @@ impl App {
                 {
                     self.sidebar_dismissed = false;
                 }
-                self.streaming_tool_calls
-                    .retain(|_, pending| pending.id != id);
                 if !self.transcript.record_tool_end(
                     &id,
                     content.clone(),
@@ -703,9 +704,10 @@ impl App {
                 } else {
                     turn
                 };
-                self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
+                self.closed_streaming_text.clear();
+                self.transcript.clear_streaming_tool_calls();
                 // A turn that failed before the provider counted anything reports no usage; the
                 // rate of the last request that did stays on the band instead of vanishing.
                 if let Some(usage) = usage.as_ref() {
@@ -776,18 +778,20 @@ impl App {
             AgentEvent::AgentError { message } => {
                 self.notification_error = Some(message);
                 self.turn_open = false;
-                self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
+                self.closed_streaming_text.clear();
+                self.transcript.clear_streaming_tool_calls();
             }
             AgentEvent::AgentEnd => {
                 self.working_since = None;
                 self.turn_open = false;
                 self.painted_submitted_prompt = false;
                 self.user_message_open = false;
-                self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
+                self.closed_streaming_text.clear();
+                self.transcript.clear_streaming_tool_calls();
                 if !self.transcript.ends_with('\n') {
                     self.transcript.push('\n');
                 }
@@ -906,10 +910,11 @@ impl App {
         }
         match event {
             AssistantStreamEvent::Start => {
-                self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.streaming_thinking.clear();
                 self.finish_assistant_markdown();
+                self.closed_streaming_text.clear();
+                self.transcript.clear_streaming_tool_calls();
                 self.assistant_needs_spacer = true;
             }
             AssistantStreamEvent::ThinkingStart { .. } => self.finish_assistant_markdown(),
@@ -943,24 +948,18 @@ impl App {
                 arguments,
             } => {
                 self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
                 self.status = format!("Preparing tool: {}", sanitize_single_line(&name));
-                self.streaming_tool_calls.insert(
-                    content_index,
-                    StreamingToolCall {
-                        id,
-                        name,
-                        arguments,
-                        complete: false,
-                    },
-                );
+                self.transcript
+                    .start_streaming_tool_call(content_index, id, name, arguments);
+                self.assistant_needs_spacer = true;
             }
             AssistantStreamEvent::ToolCallDelta {
                 content_index,
                 delta,
             } => {
-                if let Some(call) = self.streaming_tool_calls.get_mut(&content_index) {
-                    call.arguments.push_str(&delta);
-                }
+                self.transcript
+                    .append_streaming_tool_arguments(content_index, &delta);
             }
             AssistantStreamEvent::ToolCallEnd {
                 content_index,
@@ -969,18 +968,14 @@ impl App {
                 arguments,
                 ..
             } => {
-                if let Some(call) = self.streaming_tool_calls.get_mut(&content_index) {
-                    call.id = id;
-                    call.name = name;
-                    call.arguments =
-                        serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_owned());
-                    call.complete = true;
-                }
+                self.transcript
+                    .finish_streaming_tool_call(content_index, id, name, arguments);
             }
             AssistantStreamEvent::Error { .. } => {
-                self.streaming_tool_calls.clear();
                 self.finish_streaming_thinking();
                 self.finish_assistant_markdown();
+                self.closed_streaming_text.clear();
+                self.transcript.clear_streaming_tool_calls();
             }
             _ => {}
         }
@@ -990,6 +985,7 @@ impl App {
     /// A replacement transcript has its own block boundaries and byte offsets.
     pub(super) fn reset_transcript_stream(&mut self) {
         self.streaming_text_content = None;
+        self.closed_streaming_text.clear();
         self.streaming_thinking.clear();
         self.retry_stream_start_offset = None;
         self.assistant_needs_spacer = true;
@@ -997,9 +993,29 @@ impl App {
 
     pub(crate) fn finish_assistant_markdown(&mut self) {
         if let Some(streaming) = self.streaming_text_content.take() {
-            streaming
-                .display
-                .finish(&mut self.transcript, &mut self.assistant_needs_spacer);
+            let StreamingTextContent {
+                content_index,
+                start_offset,
+                mut body_start,
+                streamed,
+                display,
+                ..
+            } = streaming;
+            let finished_body_start =
+                display.finish(&mut self.transcript, &mut self.assistant_needs_spacer);
+            if body_start.is_none() {
+                body_start = finished_body_start;
+            }
+            let end_offset = self.transcript.text.len();
+            self.closed_streaming_text.insert(
+                content_index.unwrap_or(usize::MAX),
+                ClosedStreamingText {
+                    streamed,
+                    start_offset,
+                    body_start,
+                    end_offset,
+                },
+            );
         }
     }
 
@@ -1016,6 +1032,8 @@ impl App {
         self.finish_assistant_markdown();
         self.streaming_text_content = Some(StreamingTextContent {
             content_index: Some(content_index),
+            start_offset: self.transcript.text.len(),
+            initial_spacer: self.assistant_needs_spacer,
             ..Default::default()
         });
     }
@@ -1036,12 +1054,56 @@ impl App {
             &mut self.assistant_needs_spacer,
             &sanitized,
         );
+        if streaming.body_start.is_none() {
+            streaming.body_start = streaming.display.body_start();
+        }
+    }
+
+    fn reconcile_closed_streaming_text(
+        &mut self,
+        closed: ClosedStreamingText,
+        final_content: &str,
+    ) {
+        if final_content.trim().is_empty() || final_content == closed.streamed {
+            return;
+        }
+        let mut replacement = Transcript::default();
+        replacement.image_previews_enabled = self.transcript.image_previews_enabled;
+        let mut spacer = false;
+        let mut display = AssistantText::default();
+        display.append(&mut replacement, &mut spacer, final_content);
+        let _ = display.finish(&mut replacement, &mut spacer);
+        let (start, end) = match closed.body_start {
+            Some(body_start) => (body_start, closed.end_offset),
+            None => (closed.start_offset, closed.end_offset),
+        };
+        let replacement_len = replacement.text.len();
+        self.transcript
+            .replace_text_range(start..end, &replacement.text);
+        self.shift_assistant_stream_offsets(end, start + replacement_len);
     }
 
     fn finish_streaming_text_content(&mut self, content_index: usize, final_content: &str) {
+        let final_content = sanitize_terminal_text(final_content);
+        let current_matches = self
+            .streaming_text_content
+            .as_ref()
+            .and_then(|streaming| streaming.content_index)
+            == Some(content_index);
+        let mut closed: Option<ClosedStreamingText> = if current_matches {
+            None
+        } else {
+            self.closed_streaming_text.remove(&content_index)
+        };
+        if closed.is_none() && !current_matches {
+            closed = self.closed_streaming_text.remove(&usize::MAX);
+        }
+        if let Some(closed) = closed {
+            self.reconcile_closed_streaming_text(closed, &final_content);
+            return;
+        }
         self.start_streaming_text_content(content_index);
         let mut streaming = self.streaming_text_content.take().expect("text block");
-        let final_content = sanitize_terminal_text(final_content);
         if !final_content.trim().is_empty() {
             // Re-escape reserved markers as a whole if a delta split their spelling.
             let tail = final_content
@@ -1058,7 +1120,7 @@ impl App {
                 .display
                 .append(&mut self.transcript, &mut self.assistant_needs_spacer, tail);
         }
-        streaming
+        let _ = streaming
             .display
             .finish(&mut self.transcript, &mut self.assistant_needs_spacer);
     }
@@ -1173,6 +1235,16 @@ impl App {
         }
         if let Some(streaming) = &mut self.streaming_text_content {
             shift(&mut streaming.start_offset);
+            if let Some(body_start) = &mut streaming.body_start {
+                shift(body_start);
+            }
+        }
+        for closed in self.closed_streaming_text.values_mut() {
+            shift(&mut closed.start_offset);
+            if let Some(body_start) = &mut closed.body_start {
+                shift(body_start);
+            }
+            shift(&mut closed.end_offset);
         }
     }
 

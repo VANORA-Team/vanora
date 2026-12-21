@@ -1502,10 +1502,7 @@ fn draw_inner(
             },
         )
     } else {
-        let overlay = with_dock_details(widgets::overlays::transcript_document(
-            app,
-            u16::try_from(output_width).unwrap_or(u16::MAX),
-        ));
+        let overlay = with_dock_details(Vec::new());
         draw_conversation(
             frame,
             app,

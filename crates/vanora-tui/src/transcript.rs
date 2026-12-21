@@ -44,6 +44,11 @@ pub(crate) struct Transcript {
     /// File links added by successful HTML exports on the TUI machine.
     pub(crate) export_links: HashSet<String>,
     pub(crate) tool_details: BTreeMap<u64, ToolCallDetails>,
+    /// Tool calls the model is still streaming, keyed by content index.
+    pub(crate) streaming_tool_calls: BTreeMap<usize, StreamingToolCall>,
+    /// The `!` command currently running, painted in place in the transcript.
+    pub(crate) live_bash: Option<LiveBash>,
+    pub(crate) live_bash_revision: u64,
     /// The finished `!` command blocks placed by their marker in `text`.
     pub(crate) bash_blocks: BTreeMap<u64, BashBlock>,
     pub(crate) next_bash_id: u64,
@@ -100,6 +105,9 @@ impl Default for Transcript {
             stream_notices: Vec::new(),
             export_links: HashSet::new(),
             tool_details: BTreeMap::new(),
+            streaming_tool_calls: BTreeMap::new(),
+            live_bash: None,
+            live_bash_revision: 0,
             bash_blocks: BTreeMap::new(),
             next_bash_id: 0,
             call_detail_ids: HashMap::new(),
@@ -130,6 +138,8 @@ impl Default for Transcript {
 pub(crate) const TOOL_DETAIL_MARKER_PREFIX: &str = "\u{e000}vanora-tool:";
 /// One finished `!` command block; the payload is the block id.
 pub(crate) const BASH_BLOCK_MARKER_PREFIX: &str = "\u{e000}vanora-bash:";
+/// The one `!` command still running, painted where it started.
+pub(crate) const LIVE_BASH_MARKER: &str = "\u{e000}vanora-live-bash\u{e001}";
 pub(crate) const TRANSCRIPT_IMAGE_MARKER_PREFIX: &str = "\u{e000}vanora-image:";
 pub(crate) const TOOL_DETAIL_MARKER_SUFFIX: char = '\u{e001}';
 pub(crate) const MARKDOWN_MARKER_PREFIX: &str = "\u{e000}vanora-md:";

@@ -21,7 +21,11 @@ pub(crate) enum TranscriptBlockKind {
     RawText,
     Markdown,
     Tool(u64),
+    /// A streamed tool call the model is still writing or the runtime has not started yet.
+    StreamingTool,
     Bash,
+    /// The `!` command still running.
+    BashLive,
     Thinking,
 }
 
@@ -67,6 +71,10 @@ pub(crate) struct CachedBlock {
     pub(crate) in_user_message_band_before: bool,
     pub(crate) carried_style_before: CarriedStyle,
     pub(crate) tools: Vec<CachedToolDetail>,
+    /// The streamed tool detail and revision this block paints, while the runtime has not started it.
+    pub(crate) streaming_tool: Option<(u64, u64)>,
+    /// The live bash revision this block paints, when it holds the running `!` command.
+    pub(crate) live_bash_revision: u64,
     pub(crate) expanded: bool,
     pub(crate) focused: bool,
     pub(crate) hide_thinking: bool,
@@ -88,6 +96,8 @@ pub(crate) struct OpenBlock {
     pub(crate) kind: TranscriptBlockKind,
     pub(crate) content: BlockRows,
     pub(crate) tools: Vec<CachedToolDetail>,
+    pub(crate) streaming_tool: Option<(u64, u64)>,
+    pub(crate) live_bash_revision: u64,
     pub(crate) markdown_before: MarkdownLayout,
     pub(crate) in_markdown_before: bool,
     pub(crate) in_user_message_band_before: bool,
@@ -187,6 +197,8 @@ impl CachedBlock {
             in_user_message_band_before: false,
             carried_style_before: CarriedStyle::default(),
             tools: Vec::new(),
+            streaming_tool: None,
+            live_bash_revision: 0,
             expanded: false,
             focused: false,
             hide_thinking: key.hide_thinking,
@@ -229,6 +241,8 @@ impl OpenBlock {
             summary_card_before: self.summary_card_before,
             summary_card: self.summary_card,
             tools: self.tools,
+            streaming_tool: self.streaming_tool,
+            live_bash_revision: self.live_bash_revision,
             notice: false,
         }
     }
@@ -344,6 +358,8 @@ pub(crate) struct TranscriptAtom {
     pub(crate) kind: TranscriptBlockKind,
     pub(crate) rows: Vec<Line<'static>>,
     pub(crate) tools: Vec<CachedToolDetail>,
+    pub(crate) streaming_tool: Option<(u64, u64)>,
+    pub(crate) live_bash_revision: u64,
     pub(crate) thinking_run: Option<usize>,
     pub(crate) summary_card: Option<EntryId>,
 }
@@ -357,6 +373,8 @@ impl TranscriptAtom {
             kind,
             rows: Vec::new(),
             tools: Vec::new(),
+            streaming_tool: None,
+            live_bash_revision: 0,
             thinking_run: None,
             summary_card: None,
         }

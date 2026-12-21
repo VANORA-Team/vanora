@@ -252,21 +252,65 @@ impl Transcript {
                         + TOOL_DETAIL_MARKER_SUFFIX.len_utf8();
                     if let Ok(detail_id) = marker_id.parse::<u64>() {
                         if let Some(detail) = self.tool_details.get(&detail_id) {
-                            atom.kind = TranscriptBlockKind::Tool(detail_id);
-                            let card = self.tool_card(detail_id, detail, key);
-                            atom.tools.push(CachedToolDetail {
-                                id: detail_id,
-                                revision: self
-                                    .detail_revisions
-                                    .get(&detail_id)
-                                    .copied()
-                                    .unwrap_or(0),
-                                line_offset: 0,
-                                rows: card.lines.len(),
-                                scrollable: card.scrollable,
-                                viewport: card.viewport,
-                            });
-                            atom.append(&card.lines);
+                            let revision =
+                                self.detail_revisions.get(&detail_id).copied().unwrap_or(0);
+                            if detail.streaming {
+                                atom.kind = TranscriptBlockKind::StreamingTool;
+                                atom.streaming_tool = Some((detail_id, revision));
+                                if detail.arguments_pending {
+                                    let arguments_len = self
+                                        .streaming_tool_calls
+                                        .values()
+                                        .find(|call| call.detail_id == detail_id)
+                                        .map_or(0, |call| call.arguments.len());
+                                    let row = tool_call_being_written(
+                                        &detail.name,
+                                        arguments_len,
+                                        key.width,
+                                    );
+                                    atom.append(&[row, widgets::text::line(Vec::new())]);
+                                } else {
+                                    let preview = if key.is_expanded(detail_id) {
+                                        self.streaming_tool_calls
+                                            .values()
+                                            .find(|call| call.detail_id == detail_id)
+                                            .map(|call| {
+                                                serde_json::json!({
+                                                    "arguments": crate::streaming_arguments_preview(&call.arguments)
+                                                })
+                                            })
+                                    } else {
+                                        None
+                                    };
+                                    let detail = detail.with_preview_details(preview);
+                                    let card = widgets::tool_card::render_card(
+                                        &detail,
+                                        widgets::tool_card::CardView {
+                                            show_details: key.is_expanded(detail_id),
+                                            focused: false,
+                                            viewport: None,
+                                            viewport_focused: false,
+                                            image_cell_size: key.image_cell_size,
+                                        },
+                                        key.width,
+                                        key.workspace_root.as_deref(),
+                                        &key.tool_details_key,
+                                    );
+                                    atom.append(&card.lines);
+                                }
+                            } else {
+                                atom.kind = TranscriptBlockKind::Tool(detail_id);
+                                let card = self.tool_card(detail_id, detail, key);
+                                atom.tools.push(CachedToolDetail {
+                                    id: detail_id,
+                                    revision,
+                                    line_offset: 0,
+                                    rows: card.lines.len(),
+                                    scrollable: card.scrollable,
+                                    viewport: card.viewport,
+                                });
+                                atom.append(&card.lines);
+                            }
                         } else {
                             atom.append(&widgets::text::raw_rows("[tool details unavailable]"));
                         }
@@ -313,6 +357,16 @@ impl Transcript {
                             ));
                         }
                         None => atom.append(&widgets::text::raw_rows("[bash block unavailable]")),
+                    }
+                }
+                TranscriptMarkerKind::LiveBash => {
+                    atom.text_end = marker_start + LIVE_BASH_MARKER.len();
+                    if let Some(bash) = self.live_bash.as_ref() {
+                        atom.kind = TranscriptBlockKind::BashLive;
+                        atom.live_bash_revision = self.live_bash_revision;
+                        atom.append(&live_bash_rows(bash, key.width));
+                    } else {
+                        atom.append(&widgets::text::raw_rows("[bash block unavailable]"));
                     }
                 }
                 TranscriptMarkerKind::Image => {
@@ -584,6 +638,8 @@ fn push_transcript_atom(
                 kind: atom.kind,
                 content,
                 tools: atom.tools,
+                streaming_tool: atom.streaming_tool,
+                live_bash_revision: atom.live_bash_revision,
                 markdown_before: start.markdown,
                 in_markdown_before: start.in_markdown,
                 in_user_message_band_before: start.in_user_message_band,
@@ -604,6 +660,10 @@ fn push_transcript_atom(
                 }));
             block.content.append(content);
             block.text_end = atom.text_end;
+            block.streaming_tool = block.streaming_tool.or(atom.streaming_tool);
+            if atom.live_bash_revision != 0 {
+                block.live_bash_revision = atom.live_bash_revision;
+            }
             block.thinking_run = block.thinking_run.or(atom.thinking_run);
             block.summary_card = block.summary_card.or(atom.summary_card);
         }
@@ -753,6 +813,8 @@ fn next_transcript_marker(text: &str) -> Option<(usize, TranscriptMarkerKind)> {
             TranscriptMarkerKind::Tool
         } else if rest.starts_with(BASH_BLOCK_MARKER_PREFIX) {
             TranscriptMarkerKind::Bash
+        } else if rest.starts_with(LIVE_BASH_MARKER) {
+            TranscriptMarkerKind::LiveBash
         } else if rest.starts_with(TRANSCRIPT_IMAGE_MARKER_PREFIX) {
             TranscriptMarkerKind::Image
         } else if rest.starts_with(MARKDOWN_START_MARKER) {
@@ -783,6 +845,7 @@ fn next_transcript_marker(text: &str) -> Option<(usize, TranscriptMarkerKind)> {
 pub(crate) enum TranscriptMarkerKind {
     Tool,
     Bash,
+    LiveBash,
     Image,
     MarkdownStart,
     MarkdownEnd,

@@ -193,6 +193,7 @@ impl CardStyle {
 }
 
 /// The rows one tool call paints: the summary card, or the expanded detail card.
+#[cfg(test)]
 pub(crate) fn render(
     detail: &ToolCallDetails,
     show_details: bool,

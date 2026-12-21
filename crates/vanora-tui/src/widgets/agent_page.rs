@@ -605,6 +605,8 @@ fn tool_rows(
         preview_details: running.then(|| call.details.clone()).flatten(),
         result_details: (!running).then(|| call.details.clone()).flatten(),
         finished: !running,
+        streaming: false,
+        arguments_pending: false,
         output_truncated: call.output_truncated,
         image_previews: Vec::new(),
         is_error: call.status == SubagentToolStatus::Failed,

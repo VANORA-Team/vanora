@@ -3,9 +3,8 @@
 use std::path::PathBuf;
 
 use super::fixtures::{
-    SELECTIONS, app_with, fork_items, model_item, model_items, partial_call, scoped_items,
-    scoped_models, session_items, session_picker_state, session_tree, streaming_call,
-    thinking_picker_state, tree_items,
+    SELECTIONS, app_with, fork_items, model_item, model_items, scoped_items, scoped_models,
+    session_items, session_picker_state, session_tree, thinking_picker_state, tree_items,
 };
 use crate::{
     App, BranchPicker, BranchPickerKind, EntryId, InteractionKind, LineEditor, ModelScope,
@@ -18,35 +17,6 @@ use crate::{
 pub(super) fn overlay_cases() -> Vec<(String, App)> {
     let mut cases: Vec<(String, App)> = Vec::new();
     let mut push = |label: String, app: App| cases.push((label, app));
-
-    let streamed = |expanded: bool| {
-        app_with(|app| {
-            app.show_streaming_tool_details = expanded;
-            app.streaming_tool_calls.insert(
-                0,
-                streaming_call("call-1", "write_file", "{\n  \"path\": \"src/main.rs\"\n}"),
-            );
-            app.streaming_tool_calls.insert(
-                1,
-                streaming_call(
-                    "call-2",
-                    "bash",
-                    "{\n  \"command\": \"cargo test --locked\"\n}",
-                ),
-            );
-        })
-    };
-    push("streamed tool call collapsed".to_owned(), streamed(false));
-    push("streamed tool call expanded".to_owned(), streamed(true));
-    push(
-        "tool call being written".to_owned(),
-        app_with(|app| {
-            app.streaming_tool_calls.insert(
-                0,
-                partial_call("call-1", "write_file", "{\"path\":\"src/main.rs\",\"con"),
-            );
-        }),
-    );
 
     for (label, selected) in SELECTIONS {
         push(
@@ -479,11 +449,6 @@ pub(super) fn overlay_cases() -> Vec<(String, App)> {
     push(
         "every block at once".to_owned(),
         app_with(|app| {
-            app.show_streaming_tool_details = true;
-            app.streaming_tool_calls.insert(
-                0,
-                streaming_call("call-1", "write_file", "{ \"path\": \"a\" }"),
-            );
             app.state = RunState::AwaitingInteraction;
             app.pending_interactions
                 .push_back(UiInteractionRequest::Remote {
@@ -542,8 +507,6 @@ pub(super) fn overlay_cases() -> Vec<(String, App)> {
     push(
         "settings picker beside the other blocks".to_owned(),
         app_with(|app| {
-            app.streaming_tool_calls
-                .insert(0, streaming_call("call-1", "bash", "{}"));
             app.state = RunState::AwaitingInteraction;
             app.pending_interactions
                 .push_back(UiInteractionRequest::Remote {

@@ -814,6 +814,8 @@ fn interaction_panel(app: &App, kind: &InteractionKind, width: usize) -> Vec<Lin
                 preview_details: None,
                 result_details: None,
                 finished: false,
+                streaming: false,
+                arguments_pending: false,
                 output_truncated: false,
                 image_previews: Vec::new(),
                 is_error: false,

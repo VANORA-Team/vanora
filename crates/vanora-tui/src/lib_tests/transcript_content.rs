@@ -40,6 +40,8 @@ fn bash_detail(command: &str) -> ToolCallDetails {
         preview_details: None,
         result_details: None,
         finished: true,
+        streaming: false,
+        arguments_pending: false,
         output_truncated: false,
         image_previews: Vec::new(),
         is_error: false,
@@ -57,6 +59,8 @@ fn tool_detail(name: &str, input: Value) -> ToolCallDetails {
         preview_details: None,
         result_details: None,
         finished: true,
+        streaming: false,
+        arguments_pending: false,
         output_truncated: false,
         image_previews: Vec::new(),
         is_error: false,
@@ -293,24 +297,36 @@ fn legacy_rpc_bash_text_still_replays_as_a_bash_block() {
     assert_eq!(block.full_output_path.as_deref(), Some("/tmp/out"));
 }
 
+fn rendered_transcript_text(app: &App, width: usize) -> String {
+    let key = app.keymap.current().display_keys(keymap::TOOLS_EXPAND);
+    let request = conversation_request(app, width, &key);
+    app.transcript.with_rendered(&request, |rendered| {
+        (0..rendered.line_count())
+            .map(|index| line_text(rendered.line(index)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
 #[test]
 fn partial_tool_input_reads_the_fields_that_have_closed() {
     init_test_theme();
     let mut app = test_app();
     let mut paint = |name: &str, arguments: &str| {
-        app.streaming_tool_calls.clear();
-        app.streaming_tool_calls.insert(
+        app.transcript.clear_streaming_tool_calls();
+        app.transcript.start_streaming_tool_call(
             0,
-            StreamingToolCall {
-                id: "call-1".to_owned(),
-                name: name.to_owned(),
-                arguments: arguments.to_owned(),
-                complete: true,
-            },
+            "call-1".to_owned(),
+            name.to_owned(),
+            String::new(),
         );
-        strip_ansi(&crate::widgets::text::to_ansi(
-            &widgets::overlays::transcript_document(&app, 60),
-        ))
+        app.transcript.finish_streaming_tool_call_raw(
+            0,
+            "call-1".to_owned(),
+            name.to_owned(),
+            arguments,
+        );
+        rendered_transcript_text(&app, 60)
     };
 
     let partial = paint("read", r#"{"path":"src/lib.rs","offset":12"#);
@@ -331,13 +347,12 @@ fn partial_tool_input_reads_the_fields_that_have_closed() {
 fn live_bash_streams_the_command_and_its_output() {
     init_test_theme();
     let mut app = test_app();
+    app.transcript.push_str("Before the command.\n");
     app.handle_worker_event(UiEvent::BashStarted {
         command: "printf hi".to_owned(),
         exclude_from_context: false,
     });
-    let text = strip_ansi(&crate::widgets::text::to_ansi(
-        &widgets::overlays::transcript_document(&app, 60),
-    ));
+    let text = rendered_transcript_text(&app, 60);
     assert!(text.contains("$ printf hi"), "{text}");
     assert!(text.contains("Running..."), "{text}");
     assert!(text.contains("esc to cancel"), "{text}");
@@ -345,12 +360,19 @@ fn live_bash_streams_the_command_and_its_output() {
     app.handle_worker_event(UiEvent::BashOutput {
         chunk: "hi\n".to_owned(),
     });
-    let text = strip_ansi(&crate::widgets::text::to_ansi(
-        &widgets::overlays::transcript_document(&app, 60),
-    ));
+    app.transcript.push_str("\nAfter the command.\n");
+    let text = rendered_transcript_text(&app, 60);
     assert!(
         text.contains("hi"),
         "the streamed output is painted: {text}"
+    );
+    let command = text.find("$ printf hi").expect("live command");
+    let after = text
+        .find("After the command.")
+        .expect("later transcript text");
+    assert!(
+        command < after,
+        "the live command streams in place instead of at the tail: {text}"
     );
 
     app.handle_worker_event(UiEvent::BashFinished {
@@ -366,13 +388,19 @@ fn live_bash_streams_the_command_and_its_output() {
         error: None,
     });
     assert!(
-        app.live_bash.is_none(),
+        app.transcript.live_bash.is_none(),
         "the finished block leaves the live slot"
     );
-    let text = strip_ansi(&crate::widgets::text::to_ansi(
-        &widgets::overlays::transcript_document(&app, 60),
-    ));
+    let text = rendered_transcript_text(&app, 60);
     assert!(!text.contains("Running..."), "{text}");
+    let command = text.find("$ printf hi").expect("finished command");
+    let after = text
+        .find("After the command.")
+        .expect("later transcript text");
+    assert!(
+        command < after,
+        "the finished block stays where the command started: {text}"
+    );
 }
 
 #[test]

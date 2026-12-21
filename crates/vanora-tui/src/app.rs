@@ -248,7 +248,6 @@ pub(crate) struct App {
     pub(crate) pending_image_previews: RefCell<PromptImagePreviews>,
     pub(crate) pending_image_source_bytes: usize,
     pub(crate) transcript: Transcript,
-    pub(crate) pending_transcript_notices: Vec<(&'static str, String)>,
     pub(crate) status: String,
     pub(crate) clipboard_paste_focus: Option<ClipboardPasteTarget>,
     pub(crate) clipboard_focus_version: u64,
@@ -294,9 +293,11 @@ pub(crate) struct App {
     /// Set between a user `MessageStart` and its `MessageEnd`, so synthetic bare `MessageEnd`
     /// records such as `!bash` persistence do not paint a user band.
     pub(crate) user_message_open: bool,
-    pub(crate) streaming_tool_calls: BTreeMap<usize, StreamingToolCall>,
     pub(crate) streaming_thinking: BTreeMap<usize, StreamingThinkingContent>,
     pub(crate) streaming_text_content: Option<StreamingTextContent>,
+    /// Streamed text blocks closed early when another content block started; their final TextEnd
+    /// can still correct or complete them in place.
+    pub(crate) closed_streaming_text: BTreeMap<usize, ClosedStreamingText>,
     pub(crate) retry_stream_start_offset: Option<usize>,
     /// The next visible block of the reply needs a spacer before it.
     assistant_needs_spacer: bool,
@@ -366,7 +367,6 @@ pub(crate) struct App {
     /// When the tab opened: the mascot's poses are timed from it.
     pub(crate) mascot_epoch: Instant,
     pub(crate) next_side_question_id: u64,
-    pub(crate) show_streaming_tool_details: bool,
     pub(crate) scroll_from_bottom: usize,
     /// The document row the frozen window starts on, held still while new output grows the
     /// document below it.
@@ -574,16 +574,6 @@ pub(crate) struct App {
     /// Live connected participants in a shared remote session.
     pub(crate) participants: Vec<vanora_core::protocol::SessionParticipant>,
     pub(crate) bash_running: bool,
-    /// The `!` command still running, streamed above the transcript tail until it finishes.
-    pub(crate) live_bash: Option<LiveBash>,
-}
-
-/// The live output of one `!` command, painted as a box while the command runs.
-#[derive(Clone, Debug)]
-pub(crate) struct LiveBash {
-    pub(crate) command: String,
-    pub(crate) output: String,
-    pub(crate) exclude_from_context: bool,
 }
 
 #[cfg(test)]
@@ -736,7 +726,6 @@ impl App {
             pending_image_source_bytes: 0,
             prompt,
             transcript,
-            pending_transcript_notices: Vec::new(),
             status: String::new(),
             clipboard_paste_focus: None,
             clipboard_focus_version: 0,
@@ -761,9 +750,9 @@ impl App {
             painted_submitted_prompt: false,
             painted_submitted_prompt_text: None,
             user_message_open: false,
-            streaming_tool_calls: BTreeMap::new(),
             streaming_thinking: BTreeMap::new(),
             streaming_text_content: None,
+            closed_streaming_text: BTreeMap::new(),
             retry_stream_start_offset: None,
             assistant_needs_spacer: true,
             state: RunState::Editing,
@@ -806,7 +795,6 @@ impl App {
             bug_report_pending: false,
             mascot_epoch: Instant::now(),
             next_side_question_id: 0,
-            show_streaming_tool_details: false,
             scroll_from_bottom: 0,
             transcript_frozen_row: None,
             transcript_reading_source: None,
@@ -931,7 +919,6 @@ impl App {
             workspace_root: None,
             participants: Vec::new(),
             bash_running: false,
-            live_bash: None,
         }
     }
 

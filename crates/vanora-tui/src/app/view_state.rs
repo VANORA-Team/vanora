@@ -53,7 +53,6 @@ impl App {
         self.expanded_tool_details.clear();
         self.summary_cards_expanded = self.all_tool_details_expanded;
         self.toggled_summary_cards.clear();
-        self.show_streaming_tool_details = self.all_tool_details_expanded;
         let key = self.keymap.current().display_keys(keymap::TOOLS_EXPAND);
         self.status = if self.all_tool_details_expanded {
             format!("Tool output: expanded · {key} to collapse · F4 browse calls")
@@ -65,9 +64,10 @@ impl App {
     pub(crate) fn focus_tool_details(&mut self) {
         let len = self.tool_detail_ids().len();
         if len == 0 {
-            self.status = if self.streaming_tool_calls.is_empty() {
+            self.status = if self.transcript.streaming_tool_calls.is_empty() {
                 "No tool calls to browse".to_owned()
             } else if self
+                .transcript
                 .streaming_tool_calls
                 .values()
                 .any(|call| !call.complete)
@@ -513,36 +513,11 @@ impl App {
     }
 
     pub(crate) fn append_transcript_notice(&mut self, foreground: &'static str, message: String) {
-        // A notice that arrives while a response streams is laid out where the response had got
-        // to: its text would break the open Markdown, and a provider correction or a retry
-        // would replace it along with the streamed text around it.
-        if self.streaming_text_content.is_some()
-            || !self.streaming_thinking.is_empty()
-            || self.retry_stream_start_offset.is_some()
-        {
-            self.transcript.anchor_notice(foreground, message);
-            self.follow_stream_output();
-            return;
-        }
-        self.pending_transcript_notices.push((foreground, message));
-        self.flush_transcript_notices();
-    }
-
-    pub(crate) fn flush_transcript_notices(&mut self) -> bool {
-        // A streaming reply can replace its transcript tail on a retry or correction.
-        if self.pending_transcript_notices.is_empty()
-            || !matches!(self.state, RunState::Editing | RunState::Unavailable)
-        {
-            return false;
-        }
-        for (foreground, message) in self.pending_transcript_notices.drain(..) {
-            self.transcript.separate_message();
-            self.transcript
-                .push_theme_style(foreground, None, &sanitize_terminal_text(&message));
-            self.transcript.push('\n');
-        }
+        // Anchor every notice at the point in the transcript where it was asked for, including
+        // between turns and while a run keeps going. A notice never waits for idle to move from a
+        // separate tail region into the history.
+        self.transcript.anchor_notice(foreground, message);
         self.follow_stream_output();
-        true
     }
 
     /// Follow streamed model output only while the reader is already at the bottom and is not

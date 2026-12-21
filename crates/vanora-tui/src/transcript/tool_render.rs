@@ -13,15 +13,130 @@ pub(crate) struct ToolCallDetails {
     pub(crate) preview_details: Option<Value>,
     pub(crate) result_details: Option<Value>,
     pub(crate) finished: bool,
+    /// Whether the model is still writing this call, before the runtime starts executing it.
+    pub(crate) streaming: bool,
+    /// Whether the model has not finished writing the call's arguments yet.
+    pub(crate) arguments_pending: bool,
     pub(crate) output_truncated: bool,
     pub(crate) image_previews: Vec<ImagePreview>,
     pub(crate) is_error: bool,
     pub(crate) duration_ms: Option<u64>,
 }
 
+/// A tool call the model is streaming, before the runtime takes it over.
+#[derive(Clone, Debug)]
+pub(crate) struct StreamingToolCall {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) arguments: String,
+    /// Whether the model has finished writing the call.
+    pub(crate) complete: bool,
+    /// The transcript detail that paints this call in place.
+    pub(crate) detail_id: u64,
+    /// The separation newlines the marker inserted, so cancelling removes them cleanly.
+    pub(crate) leading_newlines: usize,
+}
+
+/// The live output of one `!` command, painted in the transcript while it runs.
+#[derive(Clone, Debug)]
+pub(crate) struct LiveBash {
+    pub(crate) command: String,
+    pub(crate) output: String,
+    pub(crate) exclude_from_context: bool,
+    pub(crate) cancel_key: String,
+    pub(crate) spinner_frame: usize,
+}
+
+/// A streaming tool call that is still being written: one row with its name and argument size.
+/// Its card waits for the whole call so half-written arguments never show or redraw.
+pub(crate) fn tool_call_being_written(
+    name: &str,
+    arguments_len: usize,
+    width: usize,
+) -> Line<'static> {
+    let mut spans = vec![
+        text::span(theme::fg("accent"), "◌"),
+        text::plain(" "),
+        text::span(
+            theme::fg("toolTitle").add_modifier(Modifier::BOLD),
+            sanitize_single_line(name),
+        ),
+        text::span(theme::fg("muted"), " · writing the call…"),
+    ];
+    if arguments_len > 0 {
+        spans.push(text::span(
+            theme::fg("dim"),
+            format!(" {}", widgets::tool_card::format_size(arguments_len as u64)),
+        ));
+    }
+    text::clip(
+        text::line(spans),
+        u16::try_from(width.max(1)).unwrap_or(u16::MAX),
+    )
+}
+
+/// The rows of the `!` command still running: the command in the frame's top border, the live
+/// output tail inside it, and the spinner with the cancel key in its bottom border, the frame a
+/// finished command keeps.
+pub(crate) fn live_bash_rows(bash: &LiveBash, width: usize) -> Vec<Line<'static>> {
+    const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let color = if bash.exclude_from_context {
+        "dim"
+    } else {
+        "bashMode"
+    };
+    let inner = width.max(12) - text::FRAME_COLUMNS;
+    let header = text::span(
+        theme::fg(color).add_modifier(Modifier::BOLD),
+        format!("$ {}", sanitize_single_line(&bash.command)),
+    );
+    let output = sanitize_terminal_text(&bash.output);
+    let rows = output
+        .lines()
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|line| text::line(vec![text::span(theme::fg("muted"), line.to_owned())]))
+        .collect::<Vec<_>>();
+    let spinner = SPINNER[bash.spinner_frame % SPINNER.len()];
+    text::framed_box(
+        vec![header],
+        &rows,
+        Some(text::span(
+            theme::fg("muted"),
+            format!("{spinner} Running... ({} to cancel)", bash.cancel_key),
+        )),
+        theme::fg(color),
+        None,
+        inner,
+    )
+}
+
 impl ToolCallDetails {
     pub(crate) fn shows_image_inline(&self) -> bool {
         self.name == "read" && !self.is_error && !self.image_previews.is_empty()
+    }
+
+    /// A copy of a streamed call with the preview details its expanded card shows.
+    pub(crate) fn with_preview_details(&self, preview_details: Option<Value>) -> Self {
+        Self {
+            name: self.name.clone(),
+            input: self.input.clone(),
+            session_command: self.session_command.clone(),
+            output: self.output.clone(),
+            output_newlines: self.output_newlines,
+            preview_details,
+            result_details: self.result_details.clone(),
+            finished: self.finished,
+            streaming: self.streaming,
+            arguments_pending: self.arguments_pending,
+            output_truncated: self.output_truncated,
+            image_previews: Vec::new(),
+            is_error: self.is_error,
+            duration_ms: self.duration_ms,
+        }
     }
 }
 

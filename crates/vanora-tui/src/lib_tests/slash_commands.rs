@@ -1137,7 +1137,8 @@ fn goal_summary_is_visible_in_chat_while_idle_and_streaming() {
     init_test_theme();
     let mut app = test_app_with_active_goal();
     handle_tui_goal_command(&mut app, None, "/goal");
-    let visible = strip_ansi(&app.transcript.text);
+    let tabs = [test_tab(1)];
+    let visible = draw_rows(&app, &tabs, 100, 40).0.join("\n");
     for expected in [
         "Status: active",
         "Objective: Ship /goal",
@@ -1152,6 +1153,7 @@ fn goal_summary_is_visible_in_chat_while_idle_and_streaming() {
     app.handle_agent_event(AgentEvent::MessageStart {
         message: json!({"role": "assistant"}),
     });
+    handle_tui_goal_command(&mut app, None, "/goal");
     app.handle_agent_event(AgentEvent::TextDelta {
         text: "Before the query.\n\n".into(),
     });
@@ -1166,9 +1168,13 @@ fn goal_summary_is_visible_in_chat_while_idle_and_streaming() {
     assert!(latest.contains("Latest output."), "{latest}");
     assert!(!latest.contains(summary), "{latest}");
     let history = draw_rows(&app, &tabs, 100, 120).0.join("\n");
-    assert_eq!(history.matches(summary).count(), 1);
-    assert!(history.find("Before the query.").unwrap() < history.find(summary).unwrap());
-    assert!(history.find(summary).unwrap() < history.find("More output.").unwrap());
+    assert_eq!(history.matches(summary).count(), 2);
+    let first = history.find(summary).unwrap();
+    let before = history.find("Before the query.").unwrap();
+    let second = history[before..].find(summary).unwrap() + before;
+    assert!(first < before, "{history}");
+    assert!(before < second, "{history}");
+    assert!(second < history.find("More output.").unwrap(), "{history}");
 }
 
 #[test]

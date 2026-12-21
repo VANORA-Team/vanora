@@ -3,7 +3,7 @@ use crate::{
     App, BranchPicker, BranchPickerItem, BranchPickerKind, BranchPickerRow, EntryId, LineEditor,
     PromptAutocompleteItem, ScopedModel, ScopedModelsEditorItem, SessionId, SessionPicker,
     SessionPickerItem, SessionPickerMode, SessionRenameEditor, SessionTreeFilter, SessionTreeState,
-    StreamingToolCall, ThinkingPicker, TreeRow, TreeTextRun, scoped_model_key,
+    ThinkingPicker, TreeRow, TreeTextRun, scoped_model_key,
 };
 use ratatui::text::Line;
 use std::{collections::HashMap, collections::HashSet};
@@ -174,28 +174,6 @@ pub(super) fn scoped_models(values: &[&str]) -> Vec<ScopedModel> {
             }
         })
         .collect()
-}
-
-/// A call the model has finished writing.
-pub(super) fn streaming_call(id: &str, name: &str, arguments: &str) -> StreamingToolCall {
-    StreamingToolCall {
-        id: id.to_owned(),
-        name: name.to_owned(),
-        arguments: arguments.to_owned(),
-        complete: true,
-    }
-}
-
-/// A call the model is still writing.
-pub(super) fn partial_call(id: &str, name: &str, arguments: &str) -> StreamingToolCall {
-    StreamingToolCall {
-        complete: false,
-        ..streaming_call(id, name, arguments)
-    }
-}
-
-pub(super) fn rows_text(rows: &[Line<'static>]) -> Vec<String> {
-    rows.iter().map(row_text).collect()
 }
 
 /// The query row of a picker: the first row whose text opens with the shared `> ` prompt.

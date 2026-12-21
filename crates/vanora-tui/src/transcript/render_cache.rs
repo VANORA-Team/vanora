@@ -194,10 +194,12 @@ impl Transcript {
                     TranscriptBlockKind::Tool(detail_id) => {
                         block.tools.first().is_some_and(|tool| tool.id == detail_id)
                     }
+                    TranscriptBlockKind::StreamingTool => block.tools.is_empty(),
                     TranscriptBlockKind::RawText
                     | TranscriptBlockKind::Markdown
                     | TranscriptBlockKind::Thinking
-                    | TranscriptBlockKind::Bash => true,
+                    | TranscriptBlockKind::Bash
+                    | TranscriptBlockKind::BashLive => true,
                 }
         }));
         if reparse_tail
@@ -211,6 +213,12 @@ impl Transcript {
             dirty_from = Some(dirty_from.map_or(index, |current: usize| current.min(index)));
         }
         if let Some(index) = self.refresh_render_cache_tool_details(cache, key) {
+            dirty_from = Some(dirty_from.map_or(index, |current: usize| current.min(index)));
+        }
+        if let Some(index) = self.refresh_render_cache_streaming_tools(cache, key) {
+            dirty_from = Some(dirty_from.map_or(index, |current: usize| current.min(index)));
+        }
+        if let Some(index) = self.refresh_render_cache_live_bash(cache, key) {
             dirty_from = Some(dirty_from.map_or(index, |current: usize| current.min(index)));
         }
         if !notice_blocks_match(cache, key) {
@@ -360,6 +368,51 @@ impl Transcript {
                 self.detail_revisions.get(&tool.id).copied().unwrap_or(0) != tool.revision
             });
             if !stale {
+                continue;
+            }
+            self.rerender_cached_block(cache, index, key);
+            first_rebuilt.get_or_insert(index);
+        }
+        first_rebuilt
+    }
+
+    /// Re-renders the blocks that hold a streamed tool call whose detail changed, or that the
+    /// runtime has now taken over.
+    fn refresh_render_cache_streaming_tools(
+        &self,
+        cache: &mut TranscriptLayout,
+        key: &RenderKey,
+    ) -> Option<usize> {
+        let mut first_rebuilt = None;
+        for index in 0..cache.blocks.len() {
+            let Some((detail_id, revision)) = cache.blocks[index].streaming_tool else {
+                continue;
+            };
+            let stale = self
+                .tool_details
+                .get(&detail_id)
+                .is_none_or(|detail| !detail.streaming)
+                || self.detail_revisions.get(&detail_id).copied().unwrap_or(0) != revision;
+            if !stale {
+                continue;
+            }
+            self.rerender_cached_block(cache, index, key);
+            first_rebuilt.get_or_insert(index);
+        }
+        first_rebuilt
+    }
+
+    /// Re-renders the live `!` command block when its output, spinner or state changed.
+    fn refresh_render_cache_live_bash(
+        &self,
+        cache: &mut TranscriptLayout,
+        key: &RenderKey,
+    ) -> Option<usize> {
+        let mut first_rebuilt = None;
+        for index in 0..cache.blocks.len() {
+            if cache.blocks[index].live_bash_revision == 0
+                || cache.blocks[index].live_bash_revision == self.live_bash_revision
+            {
                 continue;
             }
             self.rerender_cached_block(cache, index, key);
@@ -614,14 +667,20 @@ impl Transcript {
                     .last()
                     .is_some_and(widgets::text::is_blank_row)
             });
-        let (content, tools) =
+        let rendered =
             self.render_cached_block(&cache.blocks[index], key, accumulated_ends_with_newline);
         let is_last = index + 1 == cache.blocks.len();
         let block = &mut cache.blocks[index];
-        block.expanded = tools.iter().any(|tool| key.is_expanded(tool.id));
-        block.focused = tools.iter().any(|tool| key.focused == Some(tool.id));
-        block.content = content;
-        block.tools = tools;
+        block.kind = rendered.kind;
+        block.streaming_tool = rendered.streaming_tool;
+        block.live_bash_revision = rendered.live_bash_revision;
+        block.expanded = rendered.tools.iter().any(|tool| key.is_expanded(tool.id));
+        block.focused = rendered
+            .tools
+            .iter()
+            .any(|tool| key.focused == Some(tool.id));
+        block.content = rendered.content;
+        block.tools = rendered.tools;
         block.set_lines(key.width, is_last);
     }
 
@@ -660,7 +719,7 @@ impl Transcript {
         block: &CachedBlock,
         key: &RenderKey,
         accumulated_ends_with_newline: bool,
-    ) -> (BlockRows, Vec<CachedToolDetail>) {
+    ) -> RenderedCachedBlock {
         let mut state = TranscriptParseState {
             markdown: block.markdown_before.clone(),
             references_changed_at: None,
@@ -681,16 +740,34 @@ impl Transcript {
         );
         let mut content = BlockRows::default();
         let mut tools = Vec::new();
-        for block in blocks {
-            for tool in block.tools {
+        let mut kind = block.kind;
+        let mut streaming_tool = None;
+        let mut live_bash_revision = 0;
+        for (index, parsed) in blocks.into_iter().enumerate() {
+            if index == 0 {
+                kind = parsed.kind;
+            }
+            if parsed.streaming_tool.is_some() {
+                streaming_tool = parsed.streaming_tool;
+            }
+            if parsed.live_bash_revision != 0 {
+                live_bash_revision = parsed.live_bash_revision;
+            }
+            for tool in parsed.tools {
                 tools.push(CachedToolDetail {
                     line_offset: tool.line_offset + content.rows.len().saturating_sub(1),
                     ..tool
                 });
             }
-            content.append(block.content);
+            content.append(parsed.content);
         }
-        (content, tools)
+        RenderedCachedBlock {
+            content,
+            tools,
+            kind,
+            streaming_tool,
+            live_bash_revision,
+        }
     }
 
     /// Drop every preview already recorded, so a settings change that disables images also
@@ -746,6 +823,15 @@ pub(crate) enum RegionRefresh {
     /// A toggled summary card is not where the blocks say a card starts, so the whole transcript
     /// is laid out again.
     Rebuild,
+}
+
+/// One cached block rendered again from its own text range.
+struct RenderedCachedBlock {
+    content: BlockRows,
+    tools: Vec<CachedToolDetail>,
+    kind: TranscriptBlockKind,
+    streaming_tool: Option<(u64, u64)>,
+    live_bash_revision: u64,
 }
 
 /// The items in exactly one of `first` and `second`.

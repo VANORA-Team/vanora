@@ -238,7 +238,7 @@ pub(super) fn hint_row(app: &App, width: u16, hints: &[PickerHint]) -> Line<'sta
 
 /// The key a footer hint names for `action`: the primary binding, because every alternate stays
 /// in `/hotkeys`, where the row has the width for it.
-pub(super) fn primary_display_keys(keymap: &keymap::Keymap, action: &str) -> String {
+pub(crate) fn primary_display_keys(keymap: &keymap::Keymap, action: &str) -> String {
     keymap
         .display_keys(action)
         .split(" / ")

@@ -121,24 +121,56 @@ impl ThinkingTags {
 pub(crate) struct AssistantText {
     tags: ThinkingTags,
     body_open: bool,
+    body_start: Option<usize>,
 }
 
 impl AssistantText {
     pub(crate) fn append(&mut self, transcript: &mut Transcript, spacer: &mut bool, delta: &str) {
         self.tags.read(delta, |fragment| {
-            fragment.record(transcript, spacer, &mut self.body_open);
+            fragment.record(
+                transcript,
+                spacer,
+                &mut self.body_open,
+                &mut self.body_start,
+            );
         });
     }
 
-    pub(crate) fn finish(mut self, transcript: &mut Transcript, spacer: &mut bool) {
+    pub(crate) fn finish(
+        mut self,
+        transcript: &mut Transcript,
+        spacer: &mut bool,
+    ) -> Option<usize> {
         let section = self.tags.section;
-        Fragment::Body(section, &self.tags.pending).record(transcript, spacer, &mut self.body_open);
-        Fragment::End(section).record(transcript, spacer, &mut self.body_open);
+        Fragment::Body(section, &self.tags.pending).record(
+            transcript,
+            spacer,
+            &mut self.body_open,
+            &mut self.body_start,
+        );
+        Fragment::End(section).record(
+            transcript,
+            spacer,
+            &mut self.body_open,
+            &mut self.body_start,
+        );
+        self.body_start
+    }
+
+    /// The byte where the body's opening markers begin, past any separator row.
+    pub(crate) fn body_start(&self) -> Option<usize> {
+        self.body_start
     }
 }
 
 impl Fragment<'_> {
-    fn record(self, transcript: &mut Transcript, spacer: &mut bool, body_open: &mut bool) {
+    fn record(
+        self,
+        transcript: &mut Transcript,
+        spacer: &mut bool,
+        body_open: &mut bool,
+        body_start: &mut Option<usize>,
+    ) {
         match self {
             Self::Body(section, mut text) => {
                 if text.is_empty() {
@@ -150,6 +182,7 @@ impl Fragment<'_> {
                         return;
                     }
                     transcript.start_assistant_block(spacer);
+                    *body_start = Some(transcript.text.len());
                     if section == Section::Thinking {
                         transcript.begin_theme_style("thinkingText", None);
                         transcript.begin_thinking();

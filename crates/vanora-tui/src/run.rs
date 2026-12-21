@@ -1184,7 +1184,7 @@ async fn run_with_args(
                 );
             }
             // A completed login closes its panel and can add a notice to the transcript.
-            if tab.app.flush_transcript_notices() || login_open != tab.app.login.is_some() {
+            if login_open != tab.app.login.is_some() {
                 changed = true;
             }
         }
@@ -3513,6 +3513,11 @@ async fn run_with_args(
                 terminal_io.set_clear_on_shrink(preferences::current().clear_on_shrink);
                 image_painter.forget();
             }
+            let spinner_frame = tabs[active_tab].app.spinner_frame;
+            tabs[active_tab]
+                .app
+                .transcript
+                .set_live_bash_spinner(spinner_frame);
             let active = &tabs[active_tab];
             let app = &active.app;
             let resume_argv = resume_argv_for_tab(&args, active);

@@ -92,6 +92,7 @@ impl App {
             self.painted_submitted_prompt = false;
             self.painted_submitted_prompt_text = None;
             self.user_message_open = false;
+            self.closed_streaming_text.clear();
         }
     }
 
@@ -953,43 +954,25 @@ impl App {
                 command,
                 exclude_from_context,
             } => {
-                self.live_bash = Some(LiveBash {
+                self.finish_streaming_thinking();
+                self.finish_assistant_markdown();
+                let cancel_key = crate::widgets::overlays::primary_display_keys(
+                    &self.keymap.current(),
+                    crate::keymap::SELECT_CANCEL,
+                );
+                let replacement = self.transcript.start_live_bash(
                     command,
-                    output: String::new(),
                     exclude_from_context,
-                });
+                    cancel_key,
+                    self.spinner_frame,
+                );
+                if let Some((old_end, new_end)) = replacement {
+                    self.shift_assistant_stream_offsets(old_end, new_end);
+                }
                 self.follow_stream_output();
             }
             UiEvent::BashOutput { chunk } => {
-                if let Some(bash) = self.live_bash.as_mut() {
-                    bash.output.push_str(&chunk);
-                    while bash.output.len() > MAX_LIVE_BASH_BYTES {
-                        let drain = bash.output.len() - MAX_LIVE_BASH_BYTES;
-                        let boundary = bash
-                            .output
-                            .char_indices()
-                            .map(|(index, _)| index)
-                            .find(|index| *index >= drain)
-                            .unwrap_or(bash.output.len());
-                        bash.output.drain(..boundary);
-                    }
-                    let newlines = bash.output.bytes().filter(|byte| *byte == b'\n').count();
-                    if newlines > MAX_LIVE_BASH_LINES {
-                        let skip = newlines - MAX_LIVE_BASH_LINES;
-                        let mut seen = 0;
-                        let mut start = 0;
-                        for (index, character) in bash.output.char_indices() {
-                            if character == '\n' {
-                                seen += 1;
-                                if seen == skip {
-                                    start = index + 1;
-                                    break;
-                                }
-                            }
-                        }
-                        bash.output.drain(..start);
-                    }
-                }
+                self.transcript.append_live_bash_output(&chunk);
                 self.follow_stream_output();
             }
             UiEvent::BashFinished {
@@ -999,12 +982,14 @@ impl App {
             } => {
                 self.bash_running = false;
                 let exclude_from_context = self
+                    .transcript
                     .live_bash
-                    .take()
+                    .as_ref()
                     .is_some_and(|bash| bash.exclude_from_context);
                 if let Some(result) = result {
+                    self.finish_streaming_thinking();
                     self.finish_assistant_markdown();
-                    self.transcript.record_bash_block(BashBlock {
+                    let replacement = self.transcript.finish_live_bash(BashBlock {
                         command: command.clone(),
                         output: result.output,
                         is_error: result.exit_code.is_some_and(|code| code != 0)
@@ -1016,6 +1001,9 @@ impl App {
                         exclude_from_context,
                         truncated: result.truncated,
                     });
+                    if let Some((old_end, new_end)) = replacement {
+                        self.shift_assistant_stream_offsets(old_end, new_end);
+                    }
                     self.status = if result.cancelled {
                         "Command aborted".to_owned()
                     } else if let Some(code) = result.exit_code.filter(|code| *code != 0) {
@@ -1024,6 +1012,9 @@ impl App {
                         "Command finished".to_owned()
                     };
                 } else {
+                    if let Some((old_end, new_end)) = self.transcript.cancel_live_bash() {
+                        self.shift_assistant_stream_offsets(old_end, new_end);
+                    }
                     self.status = format!(
                         "Command failed: {}",
                         sanitize_terminal_text(error.as_deref().unwrap_or("unknown error"))

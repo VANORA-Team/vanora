@@ -677,6 +677,9 @@ fn legacy_render_transcript(
                     + marker_end
                     + TOOL_DETAIL_MARKER_SUFFIX.len_utf8()..];
             }
+            TranscriptMarkerKind::LiveBash => {
+                rest = &rest[LIVE_BASH_MARKER.len()..];
+            }
             TranscriptMarkerKind::Tool => {
                 let marker_body = &rest[TOOL_DETAIL_MARKER_PREFIX.len()..];
                 let Some(marker_end) = marker_body.find(TOOL_DETAIL_MARKER_SUFFIX) else {

@@ -31,7 +31,6 @@ mod branch_summary;
 mod bug_report;
 mod checkpoint;
 mod confirm;
-mod document;
 mod fork;
 mod goal;
 mod mcp;
@@ -49,20 +48,20 @@ mod thinking;
 mod tree;
 mod trust;
 
-pub(crate) use document::transcript_document;
 pub(crate) use fork::fork_message_details;
 pub(crate) use models::model_picker_diagnostics;
+pub(crate) use picker::primary_display_keys;
 pub(crate) use rows::query_line_window;
 
 #[cfg(test)]
 mod tests;
 
-/// The rows appended after the transcript body, in the order the ANSI string appended them.
+/// The dock rows shown over a base panel, in the order the ANSI string appended them.
 ///
-/// The document half is cached; the dock half is only present beside a base panel, and that frame
-/// already keeps the pickers closed.
+/// The dock half is only present beside a base panel, and that frame already keeps the pickers
+/// closed.
 pub(crate) fn transcript_overlay(app: &App, width: u16) -> Vec<Line<'static>> {
-    let mut lines = transcript_document(app, width);
+    let mut lines = Vec::new();
     push_dock_blocks(&mut lines, app, picker_inner_width(width), usize::MAX);
     lines
 }

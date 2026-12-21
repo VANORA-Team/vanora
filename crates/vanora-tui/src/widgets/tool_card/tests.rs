@@ -58,6 +58,8 @@ fn tool_detail(name: &str, input: Value) -> ToolCallDetails {
         preview_details: None,
         result_details: None,
         finished: true,
+        streaming: false,
+        arguments_pending: false,
         output_truncated: false,
         image_previews: Vec::new(),
         is_error: false,
