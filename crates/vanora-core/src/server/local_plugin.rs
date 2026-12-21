@@ -100,6 +100,22 @@ fn validate_plugin_path(raw: &str) -> Result<String, Response> {
     Ok(trimmed.to_owned())
 }
 
+/// Remove a registration only when it is still the exact expiry-tagged
+/// registration that scheduled this timer. A replacement registered with a
+/// different expiry (or a newer instance) must survive the older timer.
+fn remove_registration_if_current(
+    registry: &mut std::collections::HashMap<String, LocalPluginRegistration>,
+    key: &str,
+    expires_at_ms: Option<u64>,
+) -> Option<LocalPluginRegistration> {
+    let current = registry.get(key)?;
+    if current.expires_at_ms == Some(expires_at_ms?) {
+        registry.remove(key)
+    } else {
+        None
+    }
+}
+
 fn spawn_local_plugin_revoke(
     sessions: crate::server::SessionManager,
     session_id: SessionId,
@@ -219,13 +235,7 @@ pub(crate) async fn register(
                         .lock()
                         .ok()
                         .and_then(|mut registry| {
-                            let current = registry.get(&key).cloned();
-                            if current.as_ref().is_some_and(|registration| {
-                                registration.expires_at_ms == Some(expires_at_ms)
-                            }) {
-                                registry.remove(&key);
-                            }
-                            current
+                            remove_registration_if_current(&mut registry, &key, Some(expires_at_ms))
                         })
                         .is_some();
                     if still_current {
@@ -343,6 +353,34 @@ mod tests {
         assert!(validate_plugin_path("").is_err());
         assert!(validate_plugin_path("relative/plugin").is_err());
         assert!(validate_plugin_path("/tmp/bad\0path").is_err());
+    }
+
+    #[test]
+    fn expiry_timer_only_removes_matching_registration() {
+        let mut registry = std::collections::HashMap::new();
+        let key = "s1\0/tmp/plugin".to_owned();
+        let registration = LocalPluginRegistration {
+            session_id: SessionId::new(),
+            plugin_path: "/tmp/plugin".to_owned(),
+            instance_id: Some("desktop-1".to_owned()),
+            expires_at_ms: Some(200),
+        };
+        registry.insert(key.clone(), registration.clone());
+        assert!(remove_registration_if_current(&mut registry, &key, Some(100)).is_none());
+        assert!(registry.contains_key(&key));
+
+        registry.insert(
+            key.clone(),
+            LocalPluginRegistration {
+                expires_at_ms: Some(300),
+                ..registration
+            },
+        );
+        assert!(remove_registration_if_current(&mut registry, &key, Some(200)).is_none());
+        assert!(registry.contains_key(&key));
+
+        assert!(remove_registration_if_current(&mut registry, &key, Some(300)).is_some());
+        assert!(!registry.contains_key(&key));
     }
 
     #[test]
