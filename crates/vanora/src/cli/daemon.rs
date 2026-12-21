@@ -298,7 +298,12 @@ pub(crate) fn daemon_status(path: &Path) -> Result<ExitCode> {
             for local in discovery.local_endpoints {
                 match local {
                     LocalEndpoint::Unix { path } => {
-                        println!("local: unix://{}", path.display());
+                        let scheme = if path.to_string_lossy().starts_with(r"\\.\pipe\") {
+                            "pipe"
+                        } else {
+                            "unix"
+                        };
+                        println!("local: {scheme}://{}", path.display());
                     }
                 }
             }
