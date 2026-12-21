@@ -1205,6 +1205,56 @@ mod session_initialization_tests {
         assert_eq!(unknown.as_deref(), Some("/missing Ada"));
     }
 
+    /// `/plugins` changes the installed plugins and then reloads the
+    /// conversation's workspace resources. A plugin added since the
+    /// conversation opened joins it with its commands.
+    #[tokio::test]
+    async fn reloading_workspace_resources_brings_in_plugins_added_since() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        let user = directory.path().join("user");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut session = AgentSession::new(run_config(&workspace)).unwrap();
+        session.set_plugins(Arc::new(plugins::PluginManager::empty()));
+        session.set_workspace_resource_options(
+            crate::runtime::workspace_resources::WorkspaceResourceOptions::new(user.clone()),
+        );
+        let offers_hello = |session: &AgentSession| {
+            session.queue.prompt_command_metadata(false)["commands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|command| command["name"] == "hello" && command["source"] == "plugin")
+        };
+        assert!(!offers_hello(&session));
+
+        let plugin = user.join("plugins/hello-plugin");
+        std::fs::create_dir_all(&plugin).unwrap();
+        let mut spec = crate::wasm_host::component_builder::ScriptedPluginSpec::new();
+        spec.activate = crate::wasm_host::component_builder::ScriptedAction::ok(
+            json!({"commands": [{"name": "hello", "description": "Say hello"}]}).to_string(),
+        );
+        std::fs::write(
+            plugin.join("plugin.wasm"),
+            crate::wasm_host::component_builder::build_json_scripted_component(&spec).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            plugin.join("plugin.json"),
+            json!({
+                "apiVersion": 2,
+                "id": "hello-plugin",
+                "version": "0.1.0",
+                "runtime": { "kind": "wasm", "entry": "plugin.wasm" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        session.reload_workspace_resources().await.unwrap();
+        assert!(offers_hello(&session));
+    }
+
     #[tokio::test]
     async fn plugin_actions_read_session_settings() {
         let directory = tempfile::tempdir().unwrap();
