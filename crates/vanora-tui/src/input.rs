@@ -4831,7 +4831,8 @@ pub(crate) fn handle_key(app: &mut App, key: KeyEvent, input_width: usize) -> Ac
                 return Action::Cancel;
             }
             if keymap.matches(&key, keymap::INPUT_NEW_LINE)
-                || (key.modifiers.contains(KeyModifiers::CONTROL)
+                || (key.code == KeyCode::Enter
+                    && key.modifiers.contains(KeyModifiers::CONTROL)
                     && keymap::ctrl_enter_inserts_newline())
             {
                 app.insert_char('\n');

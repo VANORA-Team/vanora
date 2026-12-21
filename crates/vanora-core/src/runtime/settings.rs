@@ -1755,8 +1755,7 @@ pub fn patch_user_settings_at(
     };
     merge_settings_patch(&mut fields, patch)?;
     let serialized = serde_json::to_string_pretty(&Value::Object(fields.clone()))
-        .context("serialize patched settings")?
-        .to_string();
+        .context("serialize patched settings")?;
     let content = format!("{bom}{serialized}\n");
     write_settings_file(path, &content)?;
     Ok((settings_revision_from_text(&content), Value::Object(fields)))

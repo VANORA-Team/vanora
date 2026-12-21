@@ -503,8 +503,7 @@ pub fn build_subagent_catalog(
 /// Like [`build_subagent_catalog`], but lets a live session supply the model
 /// identity actually selected by its provider-aware resolver, including a
 /// fallback to the parent model when a saved selector is unavailable.
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn build_subagent_catalog_with_resolved(
     user_dir: &Path,
     project_dir: &Path,
