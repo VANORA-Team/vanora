@@ -720,7 +720,7 @@ pub(crate) fn draw_transcript_lines(
     let mut row = 0;
     let mut image_area = None;
     while row < visible {
-        if window.image_cell_size.is_some()
+        if let Some(cell_size) = window.image_cell_size
             && let Some(preview) = visible_image_preview(lines, start + row, visible - row)
             && let Some(raster) = app.transcript.raster(preview.raster_index)
         {
@@ -731,7 +731,11 @@ pub(crate) fn draw_transcript_lines(
                 preview.rows as u16,
             );
             if area.right() <= column_width_u16 {
-                hits.images.push(ImagePlacement { area, raster });
+                hits.images.push(ImagePlacement {
+                    area,
+                    raster,
+                    pixel_size: cell_size.pixels(area.width, area.height),
+                });
                 image_area = Some(area);
             }
         }

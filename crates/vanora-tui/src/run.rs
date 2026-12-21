@@ -3530,8 +3530,8 @@ async fn run_with_args(
                     if rows.feedback.is_some() {
                         paint_flash_in(frame, app, frame_viewport(app, frame.area()));
                     }
-                    if image_protocol == ImageProtocol::Iterm2 {
-                        image_protocol::repaint_iterm2_cells(
+                    if matches!(image_protocol, ImageProtocol::Iterm2 | ImageProtocol::Sixel) {
+                        image_protocol::repaint_raster_cells(
                             frame,
                             &last_rows.images,
                             &rows.images,

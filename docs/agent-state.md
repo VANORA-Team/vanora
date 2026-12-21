@@ -99,9 +99,9 @@ since your last message (spanning automatic goal continuations), and the
 context gauge updates per turn and during streaming before settling to the
 session's recorded total. Replies starting with `<thinking>` render in a
 collapsible section with trailing text left visible. Images returned by `read`
-appear in their tool cards. Vanora uses Kitty graphics or iTerm2 inline images
-to display previews scaled to fit the conversation, including previews of
-message attachments. Terminals without either protocol show the image format
+appear in their tool cards. Vanora uses Kitty graphics, iTerm2 inline images, or
+Sixel to display previews scaled to fit the conversation, including previews of
+message attachments. Terminals without any of these protocols show the image format
 and dimensions. In `/settings`, **Image width** controls the maximum preview
 width in terminal columns for new images.
 

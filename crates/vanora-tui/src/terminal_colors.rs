@@ -1,4 +1,4 @@
-//! Startup query for the terminal's colors and keyboard support.
+//! Startup query for the terminal's colors, keyboard, and image support.
 //!
 //! The `system` theme takes its hues from the terminal's ANSI palette and its
 //! light/dark appearance from the terminal background. Terminals report both
@@ -8,28 +8,37 @@
 //! - `OSC 11 ; ?` for the default background,
 //! - `OSC 4 ; N ; ?` for ANSI colors 0 through 15,
 //! - `CSI ? u` for Kitty keyboard support,
-//! - `CSI c` (DA1) as a sentinel for terminals that reply in request order.
+//! - `CSI 16 t` for the cell pixel size Sixel sizes its images with,
+//! - `CSI c` (DA1) as a sentinel for terminals that reply in request order; its
+//!   attribute `4` reports Sixel graphics support.
 //!
 //! Reads are byte-level and short-lived. Anything that is not a terminal reply
 //! is cached for the TUI input loop, so a key pressed while the query runs is
 //! not lost. A timed-out or unsupported terminal reports no palette, which
 //! keeps the existing `COLORFGBG`/ANSI-index fallback in the theme module.
 
-// Only Unix sends the query, but the reply parser stays compiled everywhere so
-// its tests run on Windows too.
-#![cfg_attr(not(unix), allow(dead_code))]
+// Only Unix and Windows send the query, but the reply parser stays compiled everywhere so
+// its tests run on every platform too.
+#![cfg_attr(not(any(unix, windows)), allow(dead_code))]
 
+#[cfg(any(unix, test))]
+use std::{io, time::Instant};
 use std::{
-    io,
     sync::{Mutex, PoisonError},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use crate::theme::TerminalPalette;
+use crate::{
+    image_protocol::{TerminalImageSupport, record_terminal_support},
+    theme::TerminalPalette,
+};
 use vanora_tui_sdk::terminal_io::KeyboardSupport;
 
+#[cfg(any(unix, test))]
 const ESC: u8 = 0x1b;
+#[cfg(any(unix, test))]
 const BEL: u8 = 0x07;
+#[cfg(any(unix, test))]
 const PALETTE_SIZE: usize = 16;
 const QUERY_TIMEOUT: Duration = Duration::from_millis(150);
 
@@ -37,15 +46,29 @@ const QUERY_TIMEOUT: Duration = Duration::from_millis(150);
 /// drains them before its first crossterm event poll.
 static PENDING_INPUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
-/// Query the palette and keyboard capabilities with a shared deadline.
+/// Restores raw mode when the query finishes, unless the caller had already set it.
+struct RawModeGuard {
+    restore: bool,
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        if self.restore {
+            let _ = crossterm::terminal::disable_raw_mode();
+        }
+    }
+}
+
+/// Query the palette, keyboard, and image capabilities with a shared deadline.
 ///
 /// Must run before the alternate screen and crossterm's event reader are set
 /// up. The reply bytes are consumed from stdin, so the function restores raw
 /// mode before returning.
 pub(crate) fn query() -> (Option<TerminalPalette>, KeyboardSupport) {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        let (palette, keyboard, pending) = platform::query();
+        let (palette, keyboard, pending, support) = platform::query();
+        record_terminal_support(support);
         if !pending.is_empty() {
             PENDING_INPUT
                 .lock()
@@ -64,7 +87,7 @@ pub(crate) fn query() -> (Option<TerminalPalette>, KeyboardSupport) {
         };
         (palette, keyboard)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         (load_palette(), KeyboardSupport::Unknown)
     }
@@ -93,6 +116,7 @@ pub(crate) fn take_pending_input() -> Vec<u8> {
 
 /// Which reported color an OSC reply carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(unix, test))]
 enum ColorTarget {
     Background,
     Palette(u8),
@@ -102,6 +126,7 @@ enum ColorTarget {
 ///
 /// OSC 10 (foreground) and every other OSC command are rejected: this query
 /// only asks for the background and the 16-color palette.
+#[cfg(any(unix, test))]
 fn parse_osc_color_reply(sequence: &[u8]) -> Option<(ColorTarget, (u8, u8, u8))> {
     let body = sequence.strip_prefix(b"\x1b]")?;
     let body = body
@@ -124,6 +149,7 @@ fn parse_osc_color_reply(sequence: &[u8]) -> Option<(ColorTarget, (u8, u8, u8))>
     }
 }
 
+#[cfg(any(unix, test))]
 fn parse_palette_index(value: &[u8]) -> Option<u8> {
     if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
         return None;
@@ -133,6 +159,7 @@ fn parse_palette_index(value: &[u8]) -> Option<u8> {
 }
 
 /// Parse `rgb:rrrr/gggg/bbbb`, `#rrggbb`, or `#rgb`.
+#[cfg(any(unix, test))]
 fn parse_osc_color_value(value: &[u8]) -> Option<(u8, u8, u8)> {
     let value = std::str::from_utf8(value).ok()?.trim();
     if let Some(hex) = value.strip_prefix('#') {
@@ -167,6 +194,7 @@ fn parse_osc_color_value(value: &[u8]) -> Option<(u8, u8, u8)> {
     ))
 }
 
+#[cfg(any(unix, test))]
 fn strip_color_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
     value
         .get(..prefix.len())
@@ -175,6 +203,7 @@ fn strip_color_prefix<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 /// An OSC channel is 1 to 4 hexadecimal digits, scaled to 0-255.
+#[cfg(any(unix, test))]
 fn parse_hex_channel(channel: &str) -> Option<u8> {
     if channel.is_empty()
         || channel.len() > 4
@@ -199,17 +228,54 @@ fn is_device_attributes_reply(sequence: &[u8]) -> bool {
         })
 }
 
+/// Whether a primary device attributes reply advertises Sixel graphics (attribute 4).
+fn da1_reports_sixel(sequence: &[u8]) -> bool {
+    sequence
+        .strip_prefix(b"\x1b[?")
+        .and_then(|rest| rest.strip_suffix(b"c"))
+        .is_some_and(|params| {
+            params
+                .split(|byte| *byte == b';')
+                .any(|param| param == b"4")
+        })
+}
+
+/// The cell pixel size `(width, height)` from an XTWINOPS `CSI 6 ; height ; width t` reply.
+fn parse_cell_size_reply(sequence: &[u8]) -> Option<(u16, u16)> {
+    let params = sequence.strip_prefix(b"\x1b[")?.strip_suffix(b"t")?;
+    let mut parts = params.split(|byte| *byte == b';');
+    if parts.next()? != b"6" {
+        return None;
+    }
+    let height = std::str::from_utf8(parts.next()?)
+        .ok()?
+        .parse::<u16>()
+        .ok()?;
+    let width = std::str::from_utf8(parts.next()?)
+        .ok()?
+        .parse::<u16>()
+        .ok()?;
+    if parts.next().is_some() || width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
 /// The replies collected so far and the tail of the last read that is not a
 /// complete sequence yet.
 #[derive(Default)]
+#[cfg(any(unix, test))]
 struct PaletteReplies {
     background: Option<(u8, u8, u8)>,
     colors: [Option<(u8, u8, u8)>; PALETTE_SIZE],
     received_da1: bool,
     received_keyboard: bool,
+    sixel: bool,
+    cell_pixels: Option<(u16, u16)>,
     scratch: Vec<u8>,
 }
 
+#[cfg(any(unix, test))]
 impl PaletteReplies {
     /// Feed one read. Complete replies are consumed and non-reply input is
     /// appended to `pending`.
@@ -250,6 +316,11 @@ impl PaletteReplies {
                     let sequence = &self.scratch[index..index + length];
                     if is_device_attributes_reply(sequence) {
                         self.received_da1 = true;
+                        if da1_reports_sixel(sequence) {
+                            self.sixel = true;
+                        }
+                    } else if let Some(cell_pixels) = parse_cell_size_reply(sequence) {
+                        self.cell_pixels = Some(cell_pixels);
                     } else if sequence
                         .strip_prefix(b"\x1b[?")
                         .and_then(|body| body.strip_suffix(b"u"))
@@ -294,6 +365,7 @@ impl PaletteReplies {
     }
 }
 
+#[cfg(any(unix, test))]
 fn osc_length(input: &[u8]) -> Option<usize> {
     let mut index = 2;
     while index < input.len() {
@@ -313,6 +385,7 @@ fn osc_length(input: &[u8]) -> Option<usize> {
     None
 }
 
+#[cfg(any(unix, test))]
 fn csi_length(input: &[u8]) -> Option<usize> {
     let mut index = 2;
     while index < input.len() {
@@ -328,11 +401,17 @@ fn csi_length(input: &[u8]) -> Option<usize> {
 ///
 /// `wait` and `read` are parameters so tests can script replies and timeouts
 /// without a terminal.
+#[cfg(any(unix, test))]
 fn read_replies<W, R>(
     timeout: Duration,
     mut wait: W,
     mut read: R,
-) -> (Option<TerminalPalette>, KeyboardSupport, Vec<u8>)
+) -> (
+    Option<TerminalPalette>,
+    KeyboardSupport,
+    Vec<u8>,
+    TerminalImageSupport,
+)
 where
     W: FnMut(Duration) -> bool,
     R: FnMut(&mut [u8]) -> io::Result<usize>,
@@ -367,7 +446,11 @@ where
     } else {
         KeyboardSupport::Unknown
     };
-    (palette, keyboard, pending)
+    let support = TerminalImageSupport {
+        sixel: replies.sixel,
+        cell_pixels: replies.cell_pixels,
+    };
+    (palette, keyboard, pending, support)
 }
 
 #[cfg(unix)]
@@ -383,7 +466,10 @@ mod platform {
 
     use crossterm::terminal;
 
-    use super::{KeyboardSupport, PALETTE_SIZE, QUERY_TIMEOUT, TerminalPalette, read_replies};
+    use super::{
+        KeyboardSupport, PALETTE_SIZE, QUERY_TIMEOUT, RawModeGuard, TerminalImageSupport,
+        TerminalPalette, read_replies,
+    };
 
     const POLLIN: c_short = 0x0001;
 
@@ -418,8 +504,18 @@ mod platform {
         fn poll(fds: *mut PollFd, nfds: PollCount, timeout: c_int) -> c_int;
     }
 
-    pub(super) fn query() -> (Option<TerminalPalette>, KeyboardSupport, Vec<u8>) {
-        let unavailable = (None, KeyboardSupport::Unknown, Vec::new());
+    pub(super) fn query() -> (
+        Option<TerminalPalette>,
+        KeyboardSupport,
+        Vec<u8>,
+        TerminalImageSupport,
+    ) {
+        let unavailable = (
+            None,
+            KeyboardSupport::Unknown,
+            Vec::new(),
+            TerminalImageSupport::default(),
+        );
         let stdin = io::stdin();
         if !stdin.is_terminal() || !io::stdout().is_terminal() {
             return unavailable;
@@ -447,24 +543,13 @@ mod platform {
         )
     }
 
-    struct RawModeGuard {
-        restore: bool,
-    }
-
-    impl Drop for RawModeGuard {
-        fn drop(&mut self) {
-            if self.restore {
-                let _ = terminal::disable_raw_mode();
-            }
-        }
-    }
-
     fn write_query(stdout: &mut impl Write) -> io::Result<()> {
         stdout.write_all(b"\x1b]11;?\x07")?;
         for index in 0..PALETTE_SIZE {
             write!(stdout, "\x1b]4;{index};?\x07")?;
         }
-        stdout.write_all(b"\x1b[?u\x1b[c")?;
+        // The cell size reply precedes the DA1 sentinel so the read stops after both.
+        stdout.write_all(b"\x1b[?u\x1b[16t\x1b[c")?;
         stdout.flush()
     }
 
@@ -478,6 +563,160 @@ mod platform {
         // SAFETY: `descriptor` is a valid pollfd for exactly one descriptor and
         // the function only writes `revents` into it.
         unsafe { poll(&mut descriptor, 1, millis) > 0 }
+    }
+}
+
+/// Windows queries the console through crossterm's key events.
+///
+/// ConPTY turns the terminal's CSI replies into key records and drops the leading ESC, so the
+/// reply characters (`[?61;4;...c`, `[6;20;10t`) are reassembled and parsed by their bodies.
+/// Keys typed while the query runs are kept for the TUI input loop.
+#[cfg(windows)]
+mod platform {
+    use std::{
+        io::{self, IsTerminal, Write},
+        time::Instant,
+    };
+
+    use crossterm::{
+        event::{self, Event, KeyCode, KeyEventKind},
+        terminal,
+    };
+
+    use super::{
+        KeyboardSupport, QUERY_TIMEOUT, RawModeGuard, TerminalImageSupport, TerminalPalette,
+        da1_reports_sixel, is_device_attributes_reply, parse_cell_size_reply,
+    };
+
+    pub(super) fn query() -> (
+        Option<TerminalPalette>,
+        KeyboardSupport,
+        Vec<u8>,
+        TerminalImageSupport,
+    ) {
+        let unavailable = (
+            None,
+            KeyboardSupport::Unknown,
+            Vec::new(),
+            TerminalImageSupport::default(),
+        );
+        if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+            return unavailable;
+        }
+        let already_raw = terminal::is_raw_mode_enabled().unwrap_or(false);
+        if !already_raw && terminal::enable_raw_mode().is_err() {
+            return unavailable;
+        }
+        let _raw_mode = RawModeGuard {
+            restore: !already_raw,
+        };
+        let mut stdout = io::stdout();
+        // The cell size reply precedes the DA1 sentinel so the read stops after both.
+        if stdout.write_all(b"\x1b[16t\x1b[c").is_err() || stdout.flush().is_err() {
+            return unavailable;
+        }
+        let deadline = Instant::now() + QUERY_TIMEOUT;
+        let mut replies = String::new();
+        let mut pending = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || !matches!(event::poll(remaining), Ok(true)) {
+                break;
+            }
+            let Ok(event) = event::read() else {
+                break;
+            };
+            match event {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    if let KeyCode::Char(character) = key.code {
+                        replies.push(character);
+                        if da1_reply_complete(&replies) {
+                            break;
+                        }
+                    } else if let Some(bytes) = pending_key_bytes(key.code) {
+                        pending.extend(bytes);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let support = parse_windows_replies(&replies, &mut pending);
+        (None, KeyboardSupport::Unknown, pending, support)
+    }
+
+    /// The byte sequences a key pressed during the query keeps for the input loop.
+    fn pending_key_bytes(code: KeyCode) -> Option<Vec<u8>> {
+        Some(match code {
+            KeyCode::Esc => b"\x1b".to_vec(),
+            KeyCode::Enter => b"\r".to_vec(),
+            KeyCode::Tab => b"\t".to_vec(),
+            KeyCode::Backspace => b"\x7f".to_vec(),
+            KeyCode::Up => b"\x1b[A".to_vec(),
+            KeyCode::Down => b"\x1b[B".to_vec(),
+            KeyCode::Right => b"\x1b[C".to_vec(),
+            KeyCode::Left => b"\x1b[D".to_vec(),
+            KeyCode::Home => b"\x1b[H".to_vec(),
+            KeyCode::End => b"\x1b[F".to_vec(),
+            KeyCode::Delete => b"\x1b[3~".to_vec(),
+            _ => return None,
+        })
+    }
+
+    /// The ranges of complete DA1 and cell-size replies in a character stream whose leading
+    /// escapes ConPTY stripped.
+    fn reply_ranges(text: &str) -> Vec<(usize, usize)> {
+        let bytes = text.as_bytes();
+        let mut ranges = Vec::new();
+        let mut index = 0;
+        while index + 2 < bytes.len() {
+            if bytes[index] == b'[' {
+                let body_start = index + 1;
+                let final_byte = match bytes[body_start] {
+                    b'?' => b'c',
+                    b'6' if bytes.get(body_start + 1) == Some(&b';') => b't',
+                    _ => 0,
+                };
+                if final_byte != 0 {
+                    let mut end = body_start + 1;
+                    while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b';') {
+                        end += 1;
+                    }
+                    if end < bytes.len() && bytes[end] == final_byte {
+                        ranges.push((index, end + 1));
+                        index = end + 1;
+                        continue;
+                    }
+                }
+            }
+            index += 1;
+        }
+        ranges
+    }
+
+    /// Reads the replies out of `text` and leaves anything else in `pending` for the input loop.
+    pub(super) fn parse_windows_replies(text: &str, pending: &mut Vec<u8>) -> TerminalImageSupport {
+        let mut support = TerminalImageSupport::default();
+        let mut cursor = 0;
+        for (start, end) in reply_ranges(text) {
+            pending.extend_from_slice(&text.as_bytes()[cursor..start]);
+            cursor = end;
+            let sequence = format!("\x1b{}", &text[start..end]);
+            if is_device_attributes_reply(sequence.as_bytes()) {
+                if da1_reports_sixel(sequence.as_bytes()) {
+                    support.sixel = true;
+                }
+            } else if let Some(cell_pixels) = parse_cell_size_reply(sequence.as_bytes()) {
+                support.cell_pixels = Some(cell_pixels);
+            }
+        }
+        pending.extend_from_slice(&text.as_bytes()[cursor..]);
+        support
+    }
+
+    fn da1_reply_complete(text: &str) -> bool {
+        reply_ranges(text).iter().any(|(start, end)| {
+            is_device_attributes_reply(format!("\x1b{}", &text[*start..*end]).as_bytes())
+        })
     }
 }
 
@@ -498,7 +737,14 @@ mod tests {
         bytes
     }
 
-    fn read_chunks(chunks: &[&[u8]]) -> (Option<TerminalPalette>, KeyboardSupport, Vec<u8>) {
+    fn read_chunks(
+        chunks: &[&[u8]],
+    ) -> (
+        Option<TerminalPalette>,
+        KeyboardSupport,
+        Vec<u8>,
+        TerminalImageSupport,
+    ) {
         let mut chunks = chunks.iter();
         read_replies(
             Duration::from_secs(1),
@@ -536,11 +782,37 @@ mod tests {
     fn assembles_a_palette_from_chunked_replies() {
         let bytes = complete_replies();
         let chunks = bytes.chunks(7).collect::<Vec<_>>();
-        let (palette, _, pending) = read_chunks(&chunks);
+        let (palette, _, pending, support) = read_chunks(&chunks);
         let palette = palette.expect("complete replies assemble a palette");
         assert_eq!(palette.background, (0x1e, 0x1e, 0x2e));
         assert_eq!(palette.colors, Some([(0x0a, 0x0b, 0x0c); 16]));
         assert!(pending.is_empty(), "replies must not leak into input");
+        assert_eq!(support, TerminalImageSupport::default());
+    }
+
+    #[test]
+    fn reads_sixel_support_and_the_cell_size_from_the_replies() {
+        let mut bytes = b"\x1b[6;20;10t".to_vec();
+        bytes.extend_from_slice(b"\x1b[?61;4;6;7;14;21;22;23;24;28;32;42;52c");
+        let (_, keyboard, pending, support) = read_chunks(&[&bytes]);
+        assert_eq!(keyboard, KeyboardSupport::Legacy);
+        assert!(pending.is_empty());
+        assert_eq!(
+            support,
+            TerminalImageSupport {
+                sixel: true,
+                cell_pixels: Some((10, 20)),
+            },
+            "Windows Terminal's DA1 advertises attribute 4 and CSI 16 t reports 20×10"
+        );
+    }
+
+    #[test]
+    fn a_da1_without_attribute_four_reports_no_sixel() {
+        let bytes = b"\x1b[?62;1;2c";
+        let (_, _, _, support) = read_chunks(&[bytes]);
+        assert!(!support.sixel);
+        assert_eq!(support.cell_pixels, None);
     }
 
     #[test]
@@ -551,8 +823,26 @@ mod tests {
         bytes.extend_from_slice(b"\x1b]4;0;rgb:0000/0000/0000\x07");
         bytes.extend_from_slice(b"\x1b[?1;2c");
         bytes.push(b'z');
-        let (_, keyboard, pending) = read_chunks(&[&bytes]);
+        let (_, keyboard, pending, _) = read_chunks(&[&bytes]);
         assert_eq!(keyboard, KeyboardSupport::Legacy);
         assert_eq!(pending, b"a\x1b[Az");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_replies_lose_their_leading_escape_and_keep_typed_keys() {
+        let mut pending = Vec::new();
+        let support = platform::parse_windows_replies(
+            "x[6;20;10t[?61;4;6;7;14;21;22;23;24;28;32;42;52cy",
+            &mut pending,
+        );
+        assert_eq!(
+            support,
+            TerminalImageSupport {
+                sixel: true,
+                cell_pixels: Some((10, 20)),
+            }
+        );
+        assert_eq!(pending, b"xy", "typed characters stay for the input loop");
     }
 }

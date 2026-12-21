@@ -84,9 +84,11 @@ pub(crate) fn attachment_previews(
                 row.push(text::span(border, "│"));
             }
         }
+        let area = Rect::new((x + 1) as u16, 1, columns as u16, height as u16);
         placements.push(ImagePlacement {
-            area: Rect::new((x + 1) as u16, 1, columns as u16, height as u16),
+            area,
             raster: thumbnail.raster.clone(),
+            pixel_size: cell_size.pixels(area.width, area.height),
         });
         column += columns + 4;
     }
