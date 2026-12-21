@@ -17,7 +17,8 @@ use serde_json::json;
 
 use crate::runtime::plugins::{
     PluginError, PluginErrorCode, PluginPackageError, PluginScope, WebhookRequest,
-    install_plugin_package, remove_plugin_package, trust_project_plugin, update_plugin_packages,
+    install_plugin_package, remove_plugin_package, set_plugin_package_enabled,
+    trust_project_plugin, update_plugin_packages,
 };
 
 use crate::server::{
@@ -421,16 +422,18 @@ async fn enable_plugin(
     State(state): State<ServerState>,
     Path(plugin_id): Path<String>,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Response, StatusCode> {
-    set_enabled_route(&state, &headers, &plugin_id, true).await
+    set_enabled_route(&state, &headers, &plugin_id, true, &body).await
 }
 
 async fn disable_plugin(
     State(state): State<ServerState>,
     Path(plugin_id): Path<String>,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Result<Response, StatusCode> {
-    set_enabled_route(&state, &headers, &plugin_id, false).await
+    set_enabled_route(&state, &headers, &plugin_id, false, &body).await
 }
 
 async fn set_enabled_route(
@@ -438,9 +441,33 @@ async fn set_enabled_route(
     headers: &HeaderMap,
     plugin_id: &str,
     enabled: bool,
+    body: &Bytes,
 ) -> Result<Response, StatusCode> {
     authorize(headers, &state.owner_token)?;
     validate_route_plugin_id(plugin_id)?;
+
+    if !body.is_empty() {
+        let request: PluginScopeRequest = match parse_optional_json(body) {
+            Ok(request) => request,
+            Err(response) => return Ok(response),
+        };
+        let workspace = match resolve_requested_workspace(state, request.workspace.as_deref()) {
+            Ok(workspace) => workspace,
+            Err(error) => return Ok(plugin_package_error_response(error)),
+        };
+        let user_config_dir = state.sessions.user_config_dir().to_path_buf();
+        if let Err(error) = set_plugin_package_enabled(
+            plugin_id,
+            request.scope,
+            &workspace,
+            &user_config_dir,
+            enabled,
+        )
+        .await
+        {
+            return Ok(plugin_package_error_response(error));
+        }
+    }
 
     let manager = state.sessions.plugins();
     if let Err(error) = manager.set_plugin_enabled(plugin_id, enabled).await {

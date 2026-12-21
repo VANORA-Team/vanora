@@ -1198,6 +1198,30 @@ pub async fn remove_plugin_package(
     })
 }
 
+/// Persist the enabled flag for one installed plugin in its `plugins.lock`.
+pub async fn set_plugin_package_enabled(
+    id: &str,
+    scope: PluginScope,
+    workspace: &Path,
+    user_config_dir: &Path,
+    enabled: bool,
+) -> Result<(), PluginPackageError> {
+    let _guard = package_operation_lock().lock().await;
+    validate_package_id(id)
+        .map_err(|err| PluginPackageError::InvalidPluginId(format!("{err:#}")))?;
+    let scope_paths = resolve_scope_paths(scope, workspace, user_config_dir)?;
+    let mut lock = read_plugins_lock(&scope_paths.lock_dir).map_err(map_plugin_error)?;
+    let entry = lock.plugins.get_mut(id).ok_or_else(|| {
+        PluginPackageError::PluginNotFound(format!(
+            "plugin {id:?} is not recorded in {} plugins.lock",
+            scope.as_str()
+        ))
+    })?;
+    entry.enabled = enabled;
+    write_plugins_lock(&scope_paths.lock_dir, &lock).map_err(map_plugin_error)?;
+    Ok(())
+}
+
 /// Re-fetches locked plugin packages and updates their lock entries.
 pub async fn update_plugin_packages(
     target_id: Option<&str>,
