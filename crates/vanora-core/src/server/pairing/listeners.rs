@@ -39,13 +39,7 @@ impl LanListeners {
     /// address, and returns the addresses it listens on, primary first.
     pub(crate) fn open(&self) -> Result<Vec<SocketAddr>> {
         let options = crate::remote::RemoteOptions::load()?;
-        let mut sockets = Vec::new();
-        for address in crate::remote::options::lan_listen_addresses(&options)? {
-            let socket = std::net::TcpListener::bind(address)
-                .with_context(|| format!("listen on {address}"))?;
-            socket.set_nonblocking(true)?;
-            sockets.push(socket);
-        }
+        let sockets = bind_available(crate::remote::options::lan_listen_addresses(&options)?)?;
         let handle = Handle::new();
         let mut addresses = Vec::with_capacity(sockets.len());
         for socket in sockets {
@@ -72,5 +66,52 @@ impl LanListeners {
         if let Some(handle) = mutex_lock(&self.open).take() {
             handle.graceful_shutdown(Some(CLOSE_GRACE));
         }
+    }
+}
+
+/// Binds every address that can be bound, in order, and skips the others.
+///
+/// One address can be unavailable for reasons that leave the rest usable, such
+/// as another program on that interface's port or an interface going away, so
+/// paired devices can still reach the Core on the others. Only when no address
+/// can be bound does Remote fail to open.
+fn bind_available(addresses: Vec<SocketAddr>) -> Result<Vec<std::net::TcpListener>> {
+    let mut sockets = Vec::with_capacity(addresses.len());
+    let mut unavailable = Vec::new();
+    for address in addresses {
+        let socket = std::net::TcpListener::bind(address).and_then(|socket| {
+            socket.set_nonblocking(true)?;
+            Ok(socket)
+        });
+        match socket {
+            Ok(socket) => sockets.push(socket),
+            Err(error) => unavailable.push((address, error)),
+        }
+    }
+    if sockets.is_empty() && !unavailable.is_empty() {
+        let (address, error) = unavailable.swap_remove(0);
+        return Err(error).with_context(|| format!("listen on {address}"));
+    }
+    for (address, error) in unavailable {
+        eprintln!("vanora: skipping unavailable LAN address {address}: {error}");
+    }
+    Ok(sockets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unavailable_address_leaves_the_others_listening() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = taken.local_addr().unwrap();
+        let free = SocketAddr::from(([127, 0, 0, 1], 0));
+
+        let sockets = bind_available(vec![taken, free]).unwrap();
+        assert_eq!(sockets.len(), 1);
+        assert_ne!(sockets[0].local_addr().unwrap(), taken);
+
+        assert!(bind_available(vec![taken]).is_err());
     }
 }
