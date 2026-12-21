@@ -628,7 +628,7 @@ async fn admission(
     }
     if !local_owner {
         let path = request.uri().path();
-        if local_only_session_route(path) {
+        if local_only_session_route(path) || path == "/v2/mcp/test" {
             return Err(StatusCode::NOT_FOUND);
         }
         let current = mutex_lock(&discovery.remote.current);
