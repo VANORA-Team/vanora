@@ -406,6 +406,73 @@ fn idle_background_approval_survives_turn_end_and_returns_to_editing() {
     assert_eq!(app.state, RunState::Editing);
 }
 
+/// The Core streams no provider start or done event, so the token speed is
+/// timed by the assistant message: it updates as each response ends, not
+/// when the whole run settles.
+#[test]
+fn each_finished_response_updates_the_token_speed() {
+    let mut app = test_app();
+    app.handle_agent_event(AgentEvent::AgentStart);
+    app.handle_agent_event(AgentEvent::MessageStart {
+        message: json!({"role": "assistant", "content": []}),
+    });
+    // The response's first token came ten seconds before it ended.
+    app.token_speed
+        .first_token(Instant::now() - std::time::Duration::from_secs(10));
+    app.handle_agent_event(AgentEvent::MessageEnd {
+        message: json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "done"}],
+            "stopReason": "toolUse",
+            "usage": {"input": 1000, "output": 420, "cacheRead": 0, "cacheWrite": 0},
+        }),
+    });
+    let speed = app.token_speed.last.expect("the response is timed");
+    assert!((40.0..=42.0).contains(&speed), "{speed}");
+}
+
+/// A cancelled run ends with an aborted turn and no `agent_end`; the tab
+/// learns of it from the abort reply or the run's settlement. Nothing of the
+/// run may stay working after that, for this tab's run or another peer's: a
+/// background approval answered later returns the tab to editing.
+#[test]
+fn an_interrupted_or_settled_run_leaves_the_tab_idle() {
+    for settles in [
+        UiEvent::RemoteTurnInterrupted,
+        UiEvent::RemoteObservedSettlement {
+            success: false,
+            automatic: false,
+            error: None,
+        },
+    ] {
+        let mut app = test_app();
+        app.state = RunState::Running;
+        app.handle_worker_event(UiEvent::Agent(AgentEvent::AgentStart));
+        app.handle_worker_event(settles);
+        assert_eq!(app.state, RunState::Editing);
+
+        app.handle_worker_event(UiEvent::Interaction(UiInteractionRequest::Remote {
+            id: 41,
+            kind: InteractionKind::Permission {
+                tool_name: "bash".to_owned(),
+                input: json!({"command": "cargo check"}),
+                reason: Some("background worker check".to_owned()),
+                prefix_rule: None,
+                requested_by: None,
+                owner_only: false,
+                once_only: false,
+            },
+            deferred: false,
+        }));
+        app.respond_to_interaction(InteractionResponse::Permission(
+            PermissionDecision::AllowOnce,
+        ))
+        .expect("the answer goes to the Core");
+        assert_eq!(app.state, RunState::Editing);
+        assert!(!app.terminal_progress_active());
+    }
+}
+
 #[test]
 fn automatic_remote_settlement_and_status_band_runs_summary_stay_accurate() {
     widgets::init_test_theme();
@@ -414,10 +481,26 @@ fn automatic_remote_settlement_and_status_band_runs_summary_stay_accurate() {
     app.handle_worker_event(UiEvent::RemoteObservedSettlement {
         success: true,
         automatic: true,
+        error: None,
     });
     assert_eq!(app.state, RunState::Editing);
     assert_eq!(app.status, App::completed_status());
     assert!(!app.status.contains("another peer"), "{}", app.status);
+
+    // A failed background or goal run says why it failed.
+    app.state = RunState::Running;
+    app.handle_worker_event(UiEvent::RemoteObservedSettlement {
+        success: false,
+        automatic: true,
+        error: Some("the goal's tool budget is exhausted".to_owned()),
+    });
+    assert_eq!(app.state, RunState::Editing);
+    assert!(
+        app.transcript
+            .contains("the goal's tool budget is exhausted"),
+        "{}",
+        &*app.transcript
+    );
 
     app.workflow_runs.push(WorkflowRunSnapshot {
         id: "wf-failed".to_owned(),

@@ -3977,6 +3977,15 @@ pub(crate) fn handle_remote_record(
                     (_, None) => prompt_matches,
                 };
                 let is_local_prompt = active_prompt.id.is_some() && run_matches;
+                let event_error = event
+                    .get("error")
+                    .and_then(|value| {
+                        value
+                            .as_str()
+                            .or_else(|| value.get("message").and_then(serde_json::Value::as_str))
+                    })
+                    .or_else(|| event.get("message").and_then(serde_json::Value::as_str))
+                    .map(str::to_owned);
                 if !is_local_prompt {
                     if active_prompt.id.is_some()
                         && active_prompt.run_id.is_none()
@@ -3991,17 +4000,13 @@ pub(crate) fn handle_remote_record(
                         {
                             pending_settlements.remove(&oldest_key);
                         }
-                        let error = event
-                            .get("error")
-                            .and_then(|value| {
-                                value.as_str().or_else(|| {
-                                    value.get("message").and_then(serde_json::Value::as_str)
-                                })
-                            })
-                            .or_else(|| event.get("message").and_then(serde_json::Value::as_str))
-                            .map(str::to_owned);
-                        pending_settlements
-                            .insert(run_id.clone(), PendingRemoteSettlement { success, error });
+                        pending_settlements.insert(
+                            run_id.clone(),
+                            PendingRemoteSettlement {
+                                success,
+                                error: event_error.clone(),
+                            },
+                        );
                     }
                     // Keep shared session observers informed without treating
                     // another peer's settlement as this peer's result.
@@ -4012,7 +4017,11 @@ pub(crate) fn handle_remote_record(
                     event_tx
                         .send((
                             tab_id,
-                            UiEvent::RemoteObservedSettlement { success, automatic },
+                            UiEvent::RemoteObservedSettlement {
+                                success,
+                                automatic,
+                                error: event_error,
+                            },
                         ))
                         .map_err(|_| anyhow::anyhow!("TUI event receiver closed"))?;
                     return Ok(());
@@ -4021,15 +4030,6 @@ pub(crate) fn handle_remote_record(
                 if active_prompt.run_id.is_none() {
                     active_prompt.run_id = run_id;
                 }
-                let event_error = event
-                    .get("error")
-                    .and_then(|value| {
-                        value
-                            .as_str()
-                            .or_else(|| value.get("message").and_then(serde_json::Value::as_str))
-                    })
-                    .or_else(|| event.get("message").and_then(serde_json::Value::as_str))
-                    .map(str::to_owned);
                 settle_active_remote_prompt(tab_id, active_prompt, success, event_error, event_tx)?;
                 return Ok(());
             }

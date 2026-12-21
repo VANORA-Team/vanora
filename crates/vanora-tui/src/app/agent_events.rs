@@ -328,6 +328,20 @@ impl App {
         self.follow_stream_output();
     }
 
+    /// Leaves the working state of a run that ended without `agent_end`, as a
+    /// cancelled run does.
+    pub(crate) fn end_unfinished_run(&mut self) {
+        self.working_since = None;
+        self.turn_open = false;
+        self.painted_submitted_prompt = false;
+        self.painted_submitted_prompt_text = None;
+        self.user_message_open = false;
+        self.clear_retry_status();
+        self.streaming_tool_calls.clear();
+        self.finish_streaming_thinking();
+        self.finish_assistant_markdown();
+    }
+
     pub(crate) fn handle_agent_event(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::AgentStart => {
@@ -364,6 +378,9 @@ impl App {
                         if let Some(deadline) = message["reasoningDeadlineMs"].as_u64() {
                             self.reasoning_deadline_ms = Some(deadline);
                         }
+                        // The Core's event stream has no stream start or end of its
+                        // own; the assistant message's start and end bound it.
+                        self.token_speed.start();
                         self.transcript.interrupted_notice_shown = false;
                         self.painted_submitted_prompt = false;
                         self.user_message_open = false;
@@ -399,6 +416,15 @@ impl App {
                     Some("assistant") => {
                         if let Some(deadline) = message["reasoningDeadlineMs"].as_u64() {
                             self.reasoning_deadline_ms = Some(deadline);
+                        }
+                        // A finished response is timed now, before the tools it
+                        // calls run; a failed or interrupted one is not.
+                        if !matches!(message["stopReason"].as_str(), Some("error" | "aborted"))
+                            && let Some(usage) = message
+                                .get("usage")
+                                .and_then(crate::remote_events::pi_usage)
+                        {
+                            self.token_speed.finish(usage.output_tokens, Instant::now());
                         }
                         let text = message
                             .get("content")
@@ -767,15 +793,7 @@ impl App {
                 }
             }
             AgentEvent::AgentCancelled => {
-                self.working_since = None;
-                self.turn_open = false;
-                self.painted_submitted_prompt = false;
-                self.painted_submitted_prompt_text = None;
-                self.user_message_open = false;
-                self.clear_retry_status();
-                self.streaming_tool_calls.clear();
-                self.finish_streaming_thinking();
-                self.finish_assistant_markdown();
+                self.end_unfinished_run();
                 crate::append_interrupted_notice(&mut self.transcript, None);
                 self.status = "Interrupted · finishing current turn…".to_owned();
                 self.follow_stream_output();

@@ -380,6 +380,8 @@ pub(crate) enum UiEvent {
     RemoteObservedSettlement {
         success: bool,
         automatic: bool,
+        /// Why the run failed, when the Core says.
+        error: Option<String>,
     },
     RemotePromptSucceeded,
     RemotePromptRecovered,

@@ -1591,9 +1591,27 @@ impl App {
                     "Pass ended · awaiting session settlement".to_owned()
                 };
             }
-            UiEvent::RemoteObservedSettlement { success, automatic } => {
+            UiEvent::RemoteObservedSettlement {
+                success,
+                automatic,
+                error,
+            } => {
                 if self.pending_remote_prompt.is_none() {
                     self.remote_turn_uncertain = false;
+                    // A settled run is over even when it ended without
+                    // `agent_end`, as a cancelled one does.
+                    self.end_unfinished_run();
+                    if automatic
+                        && !success
+                        && let Some(message) = error.as_deref()
+                        && !(self.status.starts_with("Turn ") && self.status.ends_with(" failed"))
+                    {
+                        self.transcript.push_str(&format!(
+                            "\n[request failed] {}\n",
+                            sanitize_terminal_text(message)
+                        ));
+                        self.follow_stream_output();
+                    }
                     if self.pending_interactions.is_empty() {
                         self.state = RunState::Editing;
                         let status = if automatic {
@@ -1636,6 +1654,12 @@ impl App {
                 }
             }
             UiEvent::RemoteTurnInterrupted => {
+                // The Core reports a cancelled run through its settlement and
+                // the abort reply; no `agent_end` or cancel event follows.
+                self.end_unfinished_run();
+                if crate::append_interrupted_notice(&mut self.transcript, None) {
+                    self.follow_stream_output();
+                }
                 self.finish_turn_interactions();
                 self.pending_remote_prompt = None;
                 self.remote_turn_uncertain = false;
