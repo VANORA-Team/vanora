@@ -10,6 +10,7 @@ mod active_bash;
 mod active_run;
 mod admin;
 mod capabilities;
+mod commands;
 mod compaction_activity;
 mod durable;
 mod grants;
