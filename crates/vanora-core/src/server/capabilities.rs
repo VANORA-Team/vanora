@@ -86,6 +86,25 @@ pub(crate) async fn capabilities(
     })))
 }
 
+/// Unauthenticated identity probe served only to verified local IPC peers.
+/// Clients use this to confirm the service identity published in the daemon
+/// discovery file before sending the owner bearer token.
+pub(crate) async fn local_identity(
+    extensions: Option<axum::Extension<crate::server::ipc::LocalChannel>>,
+) -> Result<Json<Value>, StatusCode> {
+    let Some(axum::Extension(channel)) = extensions else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if !channel.is_trusted() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "coreVersion": env!("CARGO_PKG_VERSION"),
+        "coreIdentity": crate::runtime::daemon::core_identity(),
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

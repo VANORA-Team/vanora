@@ -473,6 +473,10 @@ pub async fn serve_inner(
             "/v2/capabilities",
             get(crate::server::capabilities::capabilities),
         )
+        .route(
+            "/v2/local/identity",
+            get(crate::server::capabilities::local_identity),
+        )
         .route("/v2/commands", get(crate::server::commands::get_commands))
         .route(
             "/v2/sessions/{session_id}/commands/execute",
