@@ -2422,6 +2422,12 @@ async fn run_subagents(
         .get("background")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let mut resume_saved_models: Option<
+        Vec<(
+            Option<String>,
+            Option<String>,
+        )>,
+    > = None;
     let (parsed, resume_request) = if invocation_input.get("resume").is_some() {
         if model_override.is_some() {
             bail!("a resumed subagent keeps its saved model");
@@ -2441,6 +2447,13 @@ async fn run_subagents(
             );
         }
         let reopen_completed = prior_snapshot.status == BackgroundSubagentStatus::Completed;
+        resume_saved_models = Some(
+            checkpoint
+                .tasks
+                .iter()
+                .map(|task| (task.model.clone(), task.model_source.clone()))
+                .collect(),
+        );
         let parsed = crate::runtime::subagent_request::ParsedSubagentInvocation {
             invocation: checkpoint.invocation(),
             agent_scope,
@@ -2458,6 +2471,25 @@ async fn run_subagents(
         parsed.agent_scope,
         &config.plugin_subagent_paths,
     )?;
+    // Revoking workspace trust empties the project directory in the session
+    // configuration. Drop project-role grants so restoring trust later cannot
+    // silently reuse an old approval. When project roles are in scope, also
+    // drop grants for definitions that changed or disappeared.
+    if config.agent_project_dir.as_os_str().is_empty() {
+        session_allowed_tools.retain(|grant| !grant.starts_with(PROJECT_SUBAGENT_GRANT_PREFIX));
+    } else if matches!(
+        parsed.agent_scope,
+        crate::runtime::AgentScope::Project | crate::runtime::AgentScope::Both
+    ) {
+        let valid_grants = project_agent_names
+            .iter()
+            .filter_map(|id| definitions.get(id))
+            .map(project_subagent_grant_key)
+            .collect::<HashSet<_>>();
+        session_allowed_tools.retain(|grant| {
+            !grant.starts_with(PROJECT_SUBAGENT_GRANT_PREFIX) || valid_grants.contains(grant)
+        });
+    }
     let tasks = invocation_tasks(&parsed.invocation);
     let target = resume_request
         .as_ref()
@@ -2479,6 +2511,19 @@ async fn run_subagents(
                 // A launch may select one model for the whole invocation. Replacing
                 // the definition selector keeps provider and catalog validation in
                 // `SubagentConfig`, so only configured providers and models resolve.
+                definition.model = Some(model.clone());
+            }
+        }
+    }
+    if let Some(saved_models) = &resume_saved_models {
+        // A resumed run keeps the model recorded for each saved task, including
+        // a one-shot launch override that is not part of the saved invocation.
+        for (position, task) in executable.iter().enumerate() {
+            let index = selected.unwrap_or(position);
+            let Some((Some(model), _source)) = saved_models.get(index) else {
+                continue;
+            };
+            if let Some(definition) = definitions.get_mut(&task.agent) {
                 definition.model = Some(model.clone());
             }
         }
@@ -2509,7 +2554,7 @@ async fn run_subagents(
 
     for task in executable {
         if let Some(definition) = definitions.get(&task.agent) {
-            crate::runtime::subagents::validate_definition_isolation(definition)?;
+            crate::runtime::subagents::validate_definition_for_dispatch(definition)?;
         }
     }
     let requested_project_agents = executable
@@ -3642,6 +3687,32 @@ async fn run_isolated_subagent_task(
     .await
 }
 
+/// Model label and effective source shown to callers and saved in run records.
+fn subagent_model_display(
+    config: &SubagentConfig,
+    definition: &SubagentDefinition,
+) -> (String, String) {
+    let resolved = config.resolve_subagent_model(definition);
+    match config.resolved_subagent_model_display(definition) {
+        Ok((model, source)) => {
+            // A same-provider qualified selector (`provider/model`) whose model
+            // is the parent model resolves to that same model, but the shared
+            // identity helper reports a parent fallback because the provider
+            // prefix was removed. Keep the display aligned with dispatch.
+            if source == "parent"
+                && resolved.source != crate::runtime::SubagentModelSource::Parent
+                && (resolved.model == model
+                    || resolved.model == format!("{}/{}", config.provider.id(), model))
+            {
+                (model, resolved.source.label().to_owned())
+            } else {
+                (model, source)
+            }
+        }
+        Err(_) => (resolved.model, resolved.source.label().to_owned()),
+    }
+}
+
 fn format_subagent_results(
     results: Vec<crate::runtime::subagent_runtime::SubagentExecutionResult<String>>,
     definitions: &BTreeMap<String, SubagentDefinition>,
@@ -3652,12 +3723,7 @@ fn format_subagent_results(
     for (index, result) in results.into_iter().enumerate() {
         output.push_str(&format!("\n{}. {}", index + 1, result.agent));
         if let Some(definition) = definitions.get(&result.agent) {
-            let (model, source) = config
-                .resolved_subagent_model_display(definition)
-                .unwrap_or_else(|_| {
-                    let resolved = config.resolve_subagent_model(definition);
-                    (resolved.model, resolved.source.label().to_owned())
-                });
+            let (model, source) = subagent_model_display(config, definition);
             output.push_str(&format!(" [model: {model} ({source})]"));
         }
         if let Some(cwd) = result.cwd {
@@ -3698,32 +3764,37 @@ fn list_subagents(input: &Value, config: &SubagentConfig) -> Result<(String, boo
         bail!("unknown subagent listing field {field:?}");
     }
 
-    let (definitions, project_ids) = discover_agent_catalog_with_extras(
-        &config.agent_user_dir,
-        &config.agent_project_dir,
-        scope,
-        &config.plugin_subagent_paths,
-    )?;
+    let (definitions, origins, _) =
+        crate::runtime::subagents::discover_agent_catalog_with_origins(
+            &config.agent_user_dir,
+            &config.agent_project_dir,
+            scope,
+            &config.plugin_subagent_paths,
+        )?;
     let scope_name = match scope {
         AgentScope::User => "user",
         AgentScope::Project => "project",
         AgentScope::Both => "user and project",
     };
     let mut output = format!("Available {scope_name} subagents:");
-    for definition in definitions.into_values() {
-        let source = if definition.builtin {
-            "builtin"
-        } else if project_ids.contains(&definition.id) {
-            "project"
-        } else {
-            "user"
-        };
-        let (model, model_source) = config
-            .resolved_subagent_model_display(&definition)
-            .unwrap_or_else(|_| {
-                let resolved = config.resolve_subagent_model(&definition);
-                (resolved.model, resolved.source.label().to_owned())
-            });
+    for (id, definition) in definitions {
+        let source = origins.get(&id).map(String::as_str).unwrap_or_else(|| {
+            if definition.builtin {
+                "builtin"
+            } else {
+                "user"
+            }
+        });
+        let (availability, reason) =
+            if let Some(reason) = crate::runtime::subagents::definition_unavailable_reason(&definition)
+            {
+                ("unavailable", Some(reason))
+            } else if source == "project" {
+                ("needs_confirmation", Some("project_role_confirmation"))
+            } else {
+                ("available", None)
+            };
+        let (model, model_source) = subagent_model_display(config, &definition);
         let effective_tools = definition
             .tools
             .iter()
@@ -3763,6 +3834,10 @@ fn list_subagents(input: &Value, config: &SubagentConfig) -> Result<(String, boo
         output.push_str(&format!(
             "\n  access: {access}, default isolation: {default_isolation}, tools: {tools_summary}"
         ));
+        output.push_str(&format!("\n  availability: {availability}"));
+        if let Some(reason) = reason {
+            output.push_str(&format!(" ({reason})"));
+        }
         output.push_str(&format!("\n  model: {} ({})", model, model_source));
     }
     if scope != AgentScope::User {
@@ -3784,14 +3859,9 @@ fn subagent_start(
     start.origin.clone_from(&config.origin);
     for (spec, task) in start.tasks.iter_mut().zip(tasks.iter()) {
         if let Some(definition) = definitions.get(&task.agent) {
-            if let Ok((model, source)) = config.resolved_subagent_model_display(definition) {
-                spec.model = Some(model);
-                spec.model_source = Some(source);
-            } else {
-                let resolved = config.resolve_subagent_model(definition);
-                spec.model = Some(resolved.model);
-                spec.model_source = Some(resolved.source.label().to_owned());
-            }
+            let (model, source) = subagent_model_display(config, definition);
+            spec.model = Some(model);
+            spec.model_source = Some(source);
         }
     }
     start

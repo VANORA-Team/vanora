@@ -582,8 +582,13 @@ impl SubagentConfig {
         let resolved = self.resolve_subagent_model(definition);
         let (provider, model) = self.subagent_model_selection(&resolved)?;
         let fell_back = match provider {
-            Some(provider) => resolved.model != format!("{provider}/{model}"),
-            None => resolved.model != model,
+            Some(provider) => {
+                resolved.model != format!("{provider}/{model}") && resolved.model != model
+            }
+            None => {
+                resolved.model != model
+                    && resolved.model != format!("{}/{}", self.provider.id(), model)
+            }
         };
         let provider = provider
             .map(str::to_owned)
