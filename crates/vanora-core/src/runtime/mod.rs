@@ -167,6 +167,7 @@ pub use privacy::SecretRedactor;
 pub const RPC_BASH_DATA_FIELD: &str = "vanoraBash";
 pub use crate::protocol::{BackgroundProcessSnapshot, BackgroundProcessStatus};
 pub use browser_use::{BrowserControl, BrowserStatus};
+pub(crate) use mcp::test_server_connection;
 pub use computer_use::{serve_computer_use_mcp, serve_computer_use_mcp_with_clipboard};
 pub use computer_use_control::ComputerUseControl;
 pub use model::{ImageContent, RUNTIME_NOTIFICATION_TYPE, RawImageContent};

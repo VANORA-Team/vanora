@@ -1519,6 +1519,109 @@ fn check_mcp_project_conflict(
     Ok(())
 }
 
+pub(crate) async fn test_mcp(
+    State(state): State<ServerState>,
+    Query(query): Query<McpQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, AdminError> {
+    owner_principal(&state, &headers)?;
+    let body = parse_json_body(&body)?;
+    let name = string_field(&body, "name")?
+        .map(str::to_owned)
+        .or_else(|| string_field(&body, "id").ok().flatten().map(str::to_owned))
+        .ok_or_else(|| bad_request("mcp_server_name_invalid", "An MCP server name is required"))?;
+    validate_mcp_name(&name)?;
+    let scope_raw = string_field(&body, "scope")?
+        .map(str::to_owned)
+        .or_else(|| query.scope.clone())
+        .unwrap_or_else(|| "global".to_owned());
+    let scope = ConfigScope::parse(&scope_raw)?;
+    let workspace_arg = string_field(&body, "workspace")?
+        .map(str::to_owned)
+        .or_else(|| query.workspace.clone());
+    let inline_server = body.get("server").or_else(|| body.get("config")).cloned();
+    let default_workspace = state.sessions.default_workspace().to_path_buf();
+    let user_config_dir = state.sessions.user_config_dir().to_path_buf();
+    let trust_store = state.sessions.workspace_trust_store();
+    let name_for_lookup = name.clone();
+    let (workspace, server) = blocking(move || {
+        let workspace = resolve_workspace_argument(&default_workspace, workspace_arg.as_deref())?;
+        let trust = trust_store
+            .status(&workspace)
+            .map_err(|error| bad_request("workspace_path_invalid", format!("{error:#}")))?;
+        if scope == ConfigScope::Project && !trust.allows_project_resources() {
+            return Err(AdminError::new(
+                StatusCode::FORBIDDEN,
+                "mcp_test_needs_authorization",
+                "Trust this workspace and allow project MCP resources before testing the server",
+            ));
+        }
+        let value = if let Some(inline) = inline_server {
+            inline
+        } else {
+            let global = read_mcp_file(&user_config_dir.join("mcp.json"))?;
+            let mut entry = match scope {
+                ConfigScope::Global => global.get(&name_for_lookup).cloned(),
+                ConfigScope::Project => {
+                    let project_path = workspace_config_path(&workspace, "mcp.json")?;
+                    let project = read_mcp_file(&project_path)?;
+                    match project.get(&name_for_lookup) {
+                        Some(override_value) => {
+                            // Project overrides inherit transport and credentials
+                            // from the global entry, matching runtime loading.
+                            Some(merge_mcp_config(
+                                &Method::PATCH,
+                                global.get(&name_for_lookup),
+                                override_value.clone(),
+                            ))
+                        }
+                        None => None,
+                    }
+                }
+            }
+            .ok_or_else(|| {
+                not_found(
+                    "mcp_server_not_found",
+                    format!("MCP server {name_for_lookup:?} was not found in the {} configuration", scope.as_str()),
+                )
+            })?;
+            if let Some(object) = entry.as_object_mut() {
+                for key in ["name", "id", "scope", "workspace", "original", "expectedOriginal"] {
+                    object.remove(key);
+                }
+            }
+            entry
+        };
+        validate_mcp_server_entry(&name_for_lookup, &value, scope)?;
+        let server: McpServerConfig = serde_json::from_value(value).map_err(|error| {
+            bad_request(
+                "mcp_server_invalid",
+                format!("invalid MCP server {name_for_lookup:?}: {error}"),
+            )
+        })?;
+        validate_mcp_server_config(&server).map_err(|message| {
+            bad_request(
+                "mcp_server_invalid",
+                format!("invalid MCP server {name_for_lookup:?}: {message}"),
+            )
+        })?;
+        Ok((workspace, server))
+    })
+    .await?;
+    let result = crate::runtime::test_server_connection(&server, &workspace)
+        .await
+        .map_err(|error| internal_error("mcp_test_failed", format!("MCP test failed: {error:#}")))?;
+    let mut value = result;
+    if let Some(object) = value.as_object_mut() {
+        object.insert("protocolVersion".to_owned(), json!(PROTOCOL_VERSION));
+        object.insert("name".to_owned(), json!(name));
+        object.insert("scope".to_owned(), json!(scope.as_str()));
+        object.insert("workspace".to_owned(), json!(path_text(&workspace)?));
+    }
+    Ok(json_response(value))
+}
+
 pub(crate) async fn get_mcp(
     State(state): State<ServerState>,
     Query(query): Query<McpQuery>,
@@ -2707,4 +2810,61 @@ mod tests {
         assert_eq!(value["error"]["code"], "model_provider_not_found");
         test.state.sessions.shutdown_workers().await.unwrap();
     }
+    #[tokio::test]
+    async fn mcp_test_requires_workspace_trust_before_starting_project_servers() {
+        let test = test_state().await;
+        let headers = owner_headers(&test.state.owner_token);
+        let workspace = test.workspace.canonicalize().unwrap();
+        let workspace_text = workspace.to_string_lossy().into_owned();
+        let project_config = workspace.join(".vanora/mcp.json");
+        fs::create_dir_all(project_config.parent().unwrap()).unwrap();
+        fs::write(
+            &project_config,
+            r#"{"mcpServers":{"project-server":{"command":"sh","args":["-c","exit 0"]}}}"#,
+        )
+        .unwrap();
+        let request = json!({
+            "name": "project-server",
+            "scope": "project",
+            "workspace": workspace_text,
+        });
+        let error = test_mcp(
+            State(test.state.clone()),
+            Query(McpQuery {
+                workspace: Some(workspace_text.clone()),
+                scope: Some("project".to_owned()),
+                enabled: None,
+            }),
+            headers.clone(),
+            Bytes::from(request.to_string()),
+        )
+        .await
+        .unwrap_err();
+        let (status, value) = error_response(error).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(value["error"]["code"], "mcp_test_needs_authorization");
+
+        test.state
+            .sessions
+            .workspace_trust_store()
+            .set(&workspace, true)
+            .unwrap();
+        let missing = test_mcp(
+            State(test.state.clone()),
+            Query(McpQuery {
+                workspace: Some(workspace_text.clone()),
+                scope: Some("project".to_owned()),
+                enabled: None,
+            }),
+            headers.clone(),
+            Bytes::from(json!({"name":"missing","scope":"project","workspace":workspace_text}).to_string()),
+        )
+        .await
+        .unwrap_err();
+        let (status, value) = error_response(missing).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(value["error"]["code"], "mcp_server_not_found");
+        test.state.sessions.shutdown_workers().await.unwrap();
+    }
+
 }

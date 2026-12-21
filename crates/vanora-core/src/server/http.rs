@@ -446,6 +446,7 @@ pub async fn serve_inner(
                 .post(crate::server::admin::upsert_mcp)
                 .patch(crate::server::admin::upsert_mcp),
         )
+        .route("/v2/mcp/test", post(crate::server::admin::test_mcp))
         .route("/v2/mcp/{name}", delete(crate::server::admin::delete_mcp))
         .route(
             "/v2/mcp/{name}/toggle",
