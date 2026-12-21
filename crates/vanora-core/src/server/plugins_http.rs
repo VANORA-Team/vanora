@@ -818,6 +818,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_plugin_instance_replacement_drops_previous_registration() {
+        let test = package_test_state().await;
+        let state = test.state.clone();
+        let first_session = state
+            .sessions
+            .create_workspace_session(SessionId::new(), &test.workspace)
+            .await
+            .expect("create first session");
+        let second_session = state
+            .sessions
+            .create_workspace_session(SessionId::new(), &test.workspace)
+            .await
+            .expect("create second session");
+        let plugin_dir = test.workspace.join("desktop-instance-plugin");
+        write_test_plugin(
+            &plugin_dir,
+            "desktop-instance",
+            "0.1.0",
+            json!({"tools": []}),
+        );
+        let plugin_path = plugin_dir.to_string_lossy().into_owned();
+        for session in [&first_session, &second_session] {
+            let response = crate::server::local_plugin::register(
+                State(state.clone()),
+                AxumPath(session.session_id().to_string()),
+                owner_headers(&state),
+                Json(crate::server::local_plugin::LocalPluginRequest {
+                    plugin_path: plugin_path.clone(),
+                    instance_id: Some("desktop-instance-1".to_owned()),
+                    expires_in_ms: Some(60_000),
+                }),
+            )
+            .await
+            .expect("register local plugin");
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let registry = state.local_plugins.lock().expect("registry");
+        assert_eq!(
+            registry.len(),
+            1,
+            "stale instance registration must be replaced"
+        );
+        assert!(
+            registry
+                .values()
+                .all(|registration| registration.session_id == second_session.session_id()),
+            "registry must point at the newest instance/session"
+        );
+        drop(registry);
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
+    }
+
+    #[tokio::test]
     async fn local_plugin_registration_expires_and_auto_revokes() {
         let test = package_test_state().await;
         let state = test.state.clone();
