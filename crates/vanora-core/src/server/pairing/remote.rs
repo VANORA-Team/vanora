@@ -603,13 +603,11 @@ fn local_only_management_route(method: &axum::http::Method, path: &str) -> bool 
     let fourth = segments.next().unwrap_or_default();
     let mutation = !matches!(method, &axum::http::Method::GET | &axum::http::Method::HEAD);
     match (first, second) {
-        ("v2", "settings") => mutation,
-        ("v2", "mcp") => {
-            mutation && (third.is_empty() || fourth.is_empty() || path.ends_with("/toggle"))
-        }
-        ("v2", "models") if third == "custom" => mutation,
-        ("v2", "permissions") => mutation,
-        ("v2", "workspaces") if third == "trust" => mutation,
+        ("v2", "settings") => true,
+        ("v2", "mcp") => true,
+        ("v2", "models") if third == "custom" => true,
+        ("v2", "permissions") => true,
+        ("v2", "workspaces") if third == "trust" => true,
         ("v2", "plugins") => {
             third == "install"
                 || third == "update"

@@ -1151,6 +1151,10 @@ async fn session_control_routes_are_local_owner_only_under_remote_admission() ->
         (reqwest::Method::POST, "/v2/models/custom"),
         (reqwest::Method::POST, "/v2/permissions"),
         (reqwest::Method::PUT, "/v2/workspaces/trust"),
+        (reqwest::Method::GET, "/v2/settings"),
+        (reqwest::Method::GET, "/v2/mcp"),
+        (reqwest::Method::GET, "/v2/models/custom"),
+        (reqwest::Method::GET, "/v2/permissions"),
     ] {
         for token in [
             None,
@@ -1184,6 +1188,10 @@ async fn session_control_routes_are_local_owner_only_under_remote_admission() ->
         (reqwest::Method::POST, "/v2/models/custom"),
         (reqwest::Method::POST, "/v2/permissions"),
         (reqwest::Method::PUT, "/v2/workspaces/trust"),
+        (reqwest::Method::GET, "/v2/settings"),
+        (reqwest::Method::GET, "/v2/mcp"),
+        (reqwest::Method::GET, "/v2/models/custom"),
+        (reqwest::Method::GET, "/v2/permissions"),
     ] {
         let response = http
             .request(method, format!("{url}{path}"))
@@ -1233,19 +1241,28 @@ async fn start_gated_session_control_server(
             .route("/v2/mcp/test", post(|| async { StatusCode::OK }))
             .route(
                 "/v2/settings",
-                axum::routing::patch(|| async { StatusCode::OK }),
+                axum::routing::get(|| async { StatusCode::OK }).patch(|| async { StatusCode::OK }),
             )
-            .route("/v2/mcp", post(|| async { StatusCode::OK }))
+            .route(
+                "/v2/mcp",
+                axum::routing::get(|| async { StatusCode::OK }).post(|| async { StatusCode::OK }),
+            )
             .route("/v2/plugins/install", post(|| async { StatusCode::OK }))
             .route(
                 "/v2/plugins/{plugin_id}/remove",
                 post(|| async { StatusCode::OK }),
             )
-            .route("/v2/models/custom", post(|| async { StatusCode::OK }))
-            .route("/v2/permissions", post(|| async { StatusCode::OK }))
+            .route(
+                "/v2/models/custom",
+                axum::routing::get(|| async { StatusCode::OK }).post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/v2/permissions",
+                axum::routing::get(|| async { StatusCode::OK }).post(|| async { StatusCode::OK }),
+            )
             .route(
                 "/v2/workspaces/trust",
-                axum::routing::put(|| async { StatusCode::OK }),
+                axum::routing::get(|| async { StatusCode::OK }).put(|| async { StatusCode::OK }),
             ),
         state,
     )
