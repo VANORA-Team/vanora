@@ -1564,6 +1564,81 @@ impl SessionManager {
             .map_err(SessionAccessError::Failed)
     }
 
+    /// Reopen a saved conversation with owner launch options such as a
+    /// session-scoped desktop plugin, preserving the saved conversation's
+    /// model and settings while installing the launch resources.
+    pub(crate) async fn reopen_session_in_with_launch(
+        &self,
+        session_id: SessionId,
+        workspace: &Path,
+        launch: Vec<String>,
+    ) -> std::result::Result<SessionHandle, SessionAccessError> {
+        if launch.is_empty() {
+            return self.reopen_session_in(session_id, workspace).await;
+        }
+        let _change = Arc::clone(&self.workspace_gate).lock_owned().await;
+        let _attach = self.supervisor.attach_gate(session_id).lock_owned().await;
+        if self
+            .archived_at(session_id)
+            .map_err(SessionAccessError::Failed)?
+            .is_some()
+        {
+            return Err(SessionAccessError::Archived(session_id));
+        }
+        if let Some(session) = self.supervisor.get(session_id) {
+            return Ok(session);
+        }
+        let launcher = self
+            .launcher
+            .clone()
+            .context("this Core cannot open a conversation with launch options")
+            .map_err(SessionAccessError::Failed)?;
+        let SessionLaunch {
+            config: launch_config,
+            resource_options,
+        } = launcher(launch, workspace.to_path_buf())
+            .await
+            .map_err(SessionAccessError::Failed)?;
+        let snapshot = self.store.load_shared(session_id)?;
+        let decision = self
+            .workspace_trust_store()
+            .status(workspace)
+            .map_err(SessionAccessError::Failed)?;
+        let startup = same_workspace(self.default_workspace(), workspace);
+        let trusted = match decision.trusted {
+            None if startup => self.config.workspace_trusted,
+            _ => decision.allows_project_resources(),
+        };
+        let resources = resource_options
+            .load_with_trust(workspace, trusted)
+            .await
+            .map_err(SessionAccessError::Failed)?;
+        let mut base = launch_config;
+        base.thinking_selection = ThinkingSelection::Unspecified;
+        base.tool_dir = workspace.to_path_buf();
+        base.agent_project_dir = workspace.join(".vanora/agents");
+        let mut config = crate::runtime::restore_session_run_config_with_auth(
+            &base,
+            &snapshot,
+            self.refresh_provider_auth,
+        )
+        .await
+        .map_err(SessionAccessError::Failed)?;
+        config.tool_dir = workspace.to_path_buf();
+        config.agent_project_dir = workspace.join(".vanora/agents");
+        resources.configure(&mut config);
+        self.supervisor
+            .ensure_rpc_request_store()
+            .map_err(SessionAccessError::Failed)?;
+        let mut agent = AgentSession::resume_with_tool_dir(config, self.store.clone(), session_id)
+            .map_err(SessionAccessError::Failed)?;
+        resources.install(&mut agent);
+        agent.set_workspace_resource_options(resource_options);
+        self.supervisor
+            .register_worker(agent, true)
+            .map_err(SessionAccessError::Failed)
+    }
+
     fn workspace_run_config(&self, workspace: &Path) -> RunConfig {
         let mut config = self.base_run_config();
         if workspace != config.tool_dir {

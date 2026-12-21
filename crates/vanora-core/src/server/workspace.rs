@@ -251,11 +251,15 @@ async fn open_workspace_session(
         .transpose()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     if let Some(session_id) = resume_id {
-        let session = state
-            .sessions
-            .reopen_session_in(session_id, &path)
-            .await
-            .map_err(|error| match error {
+        let session = if launch.is_empty() {
+            state.sessions.reopen_session_in(session_id, &path).await
+        } else {
+            state
+                .sessions
+                .reopen_session_in_with_launch(session_id, &path, launch.clone())
+                .await
+        }
+        .map_err(|error| match error {
                 SessionAccessError::NotFound(_) => {
                     SessionHttpError::Access(SessionAccessError::NotFound(session_id))
                 }
