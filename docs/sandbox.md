@@ -122,15 +122,16 @@ cargo build --release --locked -p vanora
   and seccomp. Remove any obsolete `runnerPath` setting.
 - **macOS** uses the system Seatbelt launcher. macOS privacy settings still
   apply to the workspace.
-- **Windows** builds include the Microsoft MXC Rust SDK. Install `vanora.exe`
-  outside writable workspaces.
+- **Windows** builds include the Microsoft MXC Rust SDK. When running
+  `vanora.exe` from a writable workspace, the sandbox protects the executable
+  as read-only and applies the usual workspace policy to other files.
 
 ### Windows installation
 
 The x64 and ARM64 builds of `vanora.exe` link the official
 [Microsoft MXC Rust SDK](https://crates.io/crates/mxc-sdk/1.2.0).
-The usual Cargo build produces the complete executable. Install it in a
-trusted location outside writable workspaces.
+The usual Cargo build produces the complete executable. For regular use,
+install it in a trusted location outside writable workspaces.
 
 Run `vanora sandbox status --workspace <DIR>` to check the host. Vanora asks
 MXC whether native ProcessContainer can enforce the requested policy with
