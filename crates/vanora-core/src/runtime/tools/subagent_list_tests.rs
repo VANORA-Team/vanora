@@ -39,7 +39,7 @@ fn list_shows_builtin_roles_and_resolved_models() -> Result<()> {
     config.subagent_models.roles.insert(
         "planner".to_owned(),
         SubagentRoleModel {
-            model: "planner-model".to_owned(),
+            model: "claude-haiku-4-5".to_owned(),
             source: SubagentModelSource::User,
         },
     );
@@ -49,9 +49,23 @@ fn list_shows_builtin_roles_and_resolved_models() -> Result<()> {
     assert!(output.contains("`explorer` (builtin)"));
     assert!(output.contains("`worker` (builtin)"));
     assert!(output.contains("`planner` (builtin)"));
-    assert!(output.contains("model: planner-model (user)"));
+    assert!(output.contains("model: claude-haiku-4-5 (user)"));
     assert!(output.contains("`reviewer` (builtin)"));
     assert!(output.contains("model: parent-model (parent)"));
+
+    config.subagent_models.roles.insert(
+        "planner".to_owned(),
+        SubagentRoleModel {
+            model: "__missing_role_model__".to_owned(),
+            source: SubagentModelSource::User,
+        },
+    );
+    let (output, is_error) = list_subagents(&json!({"action": "list"}), &config)?;
+    assert!(!is_error);
+    assert!(
+        !output.contains("__missing_role_model__"),
+        "unavailable role models must report the actual parent fallback: {output}"
+    );
     Ok(())
 }
 

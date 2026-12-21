@@ -303,6 +303,7 @@ pub use settings::{
     repair_saved_model_references_at, set_image_auto_resize_default_at, set_settings_value_at,
     user_settings_path,
 };
+pub use settings::{patch_user_settings_at, settings_revision_at};
 pub use side_question::{SideAnswer, SideQuestionRecord, SideQuestionSource};
 pub use skills::{Skill, SkillCatalog};
 pub use storage::transcript::{

@@ -297,6 +297,174 @@ pub fn discover_agents_with_extras(
 }
 
 /// Load definitions and track project provenance from the same filesystem read.
+/// Build the authoritative role catalog used by settings pages and session RPC.
+///
+/// `parent_provider` and `parent_model` are `None` for a settings page that has
+/// no live session. In that case a bare model selector has no resolved model
+/// identity yet; the UI shows it as following the future parent session.
+pub fn build_subagent_catalog(
+    user_dir: &Path,
+    project_dir: &Path,
+    scope: AgentScope,
+    extra_paths: &[PathBuf],
+    models: &SubagentModels,
+    parent_provider: Option<&str>,
+    parent_model: Option<&str>,
+    workspace_trusted: bool,
+) -> Result<crate::protocol::SubagentsCatalog> {
+    build_subagent_catalog_with_resolved(
+        user_dir,
+        project_dir,
+        scope,
+        extra_paths,
+        models,
+        parent_provider,
+        parent_model,
+        workspace_trusted,
+        None,
+    )
+}
+
+/// Like [`build_subagent_catalog`], but lets a live session supply the model
+/// identity actually selected by its provider-aware resolver, including a
+/// fallback to the parent model when a saved selector is unavailable.
+pub fn build_subagent_catalog_with_resolved(
+    user_dir: &Path,
+    project_dir: &Path,
+    scope: AgentScope,
+    extra_paths: &[PathBuf],
+    models: &SubagentModels,
+    parent_provider: Option<&str>,
+    parent_model: Option<&str>,
+    workspace_trusted: bool,
+    resolved_models: Option<
+        &BTreeMap<
+            String,
+            (
+                crate::protocol::ResolvedSubagentModelInfo,
+                String,
+                Option<String>,
+            ),
+        >,
+    >,
+) -> Result<crate::protocol::SubagentsCatalog> {
+    use crate::protocol::{ResolvedSubagentModelInfo, SubagentRoleInfo, SubagentsCatalog};
+    use sha2::{Digest, Sha256};
+
+    let (definitions, origins, _) =
+        discover_agent_catalog_with_origins(user_dir, project_dir, scope, extra_paths)?;
+    let parent = parent_model.unwrap_or_default();
+    let mut roles = Vec::with_capacity(definitions.len());
+    for (id, definition) in definitions {
+        let origin = origins.get(&id).cloned().unwrap_or_else(|| {
+            if definition.builtin {
+                "builtin"
+            } else {
+                "user"
+            }
+            .to_owned()
+        });
+        let resolved = models.resolve(&id, definition.model.as_deref(), parent);
+        let configured = if id == "default" {
+            models.model.as_ref().or_else(|| models.roles.get(&id))
+        } else {
+            models.roles.get(&id)
+        }
+        .map(|entry| entry.model.clone())
+        .filter(|model| !model.trim().is_empty() && !model.eq_ignore_ascii_case("inherit"));
+        let selected = (!resolved.model.trim().is_empty()).then(|| resolved.model.clone());
+        let (resolved_model, effective_source, fallback_reason) =
+            if let Some((model, source, fallback)) =
+                resolved_models.and_then(|models| models.get(&id))
+            {
+                (Some(model.clone()), source.clone(), fallback.clone())
+            } else {
+                let resolved_model = selected.as_deref().and_then(|selector| {
+                    if let Some((provider, model_id)) = selector.split_once('/')
+                        && !provider.is_empty()
+                        && !model_id.is_empty()
+                    {
+                        Some(ResolvedSubagentModelInfo {
+                            provider: provider.to_owned(),
+                            model_id: model_id.to_owned(),
+                        })
+                    } else {
+                        parent_provider.map(|provider| ResolvedSubagentModelInfo {
+                            provider: provider.to_owned(),
+                            model_id: selector.to_owned(),
+                        })
+                    }
+                });
+                (
+                    resolved_model,
+                    resolved.source.label().to_owned(),
+                    (parent_model.is_none() && resolved.model.trim().is_empty())
+                        .then(|| "parent_unknown".to_owned()),
+                )
+            };
+        let (availability, reason) = if origin == "project" && !workspace_trusted {
+            (
+                "unavailable".to_owned(),
+                Some("workspace_not_trusted".to_owned()),
+            )
+        } else if origin == "project" {
+            (
+                "needs_confirmation".to_owned(),
+                Some("project_role_confirmation".to_owned()),
+            )
+        } else {
+            ("available".to_owned(), None)
+        };
+        roles.push(SubagentRoleInfo {
+            id: id.clone(),
+            name: definition.name.clone(),
+            description: definition.description.clone(),
+            origin: origin.clone(),
+            origin_detail: None,
+            availability,
+            reason,
+            selectable: id != "default",
+            editable: !matches!(origin.as_str(), "project"),
+            user_configured_model: configured,
+            definition_model: definition.model.clone(),
+            selected_model: selected,
+            source: resolved.source.label().to_owned(),
+            resolved_model,
+            effective_source,
+            fallback_reason,
+            tools: definition.tools.clone(),
+            permission_mode: definition.permission_mode.clone(),
+            isolation: match definition.isolation {
+                SubagentIsolation::Worktree => "worktree".to_owned(),
+                SubagentIsolation::None => "none".to_owned(),
+            },
+        });
+    }
+    let global_model = models
+        .model
+        .as_ref()
+        .map(|entry| entry.model.trim().to_owned())
+        .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("inherit"));
+    let global_source = models
+        .model
+        .as_ref()
+        .map(|entry| entry.source.label().to_owned())
+        .unwrap_or_else(|| "parent".to_owned());
+    let mut catalog = SubagentsCatalog {
+        workspace_trusted,
+        global_model,
+        global_source,
+        roles,
+        revision: String::new(),
+    };
+    let encoded = serde_json::to_vec(&catalog)?;
+    catalog.revision = Sha256::digest(encoded)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Ok(catalog)
+}
+
 #[cfg(test)]
 pub(crate) fn discover_agent_catalog(
     user_dir: &Path,
@@ -304,6 +472,124 @@ pub(crate) fn discover_agent_catalog(
     scope: AgentScope,
 ) -> Result<(BTreeMap<String, SubagentDefinition>, HashSet<String>)> {
     discover_agent_catalog_with_extras(user_dir, project_dir, scope, &[])
+}
+
+/// Discover definitions together with the winning layer for each role.
+///
+/// The order is the same as [`discover_agent_catalog_with_extras`]: built-in,
+/// plugin, user, then project definitions override earlier layers. The origin
+/// is retained separately so clients never have to infer it from a file name.
+pub fn discover_agent_catalog_with_origins(
+    user_dir: &Path,
+    project_dir: &Path,
+    scope: AgentScope,
+    extra_paths: &[PathBuf],
+) -> Result<(
+    BTreeMap<String, SubagentDefinition>,
+    BTreeMap<String, String>,
+    HashSet<String>,
+)> {
+    let mut definitions = builtin_agents()
+        .into_iter()
+        .map(|definition| (definition.id.clone(), definition))
+        .collect::<BTreeMap<_, _>>();
+    let mut origins = definitions
+        .keys()
+        .map(|id| (id.clone(), "builtin".to_owned()))
+        .collect::<BTreeMap<_, _>>();
+
+    if matches!(scope, AgentScope::User | AgentScope::Both) {
+        for extra in extra_paths {
+            let paths = if extra.is_file() {
+                vec![extra.clone()]
+            } else if extra.is_dir() {
+                let mut paths = fs::read_dir(extra)
+                    .with_context(|| format!("list plugin subagent directory {}", extra.display()))?
+                    .map(|entry| entry.map(|entry| entry.path()))
+                    .collect::<std::io::Result<Vec<_>>>()
+                    .with_context(|| {
+                        format!("list plugin subagent directory {}", extra.display())
+                    })?;
+                paths.sort();
+                paths
+            } else {
+                Vec::new()
+            };
+            for path in paths {
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(definition) = parse_definition_any(&path)? else {
+                    continue;
+                };
+                let id = definition.id.clone();
+                origins.insert(id.clone(), "plugin".to_owned());
+                definitions.insert(id, definition);
+            }
+        }
+        read_scope_with_origins(user_dir, "user", &mut definitions, &mut origins)?;
+    }
+
+    let mut project_definitions = BTreeMap::new();
+    let mut project_origins = BTreeMap::new();
+    if !project_dir.as_os_str().is_empty()
+        && matches!(scope, AgentScope::Project | AgentScope::Both)
+    {
+        read_scope_with_origins(
+            project_dir,
+            "project",
+            &mut project_definitions,
+            &mut project_origins,
+        )?;
+    }
+    let project_ids = project_definitions.keys().cloned().collect();
+    for (id, definition) in project_definitions {
+        origins.insert(id.clone(), "project".to_owned());
+        definitions.insert(id, definition);
+    }
+    Ok((definitions, origins, project_ids))
+}
+
+fn read_scope_with_origins(
+    directory: &Path,
+    origin: &str,
+    definitions: &mut BTreeMap<String, SubagentDefinition>,
+    origins: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("read subagent directory {}", directory.display()));
+        }
+    };
+    let mut paths = entries
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("list subagent directory {}", directory.display()))?;
+    paths.sort();
+    let mut source_paths = BTreeMap::<String, PathBuf>::new();
+    for path in paths {
+        if !path.is_file() {
+            continue;
+        }
+        let Some(definition) = parse_definition_any(&path)? else {
+            continue;
+        };
+        if let Some(previous_path) = source_paths.get(&definition.id) {
+            bail!(
+                "duplicate subagent id {:?} in {} and {}",
+                definition.id,
+                previous_path.display(),
+                path.display()
+            );
+        }
+        source_paths.insert(definition.id.clone(), path);
+        origins.insert(definition.id.clone(), origin.to_owned());
+        definitions.insert(definition.id.clone(), definition);
+    }
+    Ok(())
 }
 
 pub(crate) fn discover_agent_catalog_with_extras(
@@ -930,6 +1216,97 @@ mod tests {
                 definition.id
             );
         }
+    }
+
+    #[test]
+    fn catalog_reports_origin_availability_and_resolved_models() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let user = directory.path().join("user");
+        let project = directory.path().join("project");
+        write_agent(&user, "planner", "user planner")?;
+        write_agent(&user, "custom", "custom role")?;
+        write_agent(&project, "worker", "project worker")?;
+
+        let models = SubagentModels {
+            model: None,
+            roles: BTreeMap::from([(
+                "custom".to_owned(),
+                SubagentRoleModel {
+                    model: "gone/model".to_owned(),
+                    source: SubagentModelSource::User,
+                },
+            )]),
+        };
+        let untrusted = build_subagent_catalog(
+            &user,
+            &project,
+            AgentScope::User,
+            &[],
+            &models,
+            Some("openai"),
+            Some("gpt-4o-mini"),
+            false,
+        )?;
+        let planner = untrusted
+            .roles
+            .iter()
+            .find(|role| role.id == "planner")
+            .expect("planner");
+        assert_eq!(planner.origin, "user");
+        assert_eq!(planner.availability, "available");
+        let worker = untrusted
+            .roles
+            .iter()
+            .find(|role| role.id == "worker")
+            .expect("builtin worker");
+        assert_eq!(worker.origin, "builtin");
+
+        let resolved = BTreeMap::from([(
+            "custom".to_owned(),
+            (
+                crate::protocol::ResolvedSubagentModelInfo {
+                    provider: "openai".to_owned(),
+                    model_id: "gpt-4o-mini".to_owned(),
+                },
+                "parent".to_owned(),
+                Some("model_unavailable".to_owned()),
+            ),
+        )]);
+        let trusted = build_subagent_catalog_with_resolved(
+            &user,
+            &project,
+            AgentScope::Both,
+            &[],
+            &models,
+            Some("openai"),
+            Some("gpt-4o-mini"),
+            true,
+            Some(&resolved),
+        )?;
+        let worker = trusted
+            .roles
+            .iter()
+            .find(|role| role.id == "worker")
+            .expect("worker");
+        assert_eq!(worker.origin, "project");
+        assert_eq!(worker.availability, "needs_confirmation");
+        assert_eq!(worker.reason.as_deref(), Some("project_role_confirmation"));
+        let custom = trusted
+            .roles
+            .iter()
+            .find(|role| role.id == "custom")
+            .expect("custom");
+        assert_eq!(custom.effective_source, "parent");
+        assert_eq!(custom.fallback_reason.as_deref(), Some("model_unavailable"));
+        assert_eq!(
+            custom
+                .resolved_model
+                .as_ref()
+                .map(|model| model.model_id.as_str()),
+            Some("gpt-4o-mini")
+        );
+        assert!(!trusted.revision.is_empty());
+        Ok(())
     }
 
     #[test]

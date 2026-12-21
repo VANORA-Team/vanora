@@ -3652,12 +3652,13 @@ fn format_subagent_results(
     for (index, result) in results.into_iter().enumerate() {
         output.push_str(&format!("\n{}. {}", index + 1, result.agent));
         if let Some(definition) = definitions.get(&result.agent) {
-            let resolved = config.resolve_subagent_model(definition);
-            output.push_str(&format!(
-                " [model: {} ({})]",
-                resolved.model,
-                resolved.source.label()
-            ));
+            let (model, source) = config
+                .resolved_subagent_model_display(definition)
+                .unwrap_or_else(|_| {
+                    let resolved = config.resolve_subagent_model(definition);
+                    (resolved.model, resolved.source.label().to_owned())
+                });
+            output.push_str(&format!(" [model: {model} ({source})]"));
         }
         if let Some(cwd) = result.cwd {
             output.push_str(&format!(" [cwd: {}]", cwd.display()));
@@ -3717,7 +3718,12 @@ fn list_subagents(input: &Value, config: &SubagentConfig) -> Result<(String, boo
         } else {
             "user"
         };
-        let resolved = config.resolve_subagent_model(&definition);
+        let (model, model_source) = config
+            .resolved_subagent_model_display(&definition)
+            .unwrap_or_else(|_| {
+                let resolved = config.resolve_subagent_model(&definition);
+                (resolved.model, resolved.source.label().to_owned())
+            });
         let effective_tools = definition
             .tools
             .iter()
@@ -3757,11 +3763,7 @@ fn list_subagents(input: &Value, config: &SubagentConfig) -> Result<(String, boo
         output.push_str(&format!(
             "\n  access: {access}, default isolation: {default_isolation}, tools: {tools_summary}"
         ));
-        output.push_str(&format!(
-            "\n  model: {} ({})",
-            resolved.model,
-            resolved.source.label()
-        ));
+        output.push_str(&format!("\n  model: {} ({})", model, model_source));
     }
     if scope != AgentScope::User {
         output.push_str("\nProject agents will require your confirmation before they run.");
@@ -3782,9 +3784,14 @@ fn subagent_start(
     start.origin.clone_from(&config.origin);
     for (spec, task) in start.tasks.iter_mut().zip(tasks.iter()) {
         if let Some(definition) = definitions.get(&task.agent) {
-            let resolved = config.resolve_subagent_model(definition);
-            spec.model = Some(resolved.model);
-            spec.model_source = Some(resolved.source.label().to_owned());
+            if let Ok((model, source)) = config.resolved_subagent_model_display(definition) {
+                spec.model = Some(model);
+                spec.model_source = Some(source);
+            } else {
+                let resolved = config.resolve_subagent_model(definition);
+                spec.model = Some(resolved.model);
+                spec.model_source = Some(resolved.source.label().to_owned());
+            }
         }
     }
     start

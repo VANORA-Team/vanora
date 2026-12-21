@@ -400,6 +400,7 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::JoinTeam { .. }
             | RpcCommand::LeaveTeam { .. }
             | RpcCommand::GetTeamSession { .. }
+            | RpcCommand::GetSubagents { .. }
             | RpcCommand::SendTeamMessage { .. }
             | RpcCommand::NewSession { .. }
             | RpcCommand::Fork { .. }
@@ -437,6 +438,7 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::GetLastAssistantText { .. }
             | RpcCommand::GetSessionStats { .. }
             | RpcCommand::GetCommands { .. }
+            | RpcCommand::GetSubagents { .. }
             | RpcCommand::Prompt { .. }
             | RpcCommand::Steer { .. }
             | RpcCommand::FollowUp { .. } => RpcAccess::Allowed,
@@ -457,7 +459,8 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::GetHtmlPreview { .. }
             | RpcCommand::GetLastAssistantText { .. }
             | RpcCommand::GetSessionStats { .. }
-            | RpcCommand::GetCommands { .. } => RpcAccess::Allowed,
+            | RpcCommand::GetCommands { .. }
+            | RpcCommand::GetSubagents { .. } => RpcAccess::Allowed,
             RpcCommand::Prompt { .. }
             | RpcCommand::Steer { .. }
             | RpcCommand::FollowUp { .. }

@@ -570,6 +570,55 @@ impl SubagentConfig {
             .resolve(&definition.id, definition.model.as_deref(), &self.model)
     }
 
+    /// The model identity that a normal launch of `definition` will actually use.
+    pub(crate) fn resolved_subagent_model_identity(
+        &self,
+        definition: &SubagentDefinition,
+    ) -> Result<(
+        crate::protocol::ResolvedSubagentModelInfo,
+        String,
+        Option<String>,
+    )> {
+        let resolved = self.resolve_subagent_model(definition);
+        let (provider, model) = self.subagent_model_selection(&resolved)?;
+        let fell_back = match provider {
+            Some(provider) => resolved.model != format!("{provider}/{model}"),
+            None => resolved.model != model,
+        };
+        let provider = provider
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.provider.id().to_owned());
+        let fallback = fell_back.then(|| "model_unavailable".to_owned());
+        let source = if fell_back {
+            SubagentModelSource::Parent.label().to_owned()
+        } else {
+            resolved.source.label().to_owned()
+        };
+        Ok((
+            crate::protocol::ResolvedSubagentModelInfo {
+                provider,
+                model_id: model.to_owned(),
+            },
+            source,
+            fallback,
+        ))
+    }
+
+    /// The model label shown in tool results and run records for the client
+    /// that a normal launch of `definition` will actually create.
+    pub(crate) fn resolved_subagent_model_display(
+        &self,
+        definition: &SubagentDefinition,
+    ) -> Result<(String, String)> {
+        let (identity, source, _) = self.resolved_subagent_model_identity(definition)?;
+        let model = if identity.provider == self.provider.id() {
+            identity.model_id
+        } else {
+            format!("{}/{}", identity.provider, identity.model_id)
+        };
+        Ok((model, source))
+    }
+
     fn subagent_model_selection<'a>(
         &'a self,
         resolved: &'a ResolvedSubagentModel,

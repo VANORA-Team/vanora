@@ -61,6 +61,7 @@ const MAX_DEFERRED_RUNTIME_REQUESTS: usize = 32;
 #[derive(Default)]
 struct RpcModelSnapshot {
     catalog: crate::runtime::SessionModelCatalog,
+    subagent_catalog: Option<serde_json::Value>,
     scoped_models: Vec<crate::protocol::RpcScopedModel>,
     model_scope_defaults: Option<Arc<crate::runtime::ScopedModelDefaults>>,
     /// The scoped models the session started with, which a conversation the
@@ -71,6 +72,10 @@ struct RpcModelSnapshot {
 impl RpcModelSnapshot {
     fn refresh(&mut self, agent: &AgentSession) {
         self.catalog = agent.model_catalog();
+        self.subagent_catalog = agent
+            .subagent_catalog()
+            .ok()
+            .and_then(|catalog| serde_json::to_value(catalog).ok());
         self.scoped_models = agent.scoped_models().iter().map(Into::into).collect();
     }
 
@@ -486,6 +491,10 @@ pub(crate) async fn run_worker(
     let mut model_snapshot = RpcModelSnapshot {
         model_scope_defaults,
         catalog: agent.model_catalog(),
+        subagent_catalog: agent
+            .subagent_catalog()
+            .ok()
+            .and_then(|catalog| serde_json::to_value(catalog).ok()),
         scoped_models: agent.scoped_models().iter().map(Into::into).collect(),
         startup_scoped_models: agent.scoped_models().to_vec(),
     };
@@ -2639,6 +2648,20 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
                 custom_instructions,
                 response,
             }));
+        }
+        RpcCommand::GetSubagents { id } => {
+            let data = model_snapshot.subagent_catalog.clone();
+            send_response(
+                response,
+                match data {
+                    Some(data) => RpcResponse::success(id, "get_subagents", Some(data)),
+                    None => RpcResponse::failure(
+                        id,
+                        "get_subagents",
+                        "subagent catalog is unavailable for this session",
+                    ),
+                },
+            );
         }
         command @ (RpcCommand::GetState { .. }
         | RpcCommand::GetMessages { .. }

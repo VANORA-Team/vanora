@@ -49,8 +49,10 @@ pub use participants::{
     MessageIntent, ParticipantRole, RoomMessageClass, SessionParticipant,
     validate_participant_name,
 };
+pub use subagent_catalog::{ResolvedSubagentModelInfo, SubagentRoleInfo, SubagentsCatalog};
 pub mod provider_auth;
 pub mod session_search;
+pub mod subagent_catalog;
 pub mod workspace;
 
 /// Current Vanora server protocol version. The WebSocket subprotocol and HTTP
@@ -170,6 +172,8 @@ pub const COMMAND_STOP_SUBAGENT: &str = "stop_subagent";
 /// Read what one agent of a subagent run did: its messages, reasoning, tool
 /// calls and turns, all of them or only those changed after a revision.
 pub const COMMAND_GET_SUBAGENT_HISTORY: &str = "get_subagent_history";
+/// Read the authoritative subagent role catalog for the attached session.
+pub const COMMAND_GET_SUBAGENTS: &str = "get_subagents";
 /// Read what a registered team session did, from the conversation it saved.
 pub const COMMAND_GET_TEAM_SESSION: &str = "get_team_session";
 /// A current snapshot of the attached session's background subagent runs.
@@ -587,6 +591,10 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<u64>,
     },
+    GetSubagents {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
     GetTeamSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -803,6 +811,7 @@ impl RpcCommand {
             | Self::StopSubagent { id, .. }
             | Self::GetSubagentHistory { id, .. }
             | Self::GetTeamSession { id, .. }
+            | Self::GetSubagents { id }
             | Self::SetGoal { id, .. }
             | Self::SetPlan { id, .. }
             | Self::SetPermissionPreset { id, .. }
@@ -2038,7 +2047,7 @@ pub struct InteractionResponseMessage {
 }
 
 /// A pending core interaction emitted as its own JSONL record.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct InteractionRequestMessage {
     #[serde(rename = "type")]
     pub message_type: InteractionRequestType,
@@ -2063,6 +2072,36 @@ pub struct InteractionRequestMessage {
         skip_serializing_if = "Option::is_none"
     )]
     pub tool_call_id: Option<String>,
+}
+
+impl serde::Serialize for InteractionRequestMessage {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let allowed = self.kind.allowed_decisions();
+        let mut state = serializer.serialize_struct(
+            "InteractionRequestMessage",
+            if allowed.is_some() { 7 } else { 6 },
+        )?;
+        state.serialize_field("type", &self.message_type)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("kind", &self.kind)?;
+        if self.deferred {
+            state.serialize_field("deferred", &self.deferred)?;
+        }
+        if let Some(submission_ref) = &self.submission_ref {
+            state.serialize_field("submissionRef", submission_ref)?;
+        }
+        if let Some(tool_call_id) = &self.tool_call_id {
+            state.serialize_field("toolCallId", tool_call_id)?;
+        }
+        if let Some(allowed) = &allowed {
+            state.serialize_field("allowedDecisions", allowed)?;
+        }
+        state.end()
+    }
 }
 
 /// Notification that an interaction request has been answered or closed.
@@ -2206,6 +2245,38 @@ impl InteractionKind {
     /// The owner is reviewing a resource independently of a command.
     pub fn is_resource_request(&self) -> bool {
         matches!(self, Self::Permission { tool_name, .. } if tool_name == "request_permissions")
+    }
+
+    /// Decisions accepted for this interaction by Core's reply validator.
+    /// `None` means the response is free-form or carries a question/answer form.
+    pub fn allowed_decisions(&self) -> Option<Vec<String>> {
+        match self {
+            Self::Permission { prefix_rule, .. } => {
+                let mut decisions = vec!["deny".to_owned()];
+                if self.is_scoped_permission() {
+                    decisions.push("allow_scoped_once".to_owned());
+                } else if self.is_resource_request() {
+                    decisions.push("allow_turn".to_owned());
+                    decisions.push("allow_resources_session".to_owned());
+                } else {
+                    decisions.push("allow_once".to_owned());
+                }
+                if self.allows_session() {
+                    decisions.push("allow_session".to_owned());
+                    if prefix_rule.is_some() {
+                        decisions.push("allow_prefix".to_owned());
+                    }
+                }
+                Some(decisions)
+            }
+            Self::PlanApproval { .. } => Some(
+                ["execute", "keep_planning", "deny"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect(),
+            ),
+            Self::Question { .. } | Self::HostCoordination { .. } => None,
+        }
     }
 
     /// Whether this interaction accepts an ordinary session approval.

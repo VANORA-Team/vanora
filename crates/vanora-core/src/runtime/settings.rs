@@ -1520,6 +1520,202 @@ pub fn repair_saved_model_references_at(
     Ok(replaced)
 }
 
+/// Opaque revision of the user settings file contents.
+pub fn settings_revision_at(path: &Path) -> Result<String> {
+    let text = read_settings_text(path)?.unwrap_or_default();
+    Ok(settings_revision_from_text(&text))
+}
+
+fn settings_revision_from_text(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn validate_settings_patch(patch: &Map<String, Value>) -> Result<()> {
+    for (key, value) in patch {
+        match key.as_str() {
+            "subagents" => {
+                let object = value
+                    .as_object()
+                    .context("settings patch subagents must be an object")?;
+                for (field, value) in object {
+                    match field.as_str() {
+                        "model" => ensure!(
+                            value.is_null() || value.is_string(),
+                            "settings patch subagents.model must be a string or null"
+                        ),
+                        "notifyParent" => ensure!(
+                            value.is_boolean(),
+                            "settings patch subagents.notifyParent must be a boolean"
+                        ),
+                        "roles" => {
+                            let roles = value
+                                .as_object()
+                                .context("settings patch subagents.roles must be an object")?;
+                            for (role, entry) in roles {
+                                ensure!(
+                                    !role.trim().is_empty(),
+                                    "settings patch role name must not be empty"
+                                );
+                                let entry = entry.as_object().context(
+                                    "settings patch subagents.roles.<role> must be an object",
+                                )?;
+                                if let Some(model) = entry.get("model") {
+                                    ensure!(
+                                        model.is_null() || model.is_string(),
+                                        "settings patch subagents.roles.{role}.model must be a string or null"
+                                    );
+                                }
+                            }
+                        }
+                        other => bail!("unsupported subagent setting {other:?}"),
+                    }
+                }
+            }
+            "images" => {
+                let object = value
+                    .as_object()
+                    .context("settings patch images must be an object")?;
+                if let Some(auto_resize) = object.get("autoResize") {
+                    ensure!(
+                        auto_resize.is_boolean(),
+                        "settings patch images.autoResize must be a boolean"
+                    );
+                }
+            }
+            "enabledModels" => {
+                if !value.is_null() {
+                    let models = value
+                        .as_array()
+                        .context("settings patch enabledModels must be an array or null")?;
+                    ensure!(
+                        models.iter().all(Value::is_string),
+                        "settings patch enabledModels entries must be strings"
+                    );
+                }
+            }
+            "defaultThinkingLevel" => {
+                if !value.is_null() {
+                    ensure!(
+                        matches!(
+                            value.as_str(),
+                            Some("off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+                        ),
+                        "settings patch defaultThinkingLevel is invalid"
+                    );
+                }
+            }
+            "defaultPermissions" => {
+                ensure!(
+                    value.is_null()
+                        || matches!(
+                            value.as_str(),
+                            Some(
+                                "ask-for-approval"
+                                    | "approve-for-me"
+                                    | "approve-for-me-with-network"
+                                    | "full-access"
+                                    | "read-only"
+                                    | "custom"
+                            )
+                        ),
+                    "settings patch defaultPermissions is invalid"
+                );
+            }
+            "notifications" => {
+                let object = value
+                    .as_object()
+                    .context("settings patch notifications must be an object")?;
+                for (field, value) in object {
+                    if matches!(field.as_str(), "taskCompletion" | "inputRequest") {
+                        ensure!(
+                            matches!(value.as_str(), Some("background" | "always" | "off")),
+                            "settings patch notifications.{field} is invalid"
+                        );
+                    }
+                }
+            }
+            "remote" => ensure!(
+                value.is_null() || value.is_object(),
+                "settings patch remote must be an object or null"
+            ),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn merge_settings_patch(target: &mut Map<String, Value>, patch: &Map<String, Value>) -> Result<()> {
+    for (key, value) in patch {
+        if value.is_null() {
+            target.remove(key);
+        } else if let Some(incoming) = value.as_object() {
+            let had_keys = !incoming.is_empty();
+            let entry = target
+                .entry(key.clone())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !entry.is_object() {
+                *entry = Value::Object(Map::new());
+            }
+            let existing = entry.as_object_mut().expect("entry is an object");
+            merge_settings_patch(existing, incoming)?;
+            let empty = existing.is_empty();
+            if had_keys && empty {
+                target.remove(key);
+            }
+        } else {
+            target.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Atomically merge a user-settings patch under the shared settings lock.
+/// Unknown existing keys are preserved. A supplied `expected_revision` must
+/// equal the file revision the client last read, otherwise the write is
+/// rejected with a `settings_revision_conflict` error.
+pub fn patch_user_settings_at(
+    path: &Path,
+    patch: &Value,
+    expected_revision: Option<&str>,
+) -> Result<(String, Value)> {
+    let patch = patch
+        .as_object()
+        .context("settings patch must be a JSON object")?;
+    validate_settings_patch(patch)?;
+    let _lock = lock_settings_file(path)?;
+    let existing_text = read_settings_text(path)?.unwrap_or_default();
+    let revision = settings_revision_from_text(&existing_text);
+    if let Some(expected) = expected_revision
+        && expected != revision
+    {
+        bail!("settings_revision_conflict: settings changed since revision {expected}");
+    }
+    let (bom, body) = split_settings_bom(&existing_text);
+    let json = if existing_text.trim().is_empty() {
+        "{}".to_owned()
+    } else {
+        crate::runtime::strip_json_comments(body)
+    };
+    let mut fields = if existing_text.trim().is_empty() {
+        Map::new()
+    } else {
+        parse_settings_object(&json, path)?
+    };
+    merge_settings_patch(&mut fields, patch)?;
+    let serialized = format!(
+        "{}",
+        serde_json::to_string_pretty(&Value::Object(fields.clone()))
+            .context("serialize patched settings")?
+    );
+    let content = format!("{bom}{serialized}\n");
+    write_settings_file(path, &content)?;
+    Ok((settings_revision_from_text(&content), Value::Object(fields)))
+}
+
 /// Read a settings object, treating a missing file as empty.
 pub fn read_settings_value_at(path: &Path) -> Result<Value> {
     let Some(text) = read_settings_text(path)? else {
@@ -3184,6 +3380,38 @@ mod subagent_settings_tests {
                 source: SubagentModelSource::User,
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn settings_patch_nested_null_removes_missing_parent_entries() -> Result<()> {
+        let mut target = Map::new();
+        let patch = serde_json::json!({"subagents":{"roles":{"worker":{"model":null}}}});
+        merge_settings_patch(&mut target, patch.as_object().unwrap())?;
+        assert!(
+            target.is_empty(),
+            "nested null must not leave empty objects"
+        );
+
+        let mut target = serde_json::json!({
+            "subagents": {
+                "roles": {
+                    "worker": {"model": "openai/x", "extra": true}
+                }
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let patch = serde_json::json!({"subagents":{"roles":{"worker":{"model":null}}}});
+        merge_settings_patch(&mut target, patch.as_object().unwrap())?;
+        assert_eq!(
+            target["subagents"]["roles"]["worker"],
+            serde_json::json!({"extra": true})
+        );
+        let patch = serde_json::json!({"subagents":{"roles":{"worker":{"extra":null}}}});
+        merge_settings_patch(&mut target, patch.as_object().unwrap())?;
+        assert!(target.is_empty());
         Ok(())
     }
 

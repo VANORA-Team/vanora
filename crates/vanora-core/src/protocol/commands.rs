@@ -72,6 +72,7 @@ rpc_command_names! {
     StopSubagent => COMMAND_STOP_SUBAGENT,
     GetSubagentHistory => COMMAND_GET_SUBAGENT_HISTORY,
     GetTeamSession => COMMAND_GET_TEAM_SESSION,
+    GetSubagents => COMMAND_GET_SUBAGENTS,
     SetGoal => COMMAND_SET_GOAL,
     SetPlan => COMMAND_SET_PLAN,
     SetPermissionPreset => COMMAND_SET_PERMISSION_PRESET,

@@ -280,6 +280,7 @@ pub fn is_session_runtime_request(command: &RpcCommand) -> bool {
         RpcCommand::GetTeam { .. }
             | RpcCommand::GetWorkflows { .. }
             | RpcCommand::GetProcesses { .. }
+            | RpcCommand::GetSubagents { .. }
             | RpcCommand::SendTeamMessage { .. }
             // A preference change applies from the next turn, like it did
             // when a terminal ran the session itself.
@@ -472,6 +473,10 @@ pub fn session_runtime_response(
         RpcCommand::GetProcesses { .. } => {
             serde_json::to_value(session.background_processes()).map_err(anyhow::Error::from)
         }
+        RpcCommand::GetSubagents { .. } => session
+            .subagent_catalog()
+            .map_err(anyhow::Error::from)
+            .and_then(|catalog| serde_json::to_value(catalog).map_err(anyhow::Error::from)),
         RpcCommand::SendTeamMessage {
             session: target,
             message,

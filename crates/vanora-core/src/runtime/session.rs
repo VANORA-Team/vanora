@@ -951,6 +951,36 @@ impl AgentSession {
         }
     }
 
+    /// Return the role catalog and the models a normal launch will use.
+    pub fn subagent_catalog(&self) -> Result<crate::protocol::SubagentsCatalog> {
+        let definitions = crate::runtime::subagents::discover_agents_with_extras(
+            &self.subagent_config.agent_user_dir,
+            &self.subagent_config.agent_project_dir,
+            crate::runtime::AgentScope::Both,
+            &self.subagent_config.plugin_subagent_paths,
+        )?;
+        let mut resolved = std::collections::BTreeMap::new();
+        for definition in &definitions {
+            if let Ok(identity) = self
+                .subagent_config
+                .resolved_subagent_model_identity(definition)
+            {
+                resolved.insert(definition.id.clone(), identity);
+            }
+        }
+        crate::runtime::subagents::build_subagent_catalog_with_resolved(
+            &self.subagent_config.agent_user_dir,
+            &self.subagent_config.agent_project_dir,
+            crate::runtime::AgentScope::Both,
+            &self.subagent_config.plugin_subagent_paths,
+            &self.subagent_config.subagent_models,
+            Some(self.subagent_config.provider.id()),
+            Some(&self.subagent_config.model),
+            self.workspace_trusted,
+            Some(&resolved),
+        )
+    }
+
     pub(crate) fn compact_tool_catalog(&self) -> bool {
         self.settings
             .as_ref()
