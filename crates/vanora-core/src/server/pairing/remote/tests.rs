@@ -183,6 +183,63 @@ impl Core {
     }
 }
 
+async fn start_gated_remote_server(
+    state: &ServerState,
+    peer: Option<SocketAddr>,
+    trusted_local: bool,
+) -> Result<(String, tokio::task::JoinHandle<()>)> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let address = listener.local_addr()?;
+    let mut app = routes(Router::new(), state).with_state(state.clone());
+    if let Some(peer) = peer {
+        app = app.layer(Extension(ConnectInfo(peer)));
+    }
+    if trusted_local {
+        app = app.layer(Extension(crate::server::ipc::LocalChannel::TrustedUnix));
+    }
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok((format!("http://{address}"), server))
+}
+
+fn account_session(core: &Core) -> Result<Session> {
+    let info = {
+        let current = mutex_lock(&core.discovery().remote.current);
+        current.info.clone()
+    };
+    let request = ChallengeRequest::new(&CLIENT)?;
+    let duplicate = serde_json::from_value(serde_json::to_value(&request)?)?;
+    let challenge = {
+        let mut current = mutex_lock(&core.discovery().remote.current);
+        let Current {
+            info: current_info,
+            account,
+            ..
+        } = &mut *current;
+        account
+            .issue(request, current_info)
+            .map_err(|status| anyhow::anyhow!("issue account challenge failed: {status}"))?
+    };
+    let answer = Authentication::answer(
+        &duplicate,
+        challenge,
+        &info.host_id,
+        &info.certificate,
+        &KEY,
+        &CLIENT,
+    )?;
+    let mut current = mutex_lock(&core.discovery().remote.current);
+    let Current {
+        info: current_info,
+        account,
+        ..
+    } = &mut *current;
+    account
+        .authenticate(answer, current_info)
+        .map_err(|status| anyhow::anyhow!("authenticate account session failed: {status}"))
+}
+
 #[tokio::test]
 async fn offline_account_tls_owner_logout_and_remote_disable_keep_manual_access_independent()
 -> Result<()> {
@@ -391,6 +448,260 @@ async fn ready_cursor(reader: &mut crate::client::RemoteSessionReader) -> Result
         anyhow::bail!("session closed before replay completed")
     })
     .await?
+}
+
+#[tokio::test]
+async fn remote_settings_status_is_owner_only_and_local_only() -> Result<()> {
+    let core = Core::start().await?;
+    core.enable(None)?;
+    let owner = core.state.owner_token.to_string();
+    let loopback = Some(SocketAddr::from(([127, 0, 0, 1], 41000)));
+    let http = reqwest::Client::builder().no_proxy().build()?;
+
+    let (url, server) = start_gated_remote_server(&core.state, loopback, false).await?;
+    let response = http
+        .get(format!("{url}/v2/remote/settings"))
+        .bearer_auth(&owner)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+
+    // Local requests without the owner credential are hidden by admission.
+    for token in [None, Some("wrong-owner-token")] {
+        let mut request = http.get(format!("{url}/v2/remote/settings"));
+        if let Some(token) = token {
+            request = request.bearer_auth(token);
+        }
+        assert_eq!(request.send().await?.status(), StatusCode::NOT_FOUND);
+    }
+
+    // Browser-origin requests are rejected even with the owner token.
+    let response = http
+        .get(format!("{url}/v2/remote/settings"))
+        .bearer_auth(&owner)
+        .header(header::ORIGIN, "https://browser.example")
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    // The trusted local channel bypasses admission's local-owner check, so the
+    // handler itself must still enforce owner authentication.
+    let (trusted_url, trusted_server) =
+        start_gated_remote_server(&core.state, loopback, true).await?;
+    assert_eq!(
+        http.get(format!("{trusted_url}/v2/remote/settings"))
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http.get(format!("{trusted_url}/v2/remote/settings"))
+            .bearer_auth("wrong-owner-token")
+            .send()
+            .await?
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http.get(format!("{trusted_url}/v2/remote/settings"))
+            .bearer_auth(&owner)
+            .send()
+            .await?
+            .status(),
+        StatusCode::OK
+    );
+
+    // A non-local peer cannot read local settings even with the owner token.
+    let (non_local_url, non_local_server) = start_gated_remote_server(
+        &core.state,
+        Some(SocketAddr::from(([203, 0, 113, 25], 41000))),
+        false,
+    )
+    .await?;
+    assert_eq!(
+        http.get(format!("{non_local_url}/v2/remote/settings"))
+            .bearer_auth(&owner)
+            .send()
+            .await?
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    // Remote credentials stay denied while Remote is on, including the
+    // same-account session that otherwise has owner permissions.
+    let session = account_session(&core)?;
+    let grant = super::super::pair_device_for_test(&core.state.grants)?;
+    for token in [session.bearer_token.as_str(), grant.bearer_token.as_str()] {
+        let response = http
+            .get(format!("{url}/v2/remote/settings"))
+            .bearer_auth(token)
+            .send()
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    server.abort();
+    trusted_server.abort();
+    non_local_server.abort();
+    let _ = server.await;
+    let _ = trusted_server.await;
+    let _ = non_local_server.await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_settings_status_reports_switches_relay_redaction_and_revision() -> Result<()> {
+    let core = Core::start().await?;
+    let owner = core.state.owner_token.to_string();
+    let (url, server) = start_gated_remote_server(
+        &core.state,
+        Some(SocketAddr::from(([127, 0, 0, 1], 41001))),
+        false,
+    )
+    .await?;
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let get = || {
+        http.get(format!("{url}/v2/remote/settings"))
+            .bearer_auth(&owner)
+    };
+    let put = |body: serde_json::Value| {
+        http.put(format!("{url}/v2/remote/settings"))
+            .bearer_auth(&owner)
+            .json(&body)
+    };
+
+    // Disabling through the existing PUT route keeps working and reports the
+    // off state without Relay configuration.
+    let response = put(serde_json::json!({
+        "switches": {"enabled": false, "relay": false},
+        "name": "office",
+        "settings": null,
+    }))
+    .send()
+    .await?;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let body: serde_json::Value = get().send().await?.error_for_status()?.json().await?;
+    assert_eq!(body["protocolVersion"], crate::protocol::PROTOCOL_VERSION);
+    assert_eq!(
+        body["switches"],
+        serde_json::json!({"enabled": false, "relay": false})
+    );
+    assert_eq!(body["name"], "office");
+    assert_eq!(body["relayUrl"], serde_json::Value::Null);
+    assert_eq!(body["relayConfigured"], false);
+    assert_eq!(body["relay"]["configured"], false);
+    assert_eq!(body["relay"]["url"], serde_json::Value::Null);
+    assert_eq!(body["relay"]["usesVanoraAccount"], false);
+    assert_eq!(body["relay"]["tokenConfigured"], false);
+    assert_eq!(body["relay"]["token"], serde_json::Value::Null);
+    assert_eq!(body["relay"]["redacted"], true);
+    assert_eq!(body["revision"], 1);
+    assert_eq!(body["restoring"], false);
+    assert_eq!(body["state"], "disabled");
+
+    // Enabling LAN-only Remote updates the revision and host name.
+    let response = put(serde_json::json!({
+        "switches": {"enabled": true, "relay": false},
+        "name": "office-lan",
+        "settings": null,
+    }))
+    .send()
+    .await?;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let body: serde_json::Value = get().send().await?.error_for_status()?.json().await?;
+    assert_eq!(
+        body["switches"],
+        serde_json::json!({"enabled": true, "relay": false})
+    );
+    assert_eq!(body["name"], "office-lan");
+    assert_eq!(body["relayUrl"], serde_json::Value::Null);
+    assert_eq!(body["relayConfigured"], false);
+    assert_eq!(body["revision"], 2);
+    assert_eq!(body["restoring"], false);
+    assert_eq!(body["state"], "enabled");
+
+    // A static Relay token is marked as configured but never returned.
+    let token = "secret-static-relay-token-0123456789abcdef";
+    let response = put(serde_json::json!({
+        "switches": {"enabled": true, "relay": true},
+        "name": "office",
+        "settings": {"url": "ws://127.0.0.1:41234", "token": token},
+    }))
+    .send()
+    .await?;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let body: serde_json::Value = get().send().await?.error_for_status()?.json().await?;
+    assert_eq!(
+        body["switches"],
+        serde_json::json!({"enabled": true, "relay": true})
+    );
+    assert_eq!(body["name"], "office");
+    assert_eq!(body["relayUrl"], "ws://127.0.0.1:41234/");
+    assert_eq!(body["relayConfigured"], true);
+    assert_eq!(body["relay"]["configured"], true);
+    assert_eq!(body["relay"]["url"], "ws://127.0.0.1:41234/");
+    assert_eq!(body["relay"]["usesVanoraAccount"], false);
+    assert_eq!(body["relay"]["tokenConfigured"], true);
+    assert_eq!(body["relay"]["token"], "<redacted>");
+    assert_eq!(body["relay"]["redacted"], true);
+    assert!(!body.to_string().contains(token));
+    assert_eq!(body["revision"], 3);
+    assert_eq!(body["restoring"], false);
+    assert_eq!(body["state"], "enabled");
+
+    // The official account Relay reports the restoring state until its host
+    // finishes reconnecting.
+    let official = RelaySettings::official()?;
+    let response = put(serde_json::json!({
+        "switches": {"enabled": true, "relay": true},
+        "name": "office",
+        "settings": {"url": official.url()},
+    }))
+    .send()
+    .await?;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let body: serde_json::Value = get().send().await?.error_for_status()?.json().await?;
+    assert_eq!(body["relayUrl"], official.url());
+    assert_eq!(body["relay"]["usesVanoraAccount"], true);
+    assert_eq!(body["relay"]["tokenConfigured"], false);
+    assert_eq!(body["relay"]["token"], serde_json::Value::Null);
+    assert_eq!(body["revision"], 4);
+    assert_eq!(body["restoring"], true);
+    assert_eq!(body["state"], "restoring");
+    core.discovery().finish_restore(4);
+    let body: serde_json::Value = get().send().await?.error_for_status()?.json().await?;
+    assert_eq!(body["restoring"], false);
+    assert_eq!(body["state"], "enabled");
+
+    // Existing disable behavior is preserved.
+    let response = http
+        .post(format!("{url}/v2/remote/disable"))
+        .bearer_auth(&owner)
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let body: serde_json::Value = get().send().await?.error_for_status()?.json().await?;
+    assert_eq!(
+        body["switches"],
+        serde_json::json!({"enabled": false, "relay": false})
+    );
+    assert_eq!(body["name"], "office");
+    assert_eq!(body["relayUrl"], serde_json::Value::Null);
+    assert_eq!(body["relay"]["configured"], false);
+    assert_eq!(body["revision"], 5);
+    assert_eq!(body["state"], "disabled");
+
+    server.abort();
+    let _ = server.await;
+    Ok(())
 }
 
 #[tokio::test]

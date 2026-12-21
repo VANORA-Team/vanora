@@ -15,7 +15,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::Response,
-    routing::{get, post, put},
+    routing::{get, post},
 };
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use tokio::sync::{Notify, Semaphore, watch};
@@ -568,7 +568,7 @@ pub(crate) fn routes(router: Router<ServerState>, state: &ServerState) -> Router
                 .route("/v2/remote/challenge", post(challenge))
                 .route("/v2/remote/authenticate", post(authenticate))
                 .route("/v2/remote/peer", post(peer_offer))
-                .route("/v2/remote/settings", put(settings))
+                .route("/v2/remote/settings", get(get_settings).put(settings))
                 .route("/v2/remote/disable", post(disable))
                 .route("/v2/remote/paired-hosts", get(paired_hosts))
                 .route(
@@ -734,6 +734,64 @@ async fn peer_offer(
         }
     });
     Ok(private(answer))
+}
+
+async fn get_settings(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+) -> Result<PrivateJson<serde_json::Value>, StatusCode> {
+    if headers.contains_key(header::ORIGIN) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    authorize(&headers, &state.owner_token)?;
+    let discovery = state.lan_pairing.ok_or(StatusCode::NOT_FOUND)?;
+    let current = mutex_lock(&discovery.remote.current);
+    let relay_enabled = current.relay.is_some();
+    let relay = current
+        .relay
+        .as_ref()
+        .map(|settings| {
+            let static_token = !settings.uses_vanora_account();
+            serde_json::json!({
+                "configured": true,
+                "url": settings.url(),
+                "usesVanoraAccount": !static_token,
+                "tokenConfigured": static_token,
+                "token": static_token.then_some("<redacted>"),
+                "redacted": true,
+            })
+        })
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "configured": false,
+                "url": null,
+                "usesVanoraAccount": false,
+                "tokenConfigured": false,
+                "token": null,
+                "redacted": true,
+            })
+        });
+    let state_label = if !current.enabled {
+        "disabled"
+    } else if current.restoring {
+        "restoring"
+    } else {
+        "enabled"
+    };
+    Ok(private(serde_json::json!({
+        "protocolVersion": crate::protocol::PROTOCOL_VERSION,
+        "switches": {
+            "enabled": current.enabled,
+            "relay": relay_enabled,
+        },
+        "name": current.info.name,
+        "relayUrl": current.info.relay_url,
+        "relayConfigured": relay_enabled,
+        "relay": relay,
+        "revision": current.revision,
+        "restoring": current.restoring,
+        "state": state_label,
+    })))
 }
 
 async fn settings(
