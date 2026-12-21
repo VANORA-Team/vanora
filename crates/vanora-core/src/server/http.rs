@@ -466,10 +466,7 @@ pub async fn serve_inner(
             "/v2/capabilities",
             get(crate::server::capabilities::capabilities),
         )
-        .route(
-            "/v2/commands",
-            get(crate::server::commands::get_commands),
-        )
+        .route("/v2/commands", get(crate::server::commands::get_commands))
         .route(
             "/v2/settings",
             get(crate::server::settings::get_settings)

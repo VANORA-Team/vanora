@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::runtime::subagents::{ResolvedSubagentModel, SubagentModelSource, SubagentModels, SubagentRoleModel};
+use crate::runtime::subagents::{
+    ResolvedSubagentModel, SubagentModelSource, SubagentModels, SubagentRoleModel,
+};
 
 use super::*;
 
@@ -235,13 +237,17 @@ fn list_reports_plugin_origin_scope_availability_and_invalid_roles() -> Result<(
         "name = \"project-only\"\ndescription = \"project role\"\ntools = [\"read\"]\n",
     )?;
 
-    let (user, is_error) = list_subagents(&json!({"action": "list", "agentScope": "user"}), &config)?;
+    let (user, is_error) =
+        list_subagents(&json!({"action": "list", "agentScope": "user"}), &config)?;
     assert!(!is_error);
     assert!(user.contains("`plugin-only` (plugin)"), "{user}");
     assert!(user.contains("`user-only` (user)"), "{user}");
     assert!(user.contains("`worker` (builtin)"), "{user}");
     assert!(!user.contains("`project-only`"), "{user}");
-    assert!(user.contains("availability: unavailable (invalid_isolation)"), "{user}");
+    assert!(
+        user.contains("availability: unavailable (invalid_isolation)"),
+        "{user}"
+    );
 
     let (project, is_error) =
         list_subagents(&json!({"action": "list", "agentScope": "project"}), &config)?;
@@ -250,11 +256,18 @@ fn list_reports_plugin_origin_scope_availability_and_invalid_roles() -> Result<(
     assert!(project.contains("`project-only` (project)"), "{project}");
     assert!(!project.contains("`plugin-only`"), "{project}");
     assert!(!project.contains("`user-only`"), "{project}");
-    assert!(project.contains("availability: needs_confirmation (project_role_confirmation)"), "{project}");
+    assert!(
+        project.contains("availability: needs_confirmation (project_role_confirmation)"),
+        "{project}"
+    );
 
-    let (both, is_error) = list_subagents(&json!({"action": "list", "agentScope": "both"}), &config)?;
+    let (both, is_error) =
+        list_subagents(&json!({"action": "list", "agentScope": "both"}), &config)?;
     assert!(!is_error);
-    assert!(both.contains("`worker` (project): project worker"), "{both}");
+    assert!(
+        both.contains("`worker` (project): project worker"),
+        "{both}"
+    );
     assert!(both.contains("`plugin-only` (plugin)"), "{both}");
     assert!(both.contains("`user-only` (user)"), "{both}");
     assert!(both.contains("Project agents will require your confirmation before they run."));
@@ -286,9 +299,8 @@ async fn old_model_only_roles_are_not_dispatchable_and_scope_matches_listing() -
     assert!(!listed.contains("`ghost`"), "{listed}");
 
     let workspace = ToolWorkspace::local(directory.path())?;
-    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(
-        crate::runtime::tool_command::LocalToolCommandExecutor::default(),
-    );
+    let executor: Arc<dyn ToolCommandExecutor> =
+        Arc::new(crate::runtime::tool_command::LocalToolCommandExecutor::default());
     let permissions = SessionPermissions::from_axes(
         PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::Never),
         PermissionRules::empty(),
@@ -350,7 +362,9 @@ async fn old_model_only_roles_are_not_dispatchable_and_scope_matches_listing() -
     .await
     .expect_err("project role requires confirmation when approval is disabled");
     assert!(
-        error.to_string().contains("project-defined subagents require confirmation"),
+        error
+            .to_string()
+            .contains("project-defined subagents require confirmation"),
         "{error:#}"
     );
     Ok(())
@@ -367,15 +381,17 @@ async fn revoking_workspace_trust_clears_project_role_grants() -> Result<()> {
         config.agent_project_dir.join("worker.toml"),
         "name = \"worker\"\ndescription = \"project worker\"\ntools = [\"read\"]\nisolation = \"none\"\n",
     )?;
-    let (definitions, _) =
-        discover_agent_catalog(&config.agent_user_dir, &config.agent_project_dir, AgentScope::Both)?;
+    let (definitions, _) = discover_agent_catalog(
+        &config.agent_user_dir,
+        &config.agent_project_dir,
+        AgentScope::Both,
+    )?;
     let project_grant = project_subagent_grant_key(&definitions["worker"]);
     let mut allowed = HashSet::from([project_grant.clone(), "Bash(ls:*)".to_owned()]);
 
     let workspace = ToolWorkspace::local(directory.path())?;
-    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(
-        crate::runtime::tool_command::LocalToolCommandExecutor::default(),
-    );
+    let executor: Arc<dyn ToolCommandExecutor> =
+        Arc::new(crate::runtime::tool_command::LocalToolCommandExecutor::default());
     let permissions = SessionPermissions::from_axes(
         PermissionAxes::new(SandboxMode::WorkspaceWrite, ApprovalPolicy::Never),
         PermissionRules::empty(),
@@ -408,7 +424,10 @@ async fn revoking_workspace_trust_clears_project_role_grants() -> Result<()> {
         !allowed.contains(&project_grant),
         "project grant must be cleared after trust revocation: {allowed:?}"
     );
-    assert!(allowed.contains("Bash(ls:*)"), "non-project grants stay: {allowed:?}");
+    assert!(
+        allowed.contains("Bash(ls:*)"),
+        "non-project grants stay: {allowed:?}"
+    );
 
     // A stale grant for a changed project definition is pruned too.
     let config = test_config(directory.path());
@@ -434,7 +453,11 @@ async fn revoking_workspace_trust_clears_project_role_grants() -> Result<()> {
     .await
     .expect_err("unknown role");
     assert!(error.to_string().contains("was not found"), "{error:#}");
-    assert!(!allowed.iter().any(|grant| grant.starts_with(PROJECT_SUBAGENT_GRANT_PREFIX)));
+    assert!(
+        !allowed
+            .iter()
+            .any(|grant| grant.starts_with(PROJECT_SUBAGENT_GRANT_PREFIX))
+    );
     Ok(())
 }
 
@@ -508,7 +531,8 @@ async fn model_matrix_matches_catalog_list_dispatch_and_run_records() -> Result<
 
     let directory = tempfile::tempdir()?;
     let root = directory.path();
-    let transport = MockTransport::with_responses((0..8).map(|_| completion_response("ok")).collect());
+    let transport =
+        MockTransport::with_responses((0..8).map(|_| completion_response("ok")).collect());
     let mut config = fixture_config(root, transport.clone())?;
     write_direct_role(&config, "worker", None)?;
     write_direct_role(&config, "fixed", Some("definition-model"))?;
@@ -543,9 +567,8 @@ async fn model_matrix_matches_catalog_list_dispatch_and_run_records() -> Result<
         ]),
     };
     let workspace = ToolWorkspace::local(root)?;
-    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(
-        crate::runtime::tool_command::LocalToolCommandExecutor::default(),
-    );
+    let executor: Arc<dyn ToolCommandExecutor> =
+        Arc::new(crate::runtime::tool_command::LocalToolCommandExecutor::default());
     let permissions = SessionPermissions::from_axes(
         PermissionPreset::FullAccess.axes(),
         PermissionRules::empty(),
@@ -593,8 +616,14 @@ async fn model_matrix_matches_catalog_list_dispatch_and_run_records() -> Result<
     )
     .await?;
     assert!(!failed, "{output}");
-    assert!(output.contains("[model: definition-model (definition)]"), "{output}");
-    assert_eq!(transport.request_body(0)["model"], json!("definition-model"));
+    assert!(
+        output.contains("[model: definition-model (definition)]"),
+        "{output}"
+    );
+    assert_eq!(
+        transport.request_body(0)["model"],
+        json!("definition-model")
+    );
 
     let (output, failed) = run_foreground(
         &config,
@@ -608,7 +637,10 @@ async fn model_matrix_matches_catalog_list_dispatch_and_run_records() -> Result<
     )
     .await?;
     assert!(!failed, "{output}");
-    assert!(output.contains("[model: parent-model (parent)]"), "{output}");
+    assert!(
+        output.contains("[model: parent-model (parent)]"),
+        "{output}"
+    );
     assert_eq!(transport.request_body(1)["model"], json!("parent-model"));
 
     let (output, failed) = run_foreground(
@@ -657,7 +689,10 @@ async fn model_matrix_matches_catalog_list_dispatch_and_run_records() -> Result<
     )
     .await?;
     assert!(!failed, "{output}");
-    assert!(output.contains("[model: parent-model (parent)]"), "{output}");
+    assert!(
+        output.contains("[model: parent-model (parent)]"),
+        "{output}"
+    );
     assert_eq!(transport.request_body(4)["model"], json!("parent-model"));
 
     // A slash-containing model ID configured on the current provider stays
@@ -694,7 +729,10 @@ async fn model_matrix_matches_catalog_list_dispatch_and_run_records() -> Result<
     )
     .await?;
     assert!(!failed, "{output}");
-    assert!(output.contains("[model: org/slash-model (user)]"), "{output}");
+    assert!(
+        output.contains("[model: org/slash-model (user)]"),
+        "{output}"
+    );
     assert_eq!(transport.request_body(5)["model"], json!("org/slash-model"));
 
     // Missing configured models fall back to the parent model everywhere:
@@ -718,7 +756,10 @@ async fn model_matrix_matches_catalog_list_dispatch_and_run_records() -> Result<
     )
     .await?;
     assert!(!failed, "{output}");
-    assert!(output.contains("[model: parent-model (parent)]"), "{output}");
+    assert!(
+        output.contains("[model: parent-model (parent)]"),
+        "{output}"
+    );
     assert!(!output.contains("__missing_role_model__"), "{output}");
     assert_eq!(transport.request_body(6)["model"], json!("parent-model"));
 
@@ -744,13 +785,23 @@ async fn model_matrix_matches_catalog_list_dispatch_and_run_records() -> Result<
         true,
         Some(&resolved),
     )?;
-    let worker = catalog.roles.iter().find(|role| role.id == "worker").unwrap();
-    assert_eq!(worker.selected_model.as_deref(), Some("__missing_role_model__"));
+    let worker = catalog
+        .roles
+        .iter()
+        .find(|role| role.id == "worker")
+        .unwrap();
+    assert_eq!(
+        worker.selected_model.as_deref(),
+        Some("__missing_role_model__")
+    );
     assert_eq!(worker.source, "user");
     assert_eq!(worker.effective_source, "parent");
     assert_eq!(worker.fallback_reason.as_deref(), Some("model_unavailable"));
     assert_eq!(
-        worker.resolved_model.as_ref().map(|model| (model.provider.as_str(), model.model_id.as_str())),
+        worker
+            .resolved_model
+            .as_ref()
+            .map(|model| (model.provider.as_str(), model.model_id.as_str())),
         Some(("fixture", "parent-model"))
     );
 
@@ -817,9 +868,8 @@ async fn single_launch_model_override_is_recorded_and_kept_on_resume() -> Result
     let mut config = fixture_config(root, transport.clone())?;
     write_direct_role(&config, "worker", None)?;
     let workspace = ToolWorkspace::local(root)?;
-    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(
-        crate::runtime::tool_command::LocalToolCommandExecutor::default(),
-    );
+    let executor: Arc<dyn ToolCommandExecutor> =
+        Arc::new(crate::runtime::tool_command::LocalToolCommandExecutor::default());
     let permissions = SessionPermissions::from_axes(
         PermissionPreset::FullAccess.axes(),
         PermissionRules::empty(),
@@ -864,7 +914,11 @@ async fn single_launch_model_override_is_recorded_and_kept_on_resume() -> Result
         .wait(&task_id, &cancellation, Some(Duration::from_secs(5)))
         .await?
         .expect("background task settles");
-    assert_eq!(settled.status, BackgroundSubagentStatus::Completed, "{settled:?}");
+    assert_eq!(
+        settled.status,
+        BackgroundSubagentStatus::Completed,
+        "{settled:?}"
+    );
     assert_eq!(settled.steps[0].model.as_deref(), Some("role-model"));
     assert_eq!(settled.steps[0].model_source.as_deref(), Some("definition"));
     assert_eq!(transport.request_body(0)["model"], json!("role-model"));
@@ -923,9 +977,8 @@ async fn project_role_allow_session_grant_is_reused_without_confirmation() -> Re
         "name = \"worker\"\ndescription = \"project worker\"\ntools = [\"read\"]\nisolation = \"none\"\n",
     )?;
     let workspace = ToolWorkspace::local(root)?;
-    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(
-        crate::runtime::tool_command::LocalToolCommandExecutor::default(),
-    );
+    let executor: Arc<dyn ToolCommandExecutor> =
+        Arc::new(crate::runtime::tool_command::LocalToolCommandExecutor::default());
     let permissions = SessionPermissions::from_axes(
         PermissionAxes::new(
             SandboxMode::WorkspaceWrite,
@@ -941,7 +994,8 @@ async fn project_role_allow_session_grant_is_reused_without_confirmation() -> Re
     let mut allowed = HashSet::new();
     let (interaction, mut requests) = InteractionClient::channel();
 
-    let input = json!({"agent": "worker", "task": "first", "background": false, "agentScope": "both"});
+    let input =
+        json!({"agent": "worker", "task": "first", "background": false, "agentScope": "both"});
     let mut metadata = SubagentToolMetadata::default();
     let run = super::run_subagents(
         &input,
@@ -968,7 +1022,9 @@ async fn project_role_allow_session_grant_is_reused_without_confirmation() -> Re
             InteractionKind::Permission { tool_name, .. } if tool_name == "project subagent"
         ));
         request
-            .respond(InteractionResponse::Permission(PermissionDecision::AllowSession))
+            .respond(InteractionResponse::Permission(
+                PermissionDecision::AllowSession,
+            ))
             .unwrap();
     };
     let (result, ()) = tokio::join!(run, responder);

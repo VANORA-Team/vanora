@@ -372,9 +372,7 @@ pub(crate) fn live_daemon_endpoint(
 /// Reads the complete published discovery document when its Core still runs.
 pub(crate) fn live_daemon_discovery(path: &Path) -> Result<Option<DaemonDiscovery>> {
     match crate::runtime::daemon::read_daemon_discovery(path) {
-        Ok(Some(discovery))
-            if crate::runtime::daemon::endpoint_is_running(&discovery.endpoint) =>
-        {
+        Ok(Some(discovery)) if crate::runtime::daemon::endpoint_is_running(&discovery.endpoint) => {
             Ok(Some(discovery))
         }
         Ok(_) => Ok(None),
@@ -479,13 +477,11 @@ impl DaemonEndpointFile {
             pid_start_ticks: crate::runtime::daemon::process_start_ticks(std::process::id()),
             core_identity: Some(crate::runtime::daemon::core_identity()),
         };
-        if let Err(error) =
-            crate::runtime::daemon::write_daemon_endpoint_with_local_endpoints(
-                path,
-                &endpoint,
-                local_endpoints,
-            )
-        {
+        if let Err(error) = crate::runtime::daemon::write_daemon_endpoint_with_local_endpoints(
+            path,
+            &endpoint,
+            local_endpoints,
+        ) {
             crate::server::ipc::discard_prepared_local_endpoint_for(path);
             return Err(error);
         }
@@ -716,8 +712,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("daemon.json");
-        let endpoint_path =
-            crate::server::ipc::local_endpoint_path_for_daemon_file(&path).unwrap();
+        let endpoint_path = crate::server::ipc::local_endpoint_path_for_daemon_file(&path).unwrap();
         let target = directory.path().join("target");
         std::fs::write(&target, "keep").unwrap();
         std::os::unix::fs::symlink(&target, &endpoint_path).unwrap();
@@ -755,8 +750,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("daemon.json");
-        let endpoint_path =
-            crate::server::ipc::local_endpoint_path_for_daemon_file(&path).unwrap();
+        let endpoint_path = crate::server::ipc::local_endpoint_path_for_daemon_file(&path).unwrap();
         let run_dir = endpoint_path.parent().unwrap();
         std::fs::create_dir_all(run_dir).unwrap();
         std::fs::set_permissions(run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -779,5 +773,4 @@ mod tests {
         );
         drop(live);
     }
-
 }

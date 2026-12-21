@@ -13,13 +13,13 @@ use crate::runtime::{
     DEFAULT_SESSION_SEARCH_LIMIT, EntryId, SessionId, read_history_search_snapshot,
     search_session_history_filtered, validate_session_search_query,
 };
-use serde::Deserialize;
 use axum::{
     Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use serde::Deserialize;
 
 use crate::server::access::{AuthenticatedPrincipal, authenticate_host};
 use crate::server::{

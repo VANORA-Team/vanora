@@ -27,9 +27,7 @@ impl LocalChannel {
 }
 
 /// Reads the trusted local-channel marker from request extensions.
-pub fn trusted_local_channel(
-    extensions: &axum::http::Extensions,
-) -> Option<LocalChannel> {
+pub fn trusted_local_channel(extensions: &axum::http::Extensions) -> Option<LocalChannel> {
     extensions.get::<LocalChannel>().copied()
 }
 
@@ -167,9 +165,15 @@ mod unix {
     }
 
     fn ensure_private_run_dir(run_dir: &Path) -> Result<DirectoryIdentity> {
-        if let Some(parent) = run_dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        if let Some(parent) = run_dir
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
             fs::create_dir_all(parent).with_context(|| {
-                format!("create parent of local IPC run directory {}", run_dir.display())
+                format!(
+                    "create parent of local IPC run directory {}",
+                    run_dir.display()
+                )
             })?;
         }
         match fs::symlink_metadata(run_dir) {
@@ -486,8 +490,9 @@ mod unix {
                     }),
                 }
             }
-            Err(error) => Err(error)
-                .with_context(|| format!("probe local IPC endpoint {}", path.display())),
+            Err(error) => {
+                Err(error).with_context(|| format!("probe local IPC endpoint {}", path.display()))
+            }
         }
     }
 
@@ -536,8 +541,13 @@ mod unix {
     pub fn discard_prepared_local_endpoint_for(daemon_file: &Path) {
         let mut handoff = handoff_lock();
         let matches_file = match handoff.as_ref() {
-            Some(HandoffState::Prepared { daemon_file: stored, .. })
-            | Some(HandoffState::Unavailable { daemon_file: stored }) => stored == daemon_file,
+            Some(HandoffState::Prepared {
+                daemon_file: stored,
+                ..
+            })
+            | Some(HandoffState::Unavailable {
+                daemon_file: stored,
+            }) => stored == daemon_file,
             None => false,
         };
         if !matches_file {
@@ -595,9 +605,7 @@ mod unix {
                             );
                         }
                         Err(error) => {
-                            eprintln!(
-                                "vanora: cannot read local IPC peer credentials: {error}"
-                            );
+                            eprintln!("vanora: cannot read local IPC peer credentials: {error}");
                         }
                     },
                     Err(error) => {
@@ -740,14 +748,14 @@ mod unix {
 }
 
 #[cfg(unix)]
+pub(crate) use unix::local_server_for_serve;
+#[cfg(unix)]
 pub use unix::{
     PreparedUnixEndpoint, cleanup_stale_local_endpoint_for_daemon_file,
     discard_prepared_local_endpoint_for, local_endpoint_path_for_daemon_file,
     mark_local_endpoint_unavailable, prepare_and_register_for_daemon_file,
     prepare_endpoint_for_daemon_file,
 };
-#[cfg(unix)]
-pub(crate) use unix::local_server_for_serve;
 
 #[cfg(not(unix))]
 mod unsupported {
@@ -799,13 +807,13 @@ mod unsupported {
 }
 
 #[cfg(not(unix))]
+pub(crate) use unsupported::local_server_for_serve;
+#[cfg(not(unix))]
 pub use unsupported::{
     cleanup_stale_local_endpoint_for_daemon_file, discard_prepared_local_endpoint_for,
     local_endpoint_path_for_daemon_file, mark_local_endpoint_unavailable,
     prepare_and_register_for_daemon_file,
 };
-#[cfg(not(unix))]
-pub(crate) use unsupported::local_server_for_serve;
 
 #[cfg(all(test, unix))]
 mod tests {
@@ -845,7 +853,9 @@ mod tests {
     }
 
     async fn unix_http(path: &Path, request: &str) -> String {
-        let mut stream = UnixStream::connect(path).await.expect("connect unix socket");
+        let mut stream = UnixStream::connect(path)
+            .await
+            .expect("connect unix socket");
         stream
             .write_all(request.as_bytes())
             .await
@@ -874,11 +884,16 @@ mod tests {
             axum::http::header::SEC_WEBSOCKET_PROTOCOL,
             "vanora.sessions.v1".parse().unwrap(),
         );
-        let stream = UnixStream::connect(path).await.expect("connect unix socket");
+        let stream = UnixStream::connect(path)
+            .await
+            .expect("connect unix socket");
         let (websocket, response) = tokio_tungstenite::client_async(request, stream)
             .await
             .expect("websocket handshake over Unix socket");
-        assert_eq!(response.status(), axum::http::StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SWITCHING_PROTOCOLS
+        );
         websocket
     }
 
@@ -993,9 +1008,7 @@ mod tests {
         drop(directory);
     }
 
-    async fn local_channel_probe(
-        channel: Option<axum::Extension<LocalChannel>>,
-    ) -> &'static str {
+    async fn local_channel_probe(channel: Option<axum::Extension<LocalChannel>>) -> &'static str {
         match channel {
             Some(axum::Extension(channel)) if channel.is_trusted() => "trusted-unix",
             _ => "none",
@@ -1143,7 +1156,10 @@ mod tests {
             .err()
             .expect("long path must be rejected");
         assert!(error.to_string().contains("too long"), "{error:#}");
-        assert!(!long_directory.exists(), "validation happens before creating directories");
+        assert!(
+            !long_directory.exists(),
+            "validation happens before creating directories"
+        );
     }
 
     #[test]

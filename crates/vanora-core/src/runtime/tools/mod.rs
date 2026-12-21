@@ -2422,12 +2422,7 @@ async fn run_subagents(
         .get("background")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let mut resume_saved_models: Option<
-        Vec<(
-            Option<String>,
-            Option<String>,
-        )>,
-    > = None;
+    let mut resume_saved_models: Option<Vec<(Option<String>, Option<String>)>> = None;
     let (parsed, resume_request) = if invocation_input.get("resume").is_some() {
         if model_override.is_some() {
             bail!("a resumed subagent keeps its saved model");
@@ -3764,13 +3759,12 @@ fn list_subagents(input: &Value, config: &SubagentConfig) -> Result<(String, boo
         bail!("unknown subagent listing field {field:?}");
     }
 
-    let (definitions, origins, _) =
-        crate::runtime::subagents::discover_agent_catalog_with_origins(
-            &config.agent_user_dir,
-            &config.agent_project_dir,
-            scope,
-            &config.plugin_subagent_paths,
-        )?;
+    let (definitions, origins, _) = crate::runtime::subagents::discover_agent_catalog_with_origins(
+        &config.agent_user_dir,
+        &config.agent_project_dir,
+        scope,
+        &config.plugin_subagent_paths,
+    )?;
     let scope_name = match scope {
         AgentScope::User => "user",
         AgentScope::Project => "project",
@@ -3785,15 +3779,15 @@ fn list_subagents(input: &Value, config: &SubagentConfig) -> Result<(String, boo
                 "user"
             }
         });
-        let (availability, reason) =
-            if let Some(reason) = crate::runtime::subagents::definition_unavailable_reason(&definition)
-            {
-                ("unavailable", Some(reason))
-            } else if source == "project" {
-                ("needs_confirmation", Some("project_role_confirmation"))
-            } else {
-                ("available", None)
-            };
+        let (availability, reason) = if let Some(reason) =
+            crate::runtime::subagents::definition_unavailable_reason(&definition)
+        {
+            ("unavailable", Some(reason))
+        } else if source == "project" {
+            ("needs_confirmation", Some("project_role_confirmation"))
+        } else {
+            ("available", None)
+        };
         let (model, model_source) = subagent_model_display(config, &definition);
         let effective_tools = definition
             .tools

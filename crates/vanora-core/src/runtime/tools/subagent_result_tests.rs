@@ -95,19 +95,33 @@ fn result_headers_and_run_records_match_resolved_models() -> Result<()> {
     .collect::<BTreeMap<_, _>>();
     let results = ["worker", "reviewer", "planner", "explorer"]
         .into_iter()
-        .map(|agent| crate::runtime::subagent_runtime::SubagentExecutionResult {
-            agent: agent.to_owned(),
-            cwd: None,
-            result: Ok("done".to_owned()),
-        })
+        .map(
+            |agent| crate::runtime::subagent_runtime::SubagentExecutionResult {
+                agent: agent.to_owned(),
+                cwd: None,
+                result: Ok("done".to_owned()),
+            },
+        )
         .collect();
     let (output, is_error) = format_subagent_results(results, &definitions, &config);
     assert!(!is_error);
-    assert!(output.contains("1. worker [model: openai/gpt-4.1-mini (user)]"), "{output}");
-    assert!(output.contains("2. reviewer [model: parent-model (parent)]"), "{output}");
+    assert!(
+        output.contains("1. worker [model: openai/gpt-4.1-mini (user)]"),
+        "{output}"
+    );
+    assert!(
+        output.contains("2. reviewer [model: parent-model (parent)]"),
+        "{output}"
+    );
     assert!(!output.contains("__missing_role_model__"), "{output}");
-    assert!(output.contains("3. planner [model: parent-model (parent)]"), "{output}");
-    assert!(output.contains("4. explorer [model: parent-model (parent)]"), "{output}");
+    assert!(
+        output.contains("3. planner [model: parent-model (parent)]"),
+        "{output}"
+    );
+    assert!(
+        output.contains("4. explorer [model: parent-model (parent)]"),
+        "{output}"
+    );
 
     let parsed = parse_subagent_invocation(&json!({"tasks": [
         {"agent": "worker", "task": "one"},

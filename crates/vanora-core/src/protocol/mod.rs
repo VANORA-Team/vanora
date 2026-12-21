@@ -2833,5 +2833,4 @@ mod tests {
             json!(["deny", "allow_scoped_once"])
         );
     }
-
 }

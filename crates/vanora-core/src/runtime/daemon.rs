@@ -856,5 +856,4 @@ mod tests {
         let file_mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(file_mode & 0o777, 0o600, "{file_mode:o}");
     }
-
 }

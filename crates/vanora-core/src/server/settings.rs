@@ -81,11 +81,7 @@ pub(crate) async fn get_settings(
     if let Some(workspace) = workspace {
         response["workspace"] = json!(workspace.to_string_lossy());
     }
-    Ok((
-        [(header::CACHE_CONTROL, "no-store")],
-        Json(response),
-    )
-        .into_response())
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response())
 }
 
 fn merge_json_values(base: &Value, overlay: &Value) -> Value {
@@ -107,7 +103,11 @@ fn merge_json_values(base: &Value, overlay: &Value) -> Value {
     }
 }
 
-fn collect_project_sources(value: &Value, prefix: &str, sources: &mut serde_json::Map<String, Value>) {
+fn collect_project_sources(
+    value: &Value,
+    prefix: &str,
+    sources: &mut serde_json::Map<String, Value>,
+) {
     if let Some(object) = value.as_object() {
         for (key, child) in object {
             let path = if prefix.is_empty() {
@@ -292,7 +292,8 @@ mod tests {
             ThinkingSelection::Unspecified,
         );
         config.agent_user_dir = directory.path().join("user/agents");
-        let sessions = crate::server::SessionManager::new(SessionStore::project(&workspace), config);
+        let sessions =
+            crate::server::SessionManager::new(SessionStore::project(&workspace), config);
         let state = crate::server::http::lan_state_for_test(
             sessions.clone(),
             &workspace.join("grants.sqlite"),
@@ -335,5 +336,4 @@ mod tests {
         assert_eq!(value["sources"]["defaultModel"], "project");
         sessions.shutdown_workers().await.unwrap();
     }
-
 }

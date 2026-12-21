@@ -1583,11 +1583,21 @@ pub(crate) async fn test_mcp(
             .ok_or_else(|| {
                 not_found(
                     "mcp_server_not_found",
-                    format!("MCP server {name_for_lookup:?} was not found in the {} configuration", scope.as_str()),
+                    format!(
+                        "MCP server {name_for_lookup:?} was not found in the {} configuration",
+                        scope.as_str()
+                    ),
                 )
             })?;
             if let Some(object) = entry.as_object_mut() {
-                for key in ["name", "id", "scope", "workspace", "original", "expectedOriginal"] {
+                for key in [
+                    "name",
+                    "id",
+                    "scope",
+                    "workspace",
+                    "original",
+                    "expectedOriginal",
+                ] {
                     object.remove(key);
                 }
             }
@@ -1611,7 +1621,9 @@ pub(crate) async fn test_mcp(
     .await?;
     let result = crate::runtime::test_server_connection(&server, &workspace)
         .await
-        .map_err(|error| internal_error("mcp_test_failed", format!("MCP test failed: {error:#}")))?;
+        .map_err(|error| {
+            internal_error("mcp_test_failed", format!("MCP test failed: {error:#}"))
+        })?;
     let mut value = result;
     if let Some(object) = value.as_object_mut() {
         object.insert("protocolVersion".to_owned(), json!(PROTOCOL_VERSION));
@@ -2857,7 +2869,9 @@ mod tests {
                 enabled: None,
             }),
             headers.clone(),
-            Bytes::from(json!({"name":"missing","scope":"project","workspace":workspace_text}).to_string()),
+            Bytes::from(
+                json!({"name":"missing","scope":"project","workspace":workspace_text}).to_string(),
+            ),
         )
         .await
         .unwrap_err();
@@ -2866,5 +2880,4 @@ mod tests {
         assert_eq!(value["error"]["code"], "mcp_server_not_found");
         test.state.sessions.shutdown_workers().await.unwrap();
     }
-
 }

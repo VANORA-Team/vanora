@@ -285,13 +285,7 @@ pub fn discover_agents(
     project_dir: impl AsRef<Path>,
     scope: AgentScope,
 ) -> Result<Vec<SubagentDefinition>> {
-    let discovered = discover_catalog(
-        user_dir.as_ref(),
-        project_dir.as_ref(),
-        scope,
-        &[],
-        false,
-    )?;
+    let discovered = discover_catalog(user_dir.as_ref(), project_dir.as_ref(), scope, &[], false)?;
     Ok(discovered.definitions.into_values().collect())
 }
 
@@ -343,13 +337,7 @@ fn discover_catalog(
         for extra in extra_paths {
             read_extra_path_into(extra, &mut definitions, &mut origins, tolerant)?;
         }
-        read_scope_into(
-            user_dir,
-            "user",
-            &mut definitions,
-            &mut origins,
-            tolerant,
-        )?;
+        read_scope_into(user_dir, "user", &mut definitions, &mut origins, tolerant)?;
     }
 
     let mut project_definitions = BTreeMap::new();
@@ -440,8 +428,7 @@ fn list_definition_files(directory: &Path, label: &str) -> Result<Vec<PathBuf>> 
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => {
-            return Err(error)
-                .with_context(|| format!("read {label} {}", directory.display()));
+            return Err(error).with_context(|| format!("read {label} {}", directory.display()));
         }
     };
     let mut paths = entries
@@ -562,7 +549,13 @@ pub fn build_subagent_catalog_with_resolved(
         let configured = models
             .roles
             .get(&id)
-            .or_else(|| if id == "default" { models.model.as_ref() } else { None })
+            .or_else(|| {
+                if id == "default" {
+                    models.model.as_ref()
+                } else {
+                    None
+                }
+            })
             .map(|entry| entry.model.trim().to_owned())
             .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("inherit"));
         let selected = (!resolved.model.trim().is_empty()).then(|| resolved.model.clone());
@@ -572,9 +565,9 @@ pub fn build_subagent_catalog_with_resolved(
             {
                 (Some(model.clone()), source.clone(), fallback.clone())
             } else {
-                let resolved_model = selected
-                    .as_deref()
-                    .and_then(|selector| resolved_model_info(selector, parent_provider, parent_model));
+                let resolved_model = selected.as_deref().and_then(|selector| {
+                    resolved_model_info(selector, parent_provider, parent_model)
+                });
                 (
                     resolved_model,
                     resolved.source.label().to_owned(),
@@ -593,7 +586,8 @@ pub fn build_subagent_catalog_with_resolved(
         if fallback_reason.is_some()
             && resolved.source != SubagentModelSource::Parent
             && let Some(model) = &resolved_model
-            && selected.as_deref() == Some(format!("{}/{}", model.provider, model.model_id).as_str())
+            && selected.as_deref()
+                == Some(format!("{}/{}", model.provider, model.model_id).as_str())
         {
             effective_source = resolved.source.label().to_owned();
             fallback_reason = None;
@@ -671,7 +665,9 @@ fn resolved_model_info(
     if selector.is_empty() {
         return None;
     }
-    if let Some(parent_model) = parent_model.map(str::trim).filter(|model| !model.is_empty())
+    if let Some(parent_model) = parent_model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
         && selector == parent_model
     {
         return parent_provider.map(|provider| ResolvedSubagentModelInfo {
@@ -800,9 +796,8 @@ pub(crate) fn validate_definition_tools(definition: &SubagentDefinition) -> Resu
     if definition.tools.is_empty() {
         return Ok(());
     }
-    let allowed = crate::runtime::tools::normalize_tool_names(
-        definition.tools.iter().cloned().collect(),
-    );
+    let allowed =
+        crate::runtime::tools::normalize_tool_names(definition.tools.iter().cloned().collect());
     let disallowed = crate::runtime::tools::normalize_tool_names(
         definition.disallowed_tools.iter().cloned().collect(),
     );
@@ -1494,7 +1489,10 @@ mod tests {
             .expect("default");
         assert!(!default.selectable);
         assert!(default.editable);
-        assert_eq_optional(&default.resolved_model.as_ref().map(|m| m.model_id.as_str()), Some("parent-model"));
+        assert_eq_optional(
+            &default.resolved_model.as_ref().map(|m| m.model_id.as_str()),
+            Some("parent-model"),
+        );
         Ok(())
     }
 
@@ -1589,7 +1587,8 @@ mod tests {
     }
 
     #[test]
-    fn catalog_tolerates_invalid_markdown_and_plain_json_and_ignores_model_only_roles() -> Result<()> {
+    fn catalog_tolerates_invalid_markdown_and_plain_json_and_ignores_model_only_roles() -> Result<()>
+    {
         let directory = tempfile::tempdir()?;
         let user = directory.path().join("user");
         let project = directory.path().join("project");
@@ -1643,7 +1642,10 @@ mod tests {
         assert!(ids.contains(&"good"));
         assert!(ids.contains(&"planner"));
         for absent in ["broken", "incomplete", "json-role", "ghost", "plain"] {
-            assert!(!ids.contains(&absent), "{absent} must not be a role: {ids:?}");
+            assert!(
+                !ids.contains(&absent),
+                "{absent} must not be a role: {ids:?}"
+            );
         }
         let good = catalog
             .roles
@@ -1695,7 +1697,10 @@ mod tests {
             .iter()
             .map(|role| role.id.as_str())
             .collect::<Vec<_>>();
-        assert!(!ids.contains(&"project-only"), "untrusted project role loaded: {ids:?}");
+        assert!(
+            !ids.contains(&"project-only"),
+            "untrusted project role loaded: {ids:?}"
+        );
         let custom = untrusted
             .roles
             .iter()
@@ -1909,7 +1914,8 @@ mod tests {
     }
 
     #[test]
-    fn catalog_static_resolution_handles_slash_ids_and_same_provider_qualified_parent() -> Result<()> {
+    fn catalog_static_resolution_handles_slash_ids_and_same_provider_qualified_parent() -> Result<()>
+    {
         let directory = tempfile::tempdir()?;
         let user = directory.path().join("user");
         let project = directory.path().join("project");
@@ -1942,8 +1948,15 @@ mod tests {
             Some("claude-sonnet"),
             true,
         )?;
-        let worker = catalog.roles.iter().find(|role| role.id == "worker").unwrap();
-        let resolved = worker.resolved_model.as_ref().expect("cross-provider identity");
+        let worker = catalog
+            .roles
+            .iter()
+            .find(|role| role.id == "worker")
+            .unwrap();
+        let resolved = worker
+            .resolved_model
+            .as_ref()
+            .expect("cross-provider identity");
         assert_eq!(resolved.provider, "openai");
         assert_eq!(resolved.model_id, "gpt-4.1-mini");
         assert_eq!(worker.effective_source, "user");
@@ -1971,8 +1984,15 @@ mod tests {
             Some("anthropic/claude-3.5-sonnet"),
             true,
         )?;
-        let worker = catalog.roles.iter().find(|role| role.id == "worker").unwrap();
-        let resolved = worker.resolved_model.as_ref().expect("parent slash identity");
+        let worker = catalog
+            .roles
+            .iter()
+            .find(|role| role.id == "worker")
+            .unwrap();
+        let resolved = worker
+            .resolved_model
+            .as_ref()
+            .expect("parent slash identity");
         assert_eq!(resolved.provider, "openrouter");
         assert_eq!(resolved.model_id, "anthropic/claude-3.5-sonnet");
 
@@ -1997,7 +2017,11 @@ mod tests {
             None,
             true,
         )?;
-        let worker = catalog.roles.iter().find(|role| role.id == "worker").unwrap();
+        let worker = catalog
+            .roles
+            .iter()
+            .find(|role| role.id == "worker")
+            .unwrap();
         assert!(worker.resolved_model.is_none());
         assert_eq!(worker.selected_model.as_deref(), Some("bare-model"));
         Ok(())
@@ -2040,7 +2064,11 @@ mod tests {
             true,
             Some(&resolved),
         )?;
-        let worker = catalog.roles.iter().find(|role| role.id == "worker").unwrap();
+        let worker = catalog
+            .roles
+            .iter()
+            .find(|role| role.id == "worker")
+            .unwrap();
         assert_eq!(worker.effective_source, "user");
         assert_eq!(worker.fallback_reason, None);
         Ok(())
