@@ -45,12 +45,17 @@ pub struct DaemonEndpoint {
 /// A typed local transport endpoint published next to the TCP URL.
 ///
 /// Older clients ignore this list and keep using `url`; newer clients can
-/// prefer a local Unix domain socket that carries the same authenticated
-/// HTTP/WebSocket API without a loopback port or TLS.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
+/// prefer a local Unix domain socket or Windows named pipe that carries the
+/// same authenticated HTTP/WebSocket API without a loopback port or TLS.
+///
+/// Both transports share the same `Unix { path }` payload variant so existing
+/// pattern matches keep compiling. The serialized `kind` is `"unix"` for a
+/// Unix socket path and `"windowsPipe"` for a local Windows named pipe path
+/// (`\\.\pipe\...`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocalEndpoint {
-    /// A Unix domain socket serving the shared Core.
+    /// A local transport endpoint path: a Unix domain socket or a Windows
+    /// named pipe path.
     Unix { path: PathBuf },
 }
 
@@ -59,8 +64,14 @@ impl LocalEndpoint {
         Self::Unix { path: path.into() }
     }
 
+    /// A local Windows named pipe serving the shared Core.
+    pub fn windows_pipe(path: impl Into<PathBuf>) -> Self {
+        Self::Unix { path: path.into() }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::Unix { path } if is_windows_pipe_path(path) => "windowsPipe",
             Self::Unix { .. } => "unix",
         }
     }
@@ -68,6 +79,49 @@ impl LocalEndpoint {
     pub fn path(&self) -> &Path {
         match self {
             Self::Unix { path } => path,
+        }
+    }
+}
+
+fn is_windows_pipe_path(path: &Path) -> bool {
+    path.to_str().is_some_and(|path| {
+        path.get(..r"\\.\pipe\".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\.\pipe\"))
+    })
+}
+
+impl Serialize for LocalEndpoint {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct as _;
+
+        let mut state = serializer.serialize_struct("LocalEndpoint", 2)?;
+        state.serialize_field("kind", self.kind())?;
+        state.serialize_field("path", self.path())?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for LocalEndpoint {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Raw {
+            kind: String,
+            path: PathBuf,
+        }
+
+        let raw = Raw::deserialize(deserializer)?;
+        match raw.kind.as_str() {
+            "unix" | "windowsPipe" => Ok(Self::Unix { path: raw.path }),
+            other => Err(<D::Error as serde::de::Error>::unknown_variant(
+                other,
+                &["unix", "windowsPipe"],
+            )),
         }
     }
 }
@@ -839,6 +893,44 @@ mod tests {
         assert_eq!(old_client, endpoint);
         let endpoint_only = read_daemon_endpoint(&path).unwrap().unwrap();
         assert_eq!(endpoint_only, endpoint);
+    }
+
+    #[test]
+    fn discovery_files_publish_windows_pipe_local_endpoint_kind() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("daemon.json");
+        let endpoint = endpoint();
+        let pipe_path = std::path::PathBuf::from(r"\\.\pipe\Vanora.Core-v1.test");
+        write_daemon_endpoint_with_local_endpoints(
+            &path,
+            &endpoint,
+            vec![LocalEndpoint::windows_pipe(pipe_path.clone())],
+        )
+        .unwrap();
+
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            stored["localEndpoints"],
+            serde_json::json!([{
+                "kind": "windowsPipe",
+                "path": pipe_path.to_string_lossy(),
+            }])
+        );
+        let discovery = read_daemon_discovery(&path).unwrap().unwrap();
+        assert_eq!(discovery.endpoint, endpoint);
+        assert_eq!(
+            discovery.local_endpoints,
+            vec![LocalEndpoint::windows_pipe(pipe_path.clone())]
+        );
+        assert_eq!(
+            LocalEndpoint::windows_pipe(pipe_path.clone()).kind(),
+            "windowsPipe"
+        );
+        assert_eq!(
+            LocalEndpoint::windows_pipe(pipe_path.clone()).path(),
+            pipe_path
+        );
     }
 
     #[cfg(unix)]
