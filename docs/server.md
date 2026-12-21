@@ -445,6 +445,7 @@ identity headers). Responses carry `protocolVersion: 4`.
 | `POST` | `/v2/sessions` | Owner, paired | Start a session with server startup configuration. |
 | `POST` | `/v2/session-requests` | Owner, paired | Idempotently create or fork a session by `requestId`. |
 | `POST` | `/v2/sessions/import` | Owner, paired | Import a raw JSONL session export (up to 32 MiB; returns `201`). |
+| `POST` | `/v2/sessions/import-file` | Owner | Import a JSONL session export from an absolute `path` on the Core host, with no upload limit (returns `201`). |
 | `PUT` | `/v2/sessions/{session_id}/archive` | Owner, paired | Archive a session and stop its worker (`archivedAtMs`). |
 | `DELETE` | `/v2/sessions/{session_id}/archive` | Owner, paired | Restore an archived session. |
 | `GET` | `/v2/sessions/{session_id}/snapshot` | Owner, paired, matching grant | Full session state, flat `entries`, `leafId`, live activity, and `cursor`. |
@@ -531,7 +532,8 @@ source. Rust helpers: `create_session_with_request_id` and
   In remote TUI tabs, `/export [path]` downloads to the local computer (`.jsonl` uses
   `export.jsonl`), `/import <path>` uploads up to 32 MiB (`409` on
   existing/reserved/archived/deleted ID, `400` malformed, `413` oversized;
-  recorded `cwd` must exist on the Core host), and [`/share`](session-sharing.md)
+  recorded `cwd` must exist on the Core host; a tab on this computer's Core
+  has it read the file instead, with no size limit), and [`/share`](session-sharing.md)
   uploads a snapshot using Core owner access and your local Vanora sign-in.
 - **Archive:** `PUT …/archive` persists `archivedAtMs`, closes WebSockets,
   cancels active work, and discards queued input (idempotent). Archived sessions

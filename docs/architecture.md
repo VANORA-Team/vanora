@@ -34,14 +34,17 @@ fails instead of falling back.
 
 Every launch uses the shared Core. Options that would configure a whole Core
 (`--api`, `--api-key`, `--base-url`, `--google-cloud-project`,
-`--google-cloud-location`, `--provider` without `--model`, `--models`,
-`--permission-mode`, `--plugin`, `--no-plugins` and `--trust-project`) travel
-with each conversation the terminal opens, and the shared Core configures that
-conversation from them the way a private Core would configure itself. Options
-a Core can change in a running conversation (`--provider` with `--model`,
-`--thinking`, `--permissions`, `--sandbox-mode`, `--approval-policy`,
-`--auto-review`) are applied to it after it opens. Neither kind applies to
-conversations the terminal resumes. If the shared Core cannot be started or
+`--google-cloud-location`, `--provider` without `--model`, `--model` without
+`--provider`, `--models`, `--permission-mode`, `--plugin`, `--no-plugins` and
+`--trust-project`, and the terminal's `VANORA_PROVIDER` and `VANORA_API_KEY`)
+travel with each conversation the terminal opens, and the shared Core
+configures that conversation from them the way a private Core would configure
+itself. Options a Core can change in a running conversation (`--provider` with
+`--model`, `--thinking`, `--permissions`, `--sandbox-mode`,
+`--approval-policy`, `--auto-review`) are applied to it after it opens.
+Neither kind applies to conversations the terminal resumes, except that
+`--tool-dir` reopens a resumed conversation in that folder. If the shared Core
+cannot be started or
 reached, or runs another version of Vanora (as after an upgrade), the terminal
 runs a private Core with a notice; `vanora daemon stop` lets the next terminal
 start a shared Core of its own version.
