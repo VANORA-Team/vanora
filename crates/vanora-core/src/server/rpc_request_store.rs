@@ -454,7 +454,16 @@ impl SessionArchives {
         }
     }
 
-    fn with_connection<T>(&self, read: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
+    /// Runs `use_database` on the archive database, opening it on first use.
+    ///
+    /// Only archiving creates the database. Until then it reads as holding
+    /// no archive marks, so looking a session up never creates the user's
+    /// state directory, which may be one a caller expects to stay missing.
+    fn with_connection<T>(
+        &self,
+        create: bool,
+        use_database: impl FnOnce(&mut Connection) -> Result<T>,
+    ) -> Result<Option<T>> {
         let mut connection = self.connection.lock().map_err(|error| {
             anyhow::anyhow!(
                 "session archive database mutex poisoned for {}: {error}",
@@ -462,15 +471,18 @@ impl SessionArchives {
             )
         })?;
         if connection.is_none() {
+            if !create && !self.database_path.try_exists()? {
+                return Ok(None);
+            }
             *connection = Some(state::open(&self.database_path)?);
         }
-        read(connection.as_mut().expect("the connection was just opened"))
+        use_database(connection.as_mut().expect("the connection was just opened")).map(Some)
     }
 
     /// Archive a session and return its original archive time on retries.
     pub(super) fn archive_session(&self, session_id: SessionId) -> Result<u64> {
         let session_id = session_id.to_string();
-        self.with_connection(|connection| {
+        self.with_connection(true, |connection| {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             transaction.execute(
@@ -486,22 +498,24 @@ impl SessionArchives {
             transaction.commit()?;
             Ok(archived_at)
         })
+        .map(|archived_at| archived_at.expect("archiving opens the database"))
     }
 
     /// Restore a session to the active catalog.
     pub(super) fn restore_session(&self, session_id: SessionId) -> Result<()> {
-        self.with_connection(|connection| {
+        self.with_connection(false, |connection| {
             connection.execute(
                 "DELETE FROM session_archives WHERE session_id = ?1",
                 params![session_id.to_string()],
             )?;
             Ok(())
-        })
+        })?;
+        Ok(())
     }
 
     /// Read the archive marker for one session.
     pub(super) fn archived_at(&self, session_id: SessionId) -> Result<Option<u64>> {
-        self.with_connection(|connection| {
+        self.with_connection(false, |connection| {
             Ok(connection
                 .prepare_cached(
                     "SELECT archived_at_ms FROM session_archives WHERE session_id = ?1",
@@ -509,11 +523,12 @@ impl SessionArchives {
                 .query_row(params![session_id.to_string()], |row| row.get(0))
                 .optional()?)
         })
+        .map(Option::flatten)
     }
 
     /// Load the archived sessions and their timestamps for catalog filtering.
     pub(super) fn archived_sessions(&self) -> Result<HashMap<SessionId, u64>> {
-        self.with_connection(|connection| {
+        self.with_connection(false, |connection| {
             let mut statement =
                 connection.prepare("SELECT session_id, archived_at_ms FROM session_archives")?;
             let rows =
@@ -525,6 +540,7 @@ impl SessionArchives {
             })
             .collect()
         })
+        .map(Option::unwrap_or_default)
     }
 }
 

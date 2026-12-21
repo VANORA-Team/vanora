@@ -478,8 +478,12 @@ impl TestServer {
                 .build()
                 .expect("build server runtime")
                 .block_on(async move {
-                    let config =
+                    let mut config =
                         test_config(&workspace, "chat-latest", ThinkingSelection::Unspecified);
+                    // The user's Vanora directory, which keeps the archive
+                    // marks, lies outside the conversation's folder, which
+                    // may be missing.
+                    config.agent_user_dir = project.join(".vanora/agents");
                     let sessions = SessionManager::new(SessionStore::project(&project), config);
                     let durable =
                         DurableManager::open(project.join("durable.sqlite")).expect("open Durable");
