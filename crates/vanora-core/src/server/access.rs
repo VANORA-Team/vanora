@@ -335,6 +335,8 @@ pub(crate) fn authorize_rpc_input(
             RpcCommand::ExportHtml { .. }
                 | RpcCommand::Checkpoint { .. }
                 | RpcCommand::EnableTerminalTools { .. }
+                | RpcCommand::RegisterLocalPlugin { .. }
+                | RpcCommand::UnregisterLocalPlugin { .. }
         )
     ) {
         // The first two can write files on the Core host, and the last gives
@@ -396,6 +398,8 @@ pub(crate) fn authorize_rpc_input(
     if matches!(
         command,
         RpcCommand::ExportHtml { .. }
+            | RpcCommand::RegisterLocalPlugin { .. }
+            | RpcCommand::UnregisterLocalPlugin { .. }
             | RpcCommand::GetTeam { .. }
             | RpcCommand::JoinTeam { .. }
             | RpcCommand::LeaveTeam { .. }
@@ -519,7 +523,9 @@ pub(crate) fn authorize_rpc_input(
             | RpcCommand::SwitchSession { .. }
             // Owner-only above; listed here so the grant arms stay exhaustive.
             | RpcCommand::Checkpoint { .. }
-            | RpcCommand::EnableTerminalTools { .. } => RpcAccess::Forbidden,
+            | RpcCommand::EnableTerminalTools { .. }
+            | RpcCommand::RegisterLocalPlugin { .. }
+            | RpcCommand::UnregisterLocalPlugin { .. } => RpcAccess::Forbidden,
         },
     })
 }

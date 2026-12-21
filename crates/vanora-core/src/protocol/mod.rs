@@ -223,6 +223,10 @@ pub const COMMAND_GET_SESSION_STATS: &str = "get_session_stats";
 pub const COMMAND_GET_COMMANDS: &str = "get_commands";
 /// Reload a session's workspace catalogs and context instructions.
 pub const COMMAND_RELOAD_WORKSPACE_RESOURCES: &str = "reload_workspace_resources";
+/// Register an owner-supplied local plugin directory with one live session.
+pub const COMMAND_REGISTER_LOCAL_PLUGIN: &str = "register_local_plugin";
+/// Revoke an owner-supplied local plugin directory from one live session.
+pub const COMMAND_UNREGISTER_LOCAL_PLUGIN: &str = "unregister_local_plugin";
 /// Session workspace resources have been refreshed.
 pub const EVENT_WORKSPACE_RESOURCES_RELOADED: &str = "workspace_resources_reloaded";
 /// Connected session participants changed.
@@ -751,6 +755,18 @@ pub enum RpcCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
     },
+    RegisterLocalPlugin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(rename = "pluginPath")]
+        plugin_path: String,
+    },
+    UnregisterLocalPlugin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(rename = "pluginPath")]
+        plugin_path: String,
+    },
 }
 
 /// Updated command metadata and context status after a workspace resource reload.
@@ -830,7 +846,9 @@ impl RpcCommand {
             | Self::GetLastAssistantText { id }
             | Self::GetSessionStats { id }
             | Self::GetCommands { id }
-            | Self::ReloadWorkspaceResources { id } => id.as_deref(),
+            | Self::ReloadWorkspaceResources { id }
+            | Self::RegisterLocalPlugin { id, .. }
+            | Self::UnregisterLocalPlugin { id, .. } => id.as_deref(),
         }
     }
 }

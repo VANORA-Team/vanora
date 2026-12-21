@@ -472,6 +472,11 @@ pub async fn serve_inner(
             post(crate::server::commands::execute_command),
         )
         .route(
+            "/v2/sessions/{session_id}/local-plugin",
+            put(crate::server::local_plugin::register)
+                .delete(crate::server::local_plugin::unregister),
+        )
+        .route(
             "/v2/settings",
             get(crate::server::settings::get_settings)
                 .patch(crate::server::settings::patch_settings),

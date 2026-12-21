@@ -92,6 +92,8 @@ rpc_command_names! {
     GetSessionStats => COMMAND_GET_SESSION_STATS,
     GetCommands => COMMAND_GET_COMMANDS,
     ReloadWorkspaceResources => COMMAND_RELOAD_WORKSPACE_RESOURCES,
+    RegisterLocalPlugin => COMMAND_REGISTER_LOCAL_PLUGIN,
+    UnregisterLocalPlugin => COMMAND_UNREGISTER_LOCAL_PLUGIN,
 }
 
 /// The `type` of an [`crate::protocol::InteractionResponseMessage`] record.

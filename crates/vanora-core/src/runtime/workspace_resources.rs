@@ -230,6 +230,35 @@ impl AgentSession {
         self.reload_prompt_resources(catalogs.prompt_templates, catalogs.skills)
     }
 
+    /// Register one owner-supplied local plugin directory with this live
+    /// session and reload the workspace plugin catalog while idle.
+    pub async fn register_local_plugin(&mut self, plugin_path: PathBuf) -> Result<()> {
+        let options = self
+            .workspace_resource_options
+            .as_mut()
+            .context("workspace resource discovery is unavailable for this session")?;
+        let cli_plugins = options.cli_plugins.get_or_insert_with(Vec::new);
+        if !cli_plugins.iter().any(|path| path == &plugin_path) {
+            cli_plugins.push(plugin_path);
+        }
+        self.reload_workspace_resources().await?;
+        Ok(())
+    }
+
+    /// Revoke a previously registered local plugin directory and reload the
+    /// workspace plugin catalog while idle.
+    pub async fn unregister_local_plugin(&mut self, plugin_path: &Path) -> Result<()> {
+        let options = self
+            .workspace_resource_options
+            .as_mut()
+            .context("workspace resource discovery is unavailable for this session")?;
+        if let Some(cli_plugins) = options.cli_plugins.as_mut() {
+            cli_plugins.retain(|path| path != plugin_path);
+        }
+        self.reload_workspace_resources().await?;
+        Ok(())
+    }
+
     /// Replace the prompt catalogs and refresh the system prompt as one idle
     /// worker operation. Returns whether contextual instructions changed.
     pub fn reload_prompt_resources(

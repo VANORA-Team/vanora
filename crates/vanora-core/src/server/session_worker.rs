@@ -1563,6 +1563,48 @@ async fn handle_idle_command(
             }
             Ok(Some(RpcOutputRecord::Response(response)))
         }
+        RpcCommand::RegisterLocalPlugin { id, plugin_path } => {
+            let path = std::path::PathBuf::from(&plugin_path);
+            let response = match agent.register_local_plugin(path).await {
+                Ok(()) => {
+                    let _ = events.publish(RpcOutputRecord::Event(json!({
+                        "type": crate::protocol::EVENT_WORKSPACE_RESOURCES_RELOADED,
+                    })));
+                    success(
+                        id,
+                        crate::protocol::COMMAND_REGISTER_LOCAL_PLUGIN,
+                        Some(json!({"pluginPath": plugin_path, "registered": true})),
+                    )
+                }
+                Err(error) => failure(
+                    id,
+                    crate::protocol::COMMAND_REGISTER_LOCAL_PLUGIN,
+                    format!("{error:#}"),
+                ),
+            };
+            Ok(Some(response))
+        }
+        RpcCommand::UnregisterLocalPlugin { id, plugin_path } => {
+            let path = std::path::PathBuf::from(&plugin_path);
+            let response = match agent.unregister_local_plugin(&path).await {
+                Ok(()) => {
+                    let _ = events.publish(RpcOutputRecord::Event(json!({
+                        "type": crate::protocol::EVENT_WORKSPACE_RESOURCES_RELOADED,
+                    })));
+                    success(
+                        id,
+                        crate::protocol::COMMAND_UNREGISTER_LOCAL_PLUGIN,
+                        Some(json!({"pluginPath": plugin_path, "registered": false})),
+                    )
+                }
+                Err(error) => failure(
+                    id,
+                    crate::protocol::COMMAND_UNREGISTER_LOCAL_PLUGIN,
+                    format!("{error:#}"),
+                ),
+            };
+            Ok(Some(response))
+        }
         command if is_session_preference_request(&command) => Ok(Some(RpcOutputRecord::Response(
             session_preference_response(&command, agent)
                 .expect("matched session preference command"),
@@ -2609,6 +2651,18 @@ async fn handle_running_command(params: HandleRunningCommandParams<'_>) {
             id,
             crate::protocol::COMMAND_RELOAD_WORKSPACE_RESOURCES,
             "workspace resource reload requires an idle session",
+        ),
+        RpcCommand::RegisterLocalPlugin { id, .. } => send_failure(
+            response,
+            id,
+            crate::protocol::COMMAND_REGISTER_LOCAL_PLUGIN,
+            "local plugin registration requires an idle session",
+        ),
+        RpcCommand::UnregisterLocalPlugin { id, .. } => send_failure(
+            response,
+            id,
+            crate::protocol::COMMAND_UNREGISTER_LOCAL_PLUGIN,
+            "local plugin removal requires an idle session",
         ),
         RpcCommand::Bash {
             id,
