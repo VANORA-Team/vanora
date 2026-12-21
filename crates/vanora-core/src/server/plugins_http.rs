@@ -671,6 +671,7 @@ fn plugin_error_response(error: PluginError) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::plugins::read_plugins_lock;
     use crate::runtime::{SessionStore, ThinkingSelection};
     use crate::server::SessionManager;
     use axum::body::to_bytes;
@@ -1660,6 +1661,239 @@ mod tests {
         let trusted = crate::runtime::plugins::trusted_plugin_hashes(&settings_path)
             .expect("read trusted hashes");
         assert!(!trusted.contains_key("project-http"));
+
+        server.abort();
+        let _ = server.await;
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
+    }
+
+    #[tokio::test]
+    async fn enable_disable_routes_persist_scoped_lock_updates_and_report_missing_plugins() {
+        let test = package_test_state().await;
+        let state = test.state.clone();
+        let (base, server) = start_http_server(state.clone()).await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("HTTP client");
+        let owner = state.owner_token.to_string();
+        let user_dir = state.sessions.user_config_dir().to_path_buf();
+        let workspace = test.workspace.canonicalize().expect("canonical workspace");
+        let workspace_text = workspace.to_string_lossy().into_owned();
+        let project_lock_dir = workspace.join(".vanora");
+
+        let global_source = test.workspace.join("source-global-toggle-http");
+        write_test_plugin(
+            &global_source,
+            "global-toggle-http",
+            "0.1.0",
+            json!({"tools": []}),
+        );
+        let response = client
+            .post(format!("{base}/v2/plugins/install"))
+            .bearer_auth(&owner)
+            .json(&json!({"source": global_source.to_string_lossy()}))
+            .send()
+            .await
+            .expect("install global plugin");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        assert!(
+            read_plugins_lock(&user_dir)
+                .expect("read global lock")
+                .plugins
+                .get("global-toggle-http")
+                .expect("global lock entry")
+                .enabled
+        );
+
+        let response = client
+            .post(format!("{base}/v2/plugins/global-toggle-http/disable"))
+            .bearer_auth(&owner)
+            .json(&json!({"scope": "global"}))
+            .send()
+            .await
+            .expect("disable global plugin");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let disabled: serde_json::Value = response.json().await.expect("disable JSON");
+        assert_eq!(disabled["id"], "global-toggle-http");
+        assert_eq!(disabled["enabled"], false);
+        assert_eq!(disabled["plugin"]["enabled"], false);
+        assert!(
+            !read_plugins_lock(&user_dir)
+                .expect("read global lock")
+                .plugins
+                .get("global-toggle-http")
+                .expect("global lock entry")
+                .enabled
+        );
+
+        let response = client
+            .post(format!("{base}/v2/plugins/global-toggle-http/enable"))
+            .bearer_auth(&owner)
+            .json(&json!({"scope": "global"}))
+            .send()
+            .await
+            .expect("enable global plugin");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let enabled: serde_json::Value = response.json().await.expect("enable JSON");
+        assert_eq!(enabled["id"], "global-toggle-http");
+        assert_eq!(enabled["enabled"], true);
+        assert_eq!(enabled["plugin"]["enabled"], true);
+        assert!(
+            read_plugins_lock(&user_dir)
+                .expect("read global lock")
+                .plugins
+                .get("global-toggle-http")
+                .expect("global lock entry")
+                .enabled
+        );
+
+        let project_source = test.workspace.join("source-project-toggle-http");
+        write_test_plugin(
+            &project_source,
+            "project-toggle-http",
+            "0.1.0",
+            json!({"tools": []}),
+        );
+        let response = client
+            .post(format!("{base}/v2/plugins/install"))
+            .bearer_auth(&owner)
+            .json(&json!({
+                "source": project_source.to_string_lossy(),
+                "scope": "project",
+                "workspace": workspace_text
+            }))
+            .send()
+            .await
+            .expect("install project plugin");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        assert!(
+            read_plugins_lock(&project_lock_dir)
+                .expect("read project lock")
+                .plugins
+                .get("project-toggle-http")
+                .expect("project lock entry")
+                .enabled
+        );
+
+        let response = client
+            .post(format!("{base}/v2/plugins/project-toggle-http/disable"))
+            .bearer_auth(&owner)
+            .json(&json!({"scope": "project", "workspace": workspace_text}))
+            .send()
+            .await
+            .expect("disable project plugin");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let disabled: serde_json::Value = response.json().await.expect("project disable JSON");
+        assert_eq!(disabled["id"], "project-toggle-http");
+        assert_eq!(disabled["enabled"], false);
+        assert_eq!(disabled["plugin"]["enabled"], false);
+        assert!(
+            !read_plugins_lock(&project_lock_dir)
+                .expect("read project lock")
+                .plugins
+                .get("project-toggle-http")
+                .expect("project lock entry")
+                .enabled
+        );
+        assert!(
+            read_plugins_lock(&user_dir)
+                .expect("read global lock")
+                .plugins
+                .get("global-toggle-http")
+                .expect("global lock entry")
+                .enabled,
+            "project disable must not change global lock"
+        );
+        assert!(
+            !read_plugins_lock(&user_dir)
+                .expect("read global lock")
+                .plugins
+                .contains_key("project-toggle-http")
+        );
+
+        let response = client
+            .post(format!("{base}/v2/plugins/project-toggle-http/enable"))
+            .bearer_auth(&owner)
+            .json(&json!({"scope": "project", "workspace": workspace_text}))
+            .send()
+            .await
+            .expect("enable project plugin");
+        assert_eq!(response.status().as_u16(), StatusCode::OK.as_u16());
+        let enabled: serde_json::Value = response.json().await.expect("project enable JSON");
+        assert_eq!(enabled["id"], "project-toggle-http");
+        assert_eq!(enabled["enabled"], true);
+        assert!(
+            read_plugins_lock(&project_lock_dir)
+                .expect("read project lock")
+                .plugins
+                .get("project-toggle-http")
+                .expect("project lock entry")
+                .enabled
+        );
+
+        let response = client
+            .post(format!("{base}/v2/plugins/missing-toggle/enable"))
+            .bearer_auth(&owner)
+            .json(&json!({}))
+            .send()
+            .await
+            .expect("enable missing global plugin");
+        assert_http_error(response, StatusCode::NOT_FOUND, "plugin_not_found").await;
+
+        let response = client
+            .post(format!("{base}/v2/plugins/missing-toggle/disable"))
+            .bearer_auth(&owner)
+            .json(&json!({"scope": "project", "workspace": workspace_text}))
+            .send()
+            .await
+            .expect("disable missing project plugin");
+        assert_http_error(response, StatusCode::NOT_FOUND, "plugin_not_found").await;
+
+        let response = client
+            .post(format!("{base}/v2/plugins/global-toggle-http/disable"))
+            .bearer_auth(&owner)
+            .json(&json!({"scope": "project", "workspace": workspace_text}))
+            .send()
+            .await
+            .expect("disable global plugin in project scope");
+        assert_http_error(response, StatusCode::NOT_FOUND, "plugin_not_found").await;
+        assert!(
+            read_plugins_lock(&user_dir)
+                .expect("read global lock")
+                .plugins
+                .get("global-toggle-http")
+                .expect("global lock entry")
+                .enabled,
+            "missing scoped plugin must not change the global lock"
+        );
+
+        let response = client
+            .post(format!("{base}/v2/plugins/global-toggle-http/disable"))
+            .bearer_auth(&owner)
+            .json(&json!({"scope": "project", "workspace": "relative/workspace"}))
+            .send()
+            .await
+            .expect("disable with relative workspace");
+        assert_http_error(
+            response,
+            StatusCode::BAD_REQUEST,
+            "plugin_workspace_invalid",
+        )
+        .await;
+        assert!(
+            read_plugins_lock(&user_dir)
+                .expect("read global lock")
+                .plugins
+                .get("global-toggle-http")
+                .expect("global lock entry")
+                .enabled,
+            "invalid workspace must not change the global lock"
+        );
 
         server.abort();
         let _ = server.await;

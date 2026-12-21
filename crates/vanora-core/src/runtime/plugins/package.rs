@@ -1671,6 +1671,277 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn set_plugin_package_enabled_persists_lock_state_per_scope() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        let user_dir = temp.path().join("user");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::create_dir_all(&user_dir).expect("create user dir");
+        let project_lock_dir = workspace
+            .canonicalize()
+            .expect("canonical workspace")
+            .join(".vanora");
+
+        let global_source = temp.path().join("source-global-toggle");
+        write_plugin_dir(
+            &global_source,
+            "scoped-toggle",
+            "0.1.0",
+            json!({"tools": []}),
+        );
+        let installed = install_plugin_package(
+            &global_source.to_string_lossy(),
+            PluginScope::Global,
+            &workspace,
+            &user_dir,
+            false,
+        )
+        .await
+        .expect("install global plugin");
+        assert!(installed.enabled);
+        let initial_global = read_plugins_lock(&user_dir)
+            .expect("read global lock")
+            .plugins
+            .remove("scoped-toggle")
+            .expect("global lock entry");
+        assert!(initial_global.enabled);
+
+        let error = set_plugin_package_enabled(
+            "scoped-toggle",
+            PluginScope::Project,
+            &workspace,
+            &user_dir,
+            false,
+        )
+        .await
+        .expect_err("global-only plugin must be missing from project scope");
+        match error {
+            PluginPackageError::PluginNotFound(message) => {
+                assert!(message.contains("project"), "unexpected message: {message}");
+            }
+            other => panic!("unexpected error: {other}"),
+        }
+        assert!(
+            read_plugins_lock(&user_dir)
+                .expect("read global lock")
+                .plugins
+                .get("scoped-toggle")
+                .expect("global lock entry")
+                .enabled
+        );
+
+        set_plugin_package_enabled(
+            "scoped-toggle",
+            PluginScope::Global,
+            &workspace,
+            &user_dir,
+            false,
+        )
+        .await
+        .expect("disable global plugin");
+        let raw_global_lock =
+            fs::read_to_string(user_dir.join("plugins.lock")).expect("read raw global lock");
+        let raw_global_lock: Value =
+            serde_json::from_str(&raw_global_lock).expect("parse raw global lock");
+        assert_eq!(
+            raw_global_lock["plugins"]["scoped-toggle"]["enabled"],
+            false
+        );
+        let disabled_global = read_plugins_lock(&user_dir)
+            .expect("read global lock")
+            .plugins
+            .remove("scoped-toggle")
+            .expect("global lock entry");
+        assert!(!disabled_global.enabled);
+        assert_eq!(disabled_global.version, initial_global.version);
+        assert_eq!(disabled_global.source, initial_global.source);
+        assert_eq!(disabled_global.sha256, initial_global.sha256);
+        assert_eq!(
+            disabled_global.approved_permissions_hash,
+            initial_global.approved_permissions_hash
+        );
+        set_plugin_package_enabled(
+            "scoped-toggle",
+            PluginScope::Global,
+            &workspace,
+            &user_dir,
+            true,
+        )
+        .await
+        .expect("re-enable global plugin");
+        assert!(
+            read_plugins_lock(&user_dir)
+                .expect("read global lock")
+                .plugins
+                .get("scoped-toggle")
+                .expect("global lock entry")
+                .enabled
+        );
+
+        let project_source = temp.path().join("source-project-toggle");
+        write_plugin_dir(
+            &project_source,
+            "scoped-toggle",
+            "0.2.0",
+            json!({"tools": []}),
+        );
+        let project = install_plugin_package(
+            &project_source.to_string_lossy(),
+            PluginScope::Project,
+            &workspace,
+            &user_dir,
+            false,
+        )
+        .await
+        .expect("install project plugin");
+        assert!(project.enabled);
+        let initial_project = read_plugins_lock(&project_lock_dir)
+            .expect("read project lock")
+            .plugins
+            .remove("scoped-toggle")
+            .expect("project lock entry");
+        assert!(initial_project.enabled);
+
+        set_plugin_package_enabled(
+            "scoped-toggle",
+            PluginScope::Project,
+            &workspace,
+            &user_dir,
+            false,
+        )
+        .await
+        .expect("disable project plugin");
+        let raw_project_lock = fs::read_to_string(project_lock_dir.join("plugins.lock"))
+            .expect("read raw project lock");
+        let raw_project_lock: Value =
+            serde_json::from_str(&raw_project_lock).expect("parse raw project lock");
+        assert_eq!(
+            raw_project_lock["plugins"]["scoped-toggle"]["enabled"],
+            false
+        );
+        let disabled_project = read_plugins_lock(&project_lock_dir)
+            .expect("read project lock")
+            .plugins
+            .remove("scoped-toggle")
+            .expect("project lock entry");
+        assert!(!disabled_project.enabled);
+        assert_eq!(disabled_project.version, initial_project.version);
+        assert_eq!(disabled_project.source, initial_project.source);
+        assert_eq!(disabled_project.sha256, initial_project.sha256);
+        assert_eq!(
+            disabled_project.approved_permissions_hash,
+            initial_project.approved_permissions_hash
+        );
+        assert!(
+            read_plugins_lock(&user_dir)
+                .expect("read global lock")
+                .plugins
+                .get("scoped-toggle")
+                .expect("global lock entry")
+                .enabled,
+            "project toggle must not change global lock"
+        );
+        let trusted =
+            trusted_plugin_hashes(&user_dir.join("settings.json")).expect("read trusted hashes");
+        assert_eq!(trusted.get("scoped-toggle"), Some(&project.sha256));
+
+        set_plugin_package_enabled(
+            "scoped-toggle",
+            PluginScope::Project,
+            &workspace,
+            &user_dir,
+            true,
+        )
+        .await
+        .expect("re-enable project plugin");
+        assert!(
+            read_plugins_lock(&project_lock_dir)
+                .expect("read project lock")
+                .plugins
+                .get("scoped-toggle")
+                .expect("project lock entry")
+                .enabled
+        );
+
+        set_plugin_package_enabled(
+            "scoped-toggle",
+            PluginScope::Global,
+            &workspace,
+            &user_dir,
+            false,
+        )
+        .await
+        .expect("disable global plugin again");
+        assert!(
+            !read_plugins_lock(&user_dir)
+                .expect("read global lock")
+                .plugins
+                .get("scoped-toggle")
+                .expect("global lock entry")
+                .enabled
+        );
+        assert!(
+            read_plugins_lock(&project_lock_dir)
+                .expect("read project lock")
+                .plugins
+                .get("scoped-toggle")
+                .expect("project lock entry")
+                .enabled,
+            "global toggle must not change project lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_plugin_package_enabled_reports_missing_plugin_and_invalid_id() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let workspace = temp.path().join("workspace");
+        let user_dir = temp.path().join("user");
+        fs::create_dir_all(&workspace).expect("create workspace");
+        fs::create_dir_all(&user_dir).expect("create user dir");
+        let project_lock_dir = workspace
+            .canonicalize()
+            .expect("canonical workspace")
+            .join(".vanora");
+
+        for (scope, label, lock_dir) in [
+            (PluginScope::Global, "global", user_dir.as_path()),
+            (PluginScope::Project, "project", project_lock_dir.as_path()),
+        ] {
+            let error =
+                set_plugin_package_enabled("missing-toggle", scope, &workspace, &user_dir, false)
+                    .await
+                    .expect_err("missing plugin must fail");
+            match error {
+                PluginPackageError::PluginNotFound(message) => {
+                    assert!(
+                        message.contains("missing-toggle"),
+                        "unexpected message: {message}"
+                    );
+                    assert!(message.contains(label), "unexpected message: {message}");
+                }
+                other => panic!("unexpected error: {other}"),
+            }
+            assert!(
+                !read_plugins_lock(lock_dir)
+                    .expect("read lock")
+                    .plugins
+                    .contains_key("missing-toggle")
+            );
+        }
+        assert!(!user_dir.join("plugins.lock").exists());
+        assert!(!project_lock_dir.join("plugins.lock").exists());
+
+        let error =
+            set_plugin_package_enabled("../bad", PluginScope::Global, &workspace, &user_dir, false)
+                .await
+                .expect_err("invalid plugin id must fail");
+        assert!(
+            matches!(error, PluginPackageError::InvalidPluginId(_)),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test]
     async fn url_fetch_accepts_loopback_and_rejects_plain_http_remote() {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("workspace");
