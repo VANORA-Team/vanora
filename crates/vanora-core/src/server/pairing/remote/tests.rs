@@ -10,6 +10,7 @@ use crate::{
 use axum_server::tls_rustls::RustlsConfig;
 use std::process::Stdio;
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     time::{sleep, timeout},
 };
@@ -544,5 +545,43 @@ async fn oauth_relay_first_contact_live_shutdown_pending_shutdown_and_resume() -
     assert!(owner.access().await.is_err());
     child.kill().await?;
     introspection.abort();
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn trusted_local_ipc_channel_bypasses_remote_only_route_gate() -> Result<()> {
+    let core = Core::start().await?;
+    let daemon_file = core.dir.path().join("run").join("daemon.json");
+    std::fs::create_dir_all(daemon_file.parent().unwrap())?;
+    let endpoint_path = crate::server::ipc::prepare_and_register_for_daemon_file(&daemon_file)?;
+    let state = core.state.clone();
+    let app = Router::new()
+        .route(
+            "/v2/im",
+            get(|| async { Json(serde_json::json!({"ok": true})) }),
+        )
+        .layer(middleware::from_fn_with_state(state.clone(), admission))
+        .with_state(state);
+    let local = crate::server::ipc::local_server_for_serve(
+        &core.dir.path().join("grants.sqlite"),
+        true,
+        app,
+    )
+    .expect("local IPC server");
+    let mut stream = tokio::net::UnixStream::connect(&endpoint_path).await?;
+    stream
+        .write_all(b"GET /v2/im HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await?;
+    let response = String::from_utf8_lossy(&response);
+    assert!(
+        response.contains("200 OK"),
+        "trusted local IPC request was rejected by remote admission: {response}"
+    );
+    assert!(response.contains("\"ok\":true"), "{response}");
+    local.shutdown().await;
+    let _ = std::fs::remove_file(&daemon_file);
     Ok(())
 }
