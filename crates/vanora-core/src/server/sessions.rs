@@ -1167,6 +1167,10 @@ impl SessionManager {
             .join("settings.json")
     }
 
+    pub(crate) fn user_config_dir(&self) -> &Path {
+        &self.workspace_resource_options.user_config_dir
+    }
+
     pub(crate) fn default_workspace(&self) -> &Path {
         &self.config.tool_dir
     }

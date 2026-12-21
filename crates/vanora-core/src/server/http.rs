@@ -108,7 +108,7 @@ pub(crate) fn session_http_error_response(
 
 #[derive(Clone)]
 pub(crate) struct ServerState {
-    im: Option<Arc<crate::im::managed::ManagedIm>>,
+    pub(crate) im: Option<Arc<crate::im::managed::ManagedIm>>,
     pub(crate) sessions: SessionManager,
     pub(crate) host_tasks: crate::server::host_tasks::HostTasks,
     pub(crate) durable: Option<DurableManager>,
@@ -433,6 +433,47 @@ pub async fn serve_inner(
             get(crate::server::host_capacity::capacity),
         )
         .route("/v2/models", get(list_models))
+        .route("/v2/tools", get(crate::server::admin::get_tools))
+        .route(
+            "/v2/permissions",
+            get(crate::server::admin::get_permissions)
+                .post(crate::server::admin::add_permission)
+                .delete(crate::server::admin::delete_permission),
+        )
+        .route(
+            "/v2/mcp",
+            get(crate::server::admin::get_mcp)
+                .post(crate::server::admin::upsert_mcp)
+                .patch(crate::server::admin::upsert_mcp),
+        )
+        .route("/v2/mcp/{name}", delete(crate::server::admin::delete_mcp))
+        .route(
+            "/v2/mcp/{name}/toggle",
+            post(crate::server::admin::toggle_mcp),
+        )
+        .route(
+            "/v2/models/custom",
+            get(crate::server::admin::get_custom_models)
+                .post(crate::server::admin::save_custom_model)
+                .put(crate::server::admin::save_custom_model),
+        )
+        .route(
+            "/v2/models/custom/{id}",
+            delete(crate::server::admin::delete_custom_model),
+        )
+        .route(
+            "/v2/capabilities",
+            get(crate::server::capabilities::capabilities),
+        )
+        .route(
+            "/v2/settings",
+            get(crate::server::settings::get_settings)
+                .patch(crate::server::settings::patch_settings),
+        )
+        .route(
+            "/v2/subagents",
+            get(crate::server::subagents::get_subagents),
+        )
         .route("/v2/access", get(access_info))
         .route(
             "/v2/provider-auth/ws",
@@ -449,7 +490,7 @@ pub async fn serve_inner(
         .route(
             "/v2/workspaces/sessions",
             get(crate::server::workspace::list_sessions)
-                .post(crate::server::workspace::create_session),
+                .post(crate::server::workspace::create_session_request),
         )
         .route(
             "/v2/sessions/{session_id}/workspace",
@@ -1206,11 +1247,13 @@ pub(crate) fn parse_session_id(raw_session_id: &str) -> Result<SessionId, Status
     SessionId::from_str(raw_session_id).map_err(|_| StatusCode::NOT_FOUND)
 }
 
+#[derive(Debug)]
 pub(crate) enum SessionHttpError {
     InvalidSessionId,
     EntryNotFound,
     ProjectPluginTrustChanged,
     NoVerifiedPluginSignatures,
+    RequestIdConflict,
     Status(StatusCode),
     Access(SessionAccessError),
 }
@@ -1246,6 +1289,12 @@ impl IntoResponse for SessionHttpError {
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "no_verified_plugin_signatures",
                 &crate::runtime::plugins::NoVerifiedPluginSignatures.to_string(),
+                false,
+            ),
+            Self::RequestIdConflict => session_http_error_response(
+                StatusCode::CONFLICT,
+                "request_id_conflict",
+                "requestId was already used for a different workspace session operation",
                 false,
             ),
             Self::Status(status) => status.into_response(),

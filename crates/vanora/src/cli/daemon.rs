@@ -37,7 +37,11 @@ enum DaemonCommand {
     /// Ask the running server to shut down.
     Stop,
     /// Report the running server's URL and PID.
-    Status,
+    Status {
+        /// Print machine-readable JSON without credentials.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// How long `vanora daemon start` waits for the new server to publish its
@@ -109,7 +113,13 @@ pub(crate) async fn run(argv: impl IntoIterator<Item = OsString>) -> Result<Exit
             Ok(ExitCode::SUCCESS)
         }
         DaemonCommand::Stop => stop_daemon(&path).await,
-        DaemonCommand::Status => daemon_status(&path),
+        DaemonCommand::Status { json } => {
+            if json {
+                daemon_status_json(&path)
+            } else {
+                daemon_status(&path)
+            }
+        }
     }
 }
 
@@ -292,6 +302,38 @@ pub(crate) fn daemon_status(path: &Path) -> Result<ExitCode> {
     }
 }
 
+/// Reports the selected program identity, protocol version, and running
+/// instance details as JSON. Credentials from the discovery file are never
+/// included.
+pub(crate) fn daemon_status_json(path: &Path) -> Result<ExitCode> {
+    let value = daemon_status_value(path)?;
+    println!("{}", serde_json::to_string(&value)?);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn daemon_status_value(path: &Path) -> Result<serde_json::Value> {
+    let current_identity = crate::runtime::daemon::core_identity();
+    let endpoint = live_daemon_endpoint(path)?;
+    Ok(match endpoint {
+        Some(endpoint) => serde_json::json!({
+            "running": true,
+            "url": endpoint.url,
+            "pid": endpoint.pid,
+            "coreIdentity": endpoint.core_identity.unwrap_or(current_identity),
+            "coreVersion": env!("CARGO_PKG_VERSION"),
+            "protocolVersion": vanora_core::protocol::PROTOCOL_VERSION,
+        }),
+        None => serde_json::json!({
+            "running": false,
+            "url": serde_json::Value::Null,
+            "pid": serde_json::Value::Null,
+            "coreIdentity": current_identity,
+            "coreVersion": env!("CARGO_PKG_VERSION"),
+            "protocolVersion": vanora_core::protocol::PROTOCOL_VERSION,
+        }),
+    })
+}
+
 /// Reads a published endpoint whose Core still runs and serves it.
 ///
 /// A corrupt file is reported and then treated as absent, so `start` can
@@ -466,5 +508,53 @@ mod tests {
         assert!(own.exists());
         drop(guard);
         assert!(!own.exists(), "our own discovery file is cleaned up");
+    }
+    #[test]
+    fn daemon_status_json_reports_identity_without_the_owner_token() {
+        let directory = tempfile::tempdir().unwrap();
+        let missing = directory.path().join("missing.json");
+        let stopped = daemon_status_value(&missing).unwrap();
+        assert_eq!(stopped["running"], false);
+        assert!(stopped["url"].is_null());
+        assert!(stopped["pid"].is_null());
+        assert_eq!(
+            stopped["coreIdentity"],
+            crate::runtime::daemon::core_identity()
+        );
+        assert_eq!(stopped["coreVersion"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            stopped["protocolVersion"],
+            vanora_core::protocol::PROTOCOL_VERSION
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let path = directory.path().join("daemon.json");
+        let token = "daemon-status-secret-token";
+        crate::runtime::daemon::write_daemon_endpoint(
+            &path,
+            &crate::runtime::daemon::DaemonEndpoint {
+                url: format!("http://{address}"),
+                additional_lan_addresses: Vec::new(),
+                token: token.to_owned(),
+                pid: std::process::id(),
+                pid_start_ticks: crate::runtime::daemon::process_start_ticks(std::process::id()),
+                core_identity: Some("0.1.0+core.1".to_owned()),
+            },
+        )
+        .unwrap();
+        let running = daemon_status_value(&path).unwrap();
+        assert_eq!(running["running"], true);
+        assert_eq!(running["url"], format!("http://{address}"));
+        assert_eq!(running["pid"], std::process::id());
+        assert_eq!(running["coreIdentity"], "0.1.0+core.1");
+        assert_eq!(running["coreVersion"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            running["protocolVersion"],
+            vanora_core::protocol::PROTOCOL_VERSION
+        );
+        let encoded = serde_json::to_string(&running).unwrap();
+        assert!(!encoded.contains(token), "status JSON leaked token");
+        drop(listener);
     }
 }

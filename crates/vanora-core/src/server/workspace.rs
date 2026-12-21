@@ -3,10 +3,11 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
 use crate::protocol::{
-    PROTOCOL_VERSION,
+    MAX_RPC_REQUEST_ID_BYTES, PROTOCOL_VERSION,
     workspace::{
         HostTaskDirectoryPage, HostWorkspace, HostWorkspaceDirectory, WorkspacePathRequest,
-        WorkspaceTrustStatus, WorkspaceTrustUpdate,
+        WorkspaceSessionCreateRequest, WorkspaceSessionRequest, WorkspaceTrustStatus,
+        WorkspaceTrustUpdate,
     },
 };
 use crate::runtime::{
@@ -17,14 +18,17 @@ use axum::{
     Json,
     extract::{Path as RoutePath, Query, State},
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::server::{
-    ServerState, SessionAccessError,
-    access::{authenticate_host, authorize_host_session},
+    ServerState, SessionAccessError, SessionHttpError,
+    access::{AuthenticatedPrincipal, authenticate_host, authorize_host_session},
     http::{authorized_task_session, created_session_response, parse_session_id},
+    rpc_request_store::SessionRequestReservation,
 };
 
 const MAX_DIRECTORY_ENTRIES: usize = 500;
@@ -195,52 +199,211 @@ pub(crate) async fn list_sessions(
     })))
 }
 
+#[allow(dead_code)]
 pub(crate) async fn create_session(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Json(request): Json<crate::protocol::workspace::WorkspaceSessionRequest>,
+    Json(request): Json<WorkspaceSessionRequest>,
 ) -> Result<Json<Value>, StatusCode> {
     let principal = authenticate_host(&headers, &state)?;
+    let session_id = open_workspace_session(&state, principal, request.into())
+        .await
+        .map_err(session_http_status)?;
+    Ok(created_session_response(session_id))
+}
+
+pub(crate) async fn create_session_request(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<WorkspaceSessionCreateRequest>,
+) -> Result<Response, SessionHttpError> {
+    let principal = authenticate_host(&headers, &state)?;
+    let session_id = open_workspace_session(&state, principal, request).await?;
+    Ok(created_session_response(session_id).into_response())
+}
+
+async fn open_workspace_session(
+    state: &ServerState,
+    principal: AuthenticatedPrincipal,
+    request: WorkspaceSessionCreateRequest,
+) -> Result<SessionId, SessionHttpError> {
     // Launch options can load plugins and credentials into this Core, and a
     // resumed conversation can move to another folder, so both come only from
     // the owner's own terminals.
     if (!request.launch.is_empty() || request.resume.is_some())
-        && !matches!(
-            principal,
-            crate::server::access::AuthenticatedPrincipal::Owner
-        )
+        && !matches!(principal, AuthenticatedPrincipal::Owner)
     {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(StatusCode::FORBIDDEN.into());
+    }
+    let request_id = request.request_id.clone();
+    if let Some(request_id) = request_id.as_deref()
+        && (request_id.trim().is_empty() || request_id.len() > MAX_RPC_REQUEST_ID_BYTES)
+    {
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     let requested = request.path;
+    let launch = request.launch;
+    let resume_raw = request.resume;
     let path = blocking(move || canonical_directory(Path::new(&requested))).await?;
-    if let Some(resume) = request.resume {
-        let session_id = resume.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let resume_id = resume_raw
+        .as_deref()
+        .map(str::parse::<SessionId>)
+        .transpose()
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if let Some(session_id) = resume_id {
         let session = state
             .sessions
             .reopen_session_in(session_id, &path)
             .await
             .map_err(|error| match error {
-                crate::server::SessionAccessError::NotFound(_) => StatusCode::NOT_FOUND,
-                crate::server::SessionAccessError::Archived(_)
-                | crate::server::SessionAccessError::InUse(_) => StatusCode::CONFLICT,
-                crate::server::SessionAccessError::Failed(error) => internal_error(error),
+                SessionAccessError::NotFound(_) => {
+                    SessionHttpError::Access(SessionAccessError::NotFound(session_id))
+                }
+                SessionAccessError::Archived(_) => {
+                    SessionHttpError::Access(SessionAccessError::Archived(session_id))
+                }
+                SessionAccessError::InUse(_) => {
+                    SessionHttpError::Access(SessionAccessError::InUse(session_id))
+                }
+                SessionAccessError::Failed(error) => {
+                    eprintln!("vanora: remote workspace operation: {error:#}");
+                    StatusCode::INTERNAL_SERVER_ERROR.into()
+                }
             })?;
-        return Ok(created_session_response(session.session_id()));
+        let resumed_id = session.session_id();
+        if let Some(request_id) = request_id {
+            let fingerprint = workspace_session_fingerprint(&path, &launch, resume_raw.as_deref())?;
+            let database = state
+                .sessions
+                .runtime_store()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            let reservation = tokio::task::spawn_blocking(move || {
+                database.reserve_existing_session_request(&request_id, fingerprint, resumed_id)
+            })
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if matches!(reservation, SessionRequestReservation::Conflict) {
+                return Err(SessionHttpError::RequestIdConflict);
+            }
+        }
+        return Ok(resumed_id);
     }
-    let session = if request.launch.is_empty() {
+    let reserved = if let Some(request_id) = request_id {
+        let fingerprint = workspace_session_fingerprint(&path, &launch, None)?;
+        let database = state
+            .sessions
+            .runtime_store()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let reservation = tokio::task::spawn_blocking(move || {
+            database.reserve_session_request(&request_id, fingerprint)
+        })
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        match reservation {
+            SessionRequestReservation::Reserved(id) => Some(id),
+            SessionRequestReservation::Conflict => {
+                return Err(SessionHttpError::RequestIdConflict);
+            }
+        }
+    } else {
+        None
+    };
+    let session_id = reserved.unwrap_or_else(SessionId::new);
+    if reserved.is_some() {
+        if saved_session_exists(&state.sessions, session_id)? {
+            return Ok(session_id);
+        }
+        if state
+            .sessions
+            .runtime_store()
+            .and_then(|store| store.session_retired(session_id))
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            return Err(SessionHttpError::Access(SessionAccessError::NotFound(
+                session_id,
+            )));
+        }
+    }
+    let result = if launch.is_empty() {
         state
             .sessions
-            .create_workspace_session(SessionId::new(), &path)
+            .create_workspace_session(session_id, &path)
             .await
     } else {
         state
             .sessions
-            .create_launched_session(SessionId::new(), &path, request.launch)
+            .create_launched_session(session_id, &path, launch)
             .await
+    };
+    match result {
+        Ok(session) => Ok(session.session_id()),
+        Err(error) => {
+            // A concurrent retry with the same requestId may have created the
+            // reserved ID before this attempt registered its worker.
+            if reserved.is_some()
+                && saved_session_exists(&state.sessions, session_id).unwrap_or(false)
+            {
+                return Ok(session_id);
+            }
+            eprintln!("vanora: remote workspace operation: {error:#}");
+            Err(StatusCode::INTERNAL_SERVER_ERROR.into())
+        }
     }
-    .map_err(internal_error)?;
-    Ok(created_session_response(session.session_id()))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkspaceSessionFingerprint<'a> {
+    path: String,
+    launch: &'a [String],
+    resume: Option<&'a str>,
+}
+
+fn workspace_session_fingerprint(
+    path: &Path,
+    launch: &[String],
+    resume: Option<&str>,
+) -> Result<[u8; 32], StatusCode> {
+    let value = WorkspaceSessionFingerprint {
+        path: path_string(path)?,
+        launch,
+        resume,
+    };
+    let encoded = serde_json::to_vec(&value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Sha256::digest(encoded).into())
+}
+
+fn saved_session_exists(
+    sessions: &crate::server::SessionManager,
+    session_id: SessionId,
+) -> Result<bool, StatusCode> {
+    if sessions.supervisor.get(session_id).is_some() {
+        return Ok(true);
+    }
+    match sessions.store.session_path(session_id).try_exists() {
+        Ok(false) => Ok(false),
+        Ok(true) => match sessions.store.session_summary(session_id) {
+            Ok(_) => Ok(true),
+            Err(SessionError::SessionNotFound(_)) => Ok(false),
+            Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        },
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+#[allow(dead_code)]
+fn session_http_status(error: SessionHttpError) -> StatusCode {
+    match error {
+        SessionHttpError::Status(status) => status,
+        SessionHttpError::Access(SessionAccessError::NotFound(_)) => StatusCode::NOT_FOUND,
+        SessionHttpError::Access(
+            SessionAccessError::Archived(_) | SessionAccessError::InUse(_),
+        ) => StatusCode::CONFLICT,
+        SessionHttpError::Access(SessionAccessError::Failed(error)) => internal_error(error),
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
 }
 
 fn check_absolute_path(path: &Path) -> Result<(), StatusCode> {
@@ -372,5 +535,138 @@ mod task_directory_tests {
             format!("folder-{MAX_DIRECTORY_ENTRIES:04}")
         );
         assert!(second.next.is_none());
+    }
+}
+
+#[cfg(test)]
+mod session_request_tests {
+    use super::*;
+    use crate::runtime::{SessionStore, ThinkingSelection};
+    use axum::body::to_bytes;
+    use axum::http::header;
+
+    fn owner_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn workspace_session_request_id_is_idempotent_and_rejects_changed_parameters() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = directory.path().join("first");
+        let second = directory.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        let sessions = crate::server::SessionManager::new(
+            SessionStore::project(directory.path()),
+            crate::server::sessions::test_config::test_config(
+                directory.path(),
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
+        );
+        let state = crate::server::http::lan_state_for_test(
+            sessions.clone(),
+            &directory.path().join("grants.sqlite"),
+        )
+        .unwrap();
+        let headers = owner_headers(&state.owner_token);
+        let request = |path: &std::path::Path| WorkspaceSessionCreateRequest {
+            path: path.to_string_lossy().into_owned(),
+            launch: Vec::new(),
+            resume: None,
+            request_id: Some("workspace-request-1".to_owned()),
+        };
+
+        let first_response =
+            create_session_request(State(state.clone()), headers.clone(), Json(request(&first)))
+                .await
+                .unwrap();
+        assert_eq!(first_response.status(), StatusCode::OK);
+        let body = to_bytes(first_response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let created: Value = serde_json::from_slice(&body).unwrap();
+        let session_id = created["sessionId"].as_str().unwrap().to_owned();
+
+        let retry =
+            create_session_request(State(state.clone()), headers.clone(), Json(request(&first)))
+                .await
+                .unwrap();
+        assert_eq!(retry.status(), StatusCode::OK);
+        let body = to_bytes(retry.into_body(), usize::MAX).await.unwrap();
+        let retried: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(retried["sessionId"], session_id);
+
+        let conflict = create_session_request(State(state), headers, Json(request(&second)))
+            .await
+            .unwrap_err()
+            .into_response();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        let body = to_bytes(conflict.into_body(), usize::MAX).await.unwrap();
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["code"], "request_id_conflict");
+        sessions.shutdown_workers().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resumed_session_request_id_retries_without_creating_an_empty_session() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let canonical = workspace.canonicalize().unwrap();
+        let sessions = crate::server::SessionManager::new(
+            SessionStore::project(directory.path()),
+            crate::server::sessions::test_config::test_config(
+                directory.path(),
+                "gpt-4o-mini",
+                ThinkingSelection::Unspecified,
+            ),
+        );
+        let original = sessions
+            .create_workspace_session(SessionId::new(), &canonical)
+            .await
+            .unwrap();
+        let original_id = original.session_id().to_string();
+        let state = crate::server::http::lan_state_for_test(
+            sessions.clone(),
+            &directory.path().join("grants.sqlite"),
+        )
+        .unwrap();
+        let headers = owner_headers(&state.owner_token);
+        let request = WorkspaceSessionCreateRequest {
+            path: workspace.to_string_lossy().into_owned(),
+            launch: Vec::new(),
+            resume: Some(original_id.clone()),
+            request_id: Some("resume-request-1".to_owned()),
+        };
+
+        for _ in 0..2 {
+            let response = create_session_request(
+                State(state.clone()),
+                headers.clone(),
+                Json(request.clone()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let created: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(created["sessionId"], original_id);
+        }
+        let saved = sessions
+            .runtime_store()
+            .unwrap()
+            .session_retired(original_id.parse().unwrap())
+            .unwrap();
+        assert!(
+            !saved,
+            "resuming must not retire or replace the original session"
+        );
+        sessions.shutdown_workers().await.unwrap();
     }
 }

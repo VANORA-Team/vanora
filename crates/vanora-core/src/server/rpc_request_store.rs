@@ -235,6 +235,27 @@ impl RpcRequestStore {
         request_id: &str,
         fingerprint: [u8; 32],
     ) -> Result<SessionRequestReservation> {
+        self.reserve_session_request_with_id(request_id, fingerprint, None)
+    }
+
+    /// Commit an already known destination ID (for example a resumed session)
+    /// for an idempotent request. A retry with the same fingerprint returns the
+    /// stored ID; different parameters conflict.
+    pub(super) fn reserve_existing_session_request(
+        &self,
+        request_id: &str,
+        fingerprint: [u8; 32],
+        session_id: SessionId,
+    ) -> Result<SessionRequestReservation> {
+        self.reserve_session_request_with_id(request_id, fingerprint, Some(session_id))
+    }
+
+    fn reserve_session_request_with_id(
+        &self,
+        request_id: &str,
+        fingerprint: [u8; 32],
+        preferred_id: Option<SessionId>,
+    ) -> Result<SessionRequestReservation> {
         let request_key: [u8; 32] = Sha256::digest(request_id.as_bytes()).into();
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -258,7 +279,7 @@ impl RpcRequestStore {
                 SessionRequestReservation::Conflict
             }
         } else {
-            let session_id = SessionId::new();
+            let session_id = preferred_id.unwrap_or_else(SessionId::new);
             transaction.execute(
                 "INSERT INTO session_requests (request_key, fingerprint, session_id)
                  VALUES (?1, ?2, ?3)",

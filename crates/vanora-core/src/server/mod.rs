@@ -8,6 +8,8 @@
 mod access;
 mod active_bash;
 mod active_run;
+mod admin;
+mod capabilities;
 mod compaction_activity;
 mod durable;
 mod grants;
@@ -28,8 +30,10 @@ mod session_requests;
 mod session_search;
 mod session_worker;
 mod sessions;
+mod settings;
 mod side_questions;
 mod store_thread;
+mod subagents;
 mod sync;
 mod workspace;
 

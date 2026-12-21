@@ -47,6 +47,34 @@ pub struct WorkspaceSessionRequest {
     pub resume: Option<String>,
 }
 
+/// `POST /v2/workspaces/sessions` with an optional retry-safe `requestId`.
+///
+/// The fingerprint includes the canonical directory, launch options and
+/// resumed session ID. Reusing a `requestId` with different parameters is a
+/// conflict; retrying the same request returns the session it reserved.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSessionCreateRequest {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launch: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+}
+
+impl From<WorkspaceSessionRequest> for WorkspaceSessionCreateRequest {
+    fn from(request: WorkspaceSessionRequest) -> Self {
+        Self {
+            path: request.path,
+            launch: request.launch,
+            resume: request.resume,
+            request_id: None,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct WorkspaceTrustUpdate {
     pub path: String,
