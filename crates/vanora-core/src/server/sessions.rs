@@ -150,6 +150,7 @@ pub(crate) struct SessionWorker {
     session_reader: SessionReadHandle,
     bash_control: BashControlHandle,
     computer_use: ComputerUseControl,
+    browser: crate::runtime::BrowserControl,
     team: crate::runtime::TeamMembership,
     multi_user: Arc<crate::runtime::MultiUserContext>,
     redactor: Arc<crate::runtime::SecretRedactor>,
@@ -580,7 +581,7 @@ impl SessionSupervisor {
     /// one; the session still reports that it has none.
     fn register_worker_as(
         &self,
-        agent: AgentSession,
+        mut agent: AgentSession,
         session_id: SessionId,
         reclaim_idle: bool,
         frontend: SessionFrontend,
@@ -643,6 +644,7 @@ impl SessionSupervisor {
         let (shutdown, shutdown_receiver) = watch::channel(false);
         let subagent_runs = agent.subscribe_subagent_runs();
         let computer_use = agent.computer_use_control();
+        let browser = agent.enable_browser_control();
         let team = agent.team_membership();
         let multi_user = agent.multi_user_context();
         let redactor = agent.secret_redactor();
@@ -662,6 +664,7 @@ impl SessionSupervisor {
             session_reader: session_reader.clone(),
             subagent_runs: subagent_runs.clone(),
             computer_use: computer_use.clone(),
+            browser: browser.clone(),
             team: team.clone(),
             multi_user: Arc::clone(&multi_user),
             redactor: Arc::clone(&redactor),
@@ -706,6 +709,7 @@ impl SessionSupervisor {
                 redactor,
                 participants,
                 subagent_runs,
+                browser,
                 shutdown,
                 task,
                 idle_since: None,
@@ -735,6 +739,7 @@ impl SessionSupervisor {
             session_reader: worker.session_reader.clone(),
             subagent_runs: worker.subagent_runs.clone(),
             computer_use: worker.computer_use.clone(),
+            browser: worker.browser.clone(),
             team: worker.team.clone(),
             multi_user: Arc::clone(&worker.multi_user),
             redactor: Arc::clone(&worker.redactor),
@@ -2801,6 +2806,7 @@ pub struct SessionHandle {
     pub(crate) session_reader: SessionReadHandle,
     pub(crate) subagent_runs: watch::Receiver<Vec<crate::runtime::BackgroundSubagentSnapshot>>,
     pub(crate) computer_use: ComputerUseControl,
+    pub(crate) browser: crate::runtime::BrowserControl,
     pub(crate) team: crate::runtime::TeamMembership,
     pub(crate) multi_user: Arc<crate::runtime::MultiUserContext>,
     pub(crate) redactor: Arc<crate::runtime::SecretRedactor>,

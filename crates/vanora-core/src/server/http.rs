@@ -484,6 +484,10 @@ pub async fn serve_inner(
                 .delete(crate::server::local_plugin::unregister),
         )
         .route(
+            "/v2/sessions/{session_id}/browser",
+            post(crate::server::browser::control),
+        )
+        .route(
             "/v2/settings",
             get(crate::server::settings::get_settings)
                 .patch(crate::server::settings::patch_settings),
