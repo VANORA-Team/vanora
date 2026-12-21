@@ -1144,6 +1144,12 @@ async fn session_control_routes_are_local_owner_only_under_remote_admission() ->
         (reqwest::Method::POST, "/v2/sessions/s1/browser"),
         (reqwest::Method::POST, "/v2/sessions/s1/commands/execute"),
         (reqwest::Method::POST, "/v2/mcp/test"),
+        (reqwest::Method::PATCH, "/v2/settings"),
+        (reqwest::Method::POST, "/v2/mcp"),
+        (reqwest::Method::POST, "/v2/plugins/install"),
+        (reqwest::Method::POST, "/v2/plugins/x/remove"),
+        (reqwest::Method::POST, "/v2/models/custom"),
+        (reqwest::Method::POST, "/v2/permissions"),
     ] {
         for token in [
             None,
@@ -1170,6 +1176,12 @@ async fn session_control_routes_are_local_owner_only_under_remote_admission() ->
         (reqwest::Method::POST, "/v2/sessions/s1/browser"),
         (reqwest::Method::POST, "/v2/sessions/s1/commands/execute"),
         (reqwest::Method::POST, "/v2/mcp/test"),
+        (reqwest::Method::PATCH, "/v2/settings"),
+        (reqwest::Method::POST, "/v2/mcp"),
+        (reqwest::Method::POST, "/v2/plugins/install"),
+        (reqwest::Method::POST, "/v2/plugins/x/remove"),
+        (reqwest::Method::POST, "/v2/models/custom"),
+        (reqwest::Method::POST, "/v2/permissions"),
     ] {
         let response = http
             .request(method, format!("{url}{path}"))
@@ -1216,7 +1228,19 @@ async fn start_gated_session_control_server(
                 "/v2/sessions/{session_id}/commands/execute",
                 post(|| async { StatusCode::OK }),
             )
-            .route("/v2/mcp/test", post(|| async { StatusCode::OK })),
+            .route("/v2/mcp/test", post(|| async { StatusCode::OK }))
+            .route(
+                "/v2/settings",
+                axum::routing::patch(|| async { StatusCode::OK }),
+            )
+            .route("/v2/mcp", post(|| async { StatusCode::OK }))
+            .route("/v2/plugins/install", post(|| async { StatusCode::OK }))
+            .route(
+                "/v2/plugins/{plugin_id}/remove",
+                post(|| async { StatusCode::OK }),
+            )
+            .route("/v2/models/custom", post(|| async { StatusCode::OK }))
+            .route("/v2/permissions", post(|| async { StatusCode::OK })),
         state,
     )
     .with_state(state.clone());

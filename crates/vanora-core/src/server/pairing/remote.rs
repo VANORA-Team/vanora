@@ -591,6 +591,33 @@ fn local_only_session_route(path: &str) -> bool {
     !session_id.is_empty() && matches!(action, "local-plugin" | "browser" | "commands/execute")
 }
 
+/// Local host-management routes that remote/account clients must not reach.
+fn local_only_management_route(method: &axum::http::Method, path: &str) -> bool {
+    if path == "/v2/mcp/test" {
+        return true;
+    }
+    let mut segments = path.trim_matches('/').split('/');
+    let first = segments.next().unwrap_or_default();
+    let second = segments.next().unwrap_or_default();
+    let third = segments.next().unwrap_or_default();
+    let fourth = segments.next().unwrap_or_default();
+    let mutation = !matches!(method, &axum::http::Method::GET | &axum::http::Method::HEAD);
+    match (first, second) {
+        ("v2", "settings") => mutation,
+        ("v2", "mcp") => {
+            mutation && (third.is_empty() || fourth.is_empty() || path.ends_with("/toggle"))
+        }
+        ("v2", "models") if third == "custom" => mutation,
+        ("v2", "permissions") => mutation,
+        ("v2", "plugins") => {
+            third == "install"
+                || third == "update"
+                || (mutation && matches!(fourth, "remove" | "trust" | "enable" | "disable"))
+        }
+        _ => false,
+    }
+}
+
 async fn admission(
     State(state): State<ServerState>,
     mut request: Request,
@@ -628,7 +655,7 @@ async fn admission(
     }
     if !local_owner {
         let path = request.uri().path();
-        if local_only_session_route(path) || path == "/v2/mcp/test" {
+        if local_only_session_route(path) || local_only_management_route(request.method(), path) {
             return Err(StatusCode::NOT_FOUND);
         }
         let current = mutex_lock(&discovery.remote.current);
