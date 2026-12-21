@@ -534,6 +534,47 @@ fn list_tools_sync(workspace: PathBuf, plugins: Arc<PluginManager>) -> Result<Va
     }))
 }
 
+fn configured_mcp_servers(
+    user_config_dir: &Path,
+    workspace: &Path,
+    project_trusted: bool,
+) -> Result<Vec<(String, McpServerConfig)>, AdminError> {
+    let global = read_mcp_file(&user_config_dir.join("mcp.json"))?;
+    let project = if project_trusted {
+        read_mcp_file(&workspace_config_path(workspace, "mcp.json")?)?
+    } else {
+        Map::new()
+    };
+    let mut merged = global.clone();
+    for (name, value) in &project {
+        let combined = match global.get(name) {
+            Some(global_value) => {
+                merge_mcp_config(&Method::PATCH, Some(global_value), value.clone())
+            }
+            None => value.clone(),
+        };
+        merged.insert(name.clone(), combined);
+    }
+    let mut servers = Vec::new();
+    for (name, value) in merged {
+        let Some(object) = value.as_object() else {
+            continue;
+        };
+        if object.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let Ok(server) = serde_json::from_value::<McpServerConfig>(value) else {
+            continue;
+        };
+        if validate_mcp_server_config(&server).is_err() {
+            continue;
+        }
+        servers.push((name, server));
+    }
+    servers.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(servers)
+}
+
 pub(crate) async fn get_tools(
     State(state): State<ServerState>,
     Query(query): Query<WorkspaceQuery>,
@@ -542,12 +583,81 @@ pub(crate) async fn get_tools(
     host_principal(&state, &headers)?;
     let default_workspace = state.sessions.default_workspace().to_path_buf();
     let plugins = state.sessions.plugins().clone();
+    let user_config_dir = state.sessions.user_config_dir().to_path_buf();
+    let trust_store = state.sessions.workspace_trust_store();
     let requested = query.workspace.clone();
-    let value = blocking(move || {
+    let (mut value, workspace, servers) = blocking(move || {
         let workspace = resolve_workspace_argument(&default_workspace, requested.as_deref())?;
-        list_tools_sync(workspace, plugins)
+        let project_trusted = trust_store
+            .status(&workspace)
+            .map(|status| status.allows_project_resources())
+            .unwrap_or(false);
+        let servers = configured_mcp_servers(&user_config_dir, &workspace, project_trusted)?;
+        let value = list_tools_sync(workspace.clone(), plugins)?;
+        Ok::<_, AdminError>((value, workspace, servers))
     })
     .await?;
+    if !servers.is_empty() {
+        let mut tasks = tokio::task::JoinSet::new();
+        for (name, server) in servers {
+            let workspace = workspace.clone();
+            tasks.spawn(async move {
+                (
+                    name,
+                    crate::runtime::list_server_tools(&server, &workspace).await,
+                )
+            });
+        }
+        let mut discovered = Vec::new();
+        let mut used = value
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|tools| {
+                tools
+                    .iter()
+                    .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+                    .map(str::to_owned)
+                    .collect::<HashSet<_>>()
+            })
+            .unwrap_or_default();
+        while let Some(joined) = tasks.join_next().await {
+            let Ok((server_name, result)) = joined else {
+                continue;
+            };
+            let Ok(definitions) = result else {
+                continue;
+            };
+            for definition in definitions {
+                let Some(raw_name) = definition
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                else {
+                    continue;
+                };
+                let tool_name = crate::runtime::mcp_tool_name(&server_name, raw_name, &mut used);
+                let description = definition
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let schema = definition
+                    .get("inputSchema")
+                    .or_else(|| definition.get("input_schema"))
+                    .cloned();
+                discovered.push(tool_entry(tool_name, description, schema, "mcp", true));
+            }
+        }
+        discovered.sort_by(|left, right| {
+            left.get("name")
+                .and_then(Value::as_str)
+                .cmp(&right.get("name").and_then(Value::as_str))
+        });
+        if let Some(tools) = value.get_mut("tools").and_then(Value::as_array_mut) {
+            tools.extend(discovered);
+        }
+    }
     Ok(json_response(value))
 }
 
@@ -2878,6 +2988,100 @@ mod tests {
         let (status, value) = error_response(missing).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(value["error"]["code"], "mcp_server_not_found");
+        test.state.sessions.shutdown_workers().await.unwrap();
+    }
+    #[tokio::test]
+    async fn tools_include_trusted_project_mcp_tools_after_discovery() {
+        let test = test_state().await;
+        let headers = owner_headers(&test.state.owner_token);
+        let workspace = test.workspace.canonicalize().unwrap();
+        let workspace_text = workspace.to_string_lossy().into_owned();
+        let script = workspace.join("fake_mcp.py");
+        fs::write(
+            &script,
+            r#"import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    method = message.get("method")
+    message_id = message.get("id")
+    if message_id is None:
+        continue
+    if method == "initialize":
+        response = {"jsonrpc": "2.0", "id": message_id, "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}}, "serverInfo": {"name": "fake", "version": "1.0"}}}
+    elif method == "tools/list":
+        response = {"jsonrpc": "2.0", "id": message_id, "result": {"tools": [{"name": "search", "description": "Search project docs", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}}}}]}}
+    else:
+        response = {"jsonrpc": "2.0", "id": message_id, "error": {"code": -32601, "message": "method not found"}}
+    print(json.dumps(response), flush=True)
+"#,
+        )
+        .unwrap();
+        let project_config = workspace.join(".vanora/mcp.json");
+        fs::create_dir_all(project_config.parent().unwrap()).unwrap();
+        fs::write(
+            &project_config,
+            json!({
+                "mcpServers": {
+                    "docs": {
+                        "command": "python3",
+                        "args": [script.to_string_lossy()]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let response = get_tools(
+            State(test.state.clone()),
+            Query(WorkspaceQuery {
+                workspace: Some(workspace_text.clone()),
+            }),
+            headers.clone(),
+        )
+        .await
+        .unwrap();
+        let (status, value) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !value["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == "mcp__docs__search")
+        );
+
+        test.state
+            .sessions
+            .workspace_trust_store()
+            .set(&workspace, true)
+            .unwrap();
+        let response = get_tools(
+            State(test.state.clone()),
+            Query(WorkspaceQuery {
+                workspace: Some(workspace_text),
+            }),
+            headers,
+        )
+        .await
+        .unwrap();
+        let (status, value) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK);
+        let tool = value["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "mcp__docs__search")
+            .unwrap_or_else(|| panic!("missing discovered MCP tool: {value}"));
+        assert_eq!(tool["source"], "mcp");
+        assert_eq!(tool["description"], "Search project docs");
+        assert_eq!(tool["inputSchema"]["properties"]["query"]["type"], "string");
         test.state.sessions.shutdown_workers().await.unwrap();
     }
 }

@@ -2059,28 +2059,40 @@ fn validate_server(name: &str, server: &McpServerConfig) -> Result<()> {
 /// administration API. It runs the same transport and protocol validation as
 /// session startup and returns a structured result instead of leaking process
 /// output.
+pub(crate) async fn list_server_tools(
+    config: &McpServerConfig,
+    working_directory: &Path,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    validate_server("test", config)?;
+    let connect = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        McpClient::connect("test", config, working_directory),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("MCP server connection timed out"))??;
+    let (mut client, capabilities, _) = connect;
+    let tools = if capabilities.tools {
+        tokio::time::timeout(std::time::Duration::from_secs(15), client.list_tools())
+            .await
+            .map_err(|_| anyhow::anyhow!("MCP tools/list timed out"))??
+    } else {
+        Vec::new()
+    };
+    client.close().await;
+    Ok(tools)
+}
+
+pub(crate) fn mcp_tool_name(server: &str, tool: &str, used: &mut HashSet<String>) -> String {
+    tools::unique_tool_name(server, tool, used)
+}
+
 pub(crate) async fn test_server_connection(
     config: &McpServerConfig,
     working_directory: &Path,
 ) -> anyhow::Result<serde_json::Value> {
     let started = std::time::Instant::now();
     let result: anyhow::Result<Vec<String>> = async {
-        validate_server("test", config)?;
-        let connect = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
-            McpClient::connect("test", config, working_directory),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("MCP server connection timed out"))??;
-        let (mut client, capabilities, _) = connect;
-        let tools = if capabilities.tools {
-            tokio::time::timeout(std::time::Duration::from_secs(15), client.list_tools())
-                .await
-                .map_err(|_| anyhow::anyhow!("MCP tools/list timed out"))??
-        } else {
-            Vec::new()
-        };
-        client.close().await;
+        let tools = list_server_tools(config, working_directory).await?;
         Ok(tools
             .into_iter()
             .filter_map(|tool| {
