@@ -137,7 +137,7 @@ pub(super) fn verified_package_digest(
     })?;
     let (digest, signature) = review_package(root, &signers)?;
     if matches!(signature, PluginSignatureStatus::Verified { .. }) {
-        Ok(Some(digest))
+        Ok(Some(digest.current))
     } else {
         Err(PluginError::new(
             PluginErrorCode::TrustRequired,
@@ -152,33 +152,28 @@ pub(super) fn verified_package_digest(
 fn review_package(
     root: &Path,
     signers: &BTreeMap<String, String>,
-) -> PluginResult<(String, PluginSignatureStatus)> {
+) -> PluginResult<(PluginDigest, PluginSignatureStatus)> {
     let files = sorted_plugin_files(root)?;
     let Some(signature) = files.iter().find(|file| file.relative == SIGNATURE_FILE) else {
         return Ok((
-            hash_plugin_files(&files, read_plugin_file)?,
+            plugin_digest(&files, read_plugin_file)?,
             PluginSignatureStatus::Unsigned,
         ));
     };
     if signature.len > MAX_SIGNATURE_BYTES {
         return Ok((
-            hash_plugin_files(&files, read_plugin_file)?,
+            plugin_digest(&files, read_plugin_file)?,
             PluginSignatureStatus::Invalid,
         ));
     }
     let mut signed_files = Vec::with_capacity(files.len() - 1);
     let mut signature_bytes = None;
-    let digest = hash_plugin_files(&files, |file| {
+    let digest = plugin_digest(&files, |file| {
         let bytes = read_plugin_file(file)?;
         if file.relative == SIGNATURE_FILE {
             signature_bytes = Some(Arc::clone(&bytes));
         } else {
-            let path = if cfg!(windows) {
-                file.relative.replace('\\', "/")
-            } else {
-                file.relative.clone()
-            };
-            signed_files.push((path, Sha256::digest(&bytes)));
+            signed_files.push((file.relative.clone(), Sha256::digest(&bytes)));
         }
         Ok(bytes)
     })?;
@@ -253,11 +248,13 @@ pub fn project_plugin_trust(workspace: &Path, settings_path: &Path) -> Result<Pr
     let signers = trusted_signers(settings_path)?;
     let mut plugins = Vec::new();
     let mut signatures = BTreeMap::new();
-    for (name, (hash, signature)) in
+    let mut digests = BTreeMap::new();
+    for (name, (digest, signature)) in
         project_plugin_hashes_with(workspace, |root| review_package(root, &signers))?
     {
         signatures.insert(name.clone(), signature);
-        plugins.push((name, hash));
+        plugins.push((name.clone(), digest.current.clone()));
+        digests.insert(name, digest);
     }
     let saved = if plugins.is_empty() {
         BTreeMap::new()
@@ -266,8 +263,11 @@ pub fn project_plugin_trust(workspace: &Path, settings_path: &Path) -> Result<Pr
     };
     let trusted = plugins
         .iter()
-        .filter(|(name, hash)| {
-            saved.get(name) == Some(hash)
+        .filter(|(name, _)| {
+            saved
+                .get(name)
+                .zip(digests.get(name))
+                .is_some_and(|(saved, digest)| digest.approved_by(saved))
                 && matches!(
                     signatures.get(name),
                     Some(PluginSignatureStatus::Unsigned | PluginSignatureStatus::Verified { .. })
@@ -395,7 +395,7 @@ fn file_stamp_matches(path: &Path, len: u64, modified: Option<SystemTime>) -> bo
 /// times reuse the digest and only walk and stat its files. The cache answers
 /// "unchanged since it was hashed" from filesystem metadata; it cannot prove
 /// the bytes are unchanged, so trust decisions use
-/// [`compute_plugin_hash_uncached`].
+/// [`compute_plugin_digest_uncached`].
 pub(crate) fn compute_plugin_hash(root: &Path) -> PluginResult<String> {
     let files = sorted_plugin_files(root)?;
 
@@ -442,24 +442,69 @@ pub(crate) fn compute_plugin_hash(root: &Path) -> PluginResult<String> {
 /// Trust decisions use this path: a cached digest only proves the tree looked
 /// unchanged by size and modification time, not that its bytes are the ones the
 /// runtime is about to load.
-pub(crate) fn compute_plugin_hash_uncached(root: &Path) -> PluginResult<String> {
+pub(crate) fn compute_plugin_digest_uncached(root: &Path) -> PluginResult<PluginDigest> {
     let files = sorted_plugin_files(root)?;
-    hash_plugin_files(&files, read_plugin_file)
+    plugin_digest(&files, read_plugin_file)
+}
+
+/// A plugin's package digest, with the digest an older Windows build saved
+/// for the same files.
+pub(crate) struct PluginDigest {
+    /// The digest that trust entries are saved with.
+    pub current: String,
+    /// Windows builds named files by their platform path, with `\` between
+    /// folders, until the digest became the same on every platform. A plugin
+    /// with subfolders that the user trusted on such a build has a saved entry
+    /// in that encoding. It binds the same file names and bytes, so it keeps
+    /// approving the unchanged plugin instead of asking for a second review
+    /// after an update; trusting the plugin again saves the current digest.
+    /// Other platforms always used `/`, and without subfolders both encodings
+    /// give one digest, so this is `None` there.
+    legacy: Option<String>,
+}
+
+impl PluginDigest {
+    /// Whether a saved `trustedPlugins` entry approves exactly these files.
+    pub(crate) fn approved_by(&self, saved: &str) -> bool {
+        saved == self.current || self.legacy.as_deref() == Some(saved)
+    }
+}
+
+/// Hash files into their current digest and, on Windows, the legacy one.
+///
+/// Both come from the same bytes, so a file replaced between two reads cannot
+/// pass under one digest and run under the other.
+fn plugin_digest(
+    files: &[PluginFile],
+    mut contents: impl FnMut(&PluginFile) -> PluginResult<Arc<[u8]>>,
+) -> PluginResult<PluginDigest> {
+    let has_legacy = cfg!(windows) && files.iter().any(|file| file.relative.contains('/'));
+    let mut read = Vec::new();
+    let current = hash_plugin_files(files, |file| {
+        let bytes = contents(file)?;
+        if has_legacy {
+            read.push((file.relative.replace('/', "\\"), Arc::clone(&bytes)));
+        }
+        Ok(bytes)
+    })?;
+    let legacy = has_legacy.then(|| {
+        read.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut hasher = Sha256::new();
+        hasher.update((read.len() as u64).to_le_bytes());
+        for (relative, contents) in &read {
+            hash_package_file(&mut hasher, relative, contents);
+        }
+        format_digest(hasher)
+    });
+    Ok(PluginDigest { current, legacy })
 }
 
 /// Hash an installed package in the lockfile's portable archive format.
-/// Legacy project trust digests keep their original path encoding.
 pub(super) fn stage_installed_package(
     root: &Path,
     destination: Option<&Path>,
 ) -> PluginResult<String> {
-    let mut files = sorted_plugin_files(root)?;
-    if cfg!(windows) {
-        for file in &mut files {
-            file.relative = file.relative.replace('\\', "/");
-        }
-        files.sort_by(|left, right| left.relative.cmp(&right.relative));
-    }
+    let files = sorted_plugin_files(root)?;
     let mut remaining = super::MAX_PACKAGE_BYTES;
     hash_plugin_files(&files, |file| {
         let mut bytes = Vec::new();
@@ -500,7 +545,7 @@ pub(super) fn stage_installed_package(
 
 /// Frontend loader snapshot of the files bound to the package digest.
 pub(crate) struct TuiSources {
-    pub digest: String,
+    pub digest: PluginDigest,
     pub manifest: Option<Arc<[u8]>>,
     pub source: Option<Arc<[u8]>>,
 }
@@ -509,7 +554,7 @@ pub(crate) fn hash_with_tui_sources(root: &Path, entry: &Path) -> PluginResult<T
     let files = sorted_plugin_files(root)?;
     let mut manifest = None;
     let mut source = None;
-    let digest = hash_plugin_files(&files, |file| {
+    let digest = plugin_digest(&files, |file| {
         let bytes = read_plugin_file(file)?;
         let relative = Path::new(&file.relative);
         if relative == Path::new("plugin.json") {
@@ -541,14 +586,14 @@ fn hash_plugin_files(
     let mut hasher = Sha256::new();
     hasher.update((files.len() as u64).to_le_bytes());
     for file in files {
-        hash_package_file(&mut hasher, file, &contents(file)?);
+        hash_package_file(&mut hasher, &file.relative, &contents(file)?);
     }
     Ok(format_digest(hasher))
 }
 
-fn hash_package_file(hasher: &mut Sha256, file: &PluginFile, contents: &[u8]) {
-    hasher.update((file.relative.len() as u64).to_le_bytes());
-    hasher.update(file.relative.as_bytes());
+fn hash_package_file(hasher: &mut Sha256, relative: &str, contents: &[u8]) {
+    hasher.update((relative.len() as u64).to_le_bytes());
+    hasher.update(relative.as_bytes());
     hasher.update((contents.len() as u64).to_le_bytes());
     hasher.update(contents);
 }

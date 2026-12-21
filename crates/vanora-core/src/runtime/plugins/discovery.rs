@@ -16,7 +16,7 @@ use super::{
     LockedPluginEntry, PluginError, PluginErrorCode, PluginLoadConfig, PluginManager,
     PluginManifest, PluginResult, PluginRuntime, PluginTuiWasmEntry, UnitMeta, read_plugins_lock,
     trust::{
-        compute_plugin_hash, compute_plugin_hash_uncached, hash_with_tui_sources,
+        PluginDigest, compute_plugin_digest_uncached, compute_plugin_hash, hash_with_tui_sources,
         verified_package_digest,
     },
     wasm_driver::{VanoraHostSpec, build_driver_for_manifest},
@@ -287,12 +287,16 @@ fn needs_saved_trust(plugin: &DiscoveredPlugin, config: &DiscoveryConfig<'_>) ->
     plugin.source == PluginSource::Project && !config.trust_project
 }
 
-fn has_saved_trust(plugin: &DiscoveredPlugin, config: &DiscoveryConfig<'_>, hash: &str) -> bool {
+fn has_saved_trust(
+    plugin: &DiscoveredPlugin,
+    config: &DiscoveryConfig<'_>,
+    digest: &PluginDigest,
+) -> bool {
     config
         .settings
         .trusted_plugins
         .get(&plugin.manifest.id)
-        .is_some_and(|trusted| trusted == hash)
+        .is_some_and(|trusted| digest.approved_by(trusted))
 }
 
 fn trust_required(plugin: &DiscoveredPlugin) -> PluginError {
@@ -314,11 +318,9 @@ pub(crate) fn is_trusted(
     }
     // The display cache only proves the tree looked unchanged by size and
     // mtime; loading a plugin must hash the bytes it is about to execute.
-    let hash = match signed_digest {
-        Some(hash) => hash,
-        None => compute_plugin_hash_uncached(&plugin.root)?,
-    };
-    Ok(has_saved_trust(plugin, config, &hash))
+    let digest = compute_plugin_digest_uncached(&plugin.root)?;
+    Ok(signed_digest.is_none_or(|signed| signed == digest.current)
+        && has_saved_trust(plugin, config, &digest))
 }
 
 const MAX_TUI_WASM_BYTES: usize = 32 * 1024 * 1024;
@@ -432,7 +434,7 @@ fn load_tui_entry(
         if (check_saved_trust && !has_saved_trust(plugin, config, &snapshot.digest))
             || signed_digest
                 .as_ref()
-                .is_some_and(|digest| digest != &snapshot.digest)
+                .is_some_and(|digest| digest != &snapshot.digest.current)
         {
             return Err(trust_required(plugin));
         }
@@ -1100,6 +1102,70 @@ mod tests {
 
         config.trust_project = true;
         assert!(is_trusted(&discovered[0], &config).unwrap());
+    }
+
+    /// Windows builds named a plugin's files with `\` in its trust digest until
+    /// digests became the same on every platform. A plugin trusted on such a
+    /// build stays trusted, for loading and in the trust review, while its
+    /// files are unchanged.
+    #[cfg(windows)]
+    #[test]
+    fn a_plugin_trusted_by_an_older_windows_build_stays_trusted() {
+        use sha2::{Digest, Sha256};
+
+        let workspace = tempdir().unwrap();
+        let user = tempdir().unwrap();
+        let project = write_plugin(&workspace.path().join(".vanora/plugins"), "project");
+        fs::create_dir(project.join("skills")).unwrap();
+        fs::write(project.join("skills").join("guide.md"), "guide").unwrap();
+        // The digest those builds saved: every file, sorted by its path with
+        // `\` between folders, each name and body prefixed by its length.
+        let files = ["plugin.json", "plugin.wasm", "skills\\guide.md"]
+            .map(|name| (name, fs::read(project.join(name)).unwrap()));
+        let mut hasher = Sha256::new();
+        hasher.update((files.len() as u64).to_le_bytes());
+        for (name, contents) in &files {
+            hasher.update((name.len() as u64).to_le_bytes());
+            hasher.update(name.as_bytes());
+            hasher.update((contents.len() as u64).to_le_bytes());
+            hasher.update(contents);
+        }
+        let hex = hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let legacy = format!("sha256:{hex}");
+        assert_ne!(legacy, compute_plugin_hash(&project).unwrap());
+
+        let settings_path = user.path().join("settings.json");
+        fs::write(
+            &settings_path,
+            json!({ "trustedPlugins": { "project": legacy } }).to_string(),
+        )
+        .unwrap();
+        let trusted = VanoraSettings {
+            trusted_plugins: [(String::from("project"), legacy)].into(),
+            ..VanoraSettings::default()
+        };
+        let config = DiscoveryConfig {
+            workspace: workspace.path(),
+            user_config_dir: user.path(),
+            settings: &trusted,
+            cli_plugins: &[],
+            workspace_trusted: true,
+            trust_project: false,
+        };
+        let discovered = discover(&config);
+        assert!(is_trusted(&discovered[0], &config).unwrap());
+        let review =
+            crate::runtime::plugins::project_plugin_trust(workspace.path(), &settings_path)
+                .unwrap();
+        assert!(review.trusted.contains_key("project"));
+
+        fs::write(project.join("skills").join("guide.md"), "changed").unwrap();
+        let discovered = discover(&config);
+        assert!(!is_trusted(&discovered[0], &config).unwrap());
     }
 
     #[cfg(unix)]
