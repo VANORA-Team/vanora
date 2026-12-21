@@ -297,6 +297,34 @@ async fn offline_account_tls_owner_logout_and_remote_disable_keep_manual_access_
 }
 
 #[tokio::test]
+async fn ordinary_session_creation_does_not_enable_or_trigger_pairing() -> Result<()> {
+    let core = Core::start().await?;
+    let (before_enabled, before_relay) = {
+        let current = mutex_lock(&core.discovery().remote.current);
+        (current.enabled, current.relay.is_some())
+    };
+    let session = core
+        .state
+        .sessions
+        .create_workspace_session(crate::runtime::SessionId::new(), core.dir.path())
+        .await?;
+    let _ = session;
+    let current = mutex_lock(&core.discovery().remote.current);
+    assert_eq!(
+        current.enabled, before_enabled,
+        "ordinary session activity must not change Remote enablement"
+    );
+    assert_eq!(
+        current.relay.is_some(),
+        before_relay,
+        "ordinary session activity must not configure Relay pairing"
+    );
+    drop(current);
+    core.state.sessions.shutdown_workers().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn peer_signaling_requires_current_account_and_rejects_private_candidates() -> Result<()> {
     let core = Core::start().await?;
     let discovery = core.discovery();
