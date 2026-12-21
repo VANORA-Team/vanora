@@ -468,6 +468,10 @@ pub async fn serve_inner(
         )
         .route("/v2/commands", get(crate::server::commands::get_commands))
         .route(
+            "/v2/sessions/{session_id}/commands/execute",
+            post(crate::server::commands::execute_command),
+        )
+        .route(
             "/v2/settings",
             get(crate::server::settings::get_settings)
                 .patch(crate::server::settings::patch_settings),
