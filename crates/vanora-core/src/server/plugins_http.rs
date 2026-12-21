@@ -720,9 +720,11 @@ fn plugin_error_response(error: PluginError) -> Response {
 mod tests {
     use super::*;
     use crate::runtime::plugins::read_plugins_lock;
-    use crate::runtime::{SessionStore, ThinkingSelection};
+    use crate::runtime::{SessionId, SessionStore, ThinkingSelection};
     use crate::server::SessionManager;
+    use axum::Json;
     use axum::body::to_bytes;
+    use axum::extract::Path as AxumPath;
     use std::fs;
     use std::path::PathBuf;
 
@@ -813,6 +815,51 @@ mod tests {
         let value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes).into_owned() }));
         (status, value)
+    }
+
+    #[tokio::test]
+    async fn local_plugin_registration_expires_and_auto_revokes() {
+        let test = package_test_state().await;
+        let state = test.state.clone();
+        let session = state
+            .sessions
+            .create_workspace_session(SessionId::new(), &test.workspace)
+            .await
+            .expect("create workspace session");
+        let session_id = session.session_id();
+        let plugin_dir = test.workspace.join("desktop-expiry-plugin");
+        write_test_plugin(&plugin_dir, "desktop-expiry", "0.1.0", json!({"tools": []}));
+        let response = crate::server::local_plugin::register(
+            State(state.clone()),
+            AxumPath(session_id.to_string()),
+            owner_headers(&state),
+            Json(crate::server::local_plugin::LocalPluginRequest {
+                plugin_path: plugin_dir.to_string_lossy().into_owned(),
+                instance_id: Some("desktop-expiry-1".to_owned()),
+                expires_in_ms: Some(50),
+            }),
+        )
+        .await
+        .expect("register local plugin");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(state.local_plugins.lock().expect("registry").len(), 1);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            if state.local_plugins.lock().expect("registry").is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            state.local_plugins.lock().expect("registry").is_empty(),
+            "expired local plugin registration was not revoked"
+        );
+        state
+            .sessions
+            .shutdown_workers()
+            .await
+            .expect("shutdown workers");
     }
 
     #[tokio::test]

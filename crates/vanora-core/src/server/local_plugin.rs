@@ -33,11 +33,11 @@ pub(crate) struct LocalPluginRegistration {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LocalPluginRequest {
-    plugin_path: String,
+    pub(crate) plugin_path: String,
     #[serde(default)]
-    instance_id: Option<String>,
+    pub(crate) instance_id: Option<String>,
     #[serde(default)]
-    expires_in_ms: Option<u64>,
+    pub(crate) expires_in_ms: Option<u64>,
 }
 
 fn now_ms() -> u64 {
