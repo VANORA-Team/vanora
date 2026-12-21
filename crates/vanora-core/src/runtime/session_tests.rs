@@ -1413,6 +1413,36 @@ mod session_initialization_tests {
     }
 
     #[tokio::test]
+    async fn reloading_workspace_resources_refreshes_session_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        let user = directory.path().join("user");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&user).unwrap();
+        let mut session = AgentSession::new(run_config(&workspace)).unwrap();
+        session.set_plugins(Arc::new(plugins::PluginManager::empty()));
+        session.set_workspace_resource_options(
+            crate::runtime::workspace_resources::WorkspaceResourceOptions::new(user.clone()),
+        );
+        std::fs::write(
+            user.join("settings.json"),
+            r#"{"defaultModel":"reloaded-model"}"#,
+        )
+        .unwrap();
+        session.reload_workspace_resources().await.unwrap();
+        let actions = session.plugin_actions(&CancellationToken::new());
+        let value = actions
+            .call(
+                "settings.get",
+                json!({"key": "defaultModel"}),
+                &plugins::PluginPermissions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(value, json!("reloaded-model"));
+    }
+
+    #[tokio::test]
     async fn plugin_actions_read_session_settings() {
         let directory = tempfile::tempdir().unwrap();
         let mut session = AgentSession::new(run_config(directory.path())).unwrap();
