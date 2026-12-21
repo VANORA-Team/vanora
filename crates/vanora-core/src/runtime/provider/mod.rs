@@ -20,6 +20,7 @@ pub mod login;
 mod mistral;
 mod openai;
 mod openai_codex;
+mod openai_parameters;
 mod pi_messages;
 mod radius_config;
 pub mod request;
@@ -2271,15 +2272,25 @@ mod tests {
         api: ChatApi,
         compat: Value,
     ) -> (ProviderClient, Arc<CaptureTransport>) {
+        configured_client_at(api, "https://example.test/v1", compat)
+    }
+
+    /// A custom provider from models.json, as a user points one at any endpoint.
+    fn configured_client_at(
+        api: ChatApi,
+        base_url: &str,
+        compat: Value,
+    ) -> (ProviderClient, Arc<CaptureTransport>) {
         let transport = Arc::new(CaptureTransport::default());
         let mut model = configured_model(api);
+        model.base_url = Some(base_url.to_owned());
         model.compat = Some(compat);
         let kind = ProviderKind::with_runtime(
             None,
             ConfiguredProviderRuntime {
                 id: "custom".to_owned(),
                 name: Some("Custom".to_owned()),
-                base_url: Some("https://example.test/v1".to_owned()),
+                base_url: Some(base_url.to_owned()),
                 api_key: None,
                 api: None,
                 headers: BTreeMap::new(),
@@ -2831,6 +2842,158 @@ mod tests {
             assert_eq!(definition["name"], "team_task_update");
             assert_eq!(definition["parameters"]["required"], json!(["id"]));
             assert_eq!(definition.get("strict"), expected.as_ref(), "{compat:?}");
+        }
+        Ok(())
+    }
+
+    /// Every built-in tool a session can offer, including the desktop tool that
+    /// only a workspace with a configured desktop declares.
+    fn builtin_tools() -> Result<Vec<crate::runtime::model::ToolSpec>> {
+        let mut tools = crate::runtime::tools::definitions_for_with_plugins(None, None, true)?;
+        tools.extend([
+            crate::runtime::tools::host_coordination::definition(),
+            crate::runtime::browser_use::definition(),
+            crate::runtime::agent::persistent::clock_spec(),
+        ]);
+        let directory = tempfile::tempdir()?;
+        let workspace = dunce::canonicalize(directory.path())?;
+        let config = workspace.join("computer-use.json");
+        let desktop =
+            json!({"workspace": workspace, "helper": std::env::current_exe()?, "args": []});
+        std::fs::write(
+            &config,
+            serde_json::to_vec(&json!({"testDesktops": {"fixture": desktop}}))?,
+        )?;
+        let control = crate::runtime::ComputerUseControl::default();
+        control.install_test_config(config);
+        let desktop =
+            crate::runtime::computer_use::DesktopTool::for_workspace(&workspace, control)?
+                .context("configured test desktop")?;
+        tools.push(desktop.definition(true));
+        Ok(tools)
+    }
+
+    /// Function declarations anywhere in a request body. Responses puts the name and
+    /// parameters on the tool; Chat Completions nests them under `function`.
+    fn declared_functions(value: &Value, declared: &mut Vec<(String, Value)>) {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    declared_functions(item, declared);
+                }
+            }
+            Value::Object(object) => {
+                if object.get("type").and_then(Value::as_str) == Some("function") {
+                    let function = object.get("function").unwrap_or(value);
+                    if let (Some(name), Some(parameters)) =
+                        (function["name"].as_str(), function.get("parameters"))
+                    {
+                        declared.push((name.to_owned(), parameters.clone()));
+                        return;
+                    }
+                }
+                for item in object.values() {
+                    declared_functions(item, declared);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Argument names a schema accepts, including those only its top-level
+    /// alternatives define.
+    fn accepted_arguments(schema: &Value) -> std::collections::BTreeSet<String> {
+        let mut names = schema["properties"]
+            .as_object()
+            .into_iter()
+            .flat_map(|properties| properties.keys().cloned())
+            .collect::<std::collections::BTreeSet<_>>();
+        for key in ["oneOf", "anyOf", "allOf"] {
+            for variant in schema[key].as_array().into_iter().flatten() {
+                names.extend(accepted_arguments(variant));
+            }
+        }
+        names
+    }
+
+    /// OpenAI's Chat Completions API rejects a function whose parameters have a
+    /// combinator at the top level, strict or not ("Invalid schema for function 'edit':
+    /// schema must have type 'object' and not have 'oneOf'/'anyOf'/'allOf'/'enum'/'const'/
+    /// 'not' at the top level"), so one such tool fails every request that offers it.
+    /// What it receives still declares every argument the tool accepts. OpenAI's
+    /// Responses API and a local OpenAI-compatible server accept the combinators and
+    /// receive each schema as the tool defines it.
+    #[tokio::test]
+    async fn openai_chat_completions_tool_parameters_have_no_top_level_combinators() -> Result<()> {
+        const COMBINATORS: [&str; 6] = ["oneOf", "anyOf", "allOf", "enum", "const", "not"];
+        let tools = builtin_tools()?;
+        let expected_names = tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        // Chat Completions declares a later addition from its neutral declaration.
+        let compat = json!({"supportsMidConvoToolAdditions": true});
+        for (api, base_url, rejects_combinators) in [
+            (
+                ChatApi::OpenAiCompletions,
+                "https://api.openai.com/v1",
+                true,
+            ),
+            (ChatApi::OpenAiResponses, "https://api.openai.com/v1", false),
+            (
+                ChatApi::OpenAiCompletions,
+                "http://127.0.0.1:8080/v1",
+                false,
+            ),
+        ] {
+            let (client, transport) = configured_client_at(api, base_url, compat.clone());
+            let options = ProviderRequestOptions {
+                mid_convo: Some(vec![MidConvoUpdate {
+                    tools_added: tools.iter().map(pi_tool_definition).collect(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            };
+            let (body, _) = capture_client_history(
+                &client,
+                transport,
+                &tools,
+                options,
+                &[Message::User("go".into())],
+            )
+            .await;
+            let mut declared = Vec::new();
+            declared_functions(&body, &mut declared);
+            assert_eq!(
+                declared
+                    .iter()
+                    .map(|(name, _)| name.as_str())
+                    .collect::<std::collections::BTreeSet<_>>(),
+                expected_names,
+                "{api} at {base_url}"
+            );
+            for (name, parameters) in &declared {
+                let tool = tools.iter().find(|tool| tool.name == *name).unwrap();
+                if !rejects_combinators {
+                    assert_eq!(parameters, &tool.input_schema, "{name}");
+                    continue;
+                }
+                assert_eq!(parameters["type"], "object", "{api} {name}: {parameters}");
+                for key in COMBINATORS {
+                    assert!(
+                        parameters.get(key).is_none(),
+                        "{api} declares {name} with a top-level {key}: {parameters}"
+                    );
+                }
+                let missing = accepted_arguments(&tool.input_schema)
+                    .difference(&accepted_arguments(parameters))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                assert!(
+                    missing.is_empty(),
+                    "{api} drops {name} arguments {missing:?}"
+                );
+            }
         }
         Ok(())
     }

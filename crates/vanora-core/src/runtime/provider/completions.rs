@@ -523,6 +523,19 @@ impl OpenAiCompletionsProvider {
             .and_then(|compat| compat.get("supportsStrictMode"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // OpenAI's Chat Completions rejects `oneOf` and similar at the top level of
+        // function parameters; both initial and later tool declarations are rewritten.
+        let accepts_top_level_combinators = super::openai_parameters::accepts_top_level_combinators(
+            &self.provider,
+            &request_base_url,
+        );
+        let parameters_for_endpoint = |parameters: Value| {
+            if accepts_top_level_combinators {
+                parameters
+            } else {
+                super::openai_parameters::without_top_level_combinators(parameters)
+            }
+        };
         let tool_definitions = tools
             .iter()
             .map(|tool| {
@@ -550,7 +563,7 @@ impl OpenAiCompletionsProvider {
                 let mut function = json!({
                     "name": tool.name,
                     "description": tool.description,
-                    "parameters": parameters
+                    "parameters": parameters_for_endpoint(parameters)
                 });
                 if let Some(strict) = strict {
                     function["strict"] = strict;
@@ -589,7 +602,7 @@ impl OpenAiCompletionsProvider {
                                 "function": {
                                     "name": declaration.get("name").cloned().unwrap_or(Value::Null),
                                     "description": declaration.get("description").cloned().unwrap_or(Value::Null),
-                                    "parameters": declaration.get("parameters").cloned().unwrap_or(Value::Null)
+                                    "parameters": declaration.get("parameters").cloned().map_or(Value::Null, parameters_for_endpoint)
                                 }
                             })
                         })
