@@ -27,6 +27,8 @@ pub(crate) struct SettingsPatchRequest {
     expected_revision: Option<String>,
     #[serde(default)]
     scope: Option<String>,
+    #[serde(default)]
+    workspace: Option<String>,
     patch: Value,
 }
 
@@ -129,36 +131,67 @@ pub(crate) async fn patch_settings(
     Json(request): Json<SettingsPatchRequest>,
 ) -> Result<Response, SessionHttpError> {
     authorize_owner(&state, &headers)?;
-    if let Some(scope) = request.scope.as_deref()
-        && scope != "user"
-    {
+    let scope = request.scope.as_deref().unwrap_or("user").to_owned();
+    if scope != "user" && scope != "project" {
         return Ok(session_http_error_response(
             StatusCode::BAD_REQUEST,
             "settings_scope_unsupported",
-            "Only user settings can be patched through this route",
+            "Only user and trusted project settings can be patched through this route",
             false,
         ));
     }
-    let path = state.sessions.user_config_dir().join("settings.json");
+    let (path, workspace) = if scope == "project" {
+        let Some(raw) = request.workspace.as_deref() else {
+            return Ok(session_http_error_response(
+                StatusCode::BAD_REQUEST,
+                "settings_workspace_required",
+                "Project settings patches require a workspace path",
+                false,
+            ));
+        };
+        let requested = std::path::PathBuf::from(raw);
+        let trust = state
+            .sessions
+            .workspace_trust_store()
+            .status(&requested)
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        if !trust.allows_project_resources() {
+            return Ok(session_http_error_response(
+                StatusCode::FORBIDDEN,
+                "settings_project_untrusted",
+                "Trust the workspace before editing project settings",
+                false,
+            ));
+        }
+        let path = trust.workspace.join(".vanora").join("settings.json");
+        (path, Some(trust.workspace))
+    } else {
+        (state.sessions.user_config_dir().join("settings.json"), None)
+    };
     let expected = request.expected_revision;
     let patch = request.patch;
     let result = tokio::task::spawn_blocking(move || {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
         patch_user_settings_at(&path, &patch, expected.as_deref())
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     match result {
-        Ok((revision, values)) => Ok((
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({
+        Ok((revision, values)) => {
+            let mut response = json!({
                 "protocolVersion": PROTOCOL_VERSION,
-                "scope": "user",
+                "scope": scope,
                 "revision": revision,
                 "values": values,
-                "appliesTo": "new_sessions",
-            })),
-        )
-            .into_response()),
+                "appliesTo": if scope == "project" { "project_sessions" } else { "new_sessions" },
+            });
+            if let Some(workspace) = workspace {
+                response["workspace"] = json!(workspace.to_string_lossy());
+            }
+            Ok(([(header::CACHE_CONTROL, "no-store")], Json(response)).into_response())
+        }
         Err(error) => {
             let message = format!("{error:#}");
             if message.contains("settings_revision_conflict") {
@@ -247,6 +280,7 @@ mod tests {
             Json(SettingsPatchRequest {
                 expected_revision: Some(revision.clone()),
                 scope: Some("user".to_owned()),
+                workspace: None,
                 patch: json!({"images": {"autoResize": false}}),
             }),
         )
@@ -265,6 +299,7 @@ mod tests {
             Json(SettingsPatchRequest {
                 expected_revision: Some(revision),
                 scope: None,
+                workspace: None,
                 patch: json!({"images": {"autoResize": true}}),
             }),
         )
@@ -320,11 +355,11 @@ mod tests {
             .set(&canonical, true)
             .unwrap();
         let response = get_settings(
-            State(state),
+            State(state.clone()),
             Query(SettingsQuery {
                 workspace: Some(canonical.to_string_lossy().into_owned()),
             }),
-            headers,
+            headers.clone(),
         )
         .await
         .unwrap();
@@ -334,6 +369,47 @@ mod tests {
         assert_eq!(value["values"]["defaultModel"], "project-model");
         assert_eq!(value["sources"]["images.autoResize"], "project");
         assert_eq!(value["sources"]["defaultModel"], "project");
+
+        let response = patch_settings(
+            State(state.clone()),
+            headers.clone(),
+            Json(SettingsPatchRequest {
+                expected_revision: None,
+                scope: Some("project".to_owned()),
+                workspace: Some(canonical.to_string_lossy().into_owned()),
+                patch: json!({"defaultModel": "patched-project-model"}),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved: Value = serde_json::from_str(
+            &std::fs::read_to_string(workspace.join(".vanora/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["defaultModel"], "patched-project-model");
+
+        state
+            .sessions
+            .workspace_trust_store()
+            .set(&canonical, false)
+            .unwrap();
+        let response = patch_settings(
+            State(state),
+            headers,
+            Json(SettingsPatchRequest {
+                expected_revision: None,
+                scope: Some("project".to_owned()),
+                workspace: Some(canonical.to_string_lossy().into_owned()),
+                patch: json!({"defaultModel": "untrusted"}),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let error: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["error"]["code"], "settings_project_untrusted");
         sessions.shutdown_workers().await.unwrap();
     }
 }
