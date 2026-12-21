@@ -1755,8 +1755,9 @@ fn approval_sentence(approval: ApprovalPolicy, sandbox_active: bool) -> &'static
             "Shell commands require approval unless a trusted permission rule or a session grant matches. Other calls that leave their confinement require approval."
         }
         (ApprovalPolicy::OnRequest, true) => {
-            "Calls that stay inside the sandbox run without asking; a call that needs to leave it asks for \
-             approval, or goes to automatic review when automatic review is enabled."
+            "Ordinary shell calls run inside the sandbox. Use an available approval option before running a \
+             command with known requirements beyond its current access. Eligible requests go to automatic \
+             review when automatic review is enabled."
         }
         (ApprovalPolicy::OnRequest, false) => {
             "A call that cannot run confined asks for approval, or goes to automatic review when automatic \

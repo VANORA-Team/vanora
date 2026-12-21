@@ -3661,6 +3661,12 @@ async fn linux_rpc_scoped_sandbox_grants_only_the_approved_command() -> anyhow::
                 }
                 assert!(extra.get("network").is_none());
                 let (prompt, capabilities) = sandbox_prompt(&request);
+                let (_, instructions) = prompt
+                    .split_once("# Shell permission requests")
+                    .expect("approval instructions for the first command");
+                assert!(instructions.contains("request approval before the first attempt"));
+                assert!(instructions.contains("`with_additional_permissions`"));
+                assert!(instructions.contains("call `request_permissions` before running them"));
                 // The inline signature is built independently of the direct tool
                 // and the declaration returned by describeTool inside a script.
                 let (_, catalog) = prompt.split_once("<codemode>").expect("inline catalog");

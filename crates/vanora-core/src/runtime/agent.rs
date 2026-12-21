@@ -1087,7 +1087,14 @@ async fn run_prompt_body(
             }
         }
         let make_system_prompt = |tools: &mut RequestTools, goal: &GoalState| {
-            let mut prompt = model_system_prompt(base_system_prompt, tools, provider);
+            let can_review_shell_escalation = interaction.is_some()
+                || (reviewer.is_some() && permissions.effective_axes().auto_review);
+            let mut prompt = model_system_prompt(
+                base_system_prompt,
+                tools,
+                provider,
+                can_review_shell_escalation,
+            );
             if session_permissions.is_some() {
                 prompt = crate::runtime::session::active_system_prompt(&prompt, permissions);
                 if let Some(goal_context) = goal.request_context() {

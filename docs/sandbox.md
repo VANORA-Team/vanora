@@ -332,10 +332,15 @@ paths and destinations in `details.effectiveAdditionalPermissions`.
 | `with_additional_permissions` | Requests additional access for this command |
 | `require_escalated` | Requests execution outside the sandbox under the escalation policy |
 
+When a command has a known resource requirement beyond its current access,
+the agent should request approval before the first attempt. If a sandbox
+restriction becomes apparent during execution, the agent can request the
+required resource before retrying. A refusal by the owner, reviewer or host
+policy ends attempts at that operation.
+
 For ordinary workspace commands, only `command` is required. Omit the
 permission fields to use the session defaults. Both `require_escalated` and
-`with_additional_permissions` require a nonempty `justification`. Do not
-escalate to retry a denied request.
+`with_additional_permissions` require a nonempty `justification`.
 
 For `bash`, only `with_additional_permissions` accepts additional resources.
 Specify at least one in `additionalPermissions`. Omit `prefixRule` and

@@ -1610,6 +1610,7 @@ impl AgentSession {
                 &self.system_prompt_with_skills(),
                 &mut tool_specs,
                 &self.provider,
+                self.can_review_shell_escalation(),
             );
             let persistence = self.persistence.as_ref();
             let read_snapshot = &self.read_snapshot;

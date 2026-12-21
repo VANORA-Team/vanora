@@ -109,15 +109,34 @@ pub(crate) struct RequestTools {
     pub(crate) specs: Vec<ToolSpec>,
     pub(super) codemode_prompt: String,
     deferred_coordination: Vec<&'static str>,
+    codemode_shell_permissions: Option<Vec<Value>>,
 }
 
 impl RequestTools {
+    pub(super) fn offers_shell_approval(&self, mode: &str) -> bool {
+        let modes = shell_permission_modes(&self.specs).or_else(|| {
+            if self.specs.iter().any(|tool| tool.name == "codemode") {
+                self.codemode_shell_permissions.as_deref()
+            } else {
+                None
+            }
+        });
+        modes.is_some_and(|modes| modes.iter().any(|value| value.as_str() == Some(mode)))
+    }
+
     /// Check the final turn mask, including whether discovery is still available.
     pub(super) fn offers_coordination(&self, name: &str) -> bool {
         self.specs.iter().any(|tool| tool.name == name)
             || (self.deferred_coordination.contains(&name)
                 && self.specs.iter().any(|tool| tool.name == "tool_search"))
     }
+}
+
+fn shell_permission_modes(specs: &[ToolSpec]) -> Option<&[Value]> {
+    let shell = specs.iter().find(|tool| tool.name == "bash")?;
+    shell.input_schema["properties"]["sandboxPermissions"]["enum"]
+        .as_array()
+        .map(Vec::as_slice)
 }
 
 /// Exposure changes the request only. Dispatch still enforces the advertised set and permissions.
@@ -508,6 +527,11 @@ impl ModelToolCatalog {
         RequestTools {
             specs: visible,
             codemode_prompt,
+            codemode_shell_permissions: if self.codemode_mode == CodeModeMode::Only {
+                shell_permission_modes(&self.codemode_tools).map(<[Value]>::to_vec)
+            } else {
+                None
+            },
             deferred_coordination: COORDINATION_TOOLS
                 .iter()
                 .copied()
@@ -638,6 +662,64 @@ pub(super) fn search_and_load_tools(
 mod tests {
     use super::*;
     use crate::runtime::agent::tool_result_message_with_details;
+
+    #[test]
+    fn model_prompt_requests_approval_before_the_first_shell_attempt() -> Result<()> {
+        use crate::runtime::permissions::{ApprovalPolicy, PermissionPreset, PermissionRules};
+
+        let mcp = McpClientManager::empty(std::env::current_dir()?);
+        let provider = crate::runtime::provider::ProviderClient::new_with_model_record(
+            "openai".parse()?,
+            Some("openai-responses".parse()?),
+            ("gpt-6.3-astra", None),
+            "test-key".into(),
+            None,
+            None,
+            None,
+        )?;
+        for mode in [CodeModeMode::On, CodeModeMode::Only] {
+            let mut catalog = ModelToolCatalog::new(
+                &mcp,
+                None,
+                None,
+                mode,
+                false,
+                false,
+                EditToolPreference::Replacements,
+            )?;
+            for (policy, can_review, can_ask) in [
+                (ApprovalPolicy::OnRequest, true, true),
+                (ApprovalPolicy::OnRequest, false, false),
+                (ApprovalPolicy::Never, true, false),
+            ] {
+                let mut axes = PermissionPreset::AskForApproval.axes();
+                axes.approval = policy;
+                let permissions =
+                    SessionPermissions::from_axes(axes, PermissionRules::empty(), true);
+                catalog.apply_sandbox_tools(&permissions, can_review);
+                let mut visible = catalog.visible(&[], &mcp, None);
+                let prompt = crate::runtime::agent::model_system_prompt(
+                    "",
+                    &mut visible,
+                    &provider,
+                    can_review,
+                );
+                assert_eq!(
+                    prompt.contains("request approval before the first attempt"),
+                    can_ask,
+                    "{mode:?} with {policy:?}: {prompt}"
+                );
+                if can_ask {
+                    assert!(prompt.contains("`require_escalated`"), "{prompt}");
+                    assert!(
+                        !prompt.contains("`with_additional_permissions`"),
+                        "{prompt}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn compact_tools_keep_shell_and_plan_declarations_stable() -> Result<()> {
@@ -870,7 +952,7 @@ mod tests {
             serde_json::json!({"loaded":["team_task_create", "team_session_list", "team_task_update", "agent", "todo"]}),
         );
         let mut active = catalog.project(&[loaded], &mcp, None, true);
-        crate::runtime::agent::model_system_prompt("", &mut active, &provider);
+        crate::runtime::agent::model_system_prompt("", &mut active, &provider, false);
         let names = active.specs.iter().map(|tool| tool.name.clone()).collect();
         let (matches, loaded) = search_and_load_tools(
             &serde_json::json!({"query":"team_task_update assign owner claim unassigned task","limit":3}),

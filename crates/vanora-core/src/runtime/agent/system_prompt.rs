@@ -17,8 +17,8 @@ const SYSTEM_PROMPT_BEFORE_SHELL: &str = concat!(
 
 /// The default system prompt after its sentence about the shell.
 const SYSTEM_PROMPT_AFTER_SHELL: &str = concat!(
-    "Track the user's outstanding requests across turns. Respect permission decisions ",
-    "and do not retry a denied side effect through another tool.",
+    "Track the user's outstanding requests across turns. If the user, a reviewer, or host policy ",
+    "refuses an operation, stop attempting that operation, including through other tools.",
 );
 
 /// Persistent turns can use additional time without changing scope or permissions.
@@ -50,6 +50,7 @@ pub(crate) fn model_system_prompt(
     base: &str,
     visible_tools: &mut RequestTools,
     provider: &ProviderClient,
+    can_review_shell_escalation: bool,
 ) -> String {
     let agent = visible_tools.offers_coordination("agent");
     let workflow = visible_tools.offers_coordination("workflow");
@@ -109,8 +110,58 @@ pub(crate) fn model_system_prompt(
     }
     prompt.push_str("\n\n");
     prompt.push_str(NO_IDLE_WAITING);
+    append_shell_approval_guidance(&mut prompt, visible_tools, can_review_shell_escalation);
     append_model_identity(&mut prompt, provider);
     prompt
+}
+
+fn append_shell_approval_guidance(
+    prompt: &mut String,
+    tools: &RequestTools,
+    can_review_shell_escalation: bool,
+) {
+    let scoped = tools.offers_shell_approval(crate::runtime::sandbox::resources::SCOPED);
+    let escalated = can_review_shell_escalation && tools.offers_shell_approval("require_escalated");
+    let reusable = tools
+        .specs
+        .iter()
+        .any(|tool| tool.name == "request_permissions");
+    if !scoped && !escalated && !reusable {
+        return;
+    }
+    prompt.push_str(
+        "\n\n# Shell permission requests\n\nBefore running a command needed for the task, check its known \
+         filesystem and network requirements. If it needs access beyond the current sandbox, request approval before the first attempt. \
+         Use the smallest available grant that can satisfy the task.",
+    );
+    if scoped {
+        prompt.push_str(
+            " For one command, submit it with `sandboxPermissions` set to `with_additional_permissions`, \
+             a non-empty `justification`, and only the required resources in `additionalPermissions`. \
+             Omit `prefixRule` and `desktopSessionId` or set both to null. For example, request read access \
+             to the specific SDK directory a build needs outside the workspace. An existing parent directory \
+             can be requested to access siblings.",
+        );
+    }
+    if reusable {
+        prompt.push_str(
+            " If several commands need the same additional access, call `request_permissions` before running them \
+             and check the returned scope.",
+        );
+    }
+    if escalated {
+        prompt.push_str(
+            " If sandboxed grants cannot satisfy the task, use `require_escalated` with a non-empty \
+             `justification` and omit `additionalPermissions`.",
+        );
+    }
+    prompt.push_str(
+        " Omit permission fields when the command can run with current access. If a necessary command fails \
+         with signs of sandbox restrictions, such as a failure to access an outside path, resolve a host, or \
+         reach a dependency registry, identify the access it needs and request approval through the tool \
+         before retrying. Shell output such as `Permission denied` can indicate sandbox confinement. \
+         Stop attempting the operation if the user, a reviewer, or host policy refuses it.",
+    );
 }
 
 pub(super) fn append_roles(description: &mut String, base: &str) {
@@ -151,8 +202,7 @@ pub(super) fn append_tool_guidance(name: &str, target: &mut String, codemode_pro
     }
 }
 
-/// Keep the model's permissions in sync with the shell schema. The snapshot
-/// contains capability flags, not the host's lists of private paths.
+/// Report capability flags to the model without exposing the host's private paths.
 pub(crate) fn append_sandbox_capabilities(
     prompt: &mut String,
     permissions: &SessionPermissions,
@@ -164,19 +214,6 @@ pub(crate) fn append_sandbox_capabilities(
     prompt.push_str("\n\n<sandbox_capabilities>");
     prompt.push_str(&snapshot.to_string());
     prompt.push_str("</sandbox_capabilities>");
-    if snapshot["requestable"]
-        .as_object()
-        .is_some_and(|flags| flags.values().any(|enabled| enabled == true))
-    {
-        prompt.push_str(
-            "\nFor ordinary workspace commands omit the permission fields. \
-             For a one-time sandboxed grant, set `sandboxPermissions` to \
-             `with_additional_permissions`, give a non-empty `justification`, and list only the \
-             required requestable resources in `additionalPermissions`. Omit `prefixRule` and \
-             `desktopSessionId` or set both to null. An existing parent directory can be requested \
-             to access siblings. Never escalate after a denial.",
-        );
-    }
 }
 
 /// The system prompt used when no custom prompt replaces it. It names the

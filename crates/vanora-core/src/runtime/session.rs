@@ -1592,6 +1592,7 @@ impl AgentSession {
             &self.system_prompt_with_skills(),
             &mut tool_specs,
             &self.provider,
+            self.can_review_shell_escalation(),
         );
         let tokens = provider::estimate::estimate_context_tokens(
             &context,
@@ -1697,7 +1698,12 @@ impl AgentSession {
             with_skills
         };
         let mut tools = self.model_tool_specs()?;
-        let base = agent::model_system_prompt(&base, &mut tools, &self.provider);
+        let base = agent::model_system_prompt(
+            &base,
+            &mut tools,
+            &self.provider,
+            self.can_review_shell_escalation(),
+        );
         let mut system_prompt = active_system_prompt(&base, &self.permission);
         agent::append_sandbox_capabilities(
             &mut system_prompt,
@@ -1990,6 +1996,10 @@ impl AgentSession {
         self.interaction
             .as_ref()
             .is_some_and(InteractionClient::supports_sandbox_review)
+    }
+
+    pub(super) fn can_review_shell_escalation(&self) -> bool {
+        self.interaction.is_some() || self.permission.effective_axes().auto_review
     }
 
     pub(super) fn publish_sandbox_capabilities(&self) {
