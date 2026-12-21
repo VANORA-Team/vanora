@@ -111,9 +111,8 @@ pub(super) struct Recorder {
 
 struct Pending {
     workspace: WorkspaceSnapshots,
-    _lock: WorkspaceLock,
-    before: Capture,
-    path: PathBuf,
+    _active: WorkspaceLock,
+    before: Option<(Capture, PathBuf)>,
 }
 
 impl Recorder {
@@ -134,45 +133,72 @@ impl Recorder {
             };
             (snapshot.id, entry.id)
         };
-        self.pending = tokio::task::spawn_blocking(move || -> Result<_> {
-            let Some(workspace) = location.open().unwrap_or_else(|error| {
-                log::warn!("Cannot open checkpoint store: {error:#}");
-                None
-            }) else {
-                return Ok(None);
+        let (pending, outcome) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let Some(workspace) = location.open()? else {
+                return Ok((None, Ok(())));
             };
-            let Some(lock) = workspace.try_lock()? else {
-                return Ok(None);
+            let _store_lock = workspace.lock_store()?;
+            let idle = workspace.try_idle()?;
+            let overlap = workspace.overlap_marker();
+            let before = if idle.is_some() {
+                (|| -> Result<_> {
+                    match fs::remove_file(&overlap) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == ErrorKind::NotFound => {}
+                        Err(error) => return Err(error.into()),
+                    }
+                    recover(&workspace, &location.store)?;
+                    Ok(Some((
+                        workspace.capture()?,
+                        record_path(&workspace, session, entry),
+                    )))
+                })()
+            } else {
+                // Both batches may change the same checkout. Invalidate the
+                // earlier capture even if this batch finishes first.
+                File::create(&overlap)
+                    .context("mark overlapping workspace tool batches")
+                    .map(|_| None)
             };
-            recover(&workspace, &location.store)?;
-            let path = record_path(&workspace, session, entry);
-            // A missing record makes this range conversation-only. Never let a
-            // failed snapshot masquerade as an unchanged tool batch.
-            let Ok(before) = workspace.capture() else {
-                return Ok(None);
+            drop(idle);
+            // Even a batch without a capture can write files. Track its
+            // lifetime so a third batch cannot mistake the checkout for idle.
+            let active = workspace.mark_active()?;
+            let (before, outcome) = match before {
+                Ok(before) => (before, Ok(())),
+                Err(error) => (None, Err(error)),
             };
-            Ok(Some(Pending {
-                workspace,
-                _lock: lock,
-                before,
-                path,
-            }))
+            Ok((
+                Some(Pending {
+                    workspace,
+                    _active: active,
+                    before,
+                }),
+                outcome,
+            ))
         })
         .await??;
-        Ok(())
+        self.pending = pending;
+        outcome
     }
 
-    pub(super) async fn finish(&mut self) {
+    pub(super) async fn finish(&mut self) -> Result<()> {
         let Some(pending) = self.pending.take() else {
-            return;
+            return Ok(());
         };
-        let result = tokio::task::spawn_blocking(move || -> Result<()> {
+        tokio::task::spawn_blocking(move || -> Result<()> {
             let Pending {
                 workspace,
-                _lock,
+                _active,
                 before,
-                path,
             } = pending;
+            let Some((before, path)) = before else {
+                return Ok(());
+            };
+            let _store_lock = workspace.lock_store()?;
+            if workspace.overlap_marker().try_exists()? {
+                return Ok(());
+            }
             let after = workspace.capture()?;
             let record = if before == after && before.incomplete.is_none() {
                 Record::Unchanged
@@ -184,10 +210,8 @@ impl Recorder {
             };
             write_record(&path, &record)
         })
-        .await;
-        if let Err(error) = result.context("finish checkpoint").and_then(|r| r) {
-            log::warn!("Could not save workspace checkpoint: {error:#}");
-        }
+        .await
+        .context("finish checkpoint")?
     }
 }
 
@@ -221,9 +245,11 @@ impl AgentSession {
             && location.store.sessions_dir().join(".checkpoints").is_dir()
             && let Some(workspace) = location.open()?
             && workspace.journal().exists()
-            && let Some(_lock) = workspace.try_lock()?
         {
-            recover(&workspace, &location.store)?;
+            let _store_lock = workspace.lock_store()?;
+            if let Some(_idle) = workspace.try_idle()? {
+                recover(&workspace, &location.store)?;
+            }
         }
         Ok(())
     }
@@ -406,14 +432,20 @@ fn run_checkpoint(
     let mut position = None;
     let mut committed = false;
     let mut git_index = None;
-    let _lock;
+    let (_store_lock, _idle);
     if scope != CheckpointScope::Conversation {
         let (Some(w), Some(p)) = (workspace, persistence) else {
             return Ok(unavailable(
                 "File checkpoints require a trusted writable Git workspace and a saved session",
             ));
         };
-        _lock = w.try_lock()?.context("The workspace is busy")?;
+        _store_lock = w.lock_store()?;
+        let Some(idle) = w.try_idle()? else {
+            return Ok(unavailable(
+                "Wait for active workspace tool batches to finish",
+            ));
+        };
+        _idle = idle;
         recover(w, &p.store)?;
         let baseline =
             match collect_changes(w, snapshot.id, &snapshot.entries[index..], &mut changes) {
@@ -754,6 +786,14 @@ fn recover(workspace: &WorkspaceSnapshots, store: &SessionStore) -> Result<bool>
 fn write_record(path: &Path, record: &impl Serialize) -> Result<()> {
     let parent = path.parent().context("missing restore record directory")?;
     create_private_dir(parent)?;
+    // tempfile passes both paths directly to Win32 when persisting a file.
+    // Canonicalize the parent so those paths support long checkpoint names.
+    #[cfg(windows)]
+    let canonical_parent = parent.canonicalize()?;
+    #[cfg(windows)]
+    let parent = canonical_parent.as_path();
+    #[cfg(windows)]
+    let path = parent.join(path.file_name().context("missing restore record name")?);
     let mut temp = NamedTempFile::new_in(parent)?;
     serde_json::to_writer(&mut temp, record)?;
     temp.as_file().sync_all()?;

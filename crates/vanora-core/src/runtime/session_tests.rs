@@ -47,6 +47,15 @@ mod session_initialization_tests {
         mode: ToolExecutionMode,
         responses: Vec<MockResponse>,
     ) -> Result<(AgentSession, Arc<MockTransport>)> {
+        let (config, transport) = tool_config(root, mode, responses)?;
+        Ok((AgentSession::new(config)?, transport))
+    }
+
+    fn tool_config(
+        root: &Path,
+        mode: ToolExecutionMode,
+        responses: Vec<MockResponse>,
+    ) -> Result<(RunConfig, Arc<MockTransport>)> {
         let transport = MockTransport::with_responses(responses);
         let mut config = run_config(root);
         config.provider = "groq".parse()?;
@@ -54,7 +63,7 @@ mod session_initialization_tests {
         config.permission_preset = Some(PermissionPreset::FullAccess);
         config.tool_execution_mode = mode;
         config.request_options.http_transport = Some(transport.clone());
-        Ok((AgentSession::new(config)?, transport))
+        Ok((config, transport))
     }
 
     fn completion(delta: Value) -> MockResponse {
@@ -74,6 +83,154 @@ mod session_initialization_tests {
                 "name":name,"arguments":input.to_string()
             }}]}),
         )
+    }
+
+    fn init_checkpoint_workspace(root: &Path) -> Result<()> {
+        anyhow::ensure!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(root)
+                .status()?
+                .success(),
+            "could not initialize checkpoint workspace"
+        );
+        Ok(())
+    }
+
+    fn checkpoint_write(path: &str) -> [MockResponse; 2] {
+        [
+            call_tool("write", "write", json!({"path":path,"content":"written"})),
+            completion(json!({"content":"Created"})),
+        ]
+    }
+
+    #[tokio::test]
+    async fn checkpoint_lock_failure_warns_and_tools_still_run() -> Result<()> {
+        use crate::runtime::checkpoint_snapshot::WorkspaceSnapshots;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init_checkpoint_workspace(root)?;
+        let (config, _) = tool_config(
+            root,
+            ToolExecutionMode::Sequential,
+            checkpoint_write("result.txt").into(),
+        )?;
+        let store = SessionStore::project(root);
+        let mut session = AgentSession::create(config, store.clone())?;
+        let storage = store.sessions_dir().join(".checkpoints");
+        let workspace = WorkspaceSnapshots::discover(root.to_path_buf(), &storage)?
+            .context("missing checkpoint workspace")?;
+        std::fs::create_dir_all(workspace.journal().with_file_name("workspace.lock"))?;
+
+        let mut events = Vec::new();
+        session
+            .prompt("Write a file".into(), &mut |event| {
+                events.push(event);
+                Ok(())
+            })
+            .await?;
+        assert_eq!(std::fs::read_to_string(root.join("result.txt"))?, "written");
+        assert_eq!(
+            events.iter().filter(|event| matches!(event, AgentEvent::Warning { message } if message.contains("checkpoint"))).count(),
+            1
+        );
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            AgentEvent::AgentError { .. }
+                | AgentEvent::TurnEnd {
+                    error_message: Some(_),
+                    ..
+                }
+        )));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overlapping_checkpoint_batches_do_not_record_each_others_writes() -> Result<()> {
+        use crate::protocol::{CheckpointOptions, CheckpointReply, CheckpointScope};
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        init_checkpoint_workspace(root)?;
+        let store = SessionStore::project(root);
+        let session = |responses| -> Result<_> {
+            let (config, _) = tool_config(root, ToolExecutionMode::Sequential, responses)?;
+            AgentSession::create(config, store.clone())
+        };
+        let mut first = session(
+            checkpoint_write("first.txt")
+                .into_iter()
+                .chain(checkpoint_write("later.txt"))
+                .collect(),
+        )?;
+        let mut second = session(checkpoint_write("second.txt").into())?;
+        let (started, wait_for_start) = tokio::sync::oneshot::channel();
+        let (release, wait_for_release) = std::sync::mpsc::channel();
+        let first = tokio::spawn(async move {
+            let mut started = Some(started);
+            first
+                .prompt("First".into(), &mut move |event| {
+                    if matches!(event, AgentEvent::ToolCallStart { .. })
+                        && let Some(started) = started.take()
+                    {
+                        started
+                            .send(())
+                            .map_err(|()| anyhow::anyhow!("test stopped"))?;
+                        wait_for_release.recv()?;
+                    }
+                    Ok(())
+                })
+                .await?;
+            Ok::<_, anyhow::Error>(first)
+        });
+        let second_result = match wait_for_start.await {
+            Ok(()) => second.prompt("Second".into(), &mut |_| Ok(())).await,
+            Err(error) => Err(error.into()),
+        };
+        let _ = release.send(());
+        let mut first = first.await??;
+        second_result?;
+        assert!(root.join("first.txt").is_file());
+        assert!(root.join("second.txt").is_file());
+
+        let mut warnings = Vec::new();
+        first
+            .prompt("Later".into(), &mut |event| {
+                if let AgentEvent::Warning { message } = event {
+                    warnings.push(message);
+                }
+                Ok(())
+            })
+            .await?;
+        let CheckpointReply::List { points } = first.checkpoint(CheckpointOptions::List).await?
+        else {
+            panic!("expected checkpoint list")
+        };
+        assert_eq!(points.len(), 2);
+        assert!(!points[1].files, "overlap cannot be restored: {points:?}");
+        let CheckpointReply::List { points: other } =
+            second.checkpoint(CheckpointOptions::List).await?
+        else {
+            panic!("expected checkpoint list")
+        };
+        assert_eq!(other.len(), 1);
+        assert!(!other[0].files, "overlap cannot be restored: {other:?}");
+        let preview = first
+            .checkpoint(CheckpointOptions::Restore {
+                target_id: points[0].id.clone(),
+                scope: CheckpointScope::Files,
+                confirmation: None,
+            })
+            .await?;
+        let CheckpointReply::Confirm { files, .. } = preview else {
+            panic!("expected a file restore for the isolated batch: {preview:?}, {warnings:?}")
+        };
+        assert_eq!(
+            files.into_iter().map(|file| file.path).collect::<Vec<_>>(),
+            ["later.txt"]
+        );
+        Ok(())
     }
 
     // Exercise real tool dispatch, including recovery of the previous branch after reopening.

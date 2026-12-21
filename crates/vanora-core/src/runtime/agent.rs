@@ -551,8 +551,10 @@ pub(crate) async fn run_prompt_with_queue(
 ) -> Result<RunPromptOutcome> {
     let outcome = run_prompt_inner(context, callbacks, recorder.as_deref_mut()).await;
     // Cancellation and tool errors can leave real edits behind, too.
-    if let Some(recorder) = recorder {
-        recorder.finish().await;
+    if let Some(recorder) = recorder
+        && let Err(error) = recorder.finish().await
+    {
+        log::warn!("Could not save workspace checkpoint: {error:#}");
     }
     outcome
 }
@@ -2539,8 +2541,12 @@ async fn run_prompt_body(
             && tool_calls
                 .iter()
                 .any(|call| super::session_checkpoint::may_write(&call.name, &call.input))
+            && let Err(error) = recorder.begin().await
         {
-            recorder.begin().await?;
+            // A missing file checkpoint cannot prevent the requested tools from running.
+            sink(AgentEvent::Warning {
+                message: format!("Workspace checkpoint unavailable for this tool batch: {error:#}"),
+            })?;
         }
         // The persisted assistant response retains the provider's original calls. Resolve
         // only the execution projection, before fork selection and batch scheduling.
@@ -3529,8 +3535,12 @@ async fn run_prompt_body(
             }
         }
 
-        if let Some(recorder) = recorder.as_deref_mut() {
-            recorder.finish().await;
+        if let Some(recorder) = recorder.as_deref_mut()
+            && let Err(error) = recorder.finish().await
+        {
+            sink(AgentEvent::Warning {
+                message: format!("Could not save workspace checkpoint: {error:#}"),
+            })?;
         }
         if goal.current().is_some_and(|current| {
             Some(current.id) == limited_goal

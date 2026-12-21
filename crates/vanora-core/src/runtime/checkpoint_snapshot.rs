@@ -52,7 +52,7 @@ pub(crate) struct WorkspaceSnapshots {
     denials: std::sync::Arc<FileDenials>,
 }
 
-/// Exclusive access to one workspace store, released on drop.
+/// A workspace lock, released on drop.
 pub(crate) struct WorkspaceLock(File);
 
 impl Drop for WorkspaceLock {
@@ -215,23 +215,44 @@ impl WorkspaceSnapshots {
         self
     }
 
-    pub(crate) fn try_lock(&self) -> Result<Option<WorkspaceLock>> {
-        let lock = self.open_lock()?;
+    /// Protect Git objects against concurrent pruning and serialize restore and batch registration.
+    pub(crate) fn lock_store(&self) -> Result<WorkspaceLock> {
+        let lock = self.open_lock("workspace.lock")?;
+        fs2::FileExt::lock_exclusive(&lock).context("lock workspace snapshot store")?;
+        Ok(WorkspaceLock(lock))
+    }
+
+    /// Check whether there is an active tool batch while holding the store lock.
+    pub(crate) fn try_idle(&self) -> Result<Option<WorkspaceLock>> {
+        let lock = self.open_lock("active.lock")?;
         match fs2::FileExt::try_lock_exclusive(&lock) {
             Ok(()) => Ok(Some(WorkspaceLock(lock))),
-            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(None),
-            Err(error) => Err(error).context("lock workspace snapshots"),
+            Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                Ok(None)
+            }
+            Err(error) => Err(error).context("check for active workspace tool batches"),
         }
     }
 
-    fn open_lock(&self) -> Result<File> {
+    pub(crate) fn mark_active(&self) -> Result<WorkspaceLock> {
+        let lock = self.open_lock("active.lock")?;
+        fs2::FileExt::lock_shared(&lock).context("register active workspace tool batch")?;
+        Ok(WorkspaceLock(lock))
+    }
+
+    pub(crate) fn overlap_marker(&self) -> PathBuf {
+        self.directory.join("overlap")
+    }
+
+    fn open_lock(&self, name: &str) -> Result<File> {
         create_private_dir(&self.directory)?;
-        Ok(OpenOptions::new()
+        OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(self.directory.join("workspace.lock"))?)
+            .open(self.directory.join(name))
+            .with_context(|| format!("open workspace checkpoint lock {name}"))
     }
 
     /// A restore journal path callers may use to make a restore resumable.

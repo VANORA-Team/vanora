@@ -140,9 +140,11 @@ point for the previous state.
 In trusted, writable local Git workspaces, saved sessions use a private Git
 object store under the session directory. This requires Git with SHA-256
 support. Vanora compares eligible tracked and non-ignored untracked files
-before and after tool batches that may write, including Bash. Concurrent edits
-during a batch can be included. Review the diff before confirming. Background
-work after a batch, other worktrees, submodules, ignored untracked files,
+before and after tool batches that may write, including Bash. Overlapping tool
+batches in sessions sharing a worktree and session store can only be restored
+as conversation. File restore requires an idle worktree. External edits during
+a batch can be included. Review the diff before confirming. Background work
+after a batch, other worktrees, submodules, ignored untracked files,
 protected paths and external effects such as pushes are outside this coverage.
 The project index, branches and commits stay unchanged.
 
