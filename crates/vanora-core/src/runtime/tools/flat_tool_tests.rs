@@ -243,6 +243,7 @@ async fn sibling_roster_lists_runs_with_task_ids() {
         ],
         parent_session_id: None,
         origin: None,
+        report_due: false,
     };
     let registration = manager.begin_run(start, false).expect("run registration");
     let roster = super::sibling_roster(&manager, None);
@@ -265,6 +266,7 @@ async fn sibling_roster_lists_runs_with_task_ids() {
         ],
         parent_session_id: Some("session-a".to_owned()),
         origin: None,
+        report_due: false,
     };
     let owned_registration = manager.begin_run(owned, false).expect("owned registration");
     let foreign_roster = super::sibling_roster(&manager, Some("session-b"));
@@ -272,7 +274,9 @@ async fn sibling_roster_lists_runs_with_task_ids() {
         !foreign_roster.contains(owned_registration.run.task_id()),
         "sibling roster must exclude runs belonging to another session: {foreign_roster}"
     );
-    let (foreign_list, _) = super::list_subagent_runs(Some(&manager), Some("session-b")).unwrap();
+    let (foreign_list, _) = super::list_subagent_runs(Some(&manager), Some("session-b"))
+        .await
+        .unwrap();
     assert!(
         !foreign_list.contains(owned_registration.run.task_id()),
         "task_list must exclude runs belonging to another session: {foreign_list}"

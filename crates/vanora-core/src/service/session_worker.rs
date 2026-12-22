@@ -933,6 +933,8 @@ pub(crate) async fn run_worker(
     queue.abort();
     queue.wait_for_idle().await;
     close_pending_interactions(&pending, &events, true);
+    // An agent that waits for an answer gets none any more.
+    agent.shut_down_subagents().await;
     agent.clear_interaction_client();
     agent.shutdown_plugins().await;
     interaction_task.abort();

@@ -60,7 +60,7 @@ pub(super) struct WriteTargetPolicy<'a> {
 }
 
 impl WriteTargetPolicy<'_> {
-    fn check(&self, path: &ToolPath) -> Result<()> {
+    pub(super) fn check(&self, path: &ToolPath) -> Result<()> {
         ensure_target_not_protected(path)?;
         ensure_write_target_not_protected(
             path,

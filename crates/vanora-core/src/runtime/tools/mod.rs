@@ -1,5 +1,6 @@
 //! Fixed built-in tool set used by the headless agent runtime.
 
+mod agent_workspaces;
 mod apply_patch;
 mod ask;
 mod authorization;
@@ -15,6 +16,7 @@ mod registry;
 mod schema_coerce;
 mod session_search;
 mod subagent_dispatch;
+mod subagent_follow_up;
 mod subagent_recovery;
 mod web;
 
@@ -33,6 +35,7 @@ pub(crate) use registry::{
     definitions_for_with_plugins, is_reserved_builtin_tool_name, normalize_tool_names,
     send_message_spec,
 };
+pub(crate) use subagent_follow_up::{FollowUp, FollowUpContext, list_open_changes};
 pub(crate) use subagent_recovery::SubagentRecovery;
 pub(crate) use web::{SearchSession, search_disabled_by_env};
 
@@ -73,7 +76,7 @@ use crate::runtime::{
         BackgroundSubagentKind, BackgroundSubagentManager, BackgroundSubagentMessageOutcome,
         BackgroundSubagentResult, BackgroundSubagentSnapshot, BackgroundSubagentStart,
         BackgroundSubagentStatus, MISSING_SUBAGENT_RESULT, RunHandle, StepProgress,
-        execute_selected_subagent_invocation, subagent_target,
+        SubagentDeliveryState, execute_selected_subagent_invocation, subagent_target,
     },
     subagent_workspace::{CheckoutRetention, IsolatedSubagentWorkspace, WorktreeDelivery},
     subagents::{SubagentDefinition, discover_agent_catalog_with_extras, strip_subagent_catalog},
@@ -91,6 +94,7 @@ use std::{
 };
 use tempfile::Builder as TempFileBuilder;
 
+pub(crate) use self::agent_workspaces::INTEGRATE_APPROVAL_NAME;
 pub(crate) use self::bash::{bash_desktop_session_id, run_rpc_bash};
 pub(crate) use self::schema_coerce::coerce_tool_arguments;
 pub(crate) use self::session_search::SESSION_SEARCH_TOOL_NAME;
@@ -988,19 +992,26 @@ where
             };
         }
         "agent_workspaces" => {
-            return match Box::pin(run_task_tool(
-                "workspaces",
+            let active_workflows = crate::runtime::workflow::workflow_runs(workflows)
+                .into_iter()
+                .filter(|run| run.is_active())
+                .map(|run| run.id)
+                .collect();
+            return match Box::pin(agent_workspaces::run(
                 &call.input,
-                root,
-                workspace,
-                command_executor,
-                ChildPermission::inherit(permissions),
-                interaction,
-                session_allowed_tools,
-                subagent_config,
-                background_subagents,
-                queue,
-                cancellation,
+                agent_workspaces::SettleContext {
+                    call_id: &call.id,
+                    root,
+                    workspace,
+                    permissions,
+                    interaction,
+                    session_allowed_tools,
+                    reviewer,
+                    config: subagent_config,
+                    background_subagents,
+                    active_workflows,
+                    cancellation,
+                },
             ))
             .await
             {
@@ -1056,7 +1067,9 @@ where
             return match list_subagent_runs(
                 background_subagents,
                 subagent_config.request_options.session_id.as_deref(),
-            ) {
+            )
+            .await
+            {
                 Ok((content, is_error)) => {
                     finalize_tool_result(ToolResult::text(content, is_error))
                 }
@@ -2350,14 +2363,13 @@ async fn run_subagents(
         Some("list") => return list_subagents(input, config),
         Some("workspaces") => {
             let managed_root = config
-                .agent_user_dir
-                .parent()
-                .context("subagent isolation requires a configured Vanora data directory")?
-                .join("subagent-worktrees");
-            return Ok((
-                crate::runtime::subagent_workspace::list_managed_workspaces(&managed_root)?,
-                false,
-            ));
+                .worktree_directory()
+                .context("subagent isolation requires a configured Vanora data directory")?;
+            let listing = tokio::task::spawn_blocking(move || {
+                crate::runtime::subagent_workspace::list_managed_workspaces(&managed_root)
+            })
+            .await?;
+            return Ok((listing, false));
         }
         Some("status") => {
             validate_background_control_input(input, "status")?;
@@ -2668,6 +2680,15 @@ async fn run_subagents(
             .and_then(InteractionClient::submission_ref)
             .map(str::to_owned);
         let interaction = interaction.map(InteractionClient::for_background);
+        let sender = queue.and_then(AgentQueueHandle::background_sender);
+        // The session has to tell the parent how the run ended, even if it
+        // closes first. A completion that belongs to one participant's prompt
+        // is not repeated to the whole room, and a workflow collects its own.
+        let report_due = if sender.is_some() {
+            completion_origin.is_none()
+        } else {
+            permission.workflow.is_none() && manager.completion_wait().is_some()
+        };
         let exclusive = recovering
             && executable.iter().any(|task| {
                 task.isolation
@@ -2717,14 +2738,18 @@ async fn run_subagents(
                         })
                     },
                 )?;
+                if report_due {
+                    manager.expect_report(&task_id);
+                }
                 (task_id, "Resumed")
             } else {
-                let start = subagent_start(
+                let mut start = subagent_start(
                     &invocation,
                     &invocation_tasks(&invocation),
                     &definitions,
                     config,
                 );
+                start.report_due = report_due;
                 let task_id =
                     manager.start_owned(start, workflow.as_ref(), move |context| async move {
                         let (task_cancellation, inbox, run) = context.into_parts();
@@ -2759,7 +2784,16 @@ async fn run_subagents(
         let mut content = format!(
             "{verb} background subagent task {task_id} ({task_count} task(s)). The taskId identifies this run for task_get (progress and result), send_message (input) and task_stop (cancellation)."
         );
-        if let Some(target) = queue.and_then(AgentQueueHandle::background_sender) {
+        if let Some(target) = sender {
+            if completion_origin.is_none()
+                && let Some(limit) = config.lifecycle.stall_notice()
+            {
+                let notice =
+                    subagent_follow_up::stall_notice(manager.subscribe(), task_id.clone(), limit);
+                target
+                    .clone()
+                    .watch(async move { notice.await.map(BackgroundInput::Notification) });
+            }
             let completion = subagent_completion(manager.subscribe(), task_id);
             if target.watch(async move {
                 let text = completion.await?;
@@ -2774,6 +2808,8 @@ async fn run_subagents(
                 content.push(' ');
                 content.push_str(BACKGROUND_COMPLETION_GUIDANCE);
             }
+        } else if report_due {
+            content.push_str(" This run waits for it before it ends, and then reports the result.");
         }
         if let Some(warning) = &owns_warning {
             content.push_str("\n\n");
@@ -3194,12 +3230,15 @@ fn ensure_subagent_belongs_to_session(
     Ok(())
 }
 
-fn list_subagent_runs(
+async fn list_subagent_runs(
     background_subagents: Option<&BackgroundSubagentManager>,
     caller_session_id: Option<&str>,
 ) -> Result<(String, bool)> {
     let manager = background_subagents
         .context("background subagent lifecycle is unavailable in this agent")?;
+    // The store is shared, so it can list runs whose process died since.
+    let store = manager.clone();
+    tokio::task::spawn_blocking(move || store.reconcile_store()).await?;
     let runs: Vec<_> = manager
         .runs()
         .into_iter()
@@ -3233,6 +3272,9 @@ fn list_subagent_runs(
                 .count(),
             run.steps.len()
         ));
+        for state in run.steps.iter().filter_map(|step| step.delivery) {
+            output.push_str(&format!("  changes {}", state.as_str()));
+        }
     }
     Ok((output, false))
 }
@@ -3387,6 +3429,9 @@ pub(crate) fn format_subagent_step_progress(
     if let Some(activity) = &step.activity {
         let _ = write!(progress, " · {activity}");
     }
+    if let Some(state) = step.delivery {
+        let _ = write!(progress, " · changes {}", state.as_str());
+    }
     if let Some(last) = step.log.last() {
         let _ = write!(progress, " · last event: {last}");
     }
@@ -3450,10 +3495,8 @@ async fn execute_subagent_work(
     let selected = resume.and_then(|plan| plan.selection(run.as_ref()));
     let step = |index: usize| run.as_ref().map(|run| run.step(index));
     let managed_root = config
-        .agent_user_dir
-        .parent()
-        .context("subagent isolation requires a configured Vanora data directory")?
-        .join("subagent-worktrees");
+        .worktree_directory()
+        .context("subagent isolation requires a configured Vanora data directory")?;
     if cancellation.is_cancelled() {
         bail!("subagent execution cancelled before workspace isolation");
     }
@@ -3498,6 +3541,12 @@ async fn execute_subagent_work(
                             &managed_root,
                         )
                         .await
+                        .and_then(|isolated| {
+                            if let Some(step) = &step {
+                                isolated.set_owner(&step.delivery_owner())?;
+                            }
+                            Ok(isolated)
+                        })
                         .with_context(|| {
                             format!(
                                 "subagent {:?} was not started because an isolated Git worktree could not be created",
@@ -3535,7 +3584,13 @@ async fn execute_subagent_work(
                         let delivery = match deliver_isolated_work(
                             isolated,
                             &permission,
+                            &config,
                             result.is_ok(),
+                            |state| {
+                                if let Some(step) = &step {
+                                    step.set_delivery(state);
+                                }
+                            },
                         )
                         .await
                         {
@@ -3579,6 +3634,9 @@ async fn execute_subagent_work(
             )?;
             if let Some(run) = &run {
                 run.set_shared_worktree(isolated.container_path().to_path_buf());
+                isolated
+                    .set_owner(&run.delivery_owner(None))
+                    .context("record whose changes the isolated Git worktree holds")?;
             }
             let others_completed = match (resume, &selected) {
                 (Some(plan), Some((index, _))) => plan.other_steps_completed(*index),
@@ -3633,7 +3691,14 @@ async fn execute_subagent_work(
             let (mut output, mut any_error) =
                 format_subagent_results(results, &definitions, &config);
             let completed = !any_error && others_completed;
-            let delivery = match deliver_isolated_work(isolated, &permission, completed).await {
+            let delivered =
+                deliver_isolated_work(isolated, &permission, &config, completed, |state| {
+                    if let Some(run) = &run {
+                        run.set_shared_delivery(state);
+                    }
+                })
+                .await;
+            let delivery = match delivered {
                 Ok(delivery) => delivery.summary,
                 Err(error) => {
                     any_error = true;
@@ -3718,11 +3783,14 @@ async fn execute_unisolated_work(
 }
 
 /// Deliver the work of an isolated child. Its checkout stays only for a later
-/// step of its workflow, or to resume work that has not `completed`.
+/// step of its workflow, or to resume work that has not `completed`. `show`
+/// receives what the parent can do with the changes, if there are any.
 async fn deliver_isolated_work(
     isolated: IsolatedSubagentWorkspace,
     permission: &ChildPermission,
+    config: &SubagentConfig,
     completed: bool,
+    show: impl FnOnce(Option<SubagentDeliveryState>),
 ) -> Result<WorktreeDelivery> {
     let retention = match &permission.workflow {
         _ if !completed => CheckoutRetention::ForResume,
@@ -3730,13 +3798,30 @@ async fn deliver_isolated_work(
         None => CheckoutRetention::Remove,
     };
     let container = isolated.container_path().to_path_buf();
-    let delivery = isolated.finish_delivery(retention).await?;
+    let delivery = isolated.finish_delivery(retention).await;
+    show(match &delivery {
+        Ok(delivery) => delivery.state,
+        // The checkout still has everything.
+        Err(_) => Some(SubagentDeliveryState::Resumable),
+    });
+    request_worktree_cleanup(config);
+    let delivery = delivery?;
     if retention == CheckoutRetention::UntilWorkflowCompletes
         && let Some(workflow) = &permission.workflow
     {
         workflow.hold_checkout(container);
     }
     Ok(delivery)
+}
+
+/// Have the process's cleanup thread look for what subagents left behind.
+pub(crate) fn request_worktree_cleanup(config: &SubagentConfig) {
+    if let Some(managed_root) = config.worktree_directory() {
+        crate::runtime::subagent_workspace::reaper::request(
+            managed_root,
+            config.lifecycle.retention(),
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4217,8 +4302,82 @@ async fn run_one_subagent(
     result
 }
 
+/// How long a cancelled child has to stop by itself. Its tools normally end
+/// at once, but one that ignores the cancellation would keep the child alive.
+const CHILD_STOP_WAIT: Duration = Duration::from_secs(10);
+/// How long it has after its processes were killed.
+const CHILD_KILL_WAIT: Duration = Duration::from_secs(20);
+/// The same when the session is closing and waits for the child.
+const CHILD_FORCED_KILL_WAIT: Duration = Duration::from_secs(2);
+
+/// Run a child agent until it ends, or until it ignored its cancellation for
+/// too long. Its conversation and worktree are saved either way.
 #[allow(clippy::too_many_arguments)]
 async fn run_child_agent(
+    task: SubagentTask,
+    definition: SubagentDefinition,
+    child_root: &Path,
+    child_workspace: &ToolWorkspace,
+    command_executor: &Arc<dyn ToolCommandExecutor>,
+    location: SubagentLocation<'_>,
+    config: &SubagentConfig,
+    permission: &ChildPermission,
+    interaction: Option<&InteractionClient>,
+    cancellation: &CancellationToken,
+    inbox: Option<&AgentQueueHandle>,
+    background_subagents: Option<&BackgroundSubagentManager>,
+    step: Option<&StepProgress>,
+    prior_messages: Option<&[crate::runtime::model::Message]>,
+    prompt_override: Option<String>,
+) -> Result<String> {
+    // A child that works in place shares the parent's processes.
+    let owns_processes = matches!(location, SubagentLocation::Worktree(_));
+    let child = Box::pin(drive_child_agent(
+        task,
+        definition,
+        child_root,
+        child_workspace,
+        command_executor,
+        location,
+        config,
+        permission,
+        interaction,
+        cancellation,
+        inbox,
+        background_subagents,
+        step,
+        prior_messages,
+        prompt_override,
+    ));
+    let overdue = async {
+        cancellation.cancelled().await;
+        let forced = async {
+            match step {
+                Some(step) => step.force_stopped().await,
+                None => std::future::pending().await,
+            }
+        };
+        let kill_wait = tokio::select! {
+            () = tokio::time::sleep(CHILD_STOP_WAIT) => CHILD_KILL_WAIT,
+            () = forced => CHILD_FORCED_KILL_WAIT,
+        };
+        if owns_processes {
+            command_executor.reset_sessions();
+        }
+        tokio::time::sleep(kill_wait).await;
+    };
+    tokio::select! {
+        biased;
+        result = child => result,
+        () = overdue => {
+            log::warn!("vanora: ended a subagent that did not stop after its cancellation");
+            bail!("subagent execution cancelled; it did not stop in time and was ended")
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_child_agent(
     task: SubagentTask,
     definition: SubagentDefinition,
     child_root: &Path,
@@ -4870,6 +5029,9 @@ mod skill_read_tests;
 
 #[cfg(test)]
 mod tool_alignment_tests;
+
+#[cfg(test)]
+mod agent_workspaces_tests;
 
 #[cfg(test)]
 mod subagent_list_tests;

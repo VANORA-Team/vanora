@@ -108,6 +108,8 @@ pub struct VanoraSettings {
     pub subagents: SubagentModels,
     /// Report completed background subagent runs as parent queue input.
     pub subagent_notify_parent: bool,
+    /// How finished and stuck subagents are followed up, from `subagents`.
+    pub subagent_lifecycle: crate::runtime::SubagentLifecycle,
     /// Project plugin trust hashes keyed by plugin name.
     pub trusted_plugins: BTreeMap<String, String>,
     /// The user's `defaultProjectTrust: "always"`: treat project plugins as
@@ -177,6 +179,7 @@ impl Default for VanoraSettings {
             input_request_notification_mode: TaskCompletionNotificationMode::default(),
             subagents: SubagentModels::default(),
             subagent_notify_parent: false,
+            subagent_lifecycle: crate::runtime::SubagentLifecycle::default(),
             codemode_workers: None,
             workflow_workers: None,
             full_tool_catalog: false,
@@ -424,6 +427,39 @@ impl VanoraSettings {
                 Some(value) => self.subagent_notify_parent = value,
                 None => log::warn!(
                     "vanora: invalid setting subagents.notifyParent in {}. Expected a boolean.",
+                    path.display()
+                ),
+            }
+        }
+        if let Some(value) = object.get("promptIntegration") {
+            match value.as_bool() {
+                Some(value) => self.subagent_lifecycle.prompt_integration = value,
+                None => log::warn!(
+                    "vanora: invalid setting subagents.promptIntegration in {}. Expected a boolean.",
+                    path.display()
+                ),
+            }
+        }
+        if let Some(value) = object.get("stallNoticeMinutes") {
+            match value.as_u64() {
+                Some(value) => self.subagent_lifecycle.stall_notice_minutes = value,
+                None => log::warn!(
+                    "vanora: invalid setting subagents.stallNoticeMinutes in {}. Expected a whole number of minutes, or 0 to disable the notice.",
+                    path.display()
+                ),
+            }
+        }
+        if let Some(value) = object.get("retentionDays") {
+            match value.as_u64().filter(|days| *days > 0) {
+                // The cleanup covers the worktrees of every repository, so one
+                // project does not decide how long the others keep theirs.
+                Some(_) if project => log::warn!(
+                    "vanora: ignoring setting subagents.retentionDays in {}. Set it in the user settings.",
+                    path.display()
+                ),
+                Some(value) => self.subagent_lifecycle.retention_days = value,
+                None => log::warn!(
+                    "vanora: invalid setting subagents.retentionDays in {}. Expected a positive number of days.",
                     path.display()
                 ),
             }
@@ -1550,6 +1586,18 @@ fn validate_settings_patch(patch: &Map<String, Value>) -> Result<()> {
                         "notifyParent" => ensure!(
                             value.is_boolean(),
                             "settings patch subagents.notifyParent must be a boolean"
+                        ),
+                        "promptIntegration" => ensure!(
+                            value.is_boolean(),
+                            "settings patch subagents.promptIntegration must be a boolean"
+                        ),
+                        "stallNoticeMinutes" => ensure!(
+                            value.as_u64().is_some(),
+                            "settings patch subagents.stallNoticeMinutes must be a whole number"
+                        ),
+                        "retentionDays" => ensure!(
+                            value.as_u64().is_some_and(|days| days > 0),
+                            "settings patch subagents.retentionDays must be a positive whole number"
                         ),
                         "roles" => {
                             let roles = value
@@ -3382,6 +3430,8 @@ mod subagent_settings_tests {
             r#"{
                 "subagents": {
                     "model": "user/global",
+                    "stallNoticeMinutes": 5,
+                    "retentionDays": 30,
                     "roles": {
                         "worker": {"model": "user/worker"},
                         "reviewer": {"model": "user/reviewer"}
@@ -3391,10 +3441,24 @@ mod subagent_settings_tests {
         )?;
         write(
             workspace.join(".vanora/settings.json"),
-            r#"{"subagents":{"roles":{"worker":{"model":"project/worker"}}}}"#,
+            r#"{"subagents":{
+                "promptIntegration": false,
+                "retentionDays": 1,
+                "roles":{"worker":{"model":"project/worker"}}
+            }}"#,
         )?;
 
         let settings = VanoraSettings::load(&workspace, &user);
+        // A project does not decide how long other projects keep their
+        // worktrees.
+        assert_eq!(
+            settings.subagent_lifecycle,
+            crate::runtime::SubagentLifecycle {
+                prompt_integration: false,
+                stall_notice_minutes: 5,
+                retention_days: 30,
+            }
+        );
         assert_eq!(
             settings.subagents.model,
             Some(SubagentRoleModel {

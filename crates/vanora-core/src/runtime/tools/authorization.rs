@@ -333,6 +333,12 @@ fn check_authorization(
             .and_then(Value::as_str)
             .context("apply_patch requires the complete patch text in `input`")?;
         Some(crate::runtime::apply_patch::affected_paths(patch)?)
+    } else if call.name == crate::runtime::tools::INTEGRATE_APPROVAL_NAME {
+        // The host makes this call and lists every file it is about to change.
+        Some(
+            serde_json::from_value::<Vec<String>>(call.input["paths"].clone())
+                .context("integrating a subagent's changes requires their `paths`")?,
+        )
     } else {
         None
     };
@@ -419,7 +425,7 @@ fn check_authorization(
     }
     let decision = decide(&permission_call, &permissions.context(boundary));
     // An approval or denial has to name every file the patch would change.
-    let decision = if patch_paths.is_some() {
+    let decision = if patch_paths.as_ref().is_some_and(|paths| !paths.is_empty()) {
         Decision {
             reason: describe_patch_paths(&decision.reason, &patch_policy_paths),
             ..decision

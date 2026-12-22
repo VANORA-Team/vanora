@@ -52,9 +52,10 @@ use crate::runtime::{
     model::{PiInputContent, PiTextContent, ToolCall},
     permissions::{AutoReviewer, SessionPermissions},
     subagent_runtime::{
-        BackgroundSubagentManager, BackgroundSubagentStatus, WorkflowSubagents, now_ms,
+        BackgroundSubagentManager, BackgroundSubagentStatus, SubagentDeliveryState,
+        WorkflowSubagents, now_ms,
     },
-    subagent_workspace::remove_delivered_checkouts,
+    subagent_workspace::delivery,
     tools::{self, ToolOutputEventEmitter, ToolResult},
 };
 
@@ -473,6 +474,13 @@ impl WorkflowRegistry {
             runs.remove(&id);
         }
         true
+    }
+
+    /// Wait until the run `id` ends. One that is not known does not run.
+    pub(crate) async fn wait_for_run(&self, id: &str) {
+        if let Some(record) = self.get(id) {
+            workflow_completion(record).await;
+        }
     }
 
     fn restored_result(&self, id: &str, include_results: bool) -> Option<ToolResult> {
@@ -1107,7 +1115,7 @@ async fn start_with_seed(
         }
         resume_meta.report_background_failure(&workflow, &mut outcome.result);
         if !outcome.result.is_error && !cancellation.is_cancelled() {
-            remove_delivered_checkouts(workflow.take_checkouts()).await;
+            release_held_changes(&workflow, background_subagents, &mut outcome.result).await;
         }
         let result = consume_run_outcome(outcome, true, session_allowed_tools, emit_event);
         let id = format!("wf-{}", uuid::Uuid::new_v4());
@@ -1258,6 +1266,7 @@ fn spawn_workflow_run(
     let task_notify = Arc::clone(&notify);
     let workflow = job.workflow.clone();
     let task_workflow = workflow.clone();
+    let task_subagents = job.background_subagents.clone();
     let task_resume = resume_meta.clone();
     let task_history = history.clone();
 
@@ -1332,7 +1341,8 @@ fn spawn_workflow_run(
         // A run not recorded as completed can be resumed. Its finished steps
         // then replay their results, which name these checkouts.
         if completed {
-            remove_delivered_checkouts(task_workflow.take_checkouts()).await;
+            release_held_changes(&task_workflow, task_subagents.as_ref(), &mut outcome.result)
+                .await;
         }
         let mut state = task_shared
             .lock()
@@ -2177,6 +2187,45 @@ fn restored_workflow_result(record: &WorkflowRecord, include_results: bool) -> T
         outcome.result.clone(),
         include_results,
     )
+}
+
+/// Let go of the worktrees that the steps of a completed workflow left for
+/// later steps, and tell the parent which changes it now has to settle.
+async fn release_held_changes(
+    workflow: &WorkflowSubagents,
+    background_subagents: Option<&BackgroundSubagentManager>,
+    result: &mut ToolResult,
+) {
+    let containers = workflow.take_checkouts();
+    if containers.is_empty() {
+        return;
+    }
+    let released = tokio::task::spawn_blocking(move || {
+        delivery::release_held(&containers)
+            .iter()
+            .map(|changes| (changes.reference(), changes.describe()))
+            .collect::<Vec<_>>()
+    })
+    .await;
+    let released = match released {
+        Ok(released) if released.is_empty() => return,
+        Ok(released) => released,
+        Err(error) => {
+            log::warn!("vanora: could not release the worktrees of a workflow: {error}");
+            return;
+        }
+    };
+    let mut note = "Changes of this workflow that are not integrated:".to_owned();
+    for (reference, line) in released {
+        if let Some(manager) = background_subagents {
+            manager.set_delivery(&reference, SubagentDeliveryState::Pending);
+        }
+        note.push('\n');
+        note.push_str(&line);
+    }
+    note.push('\n');
+    note.push_str(delivery::SETTLE_GUIDANCE);
+    append_workflow_note(result, &note);
 }
 
 fn append_workflow_note(result: &mut ToolResult, note: &str) {

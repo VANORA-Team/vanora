@@ -493,6 +493,7 @@ mod tests {
             }],
             parent_session_id: Some("session".to_owned()),
             origin: None,
+            report_due: false,
         };
 
         // Parallel lanes overlapping on a path segment boundary trigger a warning.

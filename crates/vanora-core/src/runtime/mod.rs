@@ -34,6 +34,7 @@ mod html_preview;
 pub mod images;
 pub mod interaction;
 mod js_sandbox;
+mod lease;
 mod lsp;
 mod mcp;
 pub mod mcp_server;
@@ -253,7 +254,7 @@ pub(crate) use session_config::legacy_permission_preset;
 pub use session_config::{
     AgentQueueSnapshot, AgentQueueStatus, ClearedQueue, CodeModeMode, PermissionMode,
     PromptBehavior, PromptDisposition, QueueMode, QueuedInputDisposition, RunConfig,
-    SIGNED_OUT_MODEL_ID, SessionDefaults, SessionStartConfig, ToolExecutionMode,
+    SIGNED_OUT_MODEL_ID, SessionDefaults, SessionStartConfig, SubagentLifecycle, ToolExecutionMode,
     is_signed_out_model, select_host_chat_model, signed_out_placeholder_model,
 };
 pub(crate) use session_config::{
@@ -326,7 +327,8 @@ pub use subagent_runtime::{
     BackgroundSubagentKind, BackgroundSubagentMessageOutcome, BackgroundSubagentSnapshot,
     BackgroundSubagentStatus, MAX_ACTIVE_BACKGROUND_SUBAGENT_TASKS, MAX_BACKGROUND_SUBAGENT_TASKS,
     MAX_PARALLEL_SUBAGENTS, MAX_SUBAGENT_STEP_LOG, MAX_SUBAGENT_TASKS, SubagentControl,
-    SubagentExecutionResult, SubagentStepSnapshot, SubagentStepStatus, execute_subagent_invocation,
+    SubagentDeliveryState, SubagentExecutionResult, SubagentStepSnapshot, SubagentStepStatus,
+    execute_subagent_invocation,
 };
 pub use subagents::{
     AgentScope, BUILTIN_AGENT_IDS, ResolvedSubagentModel, SubagentDefinition, SubagentIsolation,

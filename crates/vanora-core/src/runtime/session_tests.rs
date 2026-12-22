@@ -4115,6 +4115,118 @@ mod session_initialization_tests {
         Ok(())
     }
 
+    // A headless run has no later turn in which a background agent could
+    // report, and an agent's changes are lost to a parent that forgets them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_ends_only_after_its_agents_reported_and_their_changes_came_up() -> Result<()> {
+        const OPEN_CHANGES: &str = "Subagent changes that are not integrated";
+        fn last_message(body: &Value) -> &Value {
+            body["messages"].as_array().unwrap().last().unwrap()
+        }
+
+        let build = std::env::current_exe()?;
+        let target = build.parent().unwrap().parent().unwrap();
+        if dunce::canonicalize(target)?.starts_with(dunce::canonicalize(std::env::temp_dir())?) {
+            eprintln!("skipped: the build's target folder is in the temporary folder");
+            return Ok(());
+        }
+        for integrates in [true, false] {
+            let directory = tempfile::tempdir_in(target)?;
+            let repo = directory.path().join("repo");
+            std::fs::create_dir_all(&repo)?;
+            let repo = dunce::canonicalize(&repo)?;
+            let git = |args: &[&str]| -> Result<String> {
+                let output = std::process::Command::new("git")
+                    .current_dir(&repo)
+                    .args(["-c", "user.name=Test", "-c", "user.email=test@localhost"])
+                    .args(["-c", "commit.gpgsign=false"])
+                    .args(args)
+                    .output()?;
+                anyhow::ensure!(output.status.success(), "git {args:?} failed");
+                Ok(String::from_utf8(output.stdout)?)
+            };
+            git(&["init", "--quiet"])?;
+            std::fs::write(repo.join("seed.txt"), "seed\n")?;
+            git(&["add", "seed.txt"])?;
+            git(&["commit", "--quiet", "--message", "base"])?;
+
+            let mut config = run_config(&repo);
+            config.provider = "groq".parse()?;
+            config.api = Some(ProviderApi::OpenAiCompletions);
+            config.permission_preset = Some(PermissionPreset::FullAccess);
+            config.agent_user_dir = directory.path().join("data/agents");
+            let transport = MockTransport::with_handler(move |request| {
+                let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                let last = last_message(&body);
+                match last["tool_call_id"].as_str() {
+                    Some("search") => {
+                        return call_tool(
+                            "delegate",
+                            "tool_call",
+                            json!({"name": "agent", "arguments": {"agent": "worker", "task": "write the file"}}),
+                        );
+                    }
+                    Some("write") => return completion(json!({"content": "child report"})),
+                    Some("settle") => return completion(json!({"content": "integrated"})),
+                    Some(_) => return completion(json!({"content": "delegated"})),
+                    None => {}
+                }
+                match last["content"].as_str().unwrap_or_default() {
+                    "delegate" => call_tool(
+                        "search",
+                        "tool_search",
+                        json!({"query": "select:agent,agent_workspaces"}),
+                    ),
+                    "write the file" => call_tool(
+                        "write",
+                        "write",
+                        json!({"path": "work.txt", "content": "work\n"}),
+                    ),
+                    text if integrates && text.contains(OPEN_CHANGES) => {
+                        let (_, open) = text.split_once(OPEN_CHANGES).unwrap();
+                        let (_, listed) = open.split_once("\n- ").unwrap();
+                        let (task, _) = listed.split_once(' ').unwrap();
+                        call_tool(
+                            "settle",
+                            "tool_call",
+                            json!({"name": "agent_workspaces", "arguments": {"action": "integrate", "task": task}}),
+                        )
+                    }
+                    _ => completion(json!({"content": "left for the user"})),
+                }
+            });
+            config.request_options.http_transport = Some(transport.clone());
+            let mut session = AgentSession::create(config, SessionStore::project(&repo))?;
+            session.wait_for_background_agents(std::time::Duration::from_secs(120));
+
+            session.prompt("delegate".into(), &mut |_| Ok(())).await?;
+            session
+                .prompt("anything else?".into(), &mut |_| Ok(()))
+                .await?;
+
+            assert_eq!(session.background_subagents.active_count(), 0);
+            let follow_ups = transport
+                .requests()
+                .iter()
+                .filter_map(|request| {
+                    serde_json::from_slice::<Value>(request.body.as_deref()?).ok()
+                })
+                .filter_map(|body| Some(last_message(&body)["content"].as_str()?.to_owned()))
+                .filter(|text| text.contains(OPEN_CHANGES))
+                .collect::<Vec<_>>();
+            assert_eq!(follow_ups.len(), 1, "one reminder: {follow_ups:#?}");
+            assert!(
+                follow_ups[0].contains("child report") && follow_ups[0].contains("work.txt"),
+                "{}",
+                follow_ups[0]
+            );
+            assert_eq!(repo.join("work.txt").exists(), integrates);
+            let branches = git(&["branch", "--list", "vanora/subagent/*"])?;
+            assert_eq!(branches.is_empty(), integrates, "{branches}");
+        }
+        Ok(())
+    }
+
     // Unlike an explicit retry, reopening must recover only the interrupted
     // lane of a mixed batch and tell the parent before it can take over.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

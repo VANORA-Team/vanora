@@ -36,6 +36,10 @@ pub(crate) const DEFERRED_TOOL_HINTS: &[(&str, &str)] = &[
     ),
     ("list_agents", "available subagent roles"),
     (
+        "agent_workspaces",
+        "preview, integrate, discard or defer the changes of isolated subagents",
+    ),
+    (
         "workflow",
         "scripted stages, parallel branches and shared verification with subagents",
     ),
@@ -466,7 +470,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "agent and task define one assignment. A tasks batch runs in parallel. A chain passes each result to the next assignment. Each child receives its own task text, which can include shared interface requirements. cwd selects the directory and owns describes expected edit paths. Overlapping writes can conflict. ",
                 "Call planner when planning input would help, such as comparing approaches or proposing dependencies and role assignments. Include available roles when asking for assignments. ",
                 "Context can be fresh or forked. Explorer and planner read in place by default. Writable built-in roles default to isolated Git worktrees. Direct isolation works in the specified directory. ",
-                "Worktree results include the branch and diff for the parent. A completed child's worktree is removed and its branch kept. Project-defined roles require confirmation. Child agents cannot spawn agents. ",
+                "Worktree results include the branch and diff for the parent. A completed child's worktree is removed, and its changes wait on a branch until agent_workspaces integrates or discards them. Project-defined roles require confirmation. Child agents cannot spawn agents. ",
                 "A launch returns a taskId once registered, while the children continue running. task_get reads progress and results, send_message delivers input and task_stop requests cancellation. Resume continues a saved run from its conversation and worktree.",
             ).to_owned(),
             input_schema: json!({
@@ -527,8 +531,22 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "agent_workspaces".to_owned(),
-            description: "Lists persisted isolated subagent worktrees.".to_owned(),
-            input_schema: json!({"type":"object","properties":{},"additionalProperties":false}),
+            description: concat!(
+                "Lists and settles the changes that subagents delivered from isolated Git worktrees. ",
+                "preview shows what a delivery changes and where it conflicts with the current files. integrate merges it into the current files, keeps uncommitted work and does not commit. If a file conflicts, nothing is written unless conflicts is markers. ",
+                "discard drops the changes. defer keeps them until the session reopens. After integrate or discard the worktree and its branch are removed, and a patch stays for some days.",
+            ).to_owned(),
+            input_schema: json!({
+                "type":"object",
+                "properties":{
+                    "action":{"type":"string","enum":["list","preview","integrate","discard","defer"],"default":"list"},
+                    "task":{"type":"string","minLength":1,"description":"taskId or child reference from agent, task_get or list. A batch ID selects all of its children. Required except for list."},
+                    "paths":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"description":"For preview and integrate: only these files, named as preview lists them."},
+                    "conflicts":{"type":"string","enum":["fail","markers"],"description":"For integrate: markers writes conflicting files with conflict markers to resolve."},
+                    "reason":{"type":"string","minLength":1,"description":"Why the changes are deferred or discarded. Required for defer."}
+                },
+                "additionalProperties":false
+            }),
             constrained_sampling: None,
             execution_mode: Some(crate::runtime::ToolExecutionMode::Sequential),
         },
@@ -623,7 +641,7 @@ pub(crate) fn definitions() -> Vec<ToolSpec> {
                 "`await parallel(steps.map(step => agent(step)))` takes an array of promises and returns results in input order, using `{status: 'failed', error}` for failures. `await pipeline(items, item => agent(item))` waits for each mapped step before starting the next. ",
                 "`phase('Review')` labels progress and `args` holds the supplied input. Use `text(ALL_TOOLS)` to see callable tools and their input schemas. Pass one object to a tool, as in `await tools.read({path: 'report.md'})`, or omit the argument if an empty object is valid. ",
                 "Git worktree steps return isolated output for parent integration. Explorer and planner read in place by default. Writable built-in roles use worktrees in Git repositories with a commit, falling back to direct elsewhere. Explicit isolation: 'worktree' requires Git. ",
-                "cwd selects a step's directory, including an earlier step's delivered worktree. schema describes structured output. A changed worktree step returning an object includes branch, path, patch, source_snapshot and changed_paths under _worktree. Delivered worktrees are removed when the workflow completes and their branches kept. ",
+                "cwd selects a step's directory, including an earlier step's delivered worktree. schema describes structured output. A changed worktree step returning an object includes branch, path, patch, source_snapshot and changed_paths under _worktree. Delivered worktrees are removed when the workflow completes. Their branches keep the changes until agent_workspaces settles them. ",
                 "Start returns a run_id. Queued runs are waiting for a worker. Status reports progress, result collects output, cancel requests cancellation and resume continues saved progress.",
             ).to_owned(),
             input_schema: json!({
@@ -770,6 +788,7 @@ pub(crate) fn is_reserved_builtin_tool_name(name: &str) -> bool {
             lower.as_str(),
             "glob" | "process" | "subagent" | "history" | "workflow_directory"
         )
+        || lower == super::INTEGRATE_APPROVAL_NAME
         || is_mcp_resource_tool(&lower)
         || lower.starts_with("mcp__")
         || definitions()

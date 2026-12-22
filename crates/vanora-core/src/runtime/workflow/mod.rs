@@ -85,6 +85,7 @@ mod tests {
                 system_prompt: String::new(),
                 origin: None,
                 team: Default::default(),
+                lifecycle: Default::default(),
             };
             Self {
                 _directory: directory,
@@ -1462,6 +1463,13 @@ mod tests {
             "{}",
             result.content
         );
+        // The steps passed the changes among themselves. The parent has to
+        // hear that they are still not in its files.
+        let (_, open) = result
+            .content
+            .split_once("not integrated:")
+            .expect("the workflow lists its changes");
+        assert!(open.contains("src/app.txt"), "{}", result.content);
         assert_eq!(
             fs::read_to_string(src.join("app.txt")).unwrap(),
             "original\n",

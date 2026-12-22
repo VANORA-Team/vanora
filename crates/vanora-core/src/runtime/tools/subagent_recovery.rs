@@ -193,6 +193,8 @@ impl SubagentRecovery<'_> {
 
     pub(crate) async fn run(&mut self, messages: &[Message]) -> Option<String> {
         let session = self.config.request_options.session_id.as_deref()?;
+        // This also notices runs of this session whose process died.
+        let missed = subagent_follow_up::list_missed_results(self.manager, session).await;
         let mut report = Vec::new();
         for run in self
             .manager
@@ -230,7 +232,15 @@ impl SubagentRecovery<'_> {
                 }
             }
         }
-        (!report.is_empty())
-            .then(|| format!("Background subagent recovery:\n{}", report.join("\n")))
+        let recovered = (!report.is_empty())
+            .then(|| format!("Background subagent recovery:\n{}", report.join("\n")));
+        // An agent that was just resumed has its worktree in use again, so its
+        // changes are not listed as open.
+        let open = list_open_changes(self.config, self.manager, true).await;
+        let sections = [recovered, missed, open]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        (!sections.is_empty()).then(|| sections.join("\n\n"))
     }
 }

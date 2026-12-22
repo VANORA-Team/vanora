@@ -1,5 +1,9 @@
 //! Git worktree isolation for native subagents.
 
+pub(crate) mod delivery;
+pub(crate) mod integrate;
+pub(crate) mod reaper;
+
 use std::{
     collections::hash_map::DefaultHasher,
     fs::{self, OpenOptions},
@@ -16,8 +20,13 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 
+pub(crate) use delivery::DeliveryOwner;
+use delivery::{DeliveryRecord, Manifest, OWNER_LEASE};
+
 use crate::runtime::{
     CancellationToken,
+    lease::Lease,
+    subagent_runtime::SubagentDeliveryState,
     tool_command::{
         CommandConfinement, DesktopLaunch, ToolCommandCompletion, ToolCommandExecutor,
         ToolCommandFuture, ToolCommandOutput, ToolCommandOutputCallback, ToolCommandRequest,
@@ -27,10 +36,10 @@ use crate::runtime::{
 };
 
 const MAX_DELIVERY_PATCH_BYTES: u64 = 32 * 1024 * 1024;
-/// Worktrees kept on disk per repository; older terminal worktrees keep their
-/// manifest and patch but lose the checkout. A subagent that finishes loses
-/// its checkout on delivery, so this bounds the ones kept for a resume or
-/// because they hold work the branch does not.
+/// Checkouts kept on disk per repository although their branch holds all of
+/// their work, for a resume or for later workflow steps. Creating another one
+/// removes the oldest of them, and a resume recreates it. Checkouts that hold
+/// anything else do not count and are never removed for being old.
 const MAX_RETAINED_WORKTREES: usize = 15;
 /// How long removing a checkout waits for processes that still use it.
 const CHECKOUT_REMOVAL_WAIT: Duration = Duration::from_secs(3);
@@ -134,7 +143,7 @@ pub(crate) enum CheckoutRetention {
     /// The subagent finished, so nothing needs the checkout any more.
     Remove,
     /// Later steps of the workflow may work in the checkout. The workflow
-    /// removes it with [`remove_delivered_checkouts`] when it completes.
+    /// releases it with [`delivery::release_held`] when it completes.
     UntilWorkflowCompletes,
     /// The subagent stopped early, and resuming it continues in the checkout.
     ForResume,
@@ -143,6 +152,8 @@ pub(crate) enum CheckoutRetention {
 pub(crate) struct WorktreeDelivery {
     pub(crate) summary: String,
     pub(crate) metadata: Option<WorktreeDeliveryMetadata>,
+    /// What the parent can do with the changes, if there are any.
+    pub(crate) state: Option<SubagentDeliveryState>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -167,6 +178,9 @@ struct WorkspaceState {
     branch: String,
     snapshot_commit: String,
     lifecycle: std::sync::atomic::AtomicU8,
+    /// Tells other processes that the subagent still works here. It ends with
+    /// this state, or with the process.
+    _lease: Lease,
 }
 
 impl WorkspaceState {
@@ -294,16 +308,25 @@ impl IsolatedSubagentWorkspace {
                 branch: prepared.branch,
                 snapshot_commit: prepared.snapshot_commit,
                 lifecycle: std::sync::atomic::AtomicU8::new(WORKSPACE_ACTIVE),
+                _lease: prepared.lease,
             }),
             command_executor: guarded_executor,
             workspace_trusted: workspace.workspace_trusted,
         })
     }
 
+    /// Record whose changes this worktree holds, for whoever settles them.
+    pub(crate) fn set_owner(&self, owner: &DeliveryOwner) -> Result<()> {
+        delivery::update(&self.state.container, |value| {
+            value["owner"] = serde_json::to_value(owner)?;
+            Ok(())
+        })
+    }
+
     /// Reopen the worktree of `existing_container` for the same parent
     /// workspace, recreating it from its branch if delivery removed it, or
     /// prepare a fresh one (recovering a pruned `delivery.patch` when
-    /// available).
+    /// available and not integrated).
     pub(crate) async fn reopen_or_prepare(
         existing_container: Option<&Path>,
         parent_root: &Path,
@@ -343,7 +366,10 @@ impl IsolatedSubagentWorkspace {
             let fresh =
                 Self::prepare(parent_root, workspace, command_executor, managed_root).await?;
             let patch_path = container.join("delivery.patch");
-            if container.join(PRUNED_MARKER).is_file() && patch_path.is_file() {
+            if container.join(PRUNED_MARKER).is_file()
+                && patch_path.is_file()
+                && !is_integrated(container)
+            {
                 let worktree_root = fresh.state.worktree_root.clone();
                 tokio::task::spawn_blocking(move || {
                     apply_pruned_delivery_patch(&worktree_root, &patch_path)
@@ -379,6 +405,7 @@ impl IsolatedSubagentWorkspace {
             None,
             last_child_tip.as_deref(),
             None,
+            None,
         )
         .context("record reopened isolated subagent workspace start")?;
         let guarded_executor: std::sync::Arc<dyn ToolCommandExecutor> =
@@ -398,6 +425,7 @@ impl IsolatedSubagentWorkspace {
                 branch: prepared.branch,
                 snapshot_commit: prepared.snapshot_commit,
                 lifecycle: std::sync::atomic::AtomicU8::new(WORKSPACE_ACTIVE),
+                _lease: prepared.lease,
             }),
             command_executor: guarded_executor,
             workspace_trusted: workspace.workspace_trusted,
@@ -822,6 +850,7 @@ struct PreparedWorktree {
     container: PathBuf,
     branch: String,
     snapshot_commit: String,
+    lease: Lease,
 }
 
 pub(crate) fn repository_root(directory: &Path) -> Result<PathBuf> {
@@ -939,6 +968,16 @@ fn create_worktree_snapshot_with_scope(
         let _ = fs::remove_dir_all(&container);
         return Err(error).context("secure managed subagent workspace directory");
     }
+    // Nobody else knows the container yet, so its lease is free.
+    let lease = match Lease::acquire(&container.join(OWNER_LEASE))
+        .and_then(|lease| lease.context("another process uses the new subagent workspace"))
+    {
+        Ok(lease) => lease,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&container);
+            return Err(error).context("take the lease of the subagent workspace");
+        }
+    };
     let worktree_root = container.join("worktree");
     let branch = format!("vanora/subagent/{id}");
     if let Err(error) = write_manifest(
@@ -1114,6 +1153,7 @@ fn create_worktree_snapshot_with_scope(
         container,
         branch,
         snapshot_commit,
+        lease,
     })
 }
 
@@ -1578,36 +1618,36 @@ fn prune_managed_worktrees(
                 let _ = remove_checkout_directory(&container.join("worktree"), Instant::now());
                 return None;
             }
-            let manifest = container.join("manifest.json");
-            let value = fs::read(&manifest)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())?;
-            let status = value.get("status")?.as_str()?;
-            if !matches!(
-                status,
-                "completed" | "failed" | "cancelled" | "interrupted" | "setup_failed"
-            ) {
+            let manifest = Manifest::read(&container).ok()?;
+            // Only the branch of a delivered subagent holds all of its work,
+            // and an interrupted one may have added to its checkout since.
+            // The workflow of a held one may still have steps that need it.
+            if manifest.status != "completed"
+                || manifest.delivered_tip.is_none()
+                || manifest.state() == Some(SubagentDeliveryState::Held)
+                || !manifest.checkout().is_dir()
+            {
                 return None;
             }
-            let worktree = PathBuf::from(value.get("worktree")?.as_str()?);
-            if !worktree.starts_with(&container) || fs::symlink_metadata(&worktree).is_err() {
-                return None;
-            }
-            let updated = value
-                .get("updatedAtMs")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            Some((updated, container, worktree))
+            Some(manifest)
         })
         .collect::<Vec<_>>();
     if entries.len() <= max_worktrees {
         return Ok(());
     }
-    entries.sort_by_key(|(updated, _, _)| *updated);
+    entries.sort_by_key(|manifest| manifest.updated_at_ms);
     let mut remaining = entries.len();
-    for (_, container, worktree) in entries {
+    for manifest in entries {
         if remaining <= max_worktrees {
             break;
+        }
+        let (container, worktree) = (&manifest.container, manifest.checkout());
+        // Somebody uses this one, or worked in it after its delivery.
+        let Ok(Some(_lease)) = manifest.lease() else {
+            continue;
+        };
+        if !manifest.checkout_is_delivered().unwrap_or(false) {
+            continue;
         }
         let removed = git_output(
             repo_root,
@@ -1623,7 +1663,7 @@ fn prune_managed_worktrees(
             let _ = fs::write(container.join(PRUNED_MARKER), b"");
         } else {
             // What cannot be deleted now is retried for the next worktree.
-            let _ = remove_checkout(&container, Instant::now());
+            let _ = remove_checkout(container, Instant::now());
         }
         remaining = remaining.saturating_sub(1);
     }
@@ -2018,6 +2058,7 @@ fn finish_worktree(
                 "Workspace delivery:\nstatus: {status}\nsource snapshot: {snapshot_commit}\nNo changes were merged into the parent workspace."
             ),
             metadata: None,
+            state: None,
         });
     }
     // What the worktree changes on top of the branch: the subagent's
@@ -2061,6 +2102,15 @@ fn finish_worktree(
         .take(120)
         .map(str::to_owned)
         .collect::<Vec<_>>();
+    let state = match retention {
+        CheckoutRetention::Remove => SubagentDeliveryState::Pending,
+        CheckoutRetention::UntilWorkflowCompletes => SubagentDeliveryState::Held,
+        CheckoutRetention::ForResume => SubagentDeliveryState::Resumable,
+    };
+    // Commits that could not be added to the branch leave it incomplete.
+    // Otherwise it has every change to a tracked file, even when the checkout
+    // holds something that no branch can.
+    let delivered_tip = import_problem.is_none().then_some(tip.as_str());
     write_manifest_with_tips(
         container,
         repo_root,
@@ -2072,7 +2122,11 @@ fn finish_worktree(
         Some(&patch),
         import_problem.as_deref().or(undelivered.as_deref()),
         Some(&child_tip),
-        undelivered.is_none().then_some(tip.as_str()),
+        delivered_tip,
+        Some(&DeliveryRecord {
+            kept: undelivered.clone(),
+            ..DeliveryRecord::new(state)
+        }),
     )?;
     // The manifest now says that the branch holds everything, so a resume
     // can recreate the checkout even if this process stops while removing it.
@@ -2085,7 +2139,7 @@ fn finish_worktree(
         ),
         (None, CheckoutRetention::UntilWorkflowCompletes) => (
             format!(
-                "path: {path} (removed when the workflow completes, unless a later step changes it)"
+                "path: {path} (removed when the workflow completes, after adding what later steps changed to the branch)"
             ),
             true,
         ),
@@ -2105,8 +2159,36 @@ fn finish_worktree(
             (checkout, false)
         }
     };
+    let reference = Manifest::read(container)
+        .map(|manifest| manifest.reference())
+        .unwrap_or_default();
+    let integration = match (state, delivered_tip) {
+        (SubagentDeliveryState::Held, _) => {
+            "integration: the workflow reports the changes when it completes".to_owned()
+        }
+        (_, None) => format!(
+            "integration: the branch is incomplete, so copy what is needed from the worktree by hand, then discard {reference} with agent_workspaces"
+        ),
+        (SubagentDeliveryState::Resumable, _) => format!(
+            "integration: resume {reference} to continue, or settle the partial changes with agent_workspaces"
+        ),
+        (_, Some(tip)) => {
+            let fits = match integrate::plan(repo_root, snapshot_commit, tip, None) {
+                Ok(plan) => match plan.conflicts().count() {
+                    0 => "The changes merge into the current files without conflicts.".to_owned(),
+                    count => format!("{count} file(s) conflict with the current files."),
+                },
+                Err(error) => {
+                    format!("They could not be compared with the current files: {error:#}")
+                }
+            };
+            format!(
+                "integration: pending. {fits} agent_workspaces with task {reference} settles them: \"integrate\" merges them without committing and preserves uncommitted work, \"discard\" drops them, \"defer\" keeps them for later. A Git merge of the branch would include a snapshot of the parent's uncommitted work"
+            )
+        }
+    };
     let delivery = format!(
-        "Workspace delivery:\nbranch: {branch}\n{checkout}\nsource snapshot: {snapshot_commit}\nstatus:\n{}\ndiff summary:\n{}\nchanged paths:\n{}\nbranch commits:\n{}\ndiff artifact: {patch}\nNo changes were merged into the parent workspace. The branch and patch are available for review and integration. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable. This is Git worktree isolation, not an OS sandbox; bash/process can still access the parent checkout, absolute paths, and external resources.",
+        "Workspace delivery:\nbranch: {branch}\n{checkout}\n{integration}\nsource snapshot: {snapshot_commit}\nstatus:\n{}\ndiff summary:\n{}\nchanged paths:\n{}\nbranch commits:\n{}\ndiff artifact: {patch}\nNo changes were merged into the parent workspace. The branch and patch are available for review and integration. Known private paths are filtered from the current working-tree snapshot, but Git history remains reachable. This is Git worktree isolation, not an OS sandbox; bash/process can still access the parent checkout, absolute paths, and external resources.",
         truncate_lines(&status, 80),
         truncate_lines(&diff_stat, 80),
         truncate_lines(&diff_names, 120),
@@ -2121,6 +2203,7 @@ fn finish_worktree(
             source_snapshot: snapshot_commit.clone(),
             changed_paths,
         }),
+        state: Some(state),
     })
 }
 
@@ -2296,70 +2379,6 @@ fn undelivered_work(
         }
     }
     Ok(None)
-}
-
-/// Remove the checkouts that the steps of a completed workflow left for its
-/// later steps.
-pub(crate) async fn remove_delivered_checkouts(containers: Vec<PathBuf>) {
-    if containers.is_empty() {
-        return;
-    }
-    let removal = tokio::task::spawn_blocking(move || {
-        let deadline = Instant::now() + CHECKOUT_REMOVAL_WAIT;
-        for container in containers {
-            if let Err(error) = remove_delivered_checkout(&container, deadline) {
-                log::warn!(
-                    "vanora: could not remove the subagent worktree in {}: {error:#}",
-                    container.display()
-                );
-            }
-        }
-    })
-    .await;
-    if let Err(error) = removal {
-        log::warn!("vanora: subagent worktree cleanup failed: {error}");
-    }
-}
-
-/// Remove the checkout in `container` if its branch still holds everything in
-/// it. A later step may have worked there after it was delivered.
-fn remove_delivered_checkout(container: &Path, deadline: Instant) -> Result<()> {
-    let worktree_root = container.join("worktree");
-    if !worktree_root.is_dir() {
-        return Ok(());
-    }
-    let manifest = fs::read(container.join("manifest.json"))
-        .context("read the delivery manifest")
-        .and_then(|bytes| {
-            serde_json::from_slice::<serde_json::Value>(&bytes)
-                .context("decode the delivery manifest")
-        })?;
-    let (Some("completed"), Some(repo_root), Some(snapshot_commit), Some(tip)) = (
-        manifest_field(&manifest, "status"),
-        manifest_field(&manifest, "repository").map(Path::new),
-        manifest_field(&manifest, "sourceSnapshot"),
-        manifest_field(&manifest, "deliveredTip"),
-    ) else {
-        // The subagent runs again, or the branch never held all of its work.
-        return Ok(());
-    };
-    let git_dir = git_directory(repo_root)?;
-    let index = container.join(DELIVERY_INDEX);
-    index_worktree(&git_dir, &worktree_root, &index, snapshot_commit, tip)?;
-    if index_differs(&git_dir, &worktree_root, &index, tip)?
-        || undelivered_work(
-            repo_root,
-            &git_dir,
-            &worktree_root,
-            container,
-            snapshot_commit,
-            tip,
-        )?
-        .is_some()
-    {
-        return Ok(());
-    }
-    remove_checkout(container, deadline)
 }
 
 /// Remove the checkout of `container`, which keeps its manifest and patch.
@@ -2624,6 +2643,17 @@ fn reopen_worktree_snapshot(
     if !manifest_path.is_file() {
         return Ok(None);
     }
+    // The previous run of this subagent can still be releasing the lease.
+    let deadline = Instant::now() + CHECKOUT_REMOVAL_WAIT;
+    let lease = loop {
+        match Lease::acquire(&container.join(OWNER_LEASE))? {
+            Some(lease) => break lease,
+            None if Instant::now() < deadline => {}
+            None => bail!(
+                "the subagent's worktree is in use: it still runs, or another session settles its changes"
+            ),
+        }
+    };
     let bytes = match fs::read(&manifest_path) {
         Ok(bytes) => bytes,
         Err(_) => return Ok(None),
@@ -2631,6 +2661,9 @@ fn reopen_worktree_snapshot(
     let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return Ok(None);
     };
+    if is_integrated(container) {
+        return Ok(None);
+    }
     let field = |key: &str| manifest_field(&manifest, key).map(str::to_owned);
     let (Some(repo), Some(parent), Some(worktree), Some(branch), Some(snapshot_commit)) = (
         field("repository"),
@@ -2678,6 +2711,7 @@ fn reopen_worktree_snapshot(
         container,
         branch,
         snapshot_commit,
+        lease,
     };
     let last_child_tip = if removed {
         let Some(tip) = restorable_tip(&checkout, field("deliveredTip").as_deref()) else {
@@ -2710,6 +2744,15 @@ fn reopen_worktree_snapshot(
     Ok(Some((checkout, last_child_tip)))
 }
 
+/// Whether the parent took everything the subagent of `container` delivered.
+/// Its files may have moved on since, so a subagent that resumes continues
+/// from them in a new worktree. Its old checkout would deliver the same
+/// changes again, against a snapshot that is out of date.
+fn is_integrated(container: &Path) -> bool {
+    Manifest::read(container)
+        .is_ok_and(|manifest| manifest.state() == Some(SubagentDeliveryState::Integrated))
+}
+
 /// The commit to recreate a removed checkout from: its branch as it is now,
 /// or `delivered_tip` if the branch was deleted, as after merging it.
 ///
@@ -2739,6 +2782,7 @@ fn restore_checkout(checkout: &PreparedWorktree, tip: &str) -> Result<()> {
         container,
         branch,
         snapshot_commit,
+        lease: _,
     } = checkout;
     remove_checkout_directory(worktree_root, Instant::now() + CHECKOUT_REMOVAL_WAIT)
         .context("clear what is left of the subagent's previous worktree")?;
@@ -2757,6 +2801,7 @@ fn restore_checkout(checkout: &PreparedWorktree, tip: &str) -> Result<()> {
         Some("The removed worktree is being recreated from its branch."),
         Some(tip),
         Some(tip),
+        None,
     )?;
     if let Err(error) = fs::remove_file(container.join(PRUNED_MARKER))
         && error.kind() != std::io::ErrorKind::NotFound
@@ -2828,6 +2873,9 @@ fn write_manifest(
     patch: Option<&str>,
     details: Option<&str>,
 ) -> Result<()> {
+    // The checkout has work that a resume can continue and deliver.
+    let unfinished = matches!(status, "interrupted" | "delivery_failed")
+        .then(|| DeliveryRecord::new(SubagentDeliveryState::Resumable));
     write_manifest_with_tips(
         container,
         repo_root,
@@ -2840,12 +2888,15 @@ fn write_manifest(
         details,
         None,
         None,
+        unfinished.as_ref(),
     )
 }
 
 /// `last_child_tip` is the subagent's own last commit, where its checkout
-/// stands. `delivered_tip` is the commit that holds all of its work, from
-/// which a removed checkout can be recreated.
+/// stands. `delivered_tip` is the commit that also has what it left
+/// uncommitted, from which a removed checkout can be recreated. `delivery`
+/// says what became of that work, and why the checkout holds more than the
+/// commit if it does. The caller holds the container's lease.
 #[allow(clippy::too_many_arguments)]
 fn write_manifest_with_tips(
     container: &Path,
@@ -2859,9 +2910,11 @@ fn write_manifest_with_tips(
     details: Option<&str>,
     last_child_tip: Option<&str>,
     delivered_tip: Option<&str>,
+    delivery: Option<&DeliveryRecord>,
 ) -> Result<()> {
     let mut value = serde_json::json!({
         "version": 2,
+        "leased": true,
         "status": status,
         "repository": repo_root,
         "parentWorkspace": parent_root,
@@ -2887,89 +2940,80 @@ fn write_manifest_with_tips(
     if let Some(delivered_tip) = delivered_tip {
         value["deliveredTip"] = serde_json::Value::String(delivered_tip.to_owned());
     }
-    let path = container.join("manifest.json");
-    fs::write(&path, serde_json::to_vec_pretty(&value)?)
-        .with_context(|| format!("write subagent workspace manifest {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("restrict manifest permissions {}", path.display()))?;
+    if let Some(delivery) = delivery {
+        value["delivery"] = serde_json::to_value(delivery)?;
     }
-    Ok(())
+    // Whose changes these are does not depend on how far the subagent got.
+    if let Ok(Some(owner)) = Manifest::read(container).map(|previous| previous.owner) {
+        value["owner"] = serde_json::to_value(owner)?;
+    }
+    delivery::write_value(container, &value)
 }
 
-pub(crate) fn list_managed_workspaces(managed_root: &Path) -> Result<String> {
-    if !managed_root.exists() {
-        return Ok("No persisted isolated subagent workspaces were found.".to_owned());
-    }
+pub(crate) fn list_managed_workspaces(managed_root: &Path) -> String {
     let mut rows = Vec::new();
-    for repository in fs::read_dir(managed_root).with_context(|| {
-        format!(
-            "list managed subagent workspaces at {}",
-            managed_root.display()
-        )
-    })? {
-        let repository = repository?;
-        if !repository.file_type()?.is_dir() {
+    let mut settled = 0;
+    for container in delivery::containers(managed_root) {
+        let manifest_path = container.join("manifest.json");
+        if !manifest_path.is_file() {
             continue;
         }
-        for workspace in fs::read_dir(repository.path())? {
-            let workspace = workspace?;
-            if !workspace.file_type()?.is_dir() {
+        let manifest = match Manifest::read(&container) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                rows.push(format!("manifest unreadable: {error:#}"));
                 continue;
             }
-            let manifest_path = workspace.path().join("manifest.json");
-            if !manifest_path.is_file() {
-                continue;
-            }
-            let data = match fs::read(&manifest_path).and_then(|bytes| {
-                serde_json::from_slice::<serde_json::Value>(&bytes).map_err(std::io::Error::other)
-            }) {
-                Ok(data) => data,
-                Err(error) => {
-                    rows.push(format!(
-                        "manifest unreadable: {} ({error})",
-                        manifest_path.display()
-                    ));
-                    continue;
-                }
-            };
-            let value = |key: &str| {
-                data.get(key)
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("(unknown)")
-            };
-            let repository_path = PathBuf::from(value("repository"));
-            let branch = value("branch");
-            let worktree_path = PathBuf::from(value("worktree"));
-            rows.push(format!(
-                "status: {}\nbranch: {}\npath: {}\nrecovery: {}\nrepository: {}\nsource snapshot: {}\npatch: {}\nmanifest: {}\ndetails: {}",
-                value("status"),
-                branch,
-                worktree_path.display(),
-                recovery_summary(&repository_path, &worktree_path, branch),
-                value("repository"),
-                value("sourceSnapshot"),
-                data.get("patch")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("(not produced)"),
-                manifest_path.display(),
-                data.get("details")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("(none)"),
-            ));
+        };
+        let record = manifest.record();
+        if record
+            .as_ref()
+            .is_some_and(|record| record.state.is_settled())
+        {
+            settled += 1;
+            continue;
         }
+        let mut row = format!("task: {}\n", manifest.reference());
+        if let Some(owner) = &manifest.owner {
+            row.push_str(&format!("assignment: {}: {}\n", owner.agent, owner.task));
+        }
+        if let Some(record) = &record {
+            row.push_str(&format!("changes: {}", record.state.as_str()));
+            for note in [&record.reason, &record.kept].into_iter().flatten() {
+                row.push_str(&format!(" ({note})"));
+            }
+            row.push('\n');
+        }
+        let checkout = manifest.checkout();
+        row.push_str(&format!(
+            "status: {}\nbranch: {}\npath: {}\nrecovery: {}\nrepository: {}\nsource snapshot: {}\npatch: {}\nmanifest: {}\ndetails: {}",
+            manifest.status,
+            manifest.branch,
+            checkout.display(),
+            recovery_summary(&manifest.repository, &checkout, &manifest.branch),
+            manifest.repository.display(),
+            manifest.source_snapshot,
+            manifest.patch.as_deref().unwrap_or("(not produced)"),
+            manifest_path.display(),
+            manifest.details.as_deref().unwrap_or("(none)"),
+        ));
+        rows.push(row);
     }
-    if rows.is_empty() {
-        Ok("No persisted isolated subagent workspaces were found.".to_owned())
+    let mut output = if rows.is_empty() {
+        "No subagent changes or worktrees are waiting to be settled.".to_owned()
     } else {
-        Ok(format!(
+        format!(
             "Persisted isolated subagent workspaces ({}):\n\n{}\n\nNo workspace is merged automatically. Git worktree isolation is not an OS sandbox; Bash/process can access Git history, the parent checkout, absolute paths, and external resources.",
             rows.len(),
             rows.join("\n\n---\n\n")
-        ))
+        )
+    };
+    if settled > 0 {
+        output.push_str(&format!(
+            "\n{settled} settled delivery record(s) keep a patch until they expire."
+        ));
     }
+    output
 }
 
 fn git_text<const N: usize>(root: &Path, args: [&str; N]) -> Result<String> {
@@ -3071,6 +3115,8 @@ fn truncate_lines(value: &str, max_lines: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod settling;
 
     fn run_git(root: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
@@ -3678,18 +3724,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_completed_workflow_removes_only_checkouts_that_later_steps_left_unchanged() {
+    async fn a_completed_workflow_puts_what_later_steps_changed_on_the_branches() {
         let Some(scratch) = ScratchDirectory::new() else {
             eprintln!("skipped: the build's target folder is in the temporary folder");
             return;
         };
         let repo = committed_repository(&scratch.0);
         let managed = scratch.0.join("managed");
+        run_git(&repo, &["config", "core.autocrlf", "false"]);
         let mut worktrees = Vec::new();
         let mut containers = Vec::new();
+        let mut branches = Vec::new();
         for _ in 0..2 {
             let isolated = prepare_for(&repo, &managed).await;
             let worktree = isolated.worktree_root().to_path_buf();
+            branches.push(branch_of(&isolated));
             containers.push(isolated.container_path().to_path_buf());
             fs::write(worktree.join("top.txt"), "delivered\n").unwrap();
             isolated
@@ -3702,13 +3751,19 @@ mod tests {
         // A repair step edits the first checkout after its delivery.
         fs::write(worktrees[0].join("top.txt"), "repaired\n").unwrap();
 
-        remove_delivered_checkouts(containers).await;
+        let released = delivery::release_held(&containers);
 
-        assert_eq!(
-            fs::read_to_string(worktrees[0].join("top.txt")).unwrap(),
-            "repaired\n"
-        );
-        assert!(!worktrees[1].exists());
+        assert_eq!(released.len(), 2);
+        for (index, expected) in ["repaired\n", "delivered\n"].into_iter().enumerate() {
+            assert_eq!(
+                released[index].state(),
+                Some(SubagentDeliveryState::Pending),
+                "the parent settles the changes now"
+            );
+            let file = format!("{}:top.txt", branches[index]);
+            assert_eq!(run_git(&repo, &["show", &file]), expected);
+            assert!(!worktrees[index].exists());
+        }
     }
 
     #[tokio::test]
@@ -3890,39 +3945,52 @@ mod tests {
         );
     }
 
-    #[test]
-    fn prepare_managed_root_prunes_oldest_completed_worktrees_at_repo_hash_depth() {
+    #[tokio::test]
+    async fn prepare_managed_root_prunes_oldest_completed_worktrees_at_repo_hash_depth() {
+        fn copy_directory(from: &Path, to: &Path) {
+            fs::create_dir_all(to).unwrap();
+            for entry in fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_directory(&entry.path(), &target);
+                } else {
+                    fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+
         let Some(scratch) = ScratchDirectory::new() else {
             eprintln!("skipped: the build's target folder is in the temporary folder");
             return;
         };
         let repo = committed_repository(&scratch.0);
         let managed = scratch.0.join("managed");
-        fs::create_dir_all(&managed).unwrap();
-        let managed_canonical = canonical_path(&managed).unwrap();
-        let repo_bucket = repository_workspace_root(&managed_canonical, &repo);
-        fs::create_dir_all(&repo_bucket).unwrap();
+        // A subagent that stopped early and whose branch has all of its work.
+        let isolated = prepare_for(&repo, &managed).await;
+        let delivered = isolated.container_path().to_path_buf();
+        fs::write(isolated.worktree_root().join("top.txt"), "changed\n").unwrap();
+        isolated
+            .finish_delivery(CheckoutRetention::ForResume)
+            .await
+            .unwrap();
+        let repo_bucket = delivered.parent().unwrap().to_path_buf();
 
         let total = MAX_RETAINED_WORKTREES + 2;
+        let edited = 1;
         for index in 0..total {
             let container = repo_bucket.join(format!("run-{index:02}"));
-            let worktree = container.join("worktree");
-            fs::create_dir_all(&worktree).unwrap();
-            fs::write(worktree.join("marker.txt"), format!("run {index}")).unwrap();
-            let manifest = serde_json::json!({
-                "version": 2,
-                "status": "completed",
-                "repository": repo,
-                "worktree": worktree,
-                "branch": format!("vanora/subagent/run-{index:02}"),
-                "updatedAtMs": (index as u64 + 1) * 1000,
-            });
-            fs::write(
-                container.join("manifest.json"),
-                serde_json::to_vec_pretty(&manifest).unwrap(),
-            )
+            copy_directory(&delivered, &container);
+            delivery::update(&container, |manifest| {
+                manifest["updatedAtMs"] = ((index as u64 + 1) * 1000).into();
+                Ok(())
+            })
             .unwrap();
         }
+        fs::remove_dir_all(&delivered).unwrap();
+        // Somebody worked in this one after its delivery.
+        let edited_worktree = repo_bucket.join(format!("run-{edited:02}/worktree"));
+        fs::write(edited_worktree.join("top.txt"), "changed again\n").unwrap();
         // A process kept this checkout from being deleted when it was due.
         let leftover = repo_bucket.join("leftover");
         fs::create_dir_all(leftover.join("worktree/target")).unwrap();
@@ -3933,12 +4001,13 @@ mod tests {
         assert!(!leftover.join("worktree").exists());
 
         // prepare_managed_root retains MAX_RETAINED_WORKTREES - 1 checkouts so
-        // the newly created worktree stays within MAX_RETAINED_WORKTREES.
+        // the newly created worktree stays within MAX_RETAINED_WORKTREES. The
+        // edited one is skipped, so the next oldest goes in its place.
         let expected_pruned = total - MAX_RETAINED_WORKTREES.saturating_sub(1);
         for index in 0..total {
             let container = repo_bucket.join(format!("run-{index:02}"));
             let worktree = container.join("worktree");
-            if index < expected_pruned {
+            if index <= expected_pruned && index != edited {
                 assert!(
                     !worktree.exists(),
                     "oldest worktree {index} should be pruned"

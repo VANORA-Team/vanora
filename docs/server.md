@@ -882,7 +882,9 @@ sessions as `sessionConnections`.
   - Connect with `?subagents=true` (write access) to receive cursorless
     `subagent_runs` snapshots (throttled to 100 ms; running output to 250 ms;
     prompts truncated to 1 KiB, outputs/errors to 4 KiB, activity/log/origin to
-    256 bytes).
+    256 bytes). A step's `delivery` says what became of the changes from its
+    worktree: `held`, `resumable`, `pending`, `deferred`, `integrated` or
+    `discarded`.
 
 `get_state` reports `sessionId`, optional `sessionName`, `messageCount`,
 `model`, `thinkingLevel`, `autoCompactionEnabled`, `autoRetryEnabled`,

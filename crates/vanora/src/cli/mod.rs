@@ -498,6 +498,10 @@ async fn run_sandbox_command_inner(args: SandboxArgs) -> Result<ExitCode> {
 /// memory.
 const CLI_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
+/// How long a prompt of a text or JSON run waits for the background agents and
+/// workflows it started. What still runs then is stopped, and can be resumed.
+const HEADLESS_AGENT_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
 /// Installs the workspace's `ring` provider before HTTPS and WebSocket code builds rustls
 /// configurations with the process default. An existing process default stays installed.
 fn install_tls_crypto_provider() {
@@ -1044,7 +1048,9 @@ async fn run_agent(mut args: Args, mut session_store: SessionStore) -> Result<Ex
     } else {
         images
     };
-    // A text or JSON run prints the runs of its own prompts only.
+    // A text or JSON run prints the runs of its own prompts only, and ends
+    // with them, so they have to wait for the agents they started.
+    agent.wait_for_background_agents(HEADLESS_AGENT_WAIT);
     let frontend = crate::server::SessionFrontend {
         interactive,
         background_input: false,

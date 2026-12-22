@@ -5,8 +5,9 @@
 use super::*;
 use vanora_core::runtime::{
     BackgroundSubagentKind, BackgroundSubagentSnapshot, BackgroundSubagentStatus,
-    SubagentHistoryEntry, SubagentHistoryEvent, SubagentHistoryPage, SubagentStepSnapshot,
-    SubagentStepStatus, SubagentToolCall, SubagentToolStatus, WorkflowRunSnapshot,
+    SubagentDeliveryState, SubagentHistoryEntry, SubagentHistoryEvent, SubagentHistoryPage,
+    SubagentStepSnapshot, SubagentStepStatus, SubagentToolCall, SubagentToolStatus,
+    WorkflowRunSnapshot,
 };
 
 use crate::PageEntry;
@@ -39,6 +40,7 @@ fn step(agent: &str, status: SubagentStepStatus, activity: Option<&str>) -> Suba
         value: None,
         last_progress_at_ms: None,
         history_revision: 0,
+        delivery: None,
     }
 }
 
@@ -1546,6 +1548,13 @@ fn a_finished_run_is_marked_new_unless_its_page_is_open() {
     let mut finished = app.subagent_runs.clone();
     for run in &mut finished {
         run.status = BackgroundSubagentStatus::Completed;
+        // Changes stay in the title until the parent settles them, whether or
+        // not the reader opened the run.
+        run.steps[0].delivery = Some(if run.task_id == "solo" {
+            SubagentDeliveryState::Pending
+        } else {
+            SubagentDeliveryState::Integrated
+        });
     }
     app.open_agent(AgentKey::Run("solo".to_owned()));
     app.handle_worker_event(UiEvent::SubagentRuns(finished));
@@ -1553,6 +1562,7 @@ fn a_finished_run_is_marked_new_unless_its_page_is_open() {
     assert!(!app.unread_subagent_runs.contains("solo"));
     let title = crate::line_text(&crate::widgets::agents::sidebar_title(&app));
     assert!(title.contains("1 new"), "{title}");
+    assert!(title.contains("1 to integrate"), "{title}");
 }
 
 #[test]

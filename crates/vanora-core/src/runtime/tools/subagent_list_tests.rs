@@ -31,6 +31,7 @@ fn test_config(root: &Path) -> SubagentConfig {
         system_prompt: String::new(),
         origin: None,
         team: Default::default(),
+        lifecycle: Default::default(),
     }
 }
 

@@ -237,6 +237,14 @@ impl UserInput {
         }
     }
 
+    /// Something that happened in the session, without instruction authority.
+    pub(crate) fn notification(text: String) -> Self {
+        Self {
+            kind: UserInputKind::Notification,
+            ..Self::developer(text)
+        }
+    }
+
     pub(crate) fn into_message_with_class(
         self,
         room_class: Option<crate::protocol::RoomMessageClass>,

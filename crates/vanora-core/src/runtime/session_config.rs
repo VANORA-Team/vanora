@@ -494,6 +494,41 @@ impl From<&RunConfig> for RuntimeProviderOverrides {
     }
 }
 
+/// How finished and stuck subagents are followed up, from `subagents`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubagentLifecycle {
+    /// Remind the parent once of delivered changes it has not settled before
+    /// it becomes idle.
+    pub prompt_integration: bool,
+    /// Minutes without progress after which the parent is told that a
+    /// background agent may be stuck. Zero disables the notice.
+    pub stall_notice_minutes: u64,
+    /// Days that settled changes keep their patch, and unfinished ones their
+    /// worktree.
+    pub retention_days: u64,
+}
+
+impl Default for SubagentLifecycle {
+    fn default() -> Self {
+        Self {
+            prompt_integration: true,
+            stall_notice_minutes: 10,
+            retention_days: 14,
+        }
+    }
+}
+
+impl SubagentLifecycle {
+    pub(crate) fn stall_notice(self) -> Option<std::time::Duration> {
+        (self.stall_notice_minutes > 0)
+            .then(|| std::time::Duration::from_secs(self.stall_notice_minutes.saturating_mul(60)))
+    }
+
+    pub(crate) fn retention(self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.retention_days.saturating_mul(24 * 60 * 60))
+    }
+}
+
 /// Provider and discovery settings inherited by native child agents.
 #[derive(Clone)]
 pub(crate) struct SubagentConfig {
@@ -525,6 +560,7 @@ pub(crate) struct SubagentConfig {
     /// The session's place in a team, which the agent loop marks working and the team tools
     /// join; a configuration built without a session belongs to no team.
     pub team: crate::runtime::team::TeamMembership,
+    pub lifecycle: SubagentLifecycle,
 }
 
 impl SubagentConfig {
@@ -559,7 +595,14 @@ impl SubagentConfig {
             system_prompt: agent::DEFAULT_SYSTEM_PROMPT.to_owned(),
             origin: None,
             team: crate::runtime::team::TeamMembership::default(),
+            lifecycle: SubagentLifecycle::default(),
         }
+    }
+
+    /// The directory, in the user's Vanora data, that holds the worktrees and
+    /// delivery records of isolated agents.
+    pub(crate) fn worktree_directory(&self) -> Option<PathBuf> {
+        Some(self.agent_user_dir.parent()?.join("subagent-worktrees"))
     }
 
     pub(crate) fn resolve_subagent_model(

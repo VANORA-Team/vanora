@@ -236,6 +236,47 @@ pub struct SubagentStepSnapshot {
     /// changes, so a frontend showing the history knows when to read it again.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub history_revision: u64,
+    /// What became of the changes the agent delivered from its own worktree.
+    /// An agent that worked in place or changed nothing has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<SubagentDeliveryState>,
+}
+
+/// What became of the changes an agent delivered from its own worktree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubagentDeliveryState {
+    /// Later steps of the workflow may still use them.
+    Held,
+    /// The agent stopped early. It can resume, or the parent can settle the
+    /// changes it made so far.
+    Resumable,
+    /// The parent has not settled them.
+    Pending,
+    /// The parent left them for later, with a reason.
+    Deferred,
+    /// The parent's files contain them.
+    Integrated,
+    /// The parent dropped them.
+    Discarded,
+}
+
+impl SubagentDeliveryState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Held => "held",
+            Self::Resumable => "resumable",
+            Self::Pending => "pending",
+            Self::Deferred => "deferred",
+            Self::Integrated => "integrated",
+            Self::Discarded => "discarded",
+        }
+    }
+
+    /// Whether nothing needs the changes, their branch or their worktree.
+    pub fn is_settled(self) -> bool {
+        matches!(self, Self::Integrated | Self::Discarded)
+    }
 }
 
 /// Most entries a step keeps in its activity log.
@@ -287,6 +328,7 @@ fn steps_from_specs(
             tool_calls: 0,
             tokens: 0,
             history_revision: 0,
+            delivery: None,
         })
         .collect()
 }
@@ -544,6 +586,9 @@ pub(crate) struct BackgroundSubagentStart {
     pub parent_session_id: Option<String>,
     /// The background workflow or code-mode cell that started the run.
     pub origin: Option<String>,
+    /// The parent is promised the outcome in a later turn, so a session that
+    /// closes before then has to report it when it reopens.
+    pub report_due: bool,
 }
 
 impl BackgroundSubagentStart {
@@ -578,6 +623,7 @@ impl BackgroundSubagentStart {
                 .collect(),
             parent_session_id,
             origin: None,
+            report_due: false,
         }
     }
 }
@@ -593,6 +639,10 @@ struct PersistedBackgroundSubagentTask {
     parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner_pid: Option<u32>,
+    /// The lease, beside the store, that the owning process holds for as long
+    /// as it can still work on the run. Records of older versions have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner_lease: Option<String>,
     started_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ended_at_ms: Option<u64>,
@@ -600,6 +650,10 @@ struct PersistedBackgroundSubagentTask {
     result: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    /// The parent was promised this run's outcome and its conversation does
+    /// not contain it yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    report_due: bool,
 }
 
 impl PersistedBackgroundSubagentTask {
@@ -628,16 +682,25 @@ impl PersistedBackgroundSubagentTask {
                 .collect(),
             parent_session_id: start.parent_session_id,
             owner_pid: Some(std::process::id()),
+            // The run is registered on the caller's thread. Writing its first
+            // record, off that thread, takes the lease and adds its name.
+            owner_lease: None,
             started_at_ms,
             ended_at_ms: None,
             result: None,
             error: None,
+            report_due: start.report_due,
         }
     }
 
-    fn is_owned_by_live_process_or_session(&self) -> bool {
+    /// Whether a process may still be working on the run recorded in `store`.
+    fn has_live_owner(&self, store: &Path) -> bool {
         if is_live_persisted_task(&self.task_id) {
             return true;
+        }
+        if let Some(lease) = &self.owner_lease {
+            return lease_path(store, lease)
+                .is_some_and(|path| crate::runtime::lease::Lease::is_held(&path));
         }
         self.owner_pid.is_some_and(|pid| {
             pid != std::process::id() && crate::runtime::daemon::endpoint_is_live(pid)
@@ -820,15 +883,44 @@ fn read_persisted_records(path: &Path) -> BTreeMap<String, PersistedBackgroundSu
     records
 }
 
+/// Mark every unfinished run in `records` that no process works on any more.
+fn interrupt_orphans(
+    store: &Path,
+    records: &mut BTreeMap<String, PersistedBackgroundSubagentTask>,
+    at_ms: u64,
+) -> bool {
+    let mut changed = false;
+    for record in records.values_mut() {
+        if !record.status.is_terminal() && !record.has_live_owner(store) {
+            record.mark_interrupted(store, at_ms);
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// In-memory mirror of the on-disk task store. The file lock serializes writes;
 /// readers of the mirror can continue using it while a write is in progress.
 struct BackgroundSubagentPersistence {
     path: PathBuf,
     records: Mutex<BTreeMap<String, PersistedBackgroundSubagentTask>>,
+    /// Names this manager's lease, which no other manager uses.
+    lease_name: String,
+    /// Held from the first run this manager starts until the last user of
+    /// this store is gone, which is after its last run has settled.
+    lease: OnceLock<Option<crate::runtime::lease::Lease>>,
+}
+
+/// Where the lease `name` of the store at `path` is.
+fn lease_path(store: &Path, name: &str) -> Option<PathBuf> {
+    if !safe_task_file_id(name) {
+        return None;
+    }
+    Some(store.parent()?.join("leases").join(format!("{name}.lock")))
 }
 
 impl BackgroundSubagentPersistence {
-    fn load(path: PathBuf, restored_at_ms: u64) -> Self {
+    fn load(path: PathBuf, restored_at_ms: u64, lease_name: String) -> Self {
         let has_existing_state = path.exists()
             || path.parent().is_some_and(|parent| {
                 parent.join("history").is_dir() || parent.join("checkpoints").is_dir()
@@ -840,19 +932,15 @@ impl BackgroundSubagentPersistence {
             BTreeMap::new()
         };
 
-        let mut changed = false;
-        for record in records.values_mut() {
-            if !record.status.is_terminal() && !record.is_owned_by_live_process_or_session() {
-                record.mark_interrupted(&path, restored_at_ms);
-                changed = true;
-            }
-        }
+        let mut changed = interrupt_orphans(&path, &mut records, restored_at_ms);
         let pruned = prune_persisted_records(&mut records);
         changed |= !pruned.is_empty();
 
         let persistence = Self {
             path,
             records: Mutex::new(records),
+            lease_name,
+            lease: OnceLock::new(),
         };
         if changed {
             let records = lock(&persistence.records);
@@ -860,8 +948,95 @@ impl BackgroundSubagentPersistence {
         }
         if has_existing_state {
             persistence.remove_orphan_histories();
+            persistence.remove_unused_leases();
         }
         persistence
+    }
+
+    /// Take this manager's lease, once, and return its name for the records
+    /// of the runs it starts.
+    fn hold_lease(&self) -> Option<String> {
+        self.lease
+            .get_or_init(|| {
+                let path = lease_path(&self.path, &self.lease_name)?;
+                let lease = create_private_dir(path.parent()?, "subagent lease")
+                    .and_then(|()| crate::runtime::lease::Lease::acquire(&path));
+                match lease {
+                    Ok(lease) => lease,
+                    Err(error) => {
+                        // The process ID still identifies the owner.
+                        log::warn!("vanora: could not take the subagent lease: {error:#}");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+            .map(|_| self.lease_name.clone())
+    }
+
+    /// Notice runs whose owner died after this store was loaded.
+    fn reconcile(&self) {
+        let orphaned = |records: &BTreeMap<String, PersistedBackgroundSubagentTask>| {
+            records
+                .values()
+                .any(|record| !record.status.is_terminal() && !record.has_live_owner(&self.path))
+        };
+        // Other processes write the store too, so what matters is on disk.
+        if self.path.exists() && orphaned(&read_persisted_records(&self.path)) {
+            self.edit_records(|records| {
+                interrupt_orphans(&self.path, records, now_ms());
+            });
+        }
+    }
+
+    /// Delete the leases of managers that are gone, unless a record that no
+    /// session has reconciled yet still names them.
+    fn remove_unused_leases(&self) {
+        let Some(directory) = self.path.parent().map(|parent| parent.join("leases")) else {
+            return;
+        };
+        let Ok(files) = std::fs::read_dir(&directory) else {
+            return;
+        };
+        let records = lock(&self.records);
+        for file in files.flatten() {
+            let path = file.path();
+            let named = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|name| {
+                    records.values().any(|record| {
+                        !record.status.is_terminal() && record.owner_lease.as_deref() == Some(name)
+                    })
+                });
+            // Its owner creates a lease and locks it at once. A lease that is
+            // neither named nor recent has no owner that could still lock it.
+            let recent = file
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| {
+                    modified
+                        .elapsed()
+                        .is_ok_and(|age| age < Duration::from_secs(60))
+                });
+            if !named && !recent && !crate::runtime::lease::Lease::is_held(&path) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// Record whether the parent still has to be told how `task_id` ended.
+    fn set_report_due(&self, task_id: &str, due: bool) {
+        let changes = lock(&self.records)
+            .get(task_id)
+            .is_some_and(|record| record.report_due != due);
+        if changes {
+            self.edit_records(|records| {
+                if let Some(record) = records.get_mut(task_id) {
+                    record.report_due = due;
+                }
+            });
+        }
     }
 
     fn upsert(&self, record: PersistedBackgroundSubagentTask) {
@@ -1023,6 +1198,8 @@ impl BackgroundSubagentPersistence {
         }
         record.status = BackgroundSubagentStatus::Running;
         record.owner_pid = Some(std::process::id());
+        record.owner_lease = self.hold_lease();
+        record.report_due = false;
         record.ended_at_ms = None;
         record.result = None;
         record.error = None;
@@ -1101,7 +1278,7 @@ pub(crate) fn team_dispatch_snapshot(
     if record.parent_session_id.as_deref() != Some(link.owner.as_str()) {
         bail!("the dispatch no longer belongs to the team member who linked it");
     }
-    if !record.is_owned_by_live_process_or_session() {
+    if !record.has_live_owner(&link.store) {
         record.mark_interrupted(&link.store, now_ms());
     }
     let checkpoint = read_checkpoint(&link.store, id);
@@ -1172,7 +1349,7 @@ fn create_private_dir(directory: &Path, what: &str) -> Result<()> {
 
 /// Replace `path` with `contents` atomically: written to a private temporary file beside it,
 /// then renamed over it.
-fn write_private_file(path: &Path, serialized: &[u8], what: &str) -> Result<()> {
+pub(crate) fn write_private_file(path: &Path, serialized: &[u8], what: &str) -> Result<()> {
     let parent = path
         .parent()
         .with_context(|| format!("{what} has no parent directory"))?;
@@ -1703,6 +1880,7 @@ pub(crate) struct RunHandle {
 /// The session's runs and the watch that publishes their snapshots together.
 #[derive(Clone)]
 struct RunRegistry {
+    force_stop: CancellationToken,
     persistence: Option<std::sync::Arc<BackgroundSubagentPersistence>>,
     tasks: std::sync::Arc<Mutex<BTreeMap<String, BackgroundSubagentTask>>>,
     runs: watch::Sender<Vec<BackgroundSubagentSnapshot>>,
@@ -1805,6 +1983,55 @@ impl RunHandle {
         self.update_checkpoint(|checkpoint| {
             checkpoint.shared_worktree_container = Some(container);
         });
+    }
+
+    /// Show `state` for the changes the agent at `index` delivered.
+    fn set_delivery(&self, index: usize, state: Option<SubagentDeliveryState>) {
+        self.update_checkpoint(|checkpoint| {
+            if let Some(step) = checkpoint.step_snapshots.get_mut(index) {
+                step.delivery = state;
+            }
+        });
+        self.update(|snapshot| match snapshot.steps.get_mut(index) {
+            Some(step) if step.delivery != state => {
+                step.delivery = state;
+                true
+            }
+            _ => false,
+        });
+    }
+
+    /// Show `state` for the changes that single or chained steps delivered
+    /// together.
+    pub(crate) fn set_shared_delivery(&self, state: Option<SubagentDeliveryState>) {
+        let last = self.state.borrow().steps.len().saturating_sub(1);
+        self.set_delivery(last, state);
+    }
+
+    /// Who the changes of the whole run belong to, or those of its agent at
+    /// `index` when that agent has a worktree of its own.
+    pub(crate) fn delivery_owner(
+        &self,
+        index: Option<usize>,
+    ) -> crate::runtime::subagent_workspace::DeliveryOwner {
+        let snapshot = self.state.borrow();
+        let step = snapshot
+            .steps
+            .get(index.unwrap_or(snapshot.steps.len().saturating_sub(1)));
+        crate::runtime::subagent_workspace::DeliveryOwner {
+            reference: match index {
+                Some(index) if snapshot.kind != BackgroundSubagentKind::Single => {
+                    snapshot.subagent_ref(index)
+                }
+                _ => snapshot.task_id.clone(),
+            },
+            session: snapshot.parent_session_id.clone(),
+            origin: snapshot.origin.clone(),
+            agent: step.map(|step| step.agent.clone()).unwrap_or_default(),
+            task: step
+                .map(|step| activity_line(&step.prompt, MAX_SUBAGENT_ACTIVITY_CHARS))
+                .unwrap_or_default(),
+        }
     }
 
     fn flush_checkpoint_steps(&self, step_snapshots: &[SubagentStepSnapshot]) {
@@ -2299,6 +2526,19 @@ impl StepProgress {
         });
     }
 
+    pub(crate) fn set_delivery(&self, state: Option<SubagentDeliveryState>) {
+        self.run.set_delivery(self.index, state);
+    }
+
+    pub(crate) fn delivery_owner(&self) -> crate::runtime::subagent_workspace::DeliveryOwner {
+        self.run.delivery_owner(Some(self.index))
+    }
+
+    /// Completes when the session no longer waits for cancelled agents.
+    pub(crate) async fn force_stopped(&self) {
+        self.run.registry.force_stop.cancelled().await;
+    }
+
     /// Record one canonical conversation message produced by this step so a
     /// cancelled or interrupted run can resume from the exact turn boundary.
     pub(crate) fn record_message(&self, message: &crate::runtime::model::Message) {
@@ -2558,9 +2798,10 @@ pub(crate) struct RunRegistration {
 
 impl RunRegistration {
     pub(crate) fn persist_start(&mut self) {
-        if let Some(record) = self.initial_record.take()
+        if let Some(mut record) = self.initial_record.take()
             && let Some(persistence) = &self.run.persistence
         {
+            record.owner_lease = persistence.hold_lease();
             persistence.upsert(record);
             // The run can be stopped after registration but before this write.
             persistence.save_checkpoint(&lock(&self.run.checkpoint));
@@ -2591,6 +2832,12 @@ pub(crate) struct BackgroundSubagentManager {
     owner: bool,
     /// Only the restored parent may initiate recovery, once on its first turn.
     recovery_session: Mutex<Option<String>>,
+    /// Ends agents that did not stop when they were cancelled, without
+    /// waiting longer for them. The session is closing.
+    force_stop: CancellationToken,
+    /// How long the parent's run waits for background agents before it ends,
+    /// in a session that nothing can start a later turn in.
+    completion_wait: std::sync::Arc<OnceLock<Duration>>,
 }
 
 impl Clone for BackgroundSubagentManager {
@@ -2606,6 +2853,8 @@ impl Clone for BackgroundSubagentManager {
             handle: self.handle.clone(),
             owner: false,
             recovery_session: Mutex::default(),
+            force_stop: self.force_stop.clone(),
+            completion_wait: self.completion_wait.clone(),
         }
     }
 }
@@ -2628,8 +2877,14 @@ impl BackgroundSubagentManager {
             .unwrap_or_default()
             .as_nanos();
         let manager_id = NEXT_BACKGROUND_SUBAGENT_MANAGER_ID.fetch_add(1, Ordering::Relaxed);
-        let persistence = persistence_path
-            .map(|path| std::sync::Arc::new(BackgroundSubagentPersistence::load(path, now_ms())));
+        let namespace = format!("{:x}-{now:x}-{manager_id:x}", std::process::id());
+        let persistence = persistence_path.map(|path| {
+            std::sync::Arc::new(BackgroundSubagentPersistence::load(
+                path,
+                now_ms(),
+                namespace.clone(),
+            ))
+        });
         let mut tasks = BTreeMap::new();
         if let Some(persistence) = &persistence {
             for (task_id, record) in lock(&persistence.records).iter() {
@@ -2671,14 +2926,13 @@ impl BackgroundSubagentManager {
             active_threads: std::sync::Arc::new(Mutex::new(0)),
             runs: watch::channel(Vec::new()).0,
             persistence,
-            namespace: std::sync::Arc::from(format!(
-                "{:x}-{now:x}-{manager_id:x}",
-                std::process::id()
-            )),
+            namespace: std::sync::Arc::from(namespace),
             next_id: std::sync::Arc::new(AtomicU64::new(1)),
             handle: Handle::try_current().ok(),
             owner: true,
             recovery_session: Mutex::default(),
+            force_stop: CancellationToken::new(),
+            completion_wait: std::sync::Arc::default(),
         };
         manager.publish_runs();
         manager
@@ -2686,6 +2940,7 @@ impl BackgroundSubagentManager {
 
     fn registry(&self) -> RunRegistry {
         RunRegistry {
+            force_stop: self.force_stop.clone(),
             persistence: self.persistence.clone(),
             tasks: self.tasks.clone(),
             runs: self.runs.clone(),
@@ -2926,6 +3181,166 @@ impl BackgroundSubagentManager {
         let tasks = lock(&self.tasks);
         let task = tasks.get(task_id)?;
         Some(lock(task.checkpoint.as_ref()?).clone())
+    }
+
+    /// Notice runs in the shared store whose owner died while this session
+    /// was open.
+    pub(crate) fn reconcile_store(&self) {
+        if let Some(persistence) = &self.persistence {
+            persistence.reconcile();
+        }
+    }
+
+    /// Promise the parent the outcome of the resumed run `reference`.
+    pub(crate) fn expect_report(&self, reference: &str) {
+        if let Some(persistence) = &self.persistence
+            && let Ok((task_id, _)) = subagent_target(reference)
+        {
+            persistence.set_report_due(task_id, true);
+        }
+    }
+
+    /// The parent's conversation now contains `text`. Runs whose outcome it
+    /// reports do not have to be reported again.
+    pub(crate) fn acknowledge_reports(&self, text: &str) {
+        let Some(persistence) = &self.persistence else {
+            return;
+        };
+        let reported = lock(&persistence.records)
+            .values()
+            .filter(|record| record.report_due && text.contains(&record.task_id))
+            .map(|record| record.task_id.clone())
+            .collect::<Vec<_>>();
+        for task_id in reported {
+            // The parent can also read about a run that still works.
+            if self
+                .snapshot(&task_id)
+                .is_ok_and(|run| run.status.is_terminal())
+            {
+                persistence.set_report_due(&task_id, false);
+            }
+        }
+    }
+
+    /// Runs of `session` that ended without the parent being told. An
+    /// interrupted run is not among them, because the session resumes it.
+    pub(crate) fn unreported_runs(&self, session: &str) -> Vec<BackgroundSubagentSnapshot> {
+        let Some(persistence) = &self.persistence else {
+            return Vec::new();
+        };
+        let due = lock(&persistence.records)
+            .values()
+            .filter(|record| {
+                record.report_due
+                    && record.parent_session_id.as_deref() == Some(session)
+                    && matches!(
+                        record.status,
+                        BackgroundSubagentStatus::Completed
+                            | BackgroundSubagentStatus::Failed
+                            | BackgroundSubagentStatus::Cancelled
+                    )
+            })
+            .map(|record| record.task_id.clone())
+            .collect::<Vec<_>>();
+        due.iter()
+            .filter_map(|task_id| self.snapshot(task_id).ok())
+            .collect()
+    }
+
+    /// Have the parent's runs wait up to `limit` for background agents.
+    pub(crate) fn set_completion_wait(&self, limit: Duration) {
+        let _ = self.completion_wait.set(limit);
+    }
+
+    pub(crate) fn completion_wait(&self) -> Option<Duration> {
+        self.completion_wait.get().copied()
+    }
+
+    /// Whether an agent of `session` delivered changes that nobody has
+    /// settled, as far as this session knows.
+    pub(crate) fn has_open_deliveries(&self, session: &str) -> bool {
+        lock(&self.tasks).values().any(|task| {
+            let run = task.state.borrow();
+            run.parent_session_id.as_deref() == Some(session)
+                && run.steps.iter().any(|step| {
+                    matches!(
+                        step.delivery,
+                        Some(SubagentDeliveryState::Pending | SubagentDeliveryState::Held)
+                    )
+                })
+        })
+    }
+
+    /// Show `state` for the changes that `reference` delivered.
+    pub(crate) fn set_delivery(&self, reference: &str, state: SubagentDeliveryState) {
+        let Ok((task_id, child)) = subagent_target(reference) else {
+            return;
+        };
+        {
+            let tasks = lock(&self.tasks);
+            let Some(task) = tasks.get(task_id) else {
+                return;
+            };
+            let set = |steps: &mut Vec<SubagentStepSnapshot>| {
+                // The members of a chain deliver together, when the last ends.
+                let index = child.unwrap_or(steps.len().saturating_sub(1));
+                match steps.get_mut(index) {
+                    Some(step) if step.delivery != Some(state) => {
+                        step.delivery = Some(state);
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if !task
+                .state
+                .send_if_modified(|snapshot| set(&mut snapshot.steps))
+            {
+                return;
+            }
+            if let Some(checkpoint) = &task.checkpoint {
+                let mut saved = lock(checkpoint);
+                set(&mut saved.step_snapshots);
+                if let Some(persistence) = &self.persistence {
+                    persistence.save_checkpoint(&saved);
+                }
+            }
+        }
+        self.publish_runs();
+    }
+
+    /// Stop every run and wait until each has saved what it did. An agent that
+    /// does not stop in time is ended.
+    pub(crate) async fn shut_down(&self) {
+        /// How long agents have to stop by themselves.
+        const STOP_WAIT: Duration = Duration::from_secs(10);
+        /// How long an ended agent's worktree has to be delivered.
+        const DELIVERY_WAIT: Duration = Duration::from_secs(5);
+
+        if self.active_count() == 0 {
+            return;
+        }
+        self.cancel_all();
+        if !self.wait_until_idle(STOP_WAIT).await {
+            self.force_stop.cancel();
+            if !self.wait_until_idle(DELIVERY_WAIT).await {
+                log::warn!(
+                    "vanora: {} subagent run(s) did not settle before the session closed",
+                    self.active_count()
+                );
+            }
+        }
+    }
+
+    /// Wait up to `limit` until no run is active, and say whether that is so.
+    pub(crate) async fn wait_until_idle(&self, limit: Duration) -> bool {
+        let mut runs = self.runs.subscribe();
+        tokio::time::timeout(
+            limit,
+            runs.wait_for(|runs| runs.iter().all(|run| run.status.is_terminal())),
+        )
+        .await
+        .is_ok()
     }
 
     /// Inspect a terminal run and load its resumable checkpoint, validating
@@ -3187,6 +3602,7 @@ impl BackgroundSubagentManager {
                     step.value = None;
                     step.error = None;
                     step.activity = None;
+                    step.delivery = None;
                     if let Some(history) = histories.get(index) {
                         step.history_revision = lock(history)
                             .record_notice("Resumed from saved progress", resumed_at_ms);
@@ -4109,6 +4525,7 @@ mod background_persistence_tests {
             ],
             parent_session_id: parent_session_id.map(str::to_owned),
             origin: None,
+            report_due: false,
         }
     }
 
@@ -4433,6 +4850,22 @@ mod background_persistence_tests {
 
         let _ = child.kill();
         let _ = child.wait();
+        drop(child);
+        // The other owner died while this session was open.
+        sibling.reconcile_store();
+        assert_eq!(
+            sibling
+                .runs()
+                .iter()
+                .find(|run| run.task_id == "other-live-pid")
+                .map(|run| run.status),
+            Some(BackgroundSubagentStatus::Interrupted)
+        );
+        assert_eq!(
+            sibling.snapshot(&task_id).unwrap().status,
+            BackgroundSubagentStatus::Running,
+            "its owner is alive"
+        );
         notify.notify_one();
         let terminal = manager
             .wait(
@@ -4465,16 +4898,15 @@ mod background_persistence_tests {
         let directory = tempdir().unwrap();
         let path = store_path(directory.path());
         let manager = BackgroundSubagentManager::with_persistence(path.clone());
+        let mut start = test_start(BackgroundSubagentKind::Single, Some("parent-session"));
+        start.report_due = true;
         let task_id = manager
-            .start(
-                test_start(BackgroundSubagentKind::Single, None),
-                |_| async {
-                    Ok(BackgroundSubagentResult {
-                        output: "persisted result".to_owned(),
-                        is_error: false,
-                    })
-                },
-            )
+            .start(start, |_| async {
+                Ok(BackgroundSubagentResult {
+                    output: "persisted result".to_owned(),
+                    is_error: false,
+                })
+            })
             .unwrap();
         let terminal = manager
             .wait(
@@ -4487,11 +4919,59 @@ mod background_persistence_tests {
             .expect("task should settle");
         assert_eq!(terminal.status, BackgroundSubagentStatus::Completed);
 
-        let restored = BackgroundSubagentManager::with_persistence(path);
+        let restored = BackgroundSubagentManager::with_persistence(path.clone());
         let snapshot = restored.snapshot(&task_id).unwrap();
         assert_eq!(snapshot.status, BackgroundSubagentStatus::Completed);
         assert_eq!(snapshot.output.as_deref(), Some("persisted result"));
         assert_eq!(snapshot.error, None);
+
+        // The session closed before it told the parent. That stays due until
+        // the parent's conversation contains it, whichever process that is.
+        assert!(restored.unreported_runs("another-session").is_empty());
+        restored.acknowledge_reports("Something else happened.");
+        assert_eq!(restored.unreported_runs("parent-session"), [snapshot]);
+        restored.acknowledge_reports(&format!("Subagent {task_id} is completed."));
+        assert!(restored.unreported_runs("parent-session").is_empty());
+        let reopened = BackgroundSubagentManager::with_persistence(path);
+        assert!(reopened.unreported_runs("parent-session").is_empty());
+    }
+
+    /// A session that closes must not leave its agents to be killed with the
+    /// process, which would lose what they did last.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_a_session_waits_until_its_runs_are_saved() {
+        let directory = tempdir().unwrap();
+        let path = store_path(directory.path());
+        let manager = BackgroundSubagentManager::with_persistence(path.clone());
+        let ready = Arc::new(Notify::new());
+        let job_ready = Arc::clone(&ready);
+        let task_id = manager
+            .start(
+                test_start(BackgroundSubagentKind::Single, Some("parent-session")),
+                move |context| async move {
+                    let (cancellation, _inbox, _run) = context.into_parts();
+                    job_ready.notify_one();
+                    cancellation.cancelled().await;
+                    Ok(BackgroundSubagentResult {
+                        output: "saved while closing".to_owned(),
+                        is_error: false,
+                    })
+                },
+            )
+            .unwrap();
+        ready.notified().await;
+
+        manager.shut_down().await;
+
+        assert_eq!(manager.active_count(), 0);
+        let restored = BackgroundSubagentManager::with_persistence(path);
+        let snapshot = restored.snapshot(&task_id).unwrap();
+        assert_eq!(
+            snapshot.status,
+            BackgroundSubagentStatus::Interrupted,
+            "nobody stopped the run itself, so a reopened session resumes it"
+        );
+        assert_eq!(snapshot.output.as_deref(), Some("saved while closing"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4749,7 +5229,8 @@ mod background_persistence_tests {
     async fn cap_prunes_the_oldest_terminal_record() {
         let directory = tempdir().unwrap();
         let path = store_path(directory.path());
-        let persistence = BackgroundSubagentPersistence::load(path.clone(), now_ms());
+        let persistence =
+            BackgroundSubagentPersistence::load(path.clone(), now_ms(), "writer".to_owned());
         for index in 0..MAX_BACKGROUND_SUBAGENT_TASKS {
             persistence.upsert(PersistedBackgroundSubagentTask {
                 task_id: format!("old-{index:02}"),
@@ -4758,10 +5239,12 @@ mod background_persistence_tests {
                 tasks: Vec::new(),
                 parent_session_id: None,
                 owner_pid: None,
+                owner_lease: None,
                 started_at_ms: index as u64,
                 ended_at_ms: Some(index as u64 + 1),
                 result: Some(format!("result {index}")),
                 error: None,
+                report_due: false,
             });
         }
         assert_eq!(
@@ -4853,6 +5336,7 @@ mod progress_tests {
                 .collect(),
             parent_session_id: Some(parent.to_owned()),
             origin: None,
+            report_due: false,
         }
     }
 

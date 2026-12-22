@@ -102,6 +102,7 @@ pub(super) fn bounded_subagent_runs(
                     value: None,
                     last_progress_at_ms: step.last_progress_at_ms,
                     history_revision: step.history_revision,
+                    delivery: step.delivery,
                 })
                 .collect(),
             output: run
@@ -154,6 +155,7 @@ mod tests {
             value: None,
             last_progress_at_ms: None,
             history_revision: 9,
+            delivery: None,
         };
         let mut runs = (0..MAX_BACKGROUND_SUBAGENT_TASKS)
             .map(|index| BackgroundSubagentSnapshot {

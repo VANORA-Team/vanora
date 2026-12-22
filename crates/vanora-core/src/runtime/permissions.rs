@@ -438,7 +438,7 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         | crate::runtime::html_preview::TOOL_NAME => ToolCapability::State,
         "workflow_directory" if input_action(input) == Some("read") => ToolCapability::ReadOnly,
         "write" | "edit" | "image_generate" | "workflow_directory" => ToolCapability::FileWrite,
-        name if name == crate::runtime::tools::APPLY_PATCH_TOOL_NAME => ToolCapability::FileWrite,
+        name if writes_listed_files(name) => ToolCapability::FileWrite,
         "bash" => ToolCapability::Shell,
         "write_stdin" => {
             if input.is_object()
@@ -467,8 +467,16 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         "send_message" if input.get("session").is_some() => ToolCapability::FileWrite,
         "send_message" => ToolCapability::State,
         "agent" | "task_stop" | "workflow" => ToolCapability::Subagent,
-        "task_list" | "task_get" | "list_agents" | "agent_workspaces" | "team_session_list"
-        | "team_task_list" => ToolCapability::ReadOnly,
+        // Settling a delivery asks separately for the files it writes, once it
+        // knows them (see [`writes_listed_files`]).
+        "agent_workspaces" => match input_action(input) {
+            None | Some("list" | "preview") => ToolCapability::ReadOnly,
+            Some("defer") => ToolCapability::State,
+            Some(_) => ToolCapability::Subagent,
+        },
+        "task_list" | "task_get" | "list_agents" | "team_session_list" | "team_task_list" => {
+            ToolCapability::ReadOnly
+        }
         "team_task_create" | "team_task_update" | "team_task_claim" => ToolCapability::FileWrite,
         "subagent" => match input_action(input) {
             Some("list" | "workspaces" | "status" | "wait" | "result") => ToolCapability::ReadOnly,
@@ -483,6 +491,13 @@ pub fn classify_tool(name: &str, input: &Value) -> ToolCapability {
         _ if name.starts_with("mcp__") => ToolCapability::Mcp,
         _ => ToolCapability::Other,
     }
+}
+
+/// Whether `name` changes several files that its arguments name. That is the
+/// same capability as `write` and `edit`, so rules for those select it too.
+fn writes_listed_files(name: &str) -> bool {
+    name.eq_ignore_ascii_case(crate::runtime::tools::APPLY_PATCH_TOOL_NAME)
+        || name.eq_ignore_ascii_case(crate::runtime::tools::INTEGRATE_APPROVAL_NAME)
 }
 
 fn input_action(input: &Value) -> Option<&str> {
@@ -752,10 +767,7 @@ impl RuleMatcher {
                     // A multi-file patch is the same file-write capability as
                     // `write` and `edit`, so a rule naming either selects it
                     // instead of leaving a deny or ask rule blind to patches.
-                    || (tool == "write" || tool == "edit")
-                        && call
-                            .name
-                            .eq_ignore_ascii_case(crate::runtime::tools::APPLY_PATCH_TOOL_NAME)
+                    || (tool == "write" || tool == "edit") && writes_listed_files(call.name)
             }
             Self::BashPrefix(prefix) => {
                 (call.name.eq_ignore_ascii_case("bash")
@@ -780,9 +792,7 @@ impl RuleMatcher {
                 let tool_matches = call.name.eq_ignore_ascii_case(tool)
                     || (tool == "write" && call.name.eq_ignore_ascii_case("image_generate"))
                     || (matches!(tool.as_str(), "write" | "edit")
-                        && call
-                            .name
-                            .eq_ignore_ascii_case(crate::runtime::tools::APPLY_PATCH_TOOL_NAME));
+                        && writes_listed_files(call.name));
                 tool_matches
                     && call
                         .affected_paths()
@@ -2371,6 +2381,19 @@ mod tests {
                 classify_tool("subagent", &json!({"action": action})),
                 ToolCapability::Subagent,
                 "{action}"
+            );
+        }
+        for (input, capability) in [
+            (json!({}), ToolCapability::ReadOnly),
+            (json!({"action": "preview"}), ToolCapability::ReadOnly),
+            (json!({"action": "defer"}), ToolCapability::State),
+            (json!({"action": "integrate"}), ToolCapability::Subagent),
+            (json!({"action": "discard"}), ToolCapability::Subagent),
+        ] {
+            assert_eq!(
+                classify_tool("agent_workspaces", &input),
+                capability,
+                "{input}"
             );
         }
         assert_eq!(

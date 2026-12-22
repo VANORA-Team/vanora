@@ -919,6 +919,7 @@ impl AgentSession {
     /// Install settings used by plugin `ctx.settings.get` and subagent roles.
     pub fn set_settings(&mut self, settings: Arc<VanoraSettings>) {
         self.subagent_config.subagent_models = settings.subagents.clone();
+        self.subagent_config.lifecycle = settings.subagent_lifecycle;
         self.permission
             .web_search
             .set_enabled(settings.web_search_enabled);
@@ -2597,6 +2598,20 @@ impl AgentSession {
     ) -> Result<BackgroundSubagentMessageOutcome> {
         self.background_subagents
             .message(task_id, message, PromptBehavior::Steer)
+    }
+
+    /// Have each prompt wait up to `limit` for the background agents and
+    /// workflows it started, and report their results before it ends. Without
+    /// this, their results start a later turn, which a session that ends with
+    /// its prompts does not have.
+    pub fn wait_for_background_agents(&self, limit: std::time::Duration) {
+        self.background_subagents.set_completion_wait(limit);
+    }
+
+    /// Stop this session's subagents before it is dropped, and wait until
+    /// their work is saved. This takes some seconds at most.
+    pub async fn shut_down_subagents(&self) {
+        self.background_subagents.shut_down().await;
     }
 
     /// Return the session's current subagent runs, including live and finished

@@ -1111,6 +1111,7 @@ mod tests {
                     }],
                     parent_session_id: Some("s".to_owned()),
                     origin: None,
+                    report_due: false,
                 },
                 false,
             )

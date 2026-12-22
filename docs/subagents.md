@@ -13,8 +13,8 @@ Model-facing tools:
 - `task_list`, `task_get`, `task_stop`, `send_message`: inspect, stop, and
   message tasks.
 - `list_agents`: list available roles.
-- `agent_workspaces`: list isolated Git worktrees and the branches of removed
-  ones.
+- `agent_workspaces`: list, preview, integrate, discard, or defer the
+  [changes](#integrating-changes) that isolated children delivered.
 
 ## Definitions
 
@@ -195,18 +195,29 @@ that finishes after a fork still reports to the session that launched it.
 Reading a task result again does not add usage. Older runs without saved
 usage records cannot be included retroactively.
 
-Closing a local session interrupts unfinished background work. An explicit
-stop leaves the selected agents `cancelled`, even if the session closes
-before they finish stopping. Disconnecting from a running server leaves its
-agents running.
+Closing a local session stops unfinished background work and saves it, which
+can take up to 20 seconds. In the TUI, press `Ctrl+C` to exit at once. An
+explicit stop leaves the selected agents `cancelled`, even if the session
+closes before they finish stopping. Disconnecting from a running server leaves
+its agents running.
+
+A stopped child has 10 seconds to end by itself. Vanora then kills the commands
+in its worktree, and ends the child 20 seconds later. If a background child
+makes no progress for 10 minutes, the parent is told once and decides what to
+do. Waiting for your approval does not count.
+
+A text or JSON run (`vanora -p`, `--mode json`) waits up to 30 minutes for the
+background children and workflows it started, and gives the parent their
+results before it ends.
 
 On the first turn after reopening a trusted session, Vanora tries to resume
 interrupted background `agent` tasks from the current branch under their
 original IDs. Opening history alone starts no work. Completed, cancelled and
 failed children stay stopped. Vanora reports resumed and deferred tasks to
-the parent. Check deferred tasks for conflicts, missing checkpoints or
-unfinished tool calls before proceeding. A tool may have changed files even
-if its result was never recorded.
+the parent, along with results that arrived while the session was closed and
+changes that are not integrated yet. Check deferred tasks for conflicts,
+missing checkpoints or unfinished tool calls before proceeding. A tool may have
+changed files even if its result was never recorded.
 
 Use `task_list` to find run IDs and `task_get` to check individual children.
 Use the subagent reference from `task_get` in `agent`'s `resume` field to
@@ -239,9 +250,9 @@ root are copied into new worktrees.
 When a child completes, Vanora commits its remaining changes to its branch
 (`vanora/subagent/<id>`), saves a patch, and removes the worktree. Ignored
 files, such as build output, are removed with it. A child that changed nothing
-leaves no branch either. The branch stays until you delete it. A follow-up
-recreates the worktree from the branch, or from the delivered commit if the
-branch is gone.
+leaves no branch either. The branch stays until the changes are integrated or
+discarded. A follow-up before that recreates the worktree from the branch. A
+follow-up after the changes were integrated starts from your current files.
 
 The worktree stays on disk if:
 
@@ -249,11 +260,56 @@ The worktree stays on disk if:
 - The worktree holds work the branch cannot, such as edits inside a Git
   submodule, a nested repository, a stash, or commits on another branch. The
   result names the reason.
-- The child is a [workflow](#workflow) step. Its worktree is removed when the
-  workflow completes, unless a later step changed it.
+- The child is a [workflow](#workflow) step. When the workflow completes, what
+  later steps changed in the worktree is added to its branch, and the worktree
+  is removed.
 
-Vanora keeps at most 15 such worktrees per repository and removes the oldest
-when it creates another. Use `agent_workspaces` to list them.
+If more than 15 worktrees of a repository could be recreated from their
+branches, Vanora removes the oldest of them when it creates another.
+
+### Integrating changes
+
+Vanora never merges a child's changes by itself. The parent decides, using
+`agent_workspaces` with the child's task ID or reference:
+
+| `action` | Effect |
+| --- | --- |
+| `list` (default) | Lists changes and worktrees that are not settled |
+| `preview` | Shows what each file would do, and where it conflicts |
+| `integrate` | Merges the changes into the current files without committing |
+| `discard` | Drops the changes |
+| `defer` | Keeps them, with a `reason`, until the session reopens |
+
+Integrating compares the child's changes with your files as they are now, so
+uncommitted work is kept. If any file conflicts, nothing is written. Pass
+`paths` to take only some files, or `conflicts: "markers"` to write the
+conflicting files with conflict markers. The changes then count as integrated
+once the markers are gone. `Write` and `Edit` permission rules apply to every
+file, and approvals show them as `integrate_agent_changes`.
+
+After `integrate` or `discard`, the worktree and branch are removed. The branch
+stays if somebody else committed to it or has it checked out. The patch is kept
+for 14 days.
+
+Before the parent stops, Vanora reminds it once of changes it has not settled.
+It does not count changes that your files already contain, whether they were
+merged with Git or by hand. Deleting the child's branch drops its changes. The
+agents sidebar shows how many are left.
+
+Vanora also cleans up what no session takes care of, in all repositories:
+
+- A worktree whose process died is kept so that the child can resume.
+- Unfinished work that nobody resumed for 14 days is put on its branch, and the
+  worktree is removed.
+- Worktrees of a repository that has been gone for 14 days are deleted.
+
+These settings go under `subagents` in `settings.json`:
+
+- `promptIntegration` (default `true`): remind the parent of open changes.
+- `stallNoticeMinutes` (default `10`): how long a background child can go
+  without progress before the parent is told. `0` turns the notice off.
+- `retentionDays` (default `14`, user settings only): how long patches and
+  unfinished worktrees are kept.
 
 ## Messages and task options
 
@@ -286,8 +342,6 @@ Per-task options:
   conversation).
 - `schema`: JSON Schema object constraining the final response; invalid JSON or
   schema mismatches fail the task.
-- `subagents.notifyParent` (setting, default `false`): queues a brief
-  completion notice into the parent at the next turn boundary.
 
 ### Agents sidebar and page in the TUI
 
@@ -412,8 +466,9 @@ on line 1 via `// @options: {"timeout_ms": 120000}`.
   `_worktree` (`branch`, `path`, `patch`, `source_snapshot`, `changed_paths`)
   so later stages (such as a review/repair loop with `cwd` +
   `isolation: "direct"`) can target that branch. The worktree at `path` is
-  removed when the workflow completes; `branch` and `patch` remain. A failed or
-  cancelled run keeps it for `resume`.
+  removed when the workflow completes. Its result then lists the changes to
+  [integrate](#integrating-changes). A failed or cancelled run keeps the
+  worktree for `resume`.
 - Saved conversations persist workflow records (`wf-<uuid>`), scripts, `args`,
   completed `agent()` outputs, and child task IDs. Interrupted runs never
   auto-restart on reopen. Call `workflow` with `action: "resume"` and `run_id`

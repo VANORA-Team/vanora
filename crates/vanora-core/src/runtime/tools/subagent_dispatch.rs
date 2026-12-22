@@ -305,10 +305,8 @@ async fn execute_scoped_task(
                     bail!("target repository changed after authorization");
                 }
                 let managed_root = config
-                    .agent_user_dir
-                    .parent()
-                    .context("subagent isolation requires a configured Vanora data directory")?
-                    .join("subagent-worktrees");
+                    .worktree_directory()
+                    .context("subagent isolation requires a configured Vanora data directory")?;
                 let isolated = IsolatedSubagentWorkspace::reopen_or_prepare(
                     step_resume.and_then(|saved| saved.worktree_container.as_deref()),
                     &scope.path,
@@ -320,6 +318,9 @@ async fn execute_scoped_task(
                 .context("create an isolated Git worktree for the subagent")?;
                 if let Some(step) = &step {
                     step.set_worktree(isolated.container_path().to_path_buf());
+                    isolated
+                        .set_owner(&step.delivery_owner())
+                        .context("record whose changes the isolated Git worktree holds")?;
                 }
                 Some(isolated)
             }
@@ -391,7 +392,14 @@ async fn execute_scoped_task(
         let Some(isolated) = isolated else {
             return result;
         };
-        match deliver_isolated_work(isolated, permission, result.is_ok()).await {
+        let delivery =
+            deliver_isolated_work(isolated, permission, config, result.is_ok(), |state| {
+                if let Some(step) = &step {
+                    step.set_delivery(state);
+                }
+            })
+            .await;
+        match delivery {
             Ok(delivery) => match result {
                 Ok(mut output) => {
                     output.content.push_str("\n\n");

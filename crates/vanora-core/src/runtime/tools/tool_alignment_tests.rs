@@ -2800,6 +2800,7 @@ async fn host_tasks_respects_authorization_and_read_only_mode() -> Result<()> {
         system_prompt: String::new(),
         origin: None,
         team: Default::default(),
+        lifecycle: Default::default(),
     };
     let mut allowed = HashSet::new();
     let mut started_at = None;

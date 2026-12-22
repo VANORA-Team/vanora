@@ -863,6 +863,7 @@ async fn run_prompt_body(
     let mut queued_for_turn = Vec::new();
     let mut retry_attempt = 0_u32;
     let mut overflow_recovery_attempted = false;
+    let mut overflow_compacted = false;
     if let Some(prompt) = prompt {
         // The prompt that opens the pass stays the last message, so a change
         // made since the previous pass is announced before it.
@@ -1246,6 +1247,22 @@ async fn run_prompt_body(
                 sink,
             )
             .map(|()| RunPromptOutcome::Cancelled);
+        }
+        // The summary may leave out what subagents delivered, and nothing else
+        // would bring it up again.
+        if (matches!(compaction, compaction::CompactionOutcome::Compacted(_))
+            || std::mem::take(&mut overflow_compacted))
+            && session_permissions.is_some()
+            && multi_user_mode == crate::runtime::multi_user::SuperAgentTurnMode::SingleUser
+            && let Some(manager) = background_subagents
+            && let Some(changes) = tools::list_open_changes(subagent_config, manager, false).await
+        {
+            append_message(
+                messages,
+                UserInput::notification(changes).into_message_with_class(None),
+                persist,
+            )?;
+            request_view = None;
         }
         if let Some(control) = live_goals
             && control.revision() != request_goal_revision
@@ -2225,6 +2242,7 @@ async fn run_prompt_body(
                 .await?;
                 match outcome {
                     OverflowRecoveryOutcome::Retry => {
+                        overflow_compacted = true;
                         turn = turn.saturating_add(1);
                         continue;
                     }
@@ -2393,6 +2411,7 @@ async fn run_prompt_body(
                 .await?;
                 match outcome {
                     OverflowRecoveryOutcome::Retry => {
+                        overflow_compacted = true;
                         turn = turn.saturating_add(1);
                         continue;
                     }
@@ -3683,6 +3702,7 @@ async fn run_prompt_body(
             .await?;
             match outcome {
                 OverflowRecoveryOutcome::Retry => {
+                    overflow_compacted = true;
                     turn = turn.saturating_add(1);
                     continue;
                 }
@@ -3709,6 +3729,8 @@ fn settles_before_cancel(call: &ToolCall) -> bool {
         // A patch holds every affected path's lock and may already have written
         // part of the patch; dropping it would leave the writes unaccounted for.
         name if name == crate::runtime::tools::APPLY_PATCH_TOOL_NAME => true,
+        // Integrating writes several files too, and records what it wrote.
+        "agent_workspaces" => true,
         "write_stdin" => call.input.get("terminate").and_then(Value::as_bool) == Some(true),
         _ => false,
     }

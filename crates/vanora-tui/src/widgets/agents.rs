@@ -15,8 +15,8 @@ use ratatui::{
     text::{Line, Span},
 };
 use vanora_core::runtime::{
-    BackgroundSubagentSnapshot, BackgroundSubagentStatus, SubagentStepSnapshot, SubagentStepStatus,
-    WorkflowRunSnapshot,
+    BackgroundSubagentSnapshot, BackgroundSubagentStatus, SubagentDeliveryState,
+    SubagentStepSnapshot, SubagentStepStatus, WorkflowRunSnapshot,
 };
 
 use crate::{
@@ -1033,6 +1033,23 @@ pub(crate) fn sidebar_title(app: &App) -> Line<'static> {
     let unread = app.unread_subagent_runs.len();
     if unread > 0 {
         spans.push(text::span(theme::fg("accent"), format!(" · {unread} new")));
+    }
+    let open_deliveries = app
+        .subagent_runs
+        .iter()
+        .flat_map(|run| run.steps.iter())
+        .filter(|step| {
+            matches!(
+                step.delivery,
+                Some(SubagentDeliveryState::Pending | SubagentDeliveryState::Deferred)
+            )
+        })
+        .count();
+    if open_deliveries > 0 {
+        spans.push(text::span(
+            theme::fg("warning"),
+            format!(" · {open_deliveries} to integrate"),
+        ));
     }
     spans.push(text::span(theme::fg("borderMuted"), " "));
     text::line(spans)

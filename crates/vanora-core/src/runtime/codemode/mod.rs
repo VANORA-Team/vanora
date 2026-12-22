@@ -142,6 +142,7 @@ mod tests {
                 system_prompt: String::new(),
                 origin: None,
                 team: Default::default(),
+                lifecycle: Default::default(),
             };
             Self {
                 _directory: directory,

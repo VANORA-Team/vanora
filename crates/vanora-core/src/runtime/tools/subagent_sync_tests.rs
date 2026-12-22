@@ -86,6 +86,7 @@ pub(super) fn sync_test_config(
         system_prompt: "test system prompt".to_owned(),
         origin: None,
         team: Default::default(),
+        lifecycle: Default::default(),
     }
 }
 
@@ -685,6 +686,116 @@ async fn direct_agent_writes_to_an_approved_non_git_directory() {
         system.contains(&format!("\n- Working directory: {directory}\n")),
         "{system}"
     );
+}
+
+/// A tool that does not return after its cancellation would keep the child
+/// running for good, and with it the parent that waits for the child.
+#[tokio::test(start_paused = true)]
+async fn a_child_that_ignores_its_cancellation_is_ended() {
+    use crate::runtime::tool_command::{
+        ToolCommandFuture, ToolCommandOutput, ToolCommandRequest, ToolCommandSessionSnapshot,
+        ToolCommandSessionStart, ToolCommandSessionStatus,
+    };
+
+    /// Its command neither ends nor can be terminated.
+    #[derive(Clone, Default)]
+    struct StuckExecutor(Arc<tokio::sync::Notify>);
+
+    impl ToolCommandExecutor for StuckExecutor {
+        fn for_workflow_step(
+            &self,
+            _root: &Path,
+            _mode: crate::runtime::SandboxMode,
+        ) -> Result<Arc<dyn ToolCommandExecutor>> {
+            Ok(Arc::new(self.clone()))
+        }
+
+        fn execute(
+            &self,
+            _request: ToolCommandRequest,
+        ) -> ToolCommandFuture<'_, ToolCommandOutput> {
+            Box::pin(std::future::pending())
+        }
+
+        fn start_session(
+            &self,
+            _request: ToolCommandSessionStart,
+        ) -> ToolCommandFuture<'_, ToolCommandSessionSnapshot> {
+            Box::pin(async {
+                self.0.notify_one();
+                Ok(ToolCommandSessionSnapshot {
+                    id: "stuck".to_owned(),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    combined_output: None,
+                    combined_output_text: None,
+                    stdout_truncated_bytes: 0,
+                    stderr_truncated_bytes: 0,
+                    status: ToolCommandSessionStatus::Running,
+                    timed_out: false,
+                })
+            })
+        }
+
+        fn read_session<'a>(
+            &'a self,
+            _id: &'a str,
+            _wait: Duration,
+        ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+            Box::pin(std::future::pending())
+        }
+
+        fn terminate_session<'a>(
+            &'a self,
+            _id: &'a str,
+        ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let transport = MockTransport::with_responses(vec![agent_response(
+        json!({"type": "tool_use", "id": "hang", "name": "bash", "input": {"command": "hang"}}),
+        "tool_use",
+    )]);
+    let stuck = StuckExecutor::default();
+    let executor: Arc<dyn ToolCommandExecutor> = Arc::new(stuck.clone());
+    let manager = BackgroundSubagentManager::new();
+    let cancellation = CancellationToken::new();
+    let permissions = SessionPermissions::from_axes(
+        crate::runtime::permissions::PermissionPreset::FullAccess.axes(),
+        PermissionRules::empty(),
+        false,
+    );
+    let mut grants = HashSet::new();
+    let input =
+        json!({"agent": "worker", "task": "work", "isolation": "direct", "background": false});
+    let workspace = ToolWorkspace::local(root).unwrap();
+    let config = sync_test_config(root, transport);
+    let run = run_task_tool(
+        "start",
+        &input,
+        root,
+        &workspace,
+        &executor,
+        ChildPermission::inherit(&permissions),
+        None,
+        &mut grants,
+        &config,
+        Some(&manager),
+        None,
+        &cancellation,
+    );
+    let (result, ()) = tokio::join!(run, async {
+        stuck.0.notified().await;
+        cancellation.cancel();
+    });
+
+    let result = result.expect("the parent gets a result");
+    assert!(result.is_error, "{}", result.content);
+    assert_eq!(result.details.unwrap()["status"], "cancelled");
+    assert_eq!(manager.active_count(), 0);
 }
 
 #[tokio::test]
@@ -1297,6 +1408,7 @@ async fn interrupted_subagent_restored_after_restart_resumes_with_sanitized_tool
             ],
             parent_session_id: None,
             origin: None,
+            report_due: false,
         };
         let registration = manager.begin_run(spec, true).unwrap();
         let id = registration.run.task_id().to_owned();
@@ -1494,6 +1606,7 @@ async fn subagent_owns_injects_owned_paths_and_emits_non_blocking_overlap_warnin
                 ],
                 parent_session_id: None,
                 origin: None,
+                report_due: false,
             },
             false,
         )

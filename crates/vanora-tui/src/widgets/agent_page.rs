@@ -218,6 +218,9 @@ fn step_facts(step: &SubagentStepSnapshot, now_ms: u64) -> Vec<String> {
     if step.tokens > 0 {
         facts.push(format!("{} tokens", crate::format_token_count(step.tokens)));
     }
+    if let Some(state) = step.delivery {
+        facts.push(format!("changes {}", state.as_str()));
+    }
     facts
 }
 

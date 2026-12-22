@@ -234,6 +234,10 @@ pub(crate) const WORKER_EVENT_BATCH: usize = 64;
 /// How long exit waits for a Core this process hosts to stop after its tabs.
 const PRIVATE_CORE_EXIT_GRACE: Duration = Duration::from_secs(2);
 
+/// The same while subagents run in it. They end within this time and put their
+/// work where it can be resumed or integrated.
+const PRIVATE_CORE_AGENT_GRACE: Duration = Duration::from_secs(20);
+
 /// Applies up to [`WORKER_EVENT_BATCH`] queued worker events, oldest first, and reports
 /// whether more are still waiting.
 pub(crate) fn drain_worker_events(
@@ -3723,18 +3727,34 @@ async fn run_with_args(
             print_resume_hint(session_id.as_deref());
         }
     }
+    let agents_running = tabs.iter().any(|tab| {
+        tab.private_core
+            && tab
+                .app
+                .subagent_runs
+                .iter()
+                .any(|run| !crate::subagent_run_terminal(run.status))
+    });
+    let core_grace = if agents_running {
+        eprintln!("Stopping subagents and saving their work. Press Ctrl+C to exit at once.");
+        PRIVATE_CORE_AGENT_GRACE
+    } else {
+        PRIVATE_CORE_EXIT_GRACE
+    };
     for tab in tabs {
         shutdown_tab(tab, &mut event_rx, &mut deferred_events).await;
     }
     // A Core this process hosts stops after its clients, so its session workers
     // save what the closed tabs left them. Its conversations are saved as they
     // go, so a worker stuck in a long tool call cannot hold the exit for long.
-    if let Some(core) = embedded_core.take()
-        && time::timeout(PRIVATE_CORE_EXIT_GRACE, core.shutdown())
-            .await
-            .is_err()
-    {
-        eprintln!("vanora-tui: the private Core did not stop in time; exiting without it");
+    if let Some(core) = embedded_core.take() {
+        let stopped = tokio::select! {
+            stopped = time::timeout(core_grace, core.shutdown()) => stopped.is_ok(),
+            _ = tokio::signal::ctrl_c() => false,
+        };
+        if !stopped {
+            eprintln!("vanora-tui: the private Core did not stop in time; exiting without it");
+        }
     }
     // The screen is restored and every tab had its grace window, so leave now instead of dropping
     // the runtime: a sandboxed `!` command runs in a blocking task the runtime cannot cancel, and

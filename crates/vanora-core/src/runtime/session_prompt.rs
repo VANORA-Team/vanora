@@ -958,6 +958,9 @@ impl AgentSession {
                 })?;
             }
             let persistence = persistence.as_ref();
+            let background_subagents = &*background_subagents;
+            tools::request_worktree_cleanup(subagent_config);
+            let mut subagent_follow_up = tools::FollowUp::default();
             let session_search = persistence
                 .filter(|_| *session_search_enabled)
                 .map(|persistence| (&persistence.store, persistence.id));
@@ -1002,6 +1005,22 @@ impl AgentSession {
                     entry
                 };
                 entry_ids.push(entry.id);
+                drop(entry_ids);
+                // The outcome of a background agent counts as reported once
+                // the saved conversation contains it, and not before.
+                match message {
+                    model::Message::Notification { text, .. } => {
+                        background_subagents.acknowledge_reports(text);
+                    }
+                    model::Message::ToolResult {
+                        content,
+                        replay: Some(result),
+                        ..
+                    } if result.tool_name == "task_get" => {
+                        background_subagents.acknowledge_reports(content);
+                    }
+                    _ => {}
+                }
                 Ok(())
             };
             let mut persist_retry_exclusion =
@@ -1178,7 +1197,7 @@ impl AgentSession {
                         automatic_goal: automatic_pass,
                         todos,
                         subagent_config,
-                        background_subagents: Some(&*background_subagents),
+                        background_subagents: Some(background_subagents),
                         mid_convo_state: &mut self.mid_convo_state,
                         prompt: next_prompt.take(),
                         plugin_takeover: plugin_takeover.take(),
@@ -1363,6 +1382,43 @@ impl AgentSession {
                     automatic_pass = true;
                     tracked_sink(AgentEvent::AgentStart)?;
                     continue;
+                }
+                // Before it stops, the parent hears about results it has not
+                // seen and changes it has not settled.
+                if !silent
+                    && !sink_failed.load(Ordering::Relaxed)
+                    && !active_permission.plan.is_active()
+                    && !pass_ended_in_error.load(Ordering::Relaxed)
+                    && multi_user_mode
+                        == crate::runtime::multi_user::SuperAgentTurnMode::SingleUser
+                    && !queue.has_pending()
+                {
+                    let can_integrate = active_permission.effective_sandbox_mode()
+                        != SandboxMode::ReadOnly
+                        && effective_tool_allowlist
+                            .as_ref()
+                            .is_none_or(|tools| tools.contains("agent_workspaces"));
+                    let follow_up = Box::pin(subagent_follow_up.next(
+                        tools::FollowUpContext {
+                            config: &*subagent_config,
+                            manager: background_subagents,
+                            workflows: &*workflows,
+                            session_allowed_tools: &mut *session_allowed_tools,
+                            can_integrate,
+                            cancellation,
+                        },
+                        &mut tracked_sink,
+                    ))
+                    .await;
+                    if cancellation.is_cancelled() {
+                        return Ok((true, false));
+                    }
+                    if let Some(text) = follow_up {
+                        next_prompt = Some(model::UserInput::notification(text));
+                        automatic_pass = false;
+                        tracked_sink(AgentEvent::AgentStart)?;
+                        continue;
+                    }
                 }
                 if queue.settle_if_empty() {
                     return Ok((false, silent));
