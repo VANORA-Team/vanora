@@ -4300,6 +4300,7 @@ mod background_persistence_tests {
         let manager = BackgroundSubagentManager::with_persistence(path.clone());
         let notify = Arc::new(Notify::new());
         let job_notify = Arc::clone(&notify);
+        let (ready, started) = tokio::sync::oneshot::channel();
         let task_id = manager
             .start(
                 test_start(BackgroundSubagentKind::Chain, Some("session-a")),
@@ -4308,6 +4309,7 @@ mod background_persistence_tests {
                     run.step(0).observe(&crate::runtime::AgentEvent::Warning {
                         message: "still working".to_owned(),
                     });
+                    ready.send(()).unwrap();
                     job_notify.notified().await;
                     Ok(BackgroundSubagentResult {
                         output: "finished cleanly".to_owned(),
@@ -4316,6 +4318,8 @@ mod background_persistence_tests {
                 },
             )
             .unwrap();
+        // The task is in the store once its job runs.
+        started.await.unwrap();
         let history_path = path
             .parent()
             .unwrap()
