@@ -38,6 +38,7 @@ use crate::server::sessions::{
 };
 use crate::server::{SessionAccessError, SessionService, authenticate};
 use crate::service::access::{RecheckError, recheck_session_access};
+use crate::service::connection::ConnectionQueueMetrics;
 use crate::service::local_plugin::LocalPluginRegistry;
 
 use crate::server::access::{
@@ -120,7 +121,7 @@ pub(crate) struct ServerState {
     pub(crate) grant_revocations: broadcast::Sender<SessionGrantId>,
     saved_sessions: Arc<Mutex<SavedSessionCache>>,
     pub(crate) local_plugins: LocalPluginRegistry,
-    pub(crate) ws_queues: Arc<crate::server::diagnostics::WsQueueMetrics>,
+    pub(crate) ws_queues: Arc<ConnectionQueueMetrics>,
 }
 
 impl ServerState {
@@ -168,7 +169,7 @@ pub(crate) fn lan_state_for_test(
         grant_revocations,
         saved_sessions: Arc::new(Mutex::new(SavedSessionCache::default())),
         local_plugins,
-        ws_queues: Arc::new(crate::server::diagnostics::WsQueueMetrics::default()),
+        ws_queues: Arc::new(ConnectionQueueMetrics::default()),
     })
 }
 
@@ -439,7 +440,7 @@ pub async fn serve_inner(
         grant_revocations,
         saved_sessions: Arc::new(Mutex::new(SavedSessionCache::default())),
         local_plugins,
-        ws_queues: Arc::new(crate::server::diagnostics::WsQueueMetrics::default()),
+        ws_queues: Arc::new(ConnectionQueueMetrics::default()),
     };
     let shutdown_signal: ShutdownTrigger = match shutdown {
         Some(trigger) => trigger,

@@ -35,6 +35,7 @@ pub mod ask;
 pub mod browser_use;
 pub mod commands;
 pub mod computer_use;
+pub mod connection;
 pub mod durable;
 pub mod host_capacity;
 pub mod host_task;

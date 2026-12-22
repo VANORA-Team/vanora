@@ -17,6 +17,7 @@ pub(crate) mod access;
 mod active_bash;
 mod active_run;
 mod compaction_activity;
+pub(crate) mod connection;
 pub(crate) mod grants;
 pub(crate) mod local_plugin;
 pub(crate) mod participants;

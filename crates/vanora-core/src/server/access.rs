@@ -19,10 +19,7 @@ use crate::server::grants::{
 };
 use crate::server::http::{ensure_session_exists, parse_session_id, session_http_error_response};
 
-pub(crate) use crate::service::access::{
-    AuthenticatedPrincipal, RpcAccess, active_grant_for_connection, authorize_rpc_input,
-    grant_recheck_delay,
-};
+pub(crate) use crate::service::access::AuthenticatedPrincipal;
 
 use std::str::FromStr;
 use std::sync::Arc;

@@ -51,8 +51,7 @@ pub use crate::service::SessionManager as SessionService;
 /// The Session Service modules the handlers here build on, under the paths
 /// they had before the service was separated from the server.
 pub(crate) use crate::service::{
-    grants, participants, rpc_ledger, rpc_request_store, session_worker, sessions, side_questions,
-    store_thread, sync,
+    grants, participants, rpc_request_store, sessions, store_thread, sync,
 };
 
 /// Names that sibling modules refer to through `crate::server::`. Re-exporting
@@ -79,10 +78,10 @@ mod tests {
     use crate::runtime::session_rpc::SessionHistoryFormat;
     use crate::server::http::{SESSION_ERROR_CODE_HEADER, session_access_error_response};
     use crate::server::remote::{
-        SocketOutput, WEBSOCKET_IDLE_TIMEOUT, WEBSOCKET_PING_AFTER, wait_for_websocket_idle,
+        SocketControl, WEBSOCKET_IDLE_TIMEOUT, WEBSOCKET_PING_AFTER, wait_for_websocket_idle,
     };
-    use crate::server::session_worker::compact_result_value;
     use crate::server::sessions::SessionAccessError;
+    use crate::service::session_worker::compact_result_value;
 
     #[test]
     fn websocket_unknown_command_keeps_its_request_id_and_name() {
@@ -147,7 +146,7 @@ mod tests {
         let first = tokio::time::timeout(ping_timeout, messages.recv())
             .await
             .expect("first probe deadline");
-        assert!(matches!(first, Some(SocketOutput::Ping)));
+        assert!(matches!(first, Some(SocketControl::Ping)));
         assert!(started.elapsed() >= WEBSOCKET_PING_AFTER);
 
         let received_at = tokio::time::Instant::now();
@@ -155,7 +154,7 @@ mod tests {
         let second = tokio::time::timeout(ping_timeout, messages.recv())
             .await
             .expect("rearmed probe deadline");
-        assert!(matches!(second, Some(SocketOutput::Ping)));
+        assert!(matches!(second, Some(SocketControl::Ping)));
         assert!(received_at.elapsed() >= WEBSOCKET_PING_AFTER);
 
         tokio::time::timeout(
@@ -177,7 +176,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let (_received, activity) = watch::channel(started);
         let (outbound, _messages) = mpsc::channel(1);
-        assert!(outbound.try_send(SocketOutput::Flush).is_ok());
+        assert!(outbound.try_send(SocketControl::Flush).is_ok());
 
         tokio::time::timeout(
             WEBSOCKET_IDLE_TIMEOUT + Duration::from_secs(1),
