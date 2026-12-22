@@ -18,6 +18,12 @@ use crate::service::connection::{
 fn queue_report(totals: ConnectionQueueTotals) -> Value {
     json!({
         "protocolVersion": crate::protocol::PROTOCOL_VERSION,
+        // Clients that share a connection attach more sessions than they open
+        // sockets.
+        "sessionConnections": {
+            "open": totals.open_connections,
+            "attachedSessions": totals.attached_sessions,
+        },
         "wsOutbound": {
             "capacityRecords": OUTBOUND_CAPACITY,
             "maxBytes": OUTBOUND_MAX_BYTES,

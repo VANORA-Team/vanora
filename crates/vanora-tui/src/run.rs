@@ -916,6 +916,7 @@ async fn run_with_args(
             shared: core.embedded.is_none().then(|| SharedCoreReconnect {
                 owner,
                 participant_name: args.participant_name.clone(),
+                connection: remote.peer.shared_connection().cloned().unwrap_or_default(),
             }),
             overrides: overrides.clone(),
             launch: core.launch.clone(),

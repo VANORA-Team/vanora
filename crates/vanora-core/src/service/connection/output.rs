@@ -41,6 +41,8 @@ pub(crate) const OUTBOUND_CONTROL_RESERVE_RECORDS: usize = 16;
 /// of the Core and is never reset by a connection closing.
 #[derive(Default)]
 pub(crate) struct ConnectionQueueMetrics {
+    open_connections: AtomicUsize,
+    attached_sessions: AtomicUsize,
     current_records: AtomicUsize,
     peak_records: AtomicUsize,
     current_bytes: AtomicUsize,
@@ -52,6 +54,8 @@ pub(crate) struct ConnectionQueueMetrics {
 /// A reading of [`ConnectionQueueMetrics`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ConnectionQueueTotals {
+    pub(crate) open_connections: usize,
+    pub(crate) attached_sessions: usize,
     pub(crate) current_records: usize,
     pub(crate) peak_records: usize,
     pub(crate) current_bytes: usize,
@@ -60,7 +64,22 @@ pub(crate) struct ConnectionQueueTotals {
     pub(crate) total_bytes: u64,
 }
 
+/// One open client connection, which may carry several attached sessions.
+pub(crate) struct OpenConnection(Arc<ConnectionQueueMetrics>);
+
+impl Drop for OpenConnection {
+    fn drop(&mut self) {
+        self.0.open_connections.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl ConnectionQueueMetrics {
+    /// Count a client connection for as long as the returned value lives.
+    pub(crate) fn open_connection(self: &Arc<Self>) -> OpenConnection {
+        self.open_connections.fetch_add(1, Ordering::AcqRel);
+        OpenConnection(Arc::clone(self))
+    }
+
     fn enqueued(&self, bytes: usize) {
         let records = self.current_records.fetch_add(1, Ordering::AcqRel) + 1;
         self.peak_records.fetch_max(records, Ordering::AcqRel);
@@ -77,6 +96,8 @@ impl ConnectionQueueMetrics {
 
     pub(crate) fn totals(&self) -> ConnectionQueueTotals {
         ConnectionQueueTotals {
+            open_connections: self.open_connections.load(Ordering::Acquire),
+            attached_sessions: self.attached_sessions.load(Ordering::Acquire),
             current_records: self.current_records.load(Ordering::Acquire),
             peak_records: self.peak_records.load(Ordering::Acquire),
             current_bytes: self.current_bytes.load(Ordering::Acquire),
@@ -240,6 +261,7 @@ pub(crate) fn output_queue(
     ready: Arc<Notify>,
     metrics: Arc<ConnectionQueueMetrics>,
 ) -> (ConnectionOutbound, ConnectionOutput) {
+    metrics.attached_sessions.fetch_add(1, Ordering::AcqRel);
     let queue = Arc::new(Queue {
         state: Mutex::default(),
         space: Notify::new(),
@@ -410,6 +432,10 @@ impl Drop for ConnectionOutput {
         for queued in &records {
             self.0.metrics.dequeued(queued.bytes);
         }
+        self.0
+            .metrics
+            .attached_sessions
+            .fetch_sub(1, Ordering::AcqRel);
         self.0.space.notify_waiters();
     }
 }

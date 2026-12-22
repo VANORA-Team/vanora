@@ -27,18 +27,18 @@ use vanora_core::remote::{RemoteGrantPermission, RemotePeer};
 use vanora_core::runtime::{SessionId, SessionStore, ThinkingSelection};
 use vanora_core::server::{DurableManager, SessionManager, serve};
 
-const OWNER_TOKEN: &str = "loopback-only-vanora-connection-test-token";
+pub(crate) const OWNER_TOKEN: &str = "loopback-only-vanora-connection-test-token";
 const WAIT: Duration = Duration::from_secs(20);
 
-struct TestServer {
-    url: String,
+pub(crate) struct TestServer {
+    pub(crate) url: String,
     sessions: SessionManager,
     task: JoinHandle<anyhow::Result<()>>,
     _directory: tempfile::TempDir,
 }
 
 impl TestServer {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         let directory = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("test directory");
         let sessions = SessionManager::new(
             SessionStore::project(directory.path()),
@@ -68,7 +68,7 @@ impl TestServer {
         }
     }
 
-    fn owner(&self) -> RemotePeer {
+    pub(crate) fn owner(&self) -> RemotePeer {
         RemotePeer::new(&self.url, OWNER_TOKEN).expect("build remote peer")
     }
 
@@ -90,7 +90,7 @@ impl TestServer {
         Connection(socket)
     }
 
-    async fn stop(self) {
+    pub(crate) async fn stop(self) {
         self.task.abort();
         let _ = self.task.await;
         self.sessions

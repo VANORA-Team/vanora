@@ -21,7 +21,6 @@ use tokio::{
 };
 
 const MODEL: &str = "draft-fixture-model";
-#[cfg(unix)]
 const PROVIDER: &str = "draft-fixture";
 const TIMEOUT: Duration = Duration::from_secs(45);
 /// How long Enter has to send the draft once the run is over.
@@ -295,7 +294,6 @@ fn fixture_terminal(directory: &Path, base: &str, settings: Option<Value>) -> Te
     fixture_terminal_with(directory, base, settings, false)
 }
 
-#[cfg(unix)]
 fn fixture_terminal_with(
     directory: &Path,
     base: &str,
@@ -425,10 +423,8 @@ async fn serve_legacy_core(directory: &Path) -> anyhow::Result<()> {
 }
 
 /// Stops the shared Core a test's terminal started, so no Core outlives the test.
-#[cfg(unix)]
 struct StopSharedCore(std::path::PathBuf);
 
-#[cfg(unix)]
 impl Drop for StopSharedCore {
     fn drop(&mut self) {
         let _ = std::process::Command::new(env!("CARGO_BIN_EXE_vanora"))
@@ -436,6 +432,82 @@ impl Drop for StopSharedCore {
             .args(["daemon", "stop"])
             .output();
     }
+}
+
+/// The certificate a Core of the fixture's home proves itself with.
+fn core_certificate(home: &Path) -> anyhow::Result<String> {
+    use anyhow::Context;
+
+    let pem = fs::read_to_string(home.join(".vanora/identity/lan.pem"))?;
+    let begin = pem
+        .find("-----BEGIN CERTIFICATE-----")
+        .context("the Core has no certificate")?;
+    let end = pem
+        .find("-----END CERTIFICATE-----")
+        .context("the Core's certificate is cut short")?
+        + "-----END CERTIFICATE-----".len();
+    Ok(pem[begin..end].to_owned())
+}
+
+/// Opening a tab attaches its conversation to the connection the terminal already has. The Core
+/// itself reports how many sockets carry how many conversations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tabs_on_the_shared_core_use_one_connection() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use vanora_core::runtime::daemon;
+
+    let release = Arc::new(Notify::new());
+    release.notify_one();
+    let (base, mut prompts) = model(Arc::clone(&release)).await;
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().join("home");
+    let path = daemon::default_daemon_path(&home.join(".vanora"));
+    let _stop = StopSharedCore(path.clone());
+    let mut terminal = fixture_terminal_with(temp.path(), &base, None, true);
+
+    let endpoint = daemon::read_daemon_endpoint(&path)?.context("the terminal started no Core")?;
+    let owner = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(reqwest::Certificate::from_pem(
+            core_certificate(&home)?.as_bytes(),
+        )?)
+        .build()?;
+    let attached = async |conversations: u64| -> anyhow::Result<()> {
+        let report = async {
+            loop {
+                let report: Value = owner
+                    .get(format!("{}/v2/diagnostics/queues", endpoint.url))
+                    .bearer_auth(&endpoint.token)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                let report = &report["sessionConnections"];
+                assert_eq!(report["open"], 1, "{report}");
+                if report["attachedSessions"] == conversations {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(TIMEOUT, report).await?
+    };
+
+    attached(1).await?;
+    for (tab, word) in [(2, "second"), (3, "third")] {
+        terminal.submit("/new", "/new");
+        terminal.wait_for(&format!("Session {tab}"));
+        attached(tab).await?;
+        let prompt = format!("Send from the {word} tab.");
+        terminal.submit(&prompt, word);
+        let sent = tokio::time::timeout(SEND_TIMEOUT, prompts.recv())
+            .await?
+            .context("the model fixture stopped")?;
+        assert_eq!(sent, (MODEL.to_owned(), prompt));
+        terminal.wait_for("Done.");
+    }
+    attached(3).await
 }
 
 /// A phone joins a turn the terminal started while it runs: it receives the run and the
@@ -507,18 +579,10 @@ async fn a_phone_joins_a_running_turn_steers_it_and_answers_its_question() -> an
 
     // The phone reaches the same Core the way a paired device does, by its TLS identity.
     let endpoint = daemon::read_daemon_endpoint(&path)?.context("the terminal started no Core")?;
-    let pem = fs::read_to_string(home.join(".vanora/identity/lan.pem"))?;
-    let begin = pem
-        .find("-----BEGIN CERTIFICATE-----")
-        .context("the Core has no certificate")?;
-    let end = pem
-        .find("-----END CERTIFICATE-----")
-        .context("the Core's certificate is cut short")?
-        + "-----END CERTIFICATE-----".len();
     let phone = vanora_core::remote::RemotePeer::with_core_pairing_certificate(
         &endpoint.url,
         endpoint.token,
-        &pem[begin..end],
+        &core_certificate(&home)?,
     )?;
     let session = phone
         .list_session_summaries()

@@ -3,7 +3,7 @@
 `vanora serve` runs a single long-lived headless server hosting in-process async
 `AgentSession` workers (one per session). Work is serialized within each
 session while distinct sessions progress concurrently. Peers communicate over
-HTTP(S) and WebSocket (`vanora::protocol`, protocol version `4`, subprotocol
+HTTP(S) and WebSocket (`vanora_core::protocol`, protocol version `4`, subprotocol
 `vanora.v4`).
 
 For a single local agent subprocess, use `vanora --mode rpc`
@@ -306,7 +306,7 @@ Devices with legacy scoped credentials need to pair again. To migrate an
 offline data directory explicitly, use `vanora migrate --agent-dir DIR` and
 add `--sessions-dir DIR` for a separate session directory.
 
-### Remote sessions in Rust (`vanora::remote`)
+### Remote sessions in Rust (`vanora_core::remote`)
 
 A session carries requests in both directions. For example, a peer can send a
 prompt, then receive an `interaction_request` for permission to run a tool and
@@ -316,7 +316,7 @@ Add custom private CA roots (in addition to WebPKI/OS roots, preserving full
 hostname and chain verification) with `RemotePeer::with_additional_ca_pem`:
 
 ```rust,no_run
-use vanora::remote::RemotePeer;
+use vanora_core::remote::RemotePeer;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ca_bundle = std::fs::read("/path/to/private-ca.pem")?;
@@ -336,7 +336,7 @@ entries populate `snapshot.flat_entries` with an empty `snapshot.tree.tree`), or
 load older pages with `RemotePeer::session_history_before`.
 
 ```rust,no_run
-use vanora::remote::{
+use vanora_core::remote::{
     RemotePeer, RemoteSessionConnectionStatus, RemoteSessionCoordinator,
     RemoteSessionUpdate,
 };
@@ -465,6 +465,7 @@ identity headers). Responses carry `protocolVersion: 4`.
 | `GET` / `POST` | `/v2/sessions/{session_id}/grants` | Owner | List active grants or mint a `view`/`message`/`full` bearer grant. |
 | `DELETE` | `/v2/grants/{grant_id}` | Owner | Revoke a grant (`404` if unknown or already revoked). |
 | `GET` | `/v2/sessions/{session_id}/ws` | Owner, paired, matching grant | Upgrade to WebSocket RPC and event stream. |
+| `GET` | `/v2/connection` | Owner, paired, grant | Upgrade to a WebSocket that carries [several sessions](#several-sessions-on-one-connection); a grant reaches only its own. |
 | `GET` | `/v2/durable/task-kinds` | Owner | List registered Durable `{ kind, version }` definitions. |
 | `POST` / `GET` | `/v2/durable/tasks` | Owner | Submit a task (optional `requestId`) or page records (`after`, `limit` `1–200`, default `50`). |
 | `GET` / `DELETE` | `/v2/durable/tasks/{task_id}` | Owner | Read task state/outcome or request cooperative abort. |
@@ -699,6 +700,50 @@ parse). Commands enqueue in arrival order; responses may interleave and finish
 out of order, correlated by distinct caller-supplied `id`. Unknown `type` values
 return `unknown command: <type>` with the caller's `id`; malformed JSON or
 invalid fields return an uncorrelated `command: "parse"` failure.
+
+A client opens one socket per session (`GET /v2/sessions/{session_id}/ws`) or
+follows any number of them on one shared connection. Both carry the same records.
+
+### Several sessions on one connection
+
+`GET /v2/connection` takes the same subprotocol and credentials. A client
+attaches each session as a **subscription** and names it with a string of its
+choice (1–64 bytes, unique among its open subscriptions):
+
+| Client sends | Meaning |
+| --- | --- |
+| `{"type":"subscribe","subscription":"a","sessionId":"…","after":123}` | Attach. The session socket's connect options go in as fields: `after`, `subagents`, `hostDispatchV1`, `participantName`, `vanoraExtensions`, `piHistory`. |
+| `{"type":"record","subscription":"a","record":{…}}` | One record, as the session socket accepts it. |
+| `{"type":"credit","subscription":"a","bytes":65536}` | This much output was consumed (see below). |
+| `{"type":"unsubscribe","subscription":"a"}` | Detach. The session and its run go on. |
+
+| Core sends | Meaning |
+| --- | --- |
+| `{"type":"subscribed","subscription":"a","sessionId":"…"}` | Attached; its records follow. |
+| `{"type":"record","subscription":"a","record":{…}}` | One record, as the session socket sends it. |
+| `{"type":"unsubscribed","subscription":"a","error":{"status":404,"code":"session_not_found","message":"…"}}` | The subscription ended; nothing follows for it. `error` is absent after `unsubscribe`; it holds the status, `code` and `retryAfter` (seconds) the session socket's upgrade would have returned, `401` when a grant was revoked and `503` when the session's worker stopped. |
+| `{"type":"error","message":"…"}` | A frame named no usable subscription. |
+
+- **Independence:** commands of one subscription run in the order sent, without
+  waiting for another subscription's. A subscription that is refused, ends or
+  falls behind leaves the others alone. Each has its own event cursor; after a
+  lost connection, subscribe again with every session's last one as `after`.
+  Commands are never replayed.
+- **Flow control:** the Core sends up to 8 MiB of a subscription's output ahead
+  of its `credit`. Count the UTF-8 bytes of each `record` value, except of
+  responses, `interaction_request` and `interaction_resolved`, which are always
+  sent. Output held back too long is resynchronized like that of any
+  [slow client](#reconnect-liveness-and-snapshots).
+- **Limits:** 256 subscriptions per connection (`429` beyond). When too many
+  commands wait on one subscription, the next one fails without running. Frames
+  may be 1 KiB larger than the 32 MiB record they carry.
+- **Older Cores** answer `404`. Open a socket per session there, which every
+  Core supports. Ignore frame types you do not know.
+
+In Rust, clones of a `RemotePeer` given a `SharedConnection`
+(`RemotePeer::with_shared_connection`) do all of this, including the fallback.
+`GET /v2/diagnostics/queues` reports the open session connections and attached
+sessions as `sessionConnections`.
 
 ### Commands
 

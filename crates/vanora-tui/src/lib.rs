@@ -135,7 +135,8 @@ use vanora_core::protocol::{
 use vanora_core::remote::{
     RemoteAccess, RemoteCreatedGrant, RemoteDurableEntriesPage, RemoteDurableEntry,
     RemoteDurableTask, RemoteGrantPermission, RemoteModel, RemotePeer, RemoteSessionConnection,
-    RemoteSessionGrant, RemoteSessionReader, RemoteSessionWriter, serialized_record_size,
+    RemoteSessionGrant, RemoteSessionReader, RemoteSessionWriter, SharedConnection,
+    serialized_record_size,
 };
 use vanora_core::runtime::{
     AgentEvent, AssistantStreamEvent, BRANCH_SUMMARY_ENTRY_KIND, BackgroundProcessSnapshot,

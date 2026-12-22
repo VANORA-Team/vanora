@@ -67,6 +67,9 @@ pub(crate) struct LocalCoreInfo {
 pub(crate) struct SharedCoreReconnect {
     pub(crate) owner: fn() -> Result<RemotePeer>,
     pub(crate) participant_name: Option<String>,
+    /// Every tab reads the endpoint for itself, and this is where they find
+    /// the connection the first of them opened to the new Core.
+    pub(crate) connection: SharedConnection,
 }
 
 /// After this many failed attempts a tab starts the shared Core itself; a
@@ -90,6 +93,7 @@ impl SharedCoreReconnect {
         .context("read the shared Core endpoint")??;
         // The owner token grants owner access, as it did for the first
         // connection.
+        let peer = peer.with_shared_connection(self.connection.clone());
         let peer = crate::session::terminal_client(peer, true);
         match self.participant_name.as_deref() {
             Some(name) => peer.with_participant_name(name),

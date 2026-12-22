@@ -70,8 +70,15 @@ async fn read_session_import(path: &Path) -> Result<Vec<u8>> {
 /// With owner access it also coordinates host tasks, which a session grant
 /// cannot. A tab that reconnects to a restarted shared Core configures its
 /// fresh connection the same way.
+///
+/// Every tab on a Core clones this client, so all of them follow their
+/// conversations over the one connection it holds. A client that already has
+/// one, like that of another tab on the same host, keeps it.
 pub(crate) fn terminal_client(peer: RemotePeer, owner_access: bool) -> RemotePeer {
-    let peer = peer.with_vanora_extensions();
+    let connection = peer.shared_connection().cloned().unwrap_or_default();
+    let peer = peer
+        .with_shared_connection(connection)
+        .with_vanora_extensions();
     if owner_access {
         peer.with_host_coordination()
     } else {

@@ -55,6 +55,12 @@ Variables exported later in another shell do not reach it; restart it with
 
 ## Live conversations on every client
 
+- **One connection per terminal and Core.** All tabs a terminal has on a Core
+  follow their conversations over one
+  [shared connection](server.md#several-sessions-on-one-connection). Each tab
+  keeps its own event cursor and flow control, so closing or stalling one does
+  not touch the others. Tabs on different Cores use different connections, and
+  so do different terminals. A Core that predates it gets a socket per tab.
 - **Event journal.** A Core numbers every event of a conversation. A client
   opens the stream after the cursor it has seen and receives the events it
   missed, then live ones. A gap the journal cannot fill asks the client to
@@ -92,7 +98,8 @@ terminal.
 - A terminal that loses its Core retries with backoff, reading the discovery
   file again on each try: a restarted Core has a new address and owner token.
   If the shared Core stays away for several tries, the terminal starts it.
-- After reconnecting, the terminal replays missed events by cursor. A prompt
+- The first tab that reaches the Core again opens the next shared connection and
+  the other tabs join it. Each replays its missed events by cursor. A prompt
   whose outcome it cannot tell is reported as uncertain instead of being sent
   again.
 
@@ -144,7 +151,9 @@ conversation at once.
 | --- | --- |
 | `crates/vanora-core/src/service` | The Session Service: sessions, workers, event journal, approvals, grants. It names no transport |
 | `crates/vanora-core/src/server` | The Core's API in front of that service: HTTP and WebSocket routes, admission, pairing |
+| `crates/vanora-core/src/server/multiplex.rs` | The connection that carries several sessions |
 | `crates/vanora-core/src/remote` | The client: `RemotePeer`, session streams |
+| `crates/vanora-core/src/remote/shared.rs` | The client's side of that connection |
 | `crates/vanora/src/cli/serve.rs` | `vanora serve` and the private Core (`start_embedded`) |
 | `crates/vanora/src/cli/daemon.rs` | `vanora daemon` and the lifecycle lock |
 | `crates/vanora/src/cli/remote_control.rs` | Starting the shared Core and its Remote switches |
@@ -153,4 +162,4 @@ conversation at once.
 | `crates/vanora/src/cli/headless_prompts.rs` | Prompting that Core from text, JSON, ACP and MCP runs |
 | `crates/vanora/src/cli/rpc/bridge.rs` | `--mode rpc` relayed to that Core |
 | `crates/vanora-tui/src/local_core.rs` | Which Core a terminal uses, and reconnecting to it |
-| `crates/vanora-tui/src/workers.rs` | The terminal's per-tab connection to a Core |
+| `crates/vanora-tui/src/workers.rs` | Each tab's part of the terminal's connection to a Core |

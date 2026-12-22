@@ -29,6 +29,7 @@ mod session_history;
 mod session_list;
 mod session_requests;
 mod session_restart;
+mod shared_connection;
 mod skills;
 mod websocket_rpc;
 mod workspaces;

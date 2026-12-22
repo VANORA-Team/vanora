@@ -163,6 +163,7 @@ async fn websocket_connection(
     access: Option<axum::Extension<SocketAccess>>,
     metrics: Arc<ConnectionQueueMetrics>,
 ) {
+    let _open = metrics.open_connection();
     let (outbound, mut output) = output_queue(Arc::new(Notify::new()), metrics);
     let (input, mut guard) = attachment.start(outbound);
     let (mut sender, mut receiver) = socket.split();

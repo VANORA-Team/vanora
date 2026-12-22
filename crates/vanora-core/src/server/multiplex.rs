@@ -232,6 +232,7 @@ async fn connection(
     principal: Arc<AuthenticatedPrincipal>,
     access: Option<axum::Extension<SocketAccess>>,
 ) {
+    let _open = state.ws_queues.open_connection();
     let mux = Arc::new(Multiplexer::default());
     let (sender, mut receiver) = socket.split();
     let (control, controls) = mpsc::channel(SOCKET_CONTROL_CAPACITY);

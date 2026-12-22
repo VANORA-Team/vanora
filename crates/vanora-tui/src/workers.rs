@@ -849,27 +849,20 @@ pub(crate) fn remote_reconnect_status(active_prompt: &ActiveRemotePrompt, retry:
     }
 }
 
+/// The HTTP answer that refused a session, whether the Core refused the
+/// upgrade or a subscription on the shared connection. It is attached as
+/// context, which only the error itself can look up; `chain()` hides it.
+fn remote_refusal(error: &anyhow::Error) -> Option<&vanora_core::remote::RemoteServerHttpError> {
+    error.downcast_ref()
+}
+
 pub(crate) fn is_remote_authentication_failure(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<tokio_tungstenite::tungstenite::Error>()
-            .is_some_and(|error| match error {
-                tokio_tungstenite::tungstenite::Error::Http(response) => {
-                    matches!(response.status().as_u16(), 401 | 403)
-                }
-                _ => false,
-            })
-    })
+    remote_refusal(error).is_some_and(|refusal| matches!(refusal.status(), 401 | 403))
 }
 
 pub(crate) fn is_remote_session_not_found(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<vanora_core::remote::RemoteServerHttpError>()
-            .is_some_and(|error| {
-                error.code()
-                    == Some(vanora_core::remote::RemoteServerHttpErrorCode::SessionNotFound)
-            })
+    remote_refusal(error).is_some_and(|refusal| {
+        refusal.code() == Some(vanora_core::remote::RemoteServerHttpErrorCode::SessionNotFound)
     })
 }
 

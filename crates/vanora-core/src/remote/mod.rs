@@ -18,7 +18,7 @@ use crate::protocol::{
     MAX_RPC_REQUEST_ID_BYTES, MAX_SESSION_IMPORT_BYTES, MAX_WEBSOCKET_MESSAGE_BYTES,
     PROTOCOL_VERSION, ProjectPluginTrust, ProjectPluginTrustUpdate, RpcCommand, RpcInputRecord,
     RpcOutputRecord, RpcRequestEnvelope, SessionArchiveResponse, SessionListItem,
-    WorkspacePathCompletion, serialized_json_size,
+    WorkspacePathCompletion, connection::SubscriptionOptions, serialized_json_size,
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -61,6 +61,7 @@ mod paired_hosts;
 mod pairing_qr;
 mod provider_auth;
 pub mod relay;
+mod shared;
 pub(crate) mod stun;
 mod workspace;
 pub use lan::{LanHostCredentials, LanInvitation, LanPairingInvitation};
@@ -69,6 +70,7 @@ pub use options::RemoteOptions;
 pub use paired_hosts::{PairedHost, forget_paired_host, read_paired_hosts, save_paired_host};
 pub use pairing_qr::PairingQr;
 pub use provider_auth::RemoteProviderAuthLogin;
+pub use shared::SharedConnection;
 
 pub use coordinator::{
     RemoteSessionConnectionStatus, RemoteSessionContinuity, RemoteSessionCoordinator,
@@ -114,6 +116,18 @@ impl RemoteServerHttpError {
             status: StatusCode::UPGRADE_REQUIRED.as_u16(),
             code: Some(RemoteServerHttpErrorCode::ProtocolVersionMismatch),
             retry_after: None,
+        }
+    }
+
+    /// What the Core would have answered a single-session upgrade with.
+    fn from_subscription(error: &crate::protocol::connection::SubscriptionError) -> Self {
+        Self {
+            status: error.status,
+            code: StatusCode::from_u16(error.status)
+                .ok()
+                .zip(error.code.as_deref())
+                .and_then(|(status, code)| RemoteServerHttpErrorCode::from_wire(status, code)),
+            retry_after: error.retry_after.map(Duration::from_secs),
         }
     }
 
@@ -392,6 +406,8 @@ pub struct RemotePeer {
     participant_name: Option<String>,
     vanora_extensions: bool,
     pi_history: bool,
+    /// Where this peer's sessions share one socket; `None` opens one each.
+    shared: Option<SharedConnection>,
 }
 
 /// Historical name for a remote peer.
@@ -450,6 +466,7 @@ impl RemotePeer {
             participant_name: None,
             vanora_extensions: false,
             pi_history: false,
+            shared: None,
         })
     }
 
@@ -483,6 +500,7 @@ impl RemotePeer {
             participant_name: None,
             vanora_extensions: false,
             pi_history: false,
+            shared: None,
         })
     }
 
@@ -498,8 +516,9 @@ impl RemotePeer {
 
     /// Derive a scoped handle targeting the same server and TLS roots with a
     /// different bearer token (for example a per-member `message` grant).
-    /// Host-only flags (`host_coordination`, `participant_name`)
-    /// are cleared on the derived handle.
+    /// Host-only flags (`host_coordination`, `participant_name`) are cleared
+    /// on the derived handle, and it does not use the shared connection, which
+    /// belongs to the original credential.
     pub fn with_bearer_token(&self, bearer_token: impl Into<String>) -> Result<Self> {
         let bearer_token = bearer_token.into();
         if bearer_token.trim().is_empty() {
@@ -519,6 +538,7 @@ impl RemotePeer {
             participant_name: None,
             vanora_extensions: self.vanora_extensions,
             pi_history: self.pi_history,
+            shared: None,
         })
     }
 
@@ -1168,7 +1188,46 @@ impl RemotePeer {
         if session_id.is_empty() {
             bail!("Vanora session ID must not be empty");
         }
+        let Some(shared) = &self.shared else {
+            return self
+                .connect_single_session(session_id, after_cursor, subagents)
+                .await;
+        };
+        let options = SubscriptionOptions {
+            after: after_cursor,
+            subagents,
+            host_coordination: self.host_coordination,
+            participant_name: self.participant_name.clone(),
+            vanora_extensions: self.vanora_extensions,
+            pi_history: self.pi_history,
+        };
+        if let Some((writer, reader)) = shared.subscribe(self, session_id, options).await? {
+            return Ok(RemoteSessionConnection {
+                session_id: session_id.to_owned(),
+                writer: RemoteSessionWriter {
+                    stream: SessionWriter::Shared(writer),
+                },
+                reader: RemoteSessionReader {
+                    stream: SessionReader::Shared(reader),
+                    last_event_cursor: after_cursor,
+                },
+            });
+        }
+        let connection = self
+            .connect_single_session(session_id, after_cursor, subagents)
+            .await;
+        shared.single_session(self, connection.is_ok()).await;
+        connection
+    }
 
+    /// Open a socket that carries only this session, the way every Core
+    /// supports.
+    async fn connect_single_session(
+        &self,
+        session_id: &str,
+        after_cursor: Option<u64>,
+        subagents: bool,
+    ) -> Result<RemoteSessionConnection> {
         let mut websocket_url = self.endpoint(&["v2", "sessions", session_id, "ws"])?;
         if let Some(cursor) = after_cursor {
             websocket_url
@@ -1211,9 +1270,11 @@ impl RemotePeer {
         let (writer, reader) = socket.split();
         Ok(RemoteSessionConnection {
             session_id: session_id.to_owned(),
-            writer: RemoteSessionWriter { socket: writer },
+            writer: RemoteSessionWriter {
+                stream: SessionWriter::Socket(writer),
+            },
             reader: RemoteSessionReader {
-                socket: reader,
+                stream: SessionReader::Socket(reader),
                 last_event_cursor: after_cursor,
             },
         })
@@ -1881,8 +1942,9 @@ fn check_protocol_version(version: u32) -> Result<()> {
     Ok(())
 }
 
-/// A connected session socket, split into independently usable read/write
-/// halves so a peer can receive events and requests while sending commands.
+/// A connected session, split into independently usable read/write halves so a
+/// peer can receive events and requests while sending commands. It has a socket
+/// of its own, or a part of one with a [`SharedConnection`].
 pub struct RemoteSessionConnection {
     session_id: String,
     writer: RemoteSessionWriter,
@@ -1895,15 +1957,30 @@ impl RemoteSessionConnection {
         &self.session_id
     }
 
-    /// Split this connection into the WebSocket command writer and event reader.
+    /// Split this connection into the command writer and event reader. The
+    /// session is detached once both are dropped.
     pub fn into_parts(self) -> (RemoteSessionWriter, RemoteSessionReader) {
         (self.writer, self.reader)
     }
 }
 
-/// WebSocket half for sending typed Vanora RPC records.
+// One value exists per open session, so the socket's size costs less than a
+// box around every one of them would.
+#[allow(clippy::large_enum_variant)]
+enum SessionWriter {
+    Socket(SessionSocketWriter),
+    Shared(shared::SubscriptionWriter),
+}
+
+#[allow(clippy::large_enum_variant)]
+enum SessionReader {
+    Socket(SessionSocketReader),
+    Shared(shared::SubscriptionReader),
+}
+
+/// The half of a session connection that sends typed Vanora RPC records.
 pub struct RemoteSessionWriter {
-    socket: SessionSocketWriter,
+    stream: SessionWriter,
 }
 
 /// Measure a protocol input record's encoded JSON size without allocating a
@@ -1923,6 +2000,18 @@ async fn websocket_write(
 }
 
 impl RemoteSessionWriter {
+    /// Send one record's JSON. An error means it may not have been written.
+    async fn send_text(&mut self, record: String, operation: &'static str) -> Result<()> {
+        match &mut self.stream {
+            SessionWriter::Socket(socket) => {
+                websocket_write(socket.send(Message::Text(record.into())), operation).await
+            }
+            SessionWriter::Shared(subscription) => {
+                subscription.send_text(&record).await.context(operation)
+            }
+        }
+    }
+
     /// Serialize and send one protocol command or interaction response.
     pub async fn send_record(&mut self, record: RpcInputRecord) -> Result<()> {
         let size = serialized_record_size(&record)?;
@@ -1932,11 +2021,7 @@ impl RemoteSessionWriter {
             );
         }
         let record = serde_json::to_string(&record).context("serialize Vanora RPC input")?;
-        websocket_write(
-            self.socket.send(Message::Text(record.into())),
-            "send Vanora WebSocket record",
-        )
-        .await
+        self.send_text(record, "send Vanora WebSocket record").await
     }
 
     /// Send a command with a stable request ID for safe retries after a
@@ -1965,11 +2050,7 @@ impl RemoteSessionWriter {
             );
         }
         let record = serde_json::to_string(request).context("serialize Vanora side question")?;
-        websocket_write(
-            self.socket.send(Message::Text(record.into())),
-            "send Vanora side question",
-        )
-        .await
+        self.send_text(record, "send Vanora side question").await
     }
 
     /// Write a typed envelope once, including one for a member's isolated prompt.
@@ -1984,24 +2065,35 @@ impl RemoteSessionWriter {
         }
         let record =
             serde_json::to_string(&envelope).context("serialize Vanora idempotent RPC request")?;
-        websocket_write(
-            self.socket.send(Message::Text(record.into())),
-            "send Vanora idempotent WebSocket request",
-        )
-        .await
+        self.send_text(record, "send Vanora idempotent WebSocket request")
+            .await
     }
 
     pub(crate) async fn send_ping(&mut self) -> Result<()> {
-        websocket_write(
-            self.socket.send(Message::Ping(Default::default())),
-            "send Vanora WebSocket ping",
-        )
-        .await
+        match &mut self.stream {
+            SessionWriter::Socket(socket) => {
+                websocket_write(
+                    socket.send(Message::Ping(Default::default())),
+                    "send Vanora WebSocket ping",
+                )
+                .await
+            }
+            SessionWriter::Shared(subscription) => subscription.ping(),
+        }
     }
 
-    /// Close the WebSocket command stream.
+    /// Detach from the session. On a shared connection the other sessions stay
+    /// attached.
     pub async fn close(&mut self) -> Result<()> {
-        websocket_write(self.socket.close(), "close Vanora session WebSocket").await
+        match &mut self.stream {
+            SessionWriter::Socket(socket) => {
+                websocket_write(socket.close(), "close Vanora session WebSocket").await
+            }
+            SessionWriter::Shared(subscription) => {
+                subscription.close();
+                Ok(())
+            }
+        }
     }
 }
 
@@ -2010,9 +2102,9 @@ pub(crate) enum RemoteSessionFrame {
     Control,
 }
 
-/// WebSocket half for receiving typed Vanora RPC records.
+/// The half of a session connection that receives typed Vanora RPC records.
 pub struct RemoteSessionReader {
-    socket: SessionSocketReader,
+    stream: SessionReader,
     last_event_cursor: Option<u64>,
 }
 
@@ -2027,8 +2119,8 @@ impl RemoteSessionReader {
         self.last_event_cursor
     }
 
-    /// Receive the next protocol record, or `None` when the server closes the
-    /// WebSocket. Binary and malformed server messages are reported as errors.
+    /// Receive the next protocol record, or `None` when the server ends the
+    /// connection. Binary and malformed server messages are reported as errors.
     pub async fn receive_record(&mut self) -> Result<Option<RpcOutputRecord>> {
         loop {
             match self.receive_frame().await? {
@@ -2040,8 +2132,20 @@ impl RemoteSessionReader {
     }
 
     pub(crate) async fn receive_frame(&mut self) -> Result<Option<RemoteSessionFrame>> {
+        let socket = match &mut self.stream {
+            SessionReader::Socket(socket) => socket,
+            SessionReader::Shared(subscription) => {
+                let frame = subscription.receive().await?;
+                if let Some(RemoteSessionFrame::Record(record)) = &frame
+                    && let RpcOutputRecord::SessionEvent(event) = &**record
+                {
+                    self.last_event_cursor = Some(event.cursor);
+                }
+                return Ok(frame);
+            }
+        };
         loop {
-            match self.socket.next().await {
+            match socket.next().await {
                 None | Some(Ok(Message::Close(_))) => return Ok(None),
                 Some(Err(error)) => return Err(error).context("read Vanora session WebSocket"),
                 Some(Ok(Message::Text(text))) => {
