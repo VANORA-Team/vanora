@@ -77,7 +77,7 @@ use crate::runtime::{
     },
     subagent_workspace::IsolatedSubagentWorkspace,
     subagents::{SubagentDefinition, discover_agent_catalog_with_extras, strip_subagent_catalog},
-    tool_command::{ToolCommandCompletion, ToolCommandExecutor},
+    tool_command::{FailureNote, ToolCommandCompletion, ToolCommandExecutor},
     tool_fs::{ToolWorkspace, task_path_within_checkout, workspace_relative_absolute_path},
 };
 use anyhow::{Context, Result, bail};
@@ -561,11 +561,10 @@ where
             )
             .await
             {
-                Ok(mut result) => {
-                    authorized.record_bash_session(&result);
-                    register_process_completion(&mut result, command_executor.as_ref(), queue)
-                        .await;
-                    finalize_tool_result(result)
+                Ok(result) => {
+                    authorized
+                        .finish_shell_start(result, command_executor.as_ref(), queue)
+                        .await
                 }
                 Err(error) => error_result(format!("tool error: {error:#}")),
             }
@@ -1288,6 +1287,7 @@ async fn register_process_completion(
     result: &mut ToolResult,
     executor: &dyn ToolCommandExecutor,
     queue: Option<&AgentQueueHandle>,
+    failure_note: FailureNote,
 ) {
     let Some(details) = result
         .details
@@ -1303,7 +1303,13 @@ async fn register_process_completion(
         return;
     };
     let registered = executor
-        .watch_session_completion(id, ToolCommandCompletion(target))
+        .watch_session_completion(
+            id,
+            ToolCommandCompletion {
+                target,
+                failure_note,
+            },
+        )
         .await
         .unwrap_or(false);
     if registered {
@@ -1496,12 +1502,20 @@ async fn dispatch_stateless(
                             details["effectiveAdditionalPermissions"] =
                                 grant.scope.additional_permissions();
                         }
-                        authorized.record_bash_session(&result);
-                        register_process_completion(&mut result, command_executor.as_ref(), queue)
-                            .await;
-                        finalize_tool_result(result)
+                        authorized
+                            .finish_shell_start(result, command_executor.as_ref(), queue)
+                            .await
                     }
-                    Err(error) => error_result(format!("tool error: {error:#}")),
+                    Err(error) => {
+                        let mut result = error_result(format!("tool error: {error:#}"));
+                        if error.is::<crate::runtime::sandbox::SandboxStartError>()
+                            && let Some(note) =
+                                authorized.sandbox_note(command_executor.as_ref()).take()
+                        {
+                            bash::attach_note(&mut result, note);
+                        }
+                        result
+                    }
                 },
             );
         }
@@ -1517,7 +1531,15 @@ async fn dispatch_stateless(
                 )
                 .await
                 {
-                    Ok(result) => finalize_tool_result(result),
+                    Ok(mut result) => {
+                        if let Some(session) = call.input["sessionId"]
+                            .as_str()
+                            .and_then(|id| authorized.shell_sessions.get(id))
+                        {
+                            bash::explain_exit(&mut result, &session.failure_note);
+                        }
+                        finalize_tool_result(result)
+                    }
                     Err(error) => error_result(format!("tool error: {error:#}")),
                 },
             );
@@ -1767,7 +1789,33 @@ impl AuthorizedCall {
         finalize_tool_result(result)
     }
 
-    fn record_bash_session(&self, result: &ToolResult) {
+    /// How this call's command is confined, to explain a failure.
+    fn sandbox_note(&self, executor: &dyn ToolCommandExecutor) -> FailureNote {
+        if self.bash_escalated {
+            return FailureNote::default();
+        }
+        FailureNote::new(crate::runtime::agent::sandbox_note(
+            executor,
+            self.scoped_grant.as_deref(),
+        ))
+    }
+
+    /// Complete the result of a `bash` call whose command ran. A command that
+    /// is still running keeps its confinement and its note for later reports.
+    async fn finish_shell_start(
+        &self,
+        mut result: ToolResult,
+        executor: &dyn ToolCommandExecutor,
+        queue: Option<&AgentQueueHandle>,
+    ) -> ToolResult {
+        let failure_note = self.sandbox_note(executor);
+        bash::explain_exit(&mut result, &failure_note);
+        self.record_bash_session(&result, &failure_note);
+        register_process_completion(&mut result, executor, queue, failure_note).await;
+        finalize_tool_result(result)
+    }
+
+    fn record_bash_session(&self, result: &ToolResult, failure_note: &FailureNote) {
         let Some(details) = result.details.as_ref() else {
             return;
         };
@@ -1782,6 +1830,7 @@ impl AuthorizedCall {
             crate::runtime::permissions::ShellSessionConfinement {
                 escalated: self.bash_escalated,
                 sandbox_mode: self.bash_sandbox_mode,
+                failure_note: failure_note.clone(),
             },
         );
     }

@@ -1314,9 +1314,20 @@ fn sandbox_command(
     command
 }
 
+/// Why the sandbox could not start a command it was asked to run. Reads like
+/// any other sandbox error. The type tells it from an expired permission, so
+/// the shell tool can say how the command was confined.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot start the sandboxed command: {0}")]
+pub(crate) struct SandboxStartError(pub(crate) String);
+
 /// Why a sandboxed command did not start.
 fn start_error(error: HostError) -> anyhow::Error {
-    host_error("cannot start the sandboxed command", error)
+    if error.stage == HostErrorStage::Terminated {
+        // It was stopped before it started, which is no failure of its own.
+        return host_error("cannot start the sandboxed command", error);
+    }
+    SandboxStartError(error.to_string()).into()
 }
 
 /// The user's home folder: `HOME`, or `USERPROFILE` when it is unset.

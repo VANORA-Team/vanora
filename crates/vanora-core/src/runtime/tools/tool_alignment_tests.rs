@@ -1231,7 +1231,7 @@ async fn process_exit_notification_preserves_buffered_output() -> Result<()> {
         &mut emit,
     )
     .await?;
-    register_process_completion(&mut start, &executor, Some(&queue)).await;
+    register_process_completion(&mut start, &executor, Some(&queue), Default::default()).await;
     assert!(start.content.contains(BACKGROUND_COMPLETION_GUIDANCE));
     let details = start.details.unwrap();
     assert_eq!(details["completionNotification"], true);
@@ -1373,7 +1373,10 @@ async fn steering_releases_stdin_reads_without_replaying_input() -> Result<()> {
             .local
             .watch_session_completion(
                 &id,
-                ToolCommandCompletion(queue.background_sender().unwrap())
+                ToolCommandCompletion {
+                    target: queue.background_sender().unwrap(),
+                    failure_note: Default::default(),
+                }
             )
             .await?
     );
@@ -2603,6 +2606,102 @@ async fn symlink_to_vanora_blocked_while_approved_vanora_write_succeeds() -> Res
         fs::read_to_string(root.join(".vanora/mcp.json"))?,
         "{\"after\":true}\n"
     );
+    Ok(())
+}
+
+// A command can outlive the call that started it. Its failure then shows up
+// in a later read, in the completion notification, or in both.
+#[tokio::test]
+async fn a_background_command_explains_its_failure_in_one_report() -> Result<()> {
+    use crate::runtime::tool_command::test_support::ReportedSandbox;
+    use crate::runtime::tool_shell::{ToolShellKind, tool_shell};
+
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().canonicalize()?;
+    let workspace = ToolWorkspace::local(&root)?;
+    let mcp = McpClientManager::empty(root.clone());
+    let cancellation = CancellationToken::new();
+    let executor: Arc<dyn ToolCommandExecutor> =
+        Arc::new(ReportedSandbox::new(SandboxMode::WorkspaceWrite));
+    let permissions = SessionPermissions::new(
+        PermissionPreset::AskForApproval,
+        PermissionRules::empty(),
+        true,
+    );
+    let queue = AgentQueueHandle::new_detached();
+    queue.enable_background_input();
+    let command = match tool_shell().kind() {
+        ToolShellKind::WindowsPowerShell => "[Console]::ReadLine(); exit 7",
+        _ => "IFS= read -r line; exit 7",
+    };
+    let run = async |name: &str, input: Value, queue: Option<&AgentQueueHandle>| {
+        let call = tool_call(name, input);
+        let authorized = authorize_without_wait(&call, &root, &permissions, &HashSet::new())?
+            .context("an ordinary sandboxed call needs no approval")?;
+        anyhow::Ok(
+            execute_parallel_tool(
+                authorized,
+                &root,
+                &workspace,
+                &executor,
+                None,
+                queue,
+                &mcp,
+                &cancellation,
+                None,
+                &mut |_| Ok(()),
+            )
+            .await,
+        )
+    };
+    let notes = |result: &ToolResult| {
+        assert!(!result.content.contains("network offline"));
+        let blocks = serde_json::to_string(&result.content_blocks).unwrap();
+        blocks.matches("network offline").count()
+    };
+    for notified in [false, true] {
+        let started = run(
+            "bash",
+            json!({"command":command, "yieldMs":250}),
+            notified.then_some(&queue),
+        )
+        .await?;
+        assert_eq!(notes(&started), 0);
+        let details = started.details.context("running session")?;
+        let id = details["sessionId"].as_str().context("session ID")?;
+        let explained = if notified {
+            executor.write_session(id, b"go\n".to_vec()).await?;
+            let input = queue
+                .next_background_input()
+                .await
+                .into_model_input(None, |_| None)
+                .context("completion input")?;
+            input.text.matches("network offline").count()
+        } else {
+            let mut read =
+                run("write_stdin", json!({"sessionId":id, "chars":"go\n"}), None).await?;
+            while read.details.as_ref().unwrap()["status"] == "running" {
+                read = run(
+                    "write_stdin",
+                    json!({"sessionId":id, "yieldMs":30000}),
+                    None,
+                )
+                .await?;
+            }
+            assert_eq!(read.details.as_ref().unwrap()["exitCode"], 7);
+            notes(&read)
+        };
+        assert_eq!(explained, 1, "notified: {notified}");
+        let again = run("write_stdin", json!({"sessionId":id}), None).await?;
+        assert!(again.is_error, "{}", again.content);
+        assert_eq!(notes(&again), 0, "notified: {notified}");
+    }
+    // A command that cannot start, here for lack of its directory, has no
+    // exit to report, so the failed call explains it.
+    directory.close()?;
+    let unstarted = run("bash", json!({"command":"echo never"}), None).await?;
+    assert!(unstarted.is_error, "{}", unstarted.content);
+    assert_eq!(notes(&unstarted), 1, "{}", unstarted.content);
     Ok(())
 }
 

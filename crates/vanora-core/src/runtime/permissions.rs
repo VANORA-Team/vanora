@@ -1368,10 +1368,11 @@ pub struct PermissionContext<'a> {
 }
 
 /// Confinement recorded when an interactive shell session starts.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct ShellSessionConfinement {
     pub escalated: bool,
     pub sandbox_mode: SandboxMode,
+    pub failure_note: super::tool_command::FailureNote,
 }
 
 /// Interactive shell session confinement shared across one session's snapshots.
@@ -1397,7 +1398,7 @@ impl ShellSessionTracker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(session_id)
-            .copied()
+            .cloned()
     }
 }
 
@@ -1522,6 +1523,7 @@ impl SessionPermissions {
             ShellSessionConfinement {
                 escalated,
                 sandbox_mode,
+                failure_note: Default::default(),
             },
         );
     }

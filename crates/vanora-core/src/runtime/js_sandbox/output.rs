@@ -93,10 +93,19 @@ pub(crate) fn finish_nested_result(
             error: None,
         }
     } else if result.is_error {
+        // A script gets one message for the error, so it includes the text
+        // that a direct call would receive in further blocks.
+        let mut error = result.content;
+        for block in &result.content_blocks {
+            if let PiInputContent::Text(text) = block {
+                error.push('\n');
+                error.push_str(&text.text);
+            }
+        }
         BridgeReply {
             ok: false,
             value: None,
-            error: Some(result.content),
+            error: Some(error),
         }
     } else if let Some(image) = image {
         BridgeReply {

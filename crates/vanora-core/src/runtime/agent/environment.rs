@@ -2,7 +2,8 @@
 //!
 //! Every request's system prompt has an environment section. It replaces the
 //! previous one, while the conversation keeps what the previous permissions
-//! refused, so a change between two requests also adds a notice there.
+//! refused, so a change between two requests also adds a notice there. A
+//! command that fails in the sandbox carries a note about its confinement.
 
 use std::{
     path::{Path, PathBuf},
@@ -16,6 +17,7 @@ use super::unix_timestamp_ms;
 use crate::runtime::{
     model::Message,
     permissions::{ApprovalPolicy, SandboxMode, SessionPermissions},
+    sandbox::resources::ScopedGrant,
     tool_command::{CommandConfinement, ToolCommandExecutor},
     tool_fs::{ToolPath, ToolWorkspace},
 };
@@ -135,6 +137,38 @@ pub(super) fn permission_notice(
     });
     *state = Some(current);
     notice
+}
+
+/// How a confined command was confined, for the result of one that failed.
+/// `None` for a command that has the user's own access.
+///
+/// The error a program prints for a hidden path or a blocked connection looks
+/// like an ordinary one, so the note only states what applied to the command.
+pub(crate) fn sandbox_note(
+    executor: &dyn ToolCommandExecutor,
+    grant: Option<&ScopedGrant>,
+) -> Option<String> {
+    let mode = executor.confinement().sandbox_mode()?;
+    let approved = grant.map(ScopedGrant::approved).unwrap_or_default();
+    let network = if approved.domains.is_empty() {
+        executor.sandbox_network().map(network_state)
+    } else {
+        Some("limited to the approved hosts")
+    };
+    let network = network
+        .map(|state| format!("network {state}, "))
+        .unwrap_or_default();
+    let mut writable = match mode {
+        SandboxMode::ReadOnly => "private temporary files",
+        _ => "the working directory",
+    }
+    .to_owned();
+    if !approved.write_roots.is_empty() {
+        writable.push_str(" and approved directories");
+    }
+    Some(format!(
+        "Sandboxed command: {network}writes limited to {writable}. Paths outside the working directory may appear missing."
+    ))
 }
 
 /// A path on one line, without the verbatim prefix that canonical Windows

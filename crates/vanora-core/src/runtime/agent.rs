@@ -21,7 +21,7 @@ pub(crate) use context::{
     CompactionSettings, compact_manually, compaction_entry_data, compaction_entry_message,
     context_checkpoint_index, context_projection, request_context_messages,
 };
-pub(crate) use environment::{AnnouncedPermissions, AnnouncedState, Environment};
+pub(crate) use environment::{AnnouncedPermissions, AnnouncedState, Environment, sandbox_note};
 pub(crate) use retry::{RetryPolicy, is_permanent_provider_limit_error};
 pub(crate) use system_prompt::{
     DEFAULT_SYSTEM_PROMPT, PERSISTENT_INSTRUCTIONS, append_model_identity, build_system_prompt,

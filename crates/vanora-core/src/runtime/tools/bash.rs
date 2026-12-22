@@ -9,10 +9,12 @@ use super::{
 use crate::runtime::{
     AgentEvent, BashExecutionResult, CancellationToken, DesktopLaunch,
     computer_use::DesktopProcessGrant,
+    model::{PiInputContent, PiTextContent},
     queue::SteeringSignal,
     tool_command::{
-        SandboxPermissions, ToolCommandExecutor, ToolCommandOutputCallback, ToolCommandRequest,
-        ToolCommandSessionSnapshot, ToolCommandSessionStart, ToolCommandSessionStatus,
+        FailureNote, SandboxPermissions, ToolCommandExecutor, ToolCommandOutputCallback,
+        ToolCommandRequest, ToolCommandSessionSnapshot, ToolCommandSessionStart,
+        ToolCommandSessionStatus,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -652,6 +654,49 @@ async fn run_shell_with_session(
                 codemode_value: structured_output,
             })
         }
+    }
+}
+
+/// Add a command's sandbox note to the result that first reports its failure.
+///
+/// A command that ends as intended, or that the model terminates, leaves
+/// nothing for a later report of the same exit to explain.
+pub(super) fn explain_exit(result: &mut ToolResult, note: &FailureNote) {
+    let field = |value: &Option<Value>, name: &str| {
+        value
+            .as_ref()
+            .and_then(|value| value[name].as_i64())
+            .and_then(|code| i32::try_from(code).ok())
+    };
+    let exit_code =
+        field(&result.codemode_value, "exit_code").or_else(|| field(&result.details, "exitCode"));
+    if !result.is_error {
+        if exit_code.is_some() {
+            note.take();
+        }
+        return;
+    }
+    let timed_out = result
+        .details
+        .as_ref()
+        .is_some_and(|details| details["timedOut"] == true);
+    if let Some(note) = note.take_for_exit(exit_code, timed_out) {
+        attach_note(result, note);
+    }
+}
+
+/// Put a note for the model beside a command's result. It has a content block
+/// and a script field of its own: frontends, hooks and scripts read `content`
+/// and `output` as what the command printed.
+pub(super) fn attach_note(result: &mut ToolResult, note: String) {
+    result
+        .content_blocks
+        .push(PiInputContent::Text(PiTextContent {
+            text: format!("[{note}]"),
+            text_signature: None,
+        }));
+    if let Some(value) = &mut result.codemode_value {
+        value["sandbox_note"] = note.into();
     }
 }
 

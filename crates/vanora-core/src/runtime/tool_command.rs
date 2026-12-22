@@ -199,8 +199,41 @@ pub enum ToolCommandSessionStatus {
     Exited { exit_code: Option<i32> },
 }
 
+/// A note that accompanies the first report of a command's failure.
+///
+/// The shell tool, later reads of a running command and its completion
+/// notification can all report the same exit. They share the note, so the
+/// model reads it once.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FailureNote(Arc<StdMutex<Option<String>>>);
+
+impl FailureNote {
+    pub(crate) fn new(note: Option<String>) -> Self {
+        Self(Arc::new(StdMutex::new(note)))
+    }
+
+    /// The note, if this exit is a failure of the command itself and no
+    /// earlier report carried it. A timeout ends a command from outside.
+    pub(crate) fn take_for_exit(&self, exit_code: Option<i32>, timed_out: bool) -> Option<String> {
+        if timed_out || exit_code.is_none_or(|code| code == 0) {
+            return None;
+        }
+        self.take()
+    }
+
+    pub(crate) fn take(&self) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
 /// Sends a terminal process result to the conversation that started it.
-pub struct ToolCommandCompletion(pub(crate) BackgroundInputSender);
+pub struct ToolCommandCompletion {
+    pub(crate) target: BackgroundInputSender,
+    pub(crate) failure_note: FailureNote,
+}
 
 impl ToolCommandCompletion {
     /// Use the retained output on exit without draining the command session.
@@ -210,7 +243,11 @@ impl ToolCommandCompletion {
         tracker: BackgroundProcessTracker,
         exit: impl Future<Output = (Option<i32>, bool)> + Send + 'static,
     ) -> bool {
-        self.0.watch(async move {
+        let Self {
+            target,
+            failure_note,
+        } = self;
+        target.watch(async move {
             let (exit_code, timed_out) = exit.await;
             let (output, output_truncated) = tracker.retained_output(&id);
             Some(crate::runtime::BackgroundInput::ProcessCompleted {
@@ -219,6 +256,7 @@ impl ToolCommandCompletion {
                 timed_out,
                 output,
                 output_truncated,
+                sandbox_note: failure_note.take_for_exit(exit_code, timed_out),
             })
         })
     }
@@ -2575,6 +2613,84 @@ fn configure_process_group(command: &mut Command) {
 
 #[cfg(not(unix))]
 fn configure_process_group(_command: &mut Command) {}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    /// Runs commands in the local shell but reports an offline sandbox, so a
+    /// test sees what a confined command tells the model on any machine.
+    pub(crate) struct ReportedSandbox {
+        mode: crate::runtime::SandboxMode,
+        local: LocalToolCommandExecutor,
+    }
+
+    impl ReportedSandbox {
+        pub(crate) fn new(mode: crate::runtime::SandboxMode) -> Self {
+            Self {
+                mode,
+                local: LocalToolCommandExecutor::default(),
+            }
+        }
+    }
+
+    impl ToolCommandExecutor for ReportedSandbox {
+        fn confinement(&self) -> CommandConfinement {
+            CommandConfinement::Sandbox(self.mode)
+        }
+
+        fn sandbox_network(&self) -> Option<agent_sandbox::NetworkMode> {
+            Some(agent_sandbox::NetworkMode::Offline)
+        }
+
+        fn execute(&self, request: ToolCommandRequest) -> ToolCommandFuture<'_, ToolCommandOutput> {
+            self.local.execute(request)
+        }
+
+        fn start_session(
+            &self,
+            request: ToolCommandSessionStart,
+        ) -> ToolCommandFuture<'_, ToolCommandSessionSnapshot> {
+            Box::pin(async move {
+                self.local.start_session(request).await.map_err(|error| {
+                    crate::runtime::sandbox::SandboxStartError(error.to_string()).into()
+                })
+            })
+        }
+
+        fn read_session<'a>(
+            &'a self,
+            id: &'a str,
+            wait: Duration,
+        ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+            self.local.read_session(id, wait)
+        }
+
+        fn write_session<'a>(
+            &'a self,
+            id: &'a str,
+            input: Vec<u8>,
+        ) -> ToolCommandFuture<'a, ToolCommandSessionSnapshot> {
+            self.local.write_session(id, input)
+        }
+
+        fn watch_session_completion<'a>(
+            &'a self,
+            id: &'a str,
+            completion: ToolCommandCompletion,
+        ) -> ToolCommandFuture<'a, bool> {
+            self.local.watch_session_completion(id, completion)
+        }
+
+        fn mark_session_backgrounded(&self, id: &str) {
+            self.local.mark_session_backgrounded(id);
+        }
+
+        fn discard_foreground_session(&self, id: &str) {
+            self.local.discard_foreground_session(id);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

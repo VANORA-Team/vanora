@@ -1473,6 +1473,15 @@ impl ScopedGrant {
         Ok(grant)
     }
 
+    /// The directories and hosts this grant adds to the command.
+    pub(crate) fn approved(&self) -> AdditionalPermissions {
+        AdditionalPermissions {
+            read_roots: self.scope.resources.read_roots.clone(),
+            write_roots: self.scope.resources.write_roots.clone(),
+            domains: self.scope.requested_domains.clone(),
+        }
+    }
+
     pub(super) fn expired(&self) -> bool {
         self.lifetime.is_cancelled()
             || self

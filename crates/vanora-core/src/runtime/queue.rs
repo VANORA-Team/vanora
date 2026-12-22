@@ -184,6 +184,9 @@ pub enum BackgroundInput {
         timed_out: bool,
         output: String,
         output_truncated: bool,
+        /// How the command was confined, if it failed in the sandbox and the
+        /// model has not been told yet.
+        sandbox_note: Option<String>,
     },
     WorkflowCompleted(String),
 }
@@ -220,8 +223,9 @@ impl BackgroundInput {
                 timed_out,
                 output,
                 output_truncated,
+                sandbox_note,
             } => {
-                let result = serde_json::json!({
+                let mut result = serde_json::json!({
                     "sessionId": session_id,
                     "status": "exited",
                     "exitCode": exit_code,
@@ -229,6 +233,9 @@ impl BackgroundInput {
                     "output": redact(output),
                     "outputTruncated": output_truncated,
                 });
+                if let Some(note) = sandbox_note {
+                    result["sandboxNote"] = note.into();
+                }
                 format!("Background process finished:\n{result}")
             }
             Self::WorkflowCompleted(run_id) => redact(collect_workflow(&run_id)?),
@@ -1362,6 +1369,7 @@ mod tests {
                     timed_out: false,
                     output: "done".into(),
                     output_truncated: false,
+                    sandbox_note: None,
                 })?;
             queue.steer("two");
             let mut batch = queue

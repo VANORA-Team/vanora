@@ -3036,37 +3036,13 @@ mod session_initialization_tests {
         Ok(())
     }
 
-    /// Runs commands in the local shell but reports an offline sandbox, so a
-    /// test sees what a confined session tells the model on any machine.
-    struct ReportedSandbox {
-        mode: SandboxMode,
-        local: LocalToolCommandExecutor,
-    }
-
-    impl ToolCommandExecutor for ReportedSandbox {
-        fn confinement(&self) -> crate::runtime::tool_command::CommandConfinement {
-            crate::runtime::tool_command::CommandConfinement::Sandbox(self.mode)
-        }
-
-        fn sandbox_network(&self) -> Option<agent_sandbox::NetworkMode> {
-            Some(agent_sandbox::NetworkMode::Offline)
-        }
-
-        fn execute(
-            &self,
-            request: crate::runtime::ToolCommandRequest,
-        ) -> crate::runtime::ToolCommandFuture<'_, crate::runtime::ToolCommandOutput> {
-            self.local.execute(request)
-        }
-    }
-
     /// Switch permissions and the reported sandbox without starting a real one.
     fn confine(session: &mut AgentSession, preset: PermissionPreset) {
+        use crate::runtime::tool_command::test_support::ReportedSandbox;
+
         session.permission.set_axes(preset.axes());
-        session.set_tool_command_executor(Arc::new(ReportedSandbox {
-            mode: session.permission.effective_sandbox_mode(),
-            local: LocalToolCommandExecutor::default(),
-        }));
+        let mode = session.permission.effective_sandbox_mode();
+        session.set_tool_command_executor(Arc::new(ReportedSandbox::new(mode)));
     }
 
     fn system_message(request: &Value) -> &str {
@@ -3299,6 +3275,54 @@ mod session_initialization_tests {
             .filter(|entry| entry.kind == "custom_message")
             .map(|entry| &entry.data["display"]);
         assert!(hidden.all(|display| display == false));
+        Ok(())
+    }
+
+    // The model, frontends and scripts read one result in different places.
+    // The request and the event show that only the model's copy has the note.
+    #[tokio::test]
+    async fn only_a_failed_confined_command_explains_its_sandbox_to_the_model() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let run = |id: &str, command: &str| call_tool(id, "bash", json!({"command":command}));
+        let (mut session, transport) = tool_session(
+            directory.path(),
+            ToolExecutionMode::Sequential,
+            vec![
+                run("passes", "echo fine"),
+                run("fails", "echo broken; exit 3"),
+                completion(json!({"content":"Done"})),
+                run("unconfined", "echo broken; exit 3"),
+                completion(json!({"content":"Done"})),
+            ],
+        )?;
+        let mut shown = Vec::new();
+        let mut sink = |event| {
+            if let AgentEvent::ToolCallEnd { content, .. } = event {
+                shown.push(content);
+            }
+            Ok(())
+        };
+        confine(&mut session, PermissionPreset::AskForApproval);
+        session.prompt("Build".into(), &mut sink).await?;
+        session.set_permission_preset(PermissionPreset::FullAccess)?;
+        session.prompt("Build".into(), &mut sink).await?;
+
+        let result = |request: usize| {
+            let request = transport.request_body(request);
+            let mut messages = request["messages"].as_array().unwrap().iter();
+            messages
+                .rfind(|message| message["role"] == "tool")
+                .and_then(|message| message["content"].as_str())
+                .expect("tool result")
+                .to_owned()
+        };
+        assert!(!result(1).contains("Sandboxed command"), "{}", result(1));
+        let failed = result(2);
+        assert!(failed.contains("Command exited with code 3"), "{failed}");
+        assert_eq!(failed.matches("network offline").count(), 1, "{failed}");
+        assert!(result(4).contains("Command exited with code 3"));
+        assert!(!result(4).contains("Sandboxed command"), "{}", result(4));
+        assert_eq!(shown[1], shown[2]);
         Ok(())
     }
 

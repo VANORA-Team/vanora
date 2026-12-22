@@ -71,6 +71,10 @@ standalone `wait`. For a running command, use `write_stdin` to inspect available
 output or send input. Sessions with completion delivery enabled receive the
 exit status and retained output automatically.
 
+When a sandboxed `bash` command fails, its result gives the agent a short note
+with the network state and writable locations that applied. The note is
+separate from the command's own output.
+
 Only shell commands run inside the OS sandbox. Language servers run as the
 host user and request approval before starting in sandboxed sessions (see
 [lsp.md](lsp.md)). Shell network restrictions do not apply to `web_search`,

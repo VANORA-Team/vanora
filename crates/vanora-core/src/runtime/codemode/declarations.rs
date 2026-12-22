@@ -177,7 +177,8 @@ pub(super) fn tool_output_schema(name: &str) -> Value {
                         "full_output_path": {"type": "string"},
                         "full_output_error": {"type": "string"},
                         "exit_code": {"type": "number"},
-                        "wall_time_seconds": {"type": "number"}
+                        "wall_time_seconds": {"type": "number"},
+                        "sandbox_note": {"type": "string"}
                     },
                     "required": ["output", "truncated", "exit_code", "wall_time_seconds"],
                     "additionalProperties": false
