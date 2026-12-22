@@ -413,6 +413,18 @@ via `SIGTERM`; on Windows via a named shutdown event (with executable validation
 against PID reuse). Pass `--daemon-file <path>` to `vanora serve` to publish the
 same file under an external supervisor.
 
+The file also names the daemon's local endpoints, which serve this same API to
+the user who started it, without a port or TLS and still with the owner token:
+
+| Field | Value |
+| --- | --- |
+| `localEndpoints` | A list of `{"kind","path"}`. `unix` is the Unix domain socket on Linux and macOS; `windowsPipe` is the named pipe for Vanora Desktop on Windows. |
+| `localSocket` | Windows only: the path of the native `AF_UNIX` stream socket that terminals use. It is not in the list because released versions of Vanora Desktop for Windows reject a list with any other kind. |
+
+`vanora daemon status` prints them, and `--json` includes both fields. See
+[Local connections](architecture.md#local-connections) for who may connect and
+for the Windows versions that have the socket.
+
 `vanora` opens a new session in the shared daemon unless `--session <id>` or
 `--resume <id>` names one. Options that configure a whole Core, such as
 `--api-key` or `--plugin`, are sent with each conversation the terminal opens,

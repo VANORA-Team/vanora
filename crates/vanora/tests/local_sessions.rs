@@ -234,7 +234,11 @@ async fn daemon_restores_only_enabled_managed_accounts_and_reloads_one_at_a_time
         let endpoint =
             vanora_core::runtime::daemon::read_daemon_endpoint(&project.0.join("daemon.json"))?
                 .context("no daemon endpoint")?;
-        RemotePeer::new(&endpoint.url, endpoint.token)
+        RemotePeer::with_core_pairing_certificate(
+            &endpoint.url,
+            endpoint.token,
+            &common::core_certificate(&project.0.join("daemon.json.lan.pem"))?,
+        )
     };
     let peer = start()?;
     assert!(peer.im_accounts(false).await?.is_empty());
@@ -1521,9 +1525,11 @@ struct TestProject(PathBuf, PathBuf);
 impl TestProject {
     fn new() -> Self {
         let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
-        let id = SessionId::new();
-        let path = base.join(format!("vanora-local-sessions-{id}"));
-        let home = base.join(format!("vanora-local-home-{id}"));
+        let id = SessionId::new().to_string().replace('-', "");
+        // Short enough for the Core's local socket. On Windows one that does
+        // not fit goes to the profile of whoever runs the tests instead.
+        let path = base.join(format!("p-{id}"));
+        let home = base.join(format!("h-{id}"));
         fs::create_dir(&path).expect("create isolated test project directory");
         fs::create_dir(&home).expect("create isolated test home directory");
         Self(path, home)

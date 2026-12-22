@@ -55,6 +55,8 @@ mod host_task;
 mod lan;
 pub use lan::validate_pairing_name;
 mod lan_discovery;
+#[cfg(windows)]
+mod local_ipc;
 pub mod options;
 pub(crate) mod p2p;
 mod paired_hosts;
@@ -302,11 +304,17 @@ const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WEBSOCKET_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const MAX_JSON_RESPONSE_BYTES: usize = MAX_WEBSOCKET_MESSAGE_BYTES;
 
+/// The stream under a local WebSocket: a Unix domain socket on either platform.
+#[cfg(unix)]
+type LocalStream = tokio::net::UnixStream;
+#[cfg(windows)]
+type LocalStream = crate::local_socket::LocalStream;
+
 #[allow(clippy::large_enum_variant)]
 enum RawSocket {
     Tcp(WebSocketStream<MaybeTlsStream<TcpStream>>),
-    #[cfg(unix)]
-    Unix(WebSocketStream<tokio::net::UnixStream>),
+    #[cfg(any(unix, windows))]
+    Unix(WebSocketStream<LocalStream>),
 }
 
 impl Stream for RawSocket {
@@ -315,7 +323,7 @@ impl Stream for RawSocket {
     fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
         match self.get_mut() {
             Self::Tcp(socket) => Pin::new(socket).poll_next(cx),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Unix(socket) => Pin::new(socket).poll_next(cx),
         }
     }
@@ -327,7 +335,7 @@ impl Sink<Message> for RawSocket {
     fn poll_ready(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
         match self.get_mut() {
             Self::Tcp(socket) => Pin::new(socket).poll_ready(cx),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Unix(socket) => Pin::new(socket).poll_ready(cx),
         }
     }
@@ -335,7 +343,7 @@ impl Sink<Message> for RawSocket {
     fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
         match self.get_mut() {
             Self::Tcp(socket) => Pin::new(socket).start_send(item),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Unix(socket) => Pin::new(socket).start_send(item),
         }
     }
@@ -343,7 +351,7 @@ impl Sink<Message> for RawSocket {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
         match self.get_mut() {
             Self::Tcp(socket) => Pin::new(socket).poll_flush(cx),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Unix(socket) => Pin::new(socket).poll_flush(cx),
         }
     }
@@ -351,7 +359,7 @@ impl Sink<Message> for RawSocket {
     fn poll_close(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
         match self.get_mut() {
             Self::Tcp(socket) => Pin::new(socket).poll_close(cx),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::Unix(socket) => Pin::new(socket).poll_close(cx),
         }
     }
@@ -470,11 +478,12 @@ impl RemotePeer {
         })
     }
 
-    /// Configure a local owner connection over a Unix domain socket.
+    /// Configure a local owner connection over a Unix domain socket, which on
+    /// Windows is a native `AF_UNIX` socket.
     ///
     /// The socket carries the same HTTP and WebSocket contract as loopback,
     /// but is not exposed to the network. The owner token is still required.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn local_unix(path: impl AsRef<Path>, bearer_token: impl Into<String>) -> Result<Self> {
         let bearer_token = bearer_token.into();
         if bearer_token.trim().is_empty() {
@@ -484,8 +493,15 @@ impl RemotePeer {
             .context("Vanora server bearer token is not valid for an HTTP header")?;
         let base_url = Url::parse("http://localhost/")?;
         let socket_path = path.as_ref().to_path_buf();
-        let http = http_client_builder_for(&base_url)
-            .unix_socket(socket_path.clone())
+        let http = http_client_builder_for(&base_url);
+        #[cfg(unix)]
+        let http = http.unix_socket(socket_path.clone());
+        // On Windows this client only builds requests, and `execute` sends
+        // them. One sent past it must fail here instead of handing the owner
+        // token to whatever listens on localhost.
+        #[cfg(windows)]
+        let http = http.resolve_to_addrs("localhost", &[]);
+        let http = http
             .build()
             .context("build Vanora local Unix HTTP client")?;
         Ok(Self {
@@ -1338,8 +1354,9 @@ impl RemotePeer {
             .max_frame_size(Some(max_message_bytes))
             .max_write_buffer_size(max_message_bytes + 256 * 1024);
         let (socket, response) = if let Some(socket_path) = &self.unix_socket {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
+                #[cfg(unix)]
                 let stream = timeout(
                     CONNECT_TIMEOUT,
                     tokio::net::UnixStream::connect(socket_path.as_path()),
@@ -1347,6 +1364,8 @@ impl RemotePeer {
                 .await
                 .context("timed out connecting to Vanora Unix socket")?
                 .context("connect to Vanora Unix socket")?;
+                #[cfg(windows)]
+                let stream = local_ipc::connect(socket_path).await?;
                 let (socket, response) = timeout(
                     CONNECT_TIMEOUT,
                     client_async_with_config(request, stream, Some(websocket_config)),
@@ -1357,10 +1376,10 @@ impl RemotePeer {
                 .context("connect to Vanora WebSocket")?;
                 (RawSocket::Unix(socket), response)
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = socket_path;
-                bail!("Vanora local Unix socket connections require Unix");
+                bail!("Vanora local Unix socket connections are not supported on this platform");
             }
         } else {
             let connector = self
@@ -1389,6 +1408,15 @@ impl RemotePeer {
         }
 
         Ok(socket)
+    }
+
+    /// Send a request that already names its route and credential.
+    async fn execute(&self, request: reqwest::Request) -> Result<reqwest::Response> {
+        #[cfg(windows)]
+        if let Some(socket_path) = &self.unix_socket {
+            return local_ipc::execute(socket_path, request).await;
+        }
+        Ok(self.http.execute(request).await?)
     }
 
     fn endpoint(&self, segments: &[&str]) -> Result<Url> {

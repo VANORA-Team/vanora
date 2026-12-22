@@ -300,6 +300,12 @@ fn fixture_terminal_with(
     settings: Option<Value>,
     shared_core: bool,
 ) -> Terminal {
+    write_fixture(directory, base, settings);
+    open_fixture_terminal(directory, shared_core)
+}
+
+/// A home, a workspace and a provider whose only model is the fixture at `base`.
+fn write_fixture(directory: &Path, base: &str, settings: Option<Value>) {
     let home = directory.join("home");
     let workspace = directory.join("workspace");
     fs::create_dir_all(&home).unwrap();
@@ -311,9 +317,8 @@ fn fixture_terminal_with(
     if let Some(settings) = settings {
         fs::write(home.join(".vanora/settings.json"), settings.to_string()).unwrap();
     }
-    let models = directory.join("models.json");
     fs::write(
-        &models,
+        directory.join("models.json"),
         json!({
             "providers": {
                 (PROVIDER): {
@@ -327,11 +332,13 @@ fn fixture_terminal_with(
         .to_string(),
     )
     .unwrap();
+}
 
+fn open_fixture_terminal(directory: &Path, shared_core: bool) -> Terminal {
     let mut terminal = Terminal::open_with(
-        &workspace,
-        &home,
-        &models,
+        &directory.join("workspace"),
+        &directory.join("home"),
+        &directory.join("models.json"),
         &["--provider", PROVIDER, "--model", MODEL],
         shared_core,
     );
@@ -411,6 +418,7 @@ async fn serve_legacy_core(directory: &Path) -> anyhow::Result<()> {
             pid,
             pid_start_ticks: daemon::process_start_ticks(pid),
             core_identity: None,
+            local_socket: None,
         },
     )?;
     println!("\nready");
@@ -434,21 +442,6 @@ impl Drop for StopSharedCore {
     }
 }
 
-/// The certificate a Core of the fixture's home proves itself with.
-fn core_certificate(home: &Path) -> anyhow::Result<String> {
-    use anyhow::Context;
-
-    let pem = fs::read_to_string(home.join(".vanora/identity/lan.pem"))?;
-    let begin = pem
-        .find("-----BEGIN CERTIFICATE-----")
-        .context("the Core has no certificate")?;
-    let end = pem
-        .find("-----END CERTIFICATE-----")
-        .context("the Core's certificate is cut short")?
-        + "-----END CERTIFICATE-----".len();
-    Ok(pem[begin..end].to_owned())
-}
-
 /// Opening a tab attaches its conversation to the connection the terminal already has. The Core
 /// itself reports how many sockets carry how many conversations.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -469,7 +462,7 @@ async fn tabs_on_the_shared_core_use_one_connection() -> anyhow::Result<()> {
     let owner = reqwest::Client::builder()
         .no_proxy()
         .add_root_certificate(reqwest::Certificate::from_pem(
-            core_certificate(&home)?.as_bytes(),
+            crate::common::core_certificate(&home.join(".vanora/identity/lan.pem"))?.as_bytes(),
         )?)
         .build()?;
     let attached = async |conversations: u64| -> anyhow::Result<()> {
@@ -508,6 +501,53 @@ async fn tabs_on_the_shared_core_use_one_connection() -> anyhow::Result<()> {
         terminal.wait_for("Done.");
     }
     attached(3).await
+}
+
+/// Runs `vanora daemon <command>` with the environment of the fixture's terminal, which names
+/// the fixture provider.
+fn fixture_daemon(directory: &Path, command: &str) -> anyhow::Result<()> {
+    let home = directory.join("home");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_vanora"))
+        .args(["daemon", command])
+        .current_dir(directory.join("workspace"))
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("VANORA_AGENT_DIR", home.join(".vanora"))
+        .env("VANORA_MODELS_PATH", directory.join("models.json"))
+        .env("AWS_EC2_METADATA_DISABLED", "true")
+        .env_remove("VANORA_DAEMON_FILE")
+        .output()?;
+    anyhow::ensure!(output.status.success(), "daemon {command}: {output:?}");
+    Ok(())
+}
+
+/// A conversation is only saved with its first message, so a Core that restarts before that has
+/// never heard of it. The tab goes on in a new conversation instead of asking for the lost one
+/// forever, and its first prompt reaches the model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_tab_gets_a_new_conversation_from_the_restarted_core() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use vanora_core::runtime::daemon;
+
+    let release = Arc::new(Notify::new());
+    release.notify_one();
+    let (base, mut prompts) = model(Arc::clone(&release)).await;
+    let temp = tempfile::tempdir()?;
+    let path = daemon::default_daemon_path(&temp.path().join("home/.vanora"));
+    let _stop = StopSharedCore(path);
+    let mut terminal = fixture_terminal_with(temp.path(), &base, None, true);
+    fixture_daemon(temp.path(), "stop")?;
+    fixture_daemon(temp.path(), "start")?;
+
+    terminal.submit("First after the restart.", "First");
+    let sent = tokio::time::timeout(TIMEOUT, prompts.recv())
+        .await?
+        .context("the model fixture stopped")?;
+    assert_eq!(
+        sent,
+        (MODEL.to_owned(), "First after the restart.".to_owned())
+    );
+    Ok(())
 }
 
 /// A phone joins a turn the terminal started while it runs: it receives the run and the
@@ -582,7 +622,7 @@ async fn a_phone_joins_a_running_turn_steers_it_and_answers_its_question() -> an
     let phone = vanora_core::remote::RemotePeer::with_core_pairing_certificate(
         &endpoint.url,
         endpoint.token,
-        &core_certificate(&home)?,
+        &crate::common::core_certificate(&home.join(".vanora/identity/lan.pem"))?,
     )?;
     let session = phone
         .list_session_summaries()
@@ -655,7 +695,6 @@ async fn a_phone_joins_a_running_turn_steers_it_and_answers_its_question() -> an
 #[tokio::test]
 async fn a_tab_reconnects_to_the_restarted_shared_core() -> anyhow::Result<()> {
     use anyhow::Context;
-    use std::process::Command;
     use vanora_core::runtime::daemon;
 
     let release = Arc::new(Notify::new());
@@ -676,23 +715,8 @@ async fn a_tab_reconnects_to_the_restarted_shared_core() -> anyhow::Result<()> {
     let old =
         daemon::read_daemon_endpoint(&path)?.context("the terminal started no shared Core")?;
 
-    // The daemon runs with the terminal's environment, which names the fixture provider.
-    let vanora = |command: &str| {
-        Command::new(env!("CARGO_BIN_EXE_vanora"))
-            .args(["daemon", command])
-            .current_dir(temp.path().join("workspace"))
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .env("VANORA_AGENT_DIR", home.join(".vanora"))
-            .env("VANORA_MODELS_PATH", temp.path().join("models.json"))
-            .env("AWS_EC2_METADATA_DISABLED", "true")
-            .env_remove("VANORA_DAEMON_FILE")
-            .output()
-    };
-    let stopped = vanora("stop")?;
-    assert!(stopped.status.success(), "{stopped:?}");
-    let started = vanora("start")?;
-    assert!(started.status.success(), "{started:?}");
+    fixture_daemon(temp.path(), "stop")?;
+    fixture_daemon(temp.path(), "start")?;
     let new =
         daemon::read_daemon_endpoint(&path)?.context("the restarted Core published nothing")?;
     assert_ne!(new.pid, old.pid);
@@ -705,6 +729,75 @@ async fn a_tab_reconnects_to_the_restarted_shared_core() -> anyhow::Result<()> {
         .await?
         .context("the model fixture stopped")?;
     assert_eq!(after, (MODEL.to_owned(), "After the restart.".to_owned()));
+    Ok(())
+}
+
+/// A terminal on Windows finds the shared Core, talks to it and follows it across a restart over
+/// the native local socket alone. A decoy takes the place of the loopback URL in the discovery
+/// file: a terminal that still used it would connect to the decoy, take the Core for dead, or
+/// run its conversation in a private Core.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_terminal_uses_the_shared_core_without_loopback() -> anyhow::Result<()> {
+    use anyhow::Context;
+    use vanora_core::{remote::RemotePeer, runtime::daemon};
+
+    let decoy = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    decoy.set_nonblocking(true)?;
+    let decoy_url = format!("https://{}", decoy.local_addr()?);
+    let release = Arc::new(Notify::new());
+    release.notify_one();
+    let (base, mut prompts) = model(Arc::clone(&release)).await;
+    let temp = tempfile::tempdir()?;
+    write_fixture(temp.path(), &base, None);
+    let path = daemon::default_daemon_path(&temp.path().join("home/.vanora"));
+    let _stop = StopSharedCore(path.clone());
+    let start_behind_decoy = || -> anyhow::Result<daemon::DaemonEndpoint> {
+        fixture_daemon(temp.path(), "start")?;
+        let mut document: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        document["url"] = json!(decoy_url);
+        fs::write(&path, document.to_string())?;
+        daemon::read_daemon_endpoint(&path)?.context("the Core published nothing")
+    };
+
+    let core = start_behind_decoy()?;
+    let mut terminal = open_fixture_terminal(temp.path(), true);
+    terminal.submit("Before the restart.", "Before");
+    let before = tokio::time::timeout(SEND_TIMEOUT, prompts.recv())
+        .await?
+        .context("the model fixture stopped")?;
+    assert_eq!(before, (MODEL.to_owned(), "Before the restart.".to_owned()));
+    terminal.wait_for("Done.");
+    assert_eq!(
+        daemon::read_daemon_endpoint(&path)?.as_ref(),
+        Some(&core),
+        "the terminal replaced a Core that was running"
+    );
+    let socket = core.local_socket.as_ref().context("no local socket")?;
+    let sessions = RemotePeer::local_unix(socket, &core.token)?
+        .list_sessions()
+        .await?;
+    assert_eq!(
+        sessions.len(),
+        1,
+        "the conversation runs in the shared Core"
+    );
+
+    fixture_daemon(temp.path(), "stop")?;
+    assert!(!socket.exists(), "a stopped Core leaves no socket behind");
+    // Windows may give the new process the old ID; the owner token is always new.
+    assert_ne!(start_behind_decoy()?.token, core.token);
+    terminal.submit("After the restart.", "After");
+    let after = tokio::time::timeout(TIMEOUT, prompts.recv())
+        .await?
+        .context("the model fixture stopped")?;
+    assert_eq!(after, (MODEL.to_owned(), "After the restart.".to_owned()));
+
+    let contacted = decoy.accept();
+    assert!(
+        matches!(&contacted, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "something connected to the loopback address: {contacted:?}"
+    );
     Ok(())
 }
 

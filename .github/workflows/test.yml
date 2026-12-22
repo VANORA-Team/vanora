@@ -12,7 +12,8 @@ jobs:
       fail-fast: false
       matrix:
         # Linux runs the complete workspace suite (common + Linux-specific + doctests) in a single
-        # build. macOS and Windows stay scoped to OS-specific unit tests and `_by_os` contracts.
+        # build. macOS and Windows stay scoped to OS-specific unit tests and `_by_os` contracts;
+        # Windows adds the local IPC contracts, whose sockets differ there.
         include:
           - suite: Linux
             runner: ubuntu-latest
@@ -24,7 +25,7 @@ jobs:
             doctests: false
           - suite: Windows
             runner: windows-latest
-            args: "--lib --no-tests=warn --test-threads=1 -E 'test(/windows::|windows_|_by_os/)'"
+            args: "--lib --no-tests=warn --test-threads=1 -E 'test(/windows::|windows_|_by_os|server::ipc::/)'"
             doctests: false
     steps:
       - uses: actions/checkout@v7
@@ -45,6 +46,11 @@ jobs:
       - name: Run ${{ matrix.suite }} tests
         shell: bash
         run: cargo nextest run --profile ci --workspace --locked ${{ matrix.args }}
+      # A real terminal, a real detached Core and the native socket between them.
+      - name: Run the Windows local IPC end-to-end tests
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cargo nextest run --profile ci --locked -p vanora --test integration -E 'test(/windows_|_shared_core_|_restarted_core/)'
       - name: Run doctests
         if: matrix.doctests
         shell: bash

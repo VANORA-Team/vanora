@@ -295,6 +295,9 @@ pub(crate) fn daemon_status(path: &Path) -> Result<ExitCode> {
             for address in endpoint.additional_lan_addresses {
                 println!("lan: https://{address}");
             }
+            if let Some(socket) = endpoint.local_socket {
+                println!("local: unix://{}", socket.display());
+            }
             for local in discovery.local_endpoints {
                 match local {
                     LocalEndpoint::Unix { path } => {
@@ -335,6 +338,7 @@ fn daemon_status_value(path: &Path) -> Result<serde_json::Value> {
             serde_json::json!({
                 "running": true,
                 "url": endpoint.url,
+                "localSocket": endpoint.local_socket,
                 "localEndpoints": discovery.local_endpoints,
                 "pid": endpoint.pid,
                 "coreIdentity": endpoint.core_identity.unwrap_or(current_identity),
@@ -345,6 +349,7 @@ fn daemon_status_value(path: &Path) -> Result<serde_json::Value> {
         None => serde_json::json!({
             "running": false,
             "url": serde_json::Value::Null,
+            "localSocket": serde_json::Value::Null,
             "localEndpoints": [],
             "pid": serde_json::Value::Null,
             "coreIdentity": current_identity,
@@ -455,6 +460,8 @@ fn daemon_log_file(path: &Path) -> Result<File> {
 /// the discovery file when the server exits.
 pub(crate) struct DaemonEndpointFile {
     path: PathBuf,
+    /// The published local endpoints until the server takes them over.
+    local_endpoints: Option<crate::server::ipc::PreparedEndpoints>,
 }
 
 impl DaemonEndpointFile {
@@ -464,16 +471,8 @@ impl DaemonEndpointFile {
         token: &str,
         additional_lan_addresses: Vec<std::net::SocketAddr>,
     ) -> Result<Self> {
-        let mut local_endpoints = Vec::new();
-        match crate::server::ipc::prepare_and_register_for_daemon_file(path) {
-            Ok(endpoint_path) => {
-                local_endpoints.push(LocalEndpoint::unix(endpoint_path));
-            }
-            Err(error) => {
-                crate::server::ipc::mark_local_endpoint_unavailable(path);
-                eprintln!("vanora: local IPC endpoint unavailable: {error:#}");
-            }
-        }
+        let local_endpoints = crate::server::ipc::PreparedEndpoints::prepare(path);
+        let local = local_endpoints.registered();
         let endpoint = crate::runtime::daemon::DaemonEndpoint {
             url,
             additional_lan_addresses,
@@ -481,24 +480,29 @@ impl DaemonEndpointFile {
             pid: std::process::id(),
             pid_start_ticks: crate::runtime::daemon::process_start_ticks(std::process::id()),
             core_identity: Some(crate::runtime::daemon::core_identity()),
+            local_socket: local.local_socket,
         };
-        if let Err(error) = crate::runtime::daemon::write_daemon_endpoint_with_local_endpoints(
+        crate::runtime::daemon::write_daemon_endpoint_with_local_endpoints(
             path,
             &endpoint,
-            local_endpoints,
-        ) {
-            crate::server::ipc::discard_prepared_local_endpoint_for(path);
-            return Err(error);
-        }
+            local.local_endpoints,
+        )?;
         Ok(Self {
             path: path.to_path_buf(),
+            local_endpoints: Some(local_endpoints),
         })
+    }
+
+    /// The local endpoints the discovery file names, for the server to serve.
+    pub(crate) fn take_local_endpoints(&mut self) -> Option<crate::server::ipc::PreparedEndpoints> {
+        self.local_endpoints.take()
     }
 }
 
 impl Drop for DaemonEndpointFile {
     fn drop(&mut self) {
-        crate::server::ipc::discard_prepared_local_endpoint_for(&self.path);
+        // Left here only if the server never started.
+        drop(self.local_endpoints.take());
         // Only take the file away while it still names this process. A
         // successor that already judged this endpoint dead and published its
         // own must not have its discovery file deleted by this exit.
@@ -522,10 +526,6 @@ impl Drop for DaemonEndpointFile {
 mod tests {
     use super::*;
 
-    /// Publishing binds a process-global listener handoff, so tests that
-    /// exercise it must not overlap.
-    static PUBLISH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// Deployments can stretch or shorten lifecycle waits, while the compiled
     /// values remain the defaults for every unset variable.
     #[test]
@@ -548,9 +548,6 @@ mod tests {
 
     #[test]
     fn a_guard_never_deletes_a_successors_endpoint_file() {
-        let _serial = PUBLISH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("daemon.json");
         let guard =
@@ -568,6 +565,7 @@ mod tests {
                 pid: std::process::id().wrapping_add(1),
                 pid_start_ticks: None,
                 core_identity: None,
+                local_socket: None,
             },
         )
         .expect("publish successor endpoint");
@@ -626,6 +624,7 @@ mod tests {
                 pid: std::process::id(),
                 pid_start_ticks: crate::runtime::daemon::process_start_ticks(std::process::id()),
                 core_identity: Some("0.1.0+core.1".to_owned()),
+                local_socket: None,
             },
         )
         .unwrap();
@@ -648,9 +647,6 @@ mod tests {
     fn publish_advertises_a_private_local_unix_endpoint_without_leaking_it_in_logs() {
         use std::os::unix::fs::PermissionsExt;
 
-        let _serial = PUBLISH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let directory = tempfile::tempdir().unwrap();
         let run_dir = directory.path().join("run");
         let path = run_dir.join("daemon.json");
@@ -709,12 +705,36 @@ mod tests {
         assert!(!socket.exists(), "local socket removed on drop");
     }
 
+    /// A Core on Windows names its socket and the pipe for Vanora Desktop in
+    /// separate fields, and is found through the socket: the published URL
+    /// here answers nobody.
+    #[cfg(windows)]
+    #[test]
+    fn windows_publish_names_the_socket_that_proves_the_core_runs() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("run").join("daemon.json");
+        let guard = DaemonEndpointFile::publish(
+            &path,
+            "https://127.0.0.1:1".to_owned(),
+            "owner-token-with-at-least-32-visible-ascii-chars",
+            Vec::new(),
+        )
+        .expect("publish endpoint");
+        let discovery = live_daemon_discovery(&path)
+            .unwrap()
+            .expect("the Core is found without its URL");
+        let socket = discovery.endpoint.local_socket.expect("local socket");
+        assert!(socket.exists());
+        let kinds = discovery.local_endpoints.iter().map(LocalEndpoint::kind);
+        assert_eq!(kinds.collect::<Vec<_>>(), ["windowsPipe"]);
+        drop(guard);
+        assert!(!path.exists(), "discovery file removed on drop");
+        assert!(!socket.exists(), "local socket removed on drop");
+    }
+
     #[cfg(unix)]
     #[test]
     fn publish_keeps_the_loopback_url_when_local_ipc_is_unavailable() {
-        let _serial = PUBLISH_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("daemon.json");
         let endpoint_path = crate::server::ipc::local_endpoint_path_for_daemon_file(&path).unwrap();

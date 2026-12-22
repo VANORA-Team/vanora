@@ -32,6 +32,32 @@ Both modes run the same server code and the terminal uses the same client code
 for both; only the address differs. `--daemon` asks for the shared Core and
 fails instead of falling back.
 
+### Local connections
+
+Terminals reach the shared Core over a Unix domain socket that carries the same
+HTTP and WebSocket protocol, with the owner token, and needs neither a port nor
+TLS. Only the user who started the Core can connect.
+
+| Platform | Endpoint | Who may connect |
+| --- | --- | --- |
+| Linux, macOS and other Unixes | A stream socket next to the discovery file (`localEndpoints` lists it as `unix`) | The folder has mode `0700` and the socket `0600`; the Core checks the user ID of each connection |
+| Windows | A native `AF_UNIX` stream socket (`localSocket` names it), in a folder of its own, such as `~\.vanora\run\daemon.ipc\core.sock` | Access control on that folder admits only the user; both ends check the user the other end's process runs as |
+
+Windows needs Windows 10 version 1803, Windows Server 2019 or later, and the
+folder must be on a local NTFS volume. A socket address holds 107 bytes, so for
+a longer path, or a discovery file on a network share, the socket goes to
+`~\.vanora\ipc` instead. If the Core cannot create the socket,
+`daemon.log` has the reason, and a terminal treats it like any shared Core it
+cannot reach: it says so and runs a private Core, or fails with `--daemon`. It
+does not fall back to loopback HTTPS.
+
+On Windows the Core also serves a named pipe (`localEndpoints` lists it as
+`windowsPipe`). It exists for Vanora Desktop, which connects through it;
+terminals never use it.
+
+The Core still listens on `127.0.0.1` over HTTPS. Relay tunnels end there, and
+other local programs may use it as the public API.
+
 Every launch uses the shared Core. Options that would configure a whole Core
 (`--api`, `--api-key`, `--base-url`, `--google-cloud-project`,
 `--google-cloud-location`, `--provider` without `--model`, `--model` without
@@ -95,6 +121,9 @@ terminal.
 
 - Starting, replacing and stopping the shared Core hold a lifecycle lock, so
   two terminals never start two Cores.
+- A Core that ends abruptly leaves its socket file behind. The next start
+  removes it, but only after finding that nobody listens on it; a live socket,
+  a link or another file is never touched.
 - A terminal that loses its Core retries with backoff, reading the discovery
   file again on each try: a restarted Core has a new address and owner token.
   If the shared Core stays away for several tries, the terminal starts it.
@@ -152,6 +181,8 @@ conversation at once.
 | `crates/vanora-core/src/service` | The Session Service: sessions, workers, event journal, approvals, grants. It names no transport |
 | `crates/vanora-core/src/server` | The Core's API in front of that service: HTTP and WebSocket routes, admission, pairing |
 | `crates/vanora-core/src/server/multiplex.rs` | The connection that carries several sessions |
+| `crates/vanora-core/src/server/ipc.rs` | The Core's local endpoints: the Unix domain socket, and the named pipe for Vanora Desktop on Windows |
+| `crates/vanora-core/src/local_socket` | Native `AF_UNIX` sockets and private access control on Windows |
 | `crates/vanora-core/src/remote` | The client: `RemotePeer`, session streams |
 | `crates/vanora-core/src/remote/shared.rs` | The client's side of that connection |
 | `crates/vanora/src/cli/serve.rs` | `vanora serve` and the private Core (`start_embedded`) |

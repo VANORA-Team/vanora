@@ -36,6 +36,12 @@ tokio = { version = "=1.53.3", features = ["macros", "rt-multi-thread", "process
 axum = { version = "=0.8.9", features = ["ws"] }
 axum-server = { version = "=0.8.0", features = ["tls-rustls-no-provider"] }
 futures-util = { version = "=0.3.34", features = ["sink"] }
+# Local IPC on Windows only. Tokio and the standard library have no Unix domain sockets there, so
+# socket2 creates them, and reqwest cannot send over them, so hyper does. All three were already in
+# the tree through Tokio, reqwest, and axum.
+hyper = { version = "=1.12.0", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio"] }
+socket2 = "=0.6.5"
 dunce = "=1.0.5"
 # The AWS and Google SDKs default to their own TLS stacks: aws-config/bedrock pull in hyper 0.14
 # with rustls 0.21 ("rustls" feature) and aws-lc ("default-https-client"), and google-cloud-auth

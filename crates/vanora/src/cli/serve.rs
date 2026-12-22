@@ -533,7 +533,7 @@ async fn serve_prepared(args: ServeArgs, run: ServeRun) -> Result<()> {
 
     // The endpoint is published only once the bound port and the owner token
     // are known, and the guard removes it again when this server exits.
-    let _daemon_endpoint = args
+    let mut daemon_endpoint = args
         .daemon_file
         .as_deref()
         .map(|path| {
@@ -587,6 +587,9 @@ async fn serve_prepared(args: ServeArgs, run: ServeRun) -> Result<()> {
             tls,
             lan_pairing: args.lan_pairing,
             lan_listeners,
+            local_endpoints: daemon_endpoint
+                .as_mut()
+                .and_then(DaemonEndpointFile::take_local_endpoints),
             shutdown: None,
         },
     )

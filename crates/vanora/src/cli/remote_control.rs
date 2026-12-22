@@ -959,6 +959,15 @@ fn pairing_admin(path: &Path) -> Result<(DaemonEndpoint, String, RemoteServerCli
     Ok((endpoint, certificate, client))
 }
 
+/// The owner connection over the local socket a Core on Windows publishes.
+#[cfg(windows)]
+fn local_socket_client(endpoint: &DaemonEndpoint) -> Option<Result<RemoteServerClient>> {
+    endpoint
+        .local_socket
+        .as_ref()
+        .map(|socket| RemoteServerClient::local_unix(socket, &endpoint.token))
+}
+
 fn managed_certificate(path: &Path, endpoint: &DaemonEndpoint) -> Result<Option<String>> {
     let url = Url::parse(&endpoint.url)?;
     let Ok(ip) = host_ip(&url) else {
@@ -976,6 +985,12 @@ fn managed_certificate(path: &Path, endpoint: &DaemonEndpoint) -> Result<Option<
 }
 
 fn managed_client(endpoint: &DaemonEndpoint, certificate: &str) -> Result<RemoteServerClient> {
+    // Only a Core from before the local socket is administered over loopback,
+    // which is what replacing it after an upgrade takes.
+    #[cfg(windows)]
+    if let Some(client) = local_socket_client(endpoint) {
+        return client;
+    }
     RemoteServerClient::with_core_pairing_certificate(
         &endpoint.url,
         endpoint.token.as_str(),
@@ -1039,10 +1054,22 @@ pub(crate) fn local_owner_client() -> Result<RemoteServerClient> {
         return RemoteServerClient::local_unix(local.path(), &discovery.endpoint.token);
     }
     let endpoint = discovery.endpoint;
-    if let Some(certificate) = managed_certificate(&path, &endpoint)? {
-        return managed_client(&endpoint, &certificate);
+    // There is no quiet way back to loopback HTTPS on Windows: a Core without
+    // the socket could not create it, and its log says why.
+    #[cfg(windows)]
+    return local_socket_client(&endpoint).unwrap_or_else(|| {
+        anyhow::bail!(
+            "the shared Core (pid {}) has no local socket; its daemon.log says why. Windows 10 version 1803 or later is needed. After fixing the cause, or after an upgrade, run `vanora daemon stop` so the next terminal starts a new Core",
+            endpoint.pid
+        )
+    });
+    #[cfg(not(windows))]
+    {
+        if let Some(certificate) = managed_certificate(&path, &endpoint)? {
+            return managed_client(&endpoint, &certificate);
+        }
+        RemoteServerClient::new(&endpoint.url, endpoint.token)
     }
-    RemoteServerClient::new(&endpoint.url, endpoint.token)
 }
 
 pub(super) fn advertised_url(raw: &str) -> Result<String> {
@@ -1100,6 +1127,7 @@ mod tests {
             pid: std::process::id(),
             pid_start_ticks: None,
             core_identity: None,
+            local_socket: None,
         };
         let socket = directory.path().join("core.sock");
         std::fs::write(&socket, b"")?;

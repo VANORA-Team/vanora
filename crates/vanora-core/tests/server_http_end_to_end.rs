@@ -19,7 +19,7 @@ use tokio::{
 use vanora_core::protocol::PROTOCOL_VERSION;
 use vanora_core::runtime;
 use vanora_core::runtime::{
-    SessionStore, ThinkingSelection, daemon::default_daemon_path, set_agent_dir_override,
+    SessionStore, ThinkingSelection, set_agent_dir_override,
     workspace_resources::WorkspaceResourceOptions,
 };
 use vanora_core::server::{ServeOptions, SessionManager, serve_inner};
@@ -285,6 +285,7 @@ async fn local_identity_probe_requires_trusted_local_transport_on_real_core() {
 
     #[cfg(unix)]
     {
+        use vanora_core::runtime::daemon::default_daemon_path;
         use vanora_core::server::ipc::local_endpoint_path_for_daemon_file;
 
         let endpoint = local_endpoint_path_for_daemon_file(&default_daemon_path(directory.path()))

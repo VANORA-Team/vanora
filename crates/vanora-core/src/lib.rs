@@ -9,6 +9,8 @@ pub mod api;
 pub mod browser_use;
 pub mod computer_use;
 pub mod im;
+#[cfg(windows)]
+mod local_socket;
 pub mod protocol;
 pub mod remote;
 pub mod runtime;

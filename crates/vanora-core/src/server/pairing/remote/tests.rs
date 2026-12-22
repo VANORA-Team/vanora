@@ -9,8 +9,9 @@ use crate::{
 };
 use axum_server::tls_rustls::RustlsConfig;
 use std::process::Stdio;
+#[cfg(unix)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
     time::{sleep, timeout},
 };
@@ -1353,7 +1354,8 @@ async fn trusted_local_ipc_channel_bypasses_remote_only_route_gate() -> Result<(
     let core = Core::start().await?;
     let daemon_file = core.dir.path().join("run").join("daemon.json");
     std::fs::create_dir_all(daemon_file.parent().unwrap())?;
-    let endpoint_path = crate::server::ipc::prepare_and_register_for_daemon_file(&daemon_file)?;
+    let endpoints = crate::server::ipc::PreparedEndpoints::prepare(&daemon_file);
+    let endpoint_path = crate::server::ipc::local_endpoint_path_for_daemon_file(&daemon_file)?;
     let state = core.state.clone();
     let app = Router::new()
         .route(
@@ -1371,6 +1373,7 @@ async fn trusted_local_ipc_channel_bypasses_remote_only_route_gate() -> Result<(
         .layer(middleware::from_fn_with_state(state.clone(), admission))
         .with_state(state);
     let local = crate::server::ipc::local_server_for_serve(
+        Some(endpoints),
         &core.dir.path().join("grants.sqlite"),
         true,
         app,

@@ -40,13 +40,24 @@ pub struct DaemonEndpoint {
     /// a Core an older Vanora started, before Cores published it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_identity: Option<String>,
+    /// The native `AF_UNIX` socket a Core on Windows serves its local clients
+    /// on, with the same authenticated API as `url`.
+    ///
+    /// It has a field of its own instead of an entry in
+    /// [`DaemonDiscovery::local_endpoints`]: Vanora Desktop for Windows rejects
+    /// a discovery file whose list holds anything but a named pipe, while every
+    /// reader ignores a field it does not know. On Unix the socket is in that
+    /// list, where it has always been, and this is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_socket: Option<PathBuf>,
 }
 
 /// A typed local transport endpoint published next to the TCP URL.
 ///
 /// Older clients ignore this list and keep using `url`; newer clients can
-/// prefer a local Unix domain socket or Windows named pipe that carries the
-/// same authenticated HTTP/WebSocket API without a loopback port or TLS.
+/// prefer an endpoint that carries the same authenticated HTTP/WebSocket API
+/// without a loopback port or TLS: the Unix domain socket on Unix, or the
+/// named pipe on Windows, which serves Vanora Desktop.
 ///
 /// Both transports share the same `Unix { path }` payload variant so existing
 /// pattern matches keep compiling. The serialized `kind` is `"unix"` for a
@@ -142,7 +153,9 @@ pub struct DaemonDiscovery {
 /// each conversation and the commands it sends. Raise it whenever a terminal
 /// starts relying on something a Core of the same Vanora version and
 /// protocol did not do before.
-const CORE_REVISION: u32 = 1;
+///
+/// 2: a Core on Windows serves [`DaemonEndpoint::local_socket`].
+const CORE_REVISION: u32 = 2;
 
 /// What a terminal compares with the shared Core it found before it uses it:
 /// a Core another Vanora started (an upgrade, or a build from before the
@@ -442,8 +455,19 @@ pub fn endpoint_owner_is_live(endpoint: &DaemonEndpoint) -> bool {
 /// Core publishes it only once it listens, and nothing else listens there
 /// once it is gone. A file that fails this is stale, and a new Core may
 /// replace it.
+///
+/// On Windows that address is the local socket, so finding the Core needs no
+/// loopback connection; a Core from before it had one is checked at its URL.
 pub fn endpoint_is_running(endpoint: &DaemonEndpoint) -> bool {
-    endpoint_owner_is_live(endpoint) && endpoint_accepts_connections(&endpoint.url)
+    if !endpoint_owner_is_live(endpoint) {
+        return false;
+    }
+    #[cfg(windows)]
+    if let Some(socket) = &endpoint.local_socket {
+        // A failure to ask is not an answer, and the process is alive.
+        return crate::local_socket::is_listening(socket).unwrap_or(true);
+    }
+    endpoint_accepts_connections(&endpoint.url)
 }
 
 fn endpoint_accepts_connections(url: &str) -> bool {
@@ -493,6 +517,11 @@ pub fn spawn_detached(command: &mut std::process::Command) -> std::io::Result<st
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const ERROR_ACCESS_DENIED: i32 = 5;
 
+        // A child inherits every inheritable handle, not only the three it is
+        // given. Without this the daemon would hold the launcher's own output
+        // open, and whoever reads that output to its end would wait for as
+        // long as the daemon runs.
+        windows::keep_standard_handles_private();
         let flags = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
         command.creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB);
         match command.spawn() {
@@ -553,13 +582,35 @@ mod windows {
 
     use anyhow::{Context, Result, bail};
     use windows_sys::Win32::{
-        Foundation::{ERROR_ACCESS_DENIED, WAIT_OBJECT_0, WAIT_TIMEOUT},
-        System::Threading::{
-            CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenProcess,
-            PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-            QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
+        Foundation::{
+            ERROR_ACCESS_DENIED, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+            WAIT_OBJECT_0, WAIT_TIMEOUT,
+        },
+        System::{
+            Console::{GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE},
+            Threading::{
+                CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, OpenProcess,
+                PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
+            },
         },
     };
+
+    /// Stop child processes from inheriting this process's own standard
+    /// handles by accident. `Command` passes on duplicates of the ones a child
+    /// is meant to share, so those keep working.
+    pub(super) fn keep_standard_handles_private() {
+        for name in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: plain calls; a missing handle is skipped, and changing
+            // the flag of a live handle does not affect its use here.
+            unsafe {
+                let handle = GetStdHandle(name);
+                if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+                    SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+    }
 
     /// The event that asks the server with `pid` to stop, as a NUL-terminated
     /// wide string. `Local\` keeps it in the user's logon session.
@@ -691,6 +742,7 @@ mod tests {
             pid: std::process::id(),
             pid_start_ticks: process_start_ticks(std::process::id()),
             core_identity: Some(core_identity()),
+            local_socket: None,
         }
     }
 
@@ -895,11 +947,17 @@ mod tests {
         assert_eq!(endpoint_only, endpoint);
     }
 
+    /// Vanora Desktop for Windows accepts nothing but the pipe in the list, so
+    /// the local socket has to stay out of it.
     #[test]
     fn discovery_files_publish_windows_pipe_local_endpoint_kind() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("daemon.json");
-        let endpoint = endpoint();
+        let socket_path = std::path::PathBuf::from(r"C:\Users\me\.vanora\run\daemon.ipc\core.sock");
+        let endpoint = DaemonEndpoint {
+            local_socket: Some(socket_path.clone()),
+            ..endpoint()
+        };
         let pipe_path = std::path::PathBuf::from(r"\\.\pipe\Vanora.Core-v1.test");
         write_daemon_endpoint_with_local_endpoints(
             &path,
@@ -916,6 +974,10 @@ mod tests {
                 "kind": "windowsPipe",
                 "path": pipe_path.to_string_lossy(),
             }])
+        );
+        assert_eq!(
+            stored["localSocket"],
+            serde_json::json!(socket_path.to_string_lossy())
         );
         let discovery = read_daemon_discovery(&path).unwrap().unwrap();
         assert_eq!(discovery.endpoint, endpoint);

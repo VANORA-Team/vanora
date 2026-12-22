@@ -328,6 +328,11 @@ pub struct ServeOptions {
     pub lan_pairing: bool,
     /// Additional LAN listeners sharing the Core's port.
     pub lan_listeners: Vec<TcpListener>,
+    /// The local endpoints that this Core's discovery file names.
+    ///
+    /// Without them a Core has no local endpoint on Windows. On Unix one that
+    /// listens on loopback makes its own.
+    pub local_endpoints: Option<crate::server::ipc::PreparedEndpoints>,
     /// Stop when this completes instead of on the process's stop signals.
     ///
     /// A Core embedded in another program, such as the terminal UI's
@@ -354,6 +359,7 @@ pub async fn serve_inner(
         tls,
         lan_pairing,
         lan_listeners,
+        local_endpoints,
         shutdown,
     } = options;
     let address = listener
@@ -661,6 +667,7 @@ pub async fn serve_inner(
     let discovery = state.lan_pairing.clone();
     let app = app.with_state(state);
     let local_server = crate::server::ipc::local_server_for_serve(
+        local_endpoints,
         grants_database,
         address.ip().is_loopback(),
         app.clone(),

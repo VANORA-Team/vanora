@@ -1,9 +1,11 @@
 //! Local inter-process transport for the shared Core.
 //!
-//! On Unix the shared Core also listens on a Unix domain socket inside the
-//! user's private run directory. On Windows it listens on a per-user,
-//! per-configuration local named pipe. Both transports serve the exact same
-//! axum router and [`crate::server::ServerState`] as the HTTP/WebSocket
+//! The shared Core also listens on a Unix domain socket that only its user can
+//! open: inside the private run directory on Unix, and in a private folder of
+//! its own on Windows, where the socket is native `AF_UNIX`. On Windows it
+//! additionally serves a per-user, per-configuration named pipe, a
+//! compatibility endpoint for Vanora Desktop. Every transport serves the exact
+//! same axum router and [`crate::server::ServerState`] as the HTTP/WebSocket
 //! listeners; only the transport and the peer-credential check differ.
 //!
 //! Other platforms do not have a local endpoint yet and report an explicit
@@ -11,12 +13,12 @@
 
 /// How the server proves a request arrived over a trusted local channel.
 ///
-/// This marker is inserted into request extensions by the Unix listener's
+/// This marker is inserted into request extensions by a local listener's
 /// service only after the connection's peer credentials were verified. It is
 /// never derived from a client-supplied header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalChannel {
-    /// A verified same-user Unix domain socket connection.
+    /// A verified same-user Unix domain socket connection, on any platform.
     TrustedUnix,
     /// A verified same-user Windows named pipe connection.
     TrustedWindowsPipe,
@@ -46,6 +48,15 @@ pub enum CleanupOutcome {
     Unsupported,
 }
 
+/// What a Core publishes in its discovery file about its local endpoints.
+#[derive(Debug, Default)]
+pub struct RegisteredEndpoints {
+    /// See [`crate::runtime::daemon::DaemonEndpoint::local_socket`].
+    pub local_socket: Option<std::path::PathBuf>,
+    /// See [`crate::runtime::daemon::DaemonDiscovery::local_endpoints`].
+    pub local_endpoints: Vec<crate::runtime::daemon::LocalEndpoint>,
+}
+
 #[cfg(unix)]
 mod unix {
     use std::{
@@ -57,7 +68,6 @@ mod unix {
             net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream},
         },
         path::{Path, PathBuf},
-        sync::Mutex,
         time::Duration,
     };
 
@@ -69,7 +79,8 @@ mod unix {
         task::JoinHandle,
     };
 
-    use super::{CleanupOutcome, LocalChannel};
+    use super::{CleanupOutcome, LocalChannel, RegisteredEndpoints};
+    use crate::runtime::daemon::LocalEndpoint;
 
     /// `sun_path` is 108 bytes including the trailing NUL on Linux/Android and
     /// 104 bytes on the BSDs and macOS.
@@ -498,79 +509,32 @@ mod unix {
         }
     }
 
-    enum HandoffState {
-        Prepared {
-            daemon_file: PathBuf,
-            endpoint: PreparedUnixEndpoint,
-        },
-        Unavailable {
-            daemon_file: PathBuf,
-        },
+    /// Everything a Core listens on locally. Dropping it removes the socket.
+    #[derive(Default)]
+    pub struct PreparedEndpoints {
+        socket: Option<PreparedUnixEndpoint>,
     }
 
-    static HANDOFF: Mutex<Option<HandoffState>> = Mutex::new(None);
-
-    fn handoff_lock() -> std::sync::MutexGuard<'static, Option<HandoffState>> {
-        HANDOFF
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Binds the endpoint for `daemon_file` and hands it to the in-process
-    /// server that will publish the discovery file.
-    pub fn prepare_and_register_for_daemon_file(daemon_file: &Path) -> Result<PathBuf> {
-        let endpoint = prepare_endpoint_for_daemon_file(daemon_file)?;
-        let path = endpoint.path().to_path_buf();
-        let previous = handoff_lock().replace(HandoffState::Prepared {
-            daemon_file: daemon_file.to_path_buf(),
-            endpoint,
-        });
-        drop(previous);
-        Ok(path)
-    }
-
-    /// Records that the discovery publisher could not create a local endpoint,
-    /// so the in-process server must not silently bind a different one.
-    pub fn mark_local_endpoint_unavailable(daemon_file: &Path) {
-        let previous = handoff_lock().replace(HandoffState::Unavailable {
-            daemon_file: daemon_file.to_path_buf(),
-        });
-        drop(previous);
-    }
-
-    /// Drops a prepared endpoint that was never handed to the server, for
-    /// example when publishing the discovery file failed.
-    pub fn discard_prepared_local_endpoint_for(daemon_file: &Path) {
-        let mut handoff = handoff_lock();
-        let matches_file = match handoff.as_ref() {
-            Some(HandoffState::Prepared {
-                daemon_file: stored,
-                ..
-            })
-            | Some(HandoffState::Unavailable {
-                daemon_file: stored,
-            }) => stored == daemon_file,
-            None => false,
-        };
-        if !matches_file {
-            return;
+    impl PreparedEndpoints {
+        /// Binds the endpoint for `daemon_file`. A failure is reported and
+        /// leaves the endpoint out.
+        pub fn prepare(daemon_file: &Path) -> Self {
+            let socket = prepare_endpoint_for_daemon_file(daemon_file)
+                .inspect_err(|error| eprintln!("vanora: local IPC endpoint unavailable: {error:#}"))
+                .ok();
+            Self { socket }
         }
-        let previous = handoff.take();
-        drop(handoff);
-        drop(previous);
-    }
 
-    enum TakeHandoff {
-        Prepared(PreparedUnixEndpoint),
-        Unavailable,
-        None,
-    }
-
-    fn take_handoff() -> TakeHandoff {
-        match handoff_lock().take() {
-            Some(HandoffState::Prepared { endpoint, .. }) => TakeHandoff::Prepared(endpoint),
-            Some(HandoffState::Unavailable { .. }) => TakeHandoff::Unavailable,
-            None => TakeHandoff::None,
+        /// What the discovery file says about these endpoints.
+        pub fn registered(&self) -> RegisteredEndpoints {
+            RegisteredEndpoints {
+                local_socket: None,
+                local_endpoints: self
+                    .socket
+                    .iter()
+                    .map(|socket| LocalEndpoint::unix(socket.path()))
+                    .collect(),
+            }
         }
     }
 
@@ -703,20 +667,18 @@ mod unix {
         }
     }
 
-    /// Takes a listener prepared by the daemon publisher, or creates one for a
+    /// Serves the endpoints the daemon publisher prepared, or creates one for a
     /// loopback Core started directly (tests, embedded Core, foreground serve).
     pub(crate) fn local_server_for_serve(
+        prepared: Option<PreparedEndpoints>,
         grants_database: &Path,
         loopback: bool,
         app: Router,
     ) -> Option<LocalServer> {
-        let endpoint = match take_handoff() {
-            TakeHandoff::Prepared(endpoint) => endpoint,
-            TakeHandoff::Unavailable => return None,
-            TakeHandoff::None => {
-                if !loopback {
-                    return None;
-                }
+        let endpoints = match prepared {
+            Some(endpoints) => endpoints,
+            None if !loopback => return None,
+            None => {
                 let Some(config_dir) = grants_database
                     .parent()
                     .filter(|parent| !parent.as_os_str().is_empty())
@@ -727,17 +689,10 @@ mod unix {
                     );
                     return None;
                 };
-                let daemon_file = crate::runtime::daemon::default_daemon_path(config_dir);
-                match prepare_endpoint_for_daemon_file(&daemon_file) {
-                    Ok(endpoint) => endpoint,
-                    Err(error) => {
-                        eprintln!("vanora: local IPC endpoint unavailable: {error:#}");
-                        return None;
-                    }
-                }
+                PreparedEndpoints::prepare(&crate::runtime::daemon::default_daemon_path(config_dir))
             }
         };
-        LocalServer::spawn(endpoint, app)
+        LocalServer::spawn(endpoints.socket?, app)
     }
 
     #[cfg(test)]
@@ -752,61 +707,52 @@ mod unix {
 pub(crate) use unix::local_server_for_serve;
 #[cfg(unix)]
 pub use unix::{
-    PreparedUnixEndpoint, cleanup_stale_local_endpoint_for_daemon_file,
-    discard_prepared_local_endpoint_for, local_endpoint_path_for_daemon_file,
-    mark_local_endpoint_unavailable, prepare_and_register_for_daemon_file,
-    prepare_endpoint_for_daemon_file,
+    PreparedEndpoints, PreparedUnixEndpoint, cleanup_stale_local_endpoint_for_daemon_file,
+    local_endpoint_path_for_daemon_file, prepare_endpoint_for_daemon_file,
 };
 
 #[cfg(windows)]
-mod windows {
+mod windows;
+
+/// The named pipe that Vanora Desktop connects to on Windows.
+///
+/// Released Desktops know no other local endpoint there, and refuse a
+/// discovery file that lists one, so the pipe stays until they do. Vanora's
+/// own clients use the local socket in [`windows`].
+#[cfg(windows)]
+mod windows_pipe {
     use std::{
-        ffi::c_void,
         io,
-        mem::size_of,
         os::windows::{
             ffi::OsStrExt,
             io::{AsRawHandle, FromRawHandle, IntoRawHandle, OwnedHandle},
         },
         path::{Path, PathBuf},
         ptr,
-        sync::Mutex,
         time::Duration,
     };
 
     use anyhow::{Context, Result, bail};
-    use axum::Router;
-    use sha2::{Digest, Sha256};
-    use tokio::{net::windows::named_pipe::NamedPipeServer, sync::oneshot, task::JoinHandle};
+    use tokio::net::windows::named_pipe::NamedPipeServer;
     use windows_sys::Win32::{
         Foundation::{
-            ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, HANDLE,
-            INVALID_HANDLE_VALUE, LocalFree,
-        },
-        Security::{
-            Authorization::{
-                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                SDDL_REVISION_1,
-            },
-            GetTokenInformation, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY,
-            TOKEN_USER, TokenUser,
+            ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, INVALID_HANDLE_VALUE,
         },
         Storage::FileSystem::{
             CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
             FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
         },
-        System::{
-            Pipes::{
-                CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
-                PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
-            },
-            Threading::{
-                GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-            },
+        System::Pipes::{
+            CreateNamedPipeW, GetNamedPipeClientProcessId, PIPE_READMODE_BYTE,
+            PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
         },
     };
 
-    use super::{CleanupOutcome, LocalChannel};
+    use super::windows::endpoint_hash;
+    use crate::local_socket::{
+        PeerCheck,
+        security::{SecurityDescriptor, check_process_user, current_user_sid},
+    };
 
     /// Client access rights granted by the local Core pipe DACL: read/write
     /// the byte stream, query attributes/security, and synchronize. It excludes
@@ -823,24 +769,7 @@ mod windows {
     pub const WINDOWS_LOCAL_PIPE_CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
 
     const PIPE_BUFFER_SIZE: u32 = 64 * 1024;
-    const LOCAL_SERVER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
     const PIPE_PREFIX: &str = r"\\.\pipe\";
-
-    struct LocalAllocation(*mut c_void);
-
-    impl Drop for LocalAllocation {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: the pointer came from a Win32 API that allocates
-                // with LocalAlloc (SID strings and security descriptors).
-                let _ = unsafe { LocalFree(self.0) };
-            }
-        }
-    }
-
-    fn wide_string(value: &str) -> Vec<u16> {
-        value.encode_utf16().chain([0]).collect()
-    }
 
     fn validate_pipe_path(path: &Path) -> Result<()> {
         let text = path
@@ -879,125 +808,18 @@ mod windows {
         Ok(wide)
     }
 
-    fn current_user_sid_string() -> Result<String> {
-        let mut token = ptr::null_mut();
-        // SAFETY: GetCurrentProcess returns a pseudo-handle; the out pointer is
-        // valid for the duration of the call.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return Err(io::Error::last_os_error()).context("open the local Core process token");
-        }
-        // SAFETY: OpenProcessToken returned a fresh owned handle.
-        let token = unsafe { OwnedHandle::from_raw_handle(token) };
-        token_user_sid_string(token.as_raw_handle())
-    }
-
-    fn token_user_sid_string(token: HANDLE) -> Result<String> {
-        let mut needed = 0u32;
-        // SAFETY: the first call with a null buffer and zero length asks for
-        // the required size; its failure is expected.
-        unsafe {
-            GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
-        }
-        if (needed as usize) < size_of::<TOKEN_USER>() {
-            bail!("the local Core process token has no user SID");
-        }
-        let mut storage = vec![0_usize; (needed as usize).div_ceil(size_of::<usize>())];
-        // SAFETY: storage is aligned and at least `needed` bytes long.
-        if unsafe {
-            GetTokenInformation(
-                token,
-                TokenUser,
-                storage.as_mut_ptr().cast(),
-                needed,
-                &mut needed,
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error()).context("read the local Core process user SID");
-        }
-        // SAFETY: GetTokenInformation filled storage with a TOKEN_USER whose
-        // SID points inside the same allocation.
-        let user = unsafe { &*storage.as_ptr().cast::<TOKEN_USER>() };
-        sid_string(user.User.Sid)
-    }
-
-    fn sid_string(raw_sid: PSID) -> Result<String> {
-        let mut raw = ptr::null_mut();
-        // SAFETY: raw_sid is a valid SID owned by the token buffer.
-        if unsafe { ConvertSidToStringSidW(raw_sid, &mut raw) } == 0 {
-            return Err(io::Error::last_os_error()).context("encode the local Core user SID");
-        }
-        let _allocation = LocalAllocation(raw.cast());
-        if raw.is_null() {
-            bail!("the local Core user SID is empty");
-        }
-        // SAFETY: ConvertSidToStringSidW returned a NUL-terminated wide string
-        // owned by the LocalAllocation guard.
-        let sid = unsafe {
-            let mut length = 0usize;
-            while *raw.add(length) != 0 {
-                length += 1;
-            }
-            String::from_utf16(&std::slice::from_raw_parts(raw, length))
-        }
-        .map_err(|_| anyhow::anyhow!("decode the local Core user SID"))?;
-        Ok(sid)
-    }
-
-    fn pipe_name_for_daemon_file(daemon_file: &Path) -> Result<PathBuf> {
-        let owner_sid = current_user_sid_string()?;
-        let absolute = std::path::absolute(daemon_file)
-            .with_context(|| format!("resolve Vanora daemon file {}", daemon_file.display()))?;
-        let mut normalized = absolute.to_string_lossy().replace('/', "\\");
-        normalized.make_ascii_lowercase();
-        let mut digest = Sha256::new();
-        digest.update(owner_sid.as_bytes());
-        digest.update(b"\0");
-        digest.update(normalized.as_bytes());
-        let digest = digest.finalize();
-        let mut hash = String::with_capacity(32);
-        for byte in &digest[..16] {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hash, "{byte:02x}");
-        }
+    /// The per-configuration, per-user Windows named pipe path derived from
+    /// the daemon discovery file.
+    fn pipe_path_for_daemon_file(daemon_file: &Path) -> Result<PathBuf> {
+        let hash = endpoint_hash(daemon_file)?;
         Ok(PathBuf::from(format!(r"\\.\pipe\Vanora.Core-v1.{hash}")))
     }
 
-    /// The per-configuration, per-user Windows named pipe path derived from
-    /// the daemon discovery file.
-    pub fn local_endpoint_path_for_daemon_file(daemon_file: &Path) -> Result<PathBuf> {
-        let path = pipe_name_for_daemon_file(daemon_file)?;
-        validate_pipe_path(&path)?;
-        Ok(path)
-    }
-
     fn create_pipe_handle(path: &Path, owner_sid: &str, first: bool) -> Result<OwnedHandle> {
-        let sddl = format!(
-            "O:{owner_sid}D:P(A;;0x{:08x};;;{owner_sid})",
-            WINDOWS_LOCAL_PIPE_CLIENT_ACCESS
-        );
-        let wide_sddl = wide_string(&sddl);
-        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        // SAFETY: wide_sddl is NUL-terminated and descriptor is a valid out
-        // pointer; the returned descriptor is freed by LocalAllocation.
-        let converted = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                wide_sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                ptr::null_mut(),
-            )
-        };
-        if converted == 0 {
-            return Err(io::Error::last_os_error())
-                .context("build the local Core IPC pipe security descriptor");
-        }
-        let _descriptor = LocalAllocation(descriptor);
-        let mut attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor,
-            bInheritHandle: 0,
-        };
+        let descriptor = SecurityDescriptor::from_sddl(&format!(
+            "O:{owner_sid}D:P(A;;0x{WINDOWS_LOCAL_PIPE_CLIENT_ACCESS:08x};;;{owner_sid})"
+        ))?;
+        let attributes = descriptor.attributes();
         let wide_name = wide_path(path)?;
         let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
         if first {
@@ -1045,48 +867,25 @@ mod windows {
             .with_context(|| format!("register local IPC pipe {} with tokio", path.display()))
     }
 
-    fn verify_pipe_client(pipe: &NamedPipeServer, expected_sid: &str) -> Result<()> {
+    fn verify_pipe_client(pipe: &NamedPipeServer, expected_sid: &str) -> Result<PeerCheck> {
         let mut process_id = 0u32;
         // SAFETY: pipe is a connected server handle and process_id is valid.
         if unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut process_id) } == 0 {
             return Err(io::Error::last_os_error())
                 .context("identify the local IPC pipe client process");
         }
-        // SAFETY: process_id was returned by the kernel for this connection.
-        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
-        if process.is_null() {
-            return Err(io::Error::last_os_error())
-                .context("open the local IPC pipe client process");
-        }
-        // SAFETY: OpenProcess returned a fresh owned handle.
-        let process = unsafe { OwnedHandle::from_raw_handle(process) };
-        let mut token = ptr::null_mut();
-        // SAFETY: process is a live process handle with query rights.
-        if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } == 0 {
-            return Err(io::Error::last_os_error()).context("open the local IPC pipe client token");
-        }
-        // SAFETY: OpenProcessToken returned a fresh owned handle.
-        let token = unsafe { OwnedHandle::from_raw_handle(token) };
-        let actual_sid = token_user_sid_string(token.as_raw_handle())?;
-        if !actual_sid.eq_ignore_ascii_case(expected_sid) {
-            bail!(
-                "local IPC pipe client SID {} does not match expected {}",
-                actual_sid,
-                expected_sid
-            );
-        }
-        Ok(())
+        check_process_user(process_id, expected_sid)
     }
 
     /// A bound and DACL-checked Windows named pipe waiting to be served.
-    pub struct PreparedWindowsEndpoint {
+    pub(crate) struct PreparedPipe {
         path: PathBuf,
         listener: OwnedHandle,
         owner_sid: String,
     }
 
-    impl PreparedWindowsEndpoint {
-        pub fn path(&self) -> &Path {
+    impl PreparedPipe {
+        pub(super) fn path(&self) -> &Path {
             &self.path
         }
     }
@@ -1097,19 +896,22 @@ mod windows {
     /// live endpoint is never replaced. The pipe DACL is protected and grants
     /// access only to the current user SID, and PIPE_REJECT_REMOTE_CLIENTS
     /// rejects SMB clients.
-    pub fn prepare_endpoint_for_daemon_file(daemon_file: &Path) -> Result<PreparedWindowsEndpoint> {
-        let path = local_endpoint_path_for_daemon_file(daemon_file)?;
-        let owner_sid = current_user_sid_string()?;
+    pub(super) fn prepare_pipe(daemon_file: &Path) -> Result<PreparedPipe> {
+        let path = pipe_path_for_daemon_file(daemon_file)?;
+        let owner_sid = current_user_sid()?;
         let listener = create_pipe_handle(&path, &owner_sid, true)?;
-        Ok(PreparedWindowsEndpoint {
+        Ok(PreparedPipe {
             path,
             listener,
             owner_sid,
         })
     }
 
-    fn probe_pipe(path: &Path) -> Result<bool> {
-        let wide_name = wide_path(path)?;
+    /// Whether a Core serves the pipe for `daemon_file`. Named pipes are kernel
+    /// objects that disappear with their last handle, so there is never a
+    /// stale one to remove.
+    pub(super) fn pipe_is_live(daemon_file: &Path) -> Result<bool> {
+        let wide_name = wide_path(&pipe_path_for_daemon_file(daemon_file)?)?;
         // SAFETY: wide_name is NUL-terminated and the remaining arguments are
         // valid for a local pipe existence probe.
         let handle = unsafe {
@@ -1138,110 +940,24 @@ mod windows {
         }
     }
 
-    /// Windows named pipes are kernel objects that disappear with their last
-    /// handle, so there is no stale filesystem entry to remove. A live pipe is
-    /// reported as `Live` and left untouched.
-    pub fn cleanup_stale_local_endpoint_for_daemon_file(
-        daemon_file: &Path,
-    ) -> Result<CleanupOutcome> {
-        let path = local_endpoint_path_for_daemon_file(daemon_file)?;
-        validate_pipe_path(&path)?;
-        if probe_pipe(&path)? {
-            Ok(CleanupOutcome::Live)
-        } else {
-            Ok(CleanupOutcome::Absent)
-        }
-    }
-
-    enum HandoffState {
-        Prepared {
-            daemon_file: PathBuf,
-            endpoint: PreparedWindowsEndpoint,
-        },
-        Unavailable {
-            daemon_file: PathBuf,
-        },
-    }
-
-    static HANDOFF: Mutex<Option<HandoffState>> = Mutex::new(None);
-
-    fn handoff_lock() -> std::sync::MutexGuard<'static, Option<HandoffState>> {
-        HANDOFF
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Binds the endpoint for `daemon_file` and hands it to the in-process
-    /// server that will publish the discovery file.
-    pub fn prepare_and_register_for_daemon_file(daemon_file: &Path) -> Result<PathBuf> {
-        let endpoint = prepare_endpoint_for_daemon_file(daemon_file)?;
-        let path = endpoint.path().to_path_buf();
-        let previous = handoff_lock().replace(HandoffState::Prepared {
-            daemon_file: daemon_file.to_path_buf(),
-            endpoint,
-        });
-        drop(previous);
-        Ok(path)
-    }
-
-    /// Records that the discovery publisher could not create a local endpoint,
-    /// so the in-process server must not silently bind a different one.
-    pub fn mark_local_endpoint_unavailable(daemon_file: &Path) {
-        let previous = handoff_lock().replace(HandoffState::Unavailable {
-            daemon_file: daemon_file.to_path_buf(),
-        });
-        drop(previous);
-    }
-
-    /// Drops a prepared endpoint that was never handed to the server, for
-    /// example when publishing the discovery file failed.
-    pub fn discard_prepared_local_endpoint_for(daemon_file: &Path) {
-        let mut handoff = handoff_lock();
-        let matches_file = match handoff.as_ref() {
-            Some(HandoffState::Prepared {
-                daemon_file: stored,
-                ..
-            })
-            | Some(HandoffState::Unavailable {
-                daemon_file: stored,
-            }) => stored == daemon_file,
-            None => false,
-        };
-        if !matches_file {
-            return;
-        }
-        let previous = handoff.take();
-        drop(handoff);
-        drop(previous);
-    }
-
-    enum TakeHandoff {
-        Prepared(PreparedWindowsEndpoint),
-        Unavailable,
-        None,
-    }
-
-    fn take_handoff() -> TakeHandoff {
-        match handoff_lock().take() {
-            Some(HandoffState::Prepared { endpoint, .. }) => TakeHandoff::Prepared(endpoint),
-            Some(HandoffState::Unavailable { .. }) => TakeHandoff::Unavailable,
-            None => TakeHandoff::None,
-        }
-    }
-
-    pub(crate) struct TrustedWindowsPipeListener {
+    pub(super) struct TrustedWindowsPipeListener {
         current: Option<NamedPipeServer>,
         path: PathBuf,
         owner_sid: String,
     }
 
     impl TrustedWindowsPipeListener {
-        pub(crate) fn new(first: NamedPipeServer, path: PathBuf, owner_sid: String) -> Self {
-            Self {
+        /// Hand the prepared pipe to the current Tokio runtime.
+        pub(super) fn register(pipe: PreparedPipe) -> io::Result<Self> {
+            let raw = pipe.listener.into_raw_handle();
+            // SAFETY: the handle is an overlapped named pipe server handle that
+            // nothing else owns; Tokio takes ownership even on registration failure.
+            let first = unsafe { NamedPipeServer::from_raw_handle(raw) }?;
+            Ok(Self {
                 current: Some(first),
-                path,
-                owner_sid,
-            }
+                path: pipe.path,
+                owner_sid: pipe.owner_sid,
+            })
         }
     }
 
@@ -1275,7 +991,10 @@ mod windows {
                             ),
                         }
                         match verify_pipe_client(&pipe, &self.owner_sid) {
-                            Ok(()) => return (pipe, self.path.clone()),
+                            Ok(PeerCheck::SameUser) => return (pipe, self.path.clone()),
+                            Ok(PeerCheck::Gone) => {
+                                let _ = pipe.disconnect();
+                            }
                             Err(error) => {
                                 eprintln!("vanora: rejecting local IPC pipe connection: {error:#}");
                                 let _ = pipe.disconnect();
@@ -1302,135 +1021,17 @@ mod windows {
             Ok(self.path.clone())
         }
     }
-
-    /// A running Windows named pipe listener task.
-    pub struct LocalServer {
-        shutdown: Option<oneshot::Sender<()>>,
-        task: Option<JoinHandle<()>>,
-    }
-
-    impl LocalServer {
-        pub(crate) fn spawn(endpoint: PreparedWindowsEndpoint, app: Router) -> Option<Self> {
-            let PreparedWindowsEndpoint {
-                path,
-                listener,
-                owner_sid,
-            } = endpoint;
-            let raw = listener.into_raw_handle();
-            // SAFETY: the handle is an overlapped named pipe server handle that
-            // nothing else owns; Tokio takes ownership even on registration failure.
-            let first = match unsafe { NamedPipeServer::from_raw_handle(raw) } {
-                Ok(listener) => listener,
-                Err(error) => {
-                    eprintln!(
-                        "vanora: local IPC endpoint unavailable: cannot register listener with tokio: {error}"
-                    );
-                    return None;
-                }
-            };
-            let pipe_app = app.layer(axum::Extension(LocalChannel::TrustedWindowsPipe));
-            let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-            let task = tokio::spawn(async move {
-                let listener = TrustedWindowsPipeListener::new(first, path, owner_sid);
-                let result = axum::serve(listener, pipe_app)
-                    .with_graceful_shutdown(async move {
-                        let _ = shutdown_rx.await;
-                    })
-                    .await;
-                if let Err(error) = result {
-                    eprintln!("vanora: local IPC server stopped: {error}");
-                }
-            });
-            Some(Self {
-                shutdown: Some(shutdown_tx),
-                task: Some(task),
-            })
-        }
-
-        pub(crate) fn request_shutdown(&mut self) {
-            if let Some(shutdown) = self.shutdown.take() {
-                let _ = shutdown.send(());
-            }
-        }
-
-        pub(crate) async fn shutdown(mut self) {
-            self.request_shutdown();
-            if let Some(mut task) = self.task.take() {
-                if tokio::time::timeout(LOCAL_SERVER_SHUTDOWN_GRACE, &mut task)
-                    .await
-                    .is_err()
-                {
-                    task.abort();
-                    let _ = task.await;
-                }
-            }
-        }
-    }
-
-    impl Drop for LocalServer {
-        fn drop(&mut self) {
-            self.request_shutdown();
-            if let Some(task) = self.task.take() {
-                task.abort();
-            }
-        }
-    }
-
-    /// Takes a listener prepared by the daemon publisher, or creates one for a
-    /// loopback Core started directly (tests, embedded Core, foreground serve).
-    pub(crate) fn local_server_for_serve(
-        grants_database: &Path,
-        loopback: bool,
-        app: Router,
-    ) -> Option<LocalServer> {
-        let endpoint = match take_handoff() {
-            TakeHandoff::Prepared(endpoint) => endpoint,
-            TakeHandoff::Unavailable => return None,
-            TakeHandoff::None => {
-                if !loopback {
-                    return None;
-                }
-                let Some(config_dir) = grants_database
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                else {
-                    eprintln!(
-                        "vanora: local IPC endpoint disabled: {} has no configuration directory",
-                        grants_database.display()
-                    );
-                    return None;
-                };
-                let daemon_file = crate::runtime::daemon::default_daemon_path(config_dir);
-                match prepare_endpoint_for_daemon_file(&daemon_file) {
-                    Ok(endpoint) => endpoint,
-                    Err(error) => {
-                        eprintln!("vanora: local IPC endpoint unavailable: {error:#}");
-                        return None;
-                    }
-                }
-            }
-        };
-        LocalServer::spawn(endpoint, app)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_current_user_sid() -> String {
-        current_user_sid_string().expect("current user SID")
-    }
-
-    #[cfg(test)]
-    pub(crate) use LocalServer as TestLocalServer;
 }
 
 #[cfg(windows)]
 pub(crate) use windows::local_server_for_serve;
 #[cfg(windows)]
 pub use windows::{
-    PreparedWindowsEndpoint, WINDOWS_LOCAL_PIPE_CLIENT_ACCESS,
-    cleanup_stale_local_endpoint_for_daemon_file, discard_prepared_local_endpoint_for,
-    local_endpoint_path_for_daemon_file, mark_local_endpoint_unavailable,
-    prepare_and_register_for_daemon_file, prepare_endpoint_for_daemon_file,
+    PreparedEndpoints, PreparedWindowsEndpoint, cleanup_stale_local_endpoint_for_daemon_file,
+    local_endpoint_path_for_daemon_file, prepare_endpoint_for_daemon_file,
 };
+#[cfg(windows)]
+pub use windows_pipe::WINDOWS_LOCAL_PIPE_CLIENT_ACCESS;
 
 #[cfg(not(any(unix, windows)))]
 mod unsupported {
@@ -1439,19 +1040,28 @@ mod unsupported {
     use anyhow::{Result, bail};
     use axum::Router;
 
-    use super::CleanupOutcome;
+    use super::{CleanupOutcome, RegisteredEndpoints};
 
     pub fn local_endpoint_path_for_daemon_file(_daemon_file: &Path) -> Result<PathBuf> {
         bail!("local IPC endpoints are not implemented on this platform yet")
     }
 
-    pub fn prepare_and_register_for_daemon_file(_daemon_file: &Path) -> Result<PathBuf> {
-        bail!("local IPC endpoints are not implemented on this platform yet")
+    /// Everything a Core listens on locally: nothing on this platform.
+    #[derive(Default)]
+    pub struct PreparedEndpoints;
+
+    impl PreparedEndpoints {
+        pub fn prepare(_daemon_file: &Path) -> Self {
+            eprintln!(
+                "vanora: local IPC endpoint unavailable: not implemented on this platform yet"
+            );
+            Self
+        }
+
+        pub fn registered(&self) -> RegisteredEndpoints {
+            RegisteredEndpoints::default()
+        }
     }
-
-    pub fn mark_local_endpoint_unavailable(_daemon_file: &Path) {}
-
-    pub fn discard_prepared_local_endpoint_for(_daemon_file: &Path) {}
 
     pub fn cleanup_stale_local_endpoint_for_daemon_file(
         _daemon_file: &Path,
@@ -1467,6 +1077,7 @@ mod unsupported {
     }
 
     pub(crate) fn local_server_for_serve(
+        _prepared: Option<PreparedEndpoints>,
         _grants_database: &Path,
         _loopback: bool,
         _app: Router,
@@ -1479,36 +1090,89 @@ mod unsupported {
 pub(crate) use unsupported::local_server_for_serve;
 #[cfg(not(any(unix, windows)))]
 pub use unsupported::{
-    cleanup_stale_local_endpoint_for_daemon_file, discard_prepared_local_endpoint_for,
-    local_endpoint_path_for_daemon_file, mark_local_endpoint_unavailable,
-    prepare_and_register_for_daemon_file,
+    PreparedEndpoints, cleanup_stale_local_endpoint_for_daemon_file,
+    local_endpoint_path_for_daemon_file,
 };
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
-    use std::{
-        fs,
-        os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
-        os::unix::net::UnixListener as StdUnixListener,
-        path::Path,
-        time::Duration,
+    #[cfg(unix)]
+    use std::os::unix::{
+        fs::{FileTypeExt, MetadataExt, PermissionsExt},
+        net::UnixListener as StdUnixListener,
     };
+    use std::{fs, path::Path, time::Duration};
 
     use anyhow::Result;
     use axum::{Router, routing::get};
     use futures_util::StreamExt;
+    #[cfg(unix)]
+    use tokio::net::UnixStream;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
-        net::{TcpListener, UnixStream},
+        net::TcpListener,
         sync::oneshot,
         task::JoinHandle,
     };
     use tokio_tungstenite::tungstenite::Message;
 
+    #[cfg(unix)]
     use super::unix::{TestLocalServer, TrustedUnixListener, test_current_euid};
+    #[cfg(windows)]
+    use super::windows::LocalServer as TestLocalServer;
+    #[cfg(windows)]
+    use crate::local_socket::{LocalStream as UnixStream, MAX_SOCKET_PATH_BYTES, security};
+
+    /// Creates the folder a socket goes in, as a Core does before it binds.
+    fn create_socket_folder(path: &Path) {
+        let folder = path.parent().expect("socket folder");
+        #[cfg(unix)]
+        {
+            fs::create_dir_all(folder).expect("create run dir");
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o700))
+                .expect("restrict run dir");
+        }
+        #[cfg(windows)]
+        security::ensure_private_directory(folder).expect("create socket folder");
+    }
+
+    /// Leaves a socket file behind that nobody listens on, as a crash does.
+    fn leave_stale_socket(path: &Path) {
+        create_socket_folder(path);
+        #[cfg(unix)]
+        drop(StdUnixListener::bind(path).expect("bind stale socket"));
+        #[cfg(windows)]
+        drop(crate::local_socket::listen(path).expect("bind stale socket"));
+    }
+
+    /// Puts a link at `path`. Windows lets every user create a junction, but
+    /// not a symbolic link.
+    fn link(target: &Path, path: &Path) {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, path).expect("create symlink");
+        #[cfg(windows)]
+        {
+            let created = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(path)
+                .arg(target)
+                .output()
+                .expect("run mklink");
+            assert!(created.status.success(), "{created:?}");
+        }
+    }
+
+    fn unlink(path: &Path) {
+        #[cfg(unix)]
+        fs::remove_file(path).expect("remove symlink");
+        #[cfg(windows)]
+        fs::remove_dir(path).expect("remove junction");
+    }
+
     use super::{
-        CleanupOutcome, LocalChannel, cleanup_stale_local_endpoint_for_daemon_file,
-        local_endpoint_path_for_daemon_file, prepare_endpoint_for_daemon_file,
+        CleanupOutcome, LocalChannel, PreparedEndpoints,
+        cleanup_stale_local_endpoint_for_daemon_file, local_endpoint_path_for_daemon_file,
+        prepare_endpoint_for_daemon_file,
     };
     use crate::runtime::{SessionStore, ThinkingSelection};
     use crate::server::sessions::test_config::test_config;
@@ -1604,8 +1268,11 @@ mod tests {
             .expect("bind loopback listener");
         let address = listener.local_addr().expect("loopback address");
         let grants = directory.path().join("state.sqlite");
-        let endpoint_path = local_endpoint_path_for_daemon_file(&daemon_file(directory.path()))
-            .expect("endpoint path");
+        let daemon_file = daemon_file(directory.path());
+        let endpoint_path =
+            local_endpoint_path_for_daemon_file(&daemon_file).expect("endpoint path");
+        // A Core on Unix makes this endpoint itself when nobody prepared one.
+        let local_endpoints = cfg!(windows).then(|| PreparedEndpoints::prepare(&daemon_file));
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let token = OWNER_TOKEN.to_owned();
         let server = tokio::spawn(serve_inner(
@@ -1615,6 +1282,7 @@ mod tests {
             token.clone(),
             grants,
             ServeOptions {
+                local_endpoints,
                 shutdown: Some(Box::pin(async move {
                     let _ = stop_rx.await;
                 })),
@@ -1747,7 +1415,6 @@ mod tests {
         drop(directory);
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn remote_peer_local_unix_serves_http_and_session_websocket() {
         let (directory, token, endpoint_path, _address, stop_tx, server) =
@@ -1767,6 +1434,19 @@ mod tests {
             .await
             .expect("connect session WebSocket over Unix socket");
         assert_eq!(connection.session_id(), session_id);
+        // A Core's refusal reaches the caller with its status and error code.
+        let missing = crate::runtime::SessionId::new().to_string();
+        let error = peer
+            .session_snapshot(&missing)
+            .await
+            .expect_err("an unknown session has no snapshot");
+        assert_eq!(
+            error
+                .downcast_ref::<crate::remote::RemoteServerHttpError>()
+                .expect("HTTP error")
+                .status(),
+            404
+        );
         let _ = stop_tx.send(());
         tokio::time::timeout(WAIT, server)
             .await
@@ -1829,6 +1509,69 @@ mod tests {
         assert!(!endpoint_path.exists());
     }
 
+    /// Desktop connects to the pipe while terminals use the socket, so a Core
+    /// has to serve both.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_core_serves_the_socket_and_the_desktop_pipe() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let endpoints = PreparedEndpoints::prepare(&daemon_file(directory.path()));
+        let registered = endpoints.registered();
+        let socket = registered.local_socket.expect("local socket");
+        let [pipe] = registered.local_endpoints.as_slice() else {
+            panic!("expected only the pipe: {:?}", registered.local_endpoints);
+        };
+        assert_eq!(pipe.kind(), "windowsPipe");
+        let app = Router::new().route("/probe", get(local_channel_probe));
+        let local = TestLocalServer::spawn(endpoints, app).expect("serve both endpoints");
+
+        let request = "GET /probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        assert!(unix_http(&socket, request).await.contains("trusted-unix"));
+        let mut client = tokio::net::windows::named_pipe::ClientOptions::new()
+            .open(pipe.path())
+            .expect("open the pipe");
+        client
+            .write_all(request.as_bytes())
+            .await
+            .expect("write HTTP request");
+        let mut response = Vec::new();
+        let _ = tokio::time::timeout(WAIT, client.read_to_end(&mut response))
+            .await
+            .expect("HTTP response timeout");
+        let response = String::from_utf8_lossy(&response);
+        assert!(response.contains("trusted-unix"), "{response}");
+        drop(client);
+        local.shutdown().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_listener_rejects_connections_from_another_user() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let mut endpoint = prepare_endpoint_for_daemon_file(&daemon_file(directory.path()))
+            .expect("prepare endpoint");
+        // The local system account, which this test does not run as.
+        endpoint.owner_sid = "S-1-5-18".to_owned();
+        let path = endpoint.path().to_path_buf();
+        let app = Router::new().route("/probe", get(|| async { "ok" }));
+        let local = TestLocalServer::spawn(endpoint, app).expect("spawn local server");
+        let mut stream = UnixStream::connect(&path).await.expect("connect");
+        let _ = stream
+            .write_all(b"GET /probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await;
+        let mut buffer = [0_u8; 128];
+        let read = tokio::time::timeout(WAIT, stream.read(&mut buffer))
+            .await
+            .expect("reject timeout");
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "a process of another user received a response: {}",
+            String::from_utf8_lossy(&buffer)
+        );
+        local.shutdown().await;
+    }
+
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unix_listener_rejects_connections_from_another_uid() {
         let directory = tempfile::tempdir().expect("test directory");
@@ -1863,6 +1606,66 @@ mod tests {
         let _ = server.await;
     }
 
+    /// The socket has no permissions of its own to set: it has to inherit them
+    /// from a folder that lets nobody else in, whatever the parent allows.
+    #[cfg(windows)]
+    #[test]
+    fn windows_endpoint_admits_only_its_user_and_cleans_its_socket_on_drop() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let endpoint = prepare_endpoint_for_daemon_file(&daemon_file(directory.path()))
+            .expect("prepare endpoint");
+        let path = endpoint.path().to_path_buf();
+        let only_this_user = [security::current_user_sid().expect("current user")];
+        for entry in [path.parent().expect("socket folder"), path.as_path()] {
+            assert_eq!(
+                security::allowed_sids(entry).expect("read the DACL"),
+                only_this_user,
+                "{}",
+                entry.display()
+            );
+        }
+        drop(endpoint);
+        assert!(!path.exists(), "socket file is removed when dropped");
+    }
+
+    /// Names outside ASCII are ordinary on Windows.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_unicode_folders_get_a_working_socket() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let daemon_file = directory.path().join("用户 目录").join("daemon.json");
+        let endpoint = prepare_endpoint_for_daemon_file(&daemon_file).expect("prepare endpoint");
+        let path = endpoint.path().to_path_buf();
+        assert!(path.starts_with(daemon_file.parent().unwrap()));
+        let app = Router::new().route("/probe", get(local_channel_probe));
+        let local = TestLocalServer::spawn(endpoint, app).expect("spawn local server");
+        let response = unix_http(
+            &path,
+            "GET /probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(response.contains("trusted-unix"), "{response}");
+        local.shutdown().await;
+    }
+
+    /// The socket of a discovery file in a long folder goes to the profile of
+    /// whoever runs this test, so only its path is checked.
+    #[cfg(windows)]
+    #[test]
+    fn windows_long_folders_get_a_socket_path_of_their_own_that_fits() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let long = directory.path().join("a".repeat(120));
+        let paths = ["daemon.json", "other.json"].map(|name| {
+            local_endpoint_path_for_daemon_file(&long.join(name)).expect("endpoint path")
+        });
+        for path in &paths {
+            assert!(!path.starts_with(&long), "{}", path.display());
+            assert!(path.to_str().unwrap().len() <= MAX_SOCKET_PATH_BYTES);
+        }
+        assert_ne!(paths[0], paths[1]);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn endpoint_has_private_permissions_and_cleans_its_socket_on_drop() {
         let directory = tempfile::tempdir().expect("test directory");
@@ -1886,16 +1689,15 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_preparation_rejects_symlinks_non_sockets_and_long_paths() {
+    fn endpoint_preparation_rejects_symlinks_and_non_sockets() {
         let directory = tempfile::tempdir().expect("test directory");
         let daemon_file = daemon_file(directory.path());
-        let run_dir = directory.path().join("run");
-        fs::create_dir_all(&run_dir).expect("create run dir");
-        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).expect("restrict run dir");
         let path = local_endpoint_path_for_daemon_file(&daemon_file).expect("endpoint path");
-        let target = directory.path().join("target.txt");
-        fs::write(&target, "keep").expect("write target");
-        std::os::unix::fs::symlink(&target, &path).expect("create symlink");
+        create_socket_folder(&path);
+        let target = directory.path().join("target");
+        fs::create_dir(&target).expect("create target");
+        fs::write(target.join("file"), "keep").expect("write target");
+        link(&target, &path);
 
         let error = prepare_endpoint_for_daemon_file(&daemon_file)
             .err()
@@ -1907,8 +1709,8 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
-        fs::remove_file(&path).unwrap();
+        assert_eq!(fs::read_to_string(target.join("file")).unwrap(), "keep");
+        unlink(&path);
 
         fs::write(&path, "not a socket").expect("write regular file");
         let error = prepare_endpoint_for_daemon_file(&daemon_file)
@@ -1917,7 +1719,12 @@ mod tests {
         assert!(error.to_string().contains("non-socket"), "{error:#}");
         assert_eq!(fs::read_to_string(&path).unwrap(), "not a socket");
         fs::remove_file(&path).unwrap();
+    }
 
+    #[cfg(unix)]
+    #[test]
+    fn endpoint_preparation_rejects_long_paths() {
+        let directory = tempfile::tempdir().expect("test directory");
         let long_directory = directory.path().join("a".repeat(200));
         let long_daemon_file = long_directory.join("daemon.json");
         let error = prepare_endpoint_for_daemon_file(&long_daemon_file)
@@ -1949,8 +1756,7 @@ mod tests {
         drop(first);
         assert!(!path.exists());
 
-        let stale = StdUnixListener::bind(&path).expect("bind stale socket");
-        drop(stale);
+        leave_stale_socket(&path);
         assert!(path.exists());
         assert_eq!(
             cleanup_stale_local_endpoint_for_daemon_file(&daemon_file).expect("cleanup stale"),
@@ -1963,8 +1769,8 @@ mod tests {
         );
 
         let target = directory.path().join("target");
-        fs::write(&target, "keep").unwrap();
-        std::os::unix::fs::symlink(&target, &path).unwrap();
+        fs::create_dir(&target).unwrap();
+        link(&target, &path);
         assert!(
             cleanup_stale_local_endpoint_for_daemon_file(&daemon_file).is_err(),
             "cleanup must not follow or remove symlinks"
@@ -1975,6 +1781,6 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-        fs::remove_file(&path).unwrap();
+        unlink(&path);
     }
 }

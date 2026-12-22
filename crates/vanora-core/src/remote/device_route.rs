@@ -113,7 +113,6 @@ impl RemotePeer {
                 .headers_mut()
                 .insert(header::AUTHORIZATION, client.authorization()?);
             let mut response = client
-                .http
                 .execute(request)
                 .await
                 .context("send authenticated request to Vanora server")?;
