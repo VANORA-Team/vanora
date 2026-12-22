@@ -128,6 +128,8 @@ impl Core {
             certificate,
             Arc::new(relay::TaskReports::default()),
         )?);
+        // Loopback stands in for the private address of a Core with Remote on.
+        mutex_lock(&discovery.remote.current).enabled = true;
         discovery.refresh_account(Some("alice".into()), Some(KEY));
         state.lan_pairing = Some(discovery);
         let app = routes(
@@ -313,6 +315,7 @@ async fn offline_account_tls_owner_logout_and_remote_disable_keep_manual_access_
     let restored = Remote::new(
         &core.dir.path().join("grants.sqlite"),
         info.certificate.clone(),
+        true,
     )?;
     assert!(!restored.enabled());
     assert_eq!(restored.identity.host_id()?, info.host_id);

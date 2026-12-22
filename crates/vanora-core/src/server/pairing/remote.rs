@@ -276,7 +276,9 @@ impl Account {
 }
 
 impl Remote {
-    pub(super) fn new(database: &Path, certificate: String) -> Result<Self> {
+    /// `on_lan` says that this Core was started on a private address, which
+    /// asks for Remote. Any other Core has it off until somebody turns it on.
+    pub(super) fn new(database: &Path, certificate: String, on_lan: bool) -> Result<Self> {
         let directory = database
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -284,7 +286,9 @@ impl Remote {
             .to_owned();
         let identity = identity_at(database)?;
         let profile = RemoteProfile::at(&directory)?;
-        let enabled = profile.as_ref().is_none_or(|saved| saved.switches.enabled);
+        let enabled = profile
+            .as_ref()
+            .map_or(on_lan, |saved| saved.switches.enabled);
         let profile = profile.unwrap_or_default();
         let relay = profile.relay_settings().ok();
         let name = profile

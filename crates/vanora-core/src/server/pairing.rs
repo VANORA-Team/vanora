@@ -284,7 +284,7 @@ impl PairingDiscovery {
                 reports,
                 ..relay::RelayPairing::default()
             },
-            remote: remote::Remote::new(grants_database, certificate)?,
+            remote: remote::Remote::new(grants_database, certificate, is_direct_ip(address.ip()))?,
         })
     }
 

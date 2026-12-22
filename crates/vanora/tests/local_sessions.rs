@@ -452,6 +452,12 @@ fn remote_turns_on_and_off_in_the_running_shared_core() -> anyhow::Result<()> {
     let started = endpoint()?;
     let url = reqwest::Url::parse(&started.url)?;
     assert_eq!((url.scheme(), url.host_str()), ("https", Some("127.0.0.1")));
+    // Nobody turned Remote on yet, so nothing is open to the network.
+    let fresh = status()?;
+    assert!(
+        !fresh.iter().any(|line| line.starts_with("lan:")),
+        "{fresh:?}"
+    );
 
     successful_stdout(core.command().args(["remote-control", "start"]).output()?);
     let on = status()?;

@@ -198,7 +198,7 @@ async fn the_saved_settings_keep_unknown_fields_and_never_hold_a_token() -> Resu
         .info
         .certificate
         .clone();
-    let restarted = Remote::new(&core.dir.path().join("grants.sqlite"), certificate)?;
+    let restarted = Remote::new(&core.dir.path().join("grants.sqlite"), certificate, false)?;
     let current = mutex_lock(&restarted.current);
     assert!(current.enabled && current.relay_on && current.p2p);
     assert!(current.relay.is_none());
